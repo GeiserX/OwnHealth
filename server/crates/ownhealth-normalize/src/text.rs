@@ -1010,14 +1010,14 @@ pub fn pick_range_by_in<'r, 'u>(
     if top.len() > 1
         && let Some(age) = age
     {
-        let start_boundary = |r: &RefRange| -> Option<(&'static str, Decimal)> {
+        let start_boundary = |r: &RefRange| -> Option<(AgeUnit, Decimal)> {
             let a = r.applies_to.as_object().unwrap_or(&empty);
             AGE_KEYS.iter().filter(|k| k.starts_with("age_min")).find_map(|key| {
                 let bound = a.get(*key).and_then(exact_decimal)?;
                 (age.count(age_key_unit(key)) == Some(bound)).then_some((age_key_unit(key), bound))
             })
         };
-        let ends_at = |r: &RefRange, unit: &str, bound: Decimal| -> bool {
+        let ends_at = |r: &RefRange, unit: AgeUnit, bound: Decimal| -> bool {
             let a = r.applies_to.as_object().unwrap_or(&empty);
             AGE_KEYS
                 .iter()
@@ -1026,7 +1026,7 @@ pub fn pick_range_by_in<'r, 'u>(
         };
         let mut preferred: Vec<&'r RefRange> = Vec::new();
         let mut excluded: Vec<&'r RefRange> = Vec::new();
-        let mut boundary: Option<(&'static str, Decimal)> = None;
+        let mut boundary: Option<(AgeUnit, Decimal)> = None;
         let mut single_boundary = true;
         for &r in &top {
             if let Some(b) = start_boundary(r) {
