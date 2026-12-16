@@ -290,11 +290,12 @@ async fn normalize_with_previous(
             let unit = if rc.unitless_bounds {
                 None
             } else {
-                rc.bounds_unit.clone().filter(|_| bounds).or(value_unit)
+                rc.bounds_unit
+                    .clone()
+                    .filter(|_| bounds || rc.scale_conflict)
+                    .or(value_unit)
             };
-            let mut b = read_basis(BoundsSource::Received, unit.as_deref(), row.lang);
-            b.inactive = rc.scale_conflict;
-            b
+            read_basis(BoundsSource::Received, unit.as_deref(), row.lang)
         }
         (None, None) => read_basis(BoundsSource::Printed, row.printed_unit, range_lang),
     };
@@ -1816,16 +1817,14 @@ pub fn judge<'c>(
                 picked
                     .unit
                     .clone()
-                    .filter(|_| bounds)
+                    .filter(|_| bounds || picked.scale_conflict)
                     .or_else(|| orig_fhir_unit.clone())
             };
             obs.ref_low = picked.low;
             obs.ref_high = picked.high;
             obs.printed_ref_range = picked.text;
             obs.ref_applies = picked.applies.filter(|a| !a.is_empty()).map(Value::Object);
-            let mut b = read_basis(BoundsSource::Received, unit.as_deref(), lang);
-            b.inactive = picked.scale_conflict;
-            obs.ref_basis = Some(b);
+            obs.ref_basis = Some(read_basis(BoundsSource::Received, unit.as_deref(), lang));
         }
         let printed_bounds = match &obs.ref_basis {
             Some(b) => b.source == BoundsSource::Printed,

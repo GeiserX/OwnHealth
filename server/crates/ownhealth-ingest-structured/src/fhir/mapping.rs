@@ -675,7 +675,11 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
                     (None, None) => None,
                 };
             }
-            let unit = if one_scale { low_unit.or(high_unit) } else { None };
+            let text_unit = text.as_deref().and_then(|t| {
+                let tail = t.split_whitespace().last()?;
+                normalize::units::to_ucum(Some(tail))
+            });
+            let unit = if one_scale { low_unit.or(high_unit) } else { text_unit };
             let normal = rr.get("type").filter(|t| truthy(Some(t))).is_none_or(|t| {
                 list(Some(t), "coding")
                     .iter()
