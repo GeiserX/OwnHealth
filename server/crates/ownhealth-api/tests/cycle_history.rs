@@ -4773,7 +4773,7 @@ async fn cr_import_decides_stale_and_no_write_before_staging_csv() -> R {
 
     let audits_before = count(
         &a,
-        "select count(*) from audit_log where profile_id = $1 and resource_type = 'cycle_import'",
+        "select count(*) from audit_event where profile_id = $1 and resource_type = 'cycle_import'",
     )
     .await?;
     let docs_before = count(&a, "select count(*) from document where profile_id = $1").await?;
@@ -4800,7 +4800,7 @@ async fn cr_import_decides_stale_and_no_write_before_staging_csv() -> R {
     assert_eq!(
         count(
             &a,
-            "select count(*) from audit_log where profile_id = $1 and resource_type = 'cycle_import'",
+            "select count(*) from audit_event where profile_id = $1 and resource_type = 'cycle_import'",
         )
         .await?,
         audits_before,
@@ -4834,7 +4834,7 @@ async fn cr_import_decides_stale_and_no_write_before_staging_csv() -> R {
     assert_eq!(
         count(
             &a,
-            "select count(*) from audit_log where profile_id = $1 and resource_type = 'cycle_import'",
+            "select count(*) from audit_event where profile_id = $1 and resource_type = 'cycle_import'",
         )
         .await?,
         audits_before + 1,
