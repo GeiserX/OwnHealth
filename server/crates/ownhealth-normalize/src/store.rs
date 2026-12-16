@@ -2562,7 +2562,7 @@ mod tests {
             "valueQuantity": {"value": 5.1}
         })));
         assert_eq!(
-            original_fhir_value_unit(&unitless_fhir, Some(ValuePart::Resource)),
+            original_fhir_value_unit(&unitless_fhir, Some(ValuePart::default())),
             None
         );
     }
