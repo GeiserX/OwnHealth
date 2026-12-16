@@ -5147,8 +5147,9 @@ async fn a_photo_with_upload_and_shc_channels_still_queues_import_pdf_on_move() 
     Ok(())
 }
 
-/// Isolated red-proof test for `flags ? 'shc'` detection: a `text/plain` document with `flags.shc`
-/// set (and channel `upload`, not `shc`) that holds a current clinical record must refuse to move.
+/// Isolated red-proof test for `flags ? 'shc'` detection: a clinical-only `text/plain` document
+/// with `flags.shc` set (and channel `upload`, not `shc`) that holds a current clinical record
+/// must refuse to move.
 #[tokio::test]
 async fn a_text_plain_shc_with_flags_shc_and_clinical_record_refuses_to_move() -> R {
     let env = Env::new().await?;
@@ -5157,7 +5158,18 @@ async fn a_text_plain_shc_with_flags_shc_and_clinical_record_refuses_to_move() -
     let (lucia, user) = (fam.profile("lucia"), fam.user("alex"));
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let (doc, _) = sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex-flags", &[TOMAS]).await?;
+    let (doc, _) = sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex-flags", &[]).await?;
+    let current_conditions: i64 = sqlx::query_scalar(
+        "select count(*) from condition f join src s on s.id = f.src_id \
+         where s.document_id = $1 and f.status = 'current'",
+    )
+    .bind(doc)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert!(
+        current_conditions > 0,
+        "clinical-only flags.shc fixture must create a current Condition"
+    );
     sqlx::query(
         "update document set mime = 'text/plain', \
          flags = flags || jsonb_build_object('shc', '[{\"jws\":\"synthetic\"}]'::jsonb) where id = $1",
@@ -5225,6 +5237,142 @@ async fn an_shc_with_only_an_open_non_family_review_item_refuses_to_move() -> R 
     assert!(
         matches!(refused, Err(Error::Review(_))),
         "SHC with only an open non-family review item must refuse to move: {refused:?}"
+    );
+    Ok(())
+}
+
+/// Round 9 item 1 (CR 4946143634): a mixed-channel photo (`upload` + `shc`) whose only open item
+/// is `pending_document` (which `import.pdf` recreates on the destination) must still move and
+/// queue `import.pdf`.
+#[tokio::test]
+async fn a_mixed_channel_photo_with_open_pending_document_moves_and_queues_import_pdf() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"synthetic-mixed-photo-pending",
+        "photo-pending.png",
+        "image/png",
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || jsonb_build_object('shc', '[{\"jws\":\"synthetic\"}]'::jsonb) where id = $1",
+    )
+    .bind(doc)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("insert into document_source (document_id, channel) values ($1, 'shc')")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    review::create_item(
+        &mut tx,
+        &review::ReviewItemIn {
+            kind: "pending_document".into(),
+            household_id: Some(fam.household_id),
+            profile_id: Some(alex),
+            payload: json!({"why": "image", "pages": [1]}),
+            reasons: vec!["ocr_off".into()],
+            document_id: Some(doc),
+            candidate_row_id: None,
+            observation_id: None,
+            ref_table: None,
+            ref_id: None,
+            row_conf: None,
+            proposed_by_token: None,
+            context_documents: None,
+            context_src_ids: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let job = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await?;
+    tx.commit().await?;
+    assert!(
+        job.is_some(),
+        "mixed-channel photo with open pending_document must move and queue import.pdf"
+    );
+    let queued: i64 =
+        sqlx::query_scalar("select count(*) from job where kind = 'import.pdf' and payload->>'document_id' = $1")
+            .bind(doc.to_string())
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(
+        queued, 1,
+        "import.pdf job must be queued after moving mixed-channel photo"
+    );
+    Ok(())
+}
+
+/// Round 9 item 2 (CR 4946143623): moving a retracted SHC that previously published a shared
+/// relative must skip family rerouting, keep the card retracted, and open no family placement.
+#[tokio::test]
+async fn moving_a_retracted_shc_keeps_it_retracted_without_reopening_placement() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (lucia, user) = (fam.profile("lucia"), fam.user("alex"));
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc, summary) = upload(
+        &mut tx,
+        &env,
+        &fam,
+        "alex",
+        Some("synthetic-alex-retract-shc"),
+        &[TOMAS],
+    )
+    .await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    sqlx::query(
+        "update document set mime = 'application/smart-health-card', \
+         flags = flags || jsonb_build_object('shc', '[{\"jws\":\"synthetic\"}]'::jsonb) where id = $1",
+    )
+    .bind(doc)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("update document_source set channel = 'shc' where document_id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    retract_document_facts(&mut tx, doc, "synthetic retraction").await?;
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let moved = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await?;
+    tx.commit().await?;
+    assert_eq!(moved, None, "retracted SHC move must not queue import.pdf");
+
+    let (status, profile_id): (String, Option<Uuid>) =
+        sqlx::query_as("select status, profile_id from document where id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(status, "retracted", "moved retracted SHC must remain retracted");
+    assert_eq!(profile_id, Some(lucia), "moved retracted SHC must update profile_id");
+
+    let open_placements: i64 = sqlx::query_scalar(
+        "select count(*) from family_document_placement where document_id = $1 and closed_in is null",
+    )
+    .bind(doc)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(
+        open_placements, 0,
+        "moving a retracted SHC must not reopen a family placement"
     );
     Ok(())
 }

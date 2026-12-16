@@ -1507,9 +1507,13 @@ pub async fn assign_locked_document(
             let has_non_family_open: bool = if has_clinical {
                 false
             } else {
+                // For mixed-channel documents (not SHC-only), `import.pdf` re-runs on the
+                // destination and recreates ordinary image-review items (`pending_document` /
+                // `job_failed`), so only non-replayable open items block the move.
                 sqlx::query_scalar(
                     "select exists (select 1 from review_item where document_id = $1 and status = 'open' \
-                     and id is distinct from $2 and kind not in ($3, $4, $5, $6))",
+                     and id is distinct from $2 and kind not in ($3, $4, $5, $6) \
+                     and ($7 or kind not in ('pending_document', 'job_failed')))",
                 )
                 .bind(document_id)
                 .bind(skip_item)
@@ -1517,6 +1521,7 @@ pub async fn assign_locked_document(
                 .bind(ownhealth_core::family::intake::CHANGE)
                 .bind(ownhealth_core::family::intake::CONFLICT)
                 .bind(ownhealth_core::family::intake::ADOPT)
+                .bind(shc_only)
                 .fetch_one(&mut *conn)
                 .await?
             };
@@ -1559,8 +1564,9 @@ pub async fn assign_locked_document(
     // a person placed the file here: that decision stands in for the identity check of its
     // relatives' shared route on the new profile (#305 review round 2, finding 7)
     ownhealth_core::family::intake::mark_placed(&mut *conn, document_id, profile_id).await?;
-    if kind == "import.pdf" {
-        // no job reads a card's bundle again: its relatives route on the new profile now
+    if kind == "import.pdf" && doc.status == "active" {
+        // no job reads an active card's bundle again: its relatives route on the new profile now
+        // (retracted documents stay retracted without reopening placements)
         let routed =
             ownhealth_core::family::intake::reroute_document_with(&mut *conn, document_id, profile_id, &pending_family)
                 .await?;

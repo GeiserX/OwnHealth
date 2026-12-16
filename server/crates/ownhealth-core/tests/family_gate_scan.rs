@@ -754,12 +754,39 @@ fn sql_ident(raw: &str) -> String {
     }
 }
 
-fn sql_table_ident(raw: &str) -> String {
+fn sql_table_parts(raw: &str) -> Vec<String> {
     let part = Regex::new(r#""(?:""|[^"])+"|[a-zA-Z_]\w*"#).expect("table part pattern");
-    part.find_iter(raw)
-        .map(|m| sql_ident(m.as_str()))
-        .collect::<Vec<_>>()
-        .join(".")
+    part.find_iter(raw).map(|m| sql_ident(m.as_str())).collect()
+}
+
+/// Byte spans `(start, end)` of double-quoted identifiers in SQL whose comments and single-quoted
+/// literals have already been masked with spaces.
+fn double_quoted_spans(clean: &str) -> Vec<(usize, usize)> {
+    let bytes = clean.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            spans.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    spans
 }
 
 fn is_sql_clause_keyword(word: &str) -> bool {
@@ -795,13 +822,18 @@ fn is_sql_clause_keyword(word: &str) -> bool {
 
 fn relative_aliases(sql: &str) -> BTreeSet<String> {
     let clean = String::from_utf8(strip_sql_noise(sql)).expect("valid utf-8");
+    let quoted = double_quoted_spans(&clean);
     let named = Regex::new(
         r#"(?i)(?:\b(?:from|join|update|into|using)\s+(?:\(\s*)*|,\s*)(?:only\s+(?:\(\s*(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b)\s*\)|(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b))|(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b))(?:\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*))?"#,
     )
     .expect("alias pattern");
     named
         .captures_iter(&clean)
-        .filter(|c| !c.get(0).is_some_and(|m| clean[m.end()..].starts_with('_')))
+        .filter(|c| {
+            c.get(0).is_some_and(|m| {
+                !quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe) && !clean[m.end()..].starts_with('_')
+            })
+        })
         .map(|c| match c.get(1).map(|m| m.as_str()) {
             Some(raw) if raw.starts_with('"') => sql_ident(raw),
             Some(raw) => {
@@ -840,16 +872,21 @@ fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
     )
     .expect("relation pattern");
     let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*)"#).expect("alias pattern");
+    let quoted = double_quoted_spans(sql);
     let mut out = BTreeMap::new();
     for c in named.captures_iter(sql) {
         let m = c.get(0).expect("full match");
-        let table = sql_table_ident(
+        if quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe) {
+            continue;
+        }
+        let parts = sql_table_parts(
             c.get(1)
                 .or_else(|| c.get(2))
                 .or_else(|| c.get(3))
                 .expect("table name")
                 .as_str(),
         );
+        let table = parts.join(".");
         let mut aliased = false;
         if let Some(raw) = next_alias.captures(&sql[m.end()..]).map(|a| a[1].to_string()) {
             if raw.starts_with('"') {
@@ -864,8 +901,8 @@ fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
             }
         }
         if !aliased {
-            if let Some((_, short)) = table.rsplit_once('.') {
-                out.insert(short.to_string(), table.clone());
+            if let Some(short) = parts.last() {
+                out.insert(short.clone(), table.clone());
             }
             out.insert(table.clone(), table);
         }
@@ -2181,7 +2218,7 @@ fn the_scan_catches_an_ungated_read_imported_by_name() {
 fn the_scan_ties_a_filter_fragment_to_the_table_it_filters() {
     let beside = r#"
         fn relatives() -> &'static str {
-            "select m.id from family_member m join family_member_access a on a.id = m.id where not a.sensitive"
+            "select m.id, 'from family_member o' from family_member m join family_member_access a on a.id = m.id where not a.sensitive"
         }
         fn labs() -> String {
             let filter = "o.sensitivity = '{}'";
@@ -2652,4 +2689,61 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
     );
     assert!(comment_marker_lines("// gate: labels, UI badge only", LABELS_OK).contains(&1));
     assert!(comment_marker_lines("let x = 1; /* gate: labels */", LABELS_OK).contains(&1));
+}
+
+#[test]
+fn the_scan_ignores_relation_keywords_inside_quoted_identifiers() {
+    let cases = [
+        (
+            "quoted projection alias \"using family_member o\" does not bind o",
+            "SELECT 1 FROM observation o \
+             WHERE EXISTS ( \
+               SELECT 1 AS \"using family_member o\" FROM family_member f \
+               JOIN family_member_access a ON a.id = f.id \
+               WHERE NOT a.sensitive AND cardinality(o.sensitivity) = 0 \
+             )",
+            false,
+        ),
+        (
+            "FROM \"family_member\" AS m still binds m and is flagged",
+            "SELECT m.id FROM \"family_member\" AS m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+    ];
+    for (desc, query, fails) in cases {
+        let literal = format!("let _ = {:?};\n", query);
+        assert_eq!(!sql_label_filters(&literal).is_empty(), fails, "rust SQL scan: {desc}");
+        let view = format!("create view v as {query};\n");
+        let found = migration_label_filters(&[("1.sql".to_string(), view)]);
+        assert_eq!(!found.is_empty(), fails, "migration scan: {desc}: {found:#?}");
+    }
+}
+
+#[test]
+fn the_scan_keeps_dots_inside_quoted_relation_names() {
+    let cases = [
+        (
+            "unaliased CTE \"x.m\" keeps its dot and does not overwrite family_member AS m",
+            "WITH \"x.m\" AS (SELECT 1) \
+             SELECT m.id FROM family_member AS m \
+             JOIN \"x.m\" ON true \
+             WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "unaliased public.observation still registers observation",
+            "SELECT m.id FROM family_member m \
+             JOIN family_member_access a ON a.id = m.id \
+             JOIN public.observation ON observation.profile_id = m.profile_id \
+             WHERE NOT a.sensitive AND cardinality(observation.sensitivity) = 0",
+            false,
+        ),
+    ];
+    for (desc, query, fails) in cases {
+        let literal = format!("let _ = {:?};\n", query);
+        assert_eq!(!sql_label_filters(&literal).is_empty(), fails, "rust SQL scan: {desc}");
+        let view = format!("create view v as {query};\n");
+        let found = migration_label_filters(&[("1.sql".to_string(), view)]);
+        assert_eq!(!found.is_empty(), fails, "migration scan: {desc}: {found:#?}");
+    }
 }
