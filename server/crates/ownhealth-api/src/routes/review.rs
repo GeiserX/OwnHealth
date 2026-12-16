@@ -102,10 +102,21 @@ async fn item_out(
     for k in OUT_KEYS {
         out.insert(k.into(), full.get(k).cloned().unwrap_or(Value::Null));
     }
-    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
-        && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
-    {
-        payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
+        if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
+            payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+        }
+        if item.status == "accepted"
+            && let Some(ids) = item.result_ids.as_deref()
+            && let Some(perm) = item
+                .profile_id
+                .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
+            && let Some(record_kind) = item.payload.pointer("/draft/record_kind").and_then(Value::as_str)
+        {
+            let visible_ids =
+                ownhealth_mcp::tools::change::visible_cycle_result_ids(conn, perm, record_kind, ids).await?;
+            out.insert("result_ids".into(), json!(visible_ids));
+        }
     }
     if let Some(src) = out
         .get_mut("payload")

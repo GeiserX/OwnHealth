@@ -1,6 +1,6 @@
 //! Reviewed MCP changes. Domain providers validate and apply on the caller's transaction.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use futures::future::BoxFuture;
 use ownhealth_core::access::{Permission, Principal};
@@ -161,9 +161,13 @@ fn input_schema() -> Value {
         .map(|(kind, required)| (*kind, required.to_vec()))
         .chain(health_log);
     branches.extend(required.map(|(kind, required)| {
+        let mut fields = json!({"required": required});
+        if kind == super::cycle::ENTRY {
+            fields["anyOf"] = super::cycle::entry_add_any_of();
+        }
         json!({
             "if": {"properties": {"record_kind": {"const": kind}, "op": {"const": "add"}}},
-            "then": {"properties": {"fields": {"required": required}}}
+            "then": {"properties": {"fields": fields}}
         })
     }));
     json!({
@@ -546,6 +550,64 @@ pub(crate) async fn review_record_sources_visible(
         .is_empty())
 }
 
+/// Filter accepted cycle `result_ids` through the cycle read rule: resolve each entry or interval
+/// id to its primary `src_id` and live `cycle_source_link` rows, and omit any id whose sources the
+/// caller may not read.
+pub async fn visible_cycle_result_ids(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    record_kind: &str,
+    ids: &[Uuid],
+) -> ownhealth_core::Result<Vec<Uuid>> {
+    let (table, col) = match record_kind {
+        super::cycle::ENTRY => (super::cycle::ENTRY, "entry_id"),
+        super::cycle::INTERVAL => (super::cycle::INTERVAL, "interval_id"),
+        _ => return Ok(ids.to_vec()),
+    };
+    if ids.is_empty() || !ownhealth_core::cycle_reach::reads(perm) {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select id, src_id from {table} where profile_id = $1 and id = any($2)"
+    )))
+    .bind(perm.profile.id)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let primary: HashMap<Uuid, String> = rows.into_iter().collect();
+    let link_rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select l.{col}, l.src_id from cycle_source_link l \
+         where l.profile_id = $1 and l.{col} = any($2) and {}",
+        ownhealth_core::cycle_history::live_link_sql("l")
+    )))
+    .bind(perm.profile.id)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut links: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let mut all_sources: Vec<String> = primary.values().cloned().collect();
+    for (id, src_id) in link_rows {
+        all_sources.push(src_id.clone());
+        links.entry(id).or_default().push(src_id);
+    }
+    all_sources.sort_unstable();
+    all_sources.dedup();
+    let hidden = crate::gate::hidden_record_sources(conn, perm, &all_sources).await?;
+    Ok(ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            let Some(src) = primary.get(id) else {
+                return false;
+            };
+            !hidden.contains_key(src)
+                && links
+                    .get(id)
+                    .is_none_or(|srcs| srcs.iter().all(|s| !hidden.contains_key(s)))
+        })
+        .collect())
+}
+
 pub(super) fn record_source(row: &Map<String, Value>) -> Option<String> {
     row.get("src_id").and_then(Value::as_str).map(str::to_owned)
 }
@@ -714,7 +776,8 @@ pub async fn accept_queued(
     if item.status == "accepted" {
         lock_mcp_change_after_dependencies(conn, &item).await?;
         ownhealth_core::audit::write_audit(conn, &event("mcp_change_accept_replay")).await?;
-        return Ok(item.result_ids.unwrap_or_default());
+        let ids = item.result_ids.unwrap_or_default();
+        return Ok(visible_cycle_result_ids(conn, &permission, &change.draft.record_kind, &ids).await?);
     }
     if item.status != "open" {
         return Err(ownhealth_core::Error::Review("This proposal is no longer open.".into()).into());

@@ -5603,3 +5603,292 @@ async fn cr_mcp_cycle_add_refused_when_proposer_loses_source_under_lock() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn cr_import_refuses_document_moved_to_another_profile_before_lock() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let (alex, sam) = (a.family.profile("alex"), a.family.profile("sam"));
+    let csv = "date,flow\n2026-07-22,medium\n";
+
+    // File the CSV bytes on alex first as an ordinary "other" document.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("move-race.csv"),
+            doc_type: Some("other"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let (s, preview) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "move-race.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{preview}");
+    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
+
+    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
+    let audits_before = count(&a, "select count(*) from audit_event where profile_id = $1").await?;
+
+    // Hold a row lock on the document and move it to sam in an uncommitted transaction:
+    // create_document's plain SELECT still sees profile_id = alex, then lock_document blocks
+    // until this move commits.
+    let mut move_tx = a.rt.pool.begin().await?;
+    sqlx::query("select id from document where id = $1 for update")
+        .bind(doc.id)
+        .fetch_one(&mut *move_tx)
+        .await?;
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(sam)
+        .bind(doc.id)
+        .execute(&mut *move_tx)
+        .await?;
+
+    let mut c = a.rt.pool.acquire().await?;
+    let alex_cookie = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+    drop(c);
+
+    let rt = a.rt.clone();
+    let payload = json!({
+        "csv": csv,
+        "filename": "move-race.csv",
+        "fingerprint": fp,
+        "resolutions": {},
+    });
+    let handle = tokio::spawn(async move {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/profiles/alex/cycle/import")
+            .header(header::COOKIE, format!("{COOKIE}={alex_cookie}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))?;
+        let res = ownhealth_api::router().with_state(rt).oneshot(request).await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        anyhow::Ok((status, body))
+    });
+
+    let mut waiting = false;
+    for _ in 0..200 {
+        if handle.is_finished() {
+            break;
+        }
+        waiting = sqlx::query_scalar(
+            "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid \
+             where not l.granted and a.datname = current_database() \
+             and l.locktype in ('transactionid', 'tuple'))",
+        )
+        .fetch_one(&a.rt.pool)
+        .await?;
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    move_tx.commit().await?;
+    let (status, body) = handle.await??;
+    assert!(waiting, "import commit did not block on document row lock");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "import must refuse document moved to another profile before lock: {body}"
+    );
+    assert_eq!(
+        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
+        entries_before,
+        "refused import must roll back cycle_entry writes"
+    );
+    assert_eq!(
+        count(&a, "select count(*) from audit_event where profile_id = $1").await?,
+        audits_before,
+        "refused import must roll back audit_event writes"
+    );
+    let (profile_after, doc_type_after): (Option<Uuid>, Option<String>) =
+        sqlx::query_as("select profile_id, doc_type from document where id = $1")
+            .bind(doc.id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(profile_after, Some(sam));
+    assert_eq!(doc_type_after.as_deref(), Some("other"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_accepted_cycle_add_hides_result_id_after_cgm_link() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &[
+            "read:summary",
+            "read:records",
+            "read:sensitive",
+            "write",
+            "write:propose",
+        ],
+    )
+    .await?;
+
+    let alex_tok = token(&a, "alex", &["alex"], &[], "full").await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let alex_cookie = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+    let sam_cookie = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
+    drop(c);
+
+    // Propose and accept two uncited cycle_entry ADDs.
+    let mut created = Vec::new();
+    for (date, flow) in [("2026-07-24", "light"), ("2026-07-25", "medium")] {
+        let p = tool(
+            &a,
+            &alex_tok,
+            "propose_change",
+            json!({
+                "profile": "alex",
+                "request_id": Uuid::new_v4(),
+                "record_kind": "cycle_entry",
+                "op": "add",
+                "reason": "daily log",
+                "fields": {"date": date, "flow": flow},
+            }),
+        )
+        .await?;
+        assert_eq!(tool_error(&p), None, "{p}");
+        let proposal_id = p["structuredContent"]["data"]["proposal_id"]
+            .as_str()
+            .context("proposal_id")?
+            .to_string();
+        let (s, acc) = post_as(&a, "alex", &format!("/review/{proposal_id}/accept"), json!({})).await?;
+        assert_eq!(s, StatusCode::OK, "{acc}");
+        let entry_id: Uuid = acc["result_ids"][0].as_str().context("result_id")?.parse()?;
+        created.push((proposal_id, entry_id));
+    }
+    let (proposal_cgm, entry_cgm) = created[0].clone();
+    let (proposal_plain, entry_plain) = created[1].clone();
+
+    // Link a CGM-backed source to the first accepted entry only.
+    let cgm_bytes = b"cgm-result-id-test";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), cgm_bytes)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let cgm_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-link.csv"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(alex),
+                &sha,
+                "text/csv",
+                cgm_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    let cgm_src = ownhealth_core::provenance::ensure_src(
+        &mut tx,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(cgm_doc.id),
+            ..ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")))
+        }),
+        Some(alex),
+    )
+    .await?;
+    sqlx::query(
+        "insert into cycle_source_link (profile_id, entry_id, src_id, linked_at) \
+         values ($1, $2, $3, clock_timestamp())",
+    )
+    .bind(alex)
+    .bind(entry_cgm)
+    .bind(&cgm_src)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let get_review = |cookie: &str, id: &str| {
+        let rt = a.rt.clone();
+        let cookie = cookie.to_string();
+        let uri = format!("/review/{id}");
+        async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(&uri)
+                .header(header::COOKIE, format!("{COOKIE}={cookie}"))
+                .body(Body::empty())?;
+            let res = ownhealth_api::router().with_state(rt).oneshot(req).await?;
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            anyhow::Ok((status, body))
+        }
+    };
+
+    // Sam (no read:wearables) must not see entry_cgm in review detail or accept replay,
+    // while still seeing the unlinked entry_plain.
+    let (s, detail_sam) = get_review(&sam_cookie, &proposal_cgm).await?;
+    assert_eq!(s, StatusCode::OK, "{detail_sam}");
+    assert_eq!(
+        detail_sam["result_ids"],
+        json!([]),
+        "review detail leaked CGM result_id: {detail_sam}"
+    );
+
+    let (s, replay_sam) = post_as(&a, "sam", &format!("/review/{proposal_cgm}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "{replay_sam}");
+    assert_eq!(
+        replay_sam["result_ids"],
+        json!([]),
+        "accept replay leaked CGM result_id: {replay_sam}"
+    );
+
+    let (s, detail_sam_plain) = get_review(&sam_cookie, &proposal_plain).await?;
+    assert_eq!(s, StatusCode::OK, "{detail_sam_plain}");
+    assert_eq!(
+        detail_sam_plain["result_ids"],
+        json!([entry_plain]),
+        "{detail_sam_plain}"
+    );
+
+    let (s, replay_sam_plain) = post_as(&a, "sam", &format!("/review/{proposal_plain}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "{replay_sam_plain}");
+    assert_eq!(
+        replay_sam_plain["result_ids"],
+        json!([entry_plain]),
+        "{replay_sam_plain}"
+    );
+
+    // Alex (with read:wearables) still sees entry_cgm in both review detail and accept replay.
+    let (s, detail_alex) = get_review(&alex_cookie, &proposal_cgm).await?;
+    assert_eq!(s, StatusCode::OK, "{detail_alex}");
+    assert_eq!(detail_alex["result_ids"], json!([entry_cgm]), "{detail_alex}");
+
+    let (s, replay_alex) = post_as(&a, "alex", &format!("/review/{proposal_cgm}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "{replay_alex}");
+    assert_eq!(replay_alex["result_ids"], json!([entry_cgm]), "{replay_alex}");
+
+    Ok(())
+}

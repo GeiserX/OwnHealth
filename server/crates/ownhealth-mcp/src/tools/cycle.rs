@@ -1051,6 +1051,25 @@ pub static ENTRY_DOMAIN: ChangeDomain = ChangeDomain {
 /// Fields a new cycle record must carry. Corrections stay partial.
 pub const ADD_REQUIRED: [(&str, &[&str]); 2] = [(ENTRY, &["date"]), (INTERVAL, &["start_on"])];
 
+/// A new `cycle_entry` must carry at least one substantive field alongside `date`: a non-null
+/// `flow`, a non-null `pain`, at least one symptom, or a non-blank `note`. Corrections stay partial.
+pub(super) fn entry_add_any_of() -> Value {
+    json!([
+        {"required": ["flow"], "properties": {"flow": {"type": "string"}}},
+        {"required": ["pain"], "properties": {"pain": {"type": "integer"}}},
+        {"required": ["symptoms"], "properties": {"symptoms": {"type": "array", "minItems": 1}}},
+        {
+            "required": ["note"],
+            "properties": {
+                "note": {
+                    "type": "string",
+                    "pattern": r"[^\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]",
+                }
+            }
+        }
+    ])
+}
+
 const ENTRY_FIELDS: &[&str] = &["date", "flow", "pain", "symptoms", "note"];
 
 fn entry_change_schema() -> Value {

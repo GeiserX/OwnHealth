@@ -670,14 +670,17 @@ async fn ensure_can_reuse_existing_document(
     perm: &Permission,
     doc_id: Uuid,
 ) -> Result<(), ApiError> {
-    let existing: Option<(Option<String>, Value)> =
-        sqlx::query_as("select doc_type, flags from document where id = $1")
+    let existing: Option<(Option<Uuid>, Option<String>, Value)> =
+        sqlx::query_as("select profile_id, doc_type, flags from document where id = $1")
             .bind(doc_id)
             .fetch_optional(&mut *conn)
             .await?;
-    let Some((existing_doc_type, existing_flags)) = existing else {
+    let Some((existing_profile_id, existing_doc_type, existing_flags)) = existing else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
     };
+    if existing_profile_id != Some(perm.profile.id) {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
+    }
     let cgm = existing_flags.get("cgm_csv").is_some();
     let doc_scope = ownhealth_core::documents::scope_for(existing_doc_type.as_deref(), cgm);
     if !perm.own_only().has(doc_scope) {
