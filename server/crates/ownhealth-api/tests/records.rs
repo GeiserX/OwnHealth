@@ -6227,6 +6227,54 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 },
             ],
         },
+        FixpointCase {
+            // two endpoints on incompatible scales whose range text names mg/dL against a mmol/L
+            // value: stays off-scale and preserves the received flag rather than judging 5 as L
+            label: "fhir_endpoints_on_two_scales_text_unit_off_scale",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{
+                    "low": {"value": 70, "unit": "mg/dL"},
+                    "high": {"value": 5.6, "unit": "mmol/L"},
+                    "text": "70 - 100 mg/dL",
+                }]),
+                effective: None,
+                value: "5",
+                unit: Some("mmol/L"),
+                code: None,
+                interpretation: Some("N"),
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: Some(|row| {
+                if row.ref_low.is_some() || row.ref_high.is_some() {
+                    return Some(format!(
+                        "conflicting endpoints stored bounds: {:?}..{:?}",
+                        row.ref_low, row.ref_high
+                    ));
+                }
+                if row.basis().and_then(|b| b.unit.as_deref()) != Some("mg/dL") {
+                    return Some(format!("expected mg/dL text-unit basis, got {:?}", row.basis()));
+                }
+                None
+            }),
+            fixes: [
+                Fix {
+                    value: "5.1",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
         // ---- round 5: typed review edits (Gemini recheck 3, CodeRabbit round 5)
         FixpointCase {
             // a reviewer names only the UCUM code: it is the row's unit, never overwritten
