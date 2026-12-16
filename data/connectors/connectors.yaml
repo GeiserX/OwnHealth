@@ -60,7 +60,7 @@ vendors:
     access_token_seconds: 570
     verified_live: false
     sources:
-      - https://docs.oracle.com/en/industries/health/millennium-platform-apis/fhir-authorization-framework/
+      - https://wiki.cerner.com/display/APIDoc/Oracle+Health+Millennium+Platform+Authorization+Framework
       - https://github.com/cerner/fhir.cerner.com/blob/main/content/authorization.md
   athena:
     name: athenahealth
