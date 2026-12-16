@@ -6268,8 +6268,8 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                     value: "5.1",
                     unit: Some("mmol/L"),
                     // Assert None for Http and Structured. MCP pre-existingly inherits
-                    // `old.printed_flag` when `fields.flag` is omitted
-                    // (ownhealth-mcp/src/tools/records/changes.rs:215-221, :741; :732 on main).
+                    // `old.printed_flag` when `fields.flag` is omitted (#370;
+                    // ownhealth-mcp/src/tools/records/changes.rs:215-221, :741; :732 on main).
                     want_flag: Some(None),
                     skip_flag_on_mcp: true,
                     ..FIX
