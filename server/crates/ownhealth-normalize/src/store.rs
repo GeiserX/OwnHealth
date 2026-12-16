@@ -348,9 +348,11 @@ async fn normalize_with_previous(
         }
         (None, None) => {
             let unit_in = match previous {
-                Some(old) if old.printed_unit.as_deref() == row.printed_unit => {
-                    UnitInput::unchanged(prev_source_ucum.as_deref(), old.unit_ucum.as_deref(), row.printed_unit)
-                }
+                Some(old) if old.printed_unit.as_deref() == row.printed_unit => UnitInput::unchanged(
+                    prev_source_ucum.as_deref(),
+                    (!identity_changed).then_some(old.unit_ucum.as_deref()).flatten(),
+                    row.printed_unit,
+                ),
                 _ => row.printed_unit.map(UnitInput::Display),
             };
             read_basis(BoundsSource::Printed, unit_in, range_lang)
@@ -393,9 +395,11 @@ async fn normalize_with_previous(
     let range: Option<RefRange> = resolved.range().cloned();
     let derive_unit = match (received, previous) {
         (Some(rc), _) => UnitInput::from_pair(rc.value_ucum.as_deref(), rc.printed_unit.as_deref()),
-        (None, Some(old)) if old.printed_unit.as_deref() == row.printed_unit => {
-            UnitInput::unchanged(prev_source_ucum.as_deref(), old.unit_ucum.as_deref(), row.printed_unit)
-        }
+        (None, Some(old)) if old.printed_unit.as_deref() == row.printed_unit => UnitInput::unchanged(
+            prev_source_ucum.as_deref(),
+            (!identity_changed).then_some(old.unit_ucum.as_deref()).flatten(),
+            row.printed_unit,
+        ),
         (None, _) => row.printed_unit.map(UnitInput::Display),
     };
     let (derived, _res, dchecks) = derive_measurement(
