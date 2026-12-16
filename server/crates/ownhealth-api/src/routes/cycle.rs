@@ -5,7 +5,7 @@
 //! in `private_records`. Writes need a browser session (`Caller` rejects PATs), the `write` action,
 //! and `read:sensitive` on the caller's own grant (the core checks).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -171,14 +171,99 @@ async fn filter_visible_cycle(
     let shown = |src: &str, row_links: Option<&Vec<String>>| {
         !hidden.contains_key(src) && row_links.is_none_or(|l| l.iter().all(|s| !hidden.contains_key(s)))
     };
-    let entries: Vec<CycleEntryRow> = entries
+    let mut entries: Vec<CycleEntryRow> = entries
         .into_iter()
         .filter(|e| shown(&e.src_id, links.entries.get(&e.id)))
         .collect();
-    let intervals: Vec<CycleIntervalRow> = intervals
+    let mut intervals: Vec<CycleIntervalRow> = intervals
         .into_iter()
         .filter(|i| shown(&i.src_id, links.intervals.get(&i.id)))
         .collect();
+
+    // Withhold `status_reason` on a superseded record when its successor is hidden from `perm`:
+    // a correction stores its free-text reason on the predecessor row.
+    let sup_entries: Vec<Uuid> = entries
+        .iter()
+        .filter(|e| e.status == "superseded" && e.status_reason.is_some())
+        .map(|e| e.id)
+        .collect();
+    let sup_intervals: Vec<Uuid> = intervals
+        .iter()
+        .filter(|i| i.status == "superseded" && i.status_reason.is_some())
+        .map(|i| i.id)
+        .collect();
+    if !sup_entries.is_empty() || !sup_intervals.is_empty() {
+        let entry_succs: Vec<(Uuid, Uuid, String)> = if sup_entries.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                "select supersedes, id, src_id from cycle_entry \
+                 where profile_id = $1 and supersedes = any($2)",
+            )
+            .bind(perm.profile.id)
+            .bind(&sup_entries)
+            .fetch_all(&mut *conn)
+            .await?
+        };
+        let interval_succs: Vec<(Uuid, Uuid, String)> = if sup_intervals.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                "select supersedes, id, src_id from cycle_interval \
+                 where profile_id = $1 and supersedes = any($2)",
+            )
+            .bind(perm.profile.id)
+            .bind(&sup_intervals)
+            .fetch_all(&mut *conn)
+            .await?
+        };
+        let succ_entry_ids: Vec<Uuid> = entry_succs.iter().map(|(_, id, _)| *id).collect();
+        let succ_interval_ids: Vec<Uuid> = interval_succs.iter().map(|(_, id, _)| *id).collect();
+        let succ_links =
+            ch::corroborating_sources(&mut *conn, perm.profile.id, &succ_entry_ids, &succ_interval_ids).await?;
+        let mut succ_srcs: Vec<String> = entry_succs
+            .iter()
+            .map(|(_, _, s)| s.clone())
+            .chain(interval_succs.iter().map(|(_, _, s)| s.clone()))
+            .chain(succ_links.entries.values().flatten().cloned())
+            .chain(succ_links.intervals.values().flatten().cloned())
+            .collect();
+        succ_srcs.sort();
+        succ_srcs.dedup();
+        let succ_hidden = ownhealth_mcp::gate::hidden_record_sources(&mut *conn, perm, &succ_srcs).await?;
+        let mut hide_entry_reason: HashMap<Uuid, bool> = HashMap::new();
+        for (pred, succ_id, src) in &entry_succs {
+            let is_hidden = succ_hidden.contains_key(src)
+                || succ_links
+                    .entries
+                    .get(succ_id)
+                    .is_some_and(|l| l.iter().any(|s| succ_hidden.contains_key(s)));
+            if is_hidden {
+                hide_entry_reason.insert(*pred, true);
+            }
+        }
+        for e in &mut entries {
+            if hide_entry_reason.contains_key(&e.id) {
+                e.status_reason = None;
+            }
+        }
+        let mut hide_interval_reason: HashMap<Uuid, bool> = HashMap::new();
+        for (pred, succ_id, src) in &interval_succs {
+            let is_hidden = succ_hidden.contains_key(src)
+                || succ_links
+                    .intervals
+                    .get(succ_id)
+                    .is_some_and(|l| l.iter().any(|s| succ_hidden.contains_key(s)));
+            if is_hidden {
+                hide_interval_reason.insert(*pred, true);
+            }
+        }
+        for i in &mut intervals {
+            if hide_interval_reason.contains_key(&i.id) {
+                i.status_reason = None;
+            }
+        }
+    }
     Ok((entries, intervals, links))
 }
 
@@ -215,8 +300,13 @@ pub(crate) async fn ensure_visible_cycle_target(
     .bind(own.profile.id)
     .fetch_optional(&mut *conn)
     .await?;
+    let label = if table == "cycle_entry" {
+        "No such cycle entry."
+    } else {
+        "No such cycle period."
+    };
     let Some(src_id) = src_id else {
-        return Ok(());
+        return Err(ownhealth_core::Error::NotFound(label.into()).into());
     };
     let (entry_ids, interval_ids) = if table == "cycle_entry" {
         (vec![id], Vec::new())
@@ -237,11 +327,6 @@ pub(crate) async fn ensure_visible_cycle_target(
     srcs.dedup();
     let hidden = ownhealth_mcp::gate::hidden_record_sources(&mut *conn, &own, &srcs).await?;
     if hidden.contains_key(&src_id) || row_links.is_some_and(|l| l.iter().any(|s| hidden.contains_key(s))) {
-        let label = if table == "cycle_entry" {
-            "No such cycle entry."
-        } else {
-            "No such cycle period."
-        };
         return Err(ownhealth_core::Error::NotFound(label.into()).into());
     }
     Ok(())
@@ -280,11 +365,16 @@ async fn gate_overlap_error(
     skip: Option<Uuid>,
     err: ownhealth_core::Error,
 ) -> ApiError {
-    if matches!(&err, ownhealth_core::Error::Coded(c) if c.code == ch::OVERLAP_CODE)
-        && let Ok(valid) = ch::validate_interval(input)
-        && let Ok(overlap) = ch::overlapping_periods(&mut *conn, perm.profile.id, &valid, skip).await
-        && let Some(other) = overlap.first()
-    {
+    if matches!(&err, ownhealth_core::Error::Coded(c) if c.code == ch::OVERLAP_CODE) {
+        let Ok(valid) = ch::validate_interval(input) else {
+            return ch::generic_overlap_error().into();
+        };
+        let Ok(overlap) = ch::overlapping_periods(&mut *conn, perm.profile.id, &valid, skip).await else {
+            return ch::generic_overlap_error().into();
+        };
+        let Some(other) = overlap.first() else {
+            return ch::generic_overlap_error().into();
+        };
         let visible = filter_visible_intervals(&mut *conn, perm, vec![other.clone()])
             .await
             .unwrap_or_default();
@@ -658,8 +748,9 @@ async fn import_preview(
 }
 
 /// After `create_document` reuses (or reactivates) an existing document row on this profile, verify
-/// the caller may open and change that exact row under the Documents gate; otherwise return the
-/// generic `404 Unknown document.` so the transaction rolls back without revealing or altering it.
+/// the caller may open and change that exact row under the Documents gate (otherwise return the
+/// generic `404 Unknown document.` so the transaction rolls back without revealing or altering it)
+/// and refuse with `409 Conflict` if it is already filed as a non-cycle document type.
 ///
 /// Per-profile `(profile, sha256)` deduplication inherently distinguishes a hidden match (`404`)
 /// from a new file (`201`) for a caller who already possesses the exact bytes and has profile write
@@ -687,12 +778,23 @@ async fn ensure_can_reuse_existing_document(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
     }
     match super::documents::visible_document(&mut *conn, caller, doc_id, None, true).await {
-        Ok(_) => Ok(()),
+        Ok(_) => {}
         Err(err) if matches!(err.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) => {
-            Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."))
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
         }
-        Err(err) => Err(err),
+        Err(err) => return Err(err),
     }
+    if existing_doc_type.as_deref() != Some(CYCLE_DOC_TYPE) {
+        let kind = existing_doc_type.as_deref().unwrap_or("other");
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "cycle_document_conflict",
+            format!(
+                "This file is already filed as {kind} in Documents; Cycle can't import a file filed as something else."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn no_write_import_response(
@@ -848,14 +950,14 @@ async fn import_commit(
                 return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
             }
             ensure_can_reuse_existing_document(&mut tx, &caller.0, &perm, doc.id).await?;
-            // Keep an already-filed document's doc_type and flags intact so reusing it as a cycle
-            // source never narrows who can open that document ID; cycle rows are gated on their own.
-        } else {
-            sqlx::query("update document set flags = flags || jsonb_build_object('sensitive', true) where id = $1")
-                .bind(doc.id)
-                .execute(&mut *tx)
-                .await?;
         }
+        sqlx::query(
+            "update document set doc_type = $2, flags = flags || jsonb_build_object('sensitive', true) where id = $1",
+        )
+        .bind(doc.id)
+        .bind(CYCLE_DOC_TYPE)
+        .execute(&mut *tx)
+        .await?;
         let source = ImportSource {
             user_id: caller.0.user_id,
             document_id: doc.id,
@@ -946,4 +1048,52 @@ fn zip_parts(parts: &[String]) -> Result<Vec<u8>, ApiError> {
         zip.write_all(part.as_bytes()).map_err(|e| fail(&e))?;
     }
     Ok(zip.finish().map_err(|e| fail(&e))?.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gate_overlap_error_fails_closed_when_overlap_lookup_is_empty() -> anyhow::Result<()> {
+        let db = ownhealth_core::testing::TestDb::new().await?;
+        let mut conn = db.pool.acquire().await?;
+        let f = ownhealth_core::demo::create_rivera_family(&mut conn, "Synthetic overlap fail-closed").await?;
+        let alex = f.profile("alex");
+        let perm = ownhealth_core::access::effective_permission(
+            &mut conn,
+            &Principal::session(f.user("alex"), f.household_id),
+            alex,
+        )
+        .await?;
+        let input = CycleIntervalIn {
+            profile_id: alex,
+            start_on: NaiveDate::from_ymd_opt(2026, 8, 1).expect("date"),
+            end_on: Some(NaiveDate::from_ymd_opt(2026, 8, 5).expect("date")),
+            start_precision: None,
+            end_precision: None,
+            classification: None,
+            sensitivity: Vec::new(),
+        };
+        let detailed = ownhealth_core::Error::coded(
+            ch::OVERLAP_CODE,
+            "Overlaps period 2026-08-01 to 2026-08-05.",
+            json!({"start_on": "2026-08-01", "end_on": "2026-08-05"}),
+            true,
+        );
+        // No overlapping period exists in the DB, so the follow-up lookup is empty; must fail closed.
+        let gated = gate_overlap_error(&mut conn, &perm, &input, None, detailed).await;
+        assert_eq!(gated.code, ch::OVERLAP_CODE);
+        assert!(
+            gated.extra.is_empty(),
+            "empty overlap lookup must return generic overlap error without extra fields: {:?}",
+            gated.extra
+        );
+        assert!(
+            !gated.message.contains("2026-08-01"),
+            "empty overlap lookup must not leak stored dates: {}",
+            gated.message
+        );
+        Ok(())
+    }
 }

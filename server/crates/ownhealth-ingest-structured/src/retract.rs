@@ -49,10 +49,14 @@ async fn retract_cycle_rows(
     if !profile.is_some_and(|profile| state.holds_cycle_periods(profile)) {
         return Ok(());
     }
-    for (table, column, date, kind, code) in [
+    for (table, column, lock_sql, date, kind, code) in [
         (
             "cycle_entry",
             "entry_id",
+            "select f.id from cycle_entry f where f.status in ('current', 'provisional') \
+             and (f.src_id in (select id from src where document_id = $1) \
+               or f.id in (select l.entry_id from cycle_source_link l join src s on s.id = l.src_id \
+                           where s.document_id = $1)) order by f.id for update",
             "f.entry_date::text",
             "day",
             "cycle_replaced_day",
@@ -60,6 +64,10 @@ async fn retract_cycle_rows(
         (
             "cycle_interval",
             "interval_id",
+            "select f.id from cycle_interval f where f.status in ('current', 'provisional') \
+             and (f.src_id in (select id from src where document_id = $1) \
+               or f.id in (select l.interval_id from cycle_source_link l join src s on s.id = l.src_id \
+                           where s.document_id = $1)) order by f.id for update",
             "case f.start_precision when 'year' then to_char(f.start_on, 'YYYY') \
           when 'month' then to_char(f.start_on, 'YYYY-MM') else f.start_on::text end",
             "period",
@@ -68,20 +76,6 @@ async fn retract_cycle_rows(
     ] {
         // Lock in the importer's order. Read the other sources in a fresh statement after
         // waiting, so two files withdrawn together cannot each count the other as live.
-        let lock_sql = match table {
-            "cycle_entry" => {
-                "select f.id from cycle_entry f where f.status in ('current', 'provisional') \
-                 and (f.src_id in (select id from src where document_id = $1) \
-                   or f.id in (select l.entry_id from cycle_source_link l join src s on s.id = l.src_id \
-                               where s.document_id = $1)) order by f.id for update"
-            }
-            _ => {
-                "select f.id from cycle_interval f where f.status in ('current', 'provisional') \
-                 and (f.src_id in (select id from src where document_id = $1) \
-                   or f.id in (select l.interval_id from cycle_source_link l join src s on s.id = l.src_id \
-                               where s.document_id = $1)) order by f.id for update"
-            }
-        };
         let locked: Vec<Uuid> = sqlx::query_scalar(lock_sql).bind(doc).fetch_all(&mut *conn).await?;
         if locked.is_empty() {
             continue;

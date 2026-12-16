@@ -2154,6 +2154,16 @@ mod tests {
                 "{table} is missing from oh_document_is_sensitive"
             );
         }
+        for table in ["cycle_entry", "cycle_interval"] {
+            assert!(
+                rule.contains(&format!("from {table} f join src s on s.id = f.src_id")),
+                "{table} is missing from oh_document_is_sensitive"
+            );
+        }
+        assert!(
+            rule.contains("from cycle_source_link l join src s on s.id = l.src_id"),
+            "cycle_source_link is missing from oh_document_is_sensitive"
+        );
     }
 
     /// An end record alone whose central directory is one byte over the upload budget.

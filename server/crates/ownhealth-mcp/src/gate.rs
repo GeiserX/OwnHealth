@@ -42,7 +42,7 @@ pub(crate) async fn inherited_sources(conn: &mut PgConnection, ids: &[String]) -
         .chain(ownhealth_core::health_log::tables())
     {
         let log = ownhealth_core::health_log::kind_for_table(table);
-        let kinds = if log.is_some() {
+        let kinds = if log.is_some() || matches!(table, "cycle_entry" | "cycle_interval") {
             "'agent_proposal', 'manual'"
         } else {
             "'agent_proposal'"
