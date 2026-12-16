@@ -725,6 +725,9 @@ async fn walk_mcp(a: &App, s: &Seeded, token: &str, found: &mut Findings) -> R {
                 found.add(format!("MCP tools/list returned an empty catalogue: {r}"));
                 continue;
             }
+            if !tools.iter().any(|t| t["name"].as_str() == Some("get_source")) {
+                found.add(format!("MCP tools/list omitted ordinary visible tool get_source: {r}"));
+            }
             for tool in tools {
                 let name = tool["name"].as_str().unwrap_or_default();
                 if [
