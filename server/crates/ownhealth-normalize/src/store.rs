@@ -964,11 +964,15 @@ pub fn read_basis(source: BoundsSource, unit: Option<&str>, lang: &str) -> RefBa
     }
 }
 
-/// Like [`read_basis`], for a `unit` that is already a canonical UCUM unit (e.g. from
-/// [`crate::units::unit_of`] or an existing [`RefBasis::unit`]). Never re-parses an already
-/// resolved UCUM identity as display text (so UCUM `m/uL` is not rewritten to display `10*6/uL`).
+/// Like [`read_basis`], for a `unit` that has already been resolved by [`crate::units::unit_of`]
+/// or carried from an existing [`RefBasis::unit`]. Preserves both canonical UCUM codes (without
+/// re-parsing UCUM `m/uL` as display `10*6/uL`) and unreadable display units (without dropping
+/// them to `None`), filtering out only blank/placeholder strings.
 pub fn basis_with_unit(source: BoundsSource, unit: Option<String>, lang: &str) -> RefBasis {
-    let canonical = unit.and_then(|u| crate::units::read_unit(Some(&u), crate::units::UnitOrigin::UcumCode));
+    let canonical = unit.and_then(|u| {
+        let s = u.trim();
+        (!crate::units::is_absent_unit(Some(s))).then(|| s.to_string())
+    });
     RefBasis {
         source,
         unit: canonical,
