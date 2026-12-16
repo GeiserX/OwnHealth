@@ -5012,7 +5012,9 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
     .await?;
     drop(c);
 
-    // Caregiver sam can propose and review cycle changes but lacks read:wearables.
+    // Caregiver sam can review cycle changes but lacks read:wearables; alex proposes with full
+    // scopes (including read:wearables) so the proposer lookup succeeds and the reviewer gate is
+    // what rejects the accept under the lock.
     set_grant(
         &a,
         "sam",
@@ -5027,8 +5029,8 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
         ],
     )
     .await?;
-    let sam_tok = token(&a, "sam", &["alex"], &["read:wearables"], "full").await?;
-    let list = tool(&a, &sam_tok, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    let alex_tok = token(&a, "alex", &["alex"], &[], "full").await?;
+    let list = tool(&a, &alex_tok, "list_cycle_entries", json!({"profile": "alex"})).await?;
     assert_eq!(tool_error(&list), None, "{list}");
     let records = list["structuredContent"]["data"]["records"]
         .as_array()
@@ -5044,7 +5046,7 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
 
     let p_correct = tool(
         &a,
-        &sam_tok,
+        &alex_tok,
         "propose_change",
         json!({
             "profile": "alex",
@@ -5065,7 +5067,7 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
 
     let p_retract = tool(
         &a,
-        &sam_tok,
+        &alex_tok,
         "propose_change",
         json!({
             "profile": "alex",
@@ -5152,8 +5154,8 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
             "MCP accept {proposal_id} must return 409 conflict after CGM corroboration commits: {body}"
         );
         assert_eq!(
-            body["detail"]["code"], "unknown",
-            "MCP accept {proposal_id} must return unknown target code: {body}"
+            body["detail"]["code"], "scope_missing",
+            "MCP accept {proposal_id} must return reviewer scope_missing code: {body}"
         );
         let row_status: String = sqlx::query_scalar("select status from cycle_entry where id = $1")
             .bind(entry_id)
@@ -5171,7 +5173,7 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{e3}");
     let entry_ok: Uuid = e3["id"].as_str().context("id")?.parse()?;
-    let list_ok = tool(&a, &sam_tok, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    let list_ok = tool(&a, &alex_tok, "list_cycle_entries", json!({"profile": "alex"})).await?;
     assert_eq!(tool_error(&list_ok), None, "{list_ok}");
     let entry_ok_s = entry_ok.to_string();
     let row_ok = list_ok["structuredContent"]["data"]["records"]
@@ -5182,7 +5184,7 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
         .context("entry_ok in list_cycle_entries")?;
     let p_ok = tool(
         &a,
-        &sam_tok,
+        &alex_tok,
         "propose_change",
         json!({
             "profile": "alex",
@@ -5213,5 +5215,159 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
     .fetch_one(&a.rt.pool)
     .await?;
     assert_eq!(new_flow, "heavy", "positive control correction did not land");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_mcp_cycle_add_citing_hidden_source_refused_under_lock() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    // Seed a manual cycle entry whose src will be cited in an MCP cycle_entry ADD.
+    let (s, base_row) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-07-10", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{base_row}");
+    let base_entry_id: Uuid = base_row["id"].as_str().context("id")?.parse()?;
+    let base_src = base_row["src"].as_str().context("src")?.to_string();
+
+    // Seed an active CGM-backed cycle document + source.
+    let (s, done) = import(&a, "date,flow\n2026-07-12,medium\n", json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let cgm_doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let cgm_src = ownhealth_core::provenance::ensure_src(
+        &mut c,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(cgm_doc_id),
+            ..ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")))
+        }),
+        Some(alex),
+    )
+    .await?;
+    drop(c);
+
+    // Restricted reviewer sam lacks read:wearables; alex proposes with full scopes.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &[
+            "read:summary",
+            "read:records",
+            "read:sensitive",
+            "write",
+            "write:propose",
+        ],
+    )
+    .await?;
+    let alex_tok = token(&a, "alex", &["alex"], &[], "full").await?;
+
+    let p_add = tool(
+        &a,
+        &alex_tok,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": "add",
+            "reason": "based on prior day",
+            "based_on": [base_src],
+            "fields": {"date": "2026-07-15", "flow": "medium"},
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&p_add), None, "{p_add}");
+    let proposal_id = p_add["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("proposal_id")?
+        .to_string();
+
+    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let sam_cookie = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
+    drop(c);
+
+    // Hold lock_profile_periods while adding CGM corroboration to base_entry_id (making base_src
+    // hidden to sam via gate::inherited_sources once committed).
+    let key = format!(
+        "ownhealth:exports:{}:{alex}",
+        ownhealth_core::cycle_history::PERIOD_LOCK_KIND
+    );
+    let mut import_tx = a.rt.pool.begin().await?;
+    ownhealth_core::cycle_history::lock_profile_periods(&mut import_tx, alex).await?;
+    sqlx::query(
+        "insert into cycle_source_link (profile_id, entry_id, src_id, linked_at) \
+         values ($1, $2, $3, clock_timestamp())",
+    )
+    .bind(alex)
+    .bind(base_entry_id)
+    .bind(&cgm_src)
+    .execute(&mut *import_tx)
+    .await?;
+
+    let rt = a.rt.clone();
+    let req_uri = format!("/review/{proposal_id}/accept");
+    let handle = tokio::spawn(async move {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(&req_uri)
+            .header(header::COOKIE, format!("{COOKIE}={sam_cookie}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))?;
+        let res = ownhealth_api::router().with_state(rt).oneshot(request).await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        anyhow::Ok((status, body))
+    });
+
+    let mut waiting = false;
+    for _ in 0..200 {
+        if handle.is_finished() {
+            break;
+        }
+        waiting = sqlx::query_scalar(
+            "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid \
+             where l.locktype = 'advisory' and not l.granted and a.datname = current_database() \
+             and l.objid = (hashtextextended($1, 0) & 4294967295)::oid)",
+        )
+        .bind(&key)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    import_tx.commit().await?;
+    let (status, body) = handle.await??;
+    assert!(waiting, "MCP add accept did not wait on lock_profile_periods");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "MCP add citing a now-hidden source must be refused under lock with 409: {body}"
+    );
+    assert_eq!(
+        body["detail"]["code"], "unknown",
+        "MCP add citing a hidden source must return unknown code: {body}"
+    );
+    assert_eq!(
+        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
+        entries_before,
+        "refused MCP cycle_entry add must write nothing"
+    );
     Ok(())
 }

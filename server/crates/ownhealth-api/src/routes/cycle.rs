@@ -660,6 +660,10 @@ async fn import_preview(
 /// After `create_document` reuses (or reactivates) an existing document row on this profile, verify
 /// the caller may open and change that exact row under the Documents gate; otherwise return the
 /// generic `404 Unknown document.` so the transaction rolls back without revealing or altering it.
+///
+/// Per-profile `(profile, sha256)` deduplication inherently distinguishes a hidden match (`404`)
+/// from a new file (`201`) for a caller who already possesses the exact bytes and has profile write
+/// access; changing document identity semantics is out of scope here.
 async fn ensure_can_reuse_existing_document(
     conn: &mut PgConnection,
     caller: &Principal,
