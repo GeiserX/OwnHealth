@@ -1033,6 +1033,7 @@ fn branch_slice(top: &str, rel_at: usize) -> &str {
 /// one. Sibling `UNION`/`INTERSECT`/`EXCEPT` branches and sibling subqueries do not leak aliases.
 fn aliases_at(sql: &str, at: usize) -> BTreeMap<String, String> {
     let is_select = Regex::new(r"(?i)\bselect\b").expect("select pattern");
+    let fam_table = names_family_member();
     let mut blocks = vec![(0usize, sql.len())];
     for (s, e) in sql_paren_spans(sql) {
         if s <= at && at <= e && is_query_block(&sql[s..e], &is_select) {
@@ -1047,6 +1048,11 @@ fn aliases_at(sql: &str, at: usize) -> BTreeMap<String, String> {
         let branch = branch_slice(&surface, at.saturating_sub(s));
         for (alias, table) in relation_aliases(branch) {
             env.insert(alias, table);
+        }
+        if fam_table.is_match(branch) {
+            for alias in relative_aliases(branch) {
+                env.insert(alias, "family_member".to_string());
+            }
         }
     }
     env
@@ -2451,6 +2457,18 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
              UNION ALL \
              SELECT m.id FROM observation m WHERE cardinality(m.sensitivity) = 0",
             false,
+        ),
+        (
+            "comma-listed family_member alias m shadows outer observation alias m",
+            "SELECT 1 FROM observation m \
+             WHERE EXISTS (SELECT 1 FROM review_item r, family_member m WHERE cardinality(m.sensitivity) = 0)",
+            true,
+        ),
+        (
+            "FROM ONLY family_member alias m shadows outer observation alias m",
+            "SELECT 1 FROM observation m \
+             WHERE EXISTS (SELECT 1 FROM ONLY family_member m WHERE cardinality(m.sensitivity) = 0)",
+            true,
         ),
     ];
     let mut wrong_scoped = Vec::new();

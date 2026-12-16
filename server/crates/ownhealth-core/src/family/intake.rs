@@ -2967,21 +2967,24 @@ async fn drops_shown(
             names.insert(id, member.display_name);
         }
     }
-    Ok(Some(
-        visible_edges
-            .into_iter()
-            .map(|e| {
-                json!({
-                    "id": e.id,
-                    "from_member_id": e.from_member_id,
-                    "from_name": names.get(&e.from_member_id).cloned().flatten(),
-                    "to_member_id": e.to_member_id,
-                    "to_name": e.to_member_id.and_then(|t| names.get(&t).cloned().flatten()),
-                    "relationship": e.relationship,
-                })
+    Ok(Some(format_visible_drops(&visible_edges, &names)))
+}
+
+fn format_visible_drops(visible_edges: &[&FamilyEdge], names: &BTreeMap<Uuid, Option<String>>) -> Vec<Value> {
+    visible_edges
+        .iter()
+        .filter(|e| names.contains_key(&e.from_member_id) && e.to_member_id.is_none_or(|t| names.contains_key(&t)))
+        .map(|e| {
+            json!({
+                "id": e.id,
+                "from_member_id": e.from_member_id,
+                "from_name": names.get(&e.from_member_id).cloned().flatten(),
+                "to_member_id": e.to_member_id,
+                "to_name": e.to_member_id.and_then(|t| names.get(&t).cloned().flatten()),
+                "relationship": e.relationship,
             })
-            .collect(),
-    ))
+        })
+        .collect()
 }
 
 /// The ids of the parent links accepted adoption `item` dropped that `user` sees ([`drops_shown`]),
@@ -3282,5 +3285,47 @@ mod tests {
         tagged_stamped["meta"]["lastUpdated"] = json!("2026-01-01T00:00:00Z");
         assert_eq!(content_sha256(&tagged_stamped), content_sha256(&tagged));
         assert_ne!(content_sha256(&tagged), content_sha256(&bare));
+    }
+
+    #[test]
+    fn drops_shown_omits_edges_whose_endpoint_fails_visibility_recheck() {
+        let profile = Uuid::new_v4();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let hidden = Uuid::new_v4();
+        let edge = |from: Uuid, to: Option<Uuid>| FamilyEdge {
+            id: Uuid::new_v4(),
+            profile_id: profile,
+            from_member_id: from,
+            to_member_id: to,
+            relationship: "FTH".into(),
+            src_id: "src".into(),
+            accepted_by: "person".into(),
+            status: "current".into(),
+            status_reason: None,
+            supersedes: None,
+            recorded_at: chrono::Utc::now(),
+        };
+        let kept = edge(a, Some(b));
+        let dropped_from = edge(hidden, Some(a));
+        let dropped_to = edge(a, Some(hidden));
+        let kept_untargeted = edge(a, None);
+
+        let mut names = BTreeMap::new();
+        names.insert(a, Some("Ana".into()));
+        names.insert(b, None);
+
+        let shown = format_visible_drops(&[&kept, &dropped_from, &dropped_to, &kept_untargeted], &names);
+        let ids: Vec<String> = shown
+            .iter()
+            .filter_map(|v| v["id"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![kept.id.to_string(), kept_untargeted.id.to_string()],
+            "edges with an endpoint absent from names (failed gate::sees recheck) must be dropped: {shown:?}"
+        );
+        assert_eq!(shown[0]["from_name"], json!("Ana"));
+        assert_eq!(shown[0]["to_name"], Value::Null);
     }
 }
