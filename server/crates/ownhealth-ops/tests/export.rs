@@ -1737,6 +1737,42 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
         "person",
     )
     .await?;
+    // CGM-backed cycle entry plus a manual correction superseding it: both must hide when cycle_cgm=false.
+    let cgm_entry = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: pid,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 2).context("date")?,
+            flow: Some("medium".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &SrcRef::Id(cgm_src.clone()),
+        "person",
+    )
+    .await?;
+    let corrected_cgm_entry = ownhealth_core::private_records::correct_cycle_entry(
+        &mut tx,
+        &perm,
+        cgm_entry.id,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: pid,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 2).context("date")?,
+            flow: Some("heavy".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        None,
+        &SrcRef::New(SrcIn::manual(Some(family.user("alex")))),
+        "person",
+        "correction of CGM-backed day",
+    )
+    .await?;
     tx.commit().await?;
 
     let mut conn = db.pool.acquire().await?;
@@ -1756,6 +1792,14 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
         "ordinary cycle entry missing"
     );
     assert!(
+        !entries_txt.contains(&cgm_entry.id.to_string()),
+        "superseded CGM-backed cycle entry leaked into ZIP export: {entries_txt}"
+    );
+    assert!(
+        !entries_txt.contains(&corrected_cgm_entry.id.to_string()),
+        "corrected CGM-backed cycle entry leaked into ZIP export: {entries_txt}"
+    );
+    assert!(
         !intervals_txt.contains(&cgm_period.id.to_string()),
         "CGM-backed cycle period leaked into ZIP export: {intervals_txt}"
     );
@@ -1764,7 +1808,7 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
         "CGM-backed cycle provenance leaked into ZIP export: {prov_txt}"
     );
 
-    // Positive control: with cycle_cgm=true, the CGM-backed period and its provenance must appear.
+    // Positive control: with cycle_cgm=true, the CGM-backed records and provenance must appear.
     let mut out_full = Cursor::new(Vec::new());
     let reach_full = ExportReach {
         cycle: true,
@@ -1773,8 +1817,17 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
     };
     let _manifest_full = export_profile_for(&mut conn, &blobs, pid, &mut out_full, "zip", reach_full).await?;
     let mut z_full = zip::ZipArchive::new(Cursor::new(out_full.into_inner()))?;
+    let full_entries = String::from_utf8(read(&mut z_full, "ownhealth/cycle_entry.ndjson")?)?;
     let full_intervals = String::from_utf8(read(&mut z_full, "ownhealth/cycle_interval.ndjson")?)?;
     let full_prov = String::from_utf8(read(&mut z_full, "fhir/Provenance.ndjson")?)?;
+    assert!(
+        full_entries.contains(&cgm_entry.id.to_string()),
+        "positive control: superseded CGM-backed entry missing when cycle_cgm=true: {full_entries}"
+    );
+    assert!(
+        full_entries.contains(&corrected_cgm_entry.id.to_string()),
+        "positive control: corrected CGM-backed entry missing when cycle_cgm=true: {full_entries}"
+    );
     assert!(
         full_intervals.contains(&cgm_period.id.to_string()),
         "positive control: CGM-backed cycle period missing when cycle_cgm=true: {full_intervals}"
