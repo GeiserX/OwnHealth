@@ -1350,7 +1350,9 @@ fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
 /// already committed from it are retracted, and the import runs again for the new profile.
 /// Everything the old reading brought in (observations, records, wearable samples) is withdrawn.
 /// Returns the new import job id (None when the profile did not change). A refusal (another
-/// household, the file already on that profile, a genome-facts file) is `Error::Review` (409).
+/// household, the file already on that profile, a genome-facts file, a document that added local
+/// relatives, or a SMART Health Card that added records or has non-family items waiting for review)
+/// is `Error::Review` (409).
 /// The files move to the new profile's key in the same transaction, from the owner the locked row
 /// holds, and the removal of the old copies is queued with it
 /// (`ownhealth_core::documents::rekey_document`): every move path re-keys, and the re-import opens them.
@@ -1518,7 +1520,7 @@ pub async fn assign_locked_document(
             };
             if has_clinical || has_non_family_open {
                 return Err(Error::Review(
-                    "this SMART Health Card holds clinical records that cannot transfer to another profile".into(),
+                    "this SMART Health Card added records or has items waiting for review that would be lost, so it cannot move to another profile; retract it and import it on the right profile".into(),
                 ));
             }
         }
@@ -1575,6 +1577,12 @@ pub async fn assign_locked_document(
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, locked, document_id, doc.profile_id, Some(profile_id))
         .await?;
+    if kind == "import.pdf" && is_shc {
+        // Family-only SMART Health Cards were already rerouted above; queuing `import.pdf` would
+        // treat the card as an unreadable PDF and open a `pending_document` item that blocks any
+        // subsequent move.
+        return Ok(None);
+    }
     let key = format!("{kind}:{document_id}:{profile_id}");
     // a run of an earlier move to this profile that is still marked running may have read the document
     // before this move (its work commits before it is marked done): one more run is queued after it

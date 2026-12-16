@@ -4828,19 +4828,30 @@ async fn restriction_only_correction_on_file_sensitive_relative_survives_file_re
 /// an SHC whose sole contribution is shared family data still moves.
 #[tokio::test]
 async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_only_moves() -> R {
+    const SHC_REFUSAL: &str = "this SMART Health Card added records or has items waiting for review that would be lost, so it cannot move to another profile; retract it and import it on the right profile";
     let env = Env::new().await?;
     let mut c = env.db.pool.acquire().await?;
     let fam = family(&mut c).await?;
-    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+    let (sam, lucia, user) = (fam.profile("sam"), fam.profile("lucia"), fam.user("alex"));
 
-    // 1. An SHC carrying both shared Tomás and a current Condition record on Alex must refuse to move.
+    // Seed shared Tomás on Alex so Sam's card creates an open `family_link` review item alongside
+    // its clinical `Condition` record.
+    let alex = fam.profile("alex");
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let (doc_mixed, _) = sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
+    let (_, summary) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    tx.commit().await?;
+    assert_eq!(summary.accepted, 1);
+
+    // 1. An SHC carrying both an open `family_link` item and a current `Condition` record on Sam
+    //    must refuse to move, leaving the record current and the `family_link` item still open.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc_mixed, _) = sensitive_upload(&mut tx, &env, &fam, "sam", "synthetic-sam-mixed", &[TOMAS]).await?;
     sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
         .bind(doc_mixed)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    let mixed_link = one_item(&mut c, doc_mixed, intake::LINK).await?;
 
     let conds_before: i64 = sqlx::query_scalar(
         "select count(*) from condition f join src s on s.id = f.src_id \
@@ -4858,14 +4869,14 @@ async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_
     let refused = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_mixed, lucia, user, None).await;
     tx.commit().await?;
     assert!(
-        matches!(refused, Err(Error::Review(_))),
-        "SHC with clinical records must refuse to move: {refused:?}"
+        matches!(&refused, Err(Error::Review(m)) if m == SHC_REFUSAL),
+        "SHC with clinical records must refuse to move with expected wording: {refused:?}"
     );
     let owner_after: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
         .bind(doc_mixed)
         .fetch_one(&mut *c)
         .await?;
-    assert_eq!(owner_after, Some(alex), "refused SHC must stay on source profile");
+    assert_eq!(owner_after, Some(sam), "refused SHC must stay on source profile");
     let conds_after: i64 = sqlx::query_scalar(
         "select count(*) from condition f join src s on s.id = f.src_id \
          where s.document_id = $1 and f.status = 'current'",
@@ -4874,13 +4885,82 @@ async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_
     .fetch_one(&mut *c)
     .await?;
     assert_eq!(conds_after, 1, "refused SHC must not retract its clinical records");
+    let link_status_after: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(mixed_link.id)
+        .fetch_one(&mut *c)
+        .await?;
     assert_eq!(
-        shared_rows(&mut c, alex).await?.len(),
-        1,
-        "refused SHC must keep its shared relative intact on source profile"
+        link_status_after, "open",
+        "refused SHC must leave its family_link item open"
     );
 
-    // 2. Positive control: an SHC whose only contribution is shared family data still moves.
+    // 2. An SHC with mime `text/plain` and `flags.shc` set whose only content is an open
+    //    `fhir_unmapped` item must also refuse to move (exercises `flags ? 'shc'` and
+    //    `has_non_family_open`), leaving the item open on the source profile.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let doc_text_shc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"shc:/synthetic-text-card",
+        "card.txt",
+        "text/plain",
+    )
+    .await?;
+    sqlx::query("update document set flags = flags || jsonb_build_object('shc', '[{\"jws\":\"synthetic\"}]'::jsonb) where id = $1")
+        .bind(doc_text_shc)
+        .execute(&mut *tx)
+        .await?;
+    let unmapped_id = review::create_item(
+        &mut tx,
+        &review::ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            household_id: Some(fam.household_id),
+            profile_id: Some(alex),
+            payload: json!({"resource_type": "CarePlan"}),
+            reasons: vec!["unmapped".into()],
+            document_id: Some(doc_text_shc),
+            candidate_row_id: None,
+            observation_id: None,
+            ref_table: None,
+            ref_id: None,
+            row_conf: None,
+            proposed_by_token: None,
+            context_documents: None,
+            context_src_ids: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let refused_text =
+        ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_text_shc, lucia, user, None).await;
+    tx.commit().await?;
+    assert!(
+        matches!(&refused_text, Err(Error::Review(m)) if m == SHC_REFUSAL),
+        "text/plain SHC with open fhir_unmapped item must refuse to move: {refused_text:?}"
+    );
+    let text_owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc_text_shc)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(
+        text_owner,
+        Some(alex),
+        "refused text/plain SHC must stay on source profile"
+    );
+    let unmapped_status: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(unmapped_id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(
+        unmapped_status, "open",
+        "refused text/plain SHC must leave its fhir_unmapped item open"
+    );
+
+    // 3. Positive control: an SHC whose only contribution is shared family data still moves.
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     let (doc_family_only, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam"), &[TOMAS]).await?;
     sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
@@ -4891,8 +4971,10 @@ async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_
     let item_on_sam = one_item(&mut c, doc_family_only, intake::LINK).await?;
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_family_only, lucia, user, None).await?;
+    let moved_job =
+        ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_family_only, lucia, user, None).await?;
     tx.commit().await?;
+    assert_eq!(moved_job, None, "family-only SHC move must not queue import.pdf");
 
     let moved_owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
         .bind(doc_family_only)
@@ -4918,5 +5000,73 @@ async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_
         1,
         "family-only SHC must reroute its shared family observation to destination: {items_on_lucia:?}"
     );
+    Ok(())
+}
+
+/// CodeRabbit r4942544727 (CR1): moving a family-only SMART Health Card must not queue `import.pdf`.
+/// A worker pass between A->B and B->A must create no `pending_document` item, and the move back
+/// B->A must succeed.
+#[tokio::test]
+async fn a_family_only_shc_moves_back_and_forth_without_queuing_import_pdf() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (sam, lucia, user) = (fam.profile("sam"), fam.profile("lucia"), fam.user("alex"));
+
+    // Seed shared Tomás on Alex, then upload a family-only SHC on Sam.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (_, summary) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    tx.commit().await?;
+    assert_eq!(summary.accepted, 1);
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam-roundtrip"), &[TOMAS]).await?;
+    sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // Move A (sam) -> B (lucia).
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let job_ab = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await?;
+    tx.commit().await?;
+    assert_eq!(job_ab, None, "family-only SHC move A->B must not queue import.pdf");
+
+    // Run a worker pass for `import.pdf` between the moves.
+    ownhealth_ingest_pdf::register();
+    let ctx = ownhealth_core::jobs::JobContext {
+        pool: env.db.pool.clone(),
+        settings: std::sync::Arc::new(env.db.settings(env.dir.path())?),
+        blobs: env.blobs.clone(),
+        worker_id: "test".into(),
+    };
+    let kinds = ["import.pdf".to_string()];
+    while ownhealth_core::jobs::run_one(&ctx, "core", Some(&kinds))
+        .await?
+        .is_some()
+    {}
+
+    let pending_docs: i64 = sqlx::query_scalar(
+        "select count(*) from review_item where document_id = $1 and kind = 'pending_document' and status = 'open'",
+    )
+    .bind(doc)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(
+        pending_docs, 0,
+        "moving a family-only SHC must not leave an open pending_document item after worker pass"
+    );
+
+    // Move B (lucia) -> A (sam) must succeed.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let job_ba = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, sam, user, None).await?;
+    tx.commit().await?;
+    assert_eq!(job_ba, None, "family-only SHC move B->A must not queue import.pdf");
+    let owner_back: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(owner_back, Some(sam), "family-only SHC must move back to Sam");
     Ok(())
 }

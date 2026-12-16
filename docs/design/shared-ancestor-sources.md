@@ -70,7 +70,7 @@ Each row gives the question, the choice and the reason.
 | D11 | Concurrency check for edits | The input digest replaces the revision-id check. | The digest covers the inputs that can change the resolver's output. |
 | D12 | C-CDA | Map the Family History Organizer to FamilyMemberHistory before intake. The namespace is the organizer id's root OID. | The converter reads no family history today. C-CDA is not signed, so it gets the same trust as an uploaded FHIR file. |
 | D13 | Blue Button | No work | The CMS feed has Patient, Coverage and ExplanationOfBenefit and no FamilyMemberHistory. |
-| D14 | SMART Health Card move guard | Remove it for shared publications. Keep it for local relatives. | Observations store the card, so a moved card needs no replay. The local path still replays. |
+| D14 | SMART Health Card move guard | Allow moving an SHC only when its sole contribution is shared family data. Refuse any SHC that added local relatives, added clinical records (including cards with records and no relatives, which main moved and silently lost), or has non-family items waiting for review: retract it and import it on the right profile. | Shared family observations are stored on the card and reroute without replay; `import.pdf` does not replay signed SHC bundles, so non-family records and open items would be lost. |
 | D15 | Delivery | Six stages, about seven to eight weeks of one engineer, and each stage ships on its own | See section 12. |
 | D16 | As-of reads | Use a household history version captured in a committed read snapshot. | An operation can start before a cutoff and commit after it. |
 
