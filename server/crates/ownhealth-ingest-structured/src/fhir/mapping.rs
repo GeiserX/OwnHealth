@@ -716,7 +716,7 @@ fn range_text_unit(text: &str) -> Option<String> {
         s = before;
     }
     let tail = s.split_whitespace().last()?;
-    let tail = tail.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'));
+    let tail = tail.trim_end_matches(['.', ',', ';', ':']);
     if tail.is_empty() {
         return None;
     }
