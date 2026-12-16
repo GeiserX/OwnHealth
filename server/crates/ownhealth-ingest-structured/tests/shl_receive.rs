@@ -228,8 +228,8 @@ async fn alex(tx: &mut sqlx::PgConnection) -> anyhow::Result<Profile> {
 #[tokio::test]
 async fn a_single_use_location_is_fetched_once_and_its_fhir_file_imports_on_channel_shl() -> R {
     let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let profile = alex(&mut tx).await?;
+    let mut c = env.db.pool.acquire().await?;
+    let profile = alex(&mut c).await?;
     let file = fhir_jwe();
     let f = Fake {
         manifest: manifest_with(json!([{"contentType": "application/fhir+json;fhirVersion=4.0.1",
@@ -238,7 +238,10 @@ async fn a_single_use_location_is_fetched_once_and_its_fhir_file_imports_on_chan
         ..Fake::default()
     };
     let link = link(&format!("{SHL}/m"), Some("P"))?;
-    let held = fetch(&f, &link, Some(PIN), keep(&env, &mut tx, &profile)).await??;
+    let mut fetch_tx = sqlx::Connection::begin(&mut *c).await?;
+    let held = fetch(&f, &link, Some(PIN), keep(&env, &mut fetch_tx, &profile)).await??;
+    fetch_tx.commit().await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
     // "SMART Health Link Manifest Request": a JSON POST with the recipient and the passcode
     let reqs = f.requests();
     assert_eq!(reqs.len(), 2, "{reqs:?}");
@@ -547,8 +550,8 @@ async fn a_file_over_the_cap_is_refused() -> R {
 #[tokio::test]
 async fn smart_api_access_and_an_unknown_type_are_counted_as_not_imported() -> R {
     let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let profile = alex(&mut tx).await?;
+    let mut c = env.db.pool.acquire().await?;
+    let profile = alex(&mut c).await?;
     let access = jwe(
         br#"{"aud": "https://fhir.labnorte.example", "access_token": "test"}"#,
         None,
@@ -562,7 +565,10 @@ async fn smart_api_access_and_an_unknown_type_are_counted_as_not_imported() -> R
         ..Fake::default()
     };
     let link = link(&format!("{SHL}/m"), None)?;
-    let held = fetch(&f, &link, None, keep(&env, &mut tx, &profile)).await??;
+    let mut fetch_tx = sqlx::Connection::begin(&mut *c).await?;
+    let held = fetch(&f, &link, None, keep(&env, &mut fetch_tx, &profile)).await??;
+    fetch_tx.commit().await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
     assert_eq!(held.len(), 3);
     assert_eq!(f.requests().len(), 1, "embedded files need no request");
     let opened = shl::open(&link, &held, &env.blobs, profile.id).map_err(|s| anyhow::anyhow!("{s:?}"))?;
@@ -611,8 +617,8 @@ fn card(key: &SigningKey, kid: &str) -> String {
 #[tokio::test]
 async fn a_card_in_a_link_waits_for_its_issuer_then_imports_from_the_held_file_without_a_second_request() -> R {
     let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let profile = alex(&mut tx).await?;
+    let mut c = env.db.pool.acquire().await?;
+    let profile = alex(&mut c).await?;
     let (key, jwk) = signing_key();
     let file = json!({"verifiableCredential": [card(&key, jwk["kid"].as_str().unwrap_or_default())]});
     let f = Fake {
@@ -627,7 +633,10 @@ async fn a_card_in_a_link_waits_for_its_issuer_then_imports_from_the_held_file_w
     };
     let port = spawn(&f).await?;
     let link = link(&format!("{SHL}/m"), None)?;
-    let held = shl::fetch(&link, None, keep(&env, &mut tx, &profile), &local(port)).await??;
+    let mut fetch_tx = sqlx::Connection::begin(&mut *c).await?;
+    let held = shl::fetch(&link, None, keep(&env, &mut fetch_tx, &profile), &local(port)).await??;
+    fetch_tx.commit().await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
     let opened = shl::open(&link, &held, &env.blobs, profile.id).map_err(|s| anyhow::anyhow!("{s:?}"))?;
     // slice 22's rule: the issuer host is asked about before its keys are fetched
     let only_link = [SHL_HOST.to_string()];

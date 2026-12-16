@@ -74,6 +74,12 @@ pub const STORED_NOTE: &str = "clinical note kept in the uploaded file";
 const ITEM_REFS: usize = 20;
 
 /// Import a C-CDA document already stored as a blob. Its `flags.ccda` lists what each section gave.
+///
+/// A C-CDA document never carries relatives (the converter writes no FamilyMemberHistory), so the
+/// import takes no family history head: its job locks the profile first, and a head taken after it
+/// would deadlock with a move that holds the head and waits for the profile (#305 review round 4).
+/// Should the converter ever emit a relative, the import's own head lock after the profile fails
+/// the debug-build order check (`access::note_profile_locked`).
 pub async fn import_ccda(conn: &mut PgConnection, blobs: &BlobStore, document_id: Uuid) -> Result<ImportSummary> {
     let Some(doc) = crate::jobs::lock_profile_then_document(&mut *conn, document_id, None).await? else {
         let mut summary = ImportSummary::new(document_id.to_string());
@@ -118,7 +124,7 @@ pub async fn import_ccda(conn: &mut PgConnection, blobs: &BlobStore, document_id
     let sensitive = converted
         .entries
         .iter()
-        .filter(|e| !crate::fhir::mapping::sensitivity(&e.resource).is_empty())
+        .filter(|e| crate::fhir::mapping::is_sensitive(&e.resource))
         .count();
     for payload in held {
         let count = payload["count"].as_i64().unwrap_or(0);

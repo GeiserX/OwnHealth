@@ -5,7 +5,9 @@ use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use super::{Member, MemberIn, RevisionCitation, add_version};
+use super::resolve::{self, Op, Unit};
+use super::shared;
+use super::{Cutoff, Member, MemberIn, RevisionCitation, add_version};
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueueOptions, enqueue};
 use crate::observations::Committed;
@@ -21,9 +23,7 @@ pub const SHARED_RELATIVE_CHANGED: &str = "the shared relative has changed";
 pub const PROMOTION_IMPORTED_MESSAGE: &str = "A relative from an imported file stays on this profile and cannot be shared. It can be added again as a new shared relative.";
 
 async fn lock_profile(conn: &mut PgConnection, profile: Uuid) -> Result<Uuid> {
-    sqlx::query_scalar("select household_id from profile where id = $1 for no key update")
-        .bind(profile)
-        .fetch_optional(conn)
+    crate::access::lock_profile(conn, profile, crate::access::ProfileLock::NoKeyUpdate)
         .await?
         .ok_or_else(unknown)
 }
@@ -32,52 +32,123 @@ pub fn unknown() -> Error {
     Error::NotFound("No such shared relative.".into())
 }
 
-/// Clinical fields only. A shared ancestor never incorporates the enclosing profile or the
-/// received FHIR patient reference. Each descendant gets FHIR with their own relationship.
-fn facts(member: &MemberIn) -> Result<Value> {
-    let mut value = serde_json::to_value(member)?;
-    if let Some(map) = value.as_object_mut() {
-        for field in ["profile_id", "relationship", "fhir", "deceased"] {
-            map.shift_remove(field);
-        }
-    }
-    Ok(value)
-}
-
-/// Fill a shared relative with its ancestor's facts at `cutoff` (the current ones without it), and
-/// tell whether the ancestor's current revision is sensitive, read in the same statement as the
-/// facts, so the two never come from different revisions of the ancestor. A read path must check
-/// both. None when the facts are unavailable; a member that is not shared is never sensitive
-/// through one.
+/// Fill a shared relative with its ancestor's facts at `cutoff` (the current ones without it, or
+/// with a cutoff that has not passed yet), and tell whether the ancestor is sensitive now or at the
+/// cutoff, read from the same snapshot as the facts; [`Member::is_sensitive`] reads the same answer. None when the facts are
+/// unavailable: the link is not visible, or the cutoff falls after the cutover to resolved history
+/// but before now, which only a history version can read
+/// (`docs/design/shared-ancestor-sources.md`, section 5.3). A member that is not shared is never
+/// sensitive through one.
 pub async fn hydrate_with_current_sensitivity(
     conn: &mut PgConnection,
     member: &mut Member,
-    cutoff: Option<DateTime<Utc>>,
+    cutoff: impl Into<Cutoff>,
 ) -> Result<Option<bool>> {
+    if member.ancestor_id.is_none() {
+        return Ok(Some(false));
+    }
+    let cutoff = cutoff.into();
+    // the link, the facts and their sensitivity come from one snapshot of the history (#305 review
+    // round 5); a try that saw the history move starts again from the row as the caller read it
+    let households = shared::household_of_profile(&mut *conn, member.profile_id).await?;
+    let mut snapshot = shared::Snapshot::begin(conn, &households).await?;
+    loop {
+        let mut filled = member.clone();
+        let out = hydrate_once(snapshot.conn(), &mut filled, cutoff).await?;
+        if snapshot.settled().await? {
+            snapshot.finish().await?;
+            *member = filled;
+            return Ok(out);
+        }
+    }
+}
+
+async fn hydrate_once(conn: &mut PgConnection, member: &mut Member, cutoff: Cutoff) -> Result<Option<bool>> {
     let Some(ancestor) = member.ancestor_id else {
         return Ok(Some(false));
     };
-    let row: Option<(Uuid, Value, Option<String>, bool, bool)> = sqlx::query_as(
-        "select r.id, r.facts, s.id, r.previous_id is not null,
-                coalesce(jsonb_array_length(current_revision.facts->'sensitivity') > 0, true)
-         from family_ancestor a
-         join profile p on p.id = $2 and a.household_id = p.household_id
-         join family_ancestor_revision r on r.ancestor_id = a.id
-         left join family_ancestor_revision current_revision on current_revision.id = a.revision_id
-         left join src s on s.id = r.src_id and s.profile_id = p.id
-         where a.id = $1 and (($3::timestamptz is null and r.id = a.revision_id) or r.recorded_at <= $3)
-         order by r.recorded_at desc, (r.id = a.revision_id) desc, r.id desc limit 1",
+    let ours: bool = sqlx::query_scalar(
+        "select exists (select 1 from family_ancestor a join profile p on p.id = $2 and a.household_id = p.household_id
+                        where a.id = $1)",
     )
     .bind(ancestor)
     .bind(member.profile_id)
-    .bind(cutoff)
-    .fetch_optional(conn)
+    .fetch_one(&mut *conn)
     .await?;
-    let Some((revision, value, source, is_correction, now_sensitive)) = row else {
+    if !ours {
+        return Ok(None);
+    }
+    let mut resolved = shared::current(&mut *conn, &[ancestor]).await?;
+    let Some((now, loaded)) = resolved.remove(&ancestor) else {
         return Ok(None);
     };
-    apply_revision(member, revision, value, source, is_correction)?;
-    Ok(Some(now_sensitive))
+    let cutoff = match cutoff {
+        Cutoff::Time(t) => {
+            let (cut, live): (DateTime<Utc>, bool) =
+                sqlx::query_as("select at, $1 >= now() from family_history_cutover")
+                    .bind(t)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if live {
+                Cutoff::Now
+            } else if t < cut {
+                Cutoff::Time(t)
+            } else {
+                // only a history token reads resolved history before now
+                return Ok(None);
+            }
+        }
+        other => other,
+    };
+    // Historical facts, like current ones, need a visible link now (an older version of a link: a
+    // visible link of its profile to its ancestor). The link and the ancestor's present sensitivity
+    // come from one statement read after the resolver, so a sensitive file that arrives, or a link
+    // that comes back, between the two reads never pairs a visible link with an ordinary answer
+    // (#305 review round 2, findings 8 and 10).
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::checkpoint("family.hydrate.resolved", member.id).await;
+    let (visible, sensitive_now) = shared::endpoint_access(&mut *conn, member.id).await?;
+    if !visible {
+        return Ok(None);
+    }
+    // A read needs read:sensitive when the inputs are sensitive now or were at the read: a past
+    // read must not show what a since-retracted sensitive file said (#305 review, finding 3).
+    let mut sensitive = now.sensitive || sensitive_now;
+    match cutoff {
+        Cutoff::Now => shared::hydrate(member, &now, &loaded),
+        Cutoff::History(history) => {
+            let mut past = shared::resolved_at(&mut *conn, &[ancestor], history.at()).await?;
+            let Some((then, loaded)) = past.remove(&ancestor) else {
+                return Ok(None);
+            };
+            // the link must have been visible at the captured version too (finding 17)
+            if !shared::link_visible_at(&mut *conn, member.id, history).await? {
+                return Ok(None);
+            }
+            shared::hydrate(member, &then, &loaded);
+            sensitive |= then.sensitive;
+        }
+        Cutoff::Time(t) => {
+            let row: Option<(Uuid, Value, Option<String>, bool)> = sqlx::query_as(
+                "select r.id, r.facts, s.id, r.previous_id is not null
+                 from family_ancestor_revision r
+                 left join src s on s.id = r.src_id and s.profile_id = $2
+                 where r.ancestor_id = $1 and r.recorded_at <= $3
+                 order by r.recorded_at desc, r.id desc limit 1",
+            )
+            .bind(ancestor)
+            .bind(member.profile_id)
+            .bind(t)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((revision, value, source, is_correction)) = row else {
+                return Ok(None);
+            };
+            apply_revision(member, revision, value, source, is_correction)?;
+        }
+    }
+    member.shared_sensitive = sensitive;
+    Ok(Some(sensitive))
 }
 
 pub(super) fn apply_revision(
@@ -121,8 +192,8 @@ pub(super) fn apply_revision(
 macro_rules! holds_relative {
     () => {
         "exists (
-            select 1 from family_member hm join profile hp on hp.id = hm.profile_id
-            where hm.ancestor_id = h.ancestor_id and hm.status = 'current'
+            select 1 from family_link_visible hm join profile hp on hp.id = hm.profile_id
+            where hm.ancestor_id = h.ancestor_id
               and (hp.user_id = h.user_id or (h.creator and exists (
                 select 1 from profile_grant hg where hg.profile_id = hp.id and hg.user_id = h.user_id
                 and hg.role in ('owner', 'guardian', 'caregiver') and not hg.break_glass
@@ -150,42 +221,6 @@ pub async fn can_edit(conn: &mut PgConnection, ancestor: Uuid, user: Uuid) -> Re
     .bind(user)
     .fetch_one(conn)
     .await?)
-}
-
-/// `citation` is the source of a correction and the descendant link it was made through.
-async fn write_revision(
-    conn: &mut PgConnection,
-    ancestor: Uuid,
-    user: Option<Uuid>,
-    previous: Option<Uuid>,
-    member: &MemberIn,
-    citation: Option<(&str, Uuid)>,
-    reason: Option<&str>,
-) -> Result<Uuid> {
-    let revision: Uuid = sqlx::query_scalar(
-        "insert into family_ancestor_revision
-            (ancestor_id, previous_id, facts, changed_by, recorded_at, src_id, source_member_id, reason)
-         select $1, $2, $3, $4, greatest(clock_timestamp(), previous.recorded_at + interval '1 microsecond'),
-                $5, $6, $7
-         from (values ($2::uuid)) as parent(id)
-         left join family_ancestor_revision previous on previous.id = parent.id
-         returning id",
-    )
-    .bind(ancestor)
-    .bind(previous)
-    .bind(facts(member)?)
-    .bind(user)
-    .bind(citation.map(|(source, _)| source))
-    .bind(citation.map(|(_, link)| link))
-    .bind(reason)
-    .fetch_one(&mut *conn)
-    .await?;
-    sqlx::query("update family_ancestor set revision_id = $2 where id = $1")
-        .bind(ancestor)
-        .bind(revision)
-        .execute(conn)
-        .await?;
-    Ok(revision)
 }
 
 pub async fn create(
@@ -251,9 +286,16 @@ async fn create_record(
         return Err(Error::Invalid("only a deceased relative can be shared".into()));
     }
     let mut tx = sqlx::Connection::begin(conn).await?;
+    shared::lock_history_of_profile(&mut tx, member.profile_id).await?;
     let household = lock_profile(&mut tx, member.profile_id).await?;
+    let mut restricted = member.restricted || member.fhir.as_ref().is_some_and(super::restricted);
     if let Some((old, _)) = replaces {
         ensure_promotable(&mut tx, old).await?;
+        restricted |= sqlx::query_scalar::<_, bool>("select restricted from family_member where id = $1")
+            .bind(old)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(false);
     }
     let actor = match actor {
         Some(user) => Some(user),
@@ -285,7 +327,26 @@ async fn create_record(
         other => other.clone(),
     };
     let src_id = ensure_src(&mut tx, &src, Some(member.profile_id)).await?;
-    write_revision(&mut tx, id, actor, None, &member, None, None).await?;
+    let mut ops: Vec<(Unit, Op)> = resolve::units_of(&member)
+        .into_iter()
+        .map(|(unit, value)| (unit, Op::Set(value)))
+        .collect();
+    if restricted && ops.is_empty() {
+        ops.push((Unit::Restricted, Op::Set(serde_json::Value::Bool(true))));
+    }
+    shared::author(
+        &mut tx,
+        id,
+        &shared::ChangeSet {
+            actor,
+            src_id: Some(&src_id),
+            reason: Some("created"),
+            sensitive: restricted,
+            ..shared::ChangeSet::default()
+        },
+        &ops,
+    )
+    .await?;
     let src = SrcRef::Id(src_id);
     if let Some((old, reason)) = replaces {
         crate::lifecycle::lock_current(&mut tx, super::TABLE, old).await?;
@@ -303,14 +364,13 @@ async fn create_record(
     .await?;
     if let Some((old, reason)) = replaces {
         // the local row's profile documents stay private to this profile, on its new link
-        super::carry_documents(&mut tx, old, link.id).await?;
-        super::repoint_edges_for_member(&mut tx, member.profile_id, old, link.id, reason).await?;
+        super::carry_relative(&mut tx, member.profile_id, old, link.id, reason).await?;
     }
     tx.commit().await?;
     Ok(link)
 }
 
-pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn, actor: Uuid) -> Result<Uuid> {
+pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn, actor: Uuid) -> Result<Option<Uuid>> {
     let source = SrcRef::New(SrcIn {
         profile_id: Some(current.profile_id),
         ..SrcIn::manual(Some(actor))
@@ -319,10 +379,12 @@ pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn
     member.deceased = true;
     Ok(correct_from(conn, current, &member, actor, &source, "corrected")
         .await?
-        .0)
+        .map(|(change_set, _)| change_set))
 }
 
 /// Record the correction and its source together, keeping the descendant's original link intact.
+/// Returns `None` when the submitted values match the current values (no source or change set is
+/// created, while revision checks and conflict reconciliation still run).
 pub async fn correct_from(
     conn: &mut PgConnection,
     current: &Member,
@@ -330,7 +392,7 @@ pub async fn correct_from(
     actor: Uuid,
     source: &SrcRef,
     reason: &str,
-) -> Result<(Uuid, String)> {
+) -> Result<Option<(Uuid, String)>> {
     let ancestor = current.ancestor_id.ok_or_else(unknown)?;
     if !input.deceased {
         return Err(Error::Invalid("A shared relative must be deceased.".into()));
@@ -342,36 +404,64 @@ pub async fn correct_from(
         ));
     }
     let mut tx = sqlx::Connection::begin(conn).await?;
+    shared::lock_history_of_profile(&mut tx, current.profile_id).await?;
     let household = lock_profile(&mut tx, current.profile_id).await?;
-    let previous = sqlx::query_scalar::<_, Uuid>(
-        "select a.revision_id from family_ancestor a join family_member m on m.ancestor_id = a.id
-         where a.id = $1 and a.household_id = $2 and m.id = $3 and m.status = 'current' for no key update of a",
+    let found: Option<Uuid> = sqlx::query_scalar(
+        "select a.id from family_ancestor a join family_link_visible m on m.ancestor_id = a.id
+         where a.id = $1 and a.household_id = $2 and m.member_id = $3",
     )
     .bind(ancestor)
     .bind(household)
     .bind(current.id)
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(unknown)?;
+    .await?;
+    found.ok_or_else(unknown)?;
+    lock(&mut tx, &[ancestor]).await?;
     if !can_edit(&mut tx, ancestor, actor).await? {
         return Err(unknown());
     }
-    if current.ancestor_revision != Some(previous) {
+    let (now, loaded) = shared::current(&mut tx, &[ancestor])
+        .await?
+        .remove(&ancestor)
+        .ok_or_else(unknown)?;
+    if current.ancestor_revision != Some(now.token()) {
         return Err(Error::Lifecycle(SHARED_RELATIVE_CHANGED.into()));
     }
-    let source = ensure_src(&mut tx, source, Some(current.profile_id)).await?;
-    let revision = write_revision(
-        &mut tx,
-        ancestor,
-        Some(actor),
-        Some(previous),
-        &input,
-        Some((&source, current.id)),
-        Some(reason),
-    )
-    .await?;
+    let restricted = input.restricted || input.fhir.as_ref().is_some_and(super::restricted);
+    let mut ops = shared::diff(&now.facts, &resolve::units_of(&input))?;
+    let already_restricted = loaded
+        .inputs
+        .authored
+        .iter()
+        .any(|c| c.unit == Unit::Restricted && matches!(&c.op, Op::Set(serde_json::Value::Bool(true))));
+    if restricted && !already_restricted {
+        ops.push((Unit::Restricted, Op::Set(serde_json::Value::Bool(true))));
+    }
+    let authored = if ops.is_empty() {
+        None
+    } else {
+        let source = ensure_src(&mut tx, source, Some(current.profile_id)).await?;
+        let change_set = shared::author(
+            &mut tx,
+            ancestor,
+            &shared::ChangeSet {
+                actor: Some(actor),
+                src_id: Some(&source),
+                source_member: Some(current.id),
+                reason: Some(reason),
+                sensitive: restricted,
+                ..shared::ChangeSet::default()
+            },
+            &ops,
+        )
+        .await?;
+        Some((change_set, source))
+    };
+    // a correction can settle a conflict the review queue asks about, or raise one (#328 review
+    // round 15)
+    super::intake::flag_conflicts(&mut tx, household, &[ancestor]).await?;
     tx.commit().await?;
-    Ok((revision, source))
+    Ok(authored)
 }
 
 /// Serialize changes to shared evidence and descendant links after locking any affected profiles.
@@ -420,7 +510,7 @@ pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household:
     let revoked = sqlx::query_as(
         "update family_ancestor_document d set revoked_at = now()
          where d.ancestor_id = any($1) and d.revoked_at is null
-         and not exists (select 1 from family_member m where m.ancestor_id = d.ancestor_id and m.status = 'current')
+         and not exists (select 1 from family_link_visible m where m.ancestor_id = d.ancestor_id)
          returning d.id, encode(d.blob_sha256, 'hex')",
     )
     .bind(ancestors)
@@ -460,10 +550,12 @@ pub async fn link_descendant(
     }
     let ancestor = current.ancestor_id.ok_or_else(unknown)?;
     let mut tx = sqlx::Connection::begin(conn).await?;
+    // the new link takes a history version, and the history head comes before every other lock
+    shared::lock_history_of_profile(&mut tx, target).await?;
     let household = lock_profile(&mut tx, target).await?;
     lock(&mut tx, &[ancestor]).await?;
     let exists: bool = sqlx::query_scalar(
-        "select exists (select 1 from family_member where id = $1 and ancestor_id = $2 and status = 'current')",
+        "select exists (select 1 from family_link_visible where member_id = $1 and ancestor_id = $2)",
     )
     .bind(current.id)
     .bind(ancestor)
@@ -475,25 +567,39 @@ pub async fn link_descendant(
     {
         return Err(unknown());
     }
-    let existing: Option<String> = sqlx::query_scalar(
-        "select relationship from family_member where profile_id = $1 and ancestor_id = $2 and status = 'current'",
+    let existing: Option<(Uuid, String, bool)> = sqlx::query_as(
+        "select m.id, m.relationship,
+                exists (select 1 from family_link_visible v where v.member_id = m.id)
+         from family_member m where m.profile_id = $1 and m.ancestor_id = $2 and m.status = 'current'",
     )
     .bind(target)
     .bind(ancestor)
     .fetch_optional(&mut *tx)
     .await?;
-    match existing.as_deref() {
-        Some(existing) if existing != relationship => {
+    let link = MemberIn::new(target, relationship);
+    match existing {
+        Some((_, existing, _)) if existing != relationship => {
             return Err(Error::Lifecycle(
                 "This descendant already has a different relationship.".into(),
             ));
         }
-        Some(_) => {}
+        Some((_, _, true)) => {}
+        // a file endpoint no file supports any more shows nothing: a person's link makes it a
+        // manual one, which shows whatever the files do (#305 review round 2, finding 5)
+        Some((dormant, _, false)) => {
+            crate::lifecycle::mark_superseded(&mut tx, super::TABLE, dormant, Some("linked")).await?;
+            let manual = add_version(&mut tx, &link, src, "person", Some(dormant), None, Some(ancestor)).await?;
+            // the pedigree edges a person drew to the file endpoint (#305 review round 4) and the
+            // private documents an adoption carried to it (#328 review round 14) follow the
+            // relative, as a promotion's do
+            super::carry_relative(&mut tx, target, dormant, manual.id, "linked").await?;
+        }
         None => {
-            let link = MemberIn::new(target, relationship);
             add_version(&mut tx, &link, src, "person", None, None, Some(ancestor)).await?;
         }
     }
+    // Making a link visible on a profile can expose an existing unresolved conflict there.
+    super::intake::flag_conflicts(&mut tx, household, &[ancestor]).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -506,8 +612,8 @@ async fn visible_in_household(
 ) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "select exists (
-             select 1 from family_ancestor a join family_ancestor_revision r on r.id = a.revision_id
-             where a.id = $1 and a.household_id = $2 and ($3 or r.facts->'sensitivity' = '[]'::jsonb)
+             select 1 from family_ancestor a join family_ancestor_sensitive s on s.ancestor_id = a.id
+             where a.id = $1 and a.household_id = $2 and ($3 or not s.sensitive)
          )",
     )
     .bind(ancestor)
@@ -533,7 +639,7 @@ pub async fn set_editor(
     let user: Option<Uuid> = sqlx::query_scalar(
         "select p.user_id from family_ancestor a join profile p on p.household_id = a.household_id
          join app_user creator on creator.id = a.created_by and creator.disabled_at is null
-         join family_member m on m.profile_id = p.id and m.ancestor_id = a.id and m.status = 'current'
+         join family_link_visible m on m.profile_id = p.id and m.ancestor_id = a.id
          where a.id = $1 and a.created_by = $2 and p.id = $3 and p.user_id is not null",
     )
     .bind(ancestor)
@@ -651,10 +757,11 @@ async fn member_document(
          join family_member m on m.ancestor_id = d.ancestor_id
          join family_ancestor a on a.id = d.ancestor_id
          join profile p on p.id = m.profile_id and p.household_id = a.household_id
-         join family_ancestor_revision r on r.id = a.revision_id
-         where m.id = $1 and p.id = $2 and m.status = 'current'
+         join family_ancestor_sensitive r on r.ancestor_id = a.id
+         join family_link_visible v on v.member_id = m.id
+         where m.id = $1 and p.id = $2
          and d.id = $3 and (d.revoked_at is not null) = $5
-         and ($4 or (not d.sensitivity and r.facts->'sensitivity' = '[]'::jsonb))",
+         and ($4 or (not d.sensitivity and not r.sensitive))",
     )
     .bind(member)
     .bind(profile)
@@ -728,12 +835,12 @@ async fn evidence_scope(
            where d.id = $1 and d.revoked_at is null and ($3 or not d.sensitivity)
            and (($5::uuid is null and d.staged_profile_id = $2 and ($4::uuid is null or d.uploaded_by = $4))
                 or (($4 is null or d.ancestor_id = $5) and exists (
-             select 1 from family_member m
+             select 1 from family_link_visible m
              join family_ancestor a on a.id = m.ancestor_id
              join profile p on p.id = m.profile_id and p.household_id = a.household_id
-             join family_ancestor_revision r on r.id = a.revision_id
-             where m.profile_id = $2 and m.status = 'current' and a.id = d.ancestor_id
-                and ($3 or r.facts->'sensitivity' = '[]'::jsonb)
+             join family_ancestor_sensitive r on r.ancestor_id = a.id
+             where m.profile_id = $2 and a.id = d.ancestor_id
+                and ($3 or not r.sensitive)
            )))
          )",
     )

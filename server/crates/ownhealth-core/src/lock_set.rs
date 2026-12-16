@@ -476,6 +476,10 @@ impl LockSet {
                 held.missing_profiles.insert(id);
                 continue;
             }
+            // Every mode but key share can block a family history move: the head refuses to follow it.
+            if lock.mode != RowMode::KeyShare {
+                crate::access::note_profile_locked(&mut *conn).await?;
+            }
             for &user in &lock.grants {
                 let rank = Rank::Profile(id, Some(user));
                 order.check(&rank, 0)?;

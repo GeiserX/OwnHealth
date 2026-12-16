@@ -654,3 +654,83 @@ async fn apple_health_partition_wait_refunds_an_expired_final_attempt_before_rea
     assert!(last_error.starts_with("PartitionPendingError:"), "{last_error}");
     Ok(())
 }
+
+/// A blob-backed FHIR job takes the household's history head before the profile (#305 review
+/// round 4): while a family write holds the head, the job waits holding nothing, so the writer can
+/// still lock the profile. A job that locked the profile first would deadlock against it.
+#[tokio::test]
+async fn a_blob_fhir_job_takes_the_history_head_before_the_profile() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::family;
+
+    let env = Env::new().await?;
+    let mut tx = env.db.pool.begin().await?;
+    let fam = common::family(&mut tx).await?;
+    tx.commit().await?;
+    let alex = fam.profile("alex");
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"resource": {"resourceType": "Patient", "id": "subject", "name": [{"text": "Synthetic Person"}]}},
+        {"resource": {"resourceType": "FamilyMemberHistory", "id": "r", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Synthetic Relative",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]}}}]});
+    let bytes = serde_json::to_vec(&bundle)?;
+    let sha = env.blobs.put_bytes(BlobOwner::Profile(alex), &bytes)?;
+    let settings = Arc::new(env.db.settings(env.dir.path())?);
+    let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+    let fhir_job = job(json!({
+        "household_id": fam.household_id.to_string(),
+        "profile_id": alex.to_string(),
+        "blob_sha256": sha,
+        "filename": "relatives.json",
+    }));
+
+    let mut holder = env.db.pool.begin().await?;
+    family::shared::lock_history(&mut holder, fam.household_id).await?;
+    let job_task = tokio::spawn(async move { import_fhir_job(ctx, fhir_job).await });
+    wait_for_blocked_lock(&env.db.pool).await?;
+    let free = sqlx::query("select 1 from profile where id = $1 for update nowait")
+        .bind(alex)
+        .execute(&mut *holder)
+        .await;
+    assert!(free.is_ok(), "the waiting job holds the profile: {free:?}");
+    holder.rollback().await?;
+    let res = job_task.await?;
+    assert!(res.is_ok(), "{res:?}");
+    Ok(())
+}
+
+/// The debug-build order check (#305 review round 4): a transaction that locked a profile and then
+/// asks for a household's history head fails at once, so a path that takes them in the wrong order
+/// fails its tests instead of deadlocking in production. Taking the head first passes. A release
+/// build never marks a profile lock, so only a debug build checks the wrong order; the right order
+/// is checked in both.
+#[tokio::test]
+async fn the_history_head_after_a_profile_lock_fails_in_a_debug_build() -> R {
+    use ownhealth_core::family::shared;
+
+    let env = Env::new().await?;
+    let mut tx = env.db.pool.begin().await?;
+    let fam = common::family(&mut tx).await?;
+    tx.commit().await?;
+    let alex = fam.profile("alex");
+
+    #[cfg(debug_assertions)]
+    {
+        let mut wrong = env.db.pool.begin().await?;
+        ownhealth_core::access::lock_profile_for_update(&mut wrong, alex).await?;
+        let got = shared::lock_history(&mut wrong, fam.household_id).await;
+        assert!(
+            got.as_ref().is_err_and(|e| e.to_string().contains("lock order")),
+            "{got:?}"
+        );
+        wrong.rollback().await?;
+    }
+
+    let mut right = env.db.pool.begin().await?;
+    shared::lock_history(&mut right, fam.household_id).await?;
+    ownhealth_core::access::lock_profile_for_update(&mut right, alex).await?;
+    // the head again, as an import that re-takes it does, passes too
+    shared::lock_history(&mut right, fam.household_id).await?;
+    right.rollback().await?;
+    Ok(())
+}

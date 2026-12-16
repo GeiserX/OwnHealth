@@ -177,6 +177,9 @@ pub struct Call<'c> {
     pub tool: String,
     /// The profile household's age of majority (`access::majority`), read once per call.
     pub majority: i32,
+    /// The household's shared family history this call reads at: captured for a current read,
+    /// carried by a v2 cursor to its later pages. None for an explicit `as_of`.
+    pub family_history: Option<ownhealth_core::family::shared::History>,
 }
 
 impl Call<'_> {
@@ -1230,6 +1233,7 @@ async fn run(
         as_of.at = Some(db_now(&mut *conn).await?);
     }
     let secret = rt.settings.secret_key.clone();
+    let mut family_history = None;
     // Every cursor is sealed: its sort key can hold a raw id or date that a pseudonymous or minimal
     // token must never read, so no tool hands out a cursor an agent can decode.
     if let Some(cursor) = args
@@ -1239,6 +1243,8 @@ async fn run(
     {
         let page = v2_contract::decode_page(&secret, &qhash, cursor)?;
         as_of.at = Some(page.cutoff);
+        // later pages read shared relatives at the history the first page captured
+        family_history = page.family_history;
         if v2 {
             as_of.day = page.cutoff.date_naive();
             as_of.label = as_of.day.to_string();
@@ -1247,6 +1253,14 @@ async fn run(
             offset = page.after.get("off").and_then(Value::as_u64).unwrap_or(0) as usize;
             inner = page.after.get("inner").cloned().filter(|v| !v.is_null());
         }
+    }
+
+    if v2
+        && requested_as_of.is_none()
+        && args.get("cursor").is_none()
+        && let Some(household) = principal.household_id
+    {
+        family_history = Some(ownhealth_core::family::shared::capture(&mut *conn, household).await?);
     }
 
     let token_id = principal.token_id.unwrap_or_default();
@@ -1281,6 +1295,7 @@ async fn run(
         limits: lim,
         tool: spec.name.to_string(),
         majority,
+        family_history,
     };
     let answer = if transfer && !spec.read_only {
         let lock = token_lock.as_ref().ok_or_else(v2_contract::scope_missing)?;
@@ -1552,7 +1567,18 @@ async fn finish_envelope(
         Some(a) => a,
         None => db_now(&mut *call.conn).await?,
     };
-    let seal = |after: Value| v2_contract::encode_page(secret, qhash, &v2_contract::Cursor { cutoff: pin, after });
+    // every page carries the family history the first page captured (section 5.3)
+    let seal = |after: Value| {
+        v2_contract::encode_page(
+            secret,
+            qhash,
+            &v2_contract::Cursor {
+                cutoff: pin,
+                after,
+                family_history: call.family_history,
+            },
+        )
+    };
     let profile = match call.perm.as_ref() {
         // a slug is a first name: minimal mode names the profile by its opaque handle on every tool;
         // a legacy tool with a keyset (list_pending_documents) otherwise keeps naming it by slug

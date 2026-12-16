@@ -39,6 +39,7 @@ rustix.workspace = true
 
 [dev-dependencies]
 ownhealth-core = { workspace = true, features = ["testing"] }
+ownhealth-ingest-pdf.workspace = true
 # the calculators read what an import stored (collection time pairing)
 ownhealth-rules.workspace = true
 anyhow.workspace = true

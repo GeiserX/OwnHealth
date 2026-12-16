@@ -1062,9 +1062,12 @@ async fn an_export_does_not_cite_the_link_for_a_correction_from_another_profile(
     family::ancestors::link_descendant(&mut conn, &relative, sam, "GGRFTH", false, actor, &manual(sam)).await?;
     let sam_link = family::list(&mut conn, sam, true).await?.pop().expect("Sam's link");
 
+    facts.sex_at_birth = Some("unknown".into());
     facts.display_name = Some("Corrected Rivera".into());
     let (_, citation) =
-        family::ancestors::correct_from(&mut conn, &relative, &facts, actor, &manual(alex), "corrected").await?;
+        family::ancestors::correct_from(&mut conn, &relative, &facts, actor, &manual(alex), "corrected")
+            .await?
+            .expect("correction authored");
     for (profile, expected) in [
         (alex, json!(format!("urn:ownhealth:src:{citation}"))),
         (sam, Value::Null),

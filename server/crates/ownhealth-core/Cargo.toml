@@ -54,4 +54,6 @@ zip.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+# the family gate scan reads Rust as tokens, with each token's line (tests/family_gate_scan.rs)
+proc-macro2 = { version = "1", features = ["span-locations"] }
 ownhealth-core = { path = ".", features = ["testing"] }

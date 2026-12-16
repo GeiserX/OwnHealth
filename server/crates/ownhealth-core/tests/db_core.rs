@@ -1289,11 +1289,11 @@ async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() 
 
     let db = TestDb::empty().await?;
     let migrations = migrate::embedded()?;
-    // 1520 (cycle_interval) comes early: add_note's sensitivity check below names every sensitive
-    // fact table, and the migration needs nothing from 1381-1393.
+    // Today's note code reads document sensitivity through `oh_document_is_sensitive` (1394, which
+    // needs the family tables of 1381 and 1384), so those apply first.
     let before: Vec<_> = migrations
         .iter()
-        .filter(|m| m.version <= 1380 || m.version == 1520)
+        .filter(|m| m.version <= 1380 || [1381, 1384, 1394].contains(&m.version))
         .cloned()
         .collect();
     migrate::migrate(&db.pool, &before).await?;

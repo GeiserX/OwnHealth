@@ -51,6 +51,10 @@ pub async fn store_doc(
     mime: &str,
 ) -> anyhow::Result<Uuid> {
     let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(fam.profile(slug)), data)?;
+    // An upload locks its profile, and a test then imports the file in the same transaction, where an
+    // import of relatives takes the household's history head: take the head first, as the import's
+    // own entry points do. In the app the upload commits before its import job starts.
+    ownhealth_core::family::shared::lock_history(&mut *conn, fam.household_id).await?;
     let d = create_document(
         conn,
         &NewDocument {

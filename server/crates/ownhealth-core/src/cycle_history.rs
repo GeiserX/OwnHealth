@@ -614,17 +614,21 @@ pub async fn link_source(
 /// the profile has no such record. A writer that relies on a version it read earlier (the CSV
 /// import's plan) calls this before it writes, so a correction cannot slip in between.
 pub async fn lock_record(conn: &mut PgConnection, profile_id: Uuid, record: CycleRecord) -> Result<Option<String>> {
-    let (table, id) = match record {
-        CycleRecord::Entry(id) => ("cycle_entry", id),
-        CycleRecord::Interval(id) => ("cycle_interval", id),
+    let (sql, id) = match record {
+        CycleRecord::Entry(id) => (
+            "select status from cycle_entry where id = $1 and profile_id = $2 for update",
+            id,
+        ),
+        CycleRecord::Interval(id) => (
+            "select status from cycle_interval where id = $1 and profile_id = $2 for update",
+            id,
+        ),
     };
-    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
-        "select status from {table} where id = $1 and profile_id = $2 for update"
-    )))
-    .bind(id)
-    .bind(profile_id)
-    .fetch_optional(conn)
-    .await?)
+    Ok(sqlx::query_scalar(sql)
+        .bind(id)
+        .bind(profile_id)
+        .fetch_optional(conn)
+        .await?)
 }
 
 /// A link of `cycle_source_link` (the alias `l`) that still corroborates: its source is no file, or

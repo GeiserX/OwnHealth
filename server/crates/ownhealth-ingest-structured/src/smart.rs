@@ -1068,6 +1068,12 @@ pub async fn pull_with(
         }
     }
 
+    // SEARCHES asks for no FamilyMemberHistory and the gather refuses one, so an ordinary pull
+    // carries no relative and stays off the household's family history head (#305 review round 4)
+    let relatives = g
+        .entries
+        .iter()
+        .any(|(_, r)| r["resourceType"] == "FamilyMemberHistory");
     let (bytes, repeated) = bundle(&base, std::mem::take(&mut g.entries));
     g.skip("repeated", repeated);
     let filename = format!("{} · {}.json", source.label, now.format("%Y-%m-%d %H.%M UTC"));
@@ -1077,6 +1083,11 @@ pub async fn pull_with(
         .bind(format!("source.pull:{}", source.id))
         .execute(&mut *tx)
         .await?;
+    // the history head before the source and profile locks when the import may publish shared
+    // relatives (#305 review, finding 9)
+    if relatives {
+        ownhealth_core::family::shared::lock_history(&mut tx, source.household_id).await?;
+    }
     // The profile before the source, as profile deletion takes them: the identity check below reads it
     // for writing, and the document filed next holds it.
     ownhealth_core::review_locks::lock_connector_source(
@@ -1091,6 +1102,7 @@ pub async fn pull_with(
         tx.rollback().await?;
         return Err(JobError::permanent(stop));
     }
+    // the row first, through the lock helper (the history head's order check sees it), then its identity
     let current: Option<(String, Option<NaiveDate>)> =
         sqlx::query_as("select display_name, birth_date from profile where id = $1")
             .bind(profile_id)

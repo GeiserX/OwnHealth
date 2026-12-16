@@ -3,6 +3,7 @@
 //! ```text
 //! GET  /api/review                     ?status=open&profile=&kind=&document_id=&limit=100&offset=0
 //! GET  /api/review/{id}
+//! GET  /api/review/{id}/family-preview ?ancestor_id=
 //! POST /api/review/{id}/accept         {"edits": {...} | null}
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
@@ -26,12 +27,13 @@ use chrono::{DateTime, Utc};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::cycle_reach::ReviewBatch;
+use ownhealth_core::family::intake;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
-    SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles, opens_document_in,
-    opens_review_documents, shows_household_items, visible,
+    SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
+    opens_document_in, opens_review_documents, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -50,6 +52,7 @@ pub fn router() -> Router<Runtime> {
         .route("/review", get(list))
         .route("/review/bulk-accept", post(bulk_accept))
         .route("/review/{item_id}", get(get_one))
+        .route("/review/{item_id}/family-preview", get(family_preview))
         .route("/review/{item_id}/accept", post(accept))
         .route("/review/{item_id}/reject", post(reject))
         .route("/review/{item_id}/reopen", post(reopen))
@@ -125,6 +128,14 @@ async fn item_out(
     {
         src.shift_remove("fhir_bundle_key");
     }
+    // a shared-relative item never names a target: the preview lists the ones the reader sees, and
+    // what an approval wrote shows only in that approval's own answer (round 2, finding 2)
+    if let Some(payload) = out.get_mut("payload") {
+        intake::public_payload(&item.kind, payload);
+    }
+    if intake::is_family_kind(&item.kind) {
+        out.insert("result_ids".into(), Value::Null);
+    }
     // v0.2: the documents the proposing token read before the proposal; only on items that have them,
     // so the 0.2.0 item shape is unchanged everywhere else
     if let Some(docs) = full.get("context_documents").filter(|v| !v.is_null()) {
@@ -199,15 +210,27 @@ fn cannot_review(perm: &Permission) -> Fail {
 }
 
 async fn review_permission(conn: &mut PgConnection, principal: &Principal, profile_id: Uuid) -> R<Permission> {
-    let perm = match effective_permission(conn, principal, profile_id).await {
-        Ok(p) => p,
-        Err(Error::AccessDenied { .. }) => return Err(no_item()),
-        Err(e) => return Err(e.into()),
-    };
+    let perm = profile_permission(conn, principal, profile_id).await?;
     if !perm.can("review") {
         return Err(cannot_review(&perm));
     }
     Ok(perm)
+}
+
+/// The caller's permission on `profile_id`, with no role check: an item checks what it shows first,
+/// so a hidden item answers as a missing one whatever the caller's role (#305 review round 2,
+/// finding 8).
+async fn profile_permission(conn: &mut PgConnection, principal: &Principal, profile_id: Uuid) -> R<Permission> {
+    match effective_permission(conn, principal, profile_id).await {
+        Ok(p) => Ok(p),
+        Err(Error::AccessDenied { .. }) => Err(no_item()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `item` shows to `perm`: its own content, then the files behind it.
+async fn shows(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission, allow_detach_receipt: bool) -> R<bool> {
+    Ok(visible(item, perm) && opens_review_documents(conn, item, perm, allow_detach_receipt).await?)
 }
 
 #[derive(Clone, Copy)]
@@ -228,15 +251,27 @@ async fn check(
     let Some(profile_id) = item.profile_id else {
         if item.kind == ownhealth_imaging::import::REVIEW_KIND
             || item.household_id != principal.household_id
-            || !shows_household_items(&accessible_profiles(&mut *conn, principal).await?)
+            || !household_item_shows(
+                &item,
+                shows_household_items(&accessible_profiles(&mut *conn, principal).await?),
+            )
         {
             return Err(no_item());
         }
         return Ok(item);
     };
-    let perm = review_permission(conn, principal, profile_id).await?;
+    // a shared-relative item checks what it shows before the role: a hidden one and a missing one
+    // answer alike (#305 review round 2, finding 8); other kinds keep the role's 403 first
+    let perm = profile_permission(conn, principal, profile_id).await?;
     let allow_detach_receipt = !matches!(access, ReviewAccess::Change);
-    if !visible(&item, &perm) || !opens_review_documents(conn, &item, &perm, allow_detach_receipt).await? {
+    let family = intake::is_family_kind(&item.kind);
+    if family && !perm.can("review") && !shows(conn, &item, &perm, allow_detach_receipt).await? {
+        return Err(no_item());
+    }
+    if !perm.can("review") {
+        return Err(cannot_review(&perm));
+    }
+    if !shows(conn, &item, &perm, allow_detach_receipt).await? {
         return Err(no_item());
     }
     let own = perm.own_only();
@@ -252,6 +287,26 @@ async fn check(
         perm.read_scopes();
     }
     Ok(item)
+}
+
+/// The caller's right to accept `item`, checked before its household history head is locked, for
+/// every kind: a caller without it gets the answer an unknown id gets (or the role's 403 the route
+/// gives anyway) at once, never after a wait behind another writer that would tell the item exists
+/// (#305 review round 3, finding 1). The history lock takes the proof this returns, so no kind
+/// reaches the head unchecked. Every check runs again under the locks. A staged upload's
+/// approval never comes here: it runs on its own connections and writes no family history.
+async fn clear<'a>(conn: &mut PgConnection, principal: &Principal, item: &'a ReviewItem) -> R<review::Cleared<'a>> {
+    if check(conn, principal, Some(item.clone()), ReviewAccess::Accept)
+        .await
+        .is_err()
+    {
+        // the check reads files a writer may hold and change, and `item` is from before it waited:
+        // a writer that committed meanwhile (an approval of the same item) leaves a mix of before
+        // and after, so the answer comes from the item as it is now
+        let now = review::get_item(&mut *conn, item.id).await?;
+        check(conn, principal, now, ReviewAccess::Accept).await?;
+    }
+    Ok(review::Cleared::checked(item))
 }
 
 /// Check access before waiting on any locks, then authorize the version the decision will use.
@@ -359,7 +414,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                 break;
             }
             let show = match i.profile_id {
-                None => shows_household_items(counted.iter().copied()),
+                None => household_item_shows(&i, shows_household_items(counted.iter().copied())),
                 Some(pid) => match by_profile.get(&pid) {
                     Some(p) => visible(&i, p) && opens_document_in(&mut tx, &i, p, &cycle).await?,
                     None => false,
@@ -443,6 +498,36 @@ async fn get_one(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<
     Ok(Json(out))
 }
 
+/// The fields a `family_link` or `family_change` item would change on its shared relative, with the
+/// current and incoming values and the digest an approval sends back, or the values a
+/// `family_conflict` item asks to choose between (#305).
+/// `ancestor_id` previews one of the item's candidates instead of its suggestion.
+async fn family_preview(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(item_id): Path<String>,
+    Query(q): Query<Params>,
+) -> R<Json<Value>> {
+    let item_id = uuid_path("item_id", &item_id)?;
+    let mut e = Errors::new();
+    let chosen = param(&q, "ancestor_id")
+        .filter(|a| !a.is_empty())
+        .and_then(|a| e.uuid("query", "ancestor_id", a));
+    e.done()?;
+    let mut tx = rt.pool.begin().await?;
+    let found = review::get_item(&mut tx, item_id).await?;
+    let item = check(&mut tx, &caller.0, found, ReviewAccess::Change).await?;
+    let user = caller.0.user_id.unwrap_or_default();
+    let preview = match item.kind.as_str() {
+        intake::LINK | intake::CHANGE | intake::ADOPT => intake::preview(&mut tx, &item, user, chosen).await?,
+        intake::CONFLICT => intake::preview_conflict(&mut tx, &item, user).await?,
+        _ => return Err(no_item()),
+    };
+    audit(&mut tx, &caller.0, &item, "read").await?;
+    tx.commit().await?;
+    Ok(Json(preview))
+}
+
 async fn accept(
     State(rt): State<Runtime>,
     caller: Caller,
@@ -498,6 +583,32 @@ async fn accept(
     }
     let mut conn = rt.pool.acquire().await?;
     let mut tx = conn.begin().await?;
+    // the history head before every profile and document lock below (#305 review, finding 9), and
+    // the caller's right to the item before the head, whatever its kind (round 3, finding 1)
+    if let Some(item) = &found {
+        let cleared = clear(&mut tx, principal, item).await?;
+        // a move needs import on the file's profile and on the destination: a caller without it is
+        // refused before waiting on the head; the same checks run again under the locks below, for
+        // a move that commits meanwhile (#305 review round 4)
+        if item.kind == "document_identity"
+            && let Some(d) = item.document_id
+        {
+            let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+                .bind(d)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+            if owner.is_some() {
+                changeable_document(&mut tx, principal, d, "import", "import on this profile").await?;
+            }
+            if let Ok(Some(target)) = ownhealth_ingest_pdf::identity_destination(item, edits.as_ref()) {
+                caller
+                    .require(&mut tx, &target.to_string(), None, Some("import"))
+                    .await?;
+            }
+        }
+        review::lock_family_history(&mut tx, &cleared).await?;
+    }
     let mut found = match found {
         Some(item) if item.kind == "agent_proposal" => {
             // Reject callers without profile access before they wait for a retry's row lock.
@@ -704,10 +815,15 @@ async fn accept(
         ));
         write_audit(&mut tx, &e).await?;
     }
+    let mut out = json!({"id": item_id, "status": "accepted", "result_ids": created});
+    if item.kind == intake::ADOPT {
+        // the parent links the adoption dropped because they would close a cycle (#328 review round
+        // 5), the ones the approver sees as the pedigree shows them (round 15)
+        out[intake::DROPPED_EDGES] =
+            intake::dropped_shown(&mut tx, &item, principal.user_id.unwrap_or_default()).await?;
+    }
     tx.commit().await?;
-    Ok(Json(
-        json!({"id": item_id, "status": "accepted", "result_ids": created}),
-    ))
+    Ok(Json(out))
 }
 
 async fn audit_mcp_change_conflict(conn: &mut PgConnection, principal: &Principal, item: &ReviewItem) -> R<()> {

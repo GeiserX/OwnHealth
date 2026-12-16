@@ -208,6 +208,13 @@ pub fn retract_locked_document_facts<'c>(
                 records.insert(table.to_string(), Value::Array(ids));
             }
         }
+        // The file's publications stop counting: its placement closes (a move closed it first, as
+        // moved). Shared relatives resolve again from their remaining inputs; one whose files now
+        // disagree gets a conflict to review.
+        let fed = ownhealth_core::family::intake::fed_ancestors(&mut *conn, document_id).await?;
+        if ownhealth_core::family::intake::close(&mut *conn, document_id, "retracted").await? {
+            ownhealth_core::family::intake::flag_fed(&mut *conn, &fed).await?;
+        }
         let mut samples = conn.begin().await?;
         let mut gone: Vec<(Uuid, String, i16)> = sqlx::query_as(
             "delete from wearable_sample where document_id = $1 returning profile_id, metric, source_id",
@@ -346,6 +353,7 @@ pub use ownhealth_core::review_locks::imports_family_members;
 
 /// Lock the owner, any export advisory key, and the document before retracting its facts.
 pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
+    // the plan takes the household history head first when the document fed shared relatives
     ownhealth_core::review_locks::lock_document_for_change(conn, document_id, None).await?;
     Ok(())
 }

@@ -743,6 +743,17 @@ pub async fn accept_queued(
     if edits.is_some_and(|edits| edits.as_object().is_none_or(|map| !map.is_empty())) {
         return Err(v2::bad_input().into());
     }
+    // A change may write shared family history, whose head every shared writer locks first, before
+    // the profile and proposal locks below.
+    let hint: Option<Option<Uuid>> =
+        sqlx::query_scalar("select profile_id from review_item where id = $1 and kind = $2")
+            .bind(item_id)
+            .bind(ownhealth_core::review::MCP_CHANGE_KIND)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(Some(profile_id)) = hint {
+        ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
+    }
     let item = lock_mcp_change_profile(conn, item_id)
         .await?
         .ok_or_else(|| ownhealth_core::Error::NotFound("No such proposal.".into()))?;

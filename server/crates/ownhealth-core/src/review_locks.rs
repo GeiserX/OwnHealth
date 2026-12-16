@@ -247,6 +247,13 @@ impl DocumentChange {
             .destination
             .is_some_and(|destination| row.profile_id != Some(destination));
         if moving {
+            // A file that imports family members adds a shared relative's endpoint on the destination,
+            // a write there as on the owner.
+            if let Some(destination) = self.destination
+                && imports_family_members(&row.mime, row.shc)
+            {
+                set.profile(destination, RowMode::NoKeyUpdate);
+            }
             // The move's copies for the destination (the file, its page images and OCR layers, inbox
             // raw files) and the mail-move locks, before any document row.
             crate::documents::add_move_locks(conn, self.id, row.profile_id, self.destination, &mut set).await?;
@@ -368,9 +375,25 @@ async fn lock_document_change(
         destination,
         with_studies,
     };
-    let (mut state, held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
-    state.held = held;
-    Ok(state)
+    // A move or a retraction closes the file's shared-relative placements, which writes its household's
+    // history: the head comes before every lock of the plan. A first family import may add placements
+    // before the plan holds the profile: then the plan starts over with the head first.
+    let mut head = crate::family::intake::lock_for_document_event(&mut *conn, id).await?;
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        let mut attempt = conn.begin().await?;
+        let (mut state, held) = lock_planned(&mut attempt, &mut plan)
+            .await?
+            .ok_or_else(|| plan.exhausted())?;
+        if !head && crate::family::intake::tracked(&mut attempt, id).await? {
+            attempt.rollback().await?;
+            head = crate::family::intake::lock_for_document_event(&mut *conn, id).await?;
+            continue;
+        }
+        attempt.commit().await?;
+        state.held = held;
+        return Ok(state);
+    }
+    Err(plan.exhausted())
 }
 
 /// Lock the owner, write claims for `files` (hex sha256s), and the root document row for a change
