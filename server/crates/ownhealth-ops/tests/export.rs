@@ -1808,12 +1808,13 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
         "CGM-backed cycle provenance leaked into ZIP export: {prov_txt}"
     );
 
-    // Positive control: with cycle_cgm=true, the CGM-backed records and provenance must appear.
+    // Positive control: flip only cycle_cgm=true (keeping wearables=(false, false)) to isolate
+    // cycle_cgm as the switch; the CGM-backed records and provenance must appear.
     let mut out_full = Cursor::new(Vec::new());
     let reach_full = ExportReach {
         cycle: true,
         cycle_cgm: true,
-        wearables: (true, true),
+        wearables: (false, false),
     };
     let _manifest_full = export_profile_for(&mut conn, &blobs, pid, &mut out_full, "zip", reach_full).await?;
     let mut z_full = zip::ZipArchive::new(Cursor::new(out_full.into_inner()))?;

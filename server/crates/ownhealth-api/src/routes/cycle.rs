@@ -690,6 +690,25 @@ async fn ensure_can_reuse_existing_document(
     Ok(())
 }
 
+fn no_write_import_response(
+    plan: &csvi::ImportPlan,
+    resolutions: &HashMap<usize, Resolution>,
+) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "document_id": null,
+            "outcome": csvi::ImportOutcome {
+                unchanged: plan.counts.unchanged,
+                kept: resolutions.values().filter(|r| **r == Resolution::Keep).count(),
+                unresolved: plan.counts.conflict.saturating_sub(resolutions.len()),
+                invalid: plan.counts.invalid,
+                ..Default::default()
+            }
+        })),
+    )
+}
+
 async fn import_commit(
     State(rt): State<Runtime>,
     caller: Caller,
@@ -728,16 +747,7 @@ async fn import_commit(
             let ev = import_audit_event(&caller.0, &perm, &plan);
             write_audit(&mut tx, &ev).await?;
             tx.commit().await?;
-            return Ok((
-                StatusCode::OK,
-                Json(json!({ "document_id": null, "outcome": csvi::ImportOutcome {
-                    unchanged: plan.counts.unchanged,
-                    kept: body.resolutions.values().filter(|r| **r == Resolution::Keep).count(),
-                    unresolved: plan.counts.conflict.saturating_sub(body.resolutions.len()),
-                    invalid: plan.counts.invalid,
-                    ..Default::default()
-                } })),
-            ));
+            return Ok(no_write_import_response(&plan, &body.resolutions));
         }
         let ids = (perm.profile.household_id, perm.profile.id);
         tx.rollback().await?;
@@ -808,16 +818,7 @@ async fn import_commit(
                 hold.release(&mut tx).await?;
             }
             tx.commit().await?;
-            return Ok((
-                StatusCode::OK,
-                Json(json!({ "document_id": null, "outcome": csvi::ImportOutcome {
-                    unchanged: plan.counts.unchanged,
-                    kept: body.resolutions.values().filter(|r| **r == Resolution::Keep).count(),
-                    unresolved: plan.counts.conflict.saturating_sub(body.resolutions.len()),
-                    invalid: plan.counts.invalid,
-                    ..Default::default()
-                } })),
-            ));
+            return Ok(no_write_import_response(&plan, &body.resolutions));
         }
         ensure_can_reuse_existing_document(&mut tx, &caller.0, &perm, &sha).await?;
         if ownhealth_core::blobs::land_staged_held(&mut tx, claim, &hold, &mut staged)
