@@ -8917,7 +8917,7 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
     let (s, out) = post(
         &a,
         "alex",
-        "/profiles/alex/observations",
+        "/profiles/alex/manual-observations",
         json!({
             "name": "Unreadable Display Glucose",
             "value": "125",

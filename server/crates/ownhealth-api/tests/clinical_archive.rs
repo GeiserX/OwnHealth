@@ -1782,7 +1782,7 @@ async fn editing_a_pdf_analyte_clears_both_bounds_and_preserves_the_printed_rang
     let (rename_status, rename_body) = app
         .post(
             "alex",
-            "/profiles/alex/observations",
+            "/profiles/alex/manual-observations",
             Some(json!({
                 "name": "Glucose",
                 "value": "200",
