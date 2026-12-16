@@ -68,15 +68,21 @@ async fn retract_cycle_rows(
     ] {
         // Lock in the importer's order. Read the other sources in a fresh statement after
         // waiting, so two files withdrawn together cannot each count the other as live.
-        let locked: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "select f.id from {table} f where f.status in ('current', 'provisional') \
-             and (f.src_id in (select id from src where document_id = $1) \
-               or f.id in (select l.{column} from cycle_source_link l join src s on s.id = l.src_id \
-                           where s.document_id = $1)) order by f.id for update"
-        )))
-        .bind(doc)
-        .fetch_all(&mut *conn)
-        .await?;
+        let lock_sql = match table {
+            "cycle_entry" => {
+                "select f.id from cycle_entry f where f.status in ('current', 'provisional') \
+                 and (f.src_id in (select id from src where document_id = $1) \
+                   or f.id in (select l.entry_id from cycle_source_link l join src s on s.id = l.src_id \
+                               where s.document_id = $1)) order by f.id for update"
+            }
+            _ => {
+                "select f.id from cycle_interval f where f.status in ('current', 'provisional') \
+                 and (f.src_id in (select id from src where document_id = $1) \
+                   or f.id in (select l.interval_id from cycle_source_link l join src s on s.id = l.src_id \
+                               where s.document_id = $1)) order by f.id for update"
+            }
+        };
+        let locked: Vec<Uuid> = sqlx::query_scalar(lock_sql).bind(doc).fetch_all(&mut *conn).await?;
         if locked.is_empty() {
             continue;
         }

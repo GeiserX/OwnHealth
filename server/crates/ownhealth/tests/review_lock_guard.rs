@@ -164,17 +164,11 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-core/src/private_records.rs",
         "select {cycle_cols} from cycle_entry where id = $1 for update",
     ),
-    // Cycle rows (`cycle_entry`, `cycle_interval`, none of the review order), each taken after the
-    // profile's period lock (`cycle_history::lock_profile_periods`, step 2) and, on a withdrawal, after
-    // the document row its plan locked. `{table}` is one of the two cycle tables; `{column}` its link
-    // column in `cycle_source_link`.
+    // Cycle rows (`cycle_interval`, none of the review order), taken after the profile's period
+    // lock (`cycle_history::lock_profile_periods`, step 2).
     (
         "ownhealth-core/src/cycle_history.rs",
         "select {interval_cols} from cycle_interval where id = $1 and profile_id = $2 for update",
-    ),
-    (
-        "ownhealth-ingest-structured/src/retract.rs",
-        "select f.id from {table} f where f.status in ('current', 'provisional') and (f.src_id in (select id from src where document_id = $1) or f.id in (select l.{column} from cycle_source_link l join src s on s.id = l.src_id where s.document_id = $1)) order by f.id for update",
     ),
 ];
 
