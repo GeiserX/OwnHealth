@@ -758,9 +758,9 @@ pub async fn accept_queued(
     {
         return Err(v2::scope_missing().into());
     }
-    // A period writer takes the profile's period lock in the lock order: after the profile, before the
+    // A cycle writer takes the profile's period lock in the lock order: after the profile, before the
     // documents and the proposal row (`cycle_history::lock_profile_periods`).
-    if domain.kind == super::cycle::INTERVAL {
+    if matches!(domain.kind, super::cycle::INTERVAL | super::cycle::ENTRY) {
         ownhealth_core::cycle_history::lock_profile_periods(&mut *conn, profile_id).await?;
     }
     let locked_documents = super::records::label_documents_for_approval(conn, &proposer_context, &change.draft).await?;

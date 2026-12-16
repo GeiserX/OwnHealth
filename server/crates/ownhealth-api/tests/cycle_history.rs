@@ -4756,13 +4756,30 @@ async fn cr_import_decides_stale_and_no_write_before_staging_csv() -> R {
     let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
 
     // Break the blob store's staging dir so any call to store.stage fails with an I/O error.
+    // Restore via a drop guard so even a failed assertion leaves the TempDir clean.
+    struct RestoreTmpDir(std::path::PathBuf);
+    impl Drop for RestoreTmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::create_dir_all(&self.0);
+        }
+    }
     let tmp_dir = a.rt.settings.blobs_path().join("tmp");
     if tmp_dir.exists() {
         std::fs::remove_dir_all(&tmp_dir)?;
     }
     std::fs::write(&tmp_dir, b"not-a-directory")?;
+    let _restore = RestoreTmpDir(tmp_dir);
 
-    // 1. Stale confirmation must return 409 stale_preview without touching the spool.
+    let audits_before = count(
+        &a,
+        "select count(*) from audit_log where profile_id = $1 and resource_type = 'cycle_import'",
+    )
+    .await?;
+    let docs_before = count(&a, "select count(*) from document where profile_id = $1").await?;
+
+    // 1. Stale confirmation must return 409 stale_preview without touching the spool,
+    // adding no cycle_import audit row and no document row.
     let (s_stale, stale_body) = post(
         &a,
         "/profiles/alex/cycle/import",
@@ -4780,8 +4797,23 @@ async fn cr_import_decides_stale_and_no_write_before_staging_csv() -> R {
         "stale confirmation must not fail on staging I/O: {stale_body}"
     );
     assert_eq!(stale_body["detail"]["code"], "stale_preview", "{stale_body}");
+    assert_eq!(
+        count(
+            &a,
+            "select count(*) from audit_log where profile_id = $1 and resource_type = 'cycle_import'",
+        )
+        .await?,
+        audits_before,
+        "stale confirmation must not add a cycle_import audit row"
+    );
+    assert_eq!(
+        count(&a, "select count(*) from document where profile_id = $1").await?,
+        docs_before,
+        "stale confirmation must not add a document row"
+    );
 
-    // 2. Unchanged / no-write confirmation must return audited 200 OK without touching the spool.
+    // 2. Unchanged / no-write confirmation must return audited 200 OK without touching the spool,
+    // adding +1 cycle_import audit row and no document row.
     let (s_noop, noop_body) = post(
         &a,
         "/profiles/alex/cycle/import",
@@ -4799,10 +4831,20 @@ async fn cr_import_decides_stale_and_no_write_before_staging_csv() -> R {
         "no-write confirmation must return audited 200 without staging: {noop_body}"
     );
     assert!(noop_body["document_id"].is_null(), "{noop_body}");
-
-    // Restore tmp dir so TempDir cleanup is clean.
-    std::fs::remove_file(&tmp_dir)?;
-    std::fs::create_dir_all(&tmp_dir)?;
+    assert_eq!(
+        count(
+            &a,
+            "select count(*) from audit_log where profile_id = $1 and resource_type = 'cycle_import'",
+        )
+        .await?,
+        audits_before + 1,
+        "no-write confirmation must write exactly one cycle_import audit row"
+    );
+    assert_eq!(
+        count(&a, "select count(*) from document where profile_id = $1").await?,
+        docs_before,
+        "no-write confirmation must not add a document row"
+    );
     Ok(())
 }
 
@@ -4908,5 +4950,195 @@ async fn cr_import_refuses_reusing_inaccessible_existing_document() -> R {
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{ok_body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    let (s, e1) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-29", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{e1}");
+    let entry_correct: Uuid = e1["id"].as_str().context("id")?.parse()?;
+
+    let (s, e2) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-30", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{e2}");
+    let entry_retract: Uuid = e2["id"].as_str().context("id")?.parse()?;
+
+    // Seed an active CGM-backed cycle document and source to attach during the simulated import.
+    let (s, done) = import(&a, "date,flow\n2026-08-31,medium\n", json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let cgm_doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let cgm_src = ownhealth_core::provenance::ensure_src(
+        &mut c,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(cgm_doc_id),
+            ..ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")))
+        }),
+        Some(alex),
+    )
+    .await?;
+    drop(c);
+
+    // Caregiver sam can propose and review cycle changes but lacks read:wearables.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &[
+            "read:summary",
+            "read:records",
+            "read:sensitive",
+            "write",
+            "write:propose",
+        ],
+    )
+    .await?;
+    let sam_tok = token(&a, "sam", &["alex"], &["read:wearables"], "full").await?;
+    let list = tool(&a, &sam_tok, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    assert_eq!(tool_error(&list), None, "{list}");
+    let records = list["structuredContent"]["data"]["records"]
+        .as_array()
+        .context("records")?;
+    let version_of = |id: Uuid| -> anyhow::Result<Value> {
+        let id_s = id.to_string();
+        let row = records
+            .iter()
+            .find(|r| r["id"].as_str() == Some(id_s.as_str()))
+            .context("entry in list_cycle_entries")?;
+        Ok(json!({"id": row["id"], "version": row["version"]}))
+    };
+
+    let p_correct = tool(
+        &a,
+        &sam_tok,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": "correct",
+            "target": version_of(entry_correct)?,
+            "reason": "race",
+            "fields": {"date": "2026-08-29", "flow": "heavy"},
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&p_correct), None, "{p_correct}");
+    let prop_correct = p_correct["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("proposal_id")?
+        .to_string();
+
+    let p_retract = tool(
+        &a,
+        &sam_tok,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": "retract",
+            "target": version_of(entry_retract)?,
+            "reason": "race",
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&p_retract), None, "{p_retract}");
+    let prop_retract = p_retract["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("proposal_id")?
+        .to_string();
+
+    let mut c = a.rt.pool.acquire().await?;
+    let sam_cookie = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
+    drop(c);
+
+    let key = format!(
+        "ownhealth:exports:{}:{alex}",
+        ownhealth_core::cycle_history::PERIOD_LOCK_KIND
+    );
+
+    for (entry_id, proposal_id) in [(entry_correct, prop_correct), (entry_retract, prop_retract)] {
+        let mut import_tx = a.rt.pool.begin().await?;
+        ownhealth_core::cycle_history::lock_profile_periods(&mut import_tx, alex).await?;
+        sqlx::query(
+            "insert into cycle_source_link (profile_id, entry_id, src_id, linked_at) \
+             values ($1, $2, $3, clock_timestamp())",
+        )
+        .bind(alex)
+        .bind(entry_id)
+        .bind(&cgm_src)
+        .execute(&mut *import_tx)
+        .await?;
+
+        let rt = a.rt.clone();
+        let cookie = sam_cookie.clone();
+        let req_uri = format!("/review/{proposal_id}/accept");
+        let handle = tokio::spawn(async move {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(&req_uri)
+                .header(header::COOKIE, format!("{COOKIE}={cookie}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))?;
+            let res = ownhealth_api::router().with_state(rt).oneshot(request).await?;
+            anyhow::Ok(res.status())
+        });
+
+        let mut waiting = false;
+        for _ in 0..200 {
+            if handle.is_finished() {
+                break;
+            }
+            waiting = sqlx::query_scalar(
+                "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid \
+                 where l.locktype = 'advisory' and not l.granted and a.datname = current_database() \
+                 and l.objid = (hashtextextended($1, 0) & 4294967295)::oid)",
+            )
+            .bind(&key)
+            .fetch_one(&a.rt.pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        import_tx.commit().await?;
+        let status = handle.await??;
+        assert!(
+            waiting,
+            "MCP accept {proposal_id} did not wait on the import/period lock before checking visibility"
+        );
+        assert!(
+            status.is_client_error(),
+            "MCP accept {proposal_id} must be refused after CGM corroboration commits, got {status}"
+        );
+        let row_status: String = sqlx::query_scalar("select status from cycle_entry where id = $1")
+            .bind(entry_id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        assert_eq!(row_status, "current", "hidden cycle entry {entry_id} was modified");
+    }
     Ok(())
 }
