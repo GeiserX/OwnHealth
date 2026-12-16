@@ -87,6 +87,15 @@ async fn unknown_schema_migration_refuses_start_and_fails_readyz() -> R {
     s.run_migrations = false;
     let rt = Runtime::with_pool(s, db.pool.clone())?;
 
+    let app = build_app(rt.clone());
+    let (status, body, _) = call(&app, get("/readyz")?).await?;
+    let v = json_of(&body);
+    assert_eq!(
+        (status, v["detail"]["code"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("schema_newer")),
+        "{v}"
+    );
+
     let err = match start(&rt).await {
         Ok(bg) => {
             bg.stop().await;
@@ -98,15 +107,6 @@ async fn unknown_schema_migration_refuses_start_and_fails_readyz() -> R {
     assert!(
         msg.contains("999999") && msg.contains("does not know"),
         "unexpected startup error: {msg}"
-    );
-
-    let app = build_app(rt);
-    let (status, body, _) = call(&app, get("/readyz")?).await?;
-    let v = json_of(&body);
-    assert_eq!(
-        (status, v["detail"]["code"].clone()),
-        (StatusCode::SERVICE_UNAVAILABLE, json!("schema_newer")),
-        "{v}"
     );
     Ok(())
 }

@@ -5371,3 +5371,235 @@ async fn cr_mcp_cycle_add_citing_hidden_source_refused_under_lock() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn cr_import_refuses_document_filed_between_preview_and_commit() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-07-20,light\n";
+
+    // Caregiver sam previews before any matching document exists.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:records", "read:sensitive", "write"],
+    )
+    .await?;
+    let (s, preview) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "race.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{preview}");
+    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
+
+    // Between preview and commit, owner files the same bytes under a CGM-gated wearables document.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let hidden_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("late-cgm.csv"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(hidden_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
+    let audits_before = count(&a, "select count(*) from audit_event where profile_id = $1").await?;
+
+    let (s, body) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "race.csv",
+            "fingerprint": fp,
+            "resolutions": {},
+        }),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "import must refuse document filed between preview and commit with 404: {body}"
+    );
+    assert_eq!(
+        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
+        entries_before,
+        "refused import must roll back cycle_entry writes"
+    );
+    assert_eq!(
+        count(&a, "select count(*) from audit_event where profile_id = $1").await?,
+        audits_before,
+        "refused import must roll back audit_event writes"
+    );
+    let doc_type: Option<String> = sqlx::query_scalar("select doc_type from document where id = $1")
+        .bind(hidden_doc.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(doc_type.as_deref(), Some("wearables"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_mcp_cycle_add_refused_when_proposer_loses_source_under_lock() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    let (s, base_row) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-07-02", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{base_row}");
+    let base_entry_id: Uuid = base_row["id"].as_str().context("id")?.parse()?;
+    let base_src = base_row["src"].as_str().context("src")?.to_string();
+
+    let (s, done) = import(&a, "date,flow\n2026-07-04,medium\n", json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let cgm_doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let cgm_src = ownhealth_core::provenance::ensure_src(
+        &mut c,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(cgm_doc_id),
+            ..ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")))
+        }),
+        Some(alex),
+    )
+    .await?;
+    drop(c);
+
+    // Restricted proposer sam lacks read:wearables; full-scope owner alex reviews.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:summary", "read:records", "read:sensitive", "write:propose"],
+    )
+    .await?;
+    let sam_tok = token(&a, "sam", &["alex"], &["read:wearables"], "full").await?;
+
+    let p_add = tool(
+        &a,
+        &sam_tok,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": "add",
+            "reason": "based on prior day",
+            "based_on": [base_src],
+            "fields": {"date": "2026-07-06", "flow": "medium"},
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&p_add), None, "{p_add}");
+    let proposal_id = p_add["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("proposal_id")?
+        .to_string();
+
+    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let alex_cookie = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+    drop(c);
+
+    // Hold lock_profile_periods while adding CGM corroboration to base_entry_id: proposer sam loses
+    // sight of base_src once committed, while reviewer alex still sees it.
+    let key = format!(
+        "ownhealth:exports:{}:{alex}",
+        ownhealth_core::cycle_history::PERIOD_LOCK_KIND
+    );
+    let mut import_tx = a.rt.pool.begin().await?;
+    ownhealth_core::cycle_history::lock_profile_periods(&mut import_tx, alex).await?;
+    sqlx::query(
+        "insert into cycle_source_link (profile_id, entry_id, src_id, linked_at) \
+         values ($1, $2, $3, clock_timestamp())",
+    )
+    .bind(alex)
+    .bind(base_entry_id)
+    .bind(&cgm_src)
+    .execute(&mut *import_tx)
+    .await?;
+
+    let rt = a.rt.clone();
+    let req_uri = format!("/review/{proposal_id}/accept");
+    let handle = tokio::spawn(async move {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(&req_uri)
+            .header(header::COOKIE, format!("{COOKIE}={alex_cookie}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))?;
+        let res = ownhealth_api::router().with_state(rt).oneshot(request).await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        anyhow::Ok((status, body))
+    });
+
+    let mut waiting = false;
+    for _ in 0..200 {
+        if handle.is_finished() {
+            break;
+        }
+        waiting = sqlx::query_scalar(
+            "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid \
+             where l.locktype = 'advisory' and not l.granted and a.datname = current_database() \
+             and l.objid = (hashtextextended($1, 0) & 4294967295)::oid)",
+        )
+        .bind(&key)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    import_tx.commit().await?;
+    let (status, body) = handle.await??;
+    assert!(waiting, "MCP add accept did not wait on lock_profile_periods");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "MCP add must be refused with 409 when proposer loses source visibility under lock: {body}"
+    );
+    assert_eq!(
+        body["detail"]["code"], "unknown",
+        "MCP add must return unknown code when proposer loses source visibility: {body}"
+    );
+    assert_eq!(
+        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
+        entries_before,
+        "refused MCP cycle_entry add must write nothing"
+    );
+    Ok(())
+}

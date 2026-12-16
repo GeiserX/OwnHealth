@@ -178,14 +178,10 @@ async fn migrate_locked(pool: &PgPool, migrations: &[Migration]) -> Result<Vec<i
     .execute(&mut *conn)
     .await?;
     let done = applied_versions(&mut conn).await?;
-    let unknown: Vec<i32> = done
-        .keys()
-        .filter(|v| !migrations.iter().any(|m| m.version == **v))
-        .copied()
-        .collect();
-    if !unknown.is_empty() {
+    let extra = unknown(&mut conn, migrations).await?;
+    if !extra.is_empty() {
         return Err(MigrationError(format!(
-            "database has migrations this code does not know: {unknown:?}; the schema is newer than the code, \
+            "database has migrations this code does not know: {extra:?}; the schema is newer than the code, \
              refusing to start"
         ))
         .into());
