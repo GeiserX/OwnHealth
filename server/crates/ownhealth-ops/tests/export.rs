@@ -87,6 +87,17 @@ fn read(z: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str) -> anyhow::Result<
     Ok(out)
 }
 
+fn read_optional_utf8(z: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str) -> anyhow::Result<String> {
+    let mut f = match z.by_name(name) {
+        Ok(f) => f,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(String::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut out = Vec::new();
+    f.read_to_end(&mut out)?;
+    Ok(String::from_utf8(out)?)
+}
+
 fn ndjson(bytes: &[u8]) -> anyhow::Result<Vec<Value>> {
     Ok(bytes
         .split(|b| *b == b'\n')
@@ -1834,6 +1845,89 @@ async fn cr_zip_export_omits_daily_observations_for_redacted_daily_doc() -> R {
     assert!(
         !obs_txt.contains(&format!("DocumentReference/{daily_doc_id}")),
         "daily observation referenced omitted DocumentReference: {obs_txt}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_zip_export_omits_daily_observations_for_hidden_cycle_source_id() -> R {
+    use anyhow::Context;
+    use ownhealth_core::access::{Principal, lock_own_permission};
+    use ownhealth_core::derived_wearables as dw;
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path().join("blobs"))?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera").await?;
+    let pid = family.profile("alex");
+    let perm = lock_own_permission(
+        &mut tx,
+        &Principal::session(family.user("alex"), family.household_id),
+        pid,
+    )
+    .await?;
+
+    let cycle_entry = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: pid,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 12).context("date")?,
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &SrcRef::New(SrcIn::manual(Some(family.user("alex")))),
+        "person",
+    )
+    .await?;
+
+    // Daily CSV whose source_id is the hidden cycle entry UUID (ordinary filename).
+    let csv = format!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n\
+         2026-08-12,steps,sum,4200,count,{},apple_health,step-sum,1,null,Europe/Madrid,day,0.5,18,false\n",
+        cycle_entry.id
+    );
+    let preview = dw::parse(csv.as_bytes())?;
+    dw::save(&mut tx, &perm, "daily-export.csv", csv.as_bytes(), &preview).await?;
+    tx.commit().await?;
+
+    let mut conn = db.pool.acquire().await?;
+    let mut out = Cursor::new(Vec::new());
+    let reach = ExportReach {
+        cycle: false,
+        cycle_cgm: false,
+        wearables: (true, true),
+    };
+    let manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
+    let counts = manifest["counts"].as_object().context("counts")?;
+    for key in [
+        "ownhealth/wearable_derivation",
+        "Device",
+        "ownhealth/wearable_derived_day",
+        "Observation",
+    ] {
+        assert_eq!(
+            counts.get(key).and_then(Value::as_u64).unwrap_or(0),
+            0,
+            "rejected daily parent must not increment {key} count: {manifest}"
+        );
+    }
+    let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let devices_txt = read_optional_utf8(&mut z, "fhir/Device.ndjson")?;
+    let obs_txt = read_optional_utf8(&mut z, "fhir/Observation.ndjson")?;
+    assert!(
+        !devices_txt.contains(&cycle_entry.id.to_string()),
+        "hidden cycle UUID leaked into Device.ndjson: {devices_txt}"
+    );
+    assert!(
+        !obs_txt.contains("Device/wearable-source-"),
+        "daily Observation emitted referencing omitted Device: {obs_txt}"
     );
     Ok(())
 }

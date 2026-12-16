@@ -1180,6 +1180,7 @@ async fn export_daily<W: Write + Seek>(
     documents: &[Uuid],
 ) -> Result<HashSet<i64>> {
     let mut sources = HashSet::new();
+    let mut rejected_sources = HashSet::new();
     let methods: Vec<Value> = sqlx::query_scalar(
         "select to_jsonb(d.*) || jsonb_build_object('source', s.external_id)
          from wearable_derivation d join wearable_source s on s.id = d.source_id
@@ -1193,17 +1194,26 @@ async fn export_daily<W: Write + Seek>(
         return Ok(sources);
     }
     for method in methods {
-        w.line("ownhealth/wearable_derivation.ndjson", &method)?;
+        if !w.line("ownhealth/wearable_derivation.ndjson", &method)? {
+            continue;
+        }
         bump(counts, "ownhealth/wearable_derivation", 1);
         let source = method["source_id"].as_i64().unwrap_or_default();
         let device = format!("wearable-source-{source}");
-        if sources.insert(source) {
-            w.line(
+        if rejected_sources.contains(&source) {
+            continue;
+        }
+        if !sources.contains(&source) {
+            if !w.line(
                 "fhir/Device.ndjson",
                 &json!({
                     "resourceType": "Device", "id": device, "identifier": [{"value": method["source"]}]
                 }),
-            )?;
+            )? {
+                rejected_sources.insert(source);
+                continue;
+            }
+            sources.insert(source);
             bump(counts, "Device", 1);
         }
         let id: Uuid = serde_json::from_value(method["id"].clone())?;
@@ -1218,7 +1228,9 @@ async fn export_daily<W: Write + Seek>(
         .bind(id)
         .fetch(&mut *conn);
         while let Some(row) = rows.try_next().await? {
-            w.line("ownhealth/wearable_derived_day.ndjson", &row)?;
+            if !w.line("ownhealth/wearable_derived_day.ndjson", &row)? {
+                continue;
+            }
             bump(counts, "ownhealth/wearable_derived_day", 1);
             if row["status"] != "current" {
                 continue;
@@ -1269,16 +1281,22 @@ fn write_daily_fhir<W: Write + Seek>(
         obs["meta"] =
             json!({"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-Confidentiality", "code": "R"}]});
     }
-    w.line("fhir/Observation.ndjson", &obs)?;
+    if !w.line("fhir/Observation.ndjson", &obs)? {
+        return Ok(());
+    }
     bump(counts, "Observation", 1);
-    w.line("fhir/Provenance.ndjson", &json!({
-        "resourceType": "Provenance", "id": id,
-        "target": [{"reference": format!("Observation/{id}")}], "recorded": row["recorded_at"],
-        "activity": {"text": if row["quality"] == "corrected" { "CSV value corrected in review" } else { "Daily CSV import" }},
-        "agent": [{"who": {"display": "OwnHealth"}}],
-        "entity": [{"role": "source", "what": {"reference": document, "display": format!("CSV line {}", row["source_row"])}}]
-    }))?;
-    bump(counts, "Provenance", 1);
+    if w.line(
+        "fhir/Provenance.ndjson",
+        &json!({
+            "resourceType": "Provenance", "id": id,
+            "target": [{"reference": format!("Observation/{id}")}], "recorded": row["recorded_at"],
+            "activity": {"text": if row["quality"] == "corrected" { "CSV value corrected in review" } else { "Daily CSV import" }},
+            "agent": [{"who": {"display": "OwnHealth"}}],
+            "entity": [{"role": "source", "what": {"reference": document, "display": format!("CSV line {}", row["source_row"])}}]
+        }),
+    )? {
+        bump(counts, "Provenance", 1);
+    }
     Ok(())
 }
 
