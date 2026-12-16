@@ -4601,3 +4601,139 @@ async fn cr_mcp_cycle_history_bounds_derived_cycle_citations() -> R {
     assert_eq!(logged[0]["based_on_more"], json!(4), "{logged:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn cr_rest_entry_correct_and_retract_serialize_with_import_corroboration() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    let (s, e1) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-21", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{e1}");
+    let entry_correct: Uuid = e1["id"].as_str().context("id")?.parse()?;
+
+    let (s, e2) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-22", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{e2}");
+    let entry_retract: Uuid = e2["id"].as_str().context("id")?.parse()?;
+
+    // Seed an active CGM-backed cycle document and source to attach during the simulated import.
+    let (s, done) = import(&a, "date,flow\n2026-08-25,medium\n", json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let cgm_doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let cgm_src = ownhealth_core::provenance::ensure_src(
+        &mut c,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(cgm_doc_id),
+            ..ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")))
+        }),
+        Some(alex),
+    )
+    .await?;
+    drop(c);
+
+    // Caregiver sam can write cycle entries but lacks read:wearables.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:records", "read:sensitive", "write"],
+    )
+    .await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let sam_cookie = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
+    drop(c);
+
+    let key = format!(
+        "ownhealth:exports:{}:{alex}",
+        ownhealth_core::cycle_history::PERIOD_LOCK_KIND
+    );
+
+    for (entry_id, uri, payload) in [
+        (
+            entry_correct,
+            format!("/profiles/alex/cycle/{entry_correct}/correct"),
+            json!({"date": "2026-08-21", "flow": "heavy", "reason": "race"}),
+        ),
+        (
+            entry_retract,
+            format!("/profiles/alex/cycle/{entry_retract}/retract"),
+            json!({"reason": "race"}),
+        ),
+    ] {
+        // Hold the import/period lock while adding CGM corroboration inside an open transaction.
+        let mut import_tx = a.rt.pool.begin().await?;
+        ownhealth_core::cycle_history::lock_profile_periods(&mut import_tx, alex).await?;
+        sqlx::query(
+            "insert into cycle_source_link (profile_id, entry_id, src_id, linked_at) \
+             values ($1, $2, $3, clock_timestamp())",
+        )
+        .bind(alex)
+        .bind(entry_id)
+        .bind(&cgm_src)
+        .execute(&mut *import_tx)
+        .await?;
+
+        let rt = a.rt.clone();
+        let cookie = sam_cookie.clone();
+        let req_uri = uri.clone();
+        let handle = tokio::spawn(async move {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(&req_uri)
+                .header(header::COOKIE, format!("{COOKIE}={cookie}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))?;
+            let res = ownhealth_api::router().with_state(rt).oneshot(request).await?;
+            anyhow::Ok(res.status())
+        });
+
+        let mut waiting = false;
+        for _ in 0..200 {
+            if handle.is_finished() {
+                break;
+            }
+            waiting = sqlx::query_scalar(
+                "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid \
+                 where l.locktype = 'advisory' and not l.granted and a.datname = current_database() \
+                 and l.objid = (hashtextextended($1, 0) & 4294967295)::oid)",
+            )
+            .bind(&key)
+            .fetch_one(&a.rt.pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        import_tx.commit().await?;
+        let status = handle.await??;
+        assert!(
+            waiting,
+            "{uri} did not wait on the import/period lock before checking visibility"
+        );
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{uri} must see the committed CGM corroboration and return 404, got {status}"
+        );
+    }
+    Ok(())
+}

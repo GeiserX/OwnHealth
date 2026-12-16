@@ -832,6 +832,7 @@ async fn correct_cycle(
     let entry_id = parse_uuid(&entry_id, "entry_id")?;
     let mut tx = rt.pool.begin().await?;
     let perm = require_writer(&mut tx, &caller, &p).await?;
+    ownhealth_core::cycle_history::lock_profile_periods(&mut tx, perm.profile.id).await?;
     crate::routes::cycle::ensure_visible_cycle_target(&mut tx, &perm, "cycle_entry", entry_id).await?;
     let input = CycleEntryIn {
         profile_id: perm.profile.id,
@@ -876,6 +877,7 @@ async fn retract_cycle(
     let entry_id = parse_uuid(&entry_id, "entry_id")?;
     let mut tx = rt.pool.begin().await?;
     let perm = require_writer(&mut tx, &caller, &p).await?;
+    ownhealth_core::cycle_history::lock_profile_periods(&mut tx, perm.profile.id).await?;
     crate::routes::cycle::ensure_visible_cycle_target(&mut tx, &perm, "cycle_entry", entry_id).await?;
     pr::retract_cycle_entry(&mut tx, &perm, entry_id, &body.reason).await?;
     audit(
