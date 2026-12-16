@@ -692,7 +692,7 @@ async fn ensure_can_reuse_existing_document(
 
 fn no_write_import_response(
     plan: &csvi::ImportPlan,
-    resolutions: &HashMap<usize, Resolution>,
+    resolutions: &BTreeMap<usize, Resolution>,
 ) -> (StatusCode, Json<Value>) {
     (
         StatusCode::OK,
