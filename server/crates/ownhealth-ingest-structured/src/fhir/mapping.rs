@@ -675,14 +675,7 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
                     (None, None) => None,
                 };
             }
-            let text_unit = text.as_deref().and_then(|t| {
-                let tail = t.split_whitespace().last()?;
-                (!tail
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+')))
-                .then(|| normalize::units::to_ucum(Some(tail)))
-                .flatten()
-            });
+            let text_unit = text.as_deref().and_then(range_text_unit);
             let unit = if one_scale { low_unit.or(high_unit) } else { text_unit };
             let normal = rr.get("type").filter(|t| truthy(Some(t))).is_none_or(|t| {
                 list(Some(t), "coding")
@@ -705,6 +698,40 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
             }
         })
         .collect()
+}
+
+/// Extract a trailing unit from a FHIR `referenceRange.text` string when its endpoints conflicted
+/// in scale. Strips trailing parenthetical qualifiers (e.g. `"mg/dL (fasting)"`) and punctuation
+/// (`"mg/dL."`), rejects tokens starting with a digit unless they are a ten-power unit (`10*`,
+/// `10^`, `10e`), and resolves via the shared display unit reader.
+fn range_text_unit(text: &str) -> Option<String> {
+    let mut s = text.trim();
+    // Strip trailing parenthetical qualifiers like "(fasting)" when preceded by text.
+    while s.ends_with(')') {
+        let Some(open) = s.rfind('(') else { break };
+        let before = s[..open].trim_end();
+        if before.is_empty() {
+            break;
+        }
+        s = before;
+    }
+    let tail = s.split_whitespace().last()?;
+    let tail = tail.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'));
+    if tail.is_empty() {
+        return None;
+    }
+    if tail.starts_with('(') && tail.ends_with(')') {
+        return None;
+    }
+    if tail.as_bytes()[0].is_ascii_digit() {
+        let low = tail.to_ascii_lowercase();
+        let is_ten_power = low.starts_with("10*") || low.starts_with("10^") || low.starts_with("10e");
+        if !is_ten_power {
+            return None;
+        }
+    }
+    normalize::units::read_unit(Some(tail), normalize::units::UnitOrigin::Display)
+        .filter(|u| normalize::units::parse_ucum(u).is_ok())
 }
 
 fn interp(src: &Value) -> Option<String> {
@@ -2737,5 +2764,16 @@ mod tests {
                 Some(Mapped::Unmapped(_))
             ));
         }
+    }
+
+    #[test]
+    fn range_text_unit_handles_digits_qualifiers_and_punctuation() {
+        assert_eq!(range_text_unit("70 - 100"), None);
+        assert_eq!(range_text_unit("< 5%"), None);
+        assert_eq!(range_text_unit("Hasta 1/80"), None);
+        assert_eq!(range_text_unit("(100)"), None);
+        assert_eq!(range_text_unit("70 - 100 mg/dL (fasting)").as_deref(), Some("mg/dL"));
+        assert_eq!(range_text_unit("70 - 100 mg/dL.").as_deref(), Some("mg/dL"));
+        assert_eq!(range_text_unit("4.0 - 10.0 10*3/uL").as_deref(), Some("10*3/uL"));
     }
 }

@@ -512,30 +512,49 @@ pub(crate) fn same_ucum_scale(a: &str, b: &str) -> bool {
     a == b || matches!((parse_ucum(a), parse_ucum(b)), (Ok(x), Ok(y)) if x.dims == y.dims && x.factor == y.factor)
 }
 
+/// Where a unit string came from, which decides whether UCUM syntax or display synonyms win
+/// (for example, `m/uL` is valid UCUM metre/microlitre as a FHIR code, but `10*6/uL` as a printed
+/// report unit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitOrigin {
+    /// Printed or typed display text from a report or form: display synonyms first (`to_ucum`),
+    /// falling back to the trimmed text when unreadable.
+    Display,
+    /// A received FHIR UCUM code, reviewer-entered `unit_ucum`, or stored received basis unit:
+    /// valid UCUM syntax first (`parse_ucum`), falling back to `to_ucum` only if it yields valid
+    /// UCUM.
+    UcumCode,
+}
+
+/// Turn a unit string into its canonical unit for `origin`, or `None` when blank/placeholder (or
+/// unreadable as UCUM for [`UnitOrigin::UcumCode`]).
+pub fn read_unit(raw: Option<&str>, origin: UnitOrigin) -> Option<String> {
+    let s = raw?.trim();
+    if is_absent_unit(Some(s)) {
+        return None;
+    }
+    match origin {
+        UnitOrigin::UcumCode => {
+            if parse_ucum(s).is_ok() {
+                Some(s.to_string())
+            } else {
+                to_ucum(Some(s)).filter(|c| parse_ucum(c).is_ok())
+            }
+        }
+        UnitOrigin::Display => Some(to_ucum(Some(s)).unwrap_or_else(|| s.to_string())),
+    }
+}
+
 /// The unit of a value, or of one reference bound, as every scale decision reads it: the UCUM code
-/// its source gave when we can read it (parsed as UCUM directly before trying display aliases so
-/// valid UCUM codes like `m/uL` keep their UCUM meaning), else its display unit read as UCUM, else
-/// the display unit as printed, so two units we cannot read stay two units. None when neither names
-/// a unit. Each endpoint of a range has a unit of its own.
+/// its source gave when we can read it ([`UnitOrigin::UcumCode`]), else its display unit read as
+/// printed ([`UnitOrigin::Display`]), so two units we cannot read stay two units. None when neither
+/// names a unit. Each endpoint of a range has a unit of its own.
 ///
 /// This is the one place a unit is chosen for a scale decision: writers, the review judge, rederive,
 /// the trend view and the rules engine pass their units through it and compare them with
 /// [`same_scale`], and never read a display unit or a stored `unit_ucum` for a scale by themselves.
 pub fn unit_of(ucum: Option<&str>, display: Option<&str>) -> Option<String> {
-    let code = ucum.map(str::trim).filter(|c| !is_absent_unit(Some(c)));
-    if let Some(code) = code {
-        if parse_ucum(code).is_ok() {
-            return Some(code.to_string());
-        }
-        if let Some(mapped) = to_ucum(Some(code)).filter(|c| parse_ucum(c).is_ok()) {
-            return Some(mapped);
-        }
-    }
-    if is_absent_unit(display) {
-        return None;
-    }
-    let display = display?.trim();
-    Some(to_ucum(Some(display)).unwrap_or_else(|| display.to_string()))
+    read_unit(ucum, UnitOrigin::UcumCode).or_else(|| read_unit(display, UnitOrigin::Display))
 }
 
 /// The UCUM code for a unit as printed, or None when we cannot read it.

@@ -6192,14 +6192,50 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             ],
         },
         FixpointCase {
-            // the two endpoints are on two scales: no numeric bound is read, the range text judges
+            // M1: printed "m/uL" is read as display synonym 10*6/uL on both value and range basis
+            label: "printed_m_per_ul_rbc_above_range",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "4.2 - 5.4",
+                value: "6.0",
+                unit: Some("m/uL"),
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: Some(|row| {
+                if row.basis().and_then(|b| b.unit.as_deref()) != Some("10*6/uL") {
+                    return Some(format!("expected 10*6/uL printed basis, got {:?}", row.basis()));
+                }
+                None
+            }),
+            fixes: [
+                Fix {
+                    value: "4.8",
+                    unit: Some("m/uL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "3.5",
+                    unit: Some("m/uL"),
+                    want_flag: Some(Some("L")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // the two endpoints are on two scales: no numeric bound is read, the range text with
+            // its explicit mg/dL unit judges
             label: "fhir_endpoints_on_two_scales",
             sex: "female",
             seed: Seed::Fhir {
                 references: json!([{
                     "low": {"value": 3.9, "unit": "mmol/L"},
                     "high": {"value": 100, "unit": "mg/dL"},
-                    "text": "70 - 100",
+                    "text": "70 - 100 mg/dL",
                 }]),
                 effective: None,
                 value: "120",
@@ -6226,6 +6262,48 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                     value: "50",
                     unit: Some("mg/dL"),
                     want_flag: Some(Some("L")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // M5: two endpoints on incompatible scales whose range text has NO unit against a
+            // mmol/L value: do not fall back to the value unit (mark basis inactive -> no flag)
+            label: "fhir_endpoints_on_two_scales_unitless_text_inactive",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{
+                    "low": {"value": 70, "unit": "mg/dL"},
+                    "high": {"value": 5.6, "unit": "mmol/L"},
+                    "text": "70 - 100",
+                }]),
+                effective: None,
+                value: "5",
+                unit: Some("mmol/L"),
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(None),
+            born: None,
+            check: Some(|row| {
+                if !row.basis().is_some_and(|b| b.inactive) {
+                    return Some(format!("expected inactive basis, got {:?}", row.basis()));
+                }
+                None
+            }),
+            fixes: [
+                Fix {
+                    value: "5.1",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "4.5",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(None),
                     ..FIX
                 },
             ],
@@ -8260,10 +8338,173 @@ async fn inr_and_ph_without_printed_unit_judge_and_survive_rederive() -> R {
 
     let changed = ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?;
     assert_eq!(changed, 0, "rederive must not supersede unitless INR/pH rows");
-    drop(conn);
 
-    // Rules engine evaluates both unitless rows against their stored unitless bounds (no scale mismatch).
+    // M4: export -> import round trip for unitless INR and pH must NOT emit
+    // REF_BASIS_UNITLESS_EXTENSION, so re-imported rows keep judging as H.
+    let exported_rows: Vec<ownhealth_core::observations::Observation> = sqlx::query_as(
+        "select * from observation where profile_id = $1 and superseded_at is null order by printed_name",
+    )
+    .bind(pid)
+    .fetch_all(&mut *conn)
+    .await?;
+    assert_eq!(exported_rows.len(), 2);
+    let mut entries = vec![json!({
+        "resource": {
+            "resourceType": "Patient",
+            "id": "alex-rivera",
+            "name": [{"text": "Alex Rivera"}],
+            "birthDate": "2008-12-07",
+        }
+    })];
+    for row in &exported_rows {
+        let mut r = ownhealth_core::fhir::rederived_observation(row, None)?;
+        r["subject"] = json!({"reference": "Patient/alex-rivera"});
+        r["id"] = json!(format!("rt-{}", row.id));
+        entries.push(json!({"resource": r}));
+    }
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": entries});
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+    let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("profile"))?;
+    let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "inr-ph-rt", "FHIR").await?;
+    tx.commit().await?;
+    // Accept any queued candidate rows from the re-import, then verify both kept H.
+    let open_items: Vec<Uuid> = sqlx::query_scalar(
+        "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
+    )
+    .bind(pid)
+    .fetch_all(&mut *conn)
+    .await?;
+    drop(conn);
+    for item in open_items {
+        let (s, out) = post(&a, "alex", &format!("/review/{item}/accept"), json!({})).await?;
+        assert_eq!(s, StatusCode::OK, "re-import accept: {out}");
+    }
+    let rt_flags: Vec<(String, Option<String>)> = sqlx::query_as(
+        "select printed_name, interpretation from observation where document_id = $1 and superseded_at is null order by printed_name",
+    )
+    .bind(doc)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(rt_flags.len(), 2, "expected 2 re-imported rows: {rt_flags:?}");
+    for (name, flag) in &rt_flags {
+        assert_eq!(flag.as_deref(), Some("H"), "round-trip flag for {name}");
+    }
+
+    // Nit: assert the H flag appears on the dashboard output, not just HTTP 200.
     let (status, dash) = get(&a, "alex", "/profiles/alex/dashboard").await?;
     assert_eq!(status, StatusCode::OK, "{dash}");
+    let serialized = dash.to_string();
+    assert!(
+        serialized.contains("\"H\"") || serialized.contains("\"flag\":\"H\""),
+        "expected H flag in dashboard payload: {serialized}"
+    );
+    Ok(())
+}
+
+/// M3: an unmapped MCP proposal row does NOT pin `keep_identity: true`, so adding a household alias
+/// later + `rederive` maps it; a proposal with an explicit identity keeps its identity on accept.
+#[tokio::test]
+async fn mcp_proposal_keeps_explicit_identity_and_allows_unmapped_rederive() -> R {
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+
+    ownhealth_ingest_structured::register_judge();
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+
+    // Case 1: unmapped proposal row (no explicit input.loinc / input.alias_group) -> rederivable.
+    let unmapped_item = create_item(
+        &mut conn,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(pid),
+            kind: "agent_proposal".into(),
+            payload: json!({
+                "kind": "observations",
+                "payload": {},
+                "rows": [{
+                    "input": {"page": 1},
+                    "lang": "es",
+                    "observation": {
+                        "profile_id": pid,
+                        "printed_name": "Ferritina Sintetica R5",
+                        "printed_value": "45",
+                        "value_num": "45",
+                        "printed_unit": "ng/mL",
+                        "printed_ref_range": "15 - 150",
+                        "alias_group": "ferritina_sintetica_r5",
+                        "derivation_version": "test",
+                        "effective_at": AT18,
+                    }
+                }],
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    // Case 2: proposal row with explicit input.alias_group -> keeps chosen identity.
+    let explicit_item = create_item(
+        &mut conn,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(pid),
+            kind: "agent_proposal".into(),
+            payload: json!({
+                "kind": "observations",
+                "payload": {},
+                "rows": [{
+                    "input": {"page": 1, "alias_group": "ldl_c"},
+                    "lang": "en",
+                    "observation": {
+                        "profile_id": pid,
+                        "printed_name": "Glucose",
+                        "printed_value": "95",
+                        "value_num": "95",
+                        "printed_unit": "mg/dL",
+                        "alias_group": "ldl_c",
+                        "derivation_version": "test",
+                        "effective_at": AT18,
+                    }
+                }],
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+    drop(conn);
+
+    for item in [unmapped_item, explicit_item] {
+        let (s, out) = post(&a, "alex", &format!("/review/{item}/accept"), json!({})).await?;
+        assert_eq!(s, StatusCode::OK, "proposal accept: {out}");
+    }
+
+    // Explicit identity row kept ldl_c and pinned keep_identity.
+    let explicit_row = fixpoint_row(&a, pid, "Glucose").await?;
+    assert_eq!(explicit_row.alias_group, "ldl_c");
+    assert!(explicit_row.basis().is_some_and(|b| b.keep_identity));
+
+    // Unmapped row did NOT pin keep_identity, so adding a household alias + rederive maps it.
+    let unmapped_row = fixpoint_row(&a, pid, "Ferritina Sintetica R5").await?;
+    assert!(!unmapped_row.basis().is_some_and(|b| b.keep_identity));
+    let mut conn = a.rt.pool.acquire().await?;
+    sqlx::query(
+        "insert into analyte_alias (household_id, alias, alias_norm, lang, alias_group, loinc, added_by)
+         values ($1, 'Ferritina Sintetica R5', 'ferritina sintetica r5', null, 'ferritin', '2276-4', 'test')",
+    )
+    .bind(a.family.household_id)
+    .execute(&mut *conn)
+    .await?;
+    let changed = ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?;
+    assert!(changed >= 1, "rederive must map the unmapped proposal row");
+    drop(conn);
+    let mapped_row = fixpoint_row(&a, pid, "Ferritina Sintetica R5").await?;
+    assert_eq!(mapped_row.alias_group, "ferritin");
+    assert_eq!(mapped_row.loinc.as_deref(), Some("2276-4"));
     Ok(())
 }

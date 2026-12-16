@@ -176,6 +176,9 @@ fn bounds_unit<'a>(
 pub struct Rebuilt {
     /// `value[x]`: the value, its comparator and its unit.
     pub value: bool,
+    /// `valueQuantity` unit/code changed (`printed_unit` or `unit_ucum`); when false on a value
+    /// rebuild, an existing non-UCUM `system`/`code` on `valueQuantity` is preserved.
+    pub unit: bool,
     /// `code`: the analyte's LOINC and name.
     pub code: bool,
     /// `category`.
@@ -188,9 +191,12 @@ impl Rebuilt {
     /// The parts an edited column feeds.
     pub fn of_column(&mut self, column: &str) {
         match column {
-            "value_num" | "value_cmp" | "value_code" | "value_text" | "printed_value" | "printed_unit"
-            | "unit_ucum" => {
+            "value_num" | "value_cmp" | "value_code" | "value_text" | "printed_value" => {
                 self.value = true;
+            }
+            "printed_unit" | "unit_ucum" => {
+                self.value = true;
+                self.unit = true;
             }
             "loinc" | "printed_name" => self.code = true,
             "category" => self.category = true,
@@ -439,9 +445,16 @@ impl<'a> Judged<'a> {
                 (age, applies_to)
             },
         );
+        // Write `REF_BASIS_UNITLESS_EXTENSION` only when the value actually carries a real unit
+        // (skip bare UCUM annotation codes like `{INR}` and `[pH]` when `printed_unit` is absent,
+        // so unitless analytes survive an export->import round trip and keep judging).
+        let has_real_unit = self.printed_unit.is_some_and(|u| !u.is_empty())
+            || self
+                .unit_ucum
+                .is_some_and(|u| !u.is_empty() && !(u.starts_with('{') && u.ends_with('}')) && u != "[pH]");
         let unitless_ext = if self.basis.is_some_and(|b| b.unit.is_none())
             && (self.ref_low.is_some() || self.ref_high.is_some())
-            && (self.unit_ucum.is_some_and(|u| !u.is_empty()) || self.printed_unit.is_some_and(|u| !u.is_empty()))
+            && has_real_unit
         {
             json!([{"url": local::REF_BASIS_UNITLESS_EXTENSION, "valueBoolean": true}])
         } else {
@@ -685,9 +698,27 @@ pub fn stored_observation(o: &ObservationIn, status: &str, timing: EffectiveTimi
             && let Some(target) = part_mut(&mut resource, at)
         {
             if rebuilt.value {
+                let preserved_non_ucum = if !rebuilt.unit {
+                    target.get("valueQuantity").and_then(Value::as_object).and_then(|q| {
+                        let sys = q.get("system").and_then(Value::as_str)?;
+                        (sys != UCUM).then(|| (sys.to_string(), q.get("code").cloned()))
+                    })
+                } else {
+                    None
+                };
                 target.retain(|k, _| !k.starts_with("value"));
                 for (k, v) in built.iter().filter(|(k, _)| k.starts_with("value")) {
                     target.insert(k.clone(), v.clone());
+                }
+                if let Some((sys, code)) = preserved_non_ucum
+                    && let Some(q) = target.get_mut("valueQuantity").and_then(Value::as_object_mut)
+                {
+                    q.insert("system".into(), Value::String(sys));
+                    if let Some(code) = code {
+                        q.insert("code".into(), code);
+                    } else {
+                        q.remove("code");
+                    }
                 }
             }
             if rebuilt.code {
@@ -1385,5 +1416,52 @@ mod tests {
         let applied = Judged::of_new(&obs, timing).from_part(ValuePart::Resource).apply(sent);
         assert_eq!(applied["valueQuantity"]["system"], json!("http://example.org/units"));
         assert_eq!(applied["valueQuantity"]["code"], json!("CU"));
+
+        // M4: unitless analytes ({INR}, [pH]) with no printed_unit must NOT emit
+        // REF_BASIS_UNITLESS_EXTENSION, so export->import round-trips keep judging.
+        for code in ["{INR}", "[pH]"] {
+            let mut unitless = obs.clone();
+            unitless.printed_unit = None;
+            unitless.unit_ucum = Some(code.into());
+            let rr = Judged::of_new(&unitless, timing).reference_range();
+            assert!(
+                rr[0].get("extension").is_none(),
+                "{code} must not emit REF_BASIS_UNITLESS_EXTENSION: {rr}"
+            );
+        }
+
+        // 4936134450: value-only edit (Rebuilt.value=true, Rebuilt.unit=false) preserves non-UCUM
+        // valueQuantity system/code; unit edit (Rebuilt.unit=true) replaces them.
+        let sent_obs = json!({
+            "resourceType": "Observation",
+            "status": "final",
+            "effectiveDateTime": "2026-09-14T08:00:00+00:00",
+            "valueQuantity": {
+                "value": 92,
+                "unit": "custom-u",
+                "system": "http://example.org/units",
+                "code": "CU"
+            }
+        });
+        let mut value_only = obs.clone();
+        value_only.value_num = Some(rust_decimal::Decimal::from(99));
+        value_only.printed_value = "99".into();
+        let mut r_val = Rebuilt::default();
+        r_val.of_column("value_num");
+        value_only.fhir = Some(Received::new(sent_obs.clone()).rebuilding(r_val));
+        let stored_val = stored_observation(&value_only, "final", timing, ValuePart::Resource);
+        assert_eq!(stored_val["valueQuantity"]["value"], json!(99.0));
+        assert_eq!(stored_val["valueQuantity"]["system"], json!("http://example.org/units"));
+        assert_eq!(stored_val["valueQuantity"]["code"], json!("CU"));
+
+        let mut unit_edited = value_only.clone();
+        unit_edited.printed_unit = Some("mg/dL".into());
+        unit_edited.unit_ucum = Some("mg/dL".into());
+        let mut r_unit = Rebuilt::default();
+        r_unit.of_column("printed_unit");
+        unit_edited.fhir = Some(Received::new(sent_obs).rebuilding(r_unit));
+        let stored_unit = stored_observation(&unit_edited, "final", timing, ValuePart::Resource);
+        assert_eq!(stored_unit["valueQuantity"]["system"], json!(UCUM));
+        assert_eq!(stored_unit["valueQuantity"]["code"], json!("mg/dL"));
     }
 }

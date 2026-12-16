@@ -277,28 +277,48 @@ async fn normalize_with_previous(
         Some(id) => range_language(&mut *conn, Some(id)).await?,
         None => row.lang,
     };
+    let prev_basis = match previous {
+        Some(old) => Some(stored_basis(&mut *conn, old).await?),
+        None => None,
+    };
+    let identity_changed = previous.is_some_and(|old| {
+        old.printed_name != row.printed_name || row.loinc.is_some_and(|l| old.loinc.as_deref() != Some(l))
+    });
+    let keep_prev_identity = prev_basis.as_ref().is_some_and(|b| b.keep_identity) && !identity_changed;
     // judged as the row will be stored: the value it stores, in the unit saved now, with the range
     // read on the basis it is stored with (see `RangeInput`); a correction that keeps its range
     // keeps its range's basis, while a replacement range is read freshly
-    let basis = match (kept_range, received) {
-        (Some(old), _) => stored_basis(&mut *conn, old).await?,
+    let mut basis = match (kept_range, received) {
+        (Some(_), _) => prev_basis.clone().expect("kept_range implies previous"),
         // received bounds are on the scale of the unit sent with them, else on the value's
         // (unless the exported range carried `REF_BASIS_UNITLESS_EXTENSION`)
         (None, Some(rc)) => {
             let value_unit = crate::units::unit_of(rc.value_ucum.as_deref(), rc.printed_unit.as_deref());
             let bounds = rc.ref_low.is_some() || rc.ref_high.is_some();
-            let unit = if rc.unitless_bounds {
-                None
+            if rc.scale_conflict && rc.bounds_unit.is_none() {
+                let mut b = read_basis(BoundsSource::Received, value_unit.as_deref(), row.lang);
+                b.inactive = true;
+                b
             } else {
-                rc.bounds_unit
-                    .clone()
-                    .filter(|_| bounds || rc.scale_conflict)
-                    .or(value_unit)
-            };
-            read_basis(BoundsSource::Received, unit.as_deref(), row.lang)
+                let unit = if rc.unitless_bounds {
+                    None
+                } else {
+                    rc.bounds_unit
+                        .clone()
+                        .filter(|_| bounds || rc.scale_conflict)
+                        .or(value_unit)
+                };
+                read_basis(BoundsSource::Received, unit.as_deref(), row.lang)
+            }
         }
         (None, None) => read_basis(BoundsSource::Printed, row.printed_unit, range_lang),
     };
+    if identity_changed {
+        basis.keep_identity = false;
+        basis.inactive = false;
+    } else if keep_prev_identity {
+        basis.keep_identity = true;
+    }
     let stored = match (kept_range, received) {
         (Some(old), _) => {
             // Preserve the received value's UCUM code when the display unit was not edited (e.g.
@@ -381,9 +401,12 @@ async fn normalize_with_previous(
             .filter(|s| crate::text::is_meaningful_text(s))
     };
     checks.extend(duplicates(&mut *conn, row, &derived, &pv).await?);
-    let basis = resolved.basis().clone();
+    let mut basis = resolved.basis().clone();
+    if keep_prev_identity {
+        basis.keep_identity = true;
+    }
     let interpretation = stored_flag(derived.interpretation, &basis, row.printed_flag);
-    let observation = ObservationIn {
+    let mut observation = ObservationIn {
         profile_id: row.profile_id,
         category: "laboratory".into(),
         source_kind: "clinical".into(),
@@ -417,6 +440,13 @@ async fn normalize_with_previous(
         sensitivity: Vec::new(),
         fhir: None,
     };
+    if keep_prev_identity && let Some(old) = previous {
+        observation.loinc.clone_from(&old.loinc);
+        observation.alias_group.clone_from(&old.alias_group);
+        observation.method.clone_from(&old.method);
+        let value_unit = crate::units::read_unit(row.printed_unit, crate::units::UnitOrigin::Display);
+        derive_canonical_fields(&mut observation, value_unit)?;
+    }
     Ok(Normalized { observation, checks })
 }
 
@@ -887,13 +917,15 @@ pub fn resource_language(resource: &Value) -> &'static str {
 }
 
 /// The basis of a range read now: its bounds come from `source`, it was printed for `unit` (stored
-/// as its UCUM code when we read one, none for a placeholder), and its text reads in `lang`.
+/// as its canonical unit for `source`, none for a placeholder), and its text reads in `lang`.
 pub fn read_basis(source: BoundsSource, unit: Option<&str>, lang: &str) -> RefBasis {
+    let canonical = match source {
+        BoundsSource::Received => crate::units::unit_of(unit, unit),
+        BoundsSource::Printed | BoundsSource::Typed => crate::units::read_unit(unit, crate::units::UnitOrigin::Display),
+    };
     RefBasis {
         source,
-        // the unit as every scale decision reads it: preserve valid UCUM codes (e.g. `m/uL`)
-        // before applying display synonyms
-        unit: crate::units::unit_of(unit, unit),
+        unit: canonical,
         lang: known_lang(Some(lang)).into(),
         inactive: false,
         keep_identity: false,
@@ -1166,10 +1198,13 @@ pub fn value_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option
         return Some(sent);
     };
     let corrected = match unit_ucum {
-        // each code read alone: a code we cannot read names no unit, so an unreadable code sent
-        // never stands for the display unit beside it
-        Some(_) => unit_of(Some(&sent), None) != unit_of(unit_ucum, None),
-        None => unit_of(Some(&sent), display) != unit_of(None, display),
+        // each code read alone as a UCUM code: a code we cannot read names no unit, so an
+        // unreadable code sent never stands for the display unit beside it
+        Some(_) => {
+            crate::units::read_unit(Some(&sent), crate::units::UnitOrigin::UcumCode)
+                != crate::units::read_unit(unit_ucum, crate::units::UnitOrigin::UcumCode)
+        }
+        None => unit_of(Some(&sent), display) != crate::units::read_unit(display, crate::units::UnitOrigin::Display),
     };
     if corrected {
         unit_ucum.map(str::to_string)
@@ -1616,7 +1651,8 @@ fn kept_sent_unit(
 }
 
 /// The unit the FHIR source originally sent with the row's value (ignoring any reviewer unit
-/// edit), read through `value_ucum` and the sent `valueQuantity`.
+/// edit), read through `value_ucum` and the sent `valueQuantity`. Never falls back to the
+/// reviewer's edited `obs.printed_unit` when the sent value carried no unit.
 fn original_fhir_value_unit(obs: &ObservationIn, part: Option<ValuePart>) -> Option<String> {
     let orig_source = value_ucum(
         ValueSource::committing(obs, part),
@@ -1630,8 +1666,7 @@ fn original_fhir_value_unit(obs: &ObservationIn, part: Option<ValuePart>) -> Opt
             q.get("unit")
                 .and_then(Value::as_str)
                 .or_else(|| q.get("code").and_then(Value::as_str))
-        })
-        .or(obs.printed_unit.as_deref());
+        });
     crate::units::unit_of(orig_source.as_deref(), orig_display)
 }
 
@@ -1658,7 +1693,7 @@ fn sent_bounds_unit(
 
 /// Recompute `unit_ucum`, `unit_canonical`, and `value_canonical` from the row's current
 /// `value_num`, `value_unit`, and `alias_group` without overwriting `loinc` / `alias_group`.
-fn derive_canonical_fields(obs: &mut ObservationIn, value_unit: Option<String>) -> Result<()> {
+pub fn derive_canonical_fields(obs: &mut ObservationIn, value_unit: Option<String>) -> Result<()> {
     let unit_ucum = value_unit
         .as_deref()
         .filter(|u| crate::units::parse_ucum(u).is_ok())
@@ -1697,7 +1732,11 @@ pub fn judge<'c>(
         .bind(obs.document_id)
         .fetch_one(&mut *conn)
         .await?;
-        let doc_lang = known_lang(doc_lang.as_deref());
+        let doc_lang = edited
+            .lang
+            .as_deref()
+            .map(|l| known_lang(Some(l)))
+            .unwrap_or_else(|| known_lang(doc_lang.as_deref()));
         // archive approval opt-in: reconcile an explicit analyte identity edit (`loinc` /
         // `alias_group`) against the LOINC table and keep the reviewer's chosen analyte
         if edited.archive_reexpression
@@ -1713,8 +1752,18 @@ pub fn judge<'c>(
                 obs.loinc = None;
             }
         }
-        let identity_edited =
-            edited.keep_identity || (edited.archive_reexpression && (edited.loinc || edited.alias_group));
+        let stored_keep_identity = obs.ref_basis.as_ref().is_some_and(|b| b.keep_identity);
+        let identity_changed = edited.name || edited.loinc || edited.alias_group;
+        if !edited.archive_reexpression
+            && identity_changed
+            && let Some(b) = obs.ref_basis.as_mut()
+        {
+            b.keep_identity = false;
+            b.inactive = false;
+        }
+        let identity_edited = edited.keep_identity
+            || (edited.archive_reexpression && (edited.loinc || edited.alias_group))
+            || (stored_keep_identity && !identity_changed);
         let analyte_changed = edited.archive_reexpression
             && edited
                 .previous_alias_group
@@ -1724,14 +1773,14 @@ pub fn judge<'c>(
         if edited.unit
             && let Some(code) = &edited.ucum
         {
-            let read = crate::units::to_ucum(Some(code)).filter(|u| crate::units::parse_ucum(u).is_ok());
+            let read = crate::units::read_unit(Some(code), crate::units::UnitOrigin::UcumCode);
             if read.is_none() {
                 return Err(Error::Invalid(format!(
                     "unit_ucum: {code:?} is not a UCUM unit we read"
                 )));
             }
             if !crate::units::same_scale(
-                crate::units::unit_of(None, obs.printed_unit.as_deref()).as_deref(),
+                crate::units::read_unit(obs.printed_unit.as_deref(), crate::units::UnitOrigin::Display).as_deref(),
                 read.as_deref(),
             ) {
                 return Err(Error::Invalid(
@@ -1810,21 +1859,30 @@ pub fn judge<'c>(
             );
             let bounds = picked.low.is_some() || picked.high.is_some();
             // received bounds are on the scale of the unit sent with them, else on the original
-            // FHIR value's unit (never the reviewer's edited unit, and None if marked unitless)
-            let unit = if picked.unitless_bounds {
-                None
+            // FHIR value's unit (never the reviewer's edited unit, and None if marked unitless);
+            // when endpoints conflicted in scale and the retained text names no unit, mark the
+            // basis inactive rather than falling back to the value's unit.
+            let basis = if picked.scale_conflict && picked.unit.is_none() {
+                let mut b = read_basis(BoundsSource::Received, orig_fhir_unit.as_deref(), lang);
+                b.inactive = true;
+                b
             } else {
-                picked
-                    .unit
-                    .clone()
-                    .filter(|_| bounds || picked.scale_conflict)
-                    .or_else(|| orig_fhir_unit.clone())
+                let unit = if picked.unitless_bounds {
+                    None
+                } else {
+                    picked
+                        .unit
+                        .clone()
+                        .filter(|_| bounds || picked.scale_conflict)
+                        .or_else(|| orig_fhir_unit.clone())
+                };
+                read_basis(BoundsSource::Received, unit.as_deref(), lang)
             };
             obs.ref_low = picked.low;
             obs.ref_high = picked.high;
             obs.printed_ref_range = picked.text;
             obs.ref_applies = picked.applies.filter(|a| !a.is_empty()).map(Value::Object);
-            obs.ref_basis = Some(read_basis(BoundsSource::Received, unit.as_deref(), lang));
+            obs.ref_basis = Some(basis);
         }
         let printed_bounds = match &obs.ref_basis {
             Some(b) => b.source == BoundsSource::Printed,
@@ -2483,6 +2541,29 @@ mod tests {
         assert_eq!(
             obs.value_canonical,
             crate::convert(Decimal::new(51, 1), "mmol/L", "mg/dL", "glucose").expect("conv")
+        );
+
+        // M1: printed/typed `m/uL` reads as display synonym `10*6/uL`; received `m/uL` stays UCUM `m/uL`.
+        assert_eq!(
+            read_basis(BoundsSource::Printed, Some("m/uL"), "en").unit.as_deref(),
+            Some("10*6/uL")
+        );
+        assert_eq!(
+            read_basis(BoundsSource::Received, Some("m/uL"), "en").unit.as_deref(),
+            Some("m/uL")
+        );
+
+        // 4898313859: `original_fhir_value_unit` must not fall back to a reviewer-edited
+        // `printed_unit` when the sent FHIR valueQuantity carried no unit/code.
+        let mut unitless_fhir = obs.clone();
+        unitless_fhir.printed_unit = Some("mg/dL".into());
+        unitless_fhir.fhir = Some(Received::new(json!({
+            "resourceType": "Observation",
+            "valueQuantity": {"value": 5.1}
+        })));
+        assert_eq!(
+            original_fhir_value_unit(&unitless_fhir, Some(ValuePart::Resource)),
+            None
         );
     }
 }

@@ -560,6 +560,8 @@ pub struct Edited {
     pub ucum: Option<String>,
     /// The unit the row carried before a unit edit, when it had one.
     pub previous_unit: Option<String>,
+    /// The reviewer changed `printed_name`.
+    pub name: bool,
     /// The reviewer included `loinc` in the edit.
     pub loinc: bool,
     /// The reviewer included `alias_group` in the edit.
@@ -578,9 +580,11 @@ pub struct Edited {
     /// Opt-in archive approval mode: convert printed bounds on a unit scale change, clear printed
     /// bounds on an analyte change, and keep a person-chosen `loinc`/`alias_group` identity.
     pub archive_reexpression: bool,
-    /// Keep the row's already-resolved `loinc` and `alias_group` (used by `accept_proposal` so an
-    /// unedited proposal is not re-resolved in a different document language).
+    /// Keep the row's already-resolved `loinc` and `alias_group` (when explicitly named in a
+    /// proposal or archive approval).
     pub keep_identity: bool,
+    /// Optional language override for analyte/range resolution (e.g. an MCP proposal's language).
+    pub lang: Option<String>,
 }
 
 /// A stored bound a reviewer left beside one they typed.
@@ -718,9 +722,11 @@ impl ObservationEdit {
         let mut mark = |c: &str| {
             columns.insert(c.to_string());
         };
+        let mut name_edited = false;
         if let Some(v) = required("printed_name", &self.printed_name, &obs.printed_name)? {
             obs.printed_name = v;
             mark("printed_name");
+            name_edited = true;
         }
         if let Some(v) = required("printed_value", &self.printed_value, &obs.printed_value)? {
             obs.printed_value = v;
@@ -778,6 +784,7 @@ impl ObservationEdit {
             }
         }
         let mut edited = Edited {
+            name: name_edited,
             loinc: loinc_edited,
             alias_group: alias_group_edited,
             previous_alias_group,
@@ -874,6 +881,14 @@ impl ObservationEdit {
             obs.printed_ref_range = text;
             edited.range = true;
             mark("printed_ref_range");
+            if obs.printed_ref_range.is_none() {
+                if obs.clear_reference_range() {
+                    mark("interpretation");
+                }
+                mark("ref_low");
+                mark("ref_high");
+                mark("ref_applies");
+            }
         }
         if edited.range || edited.bounds {
             // a range read now: the bounds and applicability of the old reading go

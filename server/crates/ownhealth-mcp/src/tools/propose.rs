@@ -1017,6 +1017,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
         };
         stored.push(json!({
             "input": row.dump(),
+            "lang": language.locale,
             "observation": obs_json,
             "checks": checks,
             "grounded": grounded,
@@ -1630,10 +1631,16 @@ pub async fn accept_proposal(
                     continue;
                 }
                 let obs = ObservationIn::from_json(obs_v.clone())?;
-                // judged again as it is stored, keeping the analyte identity the proposal resolved
+                // judged again in the proposal's own language; pin `keep_identity` only when the
+                // proposal explicitly named a LOINC or alias group so unmapped rows still pick up
+                // future table updates on `rederive`
                 let timing = ownhealth_core::observations::EffectiveTiming::unspecified(obs.effective_at);
+                let explicit_identity = row.pointer("/input/loinc").is_some_and(crate::envelope::truthy)
+                    || row.pointer("/input/alias_group").is_some_and(crate::envelope::truthy);
+                let row_lang = row.get("lang").and_then(Value::as_str).map(String::from);
                 let keep = ownhealth_core::observations::Edited {
-                    keep_identity: true,
+                    keep_identity: explicit_identity,
+                    lang: row_lang,
                     ..ownhealth_core::observations::Edited::default()
                 };
                 let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, None, &keep).await?;

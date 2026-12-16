@@ -328,13 +328,32 @@ pub async fn prepare_manual_observation(
             (None, None) => None,
         }
     };
+    let prev_basis = match input.previous {
+        Some(prev) => Some(normalize::stored_basis(&mut *conn, prev).await?),
+        None => None,
+    };
+    let identity_changed = input.previous.is_some_and(|prev| {
+        prev.printed_name != input.name.trim()
+            || input
+                .loinc
+                .filter(|l| !l.is_empty())
+                .is_some_and(|l| Some(l) != prev.loinc.as_deref())
+    });
+    let keep_prev_identity = prev_basis.as_ref().is_some_and(|b| b.keep_identity) && !identity_changed;
     let (basis, resolved, printed_range) = if let Some(text) = typed_range {
-        let basis = normalize::read_basis(normalize::BoundsSource::Typed, unit, &lang);
+        let mut basis = normalize::read_basis(normalize::BoundsSource::Typed, unit, &lang);
+        if keep_prev_identity {
+            basis.keep_identity = true;
+        }
         let typed = normalize::RangeInput::fresh(Some(&text), value_num, None, unit, &basis);
         let resolved = normalize::resolve_stored_range(&typed, &ctx)?;
         (basis, Some(resolved), Some(text))
     } else if let Some(prev) = input.previous {
-        let basis = normalize::stored_basis(&mut *conn, prev).await?;
+        let mut basis = prev_basis.expect("previous implies prev_basis");
+        if identity_changed {
+            basis.keep_identity = false;
+            basis.inactive = false;
+        }
         // judged as the row will be stored: the corrected value, in the unit saved now
         let stored = normalize::RangeInput::replacing(prev, &basis, value_num, unit);
         let resolved = normalize::resolve_stored_range(&stored, &ctx)?;
@@ -423,6 +442,15 @@ pub async fn prepare_manual_observation(
         fhir: None,
     };
     normalize::apply_derived_identity(&mut obs, &derived_identity, input.loinc, is_text_result, input.previous);
+    if keep_prev_identity && let Some(prev) = input.previous {
+        obs.loinc.clone_from(&prev.loinc);
+        obs.alias_group.clone_from(&prev.alias_group);
+        obs.method.clone_from(&prev.method);
+        if !is_text_result {
+            let value_unit = normalize::units::read_unit(unit, normalize::units::UnitOrigin::Display);
+            normalize::derive_canonical_fields(&mut obs, value_unit)?;
+        }
+    }
 
     if let Some(code) = input.value_code {
         obs.value_code = Some(code.into());

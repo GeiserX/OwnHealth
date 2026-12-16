@@ -783,8 +783,6 @@ pub struct Age {
     years: i32,
     months: Option<i32>,
     days: Option<i64>,
-    birth: Option<chrono::NaiveDate>,
-    date: Option<chrono::NaiveDate>,
 }
 
 impl Age {
@@ -804,8 +802,6 @@ impl Age {
             years,
             months: Some(months),
             days: Some((date - birth).num_days()),
-            birth: Some(birth),
-            date: Some(date),
         })
     }
 
@@ -815,8 +811,6 @@ impl Age {
             years,
             months: None,
             days: None,
-            birth: None,
-            date: None,
         }
     }
 
@@ -897,9 +891,8 @@ pub fn exact_decimal(v: &Value) -> Option<Decimal> {
 }
 
 /// True when the age fits every age bound of `a`; false when it does not, or when a bound is given
-/// at a precision the age is not known in. Integer month bounds compare against the exact calendar
-/// month anniversary when `birth` and `date` are known, so a day after the 6-month anniversary
-/// matches `>= 6 mo` and not `<= 6 mo`.
+/// at a precision the age is not known in. Month bounds compare against completed months, matching
+/// the completed-years rule.
 fn age_fits(a: &Map<String, Value>, age: Option<&Age>) -> bool {
     for key in AGE_KEYS {
         let Some(bound) = a.get(key) else { continue };
@@ -908,22 +901,6 @@ fn age_fits(a: &Map<String, Value>, age: Option<&Age>) -> bool {
         let Some(bound) = exact_decimal(bound) else {
             return false;
         };
-        if unit == AgeUnit::Months
-            && bound.is_integer()
-            && let (Some(birth), Some(date)) = (age.birth, age.date)
-            && let Ok(m) = u32::try_from(bound.trunc())
-            && let Some(anniversary) = birth.checked_add_months(chrono::Months::new(m))
-        {
-            let fits = if key.starts_with("age_min") {
-                date >= anniversary
-            } else {
-                date <= anniversary
-            };
-            if !fits {
-                return false;
-            }
-            continue;
-        }
         let Some(here) = age.count(unit) else {
             return false;
         };
@@ -1561,29 +1538,32 @@ mod tests {
     }
 
     #[test]
-    fn month_bounds_use_exact_calendar_anniversary() {
+    fn month_bounds_use_completed_months_and_tie_on_shared_boundary() {
         let birth = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).expect("birth");
-        let band = |key: &str, hi: i64| RefRange {
+        let six_m_15d = Age::on(birth, chrono::NaiveDate::from_ymd_opt(2026, 7, 16).expect("d"));
+        let band = |applies: Value, hi: i64| RefRange {
             low: None,
             high: Some(Decimal::from(hi)),
             text: format!("< {hi}"),
-            applies_to: serde_json::json!({key: 6}),
+            applies_to: applies,
             low_inclusive: true,
             high_inclusive: true,
             text_code: None,
         };
-        let ranges = [band("age_max_months", 50), band("age_min_months", 80)];
-        // Exact 6-month anniversary: both inclusive ranges match -> tie (None).
-        let anniv = Age::on(birth, chrono::NaiveDate::from_ymd_opt(2026, 7, 1).expect("d"));
-        assert_eq!(pick_range_at(&ranges, None, anniv.as_ref()), None);
-        // Day after 6-month anniversary and July 21: only >= 6 mo matches.
-        for day in [2, 21] {
-            let after = Age::on(birth, chrono::NaiveDate::from_ymd_opt(2026, 7, day).expect("d"));
-            assert_eq!(
-                pick_range_at(&ranges, None, after.as_ref()).and_then(|r| r.high),
-                Some(Decimal::from(80)),
-                "2026-07-{day}"
-            );
-        }
+        // Disjoint completed-month bands: 0-6 months vs 7-12 months -> baby aged 6m15d falls in 0-6.
+        let disjoint = [
+            band(serde_json::json!({"age_min_months": 0, "age_max_months": 6}), 50),
+            band(serde_json::json!({"age_min_months": 7, "age_max_months": 12}), 80),
+        ];
+        assert_eq!(
+            pick_range_at(&disjoint, None, six_m_15d.as_ref()).and_then(|r| r.high),
+            Some(Decimal::from(50)),
+        );
+        // Shared inclusive boundary: 1-6 months vs 6-12 months -> both match 6 completed months -> tie (None).
+        let shared = [
+            band(serde_json::json!({"age_min_months": 1, "age_max_months": 6}), 50),
+            band(serde_json::json!({"age_min_months": 6, "age_max_months": 12}), 80),
+        ];
+        assert_eq!(pick_range_at(&shared, None, six_m_15d.as_ref()), None);
     }
 }

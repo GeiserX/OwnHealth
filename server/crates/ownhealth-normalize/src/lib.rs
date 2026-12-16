@@ -45,9 +45,9 @@ pub mod units;
 
 pub use store::{
     AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
-    ValueSource, add_alias, age_at, has_fhir_bounds, judge, known_sex, normalize_correction, normalize_pdf_row,
-    normalize_received_row, normalize_row, range_language, read_basis, rederive, register, register_sent_ranges,
-    report_provider, resolve_stored_range, resource_language, stored_basis, value_ucum,
+    ValueSource, add_alias, age_at, derive_canonical_fields, has_fhir_bounds, judge, known_sex, normalize_correction,
+    normalize_pdf_row, normalize_received_row, normalize_row, range_language, read_basis, rederive, register,
+    register_sent_ranges, report_provider, resolve_stored_range, resource_language, stored_basis, value_ucum,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";

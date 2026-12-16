@@ -1510,7 +1510,7 @@ async fn edit_conflicting_glucose(app: &App, edits: Value) -> R {
 }
 
 #[tokio::test]
-async fn editing_a_pdf_unit_converts_both_bounds_and_preserves_the_printed_range() -> R {
+async fn editing_a_pdf_unit_converts_both_bounds_updates_printed_unit_and_preserves_the_printed_range() -> R {
     use ownhealth_normalize::convert;
     use rust_decimal::Decimal;
     let app = app().await?;
@@ -1541,7 +1541,7 @@ async fn editing_a_pdf_unit_converts_both_bounds_and_preserves_the_printed_range
 }
 
 #[tokio::test]
-async fn editing_a_pdf_unit_to_an_unconvertible_unit_preserves_printed_unit_and_clears_bounds() -> R {
+async fn editing_a_pdf_unit_to_an_unconvertible_unit_updates_printed_unit_and_clears_bounds() -> R {
     let app = app().await?;
     edit_conflicting_glucose(&app, json!({"unit_ucum":"U/L"})).await?;
     let (id, unit, printed_unit, printed, cleared): (Uuid, String, String, String, bool) = sqlx::query_as(
@@ -1635,6 +1635,146 @@ async fn editing_a_pdf_analyte_clears_both_bounds_and_preserves_the_printed_rang
     );
     assert_eq!(after_loinc, None, "rederive must keep the cleared loinc");
     assert_eq!(after_interp, None, "old analyte range must stay inactive on rederive");
+    drop(conn);
+
+    // M2: value correction via HTTP must preserve the reviewer's chosen alias_group, cleared loinc,
+    // and inactive bounds (never re-deriving glucose/2345-7 from printed_name).
+    let (status, body) = app
+        .post(
+            "alex",
+            "/profiles/alex/manual-observations",
+            Some(json!({
+                "name": "Glucosa",
+                "value": "95",
+                "unit": "mg/dL",
+                "effective_at": "2026-09-14T00:00:00Z",
+                "corrects": id,
+                "reason": "typo"
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (http_id, http_alias, http_loinc, http_cleared, http_interp): (
+        Uuid,
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select id, alias_group, loinc, ref_low is null and ref_high is null, interpretation
+         from observation where document_id is not null and superseded_at is null",
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
+    assert_ne!(http_id, id);
+    assert_eq!(http_alias, "ldl_c", "HTTP value fix must keep alias_group=ldl_c");
+    assert_eq!(http_loinc, None, "HTTP value fix must keep cleared loinc");
+    assert!(http_cleared, "HTTP value fix must keep cleared bounds");
+    assert_eq!(http_interp, None, "HTTP value fix must keep inactive range");
+
+    // M2: value correction via MCP must also preserve alias_group, cleared loinc, and inactive bounds.
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+    ownhealth_mcp::register();
+    let pid = app.family.profile("alex");
+    let uid = app.family.user("alex");
+    let token = {
+        let mut c = app.rt.pool.acquire().await?;
+        ownhealth_auth::tokens::create_token(
+            &mut c,
+            &ownhealth_auth::tokens::TokenIn {
+                user_id: uid,
+                label: "Claude Code · test",
+                profile_ids: vec![pid],
+                scopes: ownhealth_core::access::all_scopes().into_iter().collect(),
+                default_profile: None,
+                days: 90,
+                identity_mode: "full",
+                lang: "en",
+                units: "si",
+            },
+        )
+        .await?
+        .plaintext
+    };
+    let call_mcp = |name: &'static str, args: Value| {
+        let rt = app.rt.clone();
+        let token = token.clone();
+        async move {
+            let payload = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": name, "arguments": args,
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            });
+            let req = Request::post("/mcp")
+                .header("host", "127.0.0.1:8080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", name)
+                .body(Body::from(payload.to_string()))?;
+            let res = ownhealth_mcp::router(rt).oneshot(req).await?;
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+            let body: Value = serde_json::from_slice(&bytes)?;
+            anyhow::ensure!(
+                status == StatusCode::OK && body["result"]["isError"] == json!(false),
+                "{name}: {status} {body}"
+            );
+            Ok::<Value, anyhow::Error>(body["result"]["structuredContent"].clone())
+        }
+    };
+    let listed = call_mcp(
+        "list_records",
+        json!({"profile": "alex", "kind": "observation", "id": http_id}),
+    )
+    .await?;
+    let queued = call_mcp(
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "observation",
+            "op": "correct",
+            "target": {"id": http_id, "version": listed["data"]["records"][0]["version"]},
+            "reason": "value typo",
+            "fields": {"value": "96", "unit": "mg/dL"}
+        }),
+    )
+    .await?;
+    let proposal = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+    let (s, out) = app
+        .post("alex", &format!("/review/{proposal}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let (mcp_id, mcp_alias, mcp_loinc, mcp_cleared, mcp_interp): (Uuid, String, Option<String>, bool, Option<String>) =
+        sqlx::query_as(
+            "select id, alias_group, loinc, ref_low is null and ref_high is null, interpretation
+         from observation where document_id is not null and superseded_at is null",
+        )
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_ne!(mcp_id, http_id);
+    assert_eq!(mcp_alias, "ldl_c", "MCP value fix must keep alias_group=ldl_c");
+    assert_eq!(mcp_loinc, None, "MCP value fix must keep cleared loinc");
+    assert!(mcp_cleared, "MCP value fix must keep cleared bounds");
+    assert_eq!(mcp_interp, None, "MCP value fix must keep inactive range");
+    let mut conn = app.rt.pool.acquire().await?;
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?,
+        0,
+        "rederive must be a fixpoint after HTTP and MCP value fixes"
+    );
     Ok(())
 }
 
