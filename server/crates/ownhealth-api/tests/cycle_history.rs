@@ -4805,3 +4805,108 @@ async fn cr_import_decides_stale_and_no_write_before_staging_csv() -> R {
     std::fs::create_dir_all(&tmp_dir)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn cr_import_refuses_reusing_inaccessible_existing_document() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-08-28,medium\n";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+
+    // Owner already filed these exact bytes as a CGM-gated document (and retracted it).
+    let mut tx = a.rt.pool.begin().await?;
+    let existing = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("existing-cgm.csv"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set status = 'retracted', \
+         flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(existing.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // Caregiver sam can write cycle records but lacks read:wearables.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:records", "read:sensitive", "write"],
+    )
+    .await?;
+    let (s, preview) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "probe.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{preview}");
+    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
+
+    let (s, body) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "probe.csv",
+            "fingerprint": fp,
+            "resolutions": {},
+        }),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "cycle import must refuse reusing an inaccessible document with 404: {body}"
+    );
+    assert!(
+        !body.to_string().contains(&existing.id.to_string()),
+        "404 response must not reveal the existing document ID: {body}"
+    );
+
+    // The existing document must stay retracted and keep its original doc_type.
+    let (status, doc_type): (String, Option<String>) =
+        sqlx::query_as("select status, doc_type from document where id = $1")
+            .bind(existing.id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(status, "retracted");
+    assert_eq!(doc_type.as_deref(), Some("wearables"));
+
+    // Positive control: once sam has read:wearables, the same import succeeds.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:records", "read:sensitive", "read:wearables", "write"],
+    )
+    .await?;
+    let (s, ok_body) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "probe.csv",
+            "fingerprint": fp,
+            "resolutions": {},
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{ok_body}");
+    Ok(())
+}
