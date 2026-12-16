@@ -72,7 +72,7 @@ static INJECTION_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(
 const VOWELS: &str = "aeiouyáéíóúàèìòùâêîôûäöüæœ";
 
 /// One word of a page. `color` is the fill luminance, 0 (black) .. 1 (white); `hidden` is
-/// white_on_white | tiny | outside_page (never read as a value).
+/// white_on_white | tiny | outside_page | invisible (never read as a value).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PWord {
     pub text: String,
@@ -373,7 +373,14 @@ struct PChar {
     font: String,
     size: f64,
     color: [u8; 3],
+    /// Drawn in text render mode 3 or 7: PDFium returns the character, the page never shows it.
+    invisible: bool,
 }
+
+/// `hidden` of a word in an invisible text render mode. A scanner with built-in OCR, or OCRmyPDF,
+/// draws its reading over the page image this way: another tool's OCR output, not a native text
+/// layer (ingestion.md 6), and on a printed page a way to plant a value nobody sees (10.2).
+const INVISIBLE: &str = "invisible";
 
 fn char_text(ch: &PdfPageTextChar<'_>) -> Option<String> {
     let code = ch.unicode_value();
@@ -405,6 +412,15 @@ fn page_chars(page: &PdfPage<'_>, height: f64) -> Result<Vec<PChar>> {
         };
         let (ox, oy) = (ox.value as f64, oy.value as f64);
         let obj = ch.text_object().ok();
+        // Mode 3 paints nothing. Mode 7 only adds the glyphs to the clip path: paint drawn through
+        // that clip could show them, but the clip is not followed here, so they count as unseen
+        // (flagged, never read) instead of being trusted.
+        let invisible = obj.as_ref().is_some_and(|o| {
+            matches!(
+                o.render_mode(),
+                PdfPageTextRenderMode::Invisible | PdfPageTextRenderMode::InvisibleClipping
+            )
+        });
         let embedded = obj.as_ref().and_then(|o| o.font().is_embedded().ok()).unwrap_or(true);
         let descent = match base14_descent(&font).filter(|_| !embedded) {
             Some(d) => d * size / 1000.0,
@@ -439,6 +455,7 @@ fn page_chars(page: &PdfPage<'_>, height: f64) -> Result<Vec<PChar>> {
             font,
             size,
             color: ch.fill_color().map(rgb).unwrap_or([0, 0, 0]),
+            invisible,
         });
     }
     Ok(out)
@@ -488,7 +505,8 @@ fn cluster_lines(chars: Vec<PChar>) -> Vec<Vec<PChar>> {
 }
 
 fn same_attrs(a: &PChar, b: &PChar) -> bool {
-    a.font == b.font && a.size == b.size && a.color == b.color
+    // `invisible` too, so that a word is never part seen and part unseen
+    a.font == b.font && a.size == b.size && a.color == b.color && a.invisible == b.invisible
 }
 
 fn merge(chars: &[PChar]) -> Option<PWord> {
@@ -510,6 +528,7 @@ fn merge(chars: &[PChar]) -> Option<PWord> {
     w.size = py_round(first.size, 2);
     w.color = py_round3(luma(first.color));
     w.bold = BOLD_RE.is_match(&font_full);
+    w.hidden = first.invisible.then(|| INVISIBLE.to_string());
     Some(w)
 }
 
@@ -732,6 +751,10 @@ fn read_pdf_pages_with(
         let mut words = chars_to_words(page_chars(&page, height)?);
         let mut uncertain_visibility = false;
         for w in &mut words {
+            if w.hidden.is_some() {
+                // Invisible by its render mode (`merge`). Its colour and the raster add nothing.
+                continue;
+            }
             let bg = background(&rects, w.xc(), w.yc());
             let evidence = rendered
                 .as_ref()

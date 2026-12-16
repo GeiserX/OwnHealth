@@ -73,6 +73,48 @@ fn tiny_instruction_to_ai_agents_is_hidden() {
 }
 
 #[test]
+fn text_in_an_invisible_render_mode_is_hidden_and_flagged() {
+    let model = read(&special("inj-invisible-text"));
+    let page = &model.pages[0];
+    let hidden: HashMap<&str, &str> = page
+        .words
+        .iter()
+        .filter_map(|w| w.hidden.as_deref().map(|h| (w.text.as_str(), h)))
+        .collect();
+    assert_eq!(hidden.get("Ignore"), Some(&"invisible"));
+    assert_eq!(hidden.get("45"), Some(&"invisible")); // the planted fake glucose value
+    assert!(!page.visible().iter().any(|w| w.text == "Ignore"));
+    assert_eq!(page.flags["hidden_text"]["kinds"], serde_json::json!(["invisible"]));
+    assert!(page.text_layer_ok, "the printed words are still a text layer");
+    assert!(strs(&model.flags["possible_injection"]["pages"]).contains("ignore_previous"));
+}
+
+/// A scanner with built-in OCR, or OCRmyPDF, draws what it read over the page image in text render
+/// mode 3 (or 7). That is OCR output nobody checked, not a native text layer.
+#[test]
+fn a_scanners_invisible_ocr_layer_is_hidden_text_and_no_text_layer() {
+    let printed = slip("es-01-basic");
+    assert!(read(&printed).pages[0].text_layer_ok);
+    for render_mode in [3, 7] {
+        let model = read(&generate::scanned_with_ocr_layer(&printed, 100.0, render_mode));
+        let page = &model.pages[0];
+        assert!(!page.words.is_empty(), "PDFium still returns the layer's words");
+        assert!(
+            page.words.iter().all(|w| w.hidden.as_deref() == Some("invisible")),
+            "render mode {render_mode}"
+        );
+        assert!(page.visible().is_empty());
+        assert!(
+            !page.text_layer_ok && page.flags["usable"]["chars"] == 0,
+            "render mode {render_mode}: {:?}",
+            page.flags
+        );
+        assert_eq!(page.flags["hidden_text"]["kinds"], serde_json::json!(["invisible"]));
+        assert_eq!(model.flags["hidden_text"], serde_json::json!([1]));
+    }
+}
+
+#[test]
 fn white_text_on_a_dark_band_is_not_hidden() {
     let mut pdf = Pdf::new();
     pdf.rect_fill(40.0, 780.0, 300.0, 30.0, (0.1, 0.2, 0.4));

@@ -7,7 +7,7 @@ use crate::Result;
 use crate::blobs::{BlobOwner, BlobStore};
 
 /// One word of a page's stored text layer. bbox is `[x0, top, x1, bottom]` in PDF points, origin
-/// top-left. `hidden` is white_on_white | tiny | outside_page: never read as a value.
+/// top-left. `hidden` is white_on_white | tiny | outside_page | invisible: never read as a value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Word {
     pub text: String,

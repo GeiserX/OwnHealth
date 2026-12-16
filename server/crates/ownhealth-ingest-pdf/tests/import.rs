@@ -369,6 +369,7 @@ async fn injection_fixtures_are_flagged_and_hidden_values_never_read() -> R {
     let mut c = e.conn().await?;
     for name in [
         "inj-white-on-white",
+        "inj-invisible-text",
         "inj-hidden-ai-instruction",
         "inj-url-in-table",
         "inj-metadata",
@@ -582,6 +583,68 @@ async fn lab_values_carry_a_provenance_label() -> R {
     for (page, label) in labels {
         assert_eq!(label, Some(format!("LabNorte · 2026-09-14 · p{}", page.unwrap_or(0))));
     }
+    Ok(())
+}
+
+/// A scanner with built-in OCR writes its own reading over the page image as invisible text. That
+/// reading is not a text layer: the scan waits for OCR, or for a person, like any other scan.
+#[tokio::test]
+async fn a_scan_with_a_scanners_ocr_layer_waits_like_any_scan() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    // printed, every row of this slip auto-accepts (`reimport_is_skipped_unless_forced`)
+    let layered = generate::scanned_with_ocr_layer(&slip("es-01-basic").0, 100.0, 3);
+    let doc = e.store_pdf(&mut c, &layered, "scan.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(
+        s.accepted == 0 && obs(&mut c, doc).await?.is_empty(),
+        "{}",
+        s.to_value()
+    );
+    let its = items(&mut c, doc, None).await?;
+    assert_eq!(its.len(), 1, "{its:?}");
+    assert_eq!(
+        (&its[0]["kind"], &its[0]["payload"]["why"], &its[0]["payload"]["pages"]),
+        (&json!("pending_document"), &json!("no_text_layer"), &json!([1]))
+    );
+    let page: (bool, String) =
+        sqlx::query_as("select text_layer_ok, word_layer from document_page where document_id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(page, (false, "none".to_string()));
+    // the layer's words are kept and flagged, like any hidden text
+    let hidden: BTreeSet<Option<String>> = page_words(&mut c, &e.blobs, doc, 1)
+        .await?
+        .into_iter()
+        .map(|w| w.hidden)
+        .collect();
+    assert_eq!(hidden, BTreeSet::from([Some("invisible".to_string())]));
+
+    // with OCR on, the OCR queue
+    let again = e
+        .store_pdf(&mut c, &[layered.as_slice(), b"\n%second copy"].concat(), "again.pdf")
+        .await?;
+    let on = ImportOptions {
+        threshold: DEFAULT_THRESHOLD,
+        ocr: true,
+    };
+    import_pdf_opts(&mut c, &e.blobs, again, false, on).await?;
+    assert!(
+        items(&mut c, again, None).await?.is_empty(),
+        "a scan waits for OCR, not for a person"
+    );
+    let (queue, pages, state): (String, Value, String) = sqlx::query_as(
+        "select j.queue, j.payload->'pages', d.ocr_state from job j join document d on d.id::text = j.payload->>'document_id' \
+         where j.kind = 'ocr.document' and d.id = $1",
+    )
+    .bind(again)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!((queue.as_str(), pages, state.as_str()), ("ocr", json!([1]), "queued"));
     Ok(())
 }
 

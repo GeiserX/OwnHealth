@@ -266,6 +266,24 @@ impl Pdf {
         }
     }
 
+    /// Draw `s` in a text render mode (the `Tr` operand): 3 paints nothing, 7 paints nothing and adds
+    /// the glyphs to the clip path. The mode is graphics state, so `q`/`Q` keeps it to this string.
+    pub fn draw_string_mode(&mut self, font: &str, size: f64, x: f64, y: f64, s: &str, render_mode: u8) {
+        let enc = self.fonts.encode(font, s);
+        self.cur.extend(
+            format!(
+                "q BT /{} {} Tf {render_mode} Tr 1 0 0 1 {} {} Tm ",
+                Fonts::resource(font),
+                num(size),
+                num(x),
+                num(y)
+            )
+            .bytes(),
+        );
+        self.cur.extend(pdf_string(&enc));
+        self.cur.extend(b" Tj ET Q\n");
+    }
+
     pub fn line(&mut self, width: f64, x0: f64, y0: f64, x1: f64, y1: f64) {
         self.cur.extend(
             format!(

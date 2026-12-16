@@ -1,0 +1,1 @@
+- **Scans that carry a scanner's own text layer.** A scanned PDF whose only text is the invisible layer a scanner or OCRmyPDF adds is no longer read as a digital report. Its pages go to OCR, or wait for review when OCR is off, like any other scan. Invisible text on a printed page is marked as hidden text, and no result is read from it.
