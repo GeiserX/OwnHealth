@@ -2371,6 +2371,10 @@ async fn a_legacy_link_import_keeps_its_open_items_when_the_same_bytes_are_pulle
             "the pull opened a second item for what the link holds: {pulled:?}"
         );
     }
+    // each import is its own transaction, as its job is: a pull locks the profile, and an upload's
+    // import takes the history head before the profile (the debug build checks that order)
+    tx.commit().await?;
+    let mut tx = env.tx().await?;
     let mut elsewhere = issued.clone();
     elsewhere["id"] = json!("synthetic-link-elsewhere");
     let (_, repeat) = import_file(&mut tx, &env, &fam, &elsewhere, "elsewhere.json").await?;
@@ -2385,14 +2389,22 @@ async fn a_legacy_link_import_keeps_its_open_items_when_the_same_bytes_are_pulle
 /// Shared relatives, their revisions and the shared links still current, household-wide.
 async fn shared_state(conn: &mut PgConnection) -> anyhow::Result<(i64, i64, i64)> {
     Ok(sqlx::query_as(
-        "select (select count(*) from family_ancestor), (select count(*) from family_ancestor_revision),
+        "select (select count(*) from family_ancestor),
+                (select count(distinct change_set) from family_authored_change),
                 (select count(*) from family_member where ancestor_id is not null and status = 'current')",
     )
     .fetch_one(conn)
     .await?)
 }
 
-/// `relatives` with `died` as the death date, from one issuer, as the file `id`.
+/// [`shared_card_relative`] without its shared tag.
+fn untagged_card_relative(died: &str) -> Value {
+    let mut relative = shared_card_relative(died);
+    relative.as_object_mut().expect("the relative").shift_remove("meta");
+    relative
+}
+
+/// Two untagged relatives with `died` as the death date, from one issuer, as the file `id`.
 async fn relatives_file(
     conn: &mut PgConnection,
     fam: &ownhealth_core::demo::Family,
@@ -2403,17 +2415,19 @@ async fn relatives_file(
         conn,
         fam,
         "urn:synthetic-relatives-issuer",
-        &[&shared_card_relative(died), &legacy_relative(died)],
+        &[&untagged_card_relative(died), &legacy_relative(died)],
     )
     .await?;
     bundle["id"] = json!(id);
     Ok(bundle)
 }
 
-/// Alex already has a grandfather a person shared. FHIR files about a grandfather, one copy tagged
-/// as shared and one not, are the profile's own relatives through every step v1.0.4 knows: the first
-/// import, a replay, a changed copy approved with and without edits, and retraction before and after
-/// approval. None of them writes a shared relative or revision, or withdraws the manual link.
+/// Alex already has a grandfather a person shared. A file whose grandfather carries a shared tag
+/// that names no ancestor of the household adds its own shared relative (#305) and leaves the
+/// person's link alone. FHIR files about a grandfather with no shared tag are the profile's own
+/// relatives through every step v1.0.4 knows: the first import, a replay, a changed copy approved
+/// with and without edits, and retraction before and after approval. None of them writes a shared
+/// relative or an authored change, or withdraws the manual link.
 #[tokio::test]
 async fn fhir_files_keep_their_relatives_local_and_never_touch_a_manual_shared_relative() -> R {
     use ownhealth_core::family::{self, ancestors};
@@ -2433,8 +2447,27 @@ async fn fhir_files_keep_their_relatives_local_and_never_touch_a_manual_shared_r
         ..SrcIn::manual(Some(actor))
     });
     let link = ancestors::create(&mut tx, &grandfather, &manual, "person", Some(actor)).await?;
+    assert_eq!(shared_state(&mut tx).await?, (1, 1, 1));
+    let manual_ancestor = family::get(&mut tx, link.id).await?.and_then(|m| m.ancestor_id);
+    let mut tagged = issued_bundle(
+        &mut tx,
+        &fam,
+        "urn:synthetic-relatives-issuer",
+        &[&shared_card_relative("1951")],
+    )
+    .await?;
+    tagged["id"] = json!("synthetic-tagged-relatives");
+    let (_, summary) = import_file(&mut tx, &env, &fam, &tagged, "tagged.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let own: Vec<Uuid> = family::list(&mut tx, alex, true)
+        .await?
+        .into_iter()
+        .filter_map(|row| row.ancestor_id)
+        .filter(|a| Some(*a) != manual_ancestor)
+        .collect();
+    assert_eq!(own.len(), 1, "the tagged file adds its own shared relative");
     let shared = shared_state(&mut tx).await?;
-    assert_eq!(shared, (1, 1, 1));
+    assert_eq!(shared, (2, 1, 2), "no authored change; the person's link stays");
     let local = async |tx: &mut PgConnection| -> anyhow::Result<Vec<Uuid>> {
         let mut ids: Vec<Uuid> = family::list(tx, alex, true)
             .await?
@@ -2953,7 +2986,7 @@ async fn matching_never_resolves_a_relative_to_a_shared_link() -> R {
         .await?;
     // A shared link keeps its facts in the revision; the row keeps only the received resource.
     sqlx::query(
-        "update family_member set ancestor_id = $1, display_name = null, sex_at_birth = null,
+        "update family_member set ancestor_id = $1, link_kind = 'manual', linked_in = 0, manual_in = 0, display_name = null, sex_at_birth = null,
                 born_year = null, death_age = null, born_date = null, born_precision = null,
                 born_place = null, death_date = null, death_precision = null, death_place = null,
                 notes = null, conditions = '[]', sensitivity = '{}'
@@ -3991,5 +4024,50 @@ async fn timed_fhir_results_on_one_day_stay_two_collections() -> R {
             .all(|h| h["status"] == "refused" && h["reason_code"] == "inputs_not_same_draw"),
         "{homa:?}"
     );
+    Ok(())
+}
+
+/// Our generic restriction names no category, so only a relative may carry it as a known mark. A lab
+/// Observation whose only privacy tag is `restricted` is a tag this version cannot place: it waits for
+/// a person and never lands as an unlabelled lab that a `read:labs` reader without `read:sensitive`
+/// could list (#328 review round 14). The same Observation without the tag lands, as a control.
+#[tokio::test]
+async fn a_lab_carrying_only_the_relative_restriction_is_held_not_stored_unlabelled() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let mut docs = Vec::new();
+    for (restricted, name) in [(true, "restricted.json"), (false, "plain.json")] {
+        let mut bundle = ferritin_bundle("Ferritin", "ng/mL")?;
+        bundle["id"] = json!(format!("vendor-{name}"));
+        bundle["entry"][1]["resource"]["id"] = json!(format!("ferritin-{name}"));
+        if restricted {
+            bundle["entry"][1]["resource"]["meta"] = json!({"tag": [{"system": ownhealth_core::family::SENSITIVITY_TAG, "code": ownhealth_core::family::RESTRICTED}]});
+        }
+        let doc = store_doc(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            bundle.to_string().as_bytes(),
+            name,
+            JSON,
+        )
+        .await?;
+        import_fhir(&mut tx, &env.blobs, doc).await?;
+        docs.push(doc);
+    }
+    let landed: Vec<Option<Uuid>> = obs(&mut tx, p)
+        .await?
+        .into_iter()
+        .filter(|o| o.loinc.as_deref() == Some("2276-4"))
+        .map(|o| o.document_id)
+        .collect();
+    assert_eq!(landed, vec![Some(docs[1])], "only the untagged lab lands");
+    let held = items(&mut tx, docs[0], Some("fhir_unmapped")).await?;
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0].payload["resource_type"], "Observation", "{held:?}");
+    assert!(items(&mut tx, docs[1], Some("fhir_unmapped")).await?.is_empty());
     Ok(())
 }

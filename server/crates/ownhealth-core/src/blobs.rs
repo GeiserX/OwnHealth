@@ -1904,13 +1904,17 @@ impl BlobStore {
     /// is not (the binary refuses to start without it, see `Settings::require_secrets_key`).
     pub fn for_settings(settings: &crate::config::Settings) -> Result<BlobStore, BlobError> {
         Ok(match settings.secrets_key {
-            Some(_) => BlobStore::with_keys(
-                settings.blobs_path(),
-                Arc::new(
-                    Keyring::new(Kek::from_settings(settings)?, settings.sqlx_url())
-                        .with_keyring_file(crate::keyfile::path(settings)),
-                ),
-            )?,
+            Some(_) => {
+                let kek = Kek::from_settings(settings)?;
+                let store = BlobStore::with_keys(
+                    settings.blobs_path(),
+                    Arc::new(Keyring::new(kek, settings.sqlx_url()).with_keyring_file(crate::keyfile::path(settings))),
+                )?;
+                if let Some(kek) = store.kek() {
+                    crate::family::intake::install_version_secret(kek);
+                }
+                store
+            }
             None => BlobStore::new(settings.blobs_path())?,
         })
     }

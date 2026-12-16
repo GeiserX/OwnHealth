@@ -1352,10 +1352,13 @@ fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
 }
 
 /// Confirm or change a document's profile. Open items of the old reading are dismissed, values
-/// already committed from it are retracted, and the import runs again for the new profile.
+/// already committed from it are retracted, and the import runs again for the new profile (except
+/// for a family-only SMART Health Card whose shared family observations are rerouted directly).
 /// Everything the old reading brought in (observations, records, wearable samples) is withdrawn.
-/// Returns the new import job id (None when the profile did not change). A refusal (another
-/// household, the file already on that profile, a genome-facts file) is `Error::Review` (409).
+/// Returns the new import job id (None when the profile did not change, or when a family-only SMART
+/// Health Card moved with no re-import). A refusal (another household, the file already on that
+/// profile, a genome-facts file, a document that added local relatives, or a SMART Health Card that
+/// added records or has non-family items waiting for review) is `Error::Review` (409).
 /// The files move to the new profile's key in the same transaction, from the owner the locked row
 /// holds, and the removal of the old copies is queued with it
 /// (`ownhealth_core::documents::rekey_document`): every move path re-keys, and the re-import opens them.
@@ -1445,18 +1448,27 @@ pub async fn assign_locked_document(
             "this file holds a daily wearable series, so it cannot move to another profile".into(),
         ));
     }
-    let cgm: bool = sqlx::query_scalar("select flags ? 'cgm_csv' from document where id = $1")
-        .bind(document_id)
-        .fetch_one(&mut *conn)
-        .await?;
+    let (cgm, is_shc, shc_only): (bool, bool, bool) = sqlx::query_as(
+        "select flags ? 'cgm_csv', \
+         (flags ? 'shc' or mime = $2 or exists (select 1 from document_source where document_id = $1 and channel = $3)), \
+         coalesce((select bool_and(channel = $3) from document_source where document_id = $1), false) \
+         from document where id = $1",
+    )
+    .bind(document_id)
+    .bind(ownhealth_ingest_structured::shc::MIME)
+    .bind(ownhealth_ingest_structured::shc::CHANNEL)
+    .fetch_one(&mut *conn)
+    .await?;
     let kind = reimport_kind(&doc.mime, cgm);
     // No job replays a card's bundle on the new profile (it re-runs as a PDF). Whatever the card
     // gave the family history would be retracted or dismissed with nothing to bring it back: the
     // relatives it added and a family candidate still open for review.
     if kind == "import.pdf" {
+        // Relatives the card shared move with it (their observations route again on the new
+        // profile, below); its own local relatives would be lost, as in v1.0.4.
         let relatives: bool = sqlx::query_scalar(
             "select exists (select 1 from family_member fm join src s on s.id = fm.src_id \
-             where s.document_id = $1 and fm.status in ('current', 'provisional')) \
+             where s.document_id = $1 and fm.ancestor_id is null and fm.status in ('current', 'provisional')) \
              or exists (select 1 from review_item where document_id = $1 and status = 'open' \
                         and payload->>'projection' = 'family_member' and id is distinct from $2)",
         )
@@ -1469,7 +1481,66 @@ pub async fn assign_locked_document(
                 "this document added relatives to the family history, so it cannot move to another profile".into(),
             ));
         }
+        if is_shc {
+            // `import.pdf` does not replay a SMART Health Card's signed bundles, so moving one
+            // would permanently retract any non-family clinical records and dismiss any non-family
+            // open review items it supplied. Allow the move only when the card's sole contribution
+            // is shared family data that `reroute_document_with` transfers below.
+            let mut has_clinical = false;
+            for table in ownhealth_core::lifecycle::LIFECYCLE_TABLES {
+                if table == ownhealth_core::family::TABLE {
+                    continue;
+                }
+                let direct = if table == "observation" {
+                    " or f.document_id = $1"
+                } else {
+                    ""
+                };
+                let sql = format!(
+                    "select exists (select 1 from {table} f left join src s on s.id = f.src_id \
+                     where (s.document_id = $1{direct}) and f.status in ('current', 'provisional'))"
+                );
+                if sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(document_id)
+                    .fetch_one(&mut *conn)
+                    .await?
+                {
+                    has_clinical = true;
+                    break;
+                }
+            }
+            let has_non_family_open: bool = if has_clinical {
+                false
+            } else {
+                // For mixed-channel documents (not SHC-only), `import.pdf` re-runs on the
+                // destination and recreates ordinary image-review items (`pending_document` /
+                // `job_failed`), so only non-replayable open items block the move.
+                sqlx::query_scalar(
+                    "select exists (select 1 from review_item where document_id = $1 and status = 'open' \
+                     and id is distinct from $2 and kind not in ($3, $4, $5, $6) \
+                     and ($7 or kind not in ('pending_document', 'job_failed')))",
+                )
+                .bind(document_id)
+                .bind(skip_item)
+                .bind(ownhealth_core::family::intake::LINK)
+                .bind(ownhealth_core::family::intake::CHANGE)
+                .bind(ownhealth_core::family::intake::CONFLICT)
+                .bind(ownhealth_core::family::intake::ADOPT)
+                .bind(shc_only)
+                .fetch_one(&mut *conn)
+                .await?
+            };
+            if has_clinical || has_non_family_open {
+                return Err(Error::Review(
+                    "this SMART Health Card added records or has items waiting for review that would be lost, so it cannot move to another profile; retract it and import it on the right profile".into(),
+                ));
+            }
+        }
     }
+    // Capture pending family observations (and their failed import checks) before dismissing open
+    // items so a card move only reroutes prior publications and pending items, never rejected-only ones.
+    let pending_family =
+        ownhealth_core::family::intake::pending_before_move(&mut *conn, document_id, skip_item).await?;
     let open: Vec<Uuid> = sqlx::query_scalar(
         "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2 order by id",
     )
@@ -1485,15 +1556,48 @@ pub async fn assign_locked_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
+    // the file's stay on the old profile ends as a move, before its facts are withdrawn; the shared
+    // relatives it fed are checked for conflicts once it stops counting (#305 review round 4)
+    let mut fed = ownhealth_core::family::intake::fed_ancestors(&mut *conn, document_id).await?;
+    ownhealth_core::family::intake::close(&mut *conn, document_id, "moved").await?;
     retract_locked_document_facts(&mut *conn, document_id, "document moved to another profile", locked).await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
+    // a person placed the file here: that decision stands in for the identity check of its
+    // relatives' shared route on the new profile (#305 review round 2, finding 7)
+    ownhealth_core::family::intake::mark_placed(&mut *conn, document_id, profile_id).await?;
+    if kind == "import.pdf" && doc.status == "active" {
+        // no job reads an active card's bundle again: its relatives route on the new profile now
+        // (retracted documents stay retracted without reopening placements)
+        let routed =
+            ownhealth_core::family::intake::reroute_document_with(&mut *conn, document_id, profile_id, &pending_family)
+                .await?;
+        for r in routed {
+            if let ownhealth_core::family::intake::Routed::Published { ancestor, .. } = r {
+                let pair = (doc.household_id, ancestor);
+                if !fed.contains(&pair) {
+                    fed.push(pair);
+                }
+            }
+        }
+    }
+    // after the move, and after a card's relatives route again: values the moved file decided may
+    // now disagree with nobody to choose, and any destination target it published to is reconciled too
+    ownhealth_core::family::intake::flag_fed(&mut *conn, &fed).await?;
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, locked, document_id, doc.profile_id, Some(profile_id))
         .await?;
+    if kind == "import.pdf" && shc_only {
+        // Family-only SMART Health Cards (every document_source channel is `shc`) were already
+        // rerouted above; queuing `import.pdf` would treat the card as an unreadable PDF and open
+        // a `pending_document` item that blocks any subsequent move. A file that also arrived
+        // through a non-`shc` channel (e.g. a photo uploaded normally and later scanned as a card)
+        // still queues `import.pdf` so it is read again on the destination profile.
+        return Ok(None);
+    }
     let key = format!("{kind}:{document_id}:{profile_id}");
     // a run of an earlier move to this profile that is still marked running may have read the document
     // before this move (its work commits before it is marked done): one more run is queued after it

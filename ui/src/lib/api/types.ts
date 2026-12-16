@@ -120,6 +120,43 @@ export interface McpChangeReview extends Record<string, unknown> {
 	checks: { code: string; severity: string }[];
 }
 
+/** GET /review/{id}/family-preview. A link or change item lists the fields it would change on the
+ * shared relative; a conflict item lists the values the files disagree on. Names and values appear
+ * only when the reviewer can open every file behind the relative. */
+export interface FamilyPreview {
+	ancestor_id?: Uuid;
+	digest?: Uuid;
+	keep_digest?: Uuid;
+	relinks?: boolean;
+	/** The approval restores a relative nobody holds; its retained details stay out of the preview. */
+	restores?: boolean;
+	/** The approval makes the relative sensitive: readers without sensitive access lose it. */
+	restricts_access?: boolean;
+	display_name?: string | null;
+	unavailable?: boolean;
+	fields?: { field: string; current: unknown; incoming: unknown; after: unknown }[];
+	candidates?: { id: Uuid; display_name: string | null }[];
+	/** `withheld_by`: the other field's value that withholds this one, a reason and never a choice.
+	 * `sources`: reviewer-visible source references parallel to `values`. */
+	conflicts?: {
+		field: string;
+		current: unknown;
+		values: unknown[];
+		sources?: { src_id: string; document_id: Uuid; filename: string | null }[][];
+		withheld_by?: { field: string; value: unknown } | null;
+	}[];
+	/** An adoption only: the parent links its approval drops because they would close a cycle in the
+	 * pedigree. The digest covers them, so a change meanwhile sends the approval back (409). */
+	dropped_edges?: {
+		id: Uuid;
+		from_member_id: Uuid;
+		from_name?: string | null;
+		to_member_id: Uuid | null;
+		to_name?: string | null;
+		relationship: string;
+	}[];
+}
+
 export interface ReviewItem {
 	id: Uuid;
 	kind:
@@ -139,7 +176,11 @@ export interface ReviewItem {
 		| 'fhir_unmapped_summary'
 		| 'family_proposal'
 		| 'imaging_study'
-		| 'source_gap';
+		| 'source_gap'
+		| 'family_link'
+		| 'family_change'
+		| 'family_conflict'
+		| 'family_adopt';
 	profile_id: Uuid | null;
 	status: 'open' | 'accepted' | 'rejected' | 'dismissed';
 	reasons: string[];

@@ -165,6 +165,14 @@ const SOURCES: &[(&str, Source)] = &[
     ("manual_entry_results", |_| {
         Box::pin(async { manual_entry_results_words() })
     }),
+    ("shared_family_review", |_| {
+        Box::pin(async {
+            let mut words = dict_words("i2_fs_")?;
+            words.extend(dict_words("i2_kind_family_")?);
+            words.push(ownhealth_core::family::intake::phrases());
+            Ok(words)
+        })
+    }),
 ];
 
 /// The UI string files the gate reads: dict.ts (en, es) and one file per other registry language.

@@ -527,6 +527,10 @@ pub async fn pull(
         }
         entries.extend(got.entries.into_values());
     }
+    // a pull with no relative stays off the household's family history head (#305 review round 4)
+    let relatives = entries
+        .iter()
+        .any(|e| e["resource"]["resourceType"] == "FamilyMemberHistory");
     let bytes = serde_json::to_vec(&json!({"resourceType": "Bundle", "type": "collection", "entry": entries}))
         .map_err(ownhealth_core::error::Error::from)?;
     let filename = format!("{} · {}.json", source.label, now.format("%Y-%m-%d %H.%M UTC"));
@@ -536,6 +540,11 @@ pub async fn pull(
         .bind(format!("source.pull:{}", source.id))
         .execute(&mut *tx)
         .await?;
+    // the history head before the source and profile locks when the import may publish shared
+    // relatives (#305 review, finding 9)
+    if relatives {
+        ownhealth_core::family::shared::lock_history(&mut tx, source.household_id).await?;
+    }
     // The profile before the source, as profile deletion takes them: the identity check below reads it
     // for writing, and the document filed next holds it.
     ownhealth_core::review_locks::lock_connector_source(
