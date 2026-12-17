@@ -1381,7 +1381,7 @@ impl Services for Fakes {
 
     fn normalize_row<'a>(
         &'a self,
-        _conn: &'a mut PgConnection,
+        conn: &'a mut PgConnection,
         row: &'a ProposedRow,
     ) -> BoxFuture<'a, Result<Normalized>> {
         Box::pin(async move {
@@ -1389,17 +1389,43 @@ impl Services for Fakes {
             let value: rust_decimal::Decimal = text
                 .parse()
                 .map_err(|_| Error::Invalid(format!("not a number: {text}")))?;
+            let (derived, _, _) = ownhealth_normalize::derive(
+                Some(conn),
+                &ownhealth_normalize::DeriveIn {
+                    printed_name: &row.printed_name,
+                    unit: row.printed_unit.as_deref().map(ownhealth_normalize::UnitInput::Display),
+                    value: Some(value),
+                    comparator: None,
+                    text_code: None,
+                    printed_value: Some(&row.printed_value),
+                    range: None,
+                    printed_flag: row.printed_flag.as_deref(),
+                    lang: &row.lang,
+                    specimen: None,
+                    method: None,
+                    provider: None,
+                    loinc: None,
+                    household_id: None,
+                    profile_id: Some(row.profile_id),
+                },
+            )
+            .await?;
             let obs = ObservationIn::from_json(json!({
                 "profile_id": row.profile_id,
                 "printed_name": row.printed_name,
                 "printed_value": row.printed_value,
                 "printed_unit": row.printed_unit,
                 "value_num": value.to_string(),
-                "alias_group": "ferritin",
-                "loinc": "2276-4",
+                "alias_group": derived.alias_group,
+                "loinc": derived.loinc,
                 "unit_ucum": row.printed_unit,
                 "value_canonical": value.to_string(),
                 "unit_canonical": row.printed_unit,
+                "ref_basis": {
+                    "source": "printed",
+                    "unit": derived.unit_ucum,
+                    "lang": row.lang,
+                },
                 "derivation_version": "test",
                 "effective_at": ownhealth_core::pyjson::py_isoformat(&row.effective_at),
             }))?;
