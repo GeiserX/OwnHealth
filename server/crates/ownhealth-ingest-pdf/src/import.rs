@@ -1324,7 +1324,7 @@ pub(crate) async fn accept_identity(
         confirm_birth_date(conn, item, user_id, BirthDates::seen(edits)?).await?;
         return Ok(Vec::new());
     }
-    assign_locked_document(conn, blobs, locked, document_id, target, user_id, Some(item.id)).await?;
+    assign_locked_document(conn, blobs, locked, document_id, target, user_id, Some(item.id), true).await?;
     Ok(Vec::new())
 }
 
@@ -1370,7 +1370,18 @@ pub async fn assign_document(
     use sqlx::Connection as _;
     let mut tx = conn.begin().await?;
     let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, document_id, Some(profile_id)).await?;
-    match assign_locked_document(&mut tx, blobs, &locked, document_id, profile_id, user_id, skip_item).await {
+    match assign_locked_document(
+        &mut tx,
+        blobs,
+        &locked,
+        document_id,
+        profile_id,
+        user_id,
+        skip_item,
+        true,
+    )
+    .await
+    {
         Ok(moved) => {
             tx.commit().await?;
             Ok(moved)
@@ -1386,6 +1397,7 @@ pub async fn assign_document(
 /// (`review_locks::lock_document_for_change` or `try_lock_document_change` with `profile_id` as the
 /// destination, or a review decision's move): `locked` is what it holds. The move takes no lock of a
 /// lower step after them; a child that became active since is not in them and stays as it is.
+#[allow(clippy::too_many_arguments)]
 pub async fn assign_locked_document(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -1394,6 +1406,7 @@ pub async fn assign_locked_document(
     profile_id: Uuid,
     user_id: Uuid,
     skip_item: Option<Uuid>,
+    can_touch_cycle: bool,
 ) -> Result<Option<i64>> {
     if !locked.is_move_of(document_id, Some(profile_id)) {
         return Err(Error::Other(anyhow::anyhow!(
@@ -1564,7 +1577,14 @@ pub async fn assign_locked_document(
     // relatives it fed are checked for conflicts once it stops counting (#305 review round 4)
     let mut fed = ownhealth_core::family::intake::fed_ancestors(&mut *conn, document_id).await?;
     ownhealth_core::family::intake::close(&mut *conn, document_id, "moved").await?;
-    retract_locked_document_facts(&mut *conn, document_id, "document moved to another profile", locked).await?;
+    retract_locked_document_facts(
+        &mut *conn,
+        document_id,
+        "document moved to another profile",
+        locked,
+        can_touch_cycle,
+    )
+    .await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)

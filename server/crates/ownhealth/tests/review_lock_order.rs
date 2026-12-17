@@ -1596,6 +1596,7 @@ async fn review_lock_order_a_locked_move_takes_no_lock_for_a_child_that_came_lat
             f.profile(),
             f.family.user("sam"),
             None,
+            true,
         ),
     )
     .await

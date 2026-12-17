@@ -957,10 +957,11 @@ pub async fn reassign_document(
         let mut doc = visible_document(&mut sp, principal, document_id, None, false).await?;
         doc.perm = source_perm;
         doc.may_change("import", "import on this profile")?;
+        let can_touch_cycle = doc.perm.own_has(ownhealth_core::access::CYCLE_DATA);
         sp.commit().await?;
-        break (target_perm, locked);
+        break (target_perm, locked, can_touch_cycle);
     };
-    let (target, locked) = target;
+    let (target, locked, can_touch_cycle) = target;
     // The move uses the locks taken above, and takes none of a lower step after them.
     let job_id = ownhealth_ingest_pdf::assign_locked_document(
         &mut *conn,
@@ -970,6 +971,7 @@ pub async fn reassign_document(
         target.profile.id,
         principal.user_id.unwrap_or_default(),
         None,
+        can_touch_cycle,
     )
     .await?;
     audit(
@@ -1096,7 +1098,7 @@ pub async fn retract_document(
     }
     let why = format!("{}{reason}", ownhealth_core::documents::RETRACTED_WITH_DOCUMENT);
     let can_touch_cycle = doc.perm.own_has(ownhealth_core::access::CYCLE_DATA);
-    let mut out = ownhealth_ingest_structured::retract::retract_locked_document_facts_with_cycle_access(
+    let mut out = ownhealth_ingest_structured::retract::retract_locked_document_facts(
         &mut *conn,
         document_id,
         &why,

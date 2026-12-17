@@ -548,23 +548,30 @@ pub async fn export_profile_for<W: Write + Seek>(
             hidden.hide(id);
         }
     }
-    // A daily CSV whose `wearable_source.external_id` names a hidden id (e.g. a hidden cycle
-    // record) must be hidden before its DocumentReference is written or its blob is copied into
-    // the ZIP.
-    let daily_sources: Vec<(Uuid, String)> = sqlx::query_as(
-        "select d.document_id, s.external_id
+    // A daily CSV whose metadata (`source_id`, `method_key`, `method_version`, `providers`,
+    // `timezone`) names a hidden id (e.g. a hidden cycle record) must be hidden before its
+    // DocumentReference is written or its blob is copied into the ZIP.
+    let daily_sources: Vec<(Uuid, String, String, String, Vec<String>, String)> = sqlx::query_as(
+        "select d.document_id, s.external_id, d.method_key, d.method_version, d.providers, d.timezone
          from wearable_derivation d join wearable_source s on s.id = d.source_id
          where d.profile_id = $1",
     )
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
-    for (doc_id, external_id) in daily_sources {
-        if hidden.names(&Value::String(external_id)) {
+    for (doc_id, external_id, method_key, method_version, providers, timezone) in daily_sources {
+        if hidden.names(&json!([external_id, method_key, method_version, providers, timezone])) {
             hidden.hide(doc_id.to_string());
         }
     }
     let mut w = Writer::new(out, hidden.clone());
+    // A hidden standalone id in the profile's display name redacts only that field rather than
+    // dropping the whole Patient resource; the manifest uses the same redacted display name.
+    let display_name = if hidden.names(&Value::String(display_name.clone())) {
+        "[redacted]".to_string()
+    } else {
+        display_name
+    };
     let mut patient = Map::new();
     patient.insert("resourceType".into(), json!("Patient"));
     patient.insert("id".into(), json!(pid.to_string()));

@@ -1396,8 +1396,27 @@ async fn mcp_cycle_tools_and_proposals_need_both_read_scopes_on_one_grant() -> R
                        "reason": "Synthetic", "fields": fields}),
             )
             .await?;
-            assert!(tool_error(&r).is_some(), "{missing} {kind}: {r}");
+            assert_eq!(
+                tool_error(&r).as_deref(),
+                Some("scope_missing"),
+                "{missing} {kind}: {r}"
+            );
         }
+    }
+    // Positive control: the same two proposal kinds succeed with a full-scope token and fresh request ids.
+    for (kind, fields) in [
+        ("cycle_entry", json!({"date": "2026-10-01", "flow": "light"})),
+        ("cycle_interval", json!({"start_on": "2026-10-01"})),
+    ] {
+        let r = tool(
+            &a,
+            &full,
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": kind, "op": "add",
+                   "reason": "Synthetic", "fields": fields}),
+        )
+        .await?;
+        assert_eq!(tool_error(&r), None, "full-scope {kind}: {r}");
     }
     // A malformed proposal names its field path and the range the schema allows.
     let r = tool(
@@ -1991,6 +2010,13 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
         let (_, list) = req(&a, "sam", Method::GET, "/profiles/alex/documents", None).await?;
         paths.push(("REST documents list", list.to_string().contains(&doc.to_string())));
         let (s, _, _) = raw(&a, "sam", Method::GET, &format!("/documents/{doc}/file"), None).await?;
+        // `doc` is an ordinary `wearables` document (`scope = "read:wearables"`), so lacking
+        // `read:wearables` returns 403 Forbidden (only `CYCLE_DATA` hides existence with 404).
+        assert_eq!(
+            s,
+            if opens { StatusCode::OK } else { StatusCode::FORBIDDEN },
+            "{categories:?}: REST file status"
+        );
         paths.push(("REST file", s == StatusCode::OK));
         // MCP: the corrected day, in the list and in the history, inherits the file's gate
         let sam = token(&a, "sam", &["alex"], &[], "full").await?;
@@ -2018,25 +2044,18 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
             alex,
         )
         .await?;
-        let path = std::env::temp_dir().join(format!("cycle-cgm-{}.zip", Uuid::new_v4().simple()));
-        let out = std::fs::OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let tmp = tempfile::NamedTempFile::new()?;
         ownhealth_ops::export::export_profile_for(
             &mut tx,
             &a.rt.blobs,
             alex,
-            &out,
+            tmp.as_file(),
             "zip",
             ownhealth_ops::export::ExportReach::of(&perm),
         )
         .await?;
-        drop(out);
         tx.rollback().await?;
-        let bytes = std::fs::read(&path)?;
-        std::fs::remove_file(&path)?;
+        let bytes = std::fs::read(tmp.path())?;
         let members = ownhealth_auth::testing::unzip(&bytes)?;
         // Under Option A, `doc` is an ordinary `wearables` document (so ZIP export includes it for
         // any manager, matching d30a8392), while the cycle records backed by `doc` (`old_id` and
@@ -2051,10 +2070,8 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
             .into_iter()
             .map(|(name, body)| format!("{name}\n{}\n", String::from_utf8_lossy(&body)))
             .collect();
-        paths.push((
-            "ZIP export",
-            zip.contains(&successor) || zip.contains(&old_id.to_string()),
-        ));
+        paths.push(("ZIP export predecessor", zip.contains(&old_id.to_string())));
+        paths.push(("ZIP export correction", zip.contains(&successor)));
         let wrong: Vec<&str> = paths
             .iter()
             .filter(|(_, shown)| *shown != opens)
@@ -3211,32 +3228,33 @@ async fn cr7_m5_mcp_pagination_cutoff_accounts_for_writer_without_xid() -> R {
     .await?;
     writer.commit().await?;
 
-    // Walk remaining pages with the cursor from page 1: must return exact pre-commit ordered IDs.
+    // Fetch exactly one continuation page with the cursor from page 1: must return exact pre-commit
+    // ordered IDs and have no further cursor.
     let mut seen_ids: Vec<String> = first["structuredContent"]["data"]["records"]
         .as_array()
         .context("records")?
         .iter()
         .filter_map(|r| r["id"].as_str().map(str::to_string))
         .collect();
-    let mut next_cursor = Some(cursor);
-    while let Some(c) = next_cursor {
-        let page = tool(
-            &a,
-            &full,
-            "list_cycle_entries",
-            json!({"profile": "alex", "limit": 1, "cursor": c}),
-        )
-        .await?;
-        assert_eq!(tool_error(&page), None, "{page}");
-        seen_ids.extend(
-            page["structuredContent"]["data"]["records"]
-                .as_array()
-                .context("records")?
-                .iter()
-                .filter_map(|r| r["id"].as_str().map(str::to_string)),
-        );
-        next_cursor = page["structuredContent"]["next_cursor"].as_str().map(str::to_string);
-    }
+    let page = tool(
+        &a,
+        &full,
+        "list_cycle_entries",
+        json!({"profile": "alex", "limit": 1, "cursor": cursor}),
+    )
+    .await?;
+    assert_eq!(tool_error(&page), None, "{page}");
+    seen_ids.extend(
+        page["structuredContent"]["data"]["records"]
+            .as_array()
+            .context("records")?
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(str::to_string)),
+    );
+    assert!(
+        page["structuredContent"]["next_cursor"].is_null(),
+        "expected no further cursor after the second page: {page}"
+    );
     assert_eq!(
         seen_ids, expected_before,
         "continuation must match exact pre-commit ordered IDs without the writer-without-XID add"
@@ -6578,7 +6596,7 @@ async fn option_a_reimporting_same_ordinary_document_still_dedups_to_one() -> R 
 }
 
 #[tokio::test]
-async fn option_a_deleting_or_sealing_one_family_never_touches_the_other() -> R {
+async fn option_a_moving_ordinary_twin_and_dropping_moved_copy_preserves_cycle_blob() -> R {
     use ownhealth_auth::household::{Dropped, drop_moved_copies};
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{Moved, NewDocument, create_document};
@@ -6637,6 +6655,11 @@ async fn option_a_deleting_or_sealing_one_family_never_touches_the_other() -> R 
     let kinds = ["blobs.drop_moved".to_string()];
     let ran = ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 10, Some(&kinds)).await?;
     assert_eq!(ran, 1, "expected 1 blobs.drop_moved job to run");
+    let drop_state: String =
+        sqlx::query_scalar("select state from job where kind = 'blobs.drop_moved' order by id desc limit 1")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(drop_state, "done", "blobs.drop_moved job must reach state done");
 
     assert!(
         a.rt.blobs.exists(BlobOwner::Profile(alex), &sha),
@@ -7180,5 +7203,198 @@ async fn cr_retracting_wearables_doc_supporting_cycle_period_requires_cycle_acce
     .await?;
     assert_eq!(doc_status, "retracted");
     assert_eq!(period_status, "retracted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_retracting_one_family_leaves_other_active_and_reupload_reactivates_only_ordinary() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-08-18,light\n";
+
+    // Create both an ordinary document and a cycle document with the same bytes on alex.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let ord = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("ord-retract-indep.csv"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let (s, prev) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "cycle-retract-indep.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev}");
+    let fp = prev["fingerprint"].as_str().context("fp")?.to_string();
+    let (s, done) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({"csv": csv, "filename": "cycle-retract-indep.csv", "fingerprint": fp, "resolutions": {}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let cycle_id: Uuid = done["document_id"].as_str().context("cycle_id")?.parse()?;
+    assert_ne!(cycle_id, ord.id);
+
+    // Retracting the ordinary copy leaves the cycle copy active.
+    let (s, ret_ord) = post_as(
+        &a,
+        "alex",
+        &format!("/documents/{}/retract", ord.id),
+        json!({"reason": "remove ordinary copy"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{ret_ord}");
+
+    let (ord_status, cyc_status): (String, String) = sqlx::query_as(
+        "select (select status from document where id = $1), (select status from document where id = $2)",
+    )
+    .bind(ord.id)
+    .bind(cycle_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(ord_status, "retracted");
+    assert_eq!(cyc_status, "active");
+
+    // Retracting the cycle copy leaves both retracted; re-uploading the ordinary copy reactivates
+    // ONLY the ordinary copy while the cycle copy stays retracted.
+    let (s, ret_cyc) = post_as(
+        &a,
+        "alex",
+        &format!("/documents/{cycle_id}/retract"),
+        json!({"reason": "remove cycle copy"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{ret_cyc}");
+
+    let mut tx = a.rt.pool.begin().await?;
+    let restored = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("ord-retract-indep.csv"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(restored.id, ord.id);
+    assert!(restored.reactivated);
+
+    let (ord_status, cyc_status): (String, String) = sqlx::query_as(
+        "select (select status from document where id = $1), (select status from document where id = $2)",
+    )
+    .bind(ord.id)
+    .bind(cycle_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(ord_status, "active");
+    assert_eq!(cyc_status, "retracted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_moving_wearables_doc_supporting_cycle_period_requires_cycle_access() -> R {
+    use ownhealth_core::access::{Principal, lock_own_permission};
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::cycle_history::{CycleIntervalIn, add_interval};
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    let linked_bytes = b"date,glucose\n2026-08-19,112\n";
+    let linked_sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), linked_bytes)?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let linked_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-move-backing-period.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(alex),
+                &linked_sha,
+                "text/csv",
+                linked_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let perm = lock_own_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let period = add_interval(
+        &mut tx,
+        &perm,
+        &CycleIntervalIn {
+            profile_id: alex,
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 19).context("start")?,
+            end_on: Some(chrono::NaiveDate::from_ymd_opt(2026, 8, 22).context("end")?),
+            start_precision: Some("day".into()),
+            end_precision: Some("day".into()),
+            classification: Some("recorded".into()),
+            sensitivity: vec![],
+        },
+        &SrcRef::New(SrcIn {
+            document_id: Some(linked_doc.id),
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(a.family.user("alex")))
+        }),
+        "person",
+    )
+    .await?;
+    tx.commit().await?;
+
+    // Grant sam caregiver (import authority) + `read:wearables` on both profiles, WITHOUT Cycle access.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:wearables"]).await?;
+    set_grant(&a, "sam", "lucia", "caregiver", &["read:wearables"]).await?;
+
+    let (s, body) = post_as(
+        &a,
+        "sam",
+        &format!("/documents/{}/assign", linked_doc.id),
+        json!({"profile": "lucia"}),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "caller without cycle access must not move a document that withdraws a cycle period: {body}"
+    );
+    assert!(
+        !body.to_string().contains(&period.id.to_string()),
+        "move refusal must not leak the affected cycle period id: {body}"
+    );
+    let (doc_profile, period_status): (Option<Uuid>, String) = sqlx::query_as(
+        "select (select profile_id from document where id = $1), (select status from cycle_interval where id = $2)",
+    )
+    .bind(linked_doc.id)
+    .bind(period.id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(doc_profile, Some(alex));
+    assert_eq!(period_status, "current");
     Ok(())
 }

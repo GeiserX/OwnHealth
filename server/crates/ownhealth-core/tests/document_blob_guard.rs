@@ -1,8 +1,14 @@
 //! Source-scan guard: every non-test query that looks up a `document` row by `blob_sha256` must
 //! go through the cycle-family helpers in `ownhealth_core::documents` (`find_by_blob`,
 //! `find_ids_by_blob_any_profile`) or explicitly filter on `(doc_type is not distinct from 'cycle')`
-//! in its `WHERE` clause so cycle CSV originals and ordinary documents never collide on
-//! `(profile_id, blob_sha256)`.
+//! in its `WHERE` clause (joined with `AND`, never `OR`) so cycle CSV originals and ordinary
+//! documents never collide on `(profile_id, blob_sha256)`.
+//!
+//! Known limits: this scanner inspects individual Rust string literals and therefore cannot see
+//! SQL assembled across multiple literals or built dynamically via `format!`. In particular,
+//! `ownhealth-core/src/blobs.rs:1227` (`holders_query`) intentionally builds a cross-family
+//! `document` blob-holder query so blob unlinking checks whether any document in either family
+//! still holds a file.
 
 use std::collections::HashSet;
 use std::fs;
@@ -32,52 +38,277 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Strip only the `#[cfg(test)] mod tests` block onward so `#[cfg(test)]` helper items in the
-/// middle of a file (e.g. `blobs.rs`, `cgm_csv.rs`, `backup.rs`) never hide production code below
-/// them.
-fn production_source(src: &str) -> &str {
+/// Blank out only `#[cfg(test)] mod tests { ... }` blocks (preserving newlines so 1-based line
+/// numbers stay exact) so `#[cfg(test)]` helper items in the middle of a file AND any production
+/// items placed after `mod tests` are still scanned.
+fn production_source(src: &str) -> String {
     static MOD_TESTS_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?m)^\s*#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+tests\b")
             .expect("valid mod tests regex")
     });
-    MOD_TESTS_RE.find(src).map_or(src, |m| &src[..m.start()])
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut search_from = 0usize;
+    while let Some(m) = MOD_TESTS_RE.find(&src[search_from..]) {
+        let start = search_from + m.start();
+        let mut i = search_from + m.end();
+        // Find opening `{` (or `;` for an out-of-line `mod tests;`).
+        while i < len && bytes[i] != b'{' && bytes[i] != b';' {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b';' {
+            let end = i + 1;
+            for b in &mut out[start..end] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+            search_from = end;
+            continue;
+        }
+        // Brace-balance `{ ... }`, skipping comments, char literals, raw strings, and strings.
+        let mut depth = 1usize;
+        i += 1;
+        while i < len && depth > 0 {
+            if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                let mut cdepth = 1usize;
+                i += 2;
+                while i < len && cdepth > 0 {
+                    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        cdepth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        cdepth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if bytes[i] == b'b'
+                && i + 1 < len
+                && bytes[i + 1] == b'\''
+                && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            {
+                i += 2;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == b'\'' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if bytes[i] == b'\'' {
+                if i + 1 < len && bytes[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    while j < len && bytes[j] != b'\n' {
+                        if bytes[j] == b'\'' {
+                            i = j + 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if i != j + 1 {
+                        i += 1;
+                    }
+                } else if let Some(ch) = src[i + 1..].chars().next()
+                    && ch != '\n'
+                    && ch != '\''
+                    && bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'')
+                {
+                    i = i + 1 + ch.len_utf8() + 1;
+                } else {
+                    i += 1;
+                }
+            } else if bytes[i] == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if bytes[i] == b'{' {
+                depth += 1;
+                i += 1;
+            } else if bytes[i] == b'}' {
+                depth -= 1;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        for b in &mut out[start..i] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+        search_from = i;
+    }
+    String::from_utf8(out).expect("valid utf-8 after blanking mod tests")
 }
 
-/// Extract double-quoted Rust string literals (handling `\"` escapes and `\` line continuations)
-/// with their 1-based starting line number.
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Extract Rust string literals (normal `"..."` and raw `r"..."` / `r#"..."#`, including `b`/`c`
+/// prefixes) with their 1-based starting line number, skipping line/block comments and char/byte
+/// literals (`'"'`, `b'"'`, `'\''`, etc.) so a quote inside a char literal never desynchronizes
+/// the scanner.
 fn string_literals(src: &str) -> Vec<(usize, String)> {
     let bytes = src.as_bytes();
+    let len = bytes.len();
     let mut out = Vec::new();
     let mut i = 0;
     let mut line = 1usize;
-    while i < bytes.len() {
+
+    while i < len {
         if bytes[i] == b'\n' {
             line += 1;
             i += 1;
             continue;
         }
         // Skip line comments.
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
+        // Skip block comments (including nested `/* ... */`).
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Skip byte character literals: `b'...'`.
+        if bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'\'' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            i += 2;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Skip character literals (`'a'`, `'"'`, `'\''`, `'\u{22}'`, etc.) without eating lifetimes
+        // like `'a` or `'static`.
+        if bytes[i] == b'\'' {
+            if i + 1 < len && bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                while j < len && bytes[j] != b'\n' {
+                    if bytes[j] == b'\'' {
+                        i = j + 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                if i == j + 1 {
+                    continue;
+                }
+            } else if let Some(ch) = src[i + 1..].chars().next()
+                && ch != '\n'
+                && ch != '\''
+                && bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'')
+            {
+                i = i + 1 + ch.len_utf8() + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // Raw string literals: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`, `cr#"..."#`.
+        let raw_r_pos = if bytes[i] == b'r' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            Some(i)
+        } else if matches!(bytes[i], b'b' | b'c')
+            && i + 1 < len
+            && bytes[i + 1] == b'r'
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_pos) = raw_r_pos {
+            let mut j = r_pos + 1;
+            while j < len && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                let hashes = j - (r_pos + 1);
+                let start_line = line;
+                i = j + 1;
+                let mut buf = String::new();
+                while i < len {
+                    if bytes[i] == b'"' && i + hashes < len && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#') {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        buf.push(' ');
+                    } else {
+                        buf.push(bytes[i] as char);
+                    }
+                    i += 1;
+                }
+                out.push((start_line, buf));
+                continue;
+            }
+        }
+        // Normal string literals (`"..."`, `b"..."`, `c"..."`).
         if bytes[i] == b'"' {
             let start_line = line;
             i += 1;
             let mut buf = String::new();
-            while i < bytes.len() {
+            while i < len {
                 if bytes[i] == b'\\' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    if i + 1 < len && bytes[i + 1] == b'\n' {
                         line += 1;
                         i += 2;
-                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        while i < len && matches!(bytes[i], b' ' | b'\t') {
                             i += 1;
                         }
                         continue;
                     }
-                    if i + 1 < bytes.len() {
+                    if i + 1 < len {
                         buf.push(bytes[i + 1] as char);
                         i += 2;
                         continue;
@@ -110,6 +341,33 @@ fn normalize_sql(sql: &str) -> String {
         .join(" ")
 }
 
+const SQL_KEYWORDS: &[&str] = &[
+    "where",
+    "join",
+    "left",
+    "right",
+    "inner",
+    "outer",
+    "cross",
+    "full",
+    "on",
+    "order",
+    "group",
+    "limit",
+    "offset",
+    "having",
+    "union",
+    "intersect",
+    "except",
+    "returning",
+    "for",
+    "set",
+    "values",
+    "and",
+    "or",
+    "select",
+];
+
 fn document_aliases(norm: &str) -> HashSet<String> {
     static DOC_ALIAS_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -117,31 +375,13 @@ fn document_aliases(norm: &str) -> HashSet<String> {
         )
         .expect("valid doc alias regex")
     });
-    const SQL_KEYWORDS: &[&str] = &[
-        "where",
-        "join",
-        "left",
-        "right",
-        "inner",
-        "outer",
-        "cross",
-        "full",
-        "on",
-        "order",
-        "group",
-        "limit",
-        "offset",
-        "having",
-        "union",
-        "intersect",
-        "except",
-        "returning",
-        "for",
-        "set",
-        "values",
-        "and",
-        "or",
-    ];
+    static CTE_DOC_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?:\bwith\s+(?:recursive\s+)?|,\s*)([a-z_][a-z0-9_]*)\s*(?:\([^)]*\))?\s+as\s*\([^)]*\bfrom\s+(?:(?:"?public"?\.)?(?:"document"|document\b))"#,
+        )
+        .expect("valid cte doc regex")
+    });
+
     let mut aliases = HashSet::new();
     aliases.insert("document".to_string());
     for cap in DOC_ALIAS_RE.captures_iter(norm) {
@@ -152,38 +392,139 @@ fn document_aliases(norm: &str) -> HashSet<String> {
             }
         }
     }
+
+    // Collect CTEs whose body reads from `document`, plus any aliases bound to those CTEs.
+    let mut cte_names = Vec::new();
+    for cap in CTE_DOC_RE.captures_iter(norm) {
+        if let Some(m) = cap.get(1) {
+            let name = m.as_str().to_string();
+            aliases.insert(name.clone());
+            cte_names.push(name);
+        }
+    }
+    for cte in cte_names {
+        let pat = format!(
+            r"\b(?:from|join)\s+{}\b(?:\s+(?:as\s+)?([a-z_][a-z0-9_]*)\b)?",
+            regex::escape(&cte)
+        );
+        if let Ok(re) = Regex::new(&pat) {
+            for cap in re.captures_iter(norm) {
+                if let Some(m) = cap.get(1) {
+                    let candidate = m.as_str();
+                    if !SQL_KEYWORDS.contains(&candidate) {
+                        aliases.insert(candidate.to_string());
+                    }
+                }
+            }
+        }
+    }
     aliases
 }
 
-fn has_document_blob_lookup(clause: &str, doc_aliases: &HashSet<String>) -> bool {
-    static FWD_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?:(\b\w+)\.)?blob_sha256\s*(?:=|in\b)").expect("valid forward blob regex"));
-    static REV_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"=\s*(?:(\w+)\.)?blob_sha256\b").expect("valid reversed blob regex"));
+/// Extract the aliases used in `blob_sha256` lookup predicates inside `clause` that belong to
+/// `document` (either `None` for unqualified `blob_sha256` or `Some(alias)` when `alias` is in
+/// `doc_aliases`).
+fn document_blob_lookup_aliases(clause: &str, doc_aliases: &HashSet<String>) -> Vec<Option<String>> {
+    static FWD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:(\b\w+)\.)?blob_sha256\s*(?:=|in\b|is\s+(?:not\s+)?distinct\s+from\b)")
+            .expect("valid forward blob regex")
+    });
+    static REV_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:=|is\s+(?:not\s+)?distinct\s+from)\s*(?:(\w+)\.)?blob_sha256\b")
+            .expect("valid reversed blob regex")
+    });
+    static TUPLE_FWD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\([^)]*(?:(\b\w+)\.)?blob_sha256[^)]*\)\s*(?:=|in\b|is\s+(?:not\s+)?distinct\s+from\b)")
+            .expect("valid tuple forward blob regex")
+    });
+    static TUPLE_REV_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:=|is\s+(?:not\s+)?distinct\s+from)\s*\([^)]*(?:(\b\w+)\.)?blob_sha256[^)]*\)")
+            .expect("valid tuple reversed blob regex")
+    });
 
-    for cap in FWD_RE.captures_iter(clause) {
-        match cap.get(1) {
-            None => return true,
-            Some(alias) if doc_aliases.contains(alias.as_str()) => return true,
-            Some(_) => {}
+    let mut found = Vec::new();
+    for re in [&*FWD_RE, &*REV_RE, &*TUPLE_FWD_RE, &*TUPLE_REV_RE] {
+        for cap in re.captures_iter(clause) {
+            match cap.get(1) {
+                None => found.push(None),
+                Some(alias) if doc_aliases.contains(alias.as_str()) => found.push(Some(alias.as_str().to_string())),
+                Some(_) => {}
+            }
         }
     }
-    for cap in REV_RE.captures_iter(clause) {
-        match cap.get(1) {
-            None => return true,
-            Some(alias) if doc_aliases.contains(alias.as_str()) => return true,
-            Some(_) => {}
-        }
-    }
-    false
+    found
 }
 
-fn has_where_family_predicate(norm: &str) -> bool {
-    static WHERE_FAMILY_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\bwhere\b.*\b(?:[a-z_][a-z0-9_]*\.)?doc_type\s+is\s+not\s+distinct\s+from\s+'cycle'")
-            .expect("valid where family regex")
+/// Split `norm` into each query block's own top-level SQL (with nested `(select ...)` subqueries
+/// blanked out in the outer block and returned as their own blocks) so a family predicate inside an
+/// unrelated subquery can never satisfy an outer `blob_sha256` lookup.
+fn query_blocks(norm: &str) -> Vec<String> {
+    static SUBQUERY_START_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\(\s*select\b").expect("valid subquery start regex"));
+
+    let mut blocks = Vec::new();
+    let mut outer = String::with_capacity(norm.len());
+    let bytes = norm.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && let Some(m) = SUBQUERY_START_RE.find(&norm[i..])
+            && m.start() == 0
+        {
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            while j < bytes.len() && depth > 0 {
+                if bytes[j] == b'(' {
+                    depth += 1;
+                } else if bytes[j] == b')' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            let inner = &norm[i + 1..j.saturating_sub(1)];
+            blocks.extend(query_blocks(inner));
+            outer.push_str("( )");
+            i = j;
+            continue;
+        }
+        outer.push(bytes[i] as char);
+        i += 1;
+    }
+    blocks.push(outer);
+    blocks
+}
+
+fn has_where_family_predicate_for_alias(block: &str, lookup_alias: Option<&str>) -> bool {
+    static WHERE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bwhere\b").expect("valid where regex"));
+    static FAMILY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:(\b[a-z_][a-z0-9_]*)\.)?doc_type\s+is\s+not\s+distinct\s+from\s+'cycle'")
+            .expect("valid family regex")
     });
-    WHERE_FAMILY_RE.is_match(norm)
+    static OR_BEFORE_FAMILY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bor\s*\(*\s*(?:[a-z_][a-z0-9_]*\.)?doc_type\s+is\s+not\s+distinct\s+from\s+'cycle'")
+            .expect("valid or-before family regex")
+    });
+    static OR_AFTER_FAMILY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:[a-z_][a-z0-9_]*\.)?doc_type\s+is\s+not\s+distinct\s+from\s+'cycle'\s*\)*\s*(?:=\s*(?:true|false|\$\d+))?\s*\)*\s*\bor\b",
+        )
+        .expect("valid or-after family regex")
+    });
+
+    let Some(where_match) = WHERE_RE.find(block) else {
+        return false;
+    };
+    let where_clause = &block[where_match.start()..];
+    if OR_BEFORE_FAMILY_RE.is_match(where_clause) || OR_AFTER_FAMILY_RE.is_match(where_clause) {
+        return false;
+    }
+    FAMILY_RE.captures_iter(where_clause).any(|cap| {
+        let doc_alias = cap.get(1).map(|m| m.as_str());
+        match (lookup_alias, doc_alias) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    })
 }
 
 fn is_unguarded_document_blob_lookup(sql: &str) -> bool {
@@ -202,40 +543,41 @@ fn is_unguarded_document_blob_lookup(sql: &str) -> bool {
         return false;
     }
 
-    let in_conflict = norm.contains("on conflict") && norm.contains("blob_sha256");
     let doc_aliases = document_aliases(&norm);
+    for block in query_blocks(&norm) {
+        let in_conflict = block.contains("on conflict") && block.contains("blob_sha256");
+        let lookup_slice = WHERE_OR_ON_RE.find(&block).map(|m| &block[m.start()..]).unwrap_or("");
+        let lookup_aliases = document_blob_lookup_aliases(lookup_slice, &doc_aliases);
 
-    // Check `WHERE` / `JOIN ... ON` predicates so a `SELECT` boolean projection on a PK-fetched
-    // row (e.g. `derived_wearables.rs`) is only treated as a lookup when `blob_sha256` actually
-    // filters or joins rows.
-    let lookup_slice = WHERE_OR_ON_RE.find(&norm).map(|m| &norm[m.start()..]).unwrap_or("");
-    let in_predicate = has_document_blob_lookup(lookup_slice, &doc_aliases);
-
-    if !in_predicate && !in_conflict {
-        return false;
+        if in_conflict && !has_where_family_predicate_for_alias(&block, None) {
+            return true;
+        }
+        for alias in lookup_aliases {
+            if !has_where_family_predicate_for_alias(&block, alias.as_deref()) {
+                return true;
+            }
+        }
     }
-    if has_where_family_predicate(&norm) {
-        return false;
-    }
-    true
+    false
 }
 
 /// Only the helper functions' own SQL literals in `ownhealth-core/src/documents.rs` are exempt,
 /// never the whole file.
+const EXEMPT_DOCUMENTS_LITERALS: &[&str] = &[
+    // `find_ids_by_blob_any_profile` intentionally spans all profiles and families for
+    // operator error reporting when sealing plain files.
+    "select id from document where blob_sha256 = $1 order by id limit $2",
+    // `store_document` uses targetless `on conflict do nothing` right after `find_by_blob`
+    // (matching `document_profile_blob`, the only non-PK unique index on `document`).
+    "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, source_id, derived_from) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict do nothing returning id",
+];
+
 fn is_exempt_helper_literal(rel: &str, sql: &str) -> bool {
     if rel != "ownhealth-core/src/documents.rs" {
         return false;
     }
-    const EXEMPT_NORMALIZED: &[&str] = &[
-        // `find_ids_by_blob_any_profile` intentionally spans all profiles and families for
-        // operator error reporting when sealing plain files.
-        "select id from document where blob_sha256 = $1 order by id limit $2",
-        // `store_document` uses targetless `on conflict do nothing` right after `find_by_blob`
-        // (matching `document_profile_blob`, the only non-PK unique index on `document`).
-        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, source_id, derived_from) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict do nothing returning id",
-    ];
     let norm = normalize_sql(sql);
-    EXEMPT_NORMALIZED.contains(&norm.as_str())
+    EXEMPT_DOCUMENTS_LITERALS.contains(&norm.as_str())
 }
 
 #[test]
@@ -261,7 +603,7 @@ fn every_document_blob_lookup_uses_the_family_helper() {
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        for (line, lit) in string_literals(production_source(&content)) {
+        for (line, lit) in string_literals(&production_source(&content)) {
             if is_exempt_helper_literal(&rel, &lit) {
                 continue;
             }
@@ -275,6 +617,36 @@ fn every_document_blob_lookup_uses_the_family_helper() {
         "Document lookups by blob_sha256 must go through ownhealth_core::documents::find_by_blob \
          (or filter by `doc_type is not distinct from 'cycle'` in WHERE):\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn documents_rs_exempt_literals_are_extracted_past_char_literals() {
+    let docs_path = workspace_crates_dir().join("ownhealth-core/src/documents.rs");
+    let content = fs::read_to_string(&docs_path).expect("read documents.rs");
+    let prod = production_source(&content);
+    let extracted: Vec<String> = string_literals(&prod)
+        .into_iter()
+        .map(|(_, s)| normalize_sql(&s))
+        .collect();
+
+    for exempt in EXEMPT_DOCUMENTS_LITERALS {
+        assert!(
+            extracted.iter().any(|s| s == exempt),
+            "string_literals failed to extract exempt literal from documents.rs (char literal desync?): {exempt}"
+        );
+    }
+
+    // A planted unguarded lookup below line 635 (past `'"'` / `b'"'`) must be extracted and flagged.
+    let planted = format!(
+        "{prod}\nfn planted_below_line_635() {{ let _q = \"select id from document where blob_sha256 = $1\"; }}\n"
+    );
+    let flagged = string_literals(&planted).into_iter().any(|(_, lit)| {
+        !is_exempt_helper_literal("ownhealth-core/src/documents.rs", &lit) && is_unguarded_document_blob_lookup(&lit)
+    });
+    assert!(
+        flagged,
+        "guard failed to flag a planted unguarded lookup below line 635 in documents.rs"
     );
 }
 
@@ -305,6 +677,34 @@ fn guard_flags_every_unguarded_lookup_form_and_preserves_code_after_cfg_test_hel
             "family phrase outside WHERE (string literal in SELECT)",
             "select 'doc_type is not distinct from ''cycle''' from document where blob_sha256 = $1",
         ),
+        (
+            "family filter joined with OR",
+            "select id from document where blob_sha256 = $1 or (doc_type is not distinct from 'cycle') = false",
+        ),
+        (
+            "family filter followed by OR",
+            "select id from document where (doc_type is not distinct from 'cycle') = false or blob_sha256 = $1",
+        ),
+        (
+            "CTE alias over document",
+            "with docs as (select id, blob_sha256 from document) select d.id from docs d where d.blob_sha256 = $1",
+        ),
+        (
+            "IS NOT DISTINCT FROM comparison",
+            "select id from document where blob_sha256 is not distinct from $1",
+        ),
+        (
+            "tuple comparison",
+            "select id from document where (profile_id, blob_sha256) = ($1, $2)",
+        ),
+        (
+            "family predicate only in unrelated subquery",
+            "select d.id from document d where d.blob_sha256 = $1 and exists (select 1 from document other where other.id = $2 and (other.doc_type is not distinct from 'cycle') = false)",
+        ),
+        (
+            "family predicate on different document alias",
+            "select d.id from document d join document other on other.id = d.derived_from where d.blob_sha256 = $1 and (other.doc_type is not distinct from 'cycle') = false",
+        ),
     ];
     for (label, sql) in bad_forms {
         assert!(
@@ -334,7 +734,23 @@ fn guard_flags_every_unguarded_lookup_form_and_preserves_code_after_cfg_test_hel
         );
     }
 
-    // `production_source` must NOT cut at `#[cfg(test)] fn helper()`, only at `#[cfg(test)] mod tests`.
+    // Char literals (`'"'`, `b'"'`) and raw strings (`r#"..."#`) must be scanned cleanly.
+    let char_and_raw_sample = r####"
+fn quotes<'a>(s: &'a str) -> bool {
+    let _c = '"';
+    let _b = b'"';
+    let _q = r#"select id from document where blob_sha256 = $1"#;
+    s.is_empty()
+}
+"####;
+    let lits = string_literals(char_and_raw_sample);
+    assert!(
+        lits.iter().any(|(_, s)| is_unguarded_document_blob_lookup(s)),
+        "scanner must skip char/byte literals and extract raw strings: {lits:?}"
+    );
+
+    // `production_source` must blank ONLY `#[cfg(test)] mod tests { ... }`, preserving line numbers
+    // and continuing to scan production items placed AFTER the test module.
     let sample = r#"
 fn before() {}
 
@@ -351,6 +767,10 @@ mod tests {
         let _q = "select id from document where blob_sha256 = $1";
     }
 }
+
+fn production_after_mod_tests() {
+    let _q = "select id from document where blob_sha256 = $2";
+}
 "#;
     let prod = production_source(sample);
     assert!(
@@ -359,6 +779,17 @@ mod tests {
     );
     assert!(
         !prod.contains("fn ignored()"),
-        "production_source failed to cut at #[cfg(test)] mod tests"
+        "production_source failed to blank #[cfg(test)] mod tests"
+    );
+    assert!(
+        prod.contains("production_after_mod_tests"),
+        "production_source dropped production code after #[cfg(test)] mod tests"
+    );
+    let post_test_lits = string_literals(&prod);
+    assert!(
+        post_test_lits
+            .iter()
+            .any(|(line, s)| *line == 19 && s.contains("blob_sha256 = $2") && is_unguarded_document_blob_lookup(s)),
+        "production lookup after mod tests must keep its exact line number and be flagged: {post_test_lits:?}"
     );
 }

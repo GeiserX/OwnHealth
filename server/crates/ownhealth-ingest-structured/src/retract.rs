@@ -143,7 +143,8 @@ pub fn retract_document_facts<'c>(
         // the documents it brought in with it (a child can sit on another profile once it moved), each
         // profile in its order.
         let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, document_id, None).await?;
-        match retract_locked_document_facts(&mut tx, document_id, reason, &locked).await {
+        // Internal helper with no caller permission (used by tests and background jobs).
+        match retract_locked_document_facts(&mut tx, document_id, reason, &locked, true).await {
             Ok(done) => {
                 tx.commit().await?;
                 Ok(done)
@@ -160,18 +161,10 @@ pub fn retract_document_facts<'c>(
 /// (`review_locks::lock_document_for_change` or `lock_document_for_retraction`): `state` is what those
 /// locked. Only children in its tree are retracted, and only its peers are imported again: a child or a
 /// peer that became active after the locks were taken is not locked, and stays as it is.
+///
+/// `can_touch_cycle` must be `true` only when the caller holds Cycle authority (`CYCLE_DATA`);
+/// when `false`, a withdrawal that would retract or reveal a Cycle entry or period is refused.
 pub fn retract_locked_document_facts<'c>(
-    conn: &'c mut PgConnection,
-    document_id: Uuid,
-    reason: &'c str,
-    state: &'c DocumentState,
-) -> BoxFuture<'c, Result<Value>> {
-    retract_locked_document_facts_with_cycle_access(conn, document_id, reason, state, true)
-}
-
-/// [`retract_locked_document_facts`], requiring Cycle authority when `can_touch_cycle` is `false`
-/// and the withdrawal would retract or reveal a Cycle entry or period.
-pub fn retract_locked_document_facts_with_cycle_access<'c>(
     conn: &'c mut PgConnection,
     document_id: Uuid,
     reason: &'c str,
@@ -192,7 +185,7 @@ pub fn retract_locked_document_facts_with_cycle_access<'c>(
         .fetch_all(&mut *conn)
         .await?;
         for child in &children {
-            retract_locked_document_facts_with_cycle_access(&mut *conn, *child, reason, state, can_touch_cycle).await?;
+            retract_locked_document_facts(&mut *conn, *child, reason, state, can_touch_cycle).await?;
         }
         retract_cycle_rows(&mut *conn, document_id, reason, &mut records, state, can_touch_cycle).await?;
         let mut tables: Vec<&str> = LIFECYCLE_TABLES.to_vec();
