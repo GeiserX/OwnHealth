@@ -1109,3 +1109,109 @@ fn test_printed_units_read_as_before_the_siemens_and_litre_atoms() {
         "a conductance never converts to a time"
     );
 }
+
+/// Some US labs print how a value was obtained after its unit: `mg/dL (calc)` on a calculated LDL.
+/// The note is not part of the unit. Parentheses that belong to a unit stay, and a note with no unit
+/// before it is still no unit.
+#[tokio::test]
+async fn test_a_method_note_after_the_unit_is_not_part_of_the_unit() {
+    for (printed, ucum) in [
+        ("mg/dL (calc)", Some("mg/dL")),
+        ("MG/DL (CALC)", Some("mg/dL")),
+        ("mg/dL(calc)", Some("mg/dL")),
+        ("mg/dL (calc.)", Some("mg/dL")),
+        ("mg/dL (calculated)", Some("mg/dL")),
+        ("mmol/L (calc)", Some("mmol/L")),
+        ("(calc)", None),
+        ("(CALC)", None),
+        ("mg/dL calc", None),
+        ("mg/dL (fasting)", None),
+        ("g/(24.h)", Some("g/(24.h)")),
+        ("x10(3)/uL", Some("10*3/uL")),
+    ] {
+        assert_eq!(to_ucum(printed).as_deref(), ucum, "{printed}");
+    }
+    let row = async |name: &'static str, value: &'static str, unit: Option<&'static str>| {
+        let x = n::DeriveIn {
+            printed_name: name,
+            printed_unit: unit,
+            unit_ucum: None,
+            value: Some(d(value)),
+            comparator: None,
+            text_code: None,
+            printed_value: Some(value),
+            range: None,
+            printed_flag: None,
+            lang: "en",
+            specimen: None,
+            method: None,
+            provider: None,
+            loinc: None,
+            household_id: None,
+            profile_id: None,
+        };
+        let (derived, _, checks) = n::derive(None, &x).await.unwrap_or_else(|e| panic!("{e}"));
+        let failed: Vec<String> = checks
+            .iter()
+            .filter(|c| !c.ok)
+            .filter_map(|c| c.reason.clone())
+            .collect();
+        (derived.loinc, derived.value_canonical, failed)
+    };
+    for (name, value, unit, loinc) in [
+        ("LDL Cholesterol", "100", Some("mg/dL (calc)"), "13457-7"),
+        ("LDL Cholesterol", "100", Some("MG/DL (CALC)"), "13457-7"),
+        ("Non-HDL cholesterol", "130", Some("mg/dL (calc)"), "43396-1"),
+        ("Cholesterol/HDL ratio", "3.5", Some("(calc)"), "9830-1"),
+    ] {
+        assert_eq!(
+            row(name, value, unit).await,
+            (Some(loinc.to_string()), Some(d(value)), vec![]),
+            "{name} {unit:?}"
+        );
+    }
+    // A name that names a method keeps it: the note in the unit column never overrules the name.
+    for name in ["LDL cholesterol (direct)", "LDL cholesterol (calculated)", "LDL direct"] {
+        assert_eq!(
+            row(name, "100", Some("mg/dL (calc)")).await,
+            row(name, "100", Some("mg/dL")).await,
+            "{name}"
+        );
+    }
+    // When neither the name nor its alias names a method, the note does. A German `LDL` is the
+    // method-agnostic code on its own and the calculated one with the note.
+    for (unit, loinc, method) in [
+        ("mg/dL", "2089-1", None),
+        ("mg/dL (berechnet)", "13457-7", Some("calculated")),
+        ("mg/dL (calc)", "13457-7", Some("calculated")),
+    ] {
+        let r = res("LDL", "de", Some(unit), None).await;
+        assert_eq!(
+            (r.loinc.as_deref(), r.method.as_deref(), r.reasons.len()),
+            (Some(loinc), method, 0),
+            "LDL {unit}"
+        );
+    }
+    let direct = res("LDL direkt", "de", Some("mg/dL (calc)"), None).await;
+    assert_eq!(
+        (direct.loinc.as_deref(), direct.method.as_deref()),
+        (Some("18262-6"), Some("direct"))
+    );
+    // Re-derivation passes the stored method back in: it reads the row as the import did.
+    let noted = ResolveQuery {
+        lang: "de",
+        unit: Some("mg/dL (calc)"),
+        method: Some("calculated"),
+        ..Default::default()
+    };
+    let again = n::resolve_analyte(None, "LDL", &noted)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(again.loinc.as_deref(), Some("13457-7"));
+    assert_eq!(units::method_note("(CALC)"), Some("calculated"));
+    assert_eq!(units::method_note("mg/dL"), None);
+    assert_eq!(units::method_note("mg/dL (fasting)"), None);
+    // A note alone is no unit: a test that needs one still waits in review.
+    let (_, canonical, failed) = row("Glucose", "90", Some("(calc)")).await;
+    assert!(canonical.is_none() && failed.iter().any(|r| r == "unit_dimension_mismatch"));
+}

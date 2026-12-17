@@ -357,11 +357,18 @@ async fn resolve_read(
     q: &ResolveQuery<'_>,
     ucum: Option<String>,
 ) -> Result<Resolution> {
+    // A note in the unit column (`mg/dL (calc)`) names the method only when nothing else does: a
+    // method the source sent, or a method word in the name (`LDL direct`), is never overruled.
+    let method = q.method.filter(|m| !m.is_empty()).or_else(|| {
+        non_empty(q.unit)
+            .and_then(units::method_note)
+            .filter(|_| resolve::method_from_name(&tables::fold(printed_name)).is_none())
+    });
     let query = resolve::Query {
         lang: q.lang,
         unit_ucum: ucum.as_deref(),
         specimen: q.specimen,
-        method: q.method,
+        method,
         household_id: q.household_id,
         profile_id: q.profile_id,
         text_result: q.text_result,
