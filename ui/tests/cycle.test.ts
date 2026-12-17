@@ -25,6 +25,7 @@ import {
 	writes
 } from '../src/routes/cycle/cycle.ts';
 import * as cycle from '../src/routes/cycle/cycle.ts';
+import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const version = { lifecycle: 'current', status_reason: null, supersedes: null, src: 'src_t', recorded_at: '2026-09-01T10:00:00Z' } as const;
 const entry = (id: string, date: string, lifecycle: CycleEntry['lifecycle'] = 'current'): CycleEntry => ({
@@ -373,4 +374,26 @@ test('periodCycles excludes future starts after asOf and carries start_precision
 	assert.match(page, /bound\(c\.start_on, c\.start_precision \?\? 'day', locale\)/);
 	assert.match(page, /\{#if c\.uncertain\}<span class="chip">\{t\('cy_cycle_uncertain'\)\}<\/span>\{\/if\}/);
 	assert.match(page, /disabled=\{recovering !== null && days\.holds\(recovering\)\}/);
+});
+
+test('codedText renders cycle_document_conflict with translated doc_type and retracted copy in every locale', () => {
+	for (const lang of LANGS) {
+		const table = lang.table as Record<string, string>;
+		const words = {
+			locale: lang.intl,
+			t: (k: string) => table[k] ?? k,
+			tf: (k: string, vars: Record<string, string | number>) =>
+				(table[k] ?? k).replace(/\{(\w+)\}/g, (_, n: string) => String(vars[n] ?? `{${n}}`))
+		};
+		const active = codedText('cycle_document_conflict', { doc_type: 'lab_report', retracted: false }, words);
+		assert.ok(active, `${lang.code}: active conflict must render`);
+		assert.ok(active.includes(table.i2_dt_lab_report), `${lang.code}: must include translated doc_type: ${active}`);
+		assert.ok(!active.includes('lab_report'), `${lang.code}: must not show raw slug: ${active}`);
+
+		const fallback = codedText('cycle_document_conflict', { doc_type: 'unknown_kind', retracted: false }, words);
+		assert.ok(fallback?.includes(table.i2_dt_other), `${lang.code}: unknown doc_type must fall back to i2_dt_other: ${fallback}`);
+
+		const retracted = codedText('cycle_document_conflict', { doc_type: 'wearables', retracted: true }, words);
+		assert.equal(retracted, table.cy_err_cycle_document_conflict_retracted, `${lang.code}: retracted copy`);
+	}
 });

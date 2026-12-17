@@ -192,6 +192,18 @@ export function codedText(code: string, details: Record<string, unknown>, w: Wor
 			end && endPrecision ? w.tf('cy_period_range', { start: from, end: bound(end, endPrecision, w.locale) }) : w.tf('cy_period_open', { start: from });
 		return w.tf('cy_period_overlap_at', { range });
 	}
+	if (code === 'cycle_document_conflict') {
+		if (details.retracted === true) {
+			const retractedKey = 'cy_err_cycle_document_conflict_retracted';
+			if (w.t(retractedKey) !== retractedKey) return w.t(retractedKey);
+		}
+		const key = 'cy_err_cycle_document_conflict';
+		if (w.t(key) === key) return null;
+		const raw = str(details.doc_type) ?? 'other';
+		const dtKey = 'i2_dt_' + raw;
+		const docType = w.t(dtKey) !== dtKey ? w.t(dtKey) : w.t('i2_dt_other');
+		return w.tf(key, { doc_type: docType });
+	}
 	const key = 'cy_err_' + code;
 	if (w.t(key) === key) return null;
 	const lines = Array.isArray(details.lines) ? details.lines.join(', ') : '';

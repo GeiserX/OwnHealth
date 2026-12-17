@@ -118,6 +118,8 @@ export const it: Table = {
 	cy_err_csv_unreadable: "Il file non è un CSV valido.",
 	cy_err_csv_too_many_rows: "Il file ha più di {rows} righe. Dividilo in file più piccoli.",
 	cy_err_one_replacement: "Le righe {lines} cambierebbero lo stesso record salvato. Sostituiscilo da una sola riga e mantienilo nelle altre.",
+	cy_err_cycle_document_conflict: "Questo file è già archiviato come {doc_type} in Documenti. Eliminalo prima lì per importarlo in Ciclo.",
+	cy_err_cycle_document_conflict_retracted: "Questo file è stato rimosso da Documenti in precedenza, quindi non può essere importato in Ciclo. Esporta nuovamente il file dalla tua app.",
 	cy_period_overlap_at: "Questo periodo si sovrappone al periodo salvato {range}. Correggi invece quello.",
 	cy_same_record: "Le righe {lines} cambiano lo stesso record salvato. Sostituiscilo da una sola riga.",
 	cy_in_file: "Nel file",

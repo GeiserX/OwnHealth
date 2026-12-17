@@ -118,6 +118,8 @@ export const ca: Table = {
 	cy_err_csv_unreadable: "El fitxer no és un CSV vàlid.",
 	cy_err_csv_too_many_rows: "El fitxer té més de {rows} files. Divideix-lo en fitxers més petits.",
 	cy_err_one_replacement: "Les línies {lines} canviarien el mateix registre desat. Substitueix-lo des d’una sola línia i conserva’l a les altres.",
+	cy_err_cycle_document_conflict: "Aquest fitxer ja està desat com a {doc_type} a Documents. Suprimeix-lo allà primer per importar-lo a Cicle.",
+	cy_err_cycle_document_conflict_retracted: "Aquest fitxer es va eliminar de Documents abans, així que no es pot importar a Cicle. Exporta el fitxer de nou des de la teva aplicació.",
 	cy_period_overlap_at: "Aquest període se solapa amb el període desat {range}. Corregeix aquell.",
 	cy_same_record: "Les línies {lines} canvien el mateix registre desat. Substitueix-lo des d’una sola línia.",
 	cy_in_file: "Al fitxer",

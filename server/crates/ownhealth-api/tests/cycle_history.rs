@@ -6147,6 +6147,9 @@ async fn cr_import_refuses_reusing_existing_cgm_document_with_409() -> R {
     .await?;
     assert_eq!(s, StatusCode::OK, "{preview}");
     let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
+    let audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
 
     let (s, body) = post_as(
         &a,
@@ -6166,6 +6169,18 @@ async fn cr_import_refuses_reusing_existing_cgm_document_with_409() -> R {
         "Cycle import must refuse reusing a non-cycle document with 409: {body}"
     );
     assert_eq!(body["detail"]["code"], "cycle_document_conflict", "{body}");
+    assert_eq!(body["detail"]["doc_type"], "wearables", "{body}");
+    assert_eq!(body["detail"]["retracted"], false, "{body}");
+    assert!(
+        body["detail"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("delete it there first")),
+        "active 409 must tell the caller how to resolve it: {body}"
+    );
+    let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
 
     // CGM document stays completely untouched and no cycle rows were written.
     let (doc_type, flags, status, profile_id): (Option<String>, Value, String, Option<Uuid>) =
@@ -6230,6 +6245,9 @@ async fn cr_import_refuses_reusing_retracted_cgm_document_with_409() -> R {
     .await?;
     assert_eq!(s, StatusCode::OK, "{preview}");
     let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
+    let audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
 
     let (s, body) = post_as(
         &a,
@@ -6249,6 +6267,18 @@ async fn cr_import_refuses_reusing_retracted_cgm_document_with_409() -> R {
         "Cycle import must refuse reactivating a retracted non-cycle document with 409: {body}"
     );
     assert_eq!(body["detail"]["code"], "cycle_document_conflict", "{body}");
+    assert_eq!(body["detail"]["doc_type"], "wearables", "{body}");
+    assert_eq!(body["detail"]["retracted"], true, "{body}");
+    assert!(
+        body["detail"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("removed from Documents earlier") && m.contains("export the file again")),
+        "retracted 409 must tell the caller how to resolve it: {body}"
+    );
+    let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
 
     let (status, doc_type): (String, Option<String>) =
         sqlx::query_as("select status, doc_type from document where id = $1")
@@ -6689,7 +6719,8 @@ async fn cr_manual_cycle_correction_inherits_predecessor_cgm_restriction() -> R 
     let alex_cookie = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
     drop(c);
 
-    let (s, sam_hist) = get_review_json(&a, &sam_cookie, "/profiles/alex/cycle/history").await?;
+    let query = "/profiles/alex/cycle/history?from=2026-07-01&to=2026-07-31&as_of=2026-07-31";
+    let (s, sam_hist) = get_review_json(&a, &sam_cookie, query).await?;
     assert_eq!(s, StatusCode::OK, "{sam_hist}");
     assert!(
         !sam_hist.to_string().contains(&corr_entry_id),
@@ -6705,9 +6736,372 @@ async fn cr_manual_cycle_correction_inherits_predecessor_cgm_restriction() -> R 
     );
 
     // Alex (with read:wearables) still sees both corrected records.
-    let (s, alex_hist) = get_review_json(&a, &alex_cookie, "/profiles/alex/cycle/history").await?;
+    let (s, alex_hist) = get_review_json(&a, &alex_cookie, query).await?;
     assert_eq!(s, StatusCode::OK, "{alex_hist}");
     assert!(alex_hist.to_string().contains(&corr_entry_id), "{alex_hist}");
     assert!(alex_hist.to_string().contains(&corr_interval_id), "{alex_hist}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_import_refuses_reusing_null_doc_type_document_with_409() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-07-30,light\n";
+
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("untyped.csv"),
+            doc_type: None,
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    sqlx::query("update document set doc_type = null where id = $1")
+        .bind(doc.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
+    let (s, preview) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "untyped.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{preview}");
+    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
+    let audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
+
+    let (s, body) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "untyped.csv",
+            "fingerprint": fp,
+            "resolutions": {},
+        }),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "Cycle import must refuse reusing a document with NULL doc_type with 409: {body}"
+    );
+    assert_eq!(body["detail"]["code"], "cycle_document_conflict", "{body}");
+    assert_eq!(body["detail"]["doc_type"], "other", "{body}");
+    assert_eq!(body["detail"]["retracted"], false, "{body}");
+
+    let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
+
+    let doc_type: Option<String> = sqlx::query_scalar("select doc_type from document where id = $1")
+        .bind(doc.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert!(doc_type.is_none(), "NULL doc_type must stay NULL: {doc_type:?}");
+    assert_eq!(
+        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
+        entries_before
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_import_refuses_file_with_queued_cgm_job_and_job_succeeds_after() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{StoredFile, dispatch_classified_upload_in_zone};
+
+    ownhealth_devices::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = concat!(
+        "Index,Timestamp (YYYY-MM-DDThh:mm:ss),Event Type,Event Subtype,Patient Info,Device Info,",
+        "Source Device ID,Glucose Value (mg/dL),Insulin Value (u),Carb Value (grams),Duration (hh:mm:ss),",
+        "Glucose Rate of Change (mg/dL/min),Transmitter Time (Long Integer),Transmitter ID,date,flow\n",
+        "1,2026-07-28T10:00:00,EGV,,,,iOS G7,118,,,,,3456000,7Q2RLX,2026-07-28,light\n"
+    );
+
+    // Queue a CGM intake job for (alex, sha) without running the worker yet (no document exists).
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let stored = [StoredFile {
+        filename: "clarity-cycle.csv".into(),
+        sha256: sha.clone(),
+        size: csv.len() as i64,
+    }];
+    let mut tx = a.rt.pool.begin().await?;
+    let dispatched = dispatch_classified_upload_in_zone(
+        &mut tx,
+        a.family.household_id,
+        alex,
+        &stored,
+        &["dexcom_clarity_csv"],
+        Some("Europe/Madrid"),
+    )
+    .await?;
+    tx.commit().await?;
+    let job_id = dispatched["items"][0]["job_id"].as_i64().context("queued cgm job_id")?;
+
+    let docs_before: i64 =
+        sqlx::query_scalar("select count(*) from document where profile_id = $1 and blob_sha256 = decode($2, 'hex')")
+            .bind(alex)
+            .bind(&sha)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(docs_before, 0, "no document row exists yet while CGM job is queued");
+
+    // A writer without read:wearables cannot see the queued CGM job and gets generic 404.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:records", "read:sensitive", "write:records"],
+    )
+    .await?;
+    let (s, sam_prev) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "clarity-cycle.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{sam_prev}");
+    let sam_fp = sam_prev["fingerprint"].as_str().context("sam fp")?.to_string();
+    let sam_audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let (s, sam_body) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "clarity-cycle.csv",
+            "fingerprint": sam_fp,
+            "resolutions": {},
+        }),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "writer without read:wearables must get generic 404 for queued CGM job: {sam_body}"
+    );
+    assert_eq!(sam_body["detail"]["code"], "unknown", "{sam_body}");
+    let sam_audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(sam_audits_after, sam_audits_before);
+
+    // Owner (with read:wearables) gets 409 cycle_document_conflict and writes nothing.
+    let (s, alex_prev) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "clarity-cycle.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{alex_prev}");
+    let alex_fp = alex_prev["fingerprint"].as_str().context("alex fp")?.to_string();
+    let audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let (s, body) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "clarity-cycle.csv",
+            "fingerprint": alex_fp,
+            "resolutions": {},
+        }),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "Cycle import must refuse a file with a queued CGM intake job with 409: {body}"
+    );
+    assert_eq!(body["detail"]["code"], "cycle_document_conflict", "{body}");
+    assert_eq!(body["detail"]["doc_type"], "wearables", "{body}");
+    assert_eq!(body["detail"]["retracted"], false, "{body}");
+    let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
+
+    // The queued CGM job now runs and files its own wearables document.
+    let kinds = ["import.cgm_csv".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    let state: String = sqlx::query_scalar("select state from job where id = $1")
+        .bind(job_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(state, "done", "CGM job must finish cleanly after Cycle refusal");
+
+    let (doc_type, has_cgm): (Option<String>, bool) = sqlx::query_as(
+        "select doc_type, flags ? 'cgm_csv' from document where profile_id = $1 and blob_sha256 = decode($2, 'hex')",
+    )
+    .bind(alex)
+    .bind(&sha)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(doc_type.as_deref(), Some("wearables"));
+    assert!(has_cgm, "CGM worker must file its own wearables document");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_mcp_list_cycle_entries_filters_before_gate_and_pages_after_gate() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    // Older visible manual entry (2026-07-13).
+    let (s, plain) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-07-13", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{plain}");
+
+    // Newer CGM-backed entry (2026-07-14), then manually corrected via REST so its superseded
+    // predecessor is filtered out by default lifecycle while the current successor inherits CGM.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), b"cgm-list-gate-test")?;
+    let mut tx = a.rt.pool.begin().await?;
+    let cgm_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-gate.csv"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", 18)
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    let cgm_src = ownhealth_core::provenance::ensure_src(
+        &mut tx,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(cgm_doc.id),
+            ..ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")))
+        }),
+        Some(alex),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let alex_perm = ownhealth_core::access::effective_permission(
+        &mut tx,
+        &ownhealth_core::access::Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let cgm_entry = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &alex_perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 7, 14).context("date")?,
+            flow: Some("medium".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &ownhealth_core::provenance::SrcRef::Id(cgm_src),
+        "person",
+    )
+    .await?;
+    tx.commit().await?;
+
+    let (s, corr) = post(
+        &a,
+        &format!("/profiles/alex/cycle/{}/correct", cgm_entry.id),
+        json!({"date": "2026-07-14", "flow": "heavy", "reason": "manual edit"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{corr}");
+
+    // Discover the MCP handle of the corrected 2026-07-14 entry using alex's full token.
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let alex_list = tool(
+        &a,
+        &full,
+        "list_cycle_entries",
+        json!({"profile": "alex", "from": "2026-07-01", "to": "2026-07-31"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&alex_list), None, "{alex_list}");
+    let corr_handle = alex_list["structuredContent"]["data"]["records"]
+        .as_array()
+        .context("alex records")?
+        .iter()
+        .find(|r| r["fields"]["date"] == "2026-07-14")
+        .and_then(|r| r["id"].as_str())
+        .context("corrected handle")?
+        .to_string();
+
+    // Sam (no read:wearables):
+    set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
+    let sam = token(&a, "sam", &["alex"], &[], "full").await?;
+
+    // 1. Direct id lookup with default current lifecycle still enforces supersedes ancestry.
+    let by_id = tool(
+        &a,
+        &sam,
+        "list_cycle_entries",
+        json!({"profile": "alex", "id": corr_handle, "from": "2026-07-01", "to": "2026-07-31"}),
+    )
+    .await?;
+    assert_eq!(
+        tool_error(&by_id).as_deref(),
+        Some("unknown"),
+        "id lookup of manually corrected CGM entry must still fail closed: {by_id}"
+    );
+
+    // 2. limit=1 must return the visible 2026-07-13 entry even though the newer 2026-07-14 entry is hidden.
+    let paged = tool(
+        &a,
+        &sam,
+        "list_cycle_entries",
+        json!({"profile": "alex", "from": "2026-07-01", "to": "2026-07-31", "limit": 1}),
+    )
+    .await?;
+    assert_eq!(tool_error(&paged), None, "{paged}");
+    let recs = paged["structuredContent"]["data"]["records"]
+        .as_array()
+        .context("sam records")?;
+    assert_eq!(
+        recs.len(),
+        1,
+        "hidden newer row must not consume the limit=1 slot: {paged}"
+    );
+    assert_eq!(recs[0]["fields"]["date"], "2026-07-13", "{paged}");
     Ok(())
 }

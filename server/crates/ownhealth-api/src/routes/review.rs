@@ -383,8 +383,10 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     };
     // A page holds only items the caller sees: the query is read in batches inside one snapshot,
     // `offset` skips visible items only, and reading stops once the page is full or the query has
-    // no more rows. Each item passes one visibility decision (`opens_document_in` + `item_out`),
-    // so hidden items never consume page slots and the audit names the exact items returned.
+    // no more rows. Each item passes its visibility checks (`visible`, `opens_document_in`, and
+    // `cycle.review_item`) before `offset` is counted, so skipped rows never run `item_out`'s
+    // result-id filter, hidden items never consume page slots, and the audit names the exact items
+    // returned.
     let mut shown_ids: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
     let mut skipped = 0;
@@ -1042,12 +1044,27 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     Ok(Json(json!({"accepted": accepted})))
 }
 
-fn mcp_change_result_filter<'a>(perms: &'a [Permission], item: &'a ReviewItem) -> Option<(&'a Permission, &'a str)> {
+#[doc(hidden)]
+pub fn mcp_change_result_filter<'a>(
+    perms: &'a [Permission],
+    item: &'a ReviewItem,
+) -> Option<(&'a Permission, &'a str)> {
     let perm = item
         .profile_id
         .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))?;
     let record_kind = item.payload.pointer("/draft/record_kind").and_then(Value::as_str)?;
     Some((perm, record_kind))
+}
+
+#[doc(hidden)]
+pub async fn render_review_item_for_test(
+    conn: &mut PgConnection,
+    perms: &[Permission],
+    item: &ReviewItem,
+) -> ownhealth_core::Result<Option<Value>> {
+    item_out(conn, perms, item, &ReviewBatch::default())
+        .await
+        .map_err(|_| ownhealth_core::Error::Invalid("item_out failed".into()))
 }
 
 #[cfg(test)]
@@ -1080,54 +1097,16 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn mcp_change_result_filter_fails_closed_without_perm_or_record_kind() -> anyhow::Result<()> {
-        let db = ownhealth_core::testing::TestDb::new().await?;
-        let mut conn = db.pool.acquire().await?;
-        let f = ownhealth_core::demo::create_rivera_family(&mut conn, "Synthetic review fail-closed").await?;
-        let alex = f.profile("alex");
-        let perm = effective_permission(&mut conn, &Principal::session(f.user("alex"), f.household_id), alex).await?;
-
-        let result_id = Uuid::new_v4();
-        let mut with_kind = accepted_mcp_item(Some(alex), json!({"draft": {"record_kind": "condition"}}));
-        with_kind.result_ids = Some(vec![result_id]);
+    #[test]
+    fn mcp_change_result_filter_returns_none_without_matching_permission() {
+        let profile_id = Uuid::new_v4();
+        let with_kind = accepted_mcp_item(Some(profile_id), json!({"draft": {"record_kind": "condition"}}));
         assert!(mcp_change_result_filter(&[], &with_kind).is_none());
-        assert_eq!(
-            mcp_change_result_filter(std::slice::from_ref(&perm), &with_kind).map(|(_, kind)| kind),
-            Some("condition")
-        );
 
-        let mut without_kind = accepted_mcp_item(Some(alex), json!({"draft": {}}));
-        without_kind.result_ids = Some(vec![result_id]);
-        assert!(mcp_change_result_filter(std::slice::from_ref(&perm), &without_kind).is_none());
+        let without_kind = accepted_mcp_item(Some(profile_id), json!({"draft": {}}));
+        assert!(mcp_change_result_filter(&[], &without_kind).is_none());
 
-        let batch = ReviewBatch::default();
-        let no_perm_out = item_out(&mut conn, &[], &with_kind, &batch)
-            .await
-            .ok()
-            .flatten()
-            .expect("accepted item renders");
-        assert_eq!(
-            no_perm_out["result_ids"],
-            json!([]),
-            "accepted mcp_change with no matching permission must fail closed to []: {no_perm_out}"
-        );
-        let no_kind_out = item_out(&mut conn, std::slice::from_ref(&perm), &without_kind, &batch)
-            .await
-            .ok()
-            .flatten()
-            .expect("accepted item without record_kind renders");
-        assert_eq!(
-            no_kind_out["result_ids"],
-            json!([]),
-            "accepted mcp_change without record_kind must fail closed to []: {no_kind_out}"
-        );
-        let ok_out = item_out(&mut conn, std::slice::from_ref(&perm), &with_kind, &batch)
-            .await
-            .ok()
-            .flatten()
-            .expect("accepted item with permission and record_kind renders");
-        assert_eq!(ok_out["result_ids"], json!([result_id]), "{ok_out}");
-        Ok(())
+        let no_profile = accepted_mcp_item(None, json!({"draft": {"record_kind": "condition"}}));
+        assert!(mcp_change_result_filter(&[], &no_profile).is_none());
     }
 }

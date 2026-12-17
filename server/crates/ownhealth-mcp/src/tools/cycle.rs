@@ -493,9 +493,16 @@ pub async fn list_cycle_entries(call: &mut Call<'_>) -> ToolResult<Answer> {
         backing.insert(view["id"].as_str().unwrap_or_default().to_string(), row.id);
         records.push(view);
     }
-    let (mut records, _) = visible_record_rows(call, records).await?;
+    // Apply id and lifecycle filters before the record gate so only rows eligible for this call
+    // reach `visible_record_rows` (which still follows full `supersedes` ancestry and live
+    // corroborators in SQL for every eligible row). Paging (`limit`/cursor) stays after the gate
+    // so hidden rows never consume page slots or underfill a page.
     let wanted = call.arg_str("id").map(str::to_owned);
     records.retain(|row| wanted.as_deref().is_none_or(|w| row["id"] == w) && lifecycle_matches(call, row));
+    if wanted.is_some() && records.is_empty() {
+        return Err(unknown_record());
+    }
+    let (mut records, _) = visible_record_rows(call, records).await?;
     if wanted.is_some() && records.is_empty() {
         return Err(unknown_record());
     }
