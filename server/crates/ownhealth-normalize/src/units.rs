@@ -4,7 +4,8 @@
 //! A deliberately small UCUM subset (ingestion.md 8.3): the atoms and prefixes that appear on lab
 //! reports, products and quotients, integer exponents, `10*N` factors and `{annotations}`. Every
 //! unit becomes (factor to base units, dimension vector). Base units: g, m, s, mol, plus four
-//! dimensions UCUM treats as arbitrary and we never cross: [IU], [arb'U], eq, [pH], and [HPF].
+//! dimensions UCUM treats as arbitrary and we never cross: [IU], [arb'U], eq, [pH], and [HPF]. The
+//! charge C, UCUM's own base unit, exists only so a received siemens code (`uS`) keeps its meaning.
 //!
 //! Traps this module exists to hold:
 //! * `[IU]` and `U` are different things (U is µmol/min, an enzyme activity) and never convert.
@@ -20,9 +21,9 @@ use num_traits::{One, Zero};
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
-pub const BASES: [&str; 9] = ["g", "m", "s", "mol", "IU", "ARB", "EQ", "PH", "HPF"];
-pub type Dims = [i32; 9];
-pub const ZERO: Dims = [0; 9];
+pub const BASES: [&str; 10] = ["g", "m", "s", "mol", "IU", "ARB", "EQ", "PH", "HPF", "C"];
+pub type Dims = [i32; 10];
+pub const ZERO: Dims = [0; 10];
 
 const G: usize = 0;
 const M: usize = 1;
@@ -33,6 +34,7 @@ const ARB: usize = 5;
 const EQ: usize = 6;
 const PH: usize = 7;
 const HPF: usize = 8;
+const CHARGE: usize = 9;
 
 /// `_dim(**exps)`.
 pub const fn dim(pairs: &[(usize, i32)]) -> Dims {
@@ -78,6 +80,7 @@ fn atom_def(atom: &str) -> Option<(BigRational, Dims, bool)> {
         "g" => (int(1), D_MASS, true),
         "m" => (int(1), dim(&[(M, 1)]), true),
         "L" => (ratio(1, 1000), D_VOL, true),
+        "l" => (ratio(1, 1000), D_VOL, true), // UCUM defines both spellings of the litre
         "s" => (int(1), D_TIME, true),
         "min" => (int(60), D_TIME, false),
         "h" => (int(3600), D_TIME, false),
@@ -93,6 +96,8 @@ fn atom_def(atom: &str) -> Option<(BigRational, Dims, bool)> {
         "[HPF]" => (int(1), dim(&[(HPF, 1)]), false),
         "%" => (ratio(1, 100), ZERO, false),
         "mm[Hg]" => (ratio(133322387415, 1000000), D_PRESSURE, false),
+        // siemens, C2.s/(kg.m2): a conductance, never a time (upper case S, not s)
+        "S" => (ratio(1, 1000), dim(&[(G, -1), (M, -2), (S, 1), (CHARGE, 2)]), true),
         _ => return None,
     })
 }
@@ -286,6 +291,8 @@ struct Parser<'a> {
     tokens: Vec<&'a str>,
     pos: usize,
     depth: usize,
+    /// Every atom of a UCUM code; false is the subset `to_ucum` keeps a printed unit to.
+    coded: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -388,7 +395,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         let exp = exponent(exp, tok, self.code)?;
-        let (f, d) = atom(tok, self.code)?;
+        let (f, d) = atom(tok, self.code, self.coded)?;
         if self.peek().is_some_and(|t| t.starts_with('{')) {
             self.pos += 1; // an annotation glued to the atom: mg{FEU}
         }
@@ -401,14 +408,21 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn atom(tok: &str, code: &str) -> Result<(BigRational, Dims), UnitError> {
-    if let Some((f, d, _)) = atom_def(tok) {
+/// The atoms only a received code may use. On a printed report an upper-case `S` is seconds (`12.5 S`)
+/// and a lower-case `l` is read by `from_printed`, so `to_ucum` never sees them as siemens or litre.
+fn coded_only(atom: &str) -> bool {
+    matches!(atom, "S" | "l")
+}
+
+fn atom(tok: &str, code: &str, coded: bool) -> Result<(BigRational, Dims), UnitError> {
+    let known = |a: &str| atom_def(a).filter(|_| coded || !coded_only(a));
+    if let Some((f, d, _)) = known(tok) {
         return Ok((f, d));
     }
     let mut chars = tok.chars();
     if let Some(first) = chars.next()
         && let Some(p) = prefix(first)
-        && let Some((f, d, true)) = atom_def(chars.as_str())
+        && let Some((f, d, true)) = known(chars.as_str())
     {
         return Ok((p * f, d));
     }
@@ -417,6 +431,10 @@ fn atom(tok: &str, code: &str) -> Result<(BigRational, Dims), UnitError> {
 
 /// Parse a UCUM code from our subset. Annotations count as 1.
 pub fn parse_ucum(code: &str) -> Result<Unit, UnitError> {
+    parse(code, true)
+}
+
+fn parse(code: &str, coded: bool) -> Result<Unit, UnitError> {
     let tokens: Vec<&str> = TOKEN.find_iter(code).map(|m| m.as_str()).collect();
     if tokens.concat() != code {
         return Err(UnitError(format!("cannot read UCUM {}", py_repr(code))));
@@ -426,6 +444,7 @@ pub fn parse_ucum(code: &str) -> Result<Unit, UnitError> {
         tokens,
         pos: 0,
         depth: 0,
+        coded,
     };
     let (f, d) = p.term()?;
     if let Some(t) = p.peek() {
@@ -517,18 +536,51 @@ pub fn to_ucum(printed: Option<&str>) -> Option<String> {
             .map(|rest| format!("10*{n}/{rest}"))
             .filter(|code| parse_ucum(code).is_ok());
     }
-    if parse_ucum(&s).is_ok() {
+    if parse(&s, false).is_ok() {
         return Some(s); // already valid UCUM, case and all: keep it
     }
     from_printed(&low)
 }
 
-/// A unit code received in a UCUM field, read the way every printed unit is read. A spelling
-/// `to_ucum` reads becomes its canonical code (`bil/L` is `10*9/L`, `K/uL` is `10*3/uL`, `mg/dl` is
-/// `mg/dL`). A valid code outside our parser's subset (`Cel`, `[lb_av]`) reads to nothing and stays
-/// as received. The FHIR import and re-derivation both call this, so they always agree.
+/// The UCUM code a received unit code stands for, or None when we cannot read it. A code our
+/// parser accepts keeps its own meaning: `uS` is microsiemens and `m/uL` metres per microlitre, even
+/// though a report printing them means microseconds or millions. The only rewrite is the litre
+/// spelled `l`, which UCUM defines beside `L` (`mg/dl` is `mg/dL`). Only a code the parser rejects
+/// is read as a printed unit (`bil/L` is `10*9/L`, `K/uL` is `10*3/uL`). A count whose exponent may
+/// have lost its superscript (`103/uL`) stays unread, as it does when printed.
+pub fn read_code(code: &str) -> Option<String> {
+    if LOST_EXPONENT.is_match(&code.to_lowercase()) {
+        return None;
+    }
+    if parse_ucum(code).is_ok() {
+        return Some(upper_litre(code));
+    }
+    to_ucum(Some(code))
+}
+
+/// A unit code received in a UCUM field as we store it: `read_code`'s reading, or the code as
+/// received when we cannot read it (`Cel`, `[lb_av]`). The FHIR import and re-derivation both call
+/// this, so they always agree.
 pub fn received_code(code: &str) -> String {
-    to_ucum(Some(code)).unwrap_or_else(|| code.to_string())
+    read_code(code).unwrap_or_else(|| code.to_string())
+}
+
+/// A parsed code with every litre atom spelled `L`: `mg/dl` is `mg/dL`, `l` is `L`.
+fn upper_litre(code: &str) -> String {
+    TOKEN
+        .find_iter(code)
+        .map(|m| {
+            let tok = m.as_str();
+            let mut chars = tok.chars();
+            let litre = tok == "l"
+                || (chars.next().and_then(prefix).is_some() && chars.as_str() == "l" && atom_def(tok).is_none());
+            if litre {
+                format!("{}L", &tok[..tok.len() - 1])
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect()
 }
 
 /// `re.split(r"([/.])", s)`: the pieces with the separators kept.

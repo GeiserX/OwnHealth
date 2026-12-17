@@ -1055,3 +1055,57 @@ fn test_a_received_ucum_code_is_stored_as_its_canonical_code() {
         assert_eq!(received_code(code), want, "{code}");
     }
 }
+
+/// A received code our parser accepts keeps its own meaning. The siemens atom `S` is a conductance,
+/// never a time, and `m/uL` is metres per microlitre, never millions. The only rewrite is the litre
+/// spelled `l`, which UCUM defines beside `L`.
+#[test]
+fn test_a_valid_received_code_keeps_its_meaning() {
+    use ownhealth_normalize::units::{parse_ucum, received_code};
+    let read = |code: &str| parse_ucum(code).unwrap_or_else(|e| panic!("{code}: {e:?}"));
+    let seconds = read("s");
+    for code in ["uS", "mS", "kS", "S", "uS/cm"] {
+        assert_ne!(read(code).dims, seconds.dims, "{code} is a conductance, not a time");
+        assert_eq!(received_code(code), code, "{code}");
+    }
+    assert_eq!(read("mS").factor, read("uS").factor * read("10*3").factor);
+    assert_eq!(read("m/uL").dims, read("/m2").dims, "m/uL is metres per microlitre");
+    assert_eq!(received_code("m/uL"), "m/uL");
+    for (code, want) in [
+        ("l", "L"),
+        ("dl", "dL"),
+        ("fl", "fL"),
+        ("mL/min", "mL/min"),
+        ("ml/min", "mL/min"),
+    ] {
+        assert_eq!(received_code(code), want, "{code}");
+        assert_eq!(read(code).factor, read(want).factor, "{code}");
+    }
+}
+
+/// The siemens and lower-case litre atoms are read only in a received code. Every printed unit reads
+/// as it did before they existed: an upper-case `S` on a report is still seconds, `m/uL` still
+/// millions per microlitre, and a time still converts.
+#[test]
+fn test_printed_units_read_as_before_the_siemens_and_litre_atoms() {
+    for (printed, ucum) in [
+        ("S", "s"),
+        ("s", "s"),
+        ("sec", "s"),
+        ("ms", "ms"),
+        ("uS", "us"),
+        ("mg/dl", "mg/dL"),
+        ("mmol/l", "mmol/L"),
+        ("U/l", "U/L"),
+        ("fl", "fL"),
+        ("m/uL", "10*6/uL"),
+    ] {
+        assert_eq!(to_ucum(printed).as_deref(), Some(ucum), "{printed}");
+    }
+    assert_eq!(conv(d("90"), "s", "min", "pt"), Some(d("1.5")));
+    assert_eq!(
+        conv(d("1"), "mS", "s", "pt"),
+        None,
+        "a conductance never converts to a time"
+    );
+}

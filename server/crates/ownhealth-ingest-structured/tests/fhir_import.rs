@@ -3372,6 +3372,86 @@ async fn rederive_leaves_a_row_stored_with_the_code_as_sent() -> R {
     Ok(())
 }
 
+/// A received code that is valid UCUM keeps its own meaning through import and re-derivation:
+/// `uS`, `mS` and `S` are conductances, never the microseconds, milliseconds and seconds a printed
+/// unit would be read as.
+#[tokio::test]
+async fn a_siemens_code_keeps_its_meaning_through_import_and_rederive() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let bundle = lab_bundle(
+        "conductance-1",
+        &[
+            ("c1", "99999-5", 5, "uS", "2026-06-02T09:00:00+02:00"),
+            ("c2", "99999-5", 6, "mS", "2026-06-03T09:00:00+02:00"),
+            ("c3", "99999-5", 7, "S", "2026-06-04T09:00:00+02:00"),
+        ],
+    )?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "conductance.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (3, 0), "{:?}", s.reasons);
+    let mut stored: Vec<Option<String>> = obs(&mut tx, p).await?.into_iter().map(|o| o.unit_ucum).collect();
+    stored.sort();
+    let want = ["S", "mS", "uS"].map(|u| Some(u.to_string()));
+    assert_eq!(stored, want, "imported with the code as sent");
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(p), None).await?, 0);
+    let mut after: Vec<Option<String>> = obs(&mut tx, p).await?.into_iter().map(|o| o.unit_ucum).collect();
+    after.sort();
+    assert_eq!(after, want, "re-derivation keeps the code");
+    Ok(())
+}
+
+/// `m/uL` is valid UCUM for metres per microlitre. A printed `m/uL` means millions per microlitre,
+/// but a received code keeps its own meaning: a red cell count coded `m/uL` cannot convert, so it
+/// waits in review and is never stored as millions per microlitre, at import or after re-derivation.
+#[tokio::test]
+async fn a_metre_code_on_a_cell_count_waits_in_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let bundle = lab_bundle("rbc-1", &[("rbc", "789-8", 5, "m/uL", "2026-06-02T09:00:00+02:00")])?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "rbc.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (0, 1), "{:?}", s.reasons);
+    assert!(s.reasons.contains_key("unit_unconvertible"), "{:?}", s.reasons);
+    let held = items(&mut tx, doc, Some("candidate_row")).await?;
+    let row = &held[0].payload["observation"];
+    assert_eq!(row["unit_ucum"], "m/uL", "{row}");
+    assert!(row["value_canonical"].is_null(), "{row}");
+    // a person who accepts it anyway keeps the code; re-derivation never reads it as millions
+    review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
+    ownhealth_normalize::rederive(&mut tx, Some(p), None).await?;
+    let after = obs(&mut tx, p).await?;
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        (after[0].unit_ucum.as_deref(), after[0].value_canonical),
+        (Some("m/uL"), None),
+        "{after:?}"
+    );
+    Ok(())
+}
+
 /// A lab bundle for alex: one Observation per `(id, loinc, value, unit, effectiveDateTime)`.
 fn lab_bundle(bundle_id: &str, results: &[(&str, &str, u32, &str, &str)]) -> anyhow::Result<Value> {
     let ips: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;

@@ -58,12 +58,22 @@ pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, false).await
+    normalize_with_previous(conn, row, None, None, false, None).await
+}
+
+/// Normalize a row from a structured source that sent a UCUM code: the code is the unit, read by
+/// `units::read_code`, so a printed spelling never changes what a valid code means.
+pub async fn normalize_coded_row(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    unit_ucum: Option<&str>,
+) -> Result<Normalized> {
+    normalize_with_previous(conn, row, None, None, false, unit_ucum).await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, true).await
+    normalize_with_previous(conn, row, None, None, true, None).await
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -100,7 +110,7 @@ pub async fn normalize_correction(
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
-    normalize_with_previous(conn, row, Some(previous), corrected_value, false).await
+    normalize_with_previous(conn, row, Some(previous), corrected_value, false, None).await
 }
 
 async fn normalize_with_previous(
@@ -109,6 +119,7 @@ async fn normalize_with_previous(
     previous: Option<&Observation>,
     corrected_value: Option<ParsedValue>,
     pdf: bool,
+    unit_ucum: Option<&str>,
 ) -> Result<Normalized> {
     let prof = profile(&mut *conn, row.profile_id).await?;
     let unchanged_value = previous.filter(|old| corrected_value.is_none() && old.printed_value == row.printed_value);
@@ -219,6 +230,7 @@ async fn normalize_with_previous(
         &DeriveIn {
             printed_name: row.printed_name,
             printed_unit: row.printed_unit,
+            unit_ucum,
             value: pv.value,
             comparator: pv.comparator.as_deref(),
             text_code: pv.text_code.as_deref(),
@@ -721,6 +733,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             &DeriveIn {
                 printed_name: &r.printed_name,
                 printed_unit,
+                unit_ucum: keep_unit.as_deref().filter(|u| !u.is_empty()),
                 value: r.value_num,
                 comparator: r.value_cmp.as_deref(),
                 text_code: r.value_code.as_deref(),

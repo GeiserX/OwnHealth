@@ -44,8 +44,8 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, add_alias, age_at, judging_range, normalize_correction, normalize_pdf_row, normalize_row, range_language,
-    rederive, register, report_provider, stored_numeric_range,
+    AliasIn, add_alias, age_at, judging_range, normalize_coded_row, normalize_correction, normalize_pdf_row,
+    normalize_row, range_language, rederive, register, report_provider, stored_numeric_range,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.1";
@@ -347,6 +347,16 @@ pub async fn resolve_analyte(
     q: &ResolveQuery<'_>,
 ) -> Result<Resolution> {
     let ucum = non_empty(q.unit).and_then(to_ucum);
+    resolve_read(conn, printed_name, q, ucum).await
+}
+
+/// `resolve_analyte` with the unit already read: a received code is read by `units::read_code`.
+async fn resolve_read(
+    conn: Option<&mut PgConnection>,
+    printed_name: &str,
+    q: &ResolveQuery<'_>,
+    ucum: Option<String>,
+) -> Result<Resolution> {
     let query = resolve::Query {
         lang: q.lang,
         unit_ucum: ucum.as_deref(),
@@ -514,6 +524,9 @@ pub fn apply_derived_identity(
 pub struct DeriveIn<'a> {
     pub printed_name: &'a str,
     pub printed_unit: Option<&'a str>,
+    /// A UCUM code a structured source sent. When present it is the unit, read by
+    /// `units::read_code`: a valid code keeps its meaning and no printed spelling rereads it.
+    pub unit_ucum: Option<&'a str>,
     pub value: Option<Decimal>,
     pub comparator: Option<&'a str>,
     pub text_code: Option<&'a str>,
@@ -548,7 +561,11 @@ async fn derive_measurement(
     use text::py_repr;
     let mut checks: Vec<Check> = Vec::new();
     let text_result = x.value.is_none() && x.text_code.is_some();
-    let mut res = resolve_analyte(
+    let printed_ucum = match non_empty(x.unit_ucum) {
+        Some(code) => units::read_code(code),
+        None => non_empty(x.printed_unit).and_then(to_ucum),
+    };
+    let mut res = resolve_read(
         conn,
         x.printed_name,
         &ResolveQuery {
@@ -562,12 +579,12 @@ async fn derive_measurement(
             text_result,
             lookup: false,
         },
+        printed_ucum.clone(),
     )
     .await?;
     let codes = tables::loinc_codes();
     let given = non_empty(x.loinc);
     let code = given.and_then(|l| codes.get(l));
-    let printed_ucum = non_empty(x.printed_unit).and_then(to_ucum);
     if let (Some(l), None) = (given, code) {
         // A structured source can supply a valid code with no local mapping. A candidate
         // group suggested by the name needs a separate identity check even in that case.

@@ -556,8 +556,9 @@ fn value(src: &Value) -> Option<ValueFields> {
             .then(|| q.get("code").filter(|c| !c.is_null()).map(text_of))
             .flatten()
             .filter(|c| !c.is_empty());
-        // The received code is evidence: read it as any unit is read and keep only the canonical
-        // code, so `bil/L` is stored as `10*9/L` and `mg/dl` as `mg/dL`, never as sent.
+        // The received code is evidence. A valid UCUM code keeps its meaning (`uS`, `m/uL`), with
+        // the litre spelled `L` (`mg/dl` is `mg/dL`); only a code UCUM rejects is read as a printed
+        // unit, so `bil/L` is stored as `10*9/L`, never as sent.
         let ucum = code.map(|c| received_code(&c));
         let mut checks = Vec::new();
         if ucum.is_none() {
