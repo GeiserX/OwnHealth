@@ -486,8 +486,7 @@ pub async fn export_profile_for<W: Write + Seek>(
     .await?;
     let mut hidden_docs: HashSet<Uuid> = HashSet::new();
     for (id, doc_type, cgm) in classified {
-        let doc_hidden = !reach.opens(ownhealth_core::documents::scope_for(doc_type.as_deref(), cgm))
-            || (!reach.cycle_cgm && cgm && !reach.wearables.0);
+        let doc_hidden = !reach.opens(ownhealth_core::documents::scope_for(doc_type.as_deref(), cgm));
         let cgm_cycle_hidden = !reach.cycle_cgm && cgm;
         if doc_hidden {
             hidden.hide(id.to_string());

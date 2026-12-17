@@ -1844,6 +1844,57 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
 }
 
 #[tokio::test]
+async fn option_a_zip_export_keeps_ordinary_cgm_document_without_wearables_scope() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path().join("blobs"))?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera").await?;
+    let pid = family.profile("alex");
+
+    let bytes = b"date,glucose\n2026-08-03,108\n";
+    let sha = blobs.put_bytes(BlobOwner::Profile(pid), bytes)?;
+    let cgm_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("ordinary-cgm.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(family.household_id, Some(pid), &sha, "text/csv", bytes.len() as i64)
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = jsonb_set(coalesce(flags, '{}'::jsonb), '{cgm_csv}', 'true'::jsonb) where id = $1",
+    )
+    .bind(cgm_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // Exporter lacks `read:wearables` (`cycle_cgm: false`, `wearables: (false, false)`):
+    // ordinary CGM documents must still be included in the profile ZIP archive, matching d30a8392.
+    let mut conn = db.pool.acquire().await?;
+    let mut out = Cursor::new(Vec::new());
+    let reach = ExportReach {
+        cycle: true,
+        cycle_cgm: false,
+        wearables: (false, false),
+    };
+    let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
+    let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let doc_refs = read_optional_utf8(&mut z, "fhir/DocumentReference.ndjson")?;
+    assert!(
+        doc_refs.contains(&cgm_doc.id.to_string()),
+        "ordinary CGM document must remain in ZIP export when exporter lacks read:wearables: {doc_refs}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn cr_zip_export_omits_daily_observations_for_redacted_daily_doc() -> R {
     use anyhow::Context;
     use ownhealth_core::access::{Principal, lock_own_permission};

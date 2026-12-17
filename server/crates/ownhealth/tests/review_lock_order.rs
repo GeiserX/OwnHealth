@@ -1050,15 +1050,13 @@ async fn review_lock_order_file_plans_find_their_documents_by_the_digest_index()
         conditions.iter().any(|condition| condition.contains("blob_sha256")),
         "document_profile_blob is not sought by digest: {conditions:?} in {plan:#}"
     );
-    let indexdef: String = sqlx::query_scalar(
-        "select indexdef from pg_indexes where schemaname = current_schema() and indexname = 'document_profile_blob'",
-    )
-    .fetch_one(&f.db.pool)
-    .await?;
-    let indexdef_lower = indexdef.to_ascii_lowercase();
-    assert!(
-        indexdef_lower.contains("doc_type") && indexdef_lower.contains("'cycle'"),
-        "document_profile_blob must key on the cycle family expression: {indexdef}"
+    let indexdef: String = sqlx::query_scalar("select pg_get_indexdef('document_profile_blob'::regclass)")
+        .fetch_one(&f.db.pool)
+        .await?;
+    assert_eq!(
+        indexdef,
+        "CREATE UNIQUE INDEX document_profile_blob ON public.document USING btree (COALESCE(profile_id, household_id), blob_sha256, ((NOT (doc_type IS DISTINCT FROM 'cycle'::text))))",
+        "document_profile_blob must match the exact cycle-family index definition"
     );
     Ok(())
 }

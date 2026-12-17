@@ -1029,7 +1029,7 @@ async fn store_document(
                 None => {
                     let existing = find_by_blob(&mut *conn, Some(d.household_id), d.profile_id, &sha, family)
                         .await?
-                        .ok_or_else(|| Error::NotFound("concurrent document insert disappeared".into()))?;
+                        .ok_or_else(|| Error::Lifecycle("concurrent document insert disappeared".into()))?;
                     (existing.id, false)
                 }
             }

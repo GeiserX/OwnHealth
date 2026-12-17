@@ -2038,24 +2038,23 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
         let bytes = std::fs::read(&path)?;
         std::fs::remove_file(&path)?;
         let members = ownhealth_auth::testing::unzip(&bytes)?;
-        // the original CSV goes with its DocumentReference: absent without the wearables gate, the
-        // fixture's own bytes with both gates
+        // Under Option A, `doc` is an ordinary `wearables` document (so ZIP export includes it for
+        // any manager, matching d30a8392), while the cycle records backed by `doc` (`old_id` and
+        // its correction `successor`) stay behind both gates (`cycle_cgm`).
         let original = members.get(&member).cloned();
+        assert_eq!(
+            original.as_deref(),
+            Some(TRACKER.as_bytes()),
+            "{categories:?}: ordinary wearables document stays in ZIP export"
+        );
         let zip: String = members
             .into_iter()
             .map(|(name, body)| format!("{name}\n{}\n", String::from_utf8_lossy(&body)))
             .collect();
-        paths.push(("ZIP export", zip.contains(&doc.to_string())));
-        if opens {
-            assert_eq!(
-                original.as_deref(),
-                Some(TRACKER.as_bytes()),
-                "{categories:?}: the original file"
-            );
-        } else {
-            assert_eq!(original, None, "{categories:?}: the original file");
-            assert!(!zip.contains(&member), "{categories:?}: no entry names the file");
-        }
+        paths.push((
+            "ZIP export",
+            zip.contains(&successor) || zip.contains(&old_id.to_string()),
+        ));
         let wrong: Vec<&str> = paths
             .iter()
             .filter(|(_, shown)| *shown != opens)
@@ -6580,14 +6579,16 @@ async fn option_a_reimporting_same_ordinary_document_still_dedups_to_one() -> R 
 
 #[tokio::test]
 async fn option_a_deleting_or_sealing_one_family_never_touches_the_other() -> R {
+    use ownhealth_auth::household::{Dropped, drop_moved_copies};
     use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::documents::{Moved, NewDocument, create_document};
 
     let a = app().await?;
     let alex = a.family.profile("alex");
+    let lucia = a.family.profile("lucia");
     let csv = "date,flow\n2026-07-31,light\n";
 
-    // Create both an ordinary document and a cycle document with the same bytes.
+    // Create both an ordinary document and a cycle document with the same bytes on alex.
     let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
     let mut tx = a.rt.pool.begin().await?;
     let ord = create_document(
@@ -6621,137 +6622,404 @@ async fn option_a_deleting_or_sealing_one_family_never_touches_the_other() -> R 
     let cycle_id: Uuid = done["document_id"].as_str().context("cycle_id")?.parse()?;
     assert_ne!(cycle_id, ord.id);
 
-    // Retracting the ordinary document leaves the cycle document, its entries, and the blob intact.
-    let (s, ret) = post_as(
+    // Move the ordinary twin to lucia and run the queued `blobs.drop_moved` job for alex:
+    // the blob on alex must survive because the cycle document still holds it.
+    let (s, moved_resp) = post_as(
         &a,
         "alex",
-        &format!("/documents/{}/retract", ord.id),
-        json!({"reason": "remove ordinary copy"}),
+        &format!("/documents/{}/assign", ord.id),
+        json!({"profile": "lucia"}),
     )
     .await?;
-    assert_eq!(s, StatusCode::OK, "{ret}");
+    assert_eq!(s, StatusCode::OK, "{moved_resp}");
 
-    let (ord_status, cyc_status): (String, String) = sqlx::query_as(
-        "select (select status from document where id = $1), (select status from document where id = $2)",
+    ownhealth_auth::register();
+    let kinds = ["blobs.drop_moved".to_string()];
+    let ran = ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 10, Some(&kinds)).await?;
+    assert_eq!(ran, 1, "expected 1 blobs.drop_moved job to run");
+
+    assert!(
+        a.rt.blobs.exists(BlobOwner::Profile(alex), &sha),
+        "blob on alex must survive drop_moved while the cycle document still holds it"
+    );
+    assert!(
+        a.rt.blobs.exists(BlobOwner::Profile(lucia), &sha),
+        "moved ordinary document's blob must exist on lucia"
+    );
+    let (ord_profile, cyc_status): (Option<Uuid>, String) = sqlx::query_as(
+        "select (select profile_id from document where id = $1), (select status from document where id = $2)",
     )
     .bind(ord.id)
     .bind(cycle_id)
     .fetch_one(&a.rt.pool)
     .await?;
-    assert_eq!(ord_status, "retracted");
+    assert_eq!(ord_profile, Some(lucia));
     assert_eq!(cyc_status, "active");
-    assert!(a.rt.blobs.exists(BlobOwner::Profile(alex), &sha));
 
-    // Retracting the cycle document does not alter the ordinary document; re-uploading the ordinary
-    // document reactivates only the ordinary copy while the cycle copy stays retracted.
-    let (s, ret_c) = post_as(
-        &a,
-        "alex",
-        &format!("/documents/{cycle_id}/retract"),
-        json!({"reason": "remove cycle copy"}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::OK, "{ret_c}");
-
+    // Now remove the last holder on alex (the cycle document) and run drop_moved_copies:
+    // with zero holders left on alex, the blob on alex is unlinked while lucia's copy survives.
     let mut tx = a.rt.pool.begin().await?;
-    let restored = create_document(
-        &mut tx,
-        &NewDocument {
-            filename: Some("ord-shared.csv"),
-            doc_type: Some("wearables"),
-            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+    sqlx::query("delete from cycle_source_link where src_id in (select id from src where document_id = $1)")
+        .bind(cycle_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("delete from cycle_entry where src_id in (select id from src where document_id = $1)")
+        .bind(cycle_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("delete from src where document_id = $1")
+        .bind(cycle_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("delete from document where id = $1")
+        .bind(cycle_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let mut conn = a.rt.pool.acquire().await?;
+    let dropped = drop_moved_copies(
+        &mut conn,
+        &a.rt.blobs,
+        Moved {
+            from: BlobOwner::Profile(alex),
+            shas: vec![sha.clone()],
         },
     )
     .await?;
-    tx.commit().await?;
-    assert_eq!(restored.id, ord.id);
-    assert!(restored.reactivated);
-
-    let (ord_status, cyc_status): (String, String) = sqlx::query_as(
-        "select (select status from document where id = $1), (select status from document where id = $2)",
-    )
-    .bind(ord.id)
-    .bind(cycle_id)
-    .fetch_one(&a.rt.pool)
-    .await?;
-    assert_eq!(ord_status, "active");
-    assert_eq!(cyc_status, "retracted");
+    assert_eq!(
+        dropped,
+        Dropped::Gone(1),
+        "removing the last holder on alex must unlink alex's blob copy"
+    );
+    assert!(
+        !a.rt.blobs.exists(BlobOwner::Profile(alex), &sha),
+        "blob on alex must be gone once no document holds it"
+    );
+    assert!(
+        a.rt.blobs.exists(BlobOwner::Profile(lucia), &sha),
+        "lucia's ordinary copy must remain untouched"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn option_a_migration_1520_replaces_document_profile_blob_without_data_loss() -> R {
-    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::blobs::{BlobOwner, BlobStore};
     use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::migrate;
+    use ownhealth_core::testing::TestDb;
 
-    let a = app().await?;
-    let alex = a.family.profile("alex");
+    const PRE_1520_INDEXDEF: &str = "CREATE UNIQUE INDEX document_profile_blob ON public.document USING btree (COALESCE(profile_id, household_id), blob_sha256)";
+    const POST_1520_INDEXDEF: &str = "CREATE UNIQUE INDEX document_profile_blob ON public.document USING btree (COALESCE(profile_id, household_id), blob_sha256, ((NOT (doc_type IS DISTINCT FROM 'cycle'::text))))";
 
-    // 1. Verify the migrated schema carries the 3-column cycle-family unique index under the same name.
-    let indexdef: String = sqlx::query_scalar(
-        "select indexdef from pg_indexes where schemaname = current_schema() and indexname = 'document_profile_blob'",
-    )
-    .fetch_one(&a.rt.pool)
-    .await?;
-    let lower = indexdef.to_ascii_lowercase();
-    assert!(
-        lower.contains("unique index document_profile_blob")
-            && lower.contains("blob_sha256")
-            && lower.contains("doc_type")
-            && lower.contains("'cycle'"),
-        "document_profile_blob must include the cycle family expression: {indexdef}"
-    );
+    // 1. Build a real pre-1520 database by applying every embedded migration before 1520.
+    let db = TestDb::empty().await?;
+    let migrations = migrate::embedded()?;
+    let before: Vec<_> = migrations.iter().filter(|m| m.version < 1520).cloned().collect();
+    migrate::migrate(&db.pool, &before).await?;
 
-    // 2. Seed an existing ordinary document, simulate the old 2-column index -> new 3-column index
-    // transition in a transaction, and verify zero data loss + both families can coexist.
+    let pre_def: String = sqlx::query_scalar("select pg_get_indexdef('document_profile_blob'::regclass)")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(pre_def, PRE_1520_INDEXDEF);
+
+    // 2. Seed an existing ordinary document on the pre-1520 schema.
+    let temp = tempfile::tempdir()?;
+    let blobs = BlobStore::new(temp.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = ownhealth_core::demo::create_rivera_family(&mut tx, "Pre-1520 upgrade").await?;
+    let alex = family.profile("alex");
     let bytes = b"date,flow\n2026-08-01,light\n";
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
-    let mut tx = a.rt.pool.begin().await?;
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
     let existing = create_document(
         &mut tx,
         &NewDocument {
             filename: Some("pre-migration.csv"),
             doc_type: Some("lab_report"),
-            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", bytes.len() as i64)
+            ..NewDocument::upload(family.household_id, Some(alex), &sha, "text/csv", bytes.len() as i64)
         },
     )
     .await?;
-    sqlx::query("drop index if exists document_profile_blob")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "create unique index document_profile_blob on document (coalesce(profile_id, household_id), blob_sha256)",
-    )
-    .execute(&mut *tx)
-    .await?;
-    // Apply migration 1520's index replacement over the populated table.
-    sqlx::query("drop index if exists document_profile_blob")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "create unique index document_profile_blob on document \
-         (coalesce(profile_id, household_id), blob_sha256, (doc_type is not distinct from 'cycle'))",
-    )
-    .execute(&mut *tx)
-    .await?;
+    tx.commit().await?;
 
+    // 3. Apply the real migration 1520 (and any later migrations) over the populated database.
+    migrate::migrate(&db.pool, &migrations).await?;
+
+    let post_def: String = sqlx::query_scalar("select pg_get_indexdef('document_profile_blob'::regclass)")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(post_def, POST_1520_INDEXDEF);
+
+    // 4. Existing document survives with zero data loss, and a cycle document with the same bytes
+    // can now coexist alongside it.
     let kept_filename: String = sqlx::query_scalar("select filename from document where id = $1")
         .bind(existing.id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&db.pool)
         .await?;
     assert_eq!(kept_filename, "pre-migration.csv");
 
+    let mut tx = db.pool.begin().await?;
     let cycle_doc = create_document(
         &mut tx,
         &NewDocument {
             filename: Some("post-migration-cycle.csv"),
             doc_type: Some("cycle"),
-            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", bytes.len() as i64)
+            ..NewDocument::upload(family.household_id, Some(alex), &sha, "text/csv", bytes.len() as i64)
         },
     )
     .await?;
+    tx.commit().await?;
     assert!(cycle_doc.created);
     assert_ne!(cycle_doc.id, existing.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_document_unique_indexes_match_exact_set() -> R {
+    let a = app().await?;
+    let unique_indexes: Vec<String> = sqlx::query_scalar(
+        "select c.relname::text \
+         from pg_index i \
+         join pg_class c on c.oid = i.indexrelid \
+         join pg_class t on t.oid = i.indrelid \
+         join pg_namespace n on n.oid = t.relnamespace \
+         where n.nspname = current_schema() \
+           and t.relname = 'document' \
+           and i.indisunique \
+         order by c.relname",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        unique_indexes,
+        vec![
+            "document_id_household_id_key".to_string(),
+            "document_pkey".to_string(),
+            "document_profile_blob".to_string(),
+        ],
+        "store_document's targetless ON CONFLICT relies on document_profile_blob being the only non-PK unique index on document"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_retracted_wearables_doc_stays_retracted_and_unleaked_after_cycle_import() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-08-04,medium\n";
+
+    // Seed and retract a wearables document on alex.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let wearables = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("retracted-cgm.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = jsonb_set(coalesce(flags, '{}'::jsonb), '{cgm_csv}', 'true'::jsonb) where id = $1",
+    )
+    .bind(wearables.id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
+
+    let (s, ret) = post_as(
+        &a,
+        "alex",
+        &format!("/documents/{}/retract", wearables.id),
+        json!({"reason": "old export"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{ret}");
+
+    // Grant sam caregiver access with cycle read scopes on alex, WITHOUT `read:wearables`.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
+
+    let (s, prev) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "sam-cycle.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev}");
+    let fp = prev["fingerprint"].as_str().context("fp")?.to_string();
+    let (s, done) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import",
+        json!({"csv": csv, "filename": "sam-cycle.csv", "fingerprint": fp, "resolutions": {}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+
+    let cycle_id: Uuid = done["document_id"].as_str().context("document_id")?.parse()?;
+    assert_ne!(cycle_id, wearables.id);
+    assert!(
+        !done.to_string().contains(&wearables.id.to_string()),
+        "cycle import response must never leak the retracted wearables document id: {done}"
+    );
+
+    let (status, doc_type, has_cgm_flag): (String, Option<String>, bool) =
+        sqlx::query_as("select status, doc_type, flags ? 'cgm_csv' from document where id = $1")
+            .bind(wearables.id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(status, "retracted");
+    assert_eq!(doc_type.as_deref(), Some(WEARABLES_DOC_TYPE));
+    assert!(has_cgm_flag);
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_queued_cgm_job_before_cycle_import_both_succeed_with_two_documents() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{StoredFile, dispatch_classified_upload_in_zone};
+
+    ownhealth_devices::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = concat!(
+        "Index,Timestamp (YYYY-MM-DDThh:mm:ss),Event Type,Event Subtype,Patient Info,Device Info,",
+        "Source Device ID,Glucose Value (mg/dL),Insulin Value (u),Carb Value (grams),Duration (hh:mm:ss),",
+        "Glucose Rate of Change (mg/dL/min),Transmitter Time (Long Integer),Transmitter ID,date,flow\n",
+        "1,2026-08-05T10:00:00,EGV,,,,iOS G7,114,,,,,3456000,7Q2RLX,2026-08-05,light\n"
+    );
+
+    // 1. Queue the CGM import job FIRST (leave it queued while Cycle imports the same bytes).
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let stored = [StoredFile {
+        filename: "queued-dual.csv".into(),
+        sha256: sha.clone(),
+        size: csv.len() as i64,
+    }];
+    let mut tx = a.rt.pool.begin().await?;
+    let dispatched = dispatch_classified_upload_in_zone(
+        &mut tx,
+        a.family.household_id,
+        alex,
+        &stored,
+        &["dexcom_clarity_csv"],
+        Some("Europe/Madrid"),
+    )
+    .await?;
+    tx.commit().await?;
+    let job_id = dispatched["items"][0]["job_id"].as_i64().context("job_id")?;
+
+    // 2. Preview and commit the Cycle import while the CGM job is still queued.
+    let (s, prev) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "queued-dual.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev}");
+    let fp = prev["fingerprint"].as_str().context("fp")?.to_string();
+    let (s, done) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({"csv": csv, "filename": "queued-dual.csv", "fingerprint": fp, "resolutions": {}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let cycle_id: Uuid = done["document_id"].as_str().context("document_id")?.parse()?;
+
+    // 3. Drain the queued CGM job: both succeed and produce 2 separate documents.
+    let kinds = ["import.cgm_csv".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    let state: String = sqlx::query_scalar("select state from job where id = $1")
+        .bind(job_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(state, "done", "queued CGM job must succeed after Cycle import");
+
+    let docs: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
+        "select id, doc_type, flags ? 'cgm_csv' from document \
+         where profile_id = $1 and blob_sha256 = decode($2, 'hex') order by doc_type",
+    )
+    .bind(alex)
+    .bind(&sha)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(docs.len(), 2, "expected 2 separate documents: {docs:?}");
+    assert_eq!(docs[0], (cycle_id, Some("cycle".into()), false));
+    assert_ne!(docs[1].0, cycle_id);
+    assert_eq!(docs[1].1.as_deref(), Some("wearables"));
+    assert!(docs[1].2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_wearables_doc_filed_between_preview_and_commit_is_left_untouched() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-08-06,heavy\n";
+
+    // 1. Preview the Cycle import first.
+    let (s, prev) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "cycle-midflight.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev}");
+    let fp = prev["fingerprint"].as_str().context("fp")?.to_string();
+
+    // 2. File a wearables document with the exact same bytes between preview and commit.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let wearables = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("midflight-cgm.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = jsonb_set(coalesce(flags, '{}'::jsonb), '{cgm_csv}', 'true'::jsonb) where id = $1",
+    )
+    .bind(wearables.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // 3. Commit the Cycle import: succeeds with its own cycle document, leaving the wearables doc untouched.
+    let (s, done) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({"csv": csv, "filename": "cycle-midflight.csv", "fingerprint": fp, "resolutions": {}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let cycle_id: Uuid = done["document_id"].as_str().context("document_id")?.parse()?;
+    assert_ne!(cycle_id, wearables.id);
+
+    let (status, doc_type, filename, has_cgm_flag): (String, Option<String>, String, bool) =
+        sqlx::query_as("select status, doc_type, filename, flags ? 'cgm_csv' from document where id = $1")
+            .bind(wearables.id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(status, "active");
+    assert_eq!(doc_type.as_deref(), Some(WEARABLES_DOC_TYPE));
+    assert_eq!(filename, "midflight-cgm.csv");
+    assert!(has_cgm_flag);
     Ok(())
 }
