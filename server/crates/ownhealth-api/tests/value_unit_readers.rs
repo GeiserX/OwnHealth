@@ -269,19 +269,18 @@ fn guessing_unit_readers_outside_units_are_caught() {
     assert!(ok.is_empty(), "{ok:?}");
 }
 
-/// Files where reading an observation's derived `unit_ucum` is restricted to the explicit allowlist
-/// below: `ownhealth-normalize/src/**`, `ownhealth-core/src/observations.rs`, and
-/// `ownhealth-ingest-structured/src/manual.rs`. Any judge, derive-input, `value_ucum`,
-/// `explicit_ucum`, `previous_unit`, or `rederive` input path that reads `.unit_ucum` fails CI.
-fn is_unit_ucum_guarded(relative: &str) -> bool {
+/// Judge and derive files where `"unit_ucum"` string literals and struct destructuring patterns
+/// (`let Observation { unit_ucum, .. } = ...`) are also forbidden outside explicit allowlist sites.
+fn is_judge_or_derive_file(relative: &str) -> bool {
     relative.starts_with("ownhealth-normalize/src/")
         || relative == "ownhealth-core/src/observations.rs"
         || relative == "ownhealth-ingest-structured/src/manual.rs"
 }
 
-/// Explicit allowlist of `(relative_path, fn_name, receiver_ident)` for `.unit_ucum` reads in
-/// guarded files: storage writes, derive output plumbing, rederive diffing, duplicate comparison,
-/// and edit-change detection. `fn_name == "*"` matches any function in that file.
+/// Explicit allowlist of `(relative_path, fn_name, receiver_ident)` for `.unit_ucum` reads across
+/// every crate's `src/`: storage writes, derive output plumbing, rederive diffing, duplicate
+/// comparison, display/chart unit conversion, and FHIR export rendering. `fn_name == "*"` matches
+/// any function in that file.
 const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
     // `ResolveQuery.unit_ucum`: already resolved through `UnitInput`, never an observation column.
     ("ownhealth-normalize/src/resolve.rs", "*", "q"),
@@ -291,17 +290,45 @@ const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("ownhealth-normalize/src/lib.rs", "apply_derived_identity", "prev"),
     ("ownhealth-normalize/src/lib.rs", "apply_derived_identity", "identity"),
     // Storage writes, duplicate comparison, and rederive diffing in `ownhealth-normalize/src/store.rs`.
+    // Note: `judge` is NOT allowlisted by receiver name (`d`); only `obs.unit_ucum = d.unit_ucum`
+    // is permitted so `let d = &obs; d.unit_ucum` is caught.
     ("ownhealth-normalize/src/store.rs", "normalize_with_previous", "derived"),
     ("ownhealth-normalize/src/store.rs", "duplicates", "derived"),
     ("ownhealth-normalize/src/store.rs", "duplicates", "r"),
     ("ownhealth-normalize/src/store.rs", "diff", "o"),
     ("ownhealth-normalize/src/store.rs", "diff", "d"),
-    ("ownhealth-normalize/src/store.rs", "judge", "d"),
     ("ownhealth-normalize/src/store.rs", "rederive", "derived"),
     // Struct conversion, edit payload, and SQL storage write in `ownhealth-core/src/observations.rs`.
     ("ownhealth-core/src/observations.rs", "correction_input", "self"),
     ("ownhealth-core/src/observations.rs", "apply_with_archive", "self"),
     ("ownhealth-core/src/observations.rs", "commit_observation", "obs"),
+    // FHIR export rendering in `ownhealth-core/src/fhir.rs`.
+    ("ownhealth-core/src/fhir.rs", "of_new", "o"),
+    ("ownhealth-core/src/fhir.rs", "of_stored", "o"),
+    ("ownhealth-core/src/fhir.rs", "reference_range", "self"),
+    ("ownhealth-core/src/fhir.rs", "quantity_unit", "self"),
+    ("ownhealth-core/src/fhir.rs", "try_apply", "self"),
+    // Archive evidence mapping in `ownhealth-core/src/archive.rs`.
+    ("ownhealth-core/src/archive.rs", "reading", "self"),
+    ("ownhealth-core/src/archive.rs", "from_pdf", "obs"),
+    // Dedup comparison and SQL bind in `ownhealth-core/src/dedup.rs`.
+    ("ownhealth-core/src/dedup.rs", "match_observation", "obs"),
+    ("ownhealth-core/src/dedup.rs", "same_manual_observations", "obs"),
+    // PDF import dedup comparison in `ownhealth-ingest-pdf/src/import.rs`.
+    ("ownhealth-ingest-pdf/src/import.rs", "same_value", "old"),
+    ("ownhealth-ingest-pdf/src/import.rs", "same_value", "new"),
+    // FHIR import mapping in `ownhealth-ingest-structured`.
+    ("ownhealth-ingest-structured/src/fhir/mod.rs", "normalize", "row"),
+    ("ownhealth-ingest-structured/src/fhir/mapping.rs", "obs_row", "val"),
+    // Display/chart unit conversion in `ownhealth-api/src/routes/observations.rs`.
+    ("ownhealth-api/src/routes/observations.rs", "shown", "r"),
+    ("ownhealth-api/src/routes/observations.rs", "of", "r"),
+    ("ownhealth-api/src/routes/observations.rs", "trend", "r"),
+    // MCP display serialization.
+    ("ownhealth-mcp/src/tools/propose.rs", "read_as", "o"),
+    ("ownhealth-mcp/src/tools/observations.rs", "obs_row", "r"),
+    // Rules glance display conversion.
+    ("ownhealth-rules/src/glance.rs", "band", "p"),
 ];
 
 fn is_cfg_test_attr(tokens: &[TokenTree], i: usize) -> bool {
@@ -309,10 +336,34 @@ fn is_cfg_test_attr(tokens: &[TokenTree], i: usize) -> bool {
         && matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket && g.stream().to_string().replace(' ', "") == "cfg(test)")
 }
 
-fn scan_unit_ucum_reads(relative: &str, stream: TokenStream, current_fn: Option<&str>, out: &mut Vec<String>) {
+fn is_destructuring_unit_ucum(stream: TokenStream) -> bool {
+    let inner: Vec<TokenTree> = stream.into_iter().collect();
+    for (idx, tt) in inner.iter().enumerate() {
+        if let TokenTree::Ident(id) = tt
+            && id == "unit_ucum"
+        {
+            let prev_is_dot = idx
+                .checked_sub(1)
+                .is_some_and(|j| matches!(&inner[j], TokenTree::Punct(p) if p.as_char() == '.'));
+            if !prev_is_dot {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scan_unit_ucum_reads(
+    relative: &str,
+    stream: TokenStream,
+    current_fn: Option<&str>,
+    in_changed_call: bool,
+    out: &mut Vec<String>,
+) {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut active_fn: Option<String> = current_fn.map(str::to_string);
     let mut skip_next_mod = false;
+    let judge_or_derive = is_judge_or_derive_file(relative);
     let mut i = 0;
     while i < tokens.len() {
         if is_cfg_test_attr(&tokens, i) {
@@ -344,6 +395,25 @@ fn scan_unit_ucum_reads(relative: &str, stream: TokenStream, current_fn: Option<
                     active_fn = Some(name.to_string());
                 }
             }
+            TokenTree::Ident(id) if id == "changed" => {
+                if let Some(TokenTree::Group(g)) = tokens.get(i + 1)
+                    && g.delimiter() == Delimiter::Parenthesis
+                {
+                    scan_unit_ucum_reads(relative, g.stream(), active_fn.as_deref(), true, out);
+                    i += 2;
+                    continue;
+                }
+            }
+            TokenTree::Literal(lit) if judge_or_derive && lit.to_string() == "\"unit_ucum\"" => {
+                let fn_name = active_fn.as_deref().unwrap_or("<top>");
+                let allowed_lit = (relative == "ownhealth-normalize/src/store.rs" && fn_name == "diff")
+                    || (relative == "ownhealth-core/src/observations.rs" && fn_name == "apply_with_archive");
+                if !allowed_lit {
+                    out.push(format!(
+                        "{relative} ({fn_name}): string literal \"unit_ucum\" is disallowed in judge/derive files"
+                    ));
+                }
+            }
             TokenTree::Punct(p) if p.as_char() == '.' => {
                 if let Some(TokenTree::Ident(field)) = tokens.get(i + 1)
                     && field == "unit_ucum"
@@ -358,11 +428,28 @@ fn scan_unit_ucum_reads(relative: &str, stream: TokenStream, current_fn: Option<
                             _ => "<expr>".to_string(),
                         };
                         let fn_name = active_fn.as_deref().unwrap_or("<top>");
+                        // In `apply_with_archive`, allow ONLY `&obs.unit_ucum` inside `changed(...)`.
+                        let preceded_by_amp = i
+                            .checked_sub(2)
+                            .is_some_and(|j| matches!(&tokens[j], TokenTree::Punct(a) if a.as_char() == '&'));
                         let is_changed_cmp = relative == "ownhealth-core/src/observations.rs"
                             && fn_name == "apply_with_archive"
+                            && in_changed_call
+                            && preceded_by_amp
                             && recv == "obs"
                             && !matches!(tokens.get(i + 2), Some(TokenTree::Punct(dot)) if dot.as_char() == '.');
+                        // In `store.rs::judge`, allow ONLY `obs.unit_ucum = d.unit_ucum;` so an
+                        // alias like `let d = &obs; d.unit_ucum` is caught.
+                        let is_judge_derived_write = relative == "ownhealth-normalize/src/store.rs"
+                            && fn_name == "judge"
+                            && recv == "d"
+                            && i >= 5
+                            && matches!(&tokens[i - 5], TokenTree::Ident(o) if o == "obs")
+                            && matches!(&tokens[i - 4], TokenTree::Punct(dot) if dot.as_char() == '.')
+                            && matches!(&tokens[i - 3], TokenTree::Ident(u) if u == "unit_ucum")
+                            && matches!(&tokens[i - 2], TokenTree::Punct(eq) if eq.as_char() == '=' && eq.spacing() == proc_macro2::Spacing::Alone);
                         let allowed = is_changed_cmp
+                            || is_judge_derived_write
                             || UNIT_UCUM_READ_ALLOWLIST
                                 .iter()
                                 .any(|(f, func, r)| *f == relative && (*func == "*" || *func == fn_name) && *r == recv);
@@ -375,7 +462,22 @@ fn scan_unit_ucum_reads(relative: &str, stream: TokenStream, current_fn: Option<
                 }
             }
             TokenTree::Group(g) => {
-                scan_unit_ucum_reads(relative, g.stream(), active_fn.as_deref(), out);
+                if judge_or_derive && g.delimiter() == Delimiter::Brace {
+                    // Flag struct destructuring patterns like `let Observation { unit_ucum, .. } = ...`
+                    // or `Observation { unit_ucum, .. } => ...` in judge/derive files.
+                    let followed_by_pat_op = match tokens.get(i + 1) {
+                        Some(TokenTree::Punct(p)) if p.as_char() == '=' => true,
+                        Some(TokenTree::Ident(id)) if id == "if" => true,
+                        _ => false,
+                    };
+                    if followed_by_pat_op && is_destructuring_unit_ucum(g.stream()) {
+                        let fn_name = active_fn.as_deref().unwrap_or("<top>");
+                        out.push(format!(
+                            "{relative} ({fn_name}): destructures `unit_ucum` in judge/derive file"
+                        ));
+                    }
+                }
+                scan_unit_ucum_reads(relative, g.stream(), active_fn.as_deref(), in_changed_call, out);
             }
             _ => {}
         }
@@ -384,11 +486,14 @@ fn scan_unit_ucum_reads(relative: &str, stream: TokenStream, current_fn: Option<
 }
 
 fn unit_ucum_breaks(relative: &str, source: &str) -> Vec<String> {
-    if !is_unit_ucum_guarded(relative) {
-        return Vec::new();
-    }
     let mut out = Vec::new();
-    scan_unit_ucum_reads(relative, source.parse().expect("tokenize Rust source"), None, &mut out);
+    scan_unit_ucum_reads(
+        relative,
+        source.parse().expect("tokenize Rust source"),
+        None,
+        false,
+        &mut out,
+    );
     out
 }
 
@@ -407,10 +512,8 @@ fn derived_unit_ucum_is_only_read_on_allowlist() {
                 .expect("crate source path")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if is_unit_ucum_guarded(&relative) {
-                let source = std::fs::read_to_string(path).expect("read Rust source");
-                broken.extend(unit_ucum_breaks(&relative, &source));
-            }
+            let source = std::fs::read_to_string(path).expect("read Rust source");
+            broken.extend(unit_ucum_breaks(&relative, &source));
         });
     }
     assert!(broken.is_empty(), "{broken:#?}");
@@ -438,4 +541,50 @@ fn derived_unit_ucum_guard_catches_disallowed_reads() {
         "fn prepare(prev: &Obs) { let _ = prev.unit_ucum.as_deref(); }",
     );
     assert_eq!(b4.len(), 1, "{b4:?}");
+}
+
+#[test]
+fn derived_unit_ucum_guard_catches_apply_archive_bypass() {
+    let b = unit_ucum_breaks(
+        "ownhealth-core/src/observations.rs",
+        "fn apply_with_archive(obs: Obs, mut edited: Edited) { edited.previous_unit_ucum = obs.unit_ucum; }",
+    );
+    assert_eq!(
+        b.len(),
+        1,
+        "must catch `edited.previous_unit_ucum = obs.unit_ucum;`: {b:?}"
+    );
+    let ok = unit_ucum_breaks(
+        "ownhealth-core/src/observations.rs",
+        "fn apply_with_archive(self_u: &Option<String>, obs: &Obs) { let _ = changed(self_u, &obs.unit_ucum); }",
+    );
+    assert!(ok.is_empty(), "{ok:?}");
+}
+
+#[test]
+fn derived_unit_ucum_guard_catches_judge_alias_and_patterns() {
+    let b1 = unit_ucum_breaks(
+        "ownhealth-normalize/src/store.rs",
+        "fn judge(obs: &Obs) { let d = &obs; let _ = d.unit_ucum; }",
+    );
+    assert_eq!(b1.len(), 1, "must catch `let d = &obs; d.unit_ucum` in judge: {b1:?}");
+    let b2 = unit_ucum_breaks(
+        "ownhealth-normalize/src/store.rs",
+        "fn judge(row: &serde_json::Value) { let _ = row.get(\"unit_ucum\"); }",
+    );
+    assert_eq!(b2.len(), 1, "must catch string literal \"unit_ucum\" in judge: {b2:?}");
+    let b3 = unit_ucum_breaks(
+        "ownhealth-normalize/src/store.rs",
+        "fn judge(obs: Obs) { let Obs { unit_ucum, .. } = obs; let _ = unit_ucum; }",
+    );
+    assert_eq!(b3.len(), 1, "must catch destructuring `unit_ucum` in judge: {b3:?}");
+}
+
+#[test]
+fn derived_unit_ucum_guard_catches_routes_read() {
+    let b = unit_ucum_breaks(
+        "ownhealth-api/src/routes/archive.rs",
+        "fn approve(obs: &Obs) { let _ = obs.unit_ucum.as_deref(); }",
+    );
+    assert_eq!(b.len(), 1, "must catch `.unit_ucum` read in routes: {b:?}");
 }

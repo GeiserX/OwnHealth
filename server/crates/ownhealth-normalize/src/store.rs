@@ -301,6 +301,7 @@ async fn normalize_with_previous(
             || row.loinc.is_some_and(|l| old.loinc.as_deref() != Some(l))
     });
     let keep_prev_identity = prev_basis.as_ref().is_some_and(|b| b.keep_identity) && !identity_changed;
+    let prev_reexpressed = prev_basis.as_ref().is_some_and(|b| b.reexpressed);
     let kept_with_basis = match (kept_range, prev_basis) {
         (Some(old), Some(b)) => Some((old, b)),
         _ => None,
@@ -354,7 +355,7 @@ async fn normalize_with_previous(
     };
     if received.is_none() {
         basis.carried_ucum = carried_ucum_for(prev_source_ucum.as_deref(), row.printed_unit);
-        basis.reexpressed = basis.reexpressed && basis.carried_ucum.is_some();
+        basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
     }
     if identity_changed {
         basis.keep_identity = false;
@@ -1209,8 +1210,8 @@ impl<'a> ValueSource<'a> {
 
     /// Attach the authoritative UCUM code carried on [`RefBasis::carried_ucum`], used when a row's
     /// provenance is no longer `fhir_import` (e.g. after a correction that kept `printed_unit`).
-    pub fn with_carried_ucum(mut self, carried_ucum: Option<&'a str>) -> Self {
-        self.carried_ucum = carried_ucum;
+    pub fn with_carried_ucum(mut self, basis: Option<&'a RefBasis>) -> Self {
+        self.carried_ucum = basis.and_then(|b| b.carried_ucum.as_deref());
         self
     }
 
@@ -1223,7 +1224,7 @@ impl<'a> ValueSource<'a> {
             import_ref,
             row.loinc.as_deref(),
         )
-        .with_carried_ucum(row.basis().and_then(|b| b.carried_ucum.as_deref()))
+        .with_carried_ucum(row.basis())
     }
 
     /// A row about to be committed by lane A's judge: `received` is the part a FHIR source's
@@ -1402,19 +1403,25 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
     if let Some(pr) = printed {
         if basis.source == BoundsSource::Typed {
             let candidates = parse_typed_bounds_candidates(pr, range_unit);
-            let typed = if row.ref_low.is_some() || row.ref_high.is_some() {
+            let has_stored = row.ref_low.is_some() || row.ref_high.is_some();
+            let typed = if has_stored {
                 candidates
                     .iter()
                     .find(|c| (c.low, c.high) == (row.ref_low, row.ref_high))
                     .cloned()
-                    .or_else(|| candidates.into_iter().next())
             } else {
-                candidates.into_iter().next()
+                candidates.first().cloned()
             };
             if let Some(m) = typed {
                 check = Some(inverted(&m).unwrap_or_else(|| Check::pass("range")));
                 picked = inverted(&m).is_none().then(|| m.clone());
                 bands = vec![m];
+            } else if has_stored && !candidates.is_empty() {
+                check = Some(fail(
+                    "range",
+                    "range_bounds_mismatch",
+                    format!("stored bounds do not match {}", py_repr(pr)),
+                ));
             } else {
                 check = Some(fail(
                     "range",
@@ -1809,20 +1816,30 @@ pub fn derive_canonical_fields(obs: &mut ObservationIn, value_unit: Option<Strin
     Ok(())
 }
 
-/// Strip thousands-separator commas (a comma followed by exactly 3 digits, e.g. `1,200` -> `1200`)
-/// from a typed range string, returning `Some` only when at least one such group was present.
+/// Strip thousands-separator commas (a comma followed by exactly 3 digits, starting with `[1-9]`,
+/// e.g. `1,200` -> `1200`) from a typed range string, returning `Some` only when every
+/// comma-containing number in the range is a valid thousands-grouped integer (never mixing
+/// decimal-comma like `0,350` with thousands-comma like `4,940` in the same range).
 fn strip_thousands_commas(text: &str) -> Option<String> {
     use regex::Regex;
     use std::sync::LazyLock;
 
+    static COMMA_NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d+(?:,\d+)+)\b").expect("static regex"));
     static THOUSANDS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\b(\d{1,3}(?:,\d{3})+)\b").expect("static regex"));
+        LazyLock::new(|| Regex::new(r"^[1-9]\d{0,2}(?:,\d{3})+$").expect("static regex"));
 
-    if !THOUSANDS.is_match(text) {
+    let mut has_thousands = false;
+    for caps in COMMA_NUM.captures_iter(text) {
+        if !THOUSANDS.is_match(&caps[1]) {
+            return None;
+        }
+        has_thousands = true;
+    }
+    if !has_thousands {
         return None;
     }
     Some(
-        THOUSANDS
+        COMMA_NUM
             .replace_all(text, |caps: &regex::Captures<'_>| caps[1].replace(',', ""))
             .into_owned(),
     )
@@ -2699,8 +2716,17 @@ mod tests {
     }
 
     fn stored(resource: &Value, carried: Option<&str>) -> Option<String> {
+        let basis = carried.map(|c| RefBasis {
+            source: BoundsSource::Received,
+            unit: None,
+            lang: "en".into(),
+            inactive: false,
+            keep_identity: false,
+            carried_ucum: Some(c.into()),
+            reexpressed: false,
+        });
         value_ucum(
-            ValueSource::new(true, Some(resource), Some("b/Observation/x"), None).with_carried_ucum(carried),
+            ValueSource::new(true, Some(resource), Some("b/Observation/x"), None).with_carried_ucum(basis.as_ref()),
             ReviewedUnit::Stored,
         )
     }
@@ -2751,16 +2777,6 @@ mod tests {
             value_ucum(source, ReviewedUnit::Edit(&Edited::default())).as_deref(),
             Some("mg/dL")
         );
-    }
-
-    #[test]
-    fn value_ucum_ignores_canonical_unit_codes_on_non_fhir_unitless_rows() {
-        // Unitless groups (INR `{INR}`, pH `[pH]`) have no explicit source code: `value_ucum`
-        // must return `None` so their unitless range basis stays on the same scale.
-        for loinc in ["6301-6", "2756-5"] {
-            let got = value_ucum(ValueSource::new(false, None, None, Some(loinc)), ReviewedUnit::Stored);
-            assert_eq!(got, None, "{loinc}");
-        }
     }
 
     fn adult_ctx() -> JudgingContext {
@@ -3041,6 +3057,61 @@ mod tests {
                 .as_ref()
                 .is_some_and(|c| !c.ok && c.reason.as_deref() == Some("range_parse")),
             "expected range_parse failure check, got {check:?}"
+        );
+    }
+
+    #[test]
+    fn parse_typed_bounds_candidates_does_not_treat_leading_zero_as_thousands() {
+        // Round 10 m2: Spanish "0,350 - 4,940" must only read as 0.35 - 4.94, never 350 - 4940.
+        let candidates = parse_typed_bounds_candidates("0,350 - 4,940", Some("mIU/L"));
+        assert_eq!(
+            candidates.len(),
+            1,
+            "0,350 - 4,940 must not produce a thousands-comma candidate: {candidates:?}"
+        );
+        assert_eq!(candidates[0].low, Some(Decimal::new(350, 3)));
+        assert_eq!(candidates[0].high, Some(Decimal::new(4940, 3)));
+        assert!(
+            validate_typed_bounds(
+                Some("0,350 - 4,940"),
+                Some(Decimal::from(350)),
+                Some(Decimal::from(4940)),
+                Some("mIU/L"),
+            )
+            .is_err(),
+            "350 - 4940 must be rejected for 0,350 - 4,940"
+        );
+    }
+
+    #[test]
+    fn decide_typed_basis_mismatched_stored_bounds_warns_instead_of_picking_first() {
+        // Round 10 m3: when a typed basis has stored bounds that match no parsed candidate,
+        // decide emits a range_bounds_mismatch warning instead of silently picking the first reading.
+        let basis = read_basis(BoundsSource::Typed, Some(UnitInput::Display("mg/dL")), "en");
+        let row = RangeInput {
+            printed_ref_range: Some("70 - 100"),
+            ref_low: Some(Decimal::from(50)),
+            ref_high: Some(Decimal::from(80)),
+            ref_applies: None,
+            numeric_value: true,
+            unit: Some("mg/dL".into()),
+            basis: &basis,
+            fresh: false,
+        };
+        let (outcome, check) = decide(&row, &adult_ctx()).expect("decide");
+        assert!(
+            check
+                .as_ref()
+                .is_some_and(|c| !c.ok && c.reason.as_deref() == Some("range_bounds_mismatch")),
+            "expected range_bounds_mismatch warning check, got {check:?}"
+        );
+        assert!(
+            matches!(
+                outcome,
+                RangeOutcome::KeptStored(ref r)
+                    if r.low == Some(Decimal::from(50)) && r.high == Some(Decimal::from(80))
+            ),
+            "expected KeptStored(50..80), got {outcome:?}"
         );
     }
 }

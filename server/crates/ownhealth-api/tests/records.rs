@@ -10713,6 +10713,11 @@ async fn archive_reexpression_of_pdf_ca_125_to_ku_per_l_keeps_converted_bounds()
         edited_obs.ref_basis.as_ref().and_then(|b| b.carried_ucum.as_deref()),
         Some("kU/L")
     );
+    assert_eq!(
+        edited_obs.ref_basis.as_ref().map(|b| b.reexpressed),
+        Some(true),
+        "archive re-expression must set basis.reexpressed = true"
+    );
     assert_eq!(edited_obs.printed_unit.as_deref(), Some("U/mL"));
     Ok(())
 }
@@ -10830,6 +10835,46 @@ async fn fhir_iu_per_l_rename_keeps_code_canonical_range_and_rederive_in_manual_
     assert_eq!(after_review.value_canonical, orig.value_canonical);
     assert_eq!(after_review.unit_canonical, orig.unit_canonical);
     assert_eq!(after_review.interpretation.as_deref(), Some("H"));
+    {
+        let mut conn = a.rt.pool.acquire().await?;
+        assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
+    }
+
+    // 3. Round 10 test (d): rename to an UNCURATED name keeps carried_ucum [IU]/L, flag H, and rederive == 0.
+    let listed2 = mcp_tool(
+        &a,
+        &token,
+        "list_records",
+        json!({"profile": "alex", "kind": "observation", "id": after_review.id}),
+    )
+    .await?;
+    let queued2 = mcp_tool(
+        &a,
+        &token,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "observation",
+            "op": "correct",
+            "target": {"id": after_review.id, "version": listed2["data"]["records"][0]["version"]},
+            "reason": "uncurated label rename",
+            "fields": {"name": "My Custom Liver Enzyme"}
+        }),
+    )
+    .await?;
+    let prop_id2 = queued2["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal2: {queued2}"))?;
+    let (s, out) = post(&a, "alex", &format!("/review/{prop_id2}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "uncurated review rename: {out}");
+    let after_uncurated = fixpoint_row(&a, pid, "My Custom Liver Enzyme").await?;
+    assert_eq!(
+        after_uncurated.basis().and_then(|b| b.carried_ucum.as_deref()),
+        Some("[IU]/L"),
+        "uncurated rename of FHIR [IU]/L row must keep carried_ucum [IU]/L"
+    );
+    assert_eq!(after_uncurated.interpretation.as_deref(), Some("H"));
     {
         let mut conn = a.rt.pool.acquire().await?;
         assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
@@ -11151,5 +11196,251 @@ async fn importing_same_panel_bundle_twice_exports_unique_observation_ids() -> R
         "every exported Observation id in Observation.ndjson must be unique: {rows:?}"
     );
     assert_eq!(rows.len(), 6, "4 split component rows + 2 distinct panel wrappers");
+    Ok(())
+}
+
+/// Round 10 M2: after an archive re-expression (`92 mg/dL` -> `5.1 mmol/L`, `reexpressed = true`),
+/// a subsequent correction that changes the range text (running `normalize_with_previous` with a
+/// fresh `read_basis`) must preserve `basis.reexpressed == true` so `displayed_unit`,
+/// `quantity_unit`, and the exported FHIR `valueQuantity.unit` all stay `"mmol/L"`.
+#[tokio::test]
+async fn archive_reexpression_range_text_correction_keeps_reexpressed_display_and_fhir_unit() -> R {
+    use ownhealth_core::observations::{
+        CommitOptions, EffectiveTiming, ObservationEdit, ObservationIn, commit_observation, judged,
+    };
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_normalize::{BoundsSource, RefBasis};
+
+    ownhealth_ingest_structured::register_judge();
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let token = mcp_token(&a, pid, uid).await?;
+    let at = chrono::DateTime::parse_from_rfc3339(AT18)?;
+    let timing = EffectiveTiming::exact(at);
+
+    // 1. Archive re-expression: PDF printed `92 mg/dL`, reviewer re-expresses to `5.1 mmol/L`.
+    let obs = ObservationIn::from_json(json!({
+        "profile_id": pid,
+        "category": "laboratory",
+        "source_kind": "clinical",
+        "printed_name": "Glucose Archive Reexp",
+        "printed_value": "92",
+        "value_num": "92",
+        "printed_unit": "mg/dL",
+        "unit_ucum": "mg/dL",
+        "printed_ref_range": "70 - 100",
+        "ref_low": "70",
+        "ref_high": "100",
+        "ref_basis": RefBasis {
+            source: BoundsSource::Printed,
+            unit: Some("mg/dL".into()),
+            lang: "en".into(),
+            inactive: false,
+            keep_identity: false,
+            carried_ucum: None,
+            reexpressed: false,
+        },
+        "alias_group": "glucose",
+        "loinc": "2345-7",
+        "derivation_version": "r10",
+        "effective_at": AT18,
+    }))?;
+    let edit: ObservationEdit = serde_json::from_value(json!({
+        "value_num": "5.1",
+        "unit_ucum": "mmol/L"
+    }))?;
+    let (edited_obs, _, edited) = edit.apply_with_archive(obs, timing.precision(), true)?;
+    let doc = synthetic_doc(&a, "en", "application/pdf").await?;
+    let committed_id = {
+        let mut conn = a.rt.pool.acquire().await?;
+        let mut judged_obs = judged(&mut conn, edited_obs, timing, None, &edited).await?;
+        judged_obs.document_id = Some(doc);
+        assert_eq!(judged_obs.ref_basis.as_ref().map(|b| b.reexpressed), Some(true));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.0, 0.0, 1.0, 1.0]),
+            ..SrcIn::new("document_region")
+        };
+        commit_observation(&mut conn, &judged_obs, &SrcRef::New(src), CommitOptions::new("person"))
+            .await?
+            .id
+    };
+
+    // 2. Follow-up correction changing ONLY the range text (triggers `normalize_with_previous`
+    //    with `kept_with_basis == None` and a fresh `read_basis`).
+    let listed = mcp_tool(
+        &a,
+        &token,
+        "list_records",
+        json!({"profile": "alex", "kind": "observation", "id": committed_id}),
+    )
+    .await?;
+    let queued = mcp_tool(
+        &a,
+        &token,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "observation",
+            "op": "correct",
+            "target": {"id": committed_id, "version": listed["data"]["records"][0]["version"]},
+            "reason": "update printed range text after re-expression",
+            "fields": {"range": "3.9 - 5.6"}
+        }),
+    )
+    .await?;
+    let prop_id = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+    let (s, out) = post(&a, "alex", &format!("/review/{prop_id}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "accept range correction: {out}");
+
+    // 3. Stored basis keeps `reexpressed == true`, `displayed_unit` is `mmol/L`, and FHIR export
+    //    (`quantity_unit`) is `mmol/L`.
+    let after = fixpoint_row(&a, pid, "Glucose Archive Reexp").await?;
+    assert_eq!(
+        after.basis().map(|b| b.reexpressed),
+        Some(true),
+        "range text correction must preserve basis.reexpressed == true: {:?}",
+        after.basis()
+    );
+    assert_eq!(after.basis().and_then(|b| b.carried_ucum.as_deref()), Some("mmol/L"));
+
+    let (s, list) = get(&a, "alex", "/profiles/alex/observations").await?;
+    assert_eq!(s, StatusCode::OK);
+    let shown = list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|r| r["printed"]["name"] == "Glucose Archive Reexp")
+        .expect("corrected archive row in observations list");
+    assert_eq!(
+        shown["unit"],
+        json!("mmol/L"),
+        "displayed_unit must stay mmol/L after range-text correction: {shown}"
+    );
+
+    let fhir_export = Value::Object(
+        ownhealth_core::fhir::Judged::of_stored(&after).apply(after.fhir.as_object().cloned().unwrap_or_default()),
+    );
+    assert_eq!(
+        fhir_export["valueQuantity"]["unit"],
+        json!("mmol/L"),
+        "quantity_unit / FHIR export unit must stay mmol/L after range-text correction: {fhir_export:?}"
+    );
+    Ok(())
+}
+
+/// Round 10 m6: driving a display-only unit edit (`edits.printed_unit`, no `unit_ucum`) on a
+/// received FHIR observation through the real `/review/{id}/accept` path overrides the received
+/// FHIR UCUM code so the trend reads the bounds on the reviewer's unit scale.
+#[tokio::test]
+async fn fhir_display_only_unit_edit_through_accept_path_keeps_trend_bounds() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+
+    // Seed a FHIR Observation whose value was mistakenly coded `mg/dL` while its value (5.1) and
+    // referenceRange (3.9 - 5.6 mmol/L) are in mmol/L, and whose code text is unmapped so it lands
+    // in the real review queue.
+    let bundle = json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [
+            {
+                "resource": {
+                    "resourceType": "Patient",
+                    "id": "alex-rivera",
+                    "name": [{"text": "Alex Rivera"}],
+                    "birthDate": "2008-12-07"
+                }
+            },
+            {
+                "resource": {
+                    "resourceType": "Observation",
+                    "id": "fhir-display-unit-edit",
+                    "status": "final",
+                    "category": [{"coding": [{"code": "laboratory"}]}],
+                    "code": {"text": "Unmapped Fasting Sugar"},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": AT18,
+                    "valueQuantity": {
+                        "value": 5.1,
+                        "unit": "mg/dL",
+                        "system": "http://unitsofmeasure.org",
+                        "code": "mg/dL"
+                    },
+                    "referenceRange": [{
+                        "low": {
+                            "value": 3.9,
+                            "unit": "mmol/L",
+                            "system": "http://unitsofmeasure.org",
+                            "code": "mmol/L"
+                        },
+                        "high": {
+                            "value": 5.6,
+                            "unit": "mmol/L",
+                            "system": "http://unitsofmeasure.org",
+                            "code": "mmol/L"
+                        }
+                    }]
+                }
+            }
+        ]
+    });
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+    let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+    {
+        let mut conn = a.rt.pool.acquire().await?;
+        let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("profile"))?;
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "r10-m6-display-edit", "FHIR")
+            .await?;
+        tx.commit().await?;
+    }
+    let item_id: Uuid = sqlx::query_scalar(
+        "select id from review_item where profile_id = $1 and status = 'open' order by created_at desc limit 1",
+    )
+    .bind(pid)
+    .fetch_one(&a.rt.pool)
+    .await?;
+
+    // Reviewer accepts with a display-only unit edit (`printed_unit: "mmol/L"`, no `unit_ucum`) and
+    // maps it to glucose.
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item_id}/accept"),
+        json!({"edits": {"printed_unit": "mmol/L", "loinc": "2345-7"}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "display-only unit edit accept: {out}");
+
+    let (s, trend) = get(
+        &a,
+        "alex",
+        "/profiles/alex/trend?code=glucose&units=as_reported&window=all",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "trend: {trend}");
+    let pt = trend["points"]
+        .as_array()
+        .and_then(|pts| pts.first())
+        .expect("trend point");
+    assert_eq!(pt["ref_low"], json!(3.9), "trend ref_low on mmol/L scale: {trend}");
+    assert_eq!(pt["ref_high"], json!(5.6), "trend ref_high on mmol/L scale: {trend}");
+    assert_eq!(
+        pt["flag"],
+        json!("N"),
+        "trend flag must be N (5.1 in 3.9..5.6 mmol/L): {trend}"
+    );
+    assert_eq!(pt["status"], json!("ok"), "trend status must be ok: {trend}");
     Ok(())
 }
