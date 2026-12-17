@@ -181,11 +181,12 @@ fn group_unit(group: &str, key: &str) -> Option<String> {
         .map(|(_, v)| v)
 }
 
-/// Display unit for `r`'s stored numeric value: when the row carries an authoritative UCUM code
-/// that disagrees with `printed_unit` (e.g. an archive re-expression `5.1 mmol/L` from a PDF
-/// printing `92 mg/dL`), show that unit instead of the paper's `printed_unit`.
+/// Display unit for `r`'s stored numeric value: show `carried_ucum` ONLY when an archive approval
+/// explicitly re-expressed the row (`basis.reexpressed == true`) while keeping the paper's
+/// `printed_unit` as evidence; everything else displays `printed_unit` as before.
 fn displayed_unit(r: &Observation) -> Option<String> {
     r.basis()
+        .filter(|b| b.reexpressed)
         .and_then(|b| b.carried_ucum.as_deref())
         .map(pretty_unit)
         .or_else(|| r.printed_unit.clone())
@@ -1033,10 +1034,7 @@ async fn trend(
         let fhir_src = fhir_srcs.get(&r.src_id);
         let source = normalize::value_ucum(
             normalize::ValueSource::stored(fhir_src.is_some(), r, fhir_src.and_then(Option::as_deref)),
-            normalize::ReviewedUnit::Stored {
-                unit_ucum: r.unit_ucum.as_deref(),
-                display: r.printed_unit.as_deref(),
-            },
+            normalize::ReviewedUnit::Stored,
         );
         let (ref_low, ref_high) = if normalize::bounds_judge(
             r.ref_low,

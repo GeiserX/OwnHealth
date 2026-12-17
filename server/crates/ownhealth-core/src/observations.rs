@@ -177,6 +177,11 @@ pub struct RefBasis {
     /// change provenance without editing the unit keep reading the value's UCUM code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried_ucum: Option<String>,
+    /// When true, an archive approval explicitly re-expressed the row into `carried_ucum` while
+    /// keeping the paper's `printed_unit` as evidence; display and FHIR export show `carried_ucum`
+    /// only when this flag is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reexpressed: bool,
 }
 
 fn laboratory() -> String {
@@ -838,8 +843,10 @@ impl ObservationEdit {
             ..Edited::default()
         };
         // the unit: a code alone is the value's unit, so the display follows it (the paper's
-        // original printed unit stays on the candidate row and document)
-        let previous_unit_ucum = obs.unit_ucum.clone();
+        // original printed unit stays on the candidate row and document). Never seed
+        // `previous_unit_ucum` from derived `obs.unit_ucum`: only an explicit carried code is
+        // authoritative; otherwise `previous_display` decides.
+        let previous_unit_ucum = obs.ref_basis.as_ref().and_then(|b| b.carried_ucum.clone());
         let previous_display = obs.printed_unit.clone();
         let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
         let display = changed(&self.printed_unit, &obs.printed_unit);

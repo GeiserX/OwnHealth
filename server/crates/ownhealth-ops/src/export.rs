@@ -338,6 +338,23 @@ fn safe_resource_type(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// Deterministic UUID v5 for a valueless split-panel wrapper Observation derived from
+/// `(src_id, original FHIR id)`, so repeated exports are stable and repeated imports of the same
+/// panel bundle never collide on the raw original FHIR id.
+fn panel_wrapper_id(src_id: &str, orig_id: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"urn:ownhealth:panel-wrapper:");
+    h.update(src_id.as_bytes());
+    h.update(b":");
+    h.update(orig_id.as_bytes());
+    let digest = h.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
+}
+
 /// Write the full export of one profile into `out` and return the manifest. `out` is written to,
 /// never stored: the export does not land in the blob store or in backups.
 ///
@@ -420,8 +437,10 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
     );
     // a FHIR panel is stored on each of its component rows, with only that row's own part judged:
     // each row is exported with only its own part (`component<n>`, or "" for the panel's own value),
-    // so no part is exported twice with two judgments. The resource as sent stays in `source_fhir`
-    let parts: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+    // so no part is exported twice with two judgments. The resource as sent stays in `source_fhir`.
+    // Map `src_id -> (base_ref, part)` so rows belonging to the same imported panel instance group
+    // cleanly without colliding across repeated imports of the same bundle.
+    let parts: HashMap<String, (String, String)> = sqlx::query_as::<_, (String, String)>(
         "select distinct s.id::text, s.import_ref from observation o join src s on s.id = o.src_id \
          where o.profile_id = $1 and s.kind = 'fhir_import' and s.import_ref is not null",
     )
@@ -430,8 +449,11 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
     .await?
     .into_iter()
     .map(|(src, import_ref)| {
-        let part = import_ref.rsplit_once('#').map_or("", |(_, p)| p).to_string();
-        (src, part)
+        let (base, part) = match import_ref.rsplit_once('#') {
+            Some((b, p)) => (b.to_string(), p.to_string()),
+            None => (import_ref, String::new()),
+        };
+        (src, (base, part))
     })
     .collect();
     for table in &fhir_tables {
@@ -516,6 +538,14 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
         let mut rows = sqlx::query_as::<_, FhirRow>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
+        struct SplitPanel {
+            orig_id: Option<String>,
+            min_src_id: String,
+            shell: Map<String, Value>,
+            root: Option<Map<String, Value>>,
+            component_refs: Vec<String>,
+        }
+        let mut split_panels: BTreeMap<String, SplitPanel> = BTreeMap::new();
         while let Some((id, fhir, status, src_id, family_conditions, ancestor, _, row_columns)) =
             rows.try_next().await?
         {
@@ -535,8 +565,10 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                 _ => Map::new(),
             };
             let mut split_panel = false;
+            let mut split_panel_root_key: Option<String> = None;
             if table == "observation"
-                && let Some(part) = src_id.as_ref().and_then(|s| parts.get(s))
+                && let Some(src_key) = src_id.as_ref()
+                && let Some((base_ref, part)) = parts.get(src_key)
             {
                 let has_root_value = res.keys().any(|k| k.starts_with("value"));
                 let before_components = res
@@ -549,10 +581,38 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                     })
                     .unwrap_or(0);
                 let before_parts = usize::from(has_root_value) + before_components;
-                crate::ips::only_shown(&mut res, std::slice::from_ref(part));
                 if before_parts > 1 {
                     split_panel = true;
+                    let orig_id = res.get("id").and_then(Value::as_str).map(str::to_string);
+                    let entry = split_panels.entry(base_ref.clone()).or_insert_with(|| {
+                        let mut shell = res.clone();
+                        shell.insert("resourceType".into(), json!("Observation"));
+                        shell.shift_remove("component");
+                        shell.shift_remove("referenceRange");
+                        shell.shift_remove("interpretation");
+                        shell.shift_remove("dataAbsentReason");
+                        shell.retain(|k, _| !k.starts_with("value"));
+                        if !shell.contains_key("subject") {
+                            shell.insert("subject".into(), patient_ref.clone());
+                        }
+                        SplitPanel {
+                            orig_id: orig_id.clone(),
+                            min_src_id: src_key.clone(),
+                            shell,
+                            root: None,
+                            component_refs: Vec::new(),
+                        }
+                    });
+                    if src_key < &entry.min_src_id {
+                        entry.min_src_id.clone_from(src_key);
+                    }
+                    if part.is_empty() {
+                        split_panel_root_key = Some(base_ref.clone());
+                    } else {
+                        entry.component_refs.push(format!("Observation/{id}"));
+                    }
                 }
+                crate::ips::only_shown(&mut res, std::slice::from_ref(part));
             }
             if let Some(Json(conditions)) = family_conditions
                 && ancestor.is_none()
@@ -624,8 +684,49 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                 };
                 res.insert(field.into(), patient_ref.clone());
             }
-            w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))?;
-            bump(&mut counts, &rtype, 1);
+            if let Some(root_key) = split_panel_root_key
+                && let Some(panel) = split_panels.get_mut(&root_key)
+            {
+                panel.root = Some(res);
+            } else {
+                w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))?;
+                bump(&mut counts, &rtype, 1);
+            }
+        }
+        // Finalize split panels:
+        // - If the root row has its own value, attach `hasMember` to the root row (under its own
+        //   observation UUID) pointing at the split component UUIDs — no extra resource.
+        // - If the root has no value (a pure panel), emit one wrapper Observation with `hasMember`
+        //   to the component UUIDs, using a deterministic UUID v5 derived from `(src_id, orig_id)`
+        //   and carrying the original FHIR id in `identifier` (`urn:ownhealth:fhir-id`).
+        for (_, mut panel) in split_panels {
+            let members: Vec<Value> = panel
+                .component_refs
+                .into_iter()
+                .map(|r| json!({"reference": r}))
+                .collect();
+            if let Some(mut root) = panel.root {
+                if !members.is_empty() {
+                    root.insert("hasMember".into(), Value::Array(members));
+                }
+                w.line("fhir/Observation.ndjson", &Value::Object(root))?;
+                bump(&mut counts, "Observation", 1);
+            } else if !members.is_empty() {
+                let orig = panel.orig_id.as_deref().unwrap_or("");
+                let wrapper_id = panel_wrapper_id(&panel.min_src_id, orig);
+                panel.shell.insert("id".into(), json!(wrapper_id));
+                if let Some(orig_id) = panel.orig_id.filter(|s| !s.is_empty()) {
+                    let mut ids = match panel.shell.get("identifier") {
+                        Some(Value::Array(a)) => a.clone(),
+                        _ => Vec::new(),
+                    };
+                    ids.push(json!({"system": "urn:ownhealth:fhir-id", "value": orig_id}));
+                    panel.shell.insert("identifier".into(), Value::Array(ids));
+                }
+                panel.shell.insert("hasMember".into(), Value::Array(members));
+                w.line("fhir/Observation.ndjson", &Value::Object(panel.shell))?;
+                bump(&mut counts, "Observation", 1);
+            }
         }
     }
 

@@ -268,3 +268,174 @@ fn guessing_unit_readers_outside_units_are_caught() {
     );
     assert!(ok.is_empty(), "{ok:?}");
 }
+
+/// Files where reading an observation's derived `unit_ucum` is restricted to the explicit allowlist
+/// below: `ownhealth-normalize/src/**`, `ownhealth-core/src/observations.rs`, and
+/// `ownhealth-ingest-structured/src/manual.rs`. Any judge, derive-input, `value_ucum`,
+/// `explicit_ucum`, `previous_unit`, or `rederive` input path that reads `.unit_ucum` fails CI.
+fn is_unit_ucum_guarded(relative: &str) -> bool {
+    relative.starts_with("ownhealth-normalize/src/")
+        || relative == "ownhealth-core/src/observations.rs"
+        || relative == "ownhealth-ingest-structured/src/manual.rs"
+}
+
+/// Explicit allowlist of `(relative_path, fn_name, receiver_ident)` for `.unit_ucum` reads in
+/// guarded files: storage writes, derive output plumbing, rederive diffing, duplicate comparison,
+/// and edit-change detection. `fn_name == "*"` matches any function in that file.
+const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
+    // `ResolveQuery.unit_ucum`: already resolved through `UnitInput`, never an observation column.
+    ("ownhealth-normalize/src/resolve.rs", "*", "q"),
+    // `DerivedIdentity` output plumbing in `ownhealth-normalize/src/lib.rs`.
+    ("ownhealth-normalize/src/lib.rs", "from_derived", "derived"),
+    ("ownhealth-normalize/src/lib.rs", "from_observation", "obs"),
+    ("ownhealth-normalize/src/lib.rs", "apply_derived_identity", "prev"),
+    ("ownhealth-normalize/src/lib.rs", "apply_derived_identity", "identity"),
+    // Storage writes, duplicate comparison, and rederive diffing in `ownhealth-normalize/src/store.rs`.
+    ("ownhealth-normalize/src/store.rs", "normalize_with_previous", "derived"),
+    ("ownhealth-normalize/src/store.rs", "duplicates", "derived"),
+    ("ownhealth-normalize/src/store.rs", "duplicates", "r"),
+    ("ownhealth-normalize/src/store.rs", "diff", "o"),
+    ("ownhealth-normalize/src/store.rs", "diff", "d"),
+    ("ownhealth-normalize/src/store.rs", "judge", "d"),
+    ("ownhealth-normalize/src/store.rs", "rederive", "derived"),
+    // Struct conversion, edit payload, and SQL storage write in `ownhealth-core/src/observations.rs`.
+    ("ownhealth-core/src/observations.rs", "correction_input", "self"),
+    ("ownhealth-core/src/observations.rs", "apply_with_archive", "self"),
+    ("ownhealth-core/src/observations.rs", "commit_observation", "obs"),
+];
+
+fn is_cfg_test_attr(tokens: &[TokenTree], i: usize) -> bool {
+    matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == '#')
+        && matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket && g.stream().to_string().replace(' ', "") == "cfg(test)")
+}
+
+fn scan_unit_ucum_reads(relative: &str, stream: TokenStream, current_fn: Option<&str>, out: &mut Vec<String>) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut active_fn: Option<String> = current_fn.map(str::to_string);
+    let mut skip_next_mod = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        if is_cfg_test_attr(&tokens, i) {
+            skip_next_mod = true;
+            i += 2;
+            continue;
+        }
+        match &tokens[i] {
+            TokenTree::Ident(id) if id == "mod" && skip_next_mod => {
+                skip_next_mod = false;
+                // Skip `mod tests { ... }`
+                i += 1;
+                while i < tokens.len() {
+                    if matches!(&tokens[i], TokenTree::Group(g) if g.delimiter() == Delimiter::Brace) {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(&tokens[i], TokenTree::Punct(p) if p.as_char() == ';') {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            TokenTree::Ident(id) if id == "fn" => {
+                skip_next_mod = false;
+                if let Some(TokenTree::Ident(name)) = tokens.get(i + 1) {
+                    active_fn = Some(name.to_string());
+                }
+            }
+            TokenTree::Punct(p) if p.as_char() == '.' => {
+                if let Some(TokenTree::Ident(field)) = tokens.get(i + 1)
+                    && field == "unit_ucum"
+                {
+                    let is_assign = matches!(
+                        tokens.get(i + 2),
+                        Some(TokenTree::Punct(eq)) if eq.as_char() == '=' && eq.spacing() == proc_macro2::Spacing::Alone
+                    );
+                    if !is_assign {
+                        let recv = match i.checked_sub(1).and_then(|j| tokens.get(j)) {
+                            Some(TokenTree::Ident(r)) => r.to_string(),
+                            _ => "<expr>".to_string(),
+                        };
+                        let fn_name = active_fn.as_deref().unwrap_or("<top>");
+                        let is_changed_cmp = relative == "ownhealth-core/src/observations.rs"
+                            && fn_name == "apply_with_archive"
+                            && recv == "obs"
+                            && !matches!(tokens.get(i + 2), Some(TokenTree::Punct(dot)) if dot.as_char() == '.');
+                        let allowed = is_changed_cmp
+                            || UNIT_UCUM_READ_ALLOWLIST
+                                .iter()
+                                .any(|(f, func, r)| *f == relative && (*func == "*" || *func == fn_name) && *r == recv);
+                        if !allowed {
+                            out.push(format!(
+                                "{relative} ({fn_name}): reads `{recv}.unit_ucum`, use `explicit_ucum` / `basis.carried_ucum` instead"
+                            ));
+                        }
+                    }
+                }
+            }
+            TokenTree::Group(g) => {
+                scan_unit_ucum_reads(relative, g.stream(), active_fn.as_deref(), out);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn unit_ucum_breaks(relative: &str, source: &str) -> Vec<String> {
+    if !is_unit_ucum_guarded(relative) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    scan_unit_ucum_reads(relative, source.parse().expect("tokenize Rust source"), None, &mut out);
+    out
+}
+
+#[test]
+fn derived_unit_ucum_is_only_read_on_allowlist() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("server crates");
+    let mut broken = Vec::new();
+    for krate in crates.read_dir().expect("server crates") {
+        let src = krate.expect("crate path").path().join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        rust_files(&src, &mut |path| {
+            let relative = path
+                .strip_prefix(crates)
+                .expect("crate source path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_unit_ucum_guarded(&relative) {
+                let source = std::fs::read_to_string(path).expect("read Rust source");
+                broken.extend(unit_ucum_breaks(&relative, &source));
+            }
+        });
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
+
+#[test]
+fn derived_unit_ucum_guard_catches_disallowed_reads() {
+    let b1 = unit_ucum_breaks(
+        "ownhealth-normalize/src/store.rs",
+        "fn stored_value_ucum(row: &Obs) { let _ = row.unit_ucum.as_deref(); }",
+    );
+    assert_eq!(b1.len(), 1, "{b1:?}");
+    let b2 = unit_ucum_breaks(
+        "ownhealth-normalize/src/store.rs",
+        "fn judge(obs: &Obs) { let _ = obs.unit_ucum.as_deref(); }",
+    );
+    assert_eq!(b2.len(), 1, "{b2:?}");
+    let b3 = unit_ucum_breaks(
+        "ownhealth-core/src/observations.rs",
+        "fn apply_with_archive(obs: &Obs) { let _ = obs.unit_ucum.clone(); }",
+    );
+    assert_eq!(b3.len(), 1, "{b3:?}");
+    let b4 = unit_ucum_breaks(
+        "ownhealth-ingest-structured/src/manual.rs",
+        "fn prepare(prev: &Obs) { let _ = prev.unit_ucum.as_deref(); }",
+    );
+    assert_eq!(b4.len(), 1, "{b4:?}");
+}

@@ -495,11 +495,15 @@ impl<'a> Judged<'a> {
         }
     }
 
-    /// `valueQuantity` `unit`, `system` and `code`: the display unit (or carried authoritative
-    /// UCUM when an archive re-expression keeps the paper's `printed_unit` as evidence), and the
-    /// UCUM code when the row stores one.
+    /// `valueQuantity` `unit`, `system` and `code`: the display unit (or `carried_ucum` only when
+    /// an archive approval explicitly re-expressed the row while keeping the paper's `printed_unit`
+    /// as evidence), and the UCUM code when the row stores one.
     fn quantity_unit(&self) -> [(&'static str, Value); 3] {
-        let display = self.basis.and_then(|b| b.carried_ucum.as_deref()).or(self.printed_unit);
+        let display = self
+            .basis
+            .filter(|b| b.reexpressed)
+            .and_then(|b| b.carried_ucum.as_deref())
+            .or(self.printed_unit);
         [
             ("unit", s(display)),
             (
@@ -1460,6 +1464,7 @@ mod tests {
             inactive: true,
             keep_identity: false,
             carried_ucum: None,
+            reexpressed: false,
         });
         let rr_inactive = Judged::of_new(&inactive_obs, timing).reference_range();
         assert!(

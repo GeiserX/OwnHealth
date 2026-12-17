@@ -302,11 +302,33 @@ pub async fn prepare_manual_observation(
         None => (input.value.trim().to_string(), None, None, None, None),
     };
 
-    // A typed range (text or bounds) is read now on a typed basis; a correction without one keeps the
-    // previous range on the basis it was stored with. Either way the range, bounds and flag come from
-    // the one resolver every writer and rederive use, so the stored row is the row rederive stores.
+    let prev_with_basis = match input.previous {
+        Some(prev) => Some((prev, normalize::stored_basis(&mut *conn, prev).await?)),
+        None => None,
+    };
+    let identity_changed = input.previous.is_some_and(|prev| {
+        !ownhealth_core::observations::same_printed_name(&prev.printed_name, input.name)
+            || input.loinc.map(str::trim).is_some_and(|l| {
+                let next = (!l.is_empty()).then_some(l);
+                next != prev.loinc.as_deref()
+            })
+    });
+    let source_ucum = match input.previous {
+        Some(prev) if prev.printed_unit.as_deref() == unit => normalize::stored_value_ucum(&mut *conn, prev).await?,
+        _ => None,
+    };
+    let carried_ucum = normalize::carried_ucum_for(source_ucum.as_deref(), unit);
+    let unit_input = normalize::UnitInput::from_pair(source_ucum.as_deref(), unit);
+    let resolved_unit = unit_input.and_then(normalize::UnitInput::resolve);
+    let keep_prev_identity = prev_with_basis.as_ref().is_some_and(|(_, b)| b.keep_identity) && !identity_changed;
+    let prev_reexpressed = prev_with_basis.as_ref().is_some_and(|(_, b)| b.reexpressed);
+
+    // A typed range (text or bounds) is read now on a typed basis using the same typed-range
+    // reader as the review path; a correction without one keeps the previous range on the basis it
+    // was stored with. Either way the range, bounds and flag come from the one resolver every
+    // writer and rederive use, so the stored row is the row rederive stores.
     let typed_range: Option<String> = if let Some(rt) = ref_text {
-        let Some(parsed_r) = normalize::parse_manual_range(rt) else {
+        let Some(parsed_r) = normalize::parse_typed_bounds_text(rt, resolved_unit.as_deref()) else {
             return Err(Error::Invalid("Reference range could not be understood.".into()));
         };
         if let (Some(lo), Some(hi)) = (parsed_r.low, parsed_r.high)
@@ -328,32 +350,13 @@ pub async fn prepare_manual_observation(
             (None, None) => None,
         }
     };
-    let prev_with_basis = match input.previous {
-        Some(prev) => Some((prev, normalize::stored_basis(&mut *conn, prev).await?)),
-        None => None,
-    };
-    let identity_changed = input.previous.is_some_and(|prev| {
-        !ownhealth_core::observations::same_printed_name(&prev.printed_name, input.name)
-            || input.loinc.map(str::trim).is_some_and(|l| {
-                let next = (!l.is_empty()).then_some(l);
-                next != prev.loinc.as_deref()
-            })
-    });
-    let source_ucum = match input.previous {
-        Some(prev) if !identity_changed && prev.printed_unit.as_deref() == unit => {
-            normalize::stored_value_ucum(&mut *conn, prev).await?
-        }
-        _ => None,
-    };
-    let carried_ucum = normalize::carried_ucum_for(source_ucum.as_deref(), unit);
-    let unit_input = normalize::UnitInput::from_pair(source_ucum.as_deref(), unit);
-    let keep_prev_identity = prev_with_basis.as_ref().is_some_and(|(_, b)| b.keep_identity) && !identity_changed;
     let (basis, resolved, printed_range) = if let Some(text) = typed_range {
         let mut basis = normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang);
         if keep_prev_identity {
             basis.keep_identity = true;
         }
         basis.carried_ucum = carried_ucum;
+        basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
         let typed = normalize::RangeInput::fresh(Some(&text), value_num, source_ucum.as_deref(), unit, &basis);
         let resolved = normalize::resolve_stored_range(&typed, &ctx)?;
         (basis, Some(resolved), Some(text))
@@ -362,6 +365,7 @@ pub async fn prepare_manual_observation(
             basis.keep_identity = false;
         }
         basis.carried_ucum = carried_ucum;
+        basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
         // judged as the row will be stored: the corrected value, in the unit saved now
         let stored = normalize::RangeInput::replacing_with_ucum(prev, &basis, value_num, source_ucum.as_deref(), unit);
         let resolved = normalize::resolve_stored_range(&stored, &ctx)?;

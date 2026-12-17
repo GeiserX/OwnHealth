@@ -9257,6 +9257,81 @@ async fn fhir_m_per_ul_no_range_survives_two_note_only_corrections_and_rederive(
     Ok(())
 }
 
+/// Round 9 item D: value-change MCP correction (4.5 -> 4.8) on a FHIR `m/uL` RBC row with no
+/// reference range keeps `unit_ucum = "m/uL"` and survives `rederive`.
+#[tokio::test]
+async fn fhir_m_per_ul_no_range_survives_value_change_mcp_correction_and_rederive() -> R {
+    ownhealth_ingest_structured::register_judge();
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let token = mcp_token(&a, pid, uid).await?;
+
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "r9-m-per-ul-val-change",
+        vec![json!({
+            "resource": {
+                "resourceType": "Observation",
+                "id": "rbc-m-per-ul-val-change",
+                "status": "final",
+                "category": [{"coding": [{"code": "laboratory"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "789-8"}], "text": "RBC Val Change"},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": AT18,
+                "valueQuantity": {
+                    "value": 4.5,
+                    "unit": "m/uL",
+                    "system": "http://unitsofmeasure.org",
+                    "code": "m/uL"
+                }
+            }
+        })],
+    )
+    .await?;
+
+    let rbc0 = fixpoint_row(&a, pid, "RBC Val Change").await?;
+    assert_eq!(rbc0.unit_ucum.as_deref(), Some("m/uL"));
+    let listed = mcp_tool(
+        &a,
+        &token,
+        "list_records",
+        json!({"profile": "alex", "kind": "observation", "id": rbc0.id}),
+    )
+    .await?;
+    let queued = mcp_tool(
+        &a,
+        &token,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "observation",
+            "op": "correct",
+            "target": {"id": rbc0.id, "version": listed["data"]["records"][0]["version"]},
+            "reason": "value-change correction",
+            "fields": {"value": "4.8"}
+        }),
+    )
+    .await?;
+    let prop_id = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+    let (s, out) = post(&a, "alex", &format!("/review/{prop_id}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "value-change MCP fix: {out}");
+    let rbc1 = fixpoint_row(&a, pid, "RBC Val Change").await?;
+    assert_eq!(rbc1.value_num, Some(rust_decimal::Decimal::new(48, 1)));
+    assert_eq!(rbc1.unit_ucum.as_deref(), Some("m/uL"));
+    let mut conn = a.rt.pool.acquire().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
+    drop(conn);
+    let rbc_final = fixpoint_row(&a, pid, "RBC Val Change").await?;
+    assert_eq!(rbc_final.unit_ucum.as_deref(), Some("m/uL"));
+    Ok(())
+}
+
 /// CR 4944597905 + Round 8 items 12 & 13: export an evidence-only (inactive) range through the
 /// production FHIR exporter, assert no `referenceRange.text` or numeric endpoints leak to older
 /// importers, then reimport that exported resource and confirm the inactive range + evidence text
@@ -9695,7 +9770,9 @@ async fn assert_pdf_derived_ucum_stays_assessed(
     range: &str,
     lang: &str,
     expected_group: &str,
+    expected_bounds: (f64, f64),
 ) -> R {
+    let (expected_low, expected_high) = expected_bounds;
     use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_normalize::{RowIn, normalize_row};
@@ -9754,6 +9831,12 @@ async fn assert_pdf_derived_ucum_stays_assessed(
     assert_eq!(pts.len(), 1, "trend {name}: {trend}");
     assert_eq!(pts[0]["flag"], json!("H"), "trend flag {name}: {trend}");
     assert_eq!(pts[0]["status"], json!("out"), "trend status {name}: {trend}");
+    assert_eq!(pts[0]["ref_low"], json!(expected_low), "trend ref_low {name}: {trend}");
+    assert_eq!(
+        pts[0]["ref_high"],
+        json!(expected_high),
+        "trend ref_high {name}: {trend}"
+    );
 
     // 2. Rules engine: status_word is "out".
     {
@@ -9769,25 +9852,133 @@ async fn assert_pdf_derived_ucum_stays_assessed(
     Ok(())
 }
 
-/// Round 8 item 1a: PDF TSH `mU/L` (derived `unit_ucum = m[IU]/L`, basis `mU/L`) keeps H/out on
-/// trend, rules engine, and after `rederive`.
+/// Round 8 item 1a + Round 9 item C: PDF TSH `mU/L` (derived `unit_ucum = m[IU]/L`, basis `mU/L`)
+/// keeps H/out and ref_low/ref_high on trend, rules engine, and after `rederive`.
 #[tokio::test]
 async fn pdf_tsh_mu_per_l_keeps_high_status_in_trend_rules_and_rederive() -> R {
-    assert_pdf_derived_ucum_stays_assessed("TSH", "8.5", "mU/L", "0.4 - 4.0", "en", "tsh").await
+    assert_pdf_derived_ucum_stays_assessed("TSH", "8.5", "mU/L", "0.4 - 4.0", "en", "tsh", (0.4, 4.0)).await
 }
 
-/// Round 8 item 1b: Spanish PDF `ALT 45 UI/L 0 - 41` keeps H/out on trend, rules engine, and
-/// after `rederive`.
+/// Round 8 item 1b + Round 9 item C: Spanish PDF `ALT 45 UI/L 0 - 41` keeps H/out and
+/// ref_low/ref_high on trend, rules engine, and after `rederive`.
 #[tokio::test]
 async fn spanish_pdf_alt_ui_per_l_keeps_high_status_in_trend_rules_and_rederive() -> R {
-    assert_pdf_derived_ucum_stays_assessed("ALT", "45", "UI/L", "0 - 41", "es", "alt").await
+    assert_pdf_derived_ucum_stays_assessed("ALT", "45", "UI/L", "0 - 41", "es", "alt", (0.0, 41.0)).await
 }
 
-/// Round 8 item 1c: CA 125 `U/mL` (derived `unit_ucum = [arb'U]/mL`) stays assessed (H/out) on
-/// trend, rules engine, and after `rederive`.
+/// Round 8 item 1c + Round 9 item C: CA 125 `U/mL` (derived `unit_ucum = [arb'U]/mL`) stays
+/// assessed (H/out) with ref_low/ref_high on trend, rules engine, and after `rederive`.
 #[tokio::test]
 async fn ca_125_u_per_ml_stays_assessed_in_trend_rules_and_rederive() -> R {
-    assert_pdf_derived_ucum_stays_assessed("CA 125", "50", "U/mL", "0 - 35", "en", "ca125").await
+    assert_pdf_derived_ucum_stays_assessed("CA 125", "50", "U/mL", "0 - 35", "en", "ca125", (0.0, 35.0)).await
+}
+
+/// Round 9 item C: rederive-first and corrected-row variants for PDF TSH (`mU/L`) and CA 125
+/// (`U/mL`), asserting trend flag/status/ref_low/ref_high and rules `status_word` after each.
+#[tokio::test]
+async fn pdf_tsh_and_ca_125_rederive_first_and_corrected_row_keep_trend_and_rules_assessed() -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_normalize::{RowIn, normalize_row};
+
+    for (name, val1, val2, unit, range, group, exp_lo, exp_hi) in [
+        ("TSH", "8.5", "9.0", "mU/L", "0.4 - 4.0", "tsh", 0.4_f64, 4.0_f64),
+        ("CA 125", "50", "60", "U/mL", "0 - 35", "ca125", 0.0_f64, 35.0_f64),
+    ] {
+        let a = app().await?;
+        let pid = a.family.profile("alex");
+        let at = chrono::DateTime::parse_from_rfc3339(AT18)?;
+        let day = at.date_naive();
+        let orig_id = {
+            let doc_id = synthetic_doc(&a, "en", "application/pdf").await?;
+            let mut conn = a.rt.pool.acquire().await?;
+            let norm = normalize_row(
+                &mut conn,
+                &RowIn {
+                    profile_id: pid,
+                    printed_name: name,
+                    printed_value: val1,
+                    printed_unit: Some(unit),
+                    printed_range: Some(range),
+                    printed_flag: None,
+                    timing: EffectiveTiming::exact(at),
+                    lang: "en",
+                    specimen: None,
+                    provider: None,
+                    loinc: None,
+                    method: None,
+                    document_id: Some(doc_id),
+                },
+            )
+            .await?;
+            let mut src = SrcIn::new("document_region");
+            src.profile_id = Some(pid);
+            src.document_id = Some(doc_id);
+            src.page_no = Some(1);
+            src.bbox = Some([0.0, 0.0, 1.0, 1.0]);
+            commit_observation(
+                &mut conn,
+                &norm.observation,
+                &SrcRef::New(src),
+                CommitOptions::new("person"),
+            )
+            .await?
+        };
+
+        // Variant 1: run rederive FIRST, then assert trend flag/status/bounds and rules status_word.
+        {
+            let mut conn = a.rt.pool.acquire().await?;
+            let _ = ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?;
+        }
+        let (s, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}&window=all")).await?;
+        assert_eq!(s, StatusCode::OK, "rederive-first trend {name}: {trend}");
+        let pt = &trend["points"][0];
+        assert_eq!(pt["flag"], json!("H"), "rederive-first trend flag {name}: {trend}");
+        assert_eq!(
+            pt["status"],
+            json!("out"),
+            "rederive-first trend status {name}: {trend}"
+        );
+        assert_eq!(pt["ref_low"], json!(exp_lo), "rederive-first ref_low {name}: {trend}");
+        assert_eq!(pt["ref_high"], json!(exp_hi), "rederive-first ref_high {name}: {trend}");
+        {
+            let mut conn = a.rt.pool.acquire().await?;
+            let word = ownhealth_rules::status_word(&mut conn, pid, group, day).await?;
+            assert_eq!(word, "out", "rederive-first rules status_word {name}");
+        }
+
+        // Variant 2: correct value (8.5 -> 9.0 / 50 -> 60) with unit unchanged, then assert trend & rules.
+        let current_id = fixpoint_row(&a, pid, name).await?.id;
+        let _ = orig_id;
+        let (s, out) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": name,
+                "value": val2,
+                "unit": unit,
+                "effective_at": AT18,
+                "corrects": current_id,
+                "reason": "value correction with unit unchanged"
+            }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "corrected {name}: {out}");
+        let (s, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}&window=all")).await?;
+        assert_eq!(s, StatusCode::OK, "corrected trend {name}: {trend}");
+        let pt = &trend["points"][0];
+        assert_eq!(pt["flag"], json!("H"), "corrected trend flag {name}: {trend}");
+        assert_eq!(pt["status"], json!("out"), "corrected trend status {name}: {trend}");
+        assert_eq!(pt["ref_low"], json!(exp_lo), "corrected ref_low {name}: {trend}");
+        assert_eq!(pt["ref_high"], json!(exp_hi), "corrected ref_high {name}: {trend}");
+        {
+            let mut conn = a.rt.pool.acquire().await?;
+            let word = ownhealth_rules::status_word(&mut conn, pid, group, day).await?;
+            assert_eq!(word, "out", "corrected rules status_word {name}");
+        }
+    }
+    Ok(())
 }
 
 /// Round 8 item 2: renaming a CA 125 row (`U/mL`, stored `unit_ucum = [arb'U]/mL`) to an enzyme
@@ -10250,6 +10441,79 @@ async fn typed_bounds_with_comma_decimal_and_unit_tail_stored_as_validated_and_r
     assert_eq!(after.ref_low, Some(Decimal::new(12, 1)));
     assert_eq!(after.ref_high, Some(Decimal::new(22, 1)));
 
+    // Round 9 item G: typed 1200 - 2200 with the same text `"1,200 - 2,200 mg/dL"` is accepted as
+    // the thousands-comma reading, stored as 1200 - 2200, and survives rederive; typed 5 - 9 -> 422.
+    let item_thousands = {
+        let mut conn = a.rt.pool.acquire().await?;
+        create_item(
+            &mut conn,
+            &queue_obs(json!({
+                "profile_id": pid,
+                "category": "laboratory",
+                "source_kind": "clinical",
+                "printed_name": "Thousands Tail Lab",
+                "printed_value": "1500",
+                "value_num": "1500",
+                "printed_unit": "mg/dL",
+                "unit_ucum": "mg/dL",
+                "alias_group": "glucose",
+                "derivation_version": "r9",
+                "effective_at": AT18,
+            })),
+        )
+        .await?
+    };
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item_thousands}/accept"),
+        json!({"edits": {"ref_low": "1200", "ref_high": "2200", "printed_ref_range": "1,200 - 2,200 mg/dL"}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "thousands-comma + same-scale tail: {out}");
+    let row_t = fixpoint_row(&a, pid, "Thousands Tail Lab").await?;
+    assert_eq!(row_t.ref_low, Some(Decimal::from(1200)), "ref_low must store 1200");
+    assert_eq!(row_t.ref_high, Some(Decimal::from(2200)), "ref_high must store 2200");
+    let mut conn = a.rt.pool.acquire().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
+    drop(conn);
+    let after_t = fixpoint_row(&a, pid, "Thousands Tail Lab").await?;
+    assert_eq!(after_t.ref_low, Some(Decimal::from(1200)));
+    assert_eq!(after_t.ref_high, Some(Decimal::from(2200)));
+
+    let item_mismatch = {
+        let mut conn = a.rt.pool.acquire().await?;
+        create_item(
+            &mut conn,
+            &queue_obs(json!({
+                "profile_id": pid,
+                "category": "laboratory",
+                "source_kind": "clinical",
+                "printed_name": "Mismatch Tail Lab",
+                "printed_value": "7",
+                "value_num": "7",
+                "printed_unit": "mg/dL",
+                "unit_ucum": "mg/dL",
+                "alias_group": "glucose",
+                "derivation_version": "r9",
+                "effective_at": AT18,
+            })),
+        )
+        .await?
+    };
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item_mismatch}/accept"),
+        json!({"edits": {"ref_low": "5", "ref_high": "9", "printed_ref_range": "1,200 - 2,200 mg/dL"}}),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "typed 5 - 9 disagrees with both readings of 1,200 - 2,200 mg/dL: {out}"
+    );
+
     let item_bad = {
         let mut conn = a.rt.pool.acquire().await?;
         create_item(
@@ -10311,5 +10575,581 @@ async fn typed_bounds_with_comma_decimal_and_unit_tail_stored_as_validated_and_r
     )
     .await?;
     assert_eq!(s, StatusCode::OK, "matching mmHg tail on mmHg vital: {out}");
+    Ok(())
+}
+
+/// Round 9 item A: FHIR TSH sent as `mU/L` (range 0.4-4.0, value 8.5) and FHIR ALT sent as
+/// `[IU]/L` (range 0-41, value 65) keep trend ref_low/ref_high, rules `status_word == "out"`, and
+/// `rederive == 0` because `explicit_ucum` never mistakes derived `unit_ucum` for a reviewer edit.
+#[tokio::test]
+async fn fhir_tsh_mu_per_l_and_alt_iu_per_l_keep_trend_bounds_rules_out_and_rederive_fixpoint() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let day = chrono::DateTime::parse_from_rfc3339(AT18)?.date_naive();
+
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "r9-fhir-tsh-alt",
+        vec![
+            json!({
+                "resource": {
+                    "resourceType": "Observation",
+                    "id": "fhir-tsh-mu-l",
+                    "status": "final",
+                    "category": [{"coding": [{"code": "laboratory"}]}],
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "3016-3"}], "text": "TSH"},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": AT18,
+                    "valueQuantity": {
+                        "value": 8.5,
+                        "unit": "mU/L",
+                        "system": "http://unitsofmeasure.org",
+                        "code": "mU/L"
+                    },
+                    "referenceRange": [{
+                        "low": {"value": 0.4, "unit": "mU/L", "system": "http://unitsofmeasure.org", "code": "mU/L"},
+                        "high": {"value": 4.0, "unit": "mU/L", "system": "http://unitsofmeasure.org", "code": "mU/L"}
+                    }]
+                }
+            }),
+            json!({
+                "resource": {
+                    "resourceType": "Observation",
+                    "id": "fhir-alt-iu-l",
+                    "status": "final",
+                    "category": [{"coding": [{"code": "laboratory"}]}],
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "1742-6"}], "text": "ALT"},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": AT18,
+                    "valueQuantity": {
+                        "value": 65,
+                        "unit": "U/L",
+                        "system": "http://unitsofmeasure.org",
+                        "code": "[IU]/L"
+                    },
+                    "referenceRange": [{
+                        "low": {"value": 0, "unit": "U/L", "system": "http://unitsofmeasure.org", "code": "[IU]/L"},
+                        "high": {"value": 41, "unit": "U/L", "system": "http://unitsofmeasure.org", "code": "[IU]/L"}
+                    }]
+                }
+            }),
+        ],
+    )
+    .await?;
+
+    for (group, exp_lo, exp_hi) in [("tsh", 0.4_f64, 4.0_f64), ("alt", 0.0_f64, 41.0_f64)] {
+        let (s, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}&window=all")).await?;
+        assert_eq!(s, StatusCode::OK, "trend {group}: {trend}");
+        let pt = &trend["points"][0];
+        assert_eq!(pt["ref_low"], json!(exp_lo), "trend ref_low {group}: {trend}");
+        assert_eq!(pt["ref_high"], json!(exp_hi), "trend ref_high {group}: {trend}");
+        assert_eq!(pt["status"], json!("out"), "trend status {group}: {trend}");
+        let mut conn = a.rt.pool.acquire().await?;
+        let word = ownhealth_rules::status_word(&mut conn, pid, group, day).await?;
+        assert_eq!(word, "out", "rules status_word {group}");
+    }
+    let mut conn = a.rt.pool.acquire().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
+    Ok(())
+}
+
+/// Round 9 item A: archive re-expression of a PDF CA 125 (`printed_unit: "U/mL"`, derived
+/// `unit_ucum: "[arb'U]/mL"`) to `"kU/L"` keeps converted/same-scale bounds because
+/// `Edited.previous_unit_ucum` is never seeded from derived `obs.unit_ucum`.
+#[tokio::test]
+async fn archive_reexpression_of_pdf_ca_125_to_ku_per_l_keeps_converted_bounds() -> R {
+    use ownhealth_core::observations::{EffectiveTiming, ObservationEdit, ObservationIn, judged};
+    use ownhealth_normalize::{BoundsSource, RefBasis};
+    use rust_decimal::Decimal;
+
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let at = chrono::DateTime::parse_from_rfc3339(AT18)?;
+    let obs = ObservationIn::from_json(json!({
+        "profile_id": pid,
+        "category": "laboratory",
+        "source_kind": "clinical",
+        "printed_name": "CA 125",
+        "printed_value": "50",
+        "value_num": "50",
+        "printed_unit": "U/mL",
+        "unit_ucum": "[arb'U]/mL",
+        "printed_ref_range": "0 - 35",
+        "ref_low": "0",
+        "ref_high": "35",
+        "ref_basis": RefBasis {
+            source: BoundsSource::Printed,
+            unit: Some("U/mL".into()),
+            lang: "en".into(),
+            inactive: false,
+            keep_identity: false,
+            carried_ucum: None,
+            reexpressed: false,
+        },
+        "alias_group": "ca125",
+        "derivation_version": "r9",
+        "effective_at": AT18,
+    }))?;
+    let edit: ObservationEdit = serde_json::from_value(json!({"unit_ucum": "kU/L"}))?;
+    let timing = EffectiveTiming::exact(at);
+    let (mut edited_obs, _, edited) = edit.apply_with_archive(obs, timing.precision(), true)?;
+    let mut conn = a.rt.pool.acquire().await?;
+    edited_obs = judged(&mut conn, edited_obs, timing, None, &edited).await?;
+    assert_eq!(
+        edited_obs.ref_low,
+        Some(Decimal::from(0)),
+        "archive re-expression CA 125 U/mL -> kU/L must keep ref_low (not clear bounds via [arb'U]/mL)"
+    );
+    assert_eq!(
+        edited_obs.ref_high,
+        Some(Decimal::from(35)),
+        "archive re-expression CA 125 U/mL -> kU/L must keep ref_high"
+    );
+    assert_eq!(edited_obs.unit_ucum.as_deref(), Some("k[arb'U]/L"));
+    assert_eq!(
+        edited_obs.ref_basis.as_ref().and_then(|b| b.carried_ucum.as_deref()),
+        Some("kU/L")
+    );
+    assert_eq!(edited_obs.printed_unit.as_deref(), Some("U/mL"));
+    Ok(())
+}
+
+/// Round 9 items B & H: renaming a received FHIR row (`display: "U/L"`, `code: "[IU]/L"`) in both
+/// the manual path and the review/MCP path keeps `[IU]/L`, canonical values, the judging range,
+/// and `rederive == 0`.
+#[tokio::test]
+async fn fhir_iu_per_l_rename_keeps_code_canonical_range_and_rederive_in_manual_and_review_paths() -> R {
+    ownhealth_ingest_structured::register_judge();
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let token = mcp_token(&a, pid, uid).await?;
+
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "r9-fhir-iu-rename",
+        vec![json!({
+            "resource": {
+                "resourceType": "Observation",
+                "id": "fhir-alt-iu-rename",
+                "status": "final",
+                "category": [{"coding": [{"code": "laboratory"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "1742-6"}], "text": "ALT Original"},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": AT18,
+                "valueQuantity": {
+                    "value": 65,
+                    "unit": "U/L",
+                    "system": "http://unitsofmeasure.org",
+                    "code": "[IU]/L"
+                },
+                "referenceRange": [{
+                    "low": {"value": 0, "unit": "U/L", "system": "http://unitsofmeasure.org", "code": "[IU]/L"},
+                    "high": {"value": 41, "unit": "U/L", "system": "http://unitsofmeasure.org", "code": "[IU]/L"}
+                }]
+            }
+        })],
+    )
+    .await?;
+
+    let orig = fixpoint_row(&a, pid, "ALT Original").await?;
+    assert_eq!(orig.basis().and_then(|b| b.carried_ucum.as_deref()), Some("[IU]/L"));
+    assert_eq!(orig.interpretation.as_deref(), Some("H"));
+
+    // 1. Manual path rename with printed unit unchanged.
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "SGPT",
+            "value": "65",
+            "unit": "U/L",
+            "effective_at": AT18,
+            "corrects": orig.id,
+            "reason": "manual label rename"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "manual rename: {out}");
+    let after_manual = fixpoint_row(&a, pid, "SGPT").await?;
+    assert_eq!(
+        after_manual.basis().and_then(|b| b.carried_ucum.as_deref()),
+        Some("[IU]/L"),
+        "manual rename of FHIR [IU]/L row must keep carried_ucum [IU]/L"
+    );
+    assert_eq!(after_manual.unit_ucum, orig.unit_ucum);
+    assert_eq!(after_manual.value_canonical, orig.value_canonical);
+    assert_eq!(after_manual.unit_canonical, orig.unit_canonical);
+    assert_eq!(after_manual.interpretation.as_deref(), Some("H"));
+    {
+        let mut conn = a.rt.pool.acquire().await?;
+        assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
+    }
+
+    // 2. Review/MCP path rename with printed unit unchanged.
+    let listed = mcp_tool(
+        &a,
+        &token,
+        "list_records",
+        json!({"profile": "alex", "kind": "observation", "id": after_manual.id}),
+    )
+    .await?;
+    let queued = mcp_tool(
+        &a,
+        &token,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "observation",
+            "op": "correct",
+            "target": {"id": after_manual.id, "version": listed["data"]["records"][0]["version"]},
+            "reason": "review label rename",
+            "fields": {"name": "ALT (SGPT)"}
+        }),
+    )
+    .await?;
+    let prop_id = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+    let (s, out) = post(&a, "alex", &format!("/review/{prop_id}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "review rename: {out}");
+    let after_review = fixpoint_row(&a, pid, "ALT (SGPT)").await?;
+    assert_eq!(
+        after_review.basis().and_then(|b| b.carried_ucum.as_deref()),
+        Some("[IU]/L"),
+        "review rename of FHIR [IU]/L row must keep carried_ucum [IU]/L"
+    );
+    assert_eq!(after_review.unit_ucum, orig.unit_ucum);
+    assert_eq!(after_review.value_canonical, orig.value_canonical);
+    assert_eq!(after_review.unit_canonical, orig.unit_canonical);
+    assert_eq!(after_review.interpretation.as_deref(), Some("H"));
+    {
+        let mut conn = a.rt.pool.acquire().await?;
+        assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
+    }
+    Ok(())
+}
+
+/// Round 9 item E: `displayed_unit` and `quantity_unit` show `carried_ucum` ONLY for an explicit
+/// archive re-expression (`basis.reexpressed == true`); a FHIR `ng/mL (FEU)` / `ng/mL{FEU}` row
+/// still displays and exports `"ng/mL (FEU)"`.
+#[tokio::test]
+async fn fhir_feu_display_unit_preserved_on_display_and_export() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "r9-fhir-feu",
+        vec![json!({
+            "resource": {
+                "resourceType": "Observation",
+                "id": "fhir-ddimer-feu",
+                "status": "final",
+                "category": [{"coding": [{"code": "laboratory"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "48065-7"}], "text": "D-Dimer FEU"},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": AT18,
+                "valueQuantity": {
+                    "value": 300,
+                    "unit": "ng/mL (FEU)",
+                    "system": "http://unitsofmeasure.org",
+                    "code": "ng/mL{FEU}"
+                }
+            }
+        })],
+    )
+    .await?;
+
+    let (s, list) = get(&a, "alex", "/profiles/alex/observations?units=as_reported").await?;
+    assert_eq!(s, StatusCode::OK, "list observations: {list}");
+    let row = list["items"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["printed"]["name"] == "D-Dimer FEU"))
+        .ok_or_else(|| anyhow::anyhow!("D-Dimer FEU not in list: {list}"))?;
+    assert_eq!(
+        row["unit"],
+        json!("ng/mL (FEU)"),
+        "non-reexpressed FHIR row must display printed_unit ng/mL (FEU): {row}"
+    );
+
+    let req = Request::post("/profiles/alex/export")
+        .header(header::COOKIE, cookie(&a, "alex").await?)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"fmt":"zip"}"#))?;
+    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    assert_eq!(res.status(), StatusCode::OK, "export zip");
+    let body = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    let entries = ownhealth_auth::testing::unzip(&body)?;
+    let ndjson = std::str::from_utf8(&entries["fhir/Observation.ndjson"])?;
+    let exported = ndjson
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .find(|v| v["code"]["text"] == "D-Dimer FEU")
+        .ok_or_else(|| anyhow::anyhow!("exported D-Dimer FEU not found"))?;
+    assert_eq!(
+        exported["valueQuantity"]["unit"],
+        json!("ng/mL (FEU)"),
+        "non-reexpressed FHIR row must export valueQuantity.unit ng/mL (FEU): {exported}"
+    );
+    assert_eq!(exported["valueQuantity"]["code"], json!("ng/mL{FEU}"));
+    Ok(())
+}
+
+/// Round 9 item F: `manual.rs` uses the shared typed-range reader (`parse_typed_bounds_text`), so
+/// same-scale unit tails pass and cross-scale unit tails fail with 422.
+#[tokio::test]
+async fn manual_entry_uses_shared_typed_range_reader_for_unit_tails() -> R {
+    use rust_decimal::Decimal;
+
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Manual Tail OK",
+            "value": "95",
+            "unit": "mg/dL",
+            "ref_text": "70 - 110 mg/dL",
+            "effective_at": AT18
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "same-scale manual ref_text tail: {out}");
+    let ok_row = fixpoint_row(&a, pid, "Manual Tail OK").await?;
+    assert_eq!(ok_row.ref_low, Some(Decimal::from(70)));
+    assert_eq!(ok_row.ref_high, Some(Decimal::from(110)));
+
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Manual Tail Bad",
+            "value": "95",
+            "unit": "mg/dL",
+            "ref_text": "70 - 100 mmol/L",
+            "effective_at": AT18
+        }),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "cross-scale manual ref_text tail must be 422: {out}"
+    );
+    Ok(())
+}
+
+/// Round 9 item I (pure-panel branch): ZIP export of a multi-part panel Observation whose root has
+/// no value exports one deterministic UUID v5 wrapper Observation carrying the original FHIR id in
+/// `identifier` (`urn:ownhealth:fhir-id`) and `hasMember` pointing at each split component UUID.
+/// Re-exporting produces the exact same wrapper UUID.
+#[tokio::test]
+async fn zip_export_keeps_addressable_panel_observation_with_has_member_for_references() -> R {
+    use std::collections::BTreeSet;
+
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "r9-panel-zip-refs",
+        vec![json!({
+            "resource": {
+                "resourceType": "Observation",
+                "id": "bp-panel-orig",
+                "status": "final",
+                "category": [{"coding": [{"code": "vital-signs"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "85354-9"}], "text": "Blood pressure panel"},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": AT18,
+                "component": [
+                    {
+                        "code": {"coding": [{"system": "http://loinc.org", "code": "8480-6"}], "text": "Systolic BP"},
+                        "valueQuantity": {"value": 120, "unit": "mmHg", "system": "http://unitsofmeasure.org", "code": "mm[Hg]"}
+                    },
+                    {
+                        "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4"}], "text": "Diastolic BP"},
+                        "valueQuantity": {"value": 80, "unit": "mmHg", "system": "http://unitsofmeasure.org", "code": "mm[Hg]"}
+                    }
+                ]
+            }
+        })],
+    )
+    .await?;
+
+    let export_observations = || async {
+        let req = Request::post("/profiles/alex/export")
+            .header(header::COOKIE, cookie(&a, "alex").await?)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"fmt":"zip"}"#))?;
+        let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+        assert_eq!(res.status(), StatusCode::OK, "export zip");
+        let body = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+        let entries = ownhealth_auth::testing::unzip(&body)?;
+        let text = std::str::from_utf8(&entries["fhir/Observation.ndjson"])?;
+        let rows: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        Ok::<Vec<Value>, anyhow::Error>(rows)
+    };
+
+    let obs_first = export_observations().await?;
+    assert_eq!(obs_first.len(), 3, "2 split components + 1 wrapper: {obs_first:?}");
+    let all_ids: BTreeSet<String> = obs_first
+        .iter()
+        .filter_map(|v| v["id"].as_str().map(|id| format!("Observation/{id}")))
+        .collect();
+    assert_eq!(
+        all_ids.len(),
+        3,
+        "every exported Observation id must be unique: {obs_first:?}"
+    );
+    let wrapper = obs_first
+        .iter()
+        .find(|v| {
+            v["identifier"].as_array().is_some_and(|ids| {
+                ids.iter()
+                    .any(|i| i["system"] == "urn:ownhealth:fhir-id" && i["value"] == "bp-panel-orig")
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("wrapper Observation with urn:ownhealth:fhir-id missing: {obs_first:?}"))?;
+    let wrapper_id = wrapper["id"].as_str().expect("wrapper id");
+    assert_ne!(
+        wrapper_id, "bp-panel-orig",
+        "wrapper id must be a deterministic UUID v5, never the raw original FHIR id"
+    );
+    let parsed_uuid = Uuid::parse_str(wrapper_id)?;
+    assert_eq!(parsed_uuid.get_version_num(), 5, "wrapper id must be UUID v5");
+    let members = wrapper["hasMember"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("wrapper Observation missing hasMember: {wrapper}"))?;
+    assert_eq!(
+        members.len(),
+        2,
+        "wrapper must list both split component rows: {wrapper}"
+    );
+    for m in members {
+        let rf = m["reference"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("hasMember missing reference: {m}"))?;
+        assert!(
+            all_ids.contains(rf),
+            "wrapper hasMember reference {rf} must resolve inside the ZIP; present: {all_ids:?}"
+        );
+    }
+
+    // Re-exporting the same data must yield the exact same deterministic wrapper UUID.
+    let obs_second = export_observations().await?;
+    let wrapper2 = obs_second
+        .iter()
+        .find(|v| {
+            v["identifier"].as_array().is_some_and(|ids| {
+                ids.iter()
+                    .any(|i| i["system"] == "urn:ownhealth:fhir-id" && i["value"] == "bp-panel-orig")
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("wrapper missing on second export"))?;
+    assert_eq!(
+        wrapper2["id"].as_str(),
+        Some(wrapper_id),
+        "re-exporting must produce the same deterministic wrapper UUID"
+    );
+    Ok(())
+}
+
+/// Round 9 item I (uniqueness across repeated imports): importing the same panel bundle twice into
+/// one profile exports unique Observation IDs in `fhir/Observation.ndjson` (including distinct
+/// wrapper UUIDs for each import).
+#[tokio::test]
+async fn importing_same_panel_bundle_twice_exports_unique_observation_ids() -> R {
+    use std::collections::BTreeSet;
+
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+
+    let panel_entry = |at: &str| {
+        json!({
+            "resource": {
+                "resourceType": "Observation",
+                "id": "bp-panel-dup",
+                "status": "final",
+                "category": [{"coding": [{"code": "vital-signs"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "85354-9"}], "text": "Blood pressure panel"},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": at,
+                "component": [
+                    {
+                        "code": {"coding": [{"system": "http://loinc.org", "code": "8480-6"}], "text": "Systolic BP"},
+                        "valueQuantity": {"value": 122, "unit": "mmHg", "system": "http://unitsofmeasure.org", "code": "mm[Hg]"}
+                    },
+                    {
+                        "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4"}], "text": "Diastolic BP"},
+                        "valueQuantity": {"value": 82, "unit": "mmHg", "system": "http://unitsofmeasure.org", "code": "mm[Hg]"}
+                    }
+                ]
+            }
+        })
+    };
+
+    import_and_accept_fhir(&a, pid, "r9-panel-dup-1", vec![panel_entry(AT18)]).await?;
+    import_and_accept_fhir(&a, pid, "r9-panel-dup-2", vec![panel_entry("2026-12-08T10:00:00Z")]).await?;
+
+    let req = Request::post("/profiles/alex/export")
+        .header(header::COOKIE, cookie(&a, "alex").await?)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"fmt":"zip"}"#))?;
+    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    assert_eq!(res.status(), StatusCode::OK, "export zip");
+    let body = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    let entries = ownhealth_auth::testing::unzip(&body)?;
+    let text = std::str::from_utf8(&entries["fhir/Observation.ndjson"])?;
+    let rows: Vec<Value> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let wrappers: Vec<&Value> = rows
+        .iter()
+        .filter(|v| {
+            v["identifier"].as_array().is_some_and(|ids| {
+                ids.iter()
+                    .any(|i| i["system"] == "urn:ownhealth:fhir-id" && i["value"] == "bp-panel-dup")
+            })
+        })
+        .collect();
+    assert_eq!(
+        wrappers.len(),
+        2,
+        "each import of the panel bundle must export its own wrapper Observation: {rows:?}"
+    );
+    let unique_ids: BTreeSet<&str> = rows.iter().filter_map(|v| v["id"].as_str()).collect();
+    assert_eq!(
+        unique_ids.len(),
+        rows.len(),
+        "every exported Observation id in Observation.ndjson must be unique: {rows:?}"
+    );
+    assert_eq!(rows.len(), 6, "4 split component rows + 2 distinct panel wrappers");
     Ok(())
 }

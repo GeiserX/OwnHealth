@@ -1607,6 +1607,8 @@ async fn the_trend_reads_a_reviewed_unit_over_the_code_sent() -> R {
                 o.loinc = None;
                 o.ref_low = low.parse().ok();
                 o.ref_high = high.parse().ok();
+                let mut basis = basis;
+                basis.carried_ucum = Some("mmol/L".into());
                 o.ref_basis = Some(basis);
                 o.interpretation = None;
                 o.fhir = Some(ownhealth_core::fhir::Received::new(sent));

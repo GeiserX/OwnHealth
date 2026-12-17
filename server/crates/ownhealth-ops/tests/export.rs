@@ -604,6 +604,69 @@ async fn root_and_single_component_export_with_distinct_ids() -> R {
     Ok(())
 }
 
+/// Round 9 item I (root-with-value branch): a split panel whose root row has its own value keeps
+/// 2 exported Observations (each under its own observation UUID), and the root row adds
+/// `hasMember` pointing at the component row's UUID.
+#[tokio::test]
+async fn root_with_value_split_panel_adds_has_member_to_component_uuids() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (root+comp hasMember)").await?;
+    let pid = family.profile("alex");
+
+    let qty = |v: f64| json!({"value": v, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"});
+    let panel = json!({
+        "resourceType": "Observation",
+        "id": "root-plus-one-comp-hm",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+        "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+        "valueQuantity": qty(120.0),
+        "component": [{
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]},
+            "valueQuantity": qty(80.0),
+        }],
+    });
+    let mut ids = Vec::new();
+    for (import_ref, loinc, value) in [
+        ("bundle/Observation/root-plus-one-comp-hm", "2345-7", "120"),
+        ("bundle/Observation/root-plus-one-comp-hm#component0", "2339-0", "80"),
+    ] {
+        let mut row = obs(pid, value, "2026-11-06")?;
+        row.loinc = Some(loinc.into());
+        row.fhir = Some(ownhealth_core::fhir::Received::new(panel.clone()));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some(import_ref.into()),
+            ..SrcIn::new("fhir_import")
+        };
+        let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+        ids.push(committed.id.to_string());
+    }
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    assert_eq!(
+        exported.len(),
+        2,
+        "root-with-value split panel must emit 2 rows, no extra wrapper"
+    );
+    let root = exported
+        .iter()
+        .find(|r| r["id"].as_str() == Some(ids[0].as_str()))
+        .expect("root observation exported under its own UUID");
+    assert_eq!(root["valueQuantity"]["value"].as_f64(), Some(120.0));
+    assert_eq!(
+        root["hasMember"],
+        json!([{"reference": format!("Observation/{}", ids[1])}]),
+        "root-with-value row must add hasMember pointing at component UUID: {root}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
     let db = TestDb::new().await?;

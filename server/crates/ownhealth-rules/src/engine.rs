@@ -493,7 +493,6 @@ async fn load_points(
         // gave, else the display
         let unit: Option<String> = r.try_get("printed_unit")?;
         let source_fhir: Option<Value> = r.try_get("source_fhir")?;
-        let unit_ucum: Option<String> = r.try_get("unit_ucum")?;
         let import_ref: Option<String> = r.try_get("import_ref")?;
         let source = ownhealth_normalize::value_ucum(
             ownhealth_normalize::ValueSource::new(
@@ -503,10 +502,7 @@ async fn load_points(
                 loinc.as_deref(),
             )
             .with_carried_ucum(basis.as_deref().and_then(|b| b.carried_ucum.as_deref())),
-            ownhealth_normalize::ReviewedUnit::Stored {
-                unit_ucum: unit_ucum.as_deref(),
-                display: unit.as_deref(),
-            },
+            ownhealth_normalize::ReviewedUnit::Stored,
         );
         let value_num: Option<Decimal> = r.try_get("value_num")?;
         let (ref_low, ref_high): (Option<Decimal>, Option<Decimal>) = (r.try_get("ref_low")?, r.try_get("ref_high")?);
