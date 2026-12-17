@@ -160,13 +160,14 @@ fn synonym(low: &str) -> Option<&'static str> {
         "g%" | "gm/dl" => "g/dL",
         "miles/ul" | "mil/ul" | "x1000/ul" | "k/ul" | "thou/ul" => "10*3/uL",
         "mill/ul" | "millones/ul" | "m/ul" => "10*6/uL",
-        // Some US labs spell the multiplier out, write micro as `mc` or put the exponent in parentheses.
-        // Short scale: `bil` is 10^9 and `tril` is 10^12 (a Spanish `billón` is 10^12).
-        "thous/mcl" | "thousand/ul" | "x10(3)/ul" => "10*3/uL",
-        "mill/mcl" | "million/ul" | "x10(6)/ul" => "10*6/uL",
+        // Some US labs spell the multiplier out. Short scale: `bil` is 10^9 and `tril` is 10^12 (a
+        // Spanish `billón` is 10^12). Micro written `mc` and an exponent in parentheses are read by
+        // to_ucum and TEN_POWER, so `Thous/mcL` and `x10(3)/uL` need no arm of their own.
+        "thous/ul" | "thousand/ul" => "10*3/uL",
+        "million/ul" => "10*6/uL",
         "bil/l" => "10*9/L",
         "tril/l" => "10*12/L",
-        "cel/ul" | "cél/ul" | "celulas/ul" | "células/ul" | "cells/ul" | "cells/mcl" => "/uL",
+        "cel/ul" | "cél/ul" | "celulas/ul" | "células/ul" | "cells/ul" => "/uL",
         "/mm3" | "cel/mm3" => "/mm3",
         "/campo" | "cel/campo" | "xcampo" | "porcampo" | "/hpf" | "/cga" => "/[HPF]",
         "mm/1ah" | "mm/1ªh" | "mm/1h" | "mm/1ahora" | "mm/1ªhora" | "mm/hr" | "mm/hora" => "mm/h",
@@ -189,8 +190,12 @@ macro_rules! re {
     };
 }
 
-// A power of ten needs an explicit exponent marker; a superscript exponent becomes `^` first.
-re!(TEN_POWER, r"^(?:x|\*)?10(?:\^|e|\*|exp)(\d{1,2})/(.+)$");
+// A power of ten needs an explicit exponent marker or parentheses (`x10(3)`); a superscript exponent
+// becomes `^` first.
+re!(
+    TEN_POWER,
+    r"^(?:x|\*)?10(?:(?:\^|e|\*|exp)(\d{1,2})|\((\d{1,2})\))/(.+)$"
+);
 // `10` then plain digits that are not zeros: a literal count (`103`) or an exponent whose superscript
 // was lost (`10³` read as `103`). The two differ by orders of magnitude, so the unit is unreadable.
 re!(LOST_EXPONENT, r"^(?:x|\*)?10[1-9]\d?/");
@@ -492,7 +497,12 @@ pub fn to_ucum(printed: Option<&str>) -> Option<String> {
     if let Some(c) = cased(&s) {
         return Some(c.into());
     }
-    let low = s.to_lowercase();
+    let mut low = s.to_lowercase();
+    // US labs write micro as `mc`: `Thous/mcL` is `Thous/uL`. Read it once, so every whole spelling
+    // below matches either way (`M/mcL` is millions per microlitre, not metres).
+    if let Some(head) = low.strip_suffix("/mcl") {
+        low = format!("{head}/ul");
+    }
     if let Some(c) = synonym(&low) {
         return Some(c.into());
     }
@@ -500,8 +510,8 @@ pub fn to_ucum(printed: Option<&str>) -> Option<String> {
         return None;
     }
     if let Some(m) = TEN_POWER.captures(&low) {
-        let n: u32 = m[1].parse().ok()?;
-        return from_printed(&m[2])
+        let n: u32 = m.get(1).or(m.get(2))?.as_str().parse().ok()?;
+        return from_printed(&m[3])
             .filter(|rest| !rest.is_empty())
             .map(|rest| format!("10*{n}/{rest}"));
     }

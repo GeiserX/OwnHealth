@@ -863,6 +863,32 @@ async fn test_us_unit_spellings_are_read_on_their_scale() {
     }
 }
 
+/// Micro written `mc` and an exponent in parentheses are read as rules, not one spelling at a time:
+/// every multiplier pairs with `uL` and `mcL`, and every exponent with any unit. `M/mcL` is millions
+/// per microlitre, not metres. A long-scale `billón` stays unread.
+#[tokio::test]
+async fn test_mc_micro_and_parenthesised_exponents_read_in_any_combination() {
+    for (printed, ucum) in [
+        ("Thous/uL", "10*3/uL"),
+        ("Thousand/mcL", "10*3/uL"),
+        ("K/mcL", "10*3/uL"),
+        ("x10(3)/mcL", "10*3/uL"),
+        ("10(3)/uL", "10*3/uL"),
+        ("Million/mcL", "10*6/uL"),
+        ("M/mcL", "10*6/uL"),
+        ("x10(9)/L", "10*9/L"),
+        ("x10(12)/L", "10*12/L"),
+        ("mg/mcL", "mg/uL"),
+    ] {
+        assert_eq!(to_ucum(printed).as_deref(), Some(ucum), "{printed}");
+    }
+    for printed in ["billón/L", "x10()/uL", "x10(3/uL"] {
+        assert_eq!(to_ucum(printed), None, "{printed}");
+    }
+    let rbc = res("Red blood cells", "en", Some("M/mcL"), None).await;
+    assert!(rbc.alias_group == "rbc" && rbc.reasons.is_empty(), "{rbc:?}");
+}
+
 #[tokio::test]
 async fn test_a_method_word_is_kept_when_the_name_is_reduced() {
     for (name, lang, loinc) in [
