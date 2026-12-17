@@ -132,3 +132,10 @@ create index cycle_source_link_profile_idx on cycle_source_link (profile_id);
 alter table document drop constraint if exists document_doc_type_check;
 alter table document add constraint document_doc_type_check check (doc_type in ('lab_report',
   'imaging_report', 'discharge', 'prescription', 'genomics', 'ecg', 'other', 'wearables', 'cycle'));
+
+-- A cycle CSV import and an ordinary document live in separate deduplication families on the same
+-- profile so identical bytes can be filed once as a cycle CSV and once as an ordinary (e.g. CGM or
+-- lab) document without colliding or overwriting each other's access rules.
+drop index if exists document_profile_blob;
+create unique index document_profile_blob
+  on document (coalesce(profile_id, household_id), blob_sha256, (doc_type is not distinct from 'cycle'));

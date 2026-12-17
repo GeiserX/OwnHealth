@@ -1898,74 +1898,6 @@ async fn cr3_one_item_id_names_one_day_and_one_period() -> R {
     Ok(())
 }
 
-#[tokio::test]
-async fn cr3_a_cycle_file_also_read_as_cgm_stays_behind_the_cycle_gate() -> R {
-    let a = app().await?;
-    let (s, done) = import(&a, TRACKER, json!({}), None).await?;
-    assert_eq!(s, StatusCode::CREATED, "{done}");
-    let doc: Uuid = done["document_id"].as_str().context("document")?.parse()?;
-    // The same bytes were also read as a CGM export.
-    sqlx::query("update document set flags = flags || '{\"cgm_csv\": {\"readings\": 1}}' where id = $1")
-        .bind(doc)
-        .execute(&a.rt.pool)
-        .await?;
-    let mut c = a.rt.pool.acquire().await?;
-    let scope = ownhealth_core::documents::document_profile_scope(&mut c, doc)
-        .await?
-        .map(|(_, s)| s);
-    // It holds the readings too, so it needs both gates.
-    assert_eq!(scope, Some(ownhealth_core::access::CYCLE_CGM_DATA));
-    let sql: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "select {} from document d where d.id = $1",
-        ownhealth_core::documents::scope_sql()
-    )))
-    .bind(doc)
-    .fetch_one(&mut *c)
-    .await?;
-    assert_eq!(sql, ownhealth_core::access::CYCLE_CGM_DATA);
-    // control: a CGM file of another type still needs read:wearables, a cycle file alone the cycle gate
-    assert_eq!(
-        ownhealth_core::documents::scope_for(Some("other"), true),
-        "read:wearables"
-    );
-    assert_eq!(
-        ownhealth_core::documents::scope_for(Some("cycle"), false),
-        ownhealth_core::access::CYCLE_DATA
-    );
-    // A grant with the cycle gate and no read:wearables neither lists the file nor reads its bytes; one
-    // with both does; one with read:wearables alone does not learn the file exists.
-    let file = format!("/documents/{doc}/file");
-    for (categories, listed, read) in [
-        (&["read:records", "read:sensitive"][..], false, StatusCode::NOT_FOUND),
-        (
-            &["read:records", "read:sensitive", "read:wearables"][..],
-            true,
-            StatusCode::OK,
-        ),
-        (&["read:records", "read:wearables"][..], false, StatusCode::NOT_FOUND),
-    ] {
-        sqlx::query(
-            "insert into profile_grant (user_id, profile_id, role, categories) values ($1, $2, 'caregiver', $3) \
-             on conflict (user_id, profile_id) do update set role = 'caregiver', categories = $3",
-        )
-        .bind(a.family.user("sam"))
-        .bind(a.family.profile("alex"))
-        .bind(categories)
-        .execute(&a.rt.pool)
-        .await?;
-        let (s, list) = req(&a, "sam", Method::GET, "/profiles/alex/documents", None).await?;
-        assert_eq!(s, StatusCode::OK, "{categories:?}: {list}");
-        assert_eq!(
-            list.to_string().contains(&doc.to_string()),
-            listed,
-            "{categories:?}: {list}"
-        );
-        let (s, _, _) = raw(&a, "sam", Method::GET, &file, None).await?;
-        assert_eq!(s, read, "{categories:?}");
-    }
-    Ok(())
-}
-
 // Every path that reads a file, or a record that cites it, applies the file route's rule to a cycle
 // file that was also read as a CGM export: the REST list, the file route, the MCP cycle tools (a
 // record citing a file the caller cannot open is not shown), a correction that inherits the record's
@@ -1987,7 +1919,7 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
     // A CGM import records its vendor. MCP serves a wearable file only from a provider it serves, so
     // a file with no vendor would be hidden from every reader and the open case would prove nothing.
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' \
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' \
          where id = $1",
     )
     .bind(doc)
@@ -2878,7 +2810,7 @@ async fn cr7_m1_rest_cycle_reads_hide_cgm_gated_records_without_wearables() -> R
     let doc_id: Uuid = done["document_id"].as_str().context("document_id")?.parse()?;
     // Tag the cycle CSV document as a CGM CSV too -> requires CYCLE_CGM_DATA (including read:wearables).
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
         .bind(doc_id)
         .execute(&a.rt.pool)
@@ -3066,7 +2998,7 @@ async fn cr7_m3_mcp_reviewer_guard_checks_live_corroborating_sources() -> R {
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
         .bind(doc_id)
         .execute(&a.rt.pool)
@@ -3175,7 +3107,7 @@ async fn cr7_m4_mcp_overlap_conflict_hides_hidden_period_dates() -> R {
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
         .bind(doc_id)
         .execute(&a.rt.pool)
@@ -3370,62 +3302,6 @@ async fn cr7_o1_bulk_accept_hides_hidden_document_before_role_check() -> R {
     )
     .await?;
     assert_eq!(sv, StatusCode::FORBIDDEN, "{bv}");
-    Ok(())
-}
-
-// Minor 4: hides_existence uses each file's actual scope for both cycle document types, including
-// CYCLE_CGM_DATA.
-#[tokio::test]
-async fn cr7_m4_documents_hides_existence_uses_actual_scope_for_cycle_cgm() -> R {
-    let a = app().await?;
-    let (s, done) = import(&a, "date,flow\n2026-08-01,light\n", json!({}), None).await?;
-    assert_eq!(s, StatusCode::CREATED, "{done}");
-    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
-    sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
-    )
-        .bind(doc_id)
-        .execute(&a.rt.pool)
-        .await?;
-
-    // Viewer sam has CYCLE_DATA (read:records + read:sensitive) WITHOUT read:wearables.
-    set_grant(&a, "sam", "alex", "viewer", &["read:records", "read:sensitive"]).await?;
-    let (s, body) = req(&a, "sam", Method::GET, &format!("/documents/{doc_id}"), None).await?;
-    assert_eq!(s, StatusCode::NOT_FOUND, "GET must hide CYCLE_CGM_DATA doc: {body}");
-    let (s, body) = req(
-        &a,
-        "sam",
-        Method::POST,
-        &format!("/documents/{doc_id}/assign"),
-        Some(json!({"profile": "sam"})),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::NOT_FOUND, "assign must hide CYCLE_CGM_DATA doc: {body}");
-
-    // Control: with read:wearables, GET succeeds and /assign reaches the handler (not 404).
-    set_grant(
-        &a,
-        "sam",
-        "alex",
-        "viewer",
-        &["read:records", "read:sensitive", "read:wearables"],
-    )
-    .await?;
-    let (s, body) = req(&a, "sam", Method::GET, &format!("/documents/{doc_id}"), None).await?;
-    assert_eq!(s, StatusCode::OK, "{body}");
-    let (s, body) = req(
-        &a,
-        "sam",
-        Method::POST,
-        &format!("/documents/{doc_id}/assign"),
-        Some(json!({"profile": "sam"})),
-    )
-    .await?;
-    assert_ne!(
-        s,
-        StatusCode::NOT_FOUND,
-        "assign with read:wearables must reach the handler (not 404): {body}"
-    );
     Ok(())
 }
 
@@ -3658,7 +3534,7 @@ async fn cr7_m14_get_source_gates_cycle_ancestors_through_v2_record_sources() ->
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(doc_id)
     .execute(&a.rt.pool)
@@ -3809,7 +3685,7 @@ async fn rest_interval_overlap_and_import_preview_hide_hidden_period() -> R {
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(doc_id)
     .execute(&a.rt.pool)
@@ -4006,7 +3882,7 @@ async fn reviewer_cannot_accept_proposal_after_cgm_link_added() -> R {
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(doc_id)
     .execute(&a.rt.pool)
@@ -4097,7 +3973,7 @@ async fn import_preview_audit_redacts_hidden_period_id() -> R {
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(doc_id)
     .execute(&a.rt.pool)
@@ -4294,7 +4170,7 @@ async fn cr_export_csv_uses_own_grant_not_emergency_wearables() -> R {
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(doc_id)
     .execute(&a.rt.pool)
@@ -4394,7 +4270,7 @@ async fn cr_rest_correct_and_retract_hide_cgm_backed_cycle_targets() -> R {
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(doc_id)
     .execute(&a.rt.pool)
@@ -4516,7 +4392,7 @@ async fn cr_gate_propagates_live_cycle_corroboration_to_primary_and_corrected_sr
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(doc_id)
     .execute(&a.rt.pool)
@@ -4693,7 +4569,7 @@ async fn cr_rest_entry_correct_and_retract_serialize_with_import_corroboration()
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let cgm_doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(cgm_doc_id)
     .execute(&a.rt.pool)
@@ -4912,129 +4788,6 @@ async fn cr_import_decides_stale_and_no_write_before_staging_csv() -> R {
 }
 
 #[tokio::test]
-async fn cr_import_refuses_reusing_inaccessible_existing_document() -> R {
-    use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{NewDocument, create_document};
-
-    let a = app().await?;
-    let alex = a.family.profile("alex");
-    let csv = "date,flow\n2026-08-28,medium\n";
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
-
-    // Owner already filed these exact bytes as a CGM-gated document (and retracted it).
-    let mut tx = a.rt.pool.begin().await?;
-    let existing = create_document(
-        &mut tx,
-        &NewDocument {
-            filename: Some("existing-cgm.csv"),
-            doc_type: Some("wearables"),
-            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
-        },
-    )
-    .await?;
-    sqlx::query(
-        "update document set status = 'retracted', \
-         flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
-    )
-    .bind(existing.id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    // Caregiver sam can write cycle records but lacks read:wearables.
-    set_grant(
-        &a,
-        "sam",
-        "alex",
-        "caregiver",
-        &["read:records", "read:sensitive", "write"],
-    )
-    .await?;
-    let (s, preview) = post_as(
-        &a,
-        "sam",
-        "/profiles/alex/cycle/import/preview",
-        json!({"csv": csv, "filename": "probe.csv"}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::OK, "{preview}");
-    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
-
-    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
-    let audits_before = count(&a, "select count(*) from audit_event where profile_id = $1").await?;
-
-    let (s, body) = post_as(
-        &a,
-        "sam",
-        "/profiles/alex/cycle/import",
-        json!({
-            "csv": csv,
-            "filename": "probe.csv",
-            "fingerprint": fp,
-            "resolutions": {},
-        }),
-    )
-    .await?;
-    assert_eq!(
-        s,
-        StatusCode::NOT_FOUND,
-        "cycle import must refuse reusing an inaccessible document with 404: {body}"
-    );
-    assert!(
-        !body.to_string().contains(&existing.id.to_string()),
-        "404 response must not reveal the existing document ID: {body}"
-    );
-    assert_eq!(
-        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
-        entries_before,
-        "refused import must roll back all cycle_entry writes"
-    );
-    assert_eq!(
-        count(&a, "select count(*) from audit_event where profile_id = $1").await?,
-        audits_before,
-        "refused import must roll back its audit_event row"
-    );
-
-    // The existing document must stay retracted and keep its original doc_type.
-    let (status, doc_type): (String, Option<String>) =
-        sqlx::query_as("select status, doc_type from document where id = $1")
-            .bind(existing.id)
-            .fetch_one(&a.rt.pool)
-            .await?;
-    assert_eq!(status, "retracted");
-    assert_eq!(doc_type.as_deref(), Some("wearables"));
-
-    // Once sam has read:wearables, the document is visible to sam and Cycle refuses reusing a
-    // non-cycle document with 409 cycle_document_conflict (still leaving it retracted).
-    set_grant(
-        &a,
-        "sam",
-        "alex",
-        "caregiver",
-        &["read:records", "read:sensitive", "read:wearables", "write"],
-    )
-    .await?;
-    let (s, conflict_body) = post_as(
-        &a,
-        "sam",
-        "/profiles/alex/cycle/import",
-        json!({
-            "csv": csv,
-            "filename": "probe.csv",
-            "fingerprint": fp,
-            "resolutions": {},
-        }),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::CONFLICT, "{conflict_body}");
-    assert_eq!(
-        conflict_body["detail"]["code"], "cycle_document_conflict",
-        "{conflict_body}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() -> R {
     let a = app().await?;
     let alex = a.family.profile("alex");
@@ -5062,7 +4815,7 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let cgm_doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(cgm_doc_id)
     .execute(&a.rt.pool)
@@ -5307,7 +5060,7 @@ async fn cr_mcp_cycle_add_citing_hidden_source_refused_under_lock() -> R {
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let cgm_doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(cgm_doc_id)
     .execute(&a.rt.pool)
@@ -5441,92 +5194,6 @@ async fn cr_mcp_cycle_add_citing_hidden_source_refused_under_lock() -> R {
 }
 
 #[tokio::test]
-async fn cr_import_refuses_document_filed_between_preview_and_commit() -> R {
-    use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{NewDocument, create_document};
-
-    let a = app().await?;
-    let alex = a.family.profile("alex");
-    let csv = "date,flow\n2026-07-20,light\n";
-
-    // Caregiver sam previews before any matching document exists.
-    set_grant(
-        &a,
-        "sam",
-        "alex",
-        "caregiver",
-        &["read:records", "read:sensitive", "write"],
-    )
-    .await?;
-    let (s, preview) = post_as(
-        &a,
-        "sam",
-        "/profiles/alex/cycle/import/preview",
-        json!({"csv": csv, "filename": "race.csv"}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::OK, "{preview}");
-    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
-
-    // Between preview and commit, owner files the same bytes under a CGM-gated wearables document.
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
-    let mut tx = a.rt.pool.begin().await?;
-    let hidden_doc = create_document(
-        &mut tx,
-        &NewDocument {
-            filename: Some("late-cgm.csv"),
-            doc_type: Some("wearables"),
-            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
-        },
-    )
-    .await?;
-    sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
-    )
-    .bind(hidden_doc.id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
-    let audits_before = count(&a, "select count(*) from audit_event where profile_id = $1").await?;
-
-    let (s, body) = post_as(
-        &a,
-        "sam",
-        "/profiles/alex/cycle/import",
-        json!({
-            "csv": csv,
-            "filename": "race.csv",
-            "fingerprint": fp,
-            "resolutions": {},
-        }),
-    )
-    .await?;
-    assert_eq!(
-        s,
-        StatusCode::NOT_FOUND,
-        "import must refuse document filed between preview and commit with 404: {body}"
-    );
-    assert_eq!(
-        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
-        entries_before,
-        "refused import must roll back cycle_entry writes"
-    );
-    assert_eq!(
-        count(&a, "select count(*) from audit_event where profile_id = $1").await?,
-        audits_before,
-        "refused import must roll back audit_event writes"
-    );
-    let doc_type: Option<String> = sqlx::query_scalar("select doc_type from document where id = $1")
-        .bind(hidden_doc.id)
-        .fetch_one(&a.rt.pool)
-        .await?;
-    assert_eq!(doc_type.as_deref(), Some("wearables"));
-    Ok(())
-}
-
-#[tokio::test]
 async fn cr_mcp_cycle_add_refused_when_proposer_loses_source_under_lock() -> R {
     let a = app().await?;
     let alex = a.family.profile("alex");
@@ -5545,7 +5212,7 @@ async fn cr_mcp_cycle_add_refused_when_proposer_loses_source_under_lock() -> R {
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let cgm_doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(cgm_doc_id)
     .execute(&a.rt.pool)
@@ -5652,121 +5319,6 @@ async fn cr_mcp_cycle_add_refused_when_proposer_loses_source_under_lock() -> R {
     Ok(())
 }
 
-#[tokio::test]
-async fn cr_import_refuses_document_moved_to_another_profile_before_lock() -> R {
-    use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{NewDocument, create_document};
-
-    let a = app().await?;
-    let (alex, sam) = (a.family.profile("alex"), a.family.profile("sam"));
-    // Grant alex full access on sam so visible_document alone would allow reading sam's document;
-    // the profile ownership check under the row lock must be what refuses cross-profile reuse.
-    set_grant(
-        &a,
-        "alex",
-        "sam",
-        "caregiver",
-        &["read:records", "read:sensitive", "write"],
-    )
-    .await?;
-    let csv = "date,flow\n2026-07-22,medium\n";
-
-    // File the CSV bytes on alex first as an ordinary "other" document.
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
-    let mut tx = a.rt.pool.begin().await?;
-    let doc = create_document(
-        &mut tx,
-        &NewDocument {
-            filename: Some("move-race.csv"),
-            doc_type: Some("other"),
-            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
-        },
-    )
-    .await?;
-    tx.commit().await?;
-
-    let (s, preview) = post_as(
-        &a,
-        "alex",
-        "/profiles/alex/cycle/import/preview",
-        json!({"csv": csv, "filename": "move-race.csv"}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::OK, "{preview}");
-    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
-
-    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
-    let audits_before = count(&a, "select count(*) from audit_event where profile_id = $1").await?;
-
-    // Hold a row lock on the document and move it to sam in an uncommitted transaction:
-    // create_document's plain SELECT still sees profile_id = alex, then lock_document blocks
-    // until this move commits.
-    let mut move_tx = a.rt.pool.begin().await?;
-    let holder = backend_pid(&mut move_tx).await?;
-    sqlx::query("select id from document where id = $1 for update")
-        .bind(doc.id)
-        .fetch_one(&mut *move_tx)
-        .await?;
-    sqlx::query("update document set profile_id = $1 where id = $2")
-        .bind(sam)
-        .bind(doc.id)
-        .execute(&mut *move_tx)
-        .await?;
-
-    let mut c = a.rt.pool.acquire().await?;
-    let alex_cookie = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
-    drop(c);
-
-    let rt = a.rt.clone();
-    let payload = json!({
-        "csv": csv,
-        "filename": "move-race.csv",
-        "fingerprint": fp,
-        "resolutions": {},
-    });
-    let handle = tokio::spawn(async move {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/profiles/alex/cycle/import")
-            .header(header::COOKIE, format!("{COOKIE}={alex_cookie}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(payload.to_string()))?;
-        let res = ownhealth_api::router().with_state(rt).oneshot(request).await?;
-        let status = res.status();
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
-        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        anyhow::Ok((status, body))
-    });
-
-    let waiting = waits_for_holder(&a.rt.pool, holder, &["tuple", "transactionid"], &handle).await?;
-    move_tx.commit().await?;
-    let (status, body) = join_with_timeout(handle).await?;
-    assert!(waiting, "import commit did not block on document row lock");
-    assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "import must refuse document moved to another profile before lock: {body}"
-    );
-    assert_eq!(
-        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
-        entries_before,
-        "refused import must roll back cycle_entry writes"
-    );
-    assert_eq!(
-        count(&a, "select count(*) from audit_event where profile_id = $1").await?,
-        audits_before,
-        "refused import must roll back audit_event writes"
-    );
-    let (profile_after, doc_type_after): (Option<Uuid>, Option<String>) =
-        sqlx::query_as("select profile_id, doc_type from document where id = $1")
-            .bind(doc.id)
-            .fetch_one(&a.rt.pool)
-            .await?;
-    assert_eq!(profile_after, Some(sam));
-    assert_eq!(doc_type_after.as_deref(), Some("other"));
-    Ok(())
-}
-
 struct AcceptedCycleAddFixture {
     proposal_cgm: String,
     id_cgm: Uuid,
@@ -5862,7 +5414,7 @@ async fn setup_accepted_cycle_add_with_cgm_link(a: &App, record_kind: &str) -> a
     )
     .await?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(cgm_doc.id)
     .execute(&mut *tx)
@@ -6097,200 +5649,6 @@ async fn join_with_timeout(
 }
 
 #[tokio::test]
-async fn cr_import_refuses_reusing_existing_cgm_document_with_409() -> R {
-    use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{NewDocument, create_document};
-
-    let a = app().await?;
-    let alex = a.family.profile("alex");
-    let csv = "date,flow\n2026-07-28,light\n";
-
-    // Owner files an active CGM wearables document first.
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
-    let mut tx = a.rt.pool.begin().await?;
-    let cgm_doc = create_document(
-        &mut tx,
-        &NewDocument {
-            filename: Some("cgm-shared.csv"),
-            doc_type: Some("wearables"),
-            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
-        },
-    )
-    .await?;
-    sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
-    )
-    .bind(cgm_doc.id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    let flags_before: Value = sqlx::query_scalar("select flags from document where id = $1")
-        .bind(cgm_doc.id)
-        .fetch_one(&a.rt.pool)
-        .await?;
-    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
-
-    // Wearables-only grantee sam can open the CGM document.
-    set_grant(&a, "sam", "alex", "caregiver", &["read:wearables"]).await?;
-    let mut c = a.rt.pool.acquire().await?;
-    let sam_cookie = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
-    drop(c);
-
-    // Owner tries to import the same bytes into Cycle: must be refused with 409.
-    let (s, preview) = post_as(
-        &a,
-        "alex",
-        "/profiles/alex/cycle/import/preview",
-        json!({"csv": csv, "filename": "cgm-shared.csv"}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::OK, "{preview}");
-    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
-    let audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
-        .fetch_one(&a.rt.pool)
-        .await?;
-
-    let (s, body) = post_as(
-        &a,
-        "alex",
-        "/profiles/alex/cycle/import",
-        json!({
-            "csv": csv,
-            "filename": "cgm-shared.csv",
-            "fingerprint": fp,
-            "resolutions": {},
-        }),
-    )
-    .await?;
-    assert_eq!(
-        s,
-        StatusCode::CONFLICT,
-        "Cycle import must refuse reusing a non-cycle document with 409: {body}"
-    );
-    assert_eq!(body["detail"]["code"], "cycle_document_conflict", "{body}");
-    assert_eq!(body["detail"]["doc_type"], "wearables", "{body}");
-    assert_eq!(body["detail"]["retracted"], false, "{body}");
-    assert!(
-        body["detail"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("delete it there first")),
-        "active 409 must tell the caller how to resolve it: {body}"
-    );
-    let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
-        .fetch_one(&a.rt.pool)
-        .await?;
-    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
-
-    // CGM document stays completely untouched and no cycle rows were written.
-    let (doc_type, flags, status, profile_id): (Option<String>, Value, String, Option<Uuid>) =
-        sqlx::query_as("select doc_type, flags, status, profile_id from document where id = $1")
-            .bind(cgm_doc.id)
-            .fetch_one(&a.rt.pool)
-            .await?;
-    assert_eq!(doc_type.as_deref(), Some("wearables"));
-    assert_eq!(flags, flags_before);
-    assert_eq!(status, "active");
-    assert_eq!(profile_id, Some(alex));
-    assert_eq!(
-        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
-        entries_before
-    );
-
-    // Wearables-only grantee still opens the CGM document.
-    let (s, after_doc) = get_review_json(&a, &sam_cookie, &format!("/documents/{}", cgm_doc.id)).await?;
-    assert_eq!(
-        s,
-        StatusCode::OK,
-        "wearables grantee must still open CGM doc: {after_doc}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn cr_import_refuses_reusing_retracted_cgm_document_with_409() -> R {
-    use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{NewDocument, create_document};
-
-    let a = app().await?;
-    let alex = a.family.profile("alex");
-    let csv = "date,flow\n2026-07-29,medium\n";
-
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
-    let mut tx = a.rt.pool.begin().await?;
-    let cgm_doc = create_document(
-        &mut tx,
-        &NewDocument {
-            filename: Some("cgm-retracted.csv"),
-            doc_type: Some("wearables"),
-            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
-        },
-    )
-    .await?;
-    sqlx::query(
-        "update document set status = 'retracted', \
-         flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
-    )
-    .bind(cgm_doc.id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    let (s, preview) = post_as(
-        &a,
-        "alex",
-        "/profiles/alex/cycle/import/preview",
-        json!({"csv": csv, "filename": "cgm-retracted.csv"}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::OK, "{preview}");
-    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
-    let audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
-        .fetch_one(&a.rt.pool)
-        .await?;
-
-    let (s, body) = post_as(
-        &a,
-        "alex",
-        "/profiles/alex/cycle/import",
-        json!({
-            "csv": csv,
-            "filename": "cgm-retracted.csv",
-            "fingerprint": fp,
-            "resolutions": {},
-        }),
-    )
-    .await?;
-    assert_eq!(
-        s,
-        StatusCode::CONFLICT,
-        "Cycle import must refuse reactivating a retracted non-cycle document with 409: {body}"
-    );
-    assert_eq!(body["detail"]["code"], "cycle_document_conflict", "{body}");
-    assert_eq!(body["detail"]["doc_type"], "wearables", "{body}");
-    assert_eq!(body["detail"]["retracted"], true, "{body}");
-    assert!(
-        body["detail"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("removed from Documents earlier") && m.contains("export the file again")),
-        "retracted 409 must tell the caller how to resolve it: {body}"
-    );
-    let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
-        .fetch_one(&a.rt.pool)
-        .await?;
-    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
-
-    let (status, doc_type): (String, Option<String>) =
-        sqlx::query_as("select status, doc_type from document where id = $1")
-            .bind(cgm_doc.id)
-            .fetch_one(&a.rt.pool)
-            .await?;
-    assert_eq!(status, "retracted", "retracted CGM document must stay retracted");
-    assert_eq!(doc_type.as_deref(), Some("wearables"));
-    Ok(())
-}
-
-#[tokio::test]
 async fn cr_missing_and_hidden_cycle_target_both_return_404_on_blank_reason() -> R {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document};
@@ -6318,7 +5676,7 @@ async fn cr_missing_and_hidden_cycle_target_both_return_404_on_blank_reason() ->
     )
     .await?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(cgm_doc.id)
     .execute(&mut *tx)
@@ -6478,7 +5836,7 @@ async fn cr_superseded_cycle_record_withholds_reason_when_successor_is_hidden() 
     )
     .await?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(cgm_doc.id)
     .execute(&mut *tx)
@@ -6625,7 +5983,7 @@ async fn cr_manual_cycle_correction_inherits_predecessor_cgm_restriction() -> R 
     )
     .await?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(cgm_doc.id)
     .execute(&mut *tx)
@@ -6744,230 +6102,6 @@ async fn cr_manual_cycle_correction_inherits_predecessor_cgm_restriction() -> R 
 }
 
 #[tokio::test]
-async fn cr_import_refuses_reusing_null_doc_type_document_with_409() -> R {
-    use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{NewDocument, create_document};
-
-    let a = app().await?;
-    let alex = a.family.profile("alex");
-    let csv = "date,flow\n2026-07-30,light\n";
-
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
-    let mut tx = a.rt.pool.begin().await?;
-    let doc = create_document(
-        &mut tx,
-        &NewDocument {
-            filename: Some("untyped.csv"),
-            doc_type: None,
-            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
-        },
-    )
-    .await?;
-    sqlx::query("update document set doc_type = null where id = $1")
-        .bind(doc.id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-
-    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
-    let (s, preview) = post_as(
-        &a,
-        "alex",
-        "/profiles/alex/cycle/import/preview",
-        json!({"csv": csv, "filename": "untyped.csv"}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::OK, "{preview}");
-    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
-    let audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
-        .fetch_one(&a.rt.pool)
-        .await?;
-
-    let (s, body) = post_as(
-        &a,
-        "alex",
-        "/profiles/alex/cycle/import",
-        json!({
-            "csv": csv,
-            "filename": "untyped.csv",
-            "fingerprint": fp,
-            "resolutions": {},
-        }),
-    )
-    .await?;
-    assert_eq!(
-        s,
-        StatusCode::CONFLICT,
-        "Cycle import must refuse reusing a document with NULL doc_type with 409: {body}"
-    );
-    assert_eq!(body["detail"]["code"], "cycle_document_conflict", "{body}");
-    assert_eq!(body["detail"]["doc_type"], "other", "{body}");
-    assert_eq!(body["detail"]["retracted"], false, "{body}");
-
-    let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
-        .fetch_one(&a.rt.pool)
-        .await?;
-    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
-
-    let doc_type: Option<String> = sqlx::query_scalar("select doc_type from document where id = $1")
-        .bind(doc.id)
-        .fetch_one(&a.rt.pool)
-        .await?;
-    assert!(doc_type.is_none(), "NULL doc_type must stay NULL: {doc_type:?}");
-    assert_eq!(
-        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
-        entries_before
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn cr_import_refuses_file_with_queued_cgm_job_and_job_succeeds_after() -> R {
-    use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{StoredFile, dispatch_classified_upload_in_zone};
-
-    ownhealth_devices::register();
-    let a = app().await?;
-    let alex = a.family.profile("alex");
-    let csv = concat!(
-        "Index,Timestamp (YYYY-MM-DDThh:mm:ss),Event Type,Event Subtype,Patient Info,Device Info,",
-        "Source Device ID,Glucose Value (mg/dL),Insulin Value (u),Carb Value (grams),Duration (hh:mm:ss),",
-        "Glucose Rate of Change (mg/dL/min),Transmitter Time (Long Integer),Transmitter ID,date,flow\n",
-        "1,2026-07-28T10:00:00,EGV,,,,iOS G7,118,,,,,3456000,7Q2RLX,2026-07-28,light\n"
-    );
-
-    // Queue a CGM intake job for (alex, sha) without running the worker yet (no document exists).
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
-    let stored = [StoredFile {
-        filename: "clarity-cycle.csv".into(),
-        sha256: sha.clone(),
-        size: csv.len() as i64,
-    }];
-    let mut tx = a.rt.pool.begin().await?;
-    let dispatched = dispatch_classified_upload_in_zone(
-        &mut tx,
-        a.family.household_id,
-        alex,
-        &stored,
-        &["dexcom_clarity_csv"],
-        Some("Europe/Madrid"),
-    )
-    .await?;
-    tx.commit().await?;
-    let job_id = dispatched["items"][0]["job_id"].as_i64().context("queued cgm job_id")?;
-
-    let docs_before: i64 =
-        sqlx::query_scalar("select count(*) from document where profile_id = $1 and blob_sha256 = decode($2, 'hex')")
-            .bind(alex)
-            .bind(&sha)
-            .fetch_one(&a.rt.pool)
-            .await?;
-    assert_eq!(docs_before, 0, "no document row exists yet while CGM job is queued");
-
-    // A writer without read:wearables cannot see the queued CGM job and gets generic 404.
-    set_grant(
-        &a,
-        "sam",
-        "alex",
-        "caregiver",
-        &["read:records", "read:sensitive", "write:records"],
-    )
-    .await?;
-    let (s, sam_prev) = post_as(
-        &a,
-        "sam",
-        "/profiles/alex/cycle/import/preview",
-        json!({"csv": csv, "filename": "clarity-cycle.csv"}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::OK, "{sam_prev}");
-    let sam_fp = sam_prev["fingerprint"].as_str().context("sam fp")?.to_string();
-    let sam_audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
-        .fetch_one(&a.rt.pool)
-        .await?;
-    let (s, sam_body) = post_as(
-        &a,
-        "sam",
-        "/profiles/alex/cycle/import",
-        json!({
-            "csv": csv,
-            "filename": "clarity-cycle.csv",
-            "fingerprint": sam_fp,
-            "resolutions": {},
-        }),
-    )
-    .await?;
-    assert_eq!(
-        s,
-        StatusCode::NOT_FOUND,
-        "writer without read:wearables must get generic 404 for queued CGM job: {sam_body}"
-    );
-    assert_eq!(sam_body["detail"]["code"], "unknown", "{sam_body}");
-    let sam_audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
-        .fetch_one(&a.rt.pool)
-        .await?;
-    assert_eq!(sam_audits_after, sam_audits_before);
-
-    // Owner (with read:wearables) gets 409 cycle_document_conflict and writes nothing.
-    let (s, alex_prev) = post_as(
-        &a,
-        "alex",
-        "/profiles/alex/cycle/import/preview",
-        json!({"csv": csv, "filename": "clarity-cycle.csv"}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::OK, "{alex_prev}");
-    let alex_fp = alex_prev["fingerprint"].as_str().context("alex fp")?.to_string();
-    let audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
-        .fetch_one(&a.rt.pool)
-        .await?;
-    let (s, body) = post_as(
-        &a,
-        "alex",
-        "/profiles/alex/cycle/import",
-        json!({
-            "csv": csv,
-            "filename": "clarity-cycle.csv",
-            "fingerprint": alex_fp,
-            "resolutions": {},
-        }),
-    )
-    .await?;
-    assert_eq!(
-        s,
-        StatusCode::CONFLICT,
-        "Cycle import must refuse a file with a queued CGM intake job with 409: {body}"
-    );
-    assert_eq!(body["detail"]["code"], "cycle_document_conflict", "{body}");
-    assert_eq!(body["detail"]["doc_type"], "wearables", "{body}");
-    assert_eq!(body["detail"]["retracted"], false, "{body}");
-    let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
-        .fetch_one(&a.rt.pool)
-        .await?;
-    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
-
-    // The queued CGM job now runs and files its own wearables document.
-    let kinds = ["import.cgm_csv".to_string()];
-    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
-    let state: String = sqlx::query_scalar("select state from job where id = $1")
-        .bind(job_id)
-        .fetch_one(&a.rt.pool)
-        .await?;
-    assert_eq!(state, "done", "CGM job must finish cleanly after Cycle refusal");
-
-    let (doc_type, has_cgm): (Option<String>, bool) = sqlx::query_as(
-        "select doc_type, flags ? 'cgm_csv' from document where profile_id = $1 and blob_sha256 = decode($2, 'hex')",
-    )
-    .bind(alex)
-    .bind(&sha)
-    .fetch_one(&a.rt.pool)
-    .await?;
-    assert_eq!(doc_type.as_deref(), Some("wearables"));
-    assert!(has_cgm, "CGM worker must file its own wearables document");
-    Ok(())
-}
-
-#[tokio::test]
 async fn cr_mcp_list_cycle_entries_filters_before_gate_and_pages_after_gate() -> R {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document};
@@ -6998,7 +6132,7 @@ async fn cr_mcp_list_cycle_entries_filters_before_gate_and_pages_after_gate() ->
     )
     .await?;
     sqlx::query(
-        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+        "update document set doc_type = 'wearables', flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
     )
     .bind(cgm_doc.id)
     .execute(&mut *tx)
@@ -7103,5 +6237,521 @@ async fn cr_mcp_list_cycle_entries_filters_before_gate_and_pages_after_gate() ->
         "hidden newer row must not consume the limit=1 slot: {paged}"
     );
     assert_eq!(recs[0]["fields"]["date"], "2026-07-13", "{paged}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_same_bytes_ordinary_then_cycle_creates_two_documents() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-07-28,light\n";
+
+    // File the bytes as an ordinary wearables/CGM document first.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let ord = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-shared.csv"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(ord.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // Now import the exact same bytes into Cycle: must succeed and create a second document.
+    let (s, preview) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "cgm-shared.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{preview}");
+    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
+
+    let (s, body) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "cgm-shared.csv",
+            "fingerprint": fp,
+            "resolutions": {},
+        }),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "Cycle import of bytes already filed as wearables must succeed with 201: {body}"
+    );
+    let cycle_id: Uuid = body["document_id"].as_str().context("document_id")?.parse()?;
+    assert_ne!(cycle_id, ord.id, "Cycle import must create its own document row");
+
+    let docs: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
+        "select id, doc_type, status from document where profile_id = $1 and blob_sha256 = decode($2, 'hex') order by doc_type",
+    )
+    .bind(alex)
+    .bind(&sha)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(docs.len(), 2, "expected 2 documents (cycle + wearables): {docs:?}");
+    assert_eq!(docs[0], (cycle_id, Some("cycle".into()), "active".into()));
+    assert_eq!(docs[1], (ord.id, Some("wearables".into()), "active".into()));
+
+    // A wearables-only grantee still opens the wearables doc and cannot see the cycle doc.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:wearables"]).await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let sam_cookie = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
+    drop(c);
+    let (s, _) = get_review_json(&a, &sam_cookie, &format!("/documents/{}", ord.id)).await?;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = get_review_json(&a, &sam_cookie, &format!("/documents/{cycle_id}")).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_same_bytes_cycle_then_ordinary_creates_two_documents() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{StoredFile, dispatch_classified_upload_in_zone};
+
+    ownhealth_devices::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = concat!(
+        "Index,Timestamp (YYYY-MM-DDThh:mm:ss),Event Type,Event Subtype,Patient Info,Device Info,",
+        "Source Device ID,Glucose Value (mg/dL),Insulin Value (u),Carb Value (grams),Duration (hh:mm:ss),",
+        "Glucose Rate of Change (mg/dL/min),Transmitter Time (Long Integer),Transmitter ID,date,flow\n",
+        "1,2026-07-28T10:00:00,EGV,,,,iOS G7,118,,,,,3456000,7Q2RLX,2026-07-28,light\n"
+    );
+
+    // Import into Cycle first.
+    let (s, preview) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "dual.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{preview}");
+    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
+    let (s, done) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({"csv": csv, "filename": "dual.csv", "fingerprint": fp, "resolutions": {}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let cycle_id: Uuid = done["document_id"].as_str().context("document_id")?.parse()?;
+
+    // Now upload the exact same bytes as a Dexcom Clarity CGM export and run the CGM worker.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let stored = [StoredFile {
+        filename: "dual.csv".into(),
+        sha256: sha.clone(),
+        size: csv.len() as i64,
+    }];
+    let mut tx = a.rt.pool.begin().await?;
+    let dispatched = dispatch_classified_upload_in_zone(
+        &mut tx,
+        a.family.household_id,
+        alex,
+        &stored,
+        &["dexcom_clarity_csv"],
+        Some("Europe/Madrid"),
+    )
+    .await?;
+    tx.commit().await?;
+    let job_id = dispatched["items"][0]["job_id"].as_i64().context("job_id")?;
+
+    let kinds = ["import.cgm_csv".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    let state: String = sqlx::query_scalar("select state from job where id = $1")
+        .bind(job_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(
+        state, "done",
+        "CGM import job must succeed even after Cycle filed the same bytes"
+    );
+
+    let docs: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
+        "select id, doc_type, flags ? 'cgm_csv' from document \
+         where profile_id = $1 and blob_sha256 = decode($2, 'hex') order by doc_type",
+    )
+    .bind(alex)
+    .bind(&sha)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(docs.len(), 2, "expected 2 separate documents: {docs:?}");
+    assert_eq!(docs[0], (cycle_id, Some("cycle".into()), false));
+    assert_ne!(docs[1].0, cycle_id);
+    assert_eq!(docs[1].1.as_deref(), Some("wearables"));
+    assert!(docs[1].2, "wearables doc must carry cgm_csv flag");
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_reimporting_same_cycle_file_still_dedups_to_one() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-07-29,medium\n";
+
+    // Also hold an ordinary document with the same bytes so both families coexist.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let ord = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("ord.csv"),
+            doc_type: Some("lab_report"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    // First Cycle import creates 1 cycle document.
+    let (s, prev1) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "c.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev1}");
+    let fp1 = prev1["fingerprint"].as_str().context("fp1")?.to_string();
+    let (s, done1) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({"csv": csv, "filename": "c.csv", "fingerprint": fp1, "resolutions": {}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{done1}");
+    let cycle_1: Uuid = done1["document_id"].as_str().context("doc1")?.parse()?;
+    assert_ne!(cycle_1, ord.id);
+
+    // Edit the stored day so re-importing the same CSV bytes has a replace write.
+    let entry_id: Uuid =
+        sqlx::query_scalar("select id from cycle_entry where profile_id = $1 and status = 'current' limit 1")
+            .bind(alex)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    let (s, _) = post(
+        &a,
+        &format!("/profiles/alex/cycle/{entry_id}/correct"),
+        json!({"date": "2026-07-29", "flow": "heavy", "reason": "tweak"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED);
+
+    let (s, prev2) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "c.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev2}");
+    let fp2 = prev2["fingerprint"].as_str().context("fp2")?.to_string();
+    let line = prev2["rows"][0]["line"].as_u64().context("line")?;
+    let (s, done2) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "c.csv",
+            "fingerprint": fp2,
+            "resolutions": { line.to_string(): "replace" },
+            "reason": "re-import original",
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{done2}");
+    let cycle_2: Uuid = done2["document_id"].as_str().context("doc2")?.parse()?;
+    assert_eq!(
+        cycle_2, cycle_1,
+        "re-importing the same cycle file must dedup to 1 cycle document"
+    );
+
+    let cycle_count: i64 = sqlx::query_scalar(
+        "select count(*) from document where profile_id = $1 and blob_sha256 = decode($2, 'hex') and doc_type = 'cycle'",
+    )
+    .bind(alex)
+    .bind(&sha)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(cycle_count, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_reimporting_same_ordinary_document_still_dedups_to_one() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-07-30,light\n";
+
+    // File the bytes into Cycle first.
+    let (s, prev) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "c.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev}");
+    let fp = prev["fingerprint"].as_str().context("fp")?.to_string();
+    let (s, done) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({"csv": csv, "filename": "c.csv", "fingerprint": fp, "resolutions": {}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let cycle_id: Uuid = done["document_id"].as_str().context("cycle_id")?.parse()?;
+
+    // Now file the same bytes twice as ordinary documents: first creates, second dedups to 1.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let ord1 = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("lab1.csv"),
+            doc_type: Some("lab_report"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    let ord2 = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("lab2.csv"),
+            doc_type: Some("other"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    assert!(
+        ord1.created,
+        "first ordinary filing must create a new document even when cycle doc exists"
+    );
+    assert_ne!(ord1.id, cycle_id);
+    assert!(
+        !ord2.created,
+        "second ordinary filing must dedup to the existing ordinary document"
+    );
+    assert_eq!(ord2.id, ord1.id);
+
+    let ord_count: i64 = sqlx::query_scalar(
+        "select count(*) from document where profile_id = $1 and blob_sha256 = decode($2, 'hex') and doc_type is distinct from 'cycle'",
+    )
+    .bind(alex)
+    .bind(&sha)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(ord_count, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_deleting_or_sealing_one_family_never_touches_the_other() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-07-31,light\n";
+
+    // Create both an ordinary document and a cycle document with the same bytes.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let ord = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("ord-shared.csv"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let (s, prev) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "cycle-shared.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev}");
+    let fp = prev["fingerprint"].as_str().context("fp")?.to_string();
+    let (s, done) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({"csv": csv, "filename": "cycle-shared.csv", "fingerprint": fp, "resolutions": {}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let cycle_id: Uuid = done["document_id"].as_str().context("cycle_id")?.parse()?;
+    assert_ne!(cycle_id, ord.id);
+
+    // Retracting the ordinary document leaves the cycle document, its entries, and the blob intact.
+    let (s, ret) = post_as(
+        &a,
+        "alex",
+        &format!("/documents/{}/retract", ord.id),
+        json!({"reason": "remove ordinary copy"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{ret}");
+
+    let (ord_status, cyc_status): (String, String) = sqlx::query_as(
+        "select (select status from document where id = $1), (select status from document where id = $2)",
+    )
+    .bind(ord.id)
+    .bind(cycle_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(ord_status, "retracted");
+    assert_eq!(cyc_status, "active");
+    assert!(a.rt.blobs.exists(BlobOwner::Profile(alex), &sha));
+
+    // Retracting the cycle document does not alter the ordinary document; re-uploading the ordinary
+    // document reactivates only the ordinary copy while the cycle copy stays retracted.
+    let (s, ret_c) = post_as(
+        &a,
+        "alex",
+        &format!("/documents/{cycle_id}/retract"),
+        json!({"reason": "remove cycle copy"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{ret_c}");
+
+    let mut tx = a.rt.pool.begin().await?;
+    let restored = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("ord-shared.csv"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(restored.id, ord.id);
+    assert!(restored.reactivated);
+
+    let (ord_status, cyc_status): (String, String) = sqlx::query_as(
+        "select (select status from document where id = $1), (select status from document where id = $2)",
+    )
+    .bind(ord.id)
+    .bind(cycle_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(ord_status, "active");
+    assert_eq!(cyc_status, "retracted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn option_a_migration_1520_replaces_document_profile_blob_without_data_loss() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    // 1. Verify the migrated schema carries the 3-column cycle-family unique index under the same name.
+    let indexdef: String = sqlx::query_scalar(
+        "select indexdef from pg_indexes where schemaname = current_schema() and indexname = 'document_profile_blob'",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let lower = indexdef.to_ascii_lowercase();
+    assert!(
+        lower.contains("unique index document_profile_blob")
+            && lower.contains("blob_sha256")
+            && lower.contains("doc_type")
+            && lower.contains("'cycle'"),
+        "document_profile_blob must include the cycle family expression: {indexdef}"
+    );
+
+    // 2. Seed an existing ordinary document, simulate the old 2-column index -> new 3-column index
+    // transition in a transaction, and verify zero data loss + both families can coexist.
+    let bytes = b"date,flow\n2026-08-01,light\n";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let existing = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("pre-migration.csv"),
+            doc_type: Some("lab_report"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", bytes.len() as i64)
+        },
+    )
+    .await?;
+    sqlx::query("drop index if exists document_profile_blob")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "create unique index document_profile_blob on document (coalesce(profile_id, household_id), blob_sha256)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Apply migration 1520's index replacement over the populated table.
+    sqlx::query("drop index if exists document_profile_blob")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "create unique index document_profile_blob on document \
+         (coalesce(profile_id, household_id), blob_sha256, (doc_type is not distinct from 'cycle'))",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let kept_filename: String = sqlx::query_scalar("select filename from document where id = $1")
+        .bind(existing.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(kept_filename, "pre-migration.csv");
+
+    let cycle_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("post-migration-cycle.csv"),
+            doc_type: Some("cycle"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", bytes.len() as i64)
+        },
+    )
+    .await?;
+    assert!(cycle_doc.created);
+    assert_ne!(cycle_doc.id, existing.id);
+    tx.commit().await?;
     Ok(())
 }

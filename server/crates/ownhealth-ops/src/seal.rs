@@ -602,9 +602,7 @@ async fn documents_of(pool: &PgPool, sha: &str) -> Vec<Uuid> {
     let Ok(mut conn) = pool.acquire().await else {
         return Vec::new();
     };
-    sqlx::query_scalar("select id from document where blob_sha256 = $1 order by id limit 5")
-        .bind(bytes)
-        .fetch_all(&mut *conn)
+    ownhealth_core::documents::find_ids_by_blob_any_profile(&mut conn, &bytes, 5)
         .await
         .unwrap_or_default()
 }

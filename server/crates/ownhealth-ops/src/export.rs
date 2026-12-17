@@ -368,10 +368,9 @@ pub struct ExportReach {
     /// tables' files are left out, and no line of any other file names an id of the history
     /// (`cycle_reach::ProfileIds`, applied by the writer to every line).
     pub cycle: bool,
-    /// A cycle CSV original whose bytes were also read as a CGM export
-    /// (`access::CYCLE_CGM_DATA`): only for a caller whose own grant also reads wearables, the rule
-    /// the file route applies (`documents::scope_for`). Without it the file and every line naming
-    /// it are left out; a cycle original of the cycle data alone still follows `cycle`.
+    /// CGM-backed cycle records: only for a caller whose own grant reads both cycle history
+    /// (`access::CYCLE_DATA`) and wearables (`read:wearables`). Without it, CGM-backed cycle
+    /// records and their provenance are left out while ordinary cycle data still follows `cycle`.
     pub cycle_cgm: bool,
     /// Caller's wearable scopes `(read:wearables, sensitive read:wearables)` for derived wearable records.
     pub wearables: (bool, bool),
@@ -389,17 +388,16 @@ impl ExportReach {
     pub fn of(perm: &ownhealth_core::access::Permission) -> ExportReach {
         ExportReach {
             cycle: perm.own_has(ownhealth_core::access::CYCLE_DATA),
-            cycle_cgm: perm.own_has(ownhealth_core::access::CYCLE_CGM_DATA),
+            cycle_cgm: perm.own_has(ownhealth_core::access::CYCLE_DATA) && perm.own_has("read:wearables"),
             wearables: (perm.has("read:wearables"), perm.may_read_sensitive("read:wearables")),
         }
     }
 
     /// Whether the archive holds a document that needs `scope` (`documents::scope_for`): the cycle
-    /// keys follow the reach; every other document goes to every manager of the profile.
+    /// key follows `cycle`; every other document goes to every manager of the profile.
     pub fn opens(self, scope: &str) -> bool {
         match scope {
             s if s == ownhealth_core::access::CYCLE_DATA => self.cycle,
-            s if s == ownhealth_core::access::CYCLE_CGM_DATA => self.cycle_cgm,
             _ => true,
         }
     }
@@ -488,8 +486,13 @@ pub async fn export_profile_for<W: Write + Seek>(
     .await?;
     let mut hidden_docs: HashSet<Uuid> = HashSet::new();
     for (id, doc_type, cgm) in classified {
-        if !reach.opens(ownhealth_core::documents::scope_for(doc_type.as_deref(), cgm)) {
+        let doc_hidden = !reach.opens(ownhealth_core::documents::scope_for(doc_type.as_deref(), cgm))
+            || (!reach.cycle_cgm && cgm && !reach.wearables.0);
+        let cgm_cycle_hidden = !reach.cycle_cgm && cgm;
+        if doc_hidden {
             hidden.hide(id.to_string());
+        }
+        if doc_hidden || cgm_cycle_hidden {
             hidden_docs.insert(id);
         }
     }

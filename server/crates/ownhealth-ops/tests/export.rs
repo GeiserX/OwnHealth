@@ -1652,7 +1652,7 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
     use anyhow::Context;
     use ownhealth_core::access::{Principal, effective_permission};
     use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{CYCLE_DOC_TYPE, NewDocument, create_document};
+    use ownhealth_core::documents::{NewDocument, create_document};
     use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
     use ownhealth_ops::export::{ExportReach, export_profile_for};
 
@@ -1694,7 +1694,7 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
         &mut tx,
         &NewDocument {
             filename: Some("cgm-cycle.csv"),
-            doc_type: Some(CYCLE_DOC_TYPE),
+            doc_type: Some(ownhealth_core::documents::WEARABLES_DOC_TYPE),
             ..NewDocument::upload(
                 family.household_id,
                 Some(pid),

@@ -24,13 +24,14 @@ use crate::{Error, Result};
 pub const MAX_REASSIGN_RETRIES: usize = MAX_LOCK_ATTEMPTS;
 pub const SOURCE_CHANGED: &str = "the review item's source changed repeatedly during the decision";
 
-/// The documents profile `$1` holds for the files of digests `$2` (lower-case hex), as an upload and an
-/// export import read them: the predicates match `document_profile_blob` (owner, digest), so the read
-/// is one index lookup per file, never a pass over every document of the profile. Public for the plan
-/// test in `ownhealth/tests/review_lock_order.rs`.
+/// The ordinary-family documents profile `$1` holds for the files of digests `$2` (lower-case hex),
+/// as an upload and an export import read them: the predicates match `document_profile_blob`
+/// (owner, digest, cycle family), so the read is one index lookup per file, never a pass over every
+/// document of the profile. Public for the plan test in `ownhealth/tests/review_lock_order.rs`.
 #[doc(hidden)]
 pub const DOCUMENTS_FOR_FILES: &str = "select id from document where coalesce(profile_id, household_id) = $1 \
     and profile_id = $1 and blob_sha256 = any(array(select decode(sha, 'hex') from unnest($2::text[]) sha)) \
+    and (doc_type is not distinct from 'cycle') = false \
     order by id";
 
 /// Profile deletion must fence off every decision before following its foreign keys.
@@ -1714,12 +1715,15 @@ impl LockPlan for UploadDuplicate<'_> {
         _: Option<&'a Held>,
     ) -> Gathered<'a, (Option<Uuid>, LockSet)> {
         Box::pin(async move {
-            let existing: Option<Uuid> =
-                sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = $2")
-                    .bind(self.profile)
-                    .bind(self.digest)
-                    .fetch_optional(conn)
-                    .await?;
+            let existing: Option<Uuid> = crate::documents::find_by_blob(
+                conn,
+                None,
+                Some(self.profile),
+                self.digest,
+                crate::documents::DocumentFamily::Ordinary,
+            )
+            .await?
+            .map(|d| d.id);
             let mut set = LockSet::new();
             set.blob(self.profile, self.sha, BlobMode::Exclusive);
             if let Some(id) = existing {

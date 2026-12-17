@@ -1434,14 +1434,11 @@ pub async fn assign_locked_document(
     // The destination's blob lock, taken with the document's locks before the document row: an
     // approval of the same bytes holds it while it files them, so it either committed first and this
     // move sees its document, or waits for this move and finds the moved one.
-    let clash: Option<i32> =
-        sqlx::query_scalar("select 1 from document where profile_id = $1 and blob_sha256 = $2 and id <> $3")
-            .bind(profile_id)
-            .bind(&doc.blob_sha256)
-            .bind(document_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if clash.is_some() {
+    let family = ownhealth_core::documents::DocumentFamily::of_doc_type(doc.doc_type.as_deref());
+    let clash = ownhealth_core::documents::find_by_blob(&mut *conn, None, Some(profile_id), &doc.blob_sha256, family)
+        .await?
+        .is_some_and(|d| d.id != document_id);
+    if clash {
         return Err(Error::Review("that profile already holds this file".into()));
     }
     // A daily CSV's series stays on the profile it was imported for, with its original: moving the

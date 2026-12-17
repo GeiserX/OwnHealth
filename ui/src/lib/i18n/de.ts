@@ -118,8 +118,6 @@ export const de: Table = {
 	cy_err_csv_unreadable: "Die Datei ist keine gültige CSV.",
 	cy_err_csv_too_many_rows: "Die Datei hat mehr als {rows} Zeilen. Teile sie in kleinere Dateien auf.",
 	cy_err_one_replacement: "Die Zeilen {lines} würden denselben gespeicherten Eintrag ändern. Ersetze ihn aus einer Zeile und behalte ihn in den anderen.",
-	cy_err_cycle_document_conflict: "Diese Datei ist bereits als {doc_type} in Dokumente abgelegt. Lösche sie dort zuerst, um sie in Zyklus zu importieren.",
-	cy_err_cycle_document_conflict_retracted: "Diese Datei wurde früher aus Dokumente entfernt und kann nicht in Zyklus importiert werden. Exportiere die Datei erneut aus deiner App.",
 	cy_period_overlap_at: "Diese Periode überschneidet sich mit der gespeicherten Periode {range}. Korrigiere stattdessen diese.",
 	cy_same_record: "Die Zeilen {lines} ändern denselben gespeicherten Eintrag. Ersetze ihn nur aus einer Zeile.",
 	cy_in_file: "In der Datei",

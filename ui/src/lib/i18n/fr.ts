@@ -118,8 +118,6 @@ export const fr: Table = {
 	cy_err_csv_unreadable: "Le fichier n'est pas un CSV valide.",
 	cy_err_csv_too_many_rows: "Le fichier a plus de {rows} lignes. Divisez-le en fichiers plus petits.",
 	cy_err_one_replacement: "Les lignes {lines} modifieraient le même enregistrement. Remplacez-le depuis une seule ligne et conservez-le sur les autres.",
-	cy_err_cycle_document_conflict: "Ce fichier est déjà classé comme {doc_type} dans Documents. Supprimez-le d'abord là-bas pour l'importer dans Cycle.",
-	cy_err_cycle_document_conflict_retracted: "Ce fichier a déjà été retiré de Documents et ne peut pas être importé dans Cycle. Exportez à nouveau le fichier depuis votre application.",
 	cy_period_overlap_at: "Cette période chevauche la période enregistrée {range}. Corrigez plutôt celle-ci.",
 	cy_same_record: "Les lignes {lines} modifient le même enregistrement. Remplacez-le depuis une seule ligne.",
 	cy_in_file: "Dans le fichier",
