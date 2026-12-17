@@ -865,7 +865,8 @@ async fn test_us_unit_spellings_are_read_on_their_scale() {
 
 /// Micro written `mc` and an exponent in parentheses are read as rules, not one spelling at a time:
 /// every multiplier pairs with `uL` and `mcL`, and every exponent with any unit. `M/mcL` is millions
-/// per microlitre, not metres. A long-scale `billón` stays unread.
+/// per microlitre, not metres. A long-scale `billón`, the ambiguous `Mil/mcL` (US millions, Spanish
+/// `mil` thousands) and a code that is not UCUM after the exponent is read stay unread.
 #[tokio::test]
 async fn test_mc_micro_and_parenthesised_exponents_read_in_any_combination() {
     for (printed, ucum) in [
@@ -882,7 +883,7 @@ async fn test_mc_micro_and_parenthesised_exponents_read_in_any_combination() {
     ] {
         assert_eq!(to_ucum(printed).as_deref(), Some(ucum), "{printed}");
     }
-    for printed in ["billón/L", "x10()/uL", "x10(3/uL"] {
+    for printed in ["billón/L", "x10()/uL", "x10(3/uL", "Mil/mcL", "10(3)//L", "x10^3//L"] {
         assert_eq!(to_ucum(printed), None, "{printed}");
     }
     let rbc = res("Red blood cells", "en", Some("M/mcL"), None).await;

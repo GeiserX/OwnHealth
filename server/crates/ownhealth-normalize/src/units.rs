@@ -499,8 +499,9 @@ pub fn to_ucum(printed: Option<&str>) -> Option<String> {
     }
     let mut low = s.to_lowercase();
     // US labs write micro as `mc`: `Thous/mcL` is `Thous/uL`. Read it once, so every whole spelling
-    // below matches either way (`M/mcL` is millions per microlitre, not metres).
-    if let Some(head) = low.strip_suffix("/mcl") {
+    // below matches either way (`M/mcL` is millions per microlitre, not metres). A US `Mil/mcL` means
+    // millions, but the Spanish `mil/uL` means thousands, so `Mil/mcL` stays unread.
+    if let Some(head) = low.strip_suffix("/mcl").filter(|head| *head != "mil") {
         low = format!("{head}/ul");
     }
     if let Some(c) = synonym(&low) {
@@ -513,7 +514,8 @@ pub fn to_ucum(printed: Option<&str>) -> Option<String> {
         let n: u32 = m.get(1).or(m.get(2))?.as_str().parse().ok()?;
         return from_printed(&m[3])
             .filter(|rest| !rest.is_empty())
-            .map(|rest| format!("10*{n}/{rest}"));
+            .map(|rest| format!("10*{n}/{rest}"))
+            .filter(|code| parse_ucum(code).is_ok());
     }
     if parse_ucum(&s).is_ok() {
         return Some(s); // already valid UCUM, case and all: keep it
