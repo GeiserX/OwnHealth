@@ -157,13 +157,20 @@ fn cased(s: &str) -> Option<&'static str> {
 fn synonym(low: &str) -> Option<&'static str> {
     Some(match low {
         "mg%" | "mg/100ml" => "mg/dL",
-        "g%" => "g/dL",
+        "g%" | "gm/dl" => "g/dL",
         "miles/ul" | "mil/ul" | "x1000/ul" | "k/ul" | "thou/ul" => "10*3/uL",
         "mill/ul" | "millones/ul" | "m/ul" => "10*6/uL",
-        "cel/ul" | "cél/ul" | "celulas/ul" | "células/ul" | "cells/ul" => "/uL",
+        // Some US labs spell the multiplier out, write micro as `mc` or put the exponent in parentheses.
+        // Short scale: `bil` is 10^9 and `tril` is 10^12 (a Spanish `billón` is 10^12).
+        "thous/mcl" | "thousand/ul" | "x10(3)/ul" => "10*3/uL",
+        "mill/mcl" | "million/ul" | "x10(6)/ul" => "10*6/uL",
+        "bil/l" => "10*9/L",
+        "tril/l" => "10*12/L",
+        "cel/ul" | "cél/ul" | "celulas/ul" | "células/ul" | "cells/ul" | "cells/mcl" => "/uL",
         "/mm3" | "cel/mm3" => "/mm3",
         "/campo" | "cel/campo" | "xcampo" | "porcampo" | "/hpf" | "/cga" => "/[HPF]",
         "mm/1ah" | "mm/1ªh" | "mm/1h" | "mm/1ahora" | "mm/1ªhora" | "mm/hr" | "mm/hora" => "mm/h",
+        "%oftotalhgb" => "%", // HbA1c as some US labs print it: the NGSP percentage
         "ratio" | "indice" | "índice" => "{ratio}",
         "inr" => "{INR}",
         "ph" | "unidadesdeph" => "[pH]",

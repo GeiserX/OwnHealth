@@ -826,6 +826,43 @@ async fn test_giga_and_tera_per_litre_are_counts_not_grams() {
     assert!(grams.reasons.iter().any(|x| x == "unit_dimension_mismatch"));
 }
 
+/// Some US labs spell the multiplier of a cell count out (short scale: a billion is 10^9, a trillion
+/// 10^12), write micro as `mc`, put the exponent in parentheses, write gram as `gm` or print HbA1c
+/// as `% of total Hgb`. Each is the scale the result is on, not a unit we cannot read.
+#[tokio::test]
+async fn test_us_unit_spellings_are_read_on_their_scale() {
+    for (printed, ucum) in [
+        ("bil/L", "10*9/L"),
+        ("tril/L", "10*12/L"),
+        ("Thousand/uL", "10*3/uL"),
+        ("Thous/mcL", "10*3/uL"),
+        ("x10(3)/uL", "10*3/uL"),
+        ("Million/uL", "10*6/uL"),
+        ("Mill/mcL", "10*6/uL"),
+        ("x10(6)/uL", "10*6/uL"),
+        ("Cells/mcL", "/uL"),
+        ("gm/dL", "g/dL"),
+        ("% of total Hgb", "%"),
+    ] {
+        assert_eq!(to_ucum(printed).as_deref(), Some(ucum), "{printed}");
+    }
+    for (name, unit, group) in [
+        ("WBC", "bil/L", "wbc"),
+        ("RBC", "tril/L", "rbc"),
+        ("Platelet count", "Thousand/uL", "platelets"),
+        ("Red blood cells", "Mill/mcL", "rbc"),
+        ("Absolute neutrophils", "Cells/mcL", "neutrophils_abs"),
+        ("Hemoglobin", "gm/dL", "hemoglobin"),
+        ("Hemoglobin A1c", "% of total Hgb", "hba1c"),
+    ] {
+        let r = res(name, "en", Some(unit), None).await;
+        assert!(
+            r.alias_group == group && r.reasons.is_empty(),
+            "{name} in {unit}: {r:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_a_method_word_is_kept_when_the_name_is_reduced() {
     for (name, lang, loinc) in [

@@ -1,0 +1,1 @@
+- **US lab units.** OwnHealth reads units as some US labs print them for blood counts, hemoglobin and HbA1c: `bil/L`, `tril/L`, `Thousand/uL`, `Thous/mcL`, `Million/uL`, `Mill/mcL`, `x10(3)/uL`, `x10(6)/uL`, `Cells/mcL`, `gm/dL` and `% of total Hgb`. A result printed in one of these units no longer waits in review because of its unit.
