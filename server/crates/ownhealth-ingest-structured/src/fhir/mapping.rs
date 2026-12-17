@@ -15,6 +15,7 @@ use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
 };
+use ownhealth_normalize::units::parse_ucum;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -551,13 +552,23 @@ fn value(src: &Value) -> Option<ValueFields> {
     if let Some(q) = src.get("valueQuantity").filter(|q| !q.is_null())
         && q.get("value").is_some_and(|v| !v.is_null())
     {
-        let ucum = (q.get("system").and_then(Value::as_str) == Some(UCUM))
+        let code = (q.get("system").and_then(Value::as_str) == Some(UCUM))
             .then(|| q.get("code").filter(|c| !c.is_null()).map(text_of))
-            .flatten();
+            .flatten()
+            .filter(|c| !c.is_empty());
+        // A display spelling sent in the UCUM field (`bil/L`, `K/uL`) is no UCUM code: it never
+        // counts as received UCUM, so the row waits in review and the spelling never reaches
+        // `unit_ucum`.
+        let ucum = code.clone().filter(|c| parse_ucum(c).is_ok());
         let mut checks = Vec::new();
-        if ucum.as_deref().is_none_or(str::is_empty) {
+        if ucum.is_none() {
+            let detail = if code.is_some() {
+                "UCUM code does not parse"
+            } else {
+                "no UCUM code"
+            };
             checks.push(Check {
-                detail: Some("no UCUM code".into()),
+                detail: Some(detail.into()),
                 ..Check::fail("ucum_unit", "unit_unconvertible")
             });
         }

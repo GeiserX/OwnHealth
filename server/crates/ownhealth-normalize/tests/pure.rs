@@ -880,6 +880,9 @@ async fn test_mc_micro_and_parenthesised_exponents_read_in_any_combination() {
         ("x10(9)/L", "10*9/L"),
         ("x10(12)/L", "10*12/L"),
         ("mg/mcL", "mg/uL"),
+        // beside the None cases below: the Spanish lowercase mil and a single slash still read
+        ("mil/uL", "10*3/uL"),
+        ("10(3)/L", "10*3/L"),
     ] {
         assert_eq!(to_ucum(printed).as_deref(), Some(ucum), "{printed}");
     }

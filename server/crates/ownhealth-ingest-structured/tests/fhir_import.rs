@@ -3199,6 +3199,56 @@ async fn a_valid_loinc_outside_the_cut_needs_review() -> R {
     Ok(())
 }
 
+/// A code sent under the UCUM system is received UCUM only when it parses as UCUM. A display
+/// spelling such as `bil/L` or `K/uL` in that field waits in review and never lands in
+/// `unit_ucum`, even when the normalizer can read the spelling. A valid code imports as before.
+#[tokio::test]
+async fn a_display_spelling_sent_as_a_ucum_code_waits_in_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let at = "2026-06-02T09:00:00+02:00";
+    let bundle = lab_bundle(
+        "cbc-1",
+        &[
+            ("wbc", "6690-2", 6, "bil/L", at),
+            ("plt", "777-3", 250, "K/uL", at),
+            ("neut", "751-8", 4, "10*9/L", at),
+        ],
+    )?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "cbc.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (1, 2), "{:?}", s.reasons);
+    let accepted = obs(&mut tx, p).await?;
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(
+        (accepted[0].loinc.as_deref(), accepted[0].unit_ucum.as_deref()),
+        (Some("751-8"), Some("10*9/L"))
+    );
+    let held = items(&mut tx, doc, Some("candidate_row")).await?;
+    assert_eq!(held.len(), 2);
+    for item in &held {
+        assert!(
+            item.reasons.contains(&"unit_unconvertible".to_string()),
+            "{:?}",
+            item.reasons
+        );
+        let unit = item.payload["observation"]["unit_ucum"].as_str();
+        assert!(!matches!(unit, Some("bil/L" | "K/uL")), "{unit:?}");
+    }
+    Ok(())
+}
+
 /// A lab bundle for alex: one Observation per `(id, loinc, value, unit, effectiveDateTime)`.
 fn lab_bundle(bundle_id: &str, results: &[(&str, &str, u32, &str, &str)]) -> anyhow::Result<Value> {
     let ips: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
