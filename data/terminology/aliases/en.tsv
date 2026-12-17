@@ -255,7 +255,7 @@ Cholesterol, LDL	ldl_c	calculated	curated	2026-11-08
 LDL cholesterol, direct	ldl_c	direct	curated	2026-11-08
 Direct LDL	ldl_c	direct	curated	2026-11-08
 LDL	ldl_c		curated	2026-11-08
-LDL chol	ldl_c	calculated	curated	2026-12-17
+LDL chol	ldl_c		curated	2026-12-17
 Triglycerides	triglycerides		curated	2026-11-08
 Triglyceride	triglycerides		curated	2026-11-08
 TG	triglycerides		curated	2026-11-08

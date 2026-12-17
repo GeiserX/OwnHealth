@@ -516,7 +516,7 @@ fn test_every_language_has_aliases_for_the_core_panel() {
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();
     assert!(
-        v.starts_with("norm-0.1.1+t") && v.split("+t").nth(1).map(str::len) == Some(8),
+        v.starts_with("norm-0.1.2+t") && v.split("+t").nth(1).map(str::len) == Some(8),
         "{v}"
     );
     // a table edit changes the version, so rederive runs
@@ -1176,5 +1176,32 @@ async fn test_us_lab_names_resolve_to_the_tests_they_name() {
     ] {
         let r = res(name, "en", Some(unit), None).await;
         assert_eq!(r.alias_group, group, "{name}: {r:?}");
+    }
+    // `LDL CHOL` does not say how the value was obtained, so it takes the LOINC code with no method.
+    // A method word printed in the name still decides.
+    for (name, method, loinc) in [
+        ("LDL CHOL", None, "2089-1"),
+        ("LDL CHOL DIRECT", Some("direct"), "18262-6"),
+        ("LDL Chol, Direct", Some("direct"), "18262-6"),
+    ] {
+        let r = res(name, "en", Some("mg/dL"), None).await;
+        assert!(
+            r.alias_group == "ldl_c"
+                && r.method.as_deref() == method
+                && r.loinc.as_deref() == Some(loinc)
+                && r.reasons.is_empty(),
+            "{name}: {r:?}"
+        );
+    }
+    // A blood-gas pressure printed as `Carbon dioxide` is not a total CO2: it waits in review.
+    let r = res("Carbon dioxide", "en", Some("mm[Hg]"), None).await;
+    assert!(r.reasons.iter().any(|x| x == "unit_dimension_mismatch"), "{r:?}");
+    // An English short form also reads on a report in another language.
+    for lang in ["es", "de", "fr"] {
+        let r = res("EOS", lang, Some("%"), None).await;
+        assert!(
+            r.alias_group == "eosinophils_pct" && r.reasons.is_empty(),
+            "{lang}: {r:?}"
+        );
     }
 }
