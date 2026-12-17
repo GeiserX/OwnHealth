@@ -1499,7 +1499,7 @@ async fn links_retracted_or_recorded_after_as_of_are_omitted() -> R {
         // The next page uses its original as_of. Only the linked fixture moves past that cutoff.
         w.exec(&format!(
             "alter table {table} disable trigger user;
-             update {table} set recorded_at = clock_timestamp() where id = '{linked}';
+             update {table} set recorded_at = greatest(recorded_at, clock_timestamp()) + interval '1 hour' where id = '{linked}';
              alter table {table} enable trigger user;"
         ))
         .await?;
@@ -1594,7 +1594,7 @@ async fn live_mcp_care_changes_can_link_records_committed_after_transaction_star
     let secret = &w.rt.settings.secret_key;
     let mut refused = Vec::new();
 
-    for (kind, linked_kind, link, _) in CARE_LINKS {
+    for (kind, linked_kind, link, table) in CARE_LINKS {
         let domain = if kind == "appointment" {
             &APPOINTMENT
         } else {
@@ -1607,6 +1607,14 @@ async fn live_mcp_care_changes_can_link_records_committed_after_transaction_star
             .await?;
         // The fixture commits on a separate connection. The primary target predates this transaction.
         let recent = seed_link_from(&w, "alex", linked_kind, false, &SrcRef::New(manual(pid))).await?;
+        w.exec(&format!(
+            "alter table {table} disable trigger user;
+             update {table} set recorded_at = '{}'::timestamptz + interval '1 hour' where id = '{}';
+             alter table {table} enable trigger user;",
+            started.to_rfc3339(),
+            recent.id,
+        ))
+        .await?;
         let row = ownhealth_core::records::get_record(&mut tx, linked_kind, recent.id)
             .await?
             .context("committed linked record")?;

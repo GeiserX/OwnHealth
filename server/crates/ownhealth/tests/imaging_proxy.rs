@@ -15,6 +15,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use ownhealth::app::build_app_with;
 use ownhealth_api::routes::imaging_proxy::{AUDIT_ACTION, DICOMWEB_CSP, Imaging, OrthancConfig, VIEWER_CSP};
 use ownhealth_auth::sessions;
@@ -433,23 +434,23 @@ impl World {
         Ok(self.call(req).await?.0)
     }
 
-    /// Seconds since `slug`'s sessions were last seen.
-    async fn idle(&self, slug: &str) -> anyhow::Result<f64> {
-        Ok(sqlx::query_scalar(
-            "select extract(epoch from now() - max(last_seen_at))::float8 from user_session where user_id = $1",
+    /// Most recent `last_seen_at` across `slug`'s sessions.
+    async fn last_seen(&self, slug: &str) -> anyhow::Result<DateTime<Utc>> {
+        Ok(
+            sqlx::query_scalar("select max(last_seen_at) from user_session where user_id = $1")
+                .bind(self.fam.user(slug))
+                .fetch_one(&self.db.pool)
+                .await?,
         )
-        .bind(self.fam.user(slug))
-        .fetch_one(&self.db.pool)
-        .await?)
     }
 
-    async fn set_idle(&self, slug: &str, secs: i32) -> R {
+    async fn set_idle(&self, slug: &str, secs: i32) -> anyhow::Result<DateTime<Utc>> {
         sqlx::query("update user_session set last_seen_at = now() - make_interval(secs => $2) where user_id = $1")
             .bind(self.fam.user(slug))
             .bind(f64::from(secs))
             .execute(&self.db.pool)
             .await?;
-        Ok(())
+        self.last_seen(slug).await
     }
 
     async fn audit_rows(&self, uid: &str) -> anyhow::Result<i64> {
@@ -996,23 +997,23 @@ async fn reading_in_the_viewer_keeps_the_session_alive() -> R {
     let cap = w.open(&cookie, "alex", ALEX_CT).await?;
     let series = dw(&cap, &format!("studies/{ALEX_CT}/series"));
     // 25 minutes without the app: a viewer request makes the session fresh again.
-    w.set_idle("alex", 25 * 60).await?;
+    let before = w.set_idle("alex", 25 * 60).await?;
     assert_eq!(w.viewer_get(&series, None).await?.0, StatusCode::OK);
-    let idle = w.idle("alex").await?;
-    assert!(idle < 5.0, "{idle}");
+    let after = w.last_seen("alex").await?;
+    assert!(after > before, "expected refresh: before={before}, after={after}");
     // Within a minute of the last touch, a request writes nothing.
-    w.set_idle("alex", 30).await?;
+    let before = w.set_idle("alex", 30).await?;
     assert_eq!(w.viewer_get(&series, None).await?.0, StatusCode::OK);
-    let idle = w.idle("alex").await?;
-    assert!((29.0..60.0).contains(&idle), "{idle}");
+    let after = w.last_seen("alex").await?;
+    assert_eq!(after, before, "within-minute request touched last_seen_at");
     // The viewer files count too.
-    w.set_idle("alex", 20 * 60).await?;
+    let before = w.set_idle("alex", 20 * 60).await?;
     assert_eq!(
         w.viewer_get(&format!("/ohif/t/{cap}/viewer"), None).await?.0,
         StatusCode::OK
     );
-    let idle = w.idle("alex").await?;
-    assert!(idle < 5.0, "{idle}");
+    let after = w.last_seen("alex").await?;
+    assert!(after > before, "expected viewer refresh: before={before}, after={after}");
 
     // A refused request is no activity: a link that authorizes nothing any more, or a request the
     // proxy refuses, leaves the session to go idle.
@@ -1028,25 +1029,28 @@ async fn reading_in_the_viewer_keeps_the_session_alive() -> R {
         (dw(&cap, &format!("studies/{ALEX_CT}")), "dicomweb_refused"),
         (dw(&cap, &format!("studies/{CARMEN_MR}/series")), "study_not_in_link"),
     ] {
-        w.set_idle("alex", 25 * 60).await?;
+        let before = w.set_idle("alex", 25 * 60).await?;
         let (s, _, body) = w.viewer_get(&path, None).await?;
         assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
         if path.starts_with("/dicom-web/") {
             assert_eq!(code(&body), why, "{path}");
         }
-        let idle = w.idle("alex").await?;
-        assert!(
-            idle >= 25.0 * 60.0,
-            "{path}: a refused request refreshed the session ({idle})"
+        let after = w.last_seen("alex").await?;
+        assert_eq!(
+            after, before,
+            "{path}: a refused request refreshed the session (before={before}, after={after})"
         );
     }
     // Nor does a study Orthanc cannot tell apart any more.
     w.orthanc.add_study(ALEX_CT, "orthanc-another-patient");
-    w.set_idle("alex", 25 * 60).await?;
+    let before = w.set_idle("alex", 25 * 60).await?;
     let (s, _, body) = w.viewer_get(&series, None).await?;
     assert_eq!((s, code(&body).as_str()), (StatusCode::FORBIDDEN, "study_not_bound"));
-    let idle = w.idle("alex").await?;
-    assert!(idle >= 25.0 * 60.0, "study_not_bound refreshed the session ({idle})");
+    let after = w.last_seen("alex").await?;
+    assert_eq!(
+        after, before,
+        "study_not_bound refreshed the session (before={before}, after={after})"
+    );
     Ok(())
 }
 
