@@ -15,6 +15,7 @@ use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
 };
+use ownhealth_normalize::units::received_code;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -551,11 +552,16 @@ fn value(src: &Value) -> Option<ValueFields> {
     if let Some(q) = src.get("valueQuantity").filter(|q| !q.is_null())
         && q.get("value").is_some_and(|v| !v.is_null())
     {
-        let ucum = (q.get("system").and_then(Value::as_str) == Some(UCUM))
+        let code = (q.get("system").and_then(Value::as_str) == Some(UCUM))
             .then(|| q.get("code").filter(|c| !c.is_null()).map(text_of))
-            .flatten();
+            .flatten()
+            .filter(|c| !c.is_empty());
+        // The received code is evidence. A valid UCUM code keeps its meaning (`uS`, `m/uL`), with
+        // the litre spelled `L` (`mg/dl` is `mg/dL`); only a code UCUM rejects is read as a printed
+        // unit, so `bil/L` is stored as `10*9/L`, never as sent.
+        let ucum = code.map(|c| received_code(&c));
         let mut checks = Vec::new();
-        if ucum.as_deref().is_none_or(str::is_empty) {
+        if ucum.is_none() {
             checks.push(Check {
                 detail: Some("no UCUM code".into()),
                 ..Check::fail("ucum_unit", "unit_unconvertible")
