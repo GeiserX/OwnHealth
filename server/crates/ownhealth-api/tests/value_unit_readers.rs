@@ -284,11 +284,12 @@ fn is_judge_or_derive_file(relative: &str) -> bool {
 const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
     // `ResolveQuery.unit_ucum`: already resolved through `UnitInput`, never an observation column.
     ("ownhealth-normalize/src/resolve.rs", "*", "q"),
-    // `DerivedIdentity` output plumbing in `ownhealth-normalize/src/lib.rs`.
+    // `DerivedIdentity` output plumbing and `DeriveIn.unit_ucum` (#377) in `ownhealth-normalize/src/lib.rs`.
     ("ownhealth-normalize/src/lib.rs", "from_derived", "derived"),
     ("ownhealth-normalize/src/lib.rs", "from_observation", "obs"),
     ("ownhealth-normalize/src/lib.rs", "apply_derived_identity", "prev"),
     ("ownhealth-normalize/src/lib.rs", "apply_derived_identity", "identity"),
+    ("ownhealth-normalize/src/lib.rs", "derive_measurement", "x"),
     // Storage writes, duplicate comparison, and rederive diffing in `ownhealth-normalize/src/store.rs`.
     // Note: `judge` is NOT allowlisted by receiver name (`d`); only `obs.unit_ucum = d.unit_ucum`
     // is permitted so `let d = &obs; d.unit_ucum` is caught.

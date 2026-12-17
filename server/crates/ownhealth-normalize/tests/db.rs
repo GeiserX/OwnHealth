@@ -2943,7 +2943,8 @@ async fn parsed_titre_rejects_incompatible_unit_and_accepts_unitless() -> R {
             None,
             &DeriveIn {
                 printed_name: "ANA",
-                unit: unit.map(ownhealth_normalize::UnitInput::Display),
+                printed_unit: unit,
+                unit_ucum: None,
                 value: None,
                 comparator: None,
                 text_code: None,

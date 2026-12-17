@@ -126,12 +126,22 @@ impl JudgingContext {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, false, false).await
+    normalize_with_previous(conn, row, None, None, None, false, false, None).await
+}
+
+/// Normalize a row from a structured source that sent a UCUM code: the code is the unit, read by
+/// `units::read_code`, so a printed spelling never changes what a valid code means.
+pub async fn normalize_coded_row(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    unit_ucum: Option<&str>,
+) -> Result<Normalized> {
+    normalize_with_previous(conn, row, None, None, None, false, false, unit_ucum).await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, true, false).await
+    normalize_with_previous(conn, row, None, None, None, true, false, None).await
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -196,7 +206,17 @@ pub async fn normalize_correction_edited(
     corrected_value: Option<ParsedValue>,
     loinc_edited: bool,
 ) -> Result<Normalized> {
-    normalize_with_previous(conn, row, Some(previous), corrected_value, None, false, loinc_edited).await
+    normalize_with_previous(
+        conn,
+        row,
+        Some(previous),
+        corrected_value,
+        None,
+        false,
+        loinc_edited,
+        None,
+    )
+    .await
 }
 
 /// Normalize a row a structured source sent (FHIR): its value and its numeric reference bounds are
@@ -215,9 +235,20 @@ pub async fn normalize_received_row(
         text_code: received.value_code.clone(),
         reason: printed.reason,
     };
-    normalize_with_previous(conn, row, None, Some(value), Some(received), false, false).await
+    normalize_with_previous(
+        conn,
+        row,
+        None,
+        Some(value),
+        Some(received),
+        false,
+        false,
+        received.value_ucum.as_deref(),
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn normalize_with_previous(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
@@ -226,6 +257,7 @@ async fn normalize_with_previous(
     received: Option<&crate::Received>,
     pdf: bool,
     loinc_edited: bool,
+    unit_ucum: Option<&str>,
 ) -> Result<Normalized> {
     // a regional tag (`es-ES`, `es-419`) reads as its language, as the judge and rederive read it
     let row = &RowIn {
@@ -389,15 +421,16 @@ async fn normalize_with_previous(
         checks.push(c.clone());
     }
     let range: Option<RefRange> = resolved.range().cloned();
-    let derive_unit = match received {
-        Some(rc) => UnitInput::from_pair(rc.value_ucum.as_deref(), rc.printed_unit.as_deref()),
-        None => UnitInput::from_pair(prev_source_ucum.as_deref(), row.printed_unit),
-    };
+    let explicit_unit = received
+        .and_then(|rc| rc.value_ucum.as_deref())
+        .or(unit_ucum)
+        .or(prev_source_ucum.as_deref());
     let (derived, _res, dchecks) = derive_measurement(
         Some(&mut *conn),
         &DeriveIn {
             printed_name: row.printed_name,
-            unit: derive_unit,
+            printed_unit: received.and_then(|rc| rc.printed_unit.as_deref()).or(row.printed_unit),
+            unit_ucum: explicit_unit,
             value: pv.value,
             comparator: pv.comparator.as_deref(),
             text_code: pv.text_code.as_deref(),
@@ -735,7 +768,9 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
     let group = Some(o.alias_group.clone());
     text("alias_group", &group, &Some(d.alias_group.clone()));
     text("method", &o.method, &d.method);
-    text("unit_ucum", &o.unit_ucum, &d.unit_ucum);
+    // A row stored before import read its code (`K/uL`) has the same unit as its canonical code.
+    let stored_ucum = o.unit_ucum.as_deref().map(crate::units::received_code);
+    text("unit_ucum", &stored_ucum, &d.unit_ucum);
     if o.value_canonical != d.value_canonical {
         out.insert(
             "value_canonical".into(),
@@ -1264,6 +1299,7 @@ pub fn explicit_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Opt
         source
             .resource
             .and_then(|res| sent_ucum(res, source.part, source.loinc))
+            .map(|code| crate::units::received_code(&code))
     })
 }
 
@@ -1661,11 +1697,17 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
         .loinc
         .filter(|l| x.received || !tables::loinc_codes().contains_key(*l));
     let method = x.method.filter(|m| matches!(*m, "direct" | "calculated"));
+    let (printed_unit, unit_ucum) = match x.unit {
+        Some(UnitInput::Ucum(code)) => (None, Some(code)),
+        Some(UnitInput::Display(text)) => (Some(text), None),
+        None => (None, None),
+    };
     let (mut derived, _res, _) = derive(
         Some(&mut *conn),
         &DeriveIn {
             printed_name: x.printed_name,
-            unit: x.unit,
+            printed_unit,
+            unit_ucum,
             value: x.value_num,
             comparator: x.value_cmp,
             text_code: x.value_code,
@@ -2484,7 +2526,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         // a structured source's LOINC, UCUM code, and ref bounds are truth: keep them
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
         // the value's unit as every writer reads it: the code its source (or its reviewer) gave,
-        // else its display
+        // else its display (with received FHIR codes read through `units::received_code`)
         let source = value_ucum(
             ValueSource::stored(fhir_import, r, row.src_import_ref.as_deref()),
             ReviewedUnit::Stored,
@@ -2524,14 +2566,14 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 loinc: r.loinc.clone(),
                 alias_group: r.alias_group.clone(),
                 method: r.method.clone(),
-                unit_ucum,
+                unit_ucum: unit_ucum.or_else(|| fhir_import.then(|| source.clone()).flatten()),
                 value_canonical,
                 unit_canonical: canonical,
                 interpretation: stored_flag(interpretation, resolved.basis(), r.printed_flag.as_deref()),
                 specimen: r.specimen.clone(),
             }
         } else {
-            let Some(derived) = derived_layer(
+            let Some(mut derived) = derived_layer(
                 &mut *conn,
                 &LayerIn {
                     printed_name: &r.printed_name,
@@ -2556,6 +2598,9 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             else {
                 continue; // never lose a code a row already had
             };
+            if fhir_import && derived.unit_ucum.is_none() {
+                derived.unit_ucum = source.clone();
+            }
             derived
         };
         let changed = diff(r, &derived, &resolved);

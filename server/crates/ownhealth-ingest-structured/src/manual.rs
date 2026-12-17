@@ -381,11 +381,17 @@ pub async fn prepare_manual_observation(
     let mut warnings = resolved.as_ref().map(|r| r.warnings()).unwrap_or_default();
 
     let provider = normalize::report_provider(&mut *conn, input.previous.and_then(|p| p.document_id)).await?;
+    let (derive_printed_unit, derive_unit_ucum) = match unit_input {
+        Some(normalize::UnitInput::Ucum(code)) => (unit, Some(code)),
+        Some(normalize::UnitInput::Display(text)) => (Some(text), None),
+        None => (None, None),
+    };
     let (derived, _res, derive_checks) = normalize::derive(
         Some(&mut *conn),
         &normalize::DeriveIn {
             printed_name: input.name.trim(),
-            unit: unit_input,
+            printed_unit: derive_printed_unit,
+            unit_ucum: derive_unit_ucum,
             value: value_num,
             comparator: value_cmp,
             text_code,
