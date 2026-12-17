@@ -1109,3 +1109,39 @@ fn test_printed_units_read_as_before_the_siemens_and_litre_atoms() {
         "a conductance never converts to a time"
     );
 }
+
+/// Some US labs print globulin and the albumin/globulin ratio on every metabolic panel. They are
+/// tests of their own: globulin is total protein minus albumin, and the ratio has no unit. A name
+/// that only contains "globulin" (SHBG, thyroglobulin, an immunoglobulin) stays where it was.
+#[tokio::test]
+async fn test_globulin_and_the_albumin_globulin_ratio_are_their_own_tests() {
+    for (name, unit, group, loinc) in [
+        ("Globulin", Some("g/dL"), "globulin", "2336-6"),
+        ("GLOBULIN", Some("g/dL"), "globulin", "2336-6"),
+        ("Globulin, Total", Some("g/dL"), "globulin", "2336-6"),
+        ("Globulin, Calculated", Some("g/dL"), "globulin", "10834-0"),
+        ("Globulin", Some("g/L"), "globulin", "2336-6"),
+        ("Albumin/Globulin Ratio", None, "albumin_globulin_ratio", "1759-0"),
+        ("A/G Ratio", None, "albumin_globulin_ratio", "1759-0"),
+        ("A/G Ratio", Some("ratio"), "albumin_globulin_ratio", "1759-0"),
+    ] {
+        let r = res(name, "en", unit, None).await;
+        assert_eq!(
+            (r.alias_group.as_str(), r.loinc.as_deref(), r.reasons.len()),
+            (group, Some(loinc), 0),
+            "{name} {unit:?}: {r:?}"
+        );
+    }
+    for (name, unit, group) in [
+        ("Sex hormone binding globulin", "nmol/L", "shbg"),
+        ("Thyroglobulin", "ng/mL", "thyroglobulin"),
+        ("Immunoglobulin G", "mg/dL", "igg"),
+        ("Albumin", "g/dL", "albumin"),
+        ("Total protein", "g/dL", "total_protein"),
+        ("Albumin/creatinine ratio", "mg/g", "urine_acr"),
+    ] {
+        let r = res(name, "en", Some(unit), None).await;
+        assert!(r.alias_group == group && r.reasons.is_empty(), "{name}: {r:?}");
+    }
+    assert_eq!(conv(d("2.8"), "g/dL", "g/L", "globulin"), Some(d("28")));
+}

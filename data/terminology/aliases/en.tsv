@@ -135,6 +135,11 @@ Total protein	total_protein		curated	2026-11-08
 Protein, total	total_protein		curated	2026-11-08
 Albumin	albumin		curated	2026-11-08
 Albumin, serum	albumin		curated	2026-11-08
+Globulin	globulin		curated	2026-12-17
+Globulin, total	globulin		curated	2026-12-17
+Globulin, calculated	globulin	calculated	curated	2026-12-17
+Albumin/globulin ratio	albumin_globulin_ratio		curated	2026-12-17
+A/G ratio	albumin_globulin_ratio		curated	2026-12-17
 eGFR	egfr	ckd-epi	curated	2026-11-08
 eGFR (CKD-EPI)	egfr	ckd-epi	curated	2026-11-08
 eGFR (CKD-EPI 2021)	egfr	ckd-epi-2021	curated	2026-11-08
