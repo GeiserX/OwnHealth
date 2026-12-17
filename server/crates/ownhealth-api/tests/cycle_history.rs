@@ -7023,3 +7023,162 @@ async fn option_a_wearables_doc_filed_between_preview_and_commit_is_left_untouch
     assert!(has_cgm_flag);
     Ok(())
 }
+
+#[tokio::test]
+async fn cr_retracting_wearables_doc_supporting_cycle_period_requires_cycle_access() -> R {
+    use ownhealth_core::access::{Principal, lock_own_permission};
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::cycle_history::{CycleIntervalIn, add_interval};
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    // 1. Seed an ordinary wearables document that is the last live support of a current Cycle
+    // period, plus an unrelated ordinary wearables document that supports no Cycle record.
+    let linked_bytes = b"date,glucose\n2026-08-14,110\n";
+    let linked_sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), linked_bytes)?;
+    let unrelated_bytes = b"date,glucose\n2026-08-15,105\n";
+    let unrelated_sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), unrelated_bytes)?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let linked_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-backing-period.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(alex),
+                &linked_sha,
+                "text/csv",
+                linked_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    let unrelated_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-unrelated.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(alex),
+                &unrelated_sha,
+                "text/csv",
+                unrelated_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    // Separate transaction so `add_interval` takes `cycle_periods` without holding `create_document`'s blob claim.
+    let mut tx = a.rt.pool.begin().await?;
+    let perm = lock_own_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let period = add_interval(
+        &mut tx,
+        &perm,
+        &CycleIntervalIn {
+            profile_id: alex,
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 14).context("start")?,
+            end_on: Some(chrono::NaiveDate::from_ymd_opt(2026, 8, 18).context("end")?),
+            start_precision: Some("day".into()),
+            end_precision: Some("day".into()),
+            classification: Some("recorded".into()),
+            sensitivity: vec![],
+        },
+        &SrcRef::New(SrcIn {
+            document_id: Some(linked_doc.id),
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(a.family.user("alex")))
+        }),
+        "person",
+    )
+    .await?;
+    tx.commit().await?;
+
+    // 2. Grant sam caregiver write + `read:wearables`, WITHOUT Cycle access (`read:records`/`read:sensitive`).
+    set_grant(&a, "sam", "alex", "caregiver", &["read:wearables"]).await?;
+
+    // (a) Retracting the wearables doc that is the last live support of a Cycle period is refused,
+    // leaks no period id, and leaves both the period and the document untouched.
+    let (s, body) = post_as(
+        &a,
+        "sam",
+        &format!("/documents/{}/retract", linked_doc.id),
+        json!({"reason": "remove wearables file"}),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "caller without cycle access must not retract a document that withdraws a cycle period: {body}"
+    );
+    assert!(
+        !body.to_string().contains(&period.id.to_string()),
+        "refusal must not leak the affected cycle period id: {body}"
+    );
+    let (doc_status, period_status): (String, String) = sqlx::query_as(
+        "select (select status from document where id = $1), (select status from cycle_interval where id = $2)",
+    )
+    .bind(linked_doc.id)
+    .bind(period.id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(doc_status, "active");
+    assert_eq!(period_status, "current");
+
+    // (b) The same caller (still without Cycle access) CAN retract an unrelated wearables document.
+    let (s, ok_body) = post_as(
+        &a,
+        "sam",
+        &format!("/documents/{}/retract", unrelated_doc.id),
+        json!({"reason": "remove unrelated file"}),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "unrelated document withdrawal must not depend on cycle access: {ok_body}"
+    );
+
+    // (c) With Cycle access added, retracting `linked_doc` is allowed and withdraws the period.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:wearables", "read:records", "read:sensitive"],
+    )
+    .await?;
+    let (s, allowed_body) = post_as(
+        &a,
+        "sam",
+        &format!("/documents/{}/retract", linked_doc.id),
+        json!({"reason": "remove with cycle access"}),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "caller with cycle access must be allowed to retract the document: {allowed_body}"
+    );
+    let (doc_status, period_status): (String, String) = sqlx::query_as(
+        "select (select status from document where id = $1), (select status from cycle_interval where id = $2)",
+    )
+    .bind(linked_doc.id)
+    .bind(period.id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(doc_status, "retracted");
+    assert_eq!(period_status, "retracted");
+    Ok(())
+}

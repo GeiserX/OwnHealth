@@ -548,6 +548,22 @@ pub async fn export_profile_for<W: Write + Seek>(
             hidden.hide(id);
         }
     }
+    // A daily CSV whose `wearable_source.external_id` names a hidden id (e.g. a hidden cycle
+    // record) must be hidden before its DocumentReference is written or its blob is copied into
+    // the ZIP.
+    let daily_sources: Vec<(Uuid, String)> = sqlx::query_as(
+        "select d.document_id, s.external_id
+         from wearable_derivation d join wearable_source s on s.id = d.source_id
+         where d.profile_id = $1",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (doc_id, external_id) in daily_sources {
+        if hidden.names(&Value::String(external_id)) {
+            hidden.hide(doc_id.to_string());
+        }
+    }
     let mut w = Writer::new(out, hidden.clone());
     let mut patient = Map::new();
     patient.insert("resourceType".into(), json!("Patient"));

@@ -2049,3 +2049,116 @@ async fn cr_zip_export_omits_daily_observations_for_hidden_cycle_source_id() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn cr_zip_export_omits_daily_csv_blob_and_doc_ref_for_hidden_cycle_source_id() -> R {
+    use anyhow::Context;
+    use ownhealth_core::access::{Principal, lock_own_permission};
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::derived_wearables as dw;
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path().join("blobs"))?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera").await?;
+    let pid = family.profile("alex");
+    let perm = lock_own_permission(
+        &mut tx,
+        &Principal::session(family.user("alex"), family.household_id),
+        pid,
+    )
+    .await?;
+
+    let cycle_entry = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: pid,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 16).context("date")?,
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &SrcRef::New(SrcIn::manual(Some(family.user("alex")))),
+        "person",
+    )
+    .await?;
+
+    // 1. Daily CSV whose `source_id` names the hidden cycle record (ordinary filename).
+    let hidden_csv = format!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n\
+         2026-08-16,steps,sum,4200,count,{},apple_health,step-sum,1,null,Europe/Madrid,day,0.5,18,false\n",
+        cycle_entry.id
+    );
+    let hidden_sha = blobs.put_bytes(BlobOwner::Profile(pid), hidden_csv.as_bytes())?;
+    let hidden_preview = dw::parse(hidden_csv.as_bytes())?;
+    let hidden_derivation = dw::save(
+        &mut tx,
+        &perm,
+        "hidden-source-daily.csv",
+        hidden_csv.as_bytes(),
+        &hidden_preview,
+    )
+    .await?;
+    let hidden_doc_id: Uuid = sqlx::query_scalar("select document_id from wearable_derivation where id = $1")
+        .bind(hidden_derivation)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    // 2. Daily CSV whose `source_id` is ordinary (must stay in the archive).
+    let visible_csv = concat!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n",
+        "2026-08-16,steps,sum,6100,count,Sample phone,apple_health,step-sum,1,null,Europe/Madrid,day,0.5,18,false\n",
+    );
+    let visible_sha = blobs.put_bytes(BlobOwner::Profile(pid), visible_csv.as_bytes())?;
+    let visible_preview = dw::parse(visible_csv.as_bytes())?;
+    let visible_derivation = dw::save(
+        &mut tx,
+        &perm,
+        "visible-source-daily.csv",
+        visible_csv.as_bytes(),
+        &visible_preview,
+    )
+    .await?;
+    let visible_doc_id: Uuid = sqlx::query_scalar("select document_id from wearable_derivation where id = $1")
+        .bind(visible_derivation)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // Export with wearables access but NO cycle access.
+    let mut conn = db.pool.acquire().await?;
+    let mut out = Cursor::new(Vec::new());
+    let reach = ExportReach {
+        cycle: false,
+        cycle_cgm: false,
+        wearables: (true, true),
+    };
+    let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
+    let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+
+    let doc_refs = read_optional_utf8(&mut z, "fhir/DocumentReference.ndjson")?;
+    assert!(
+        !doc_refs.contains(&hidden_doc_id.to_string()),
+        "daily CSV with hidden cycle source_id must not emit a DocumentReference: {doc_refs}"
+    );
+    assert!(
+        doc_refs.contains(&visible_doc_id.to_string()),
+        "daily CSV with visible source_id must keep its DocumentReference: {doc_refs}"
+    );
+
+    let hidden_member = format!("files/{hidden_sha}/hidden-source-daily.csv");
+    let visible_member = format!("files/{visible_sha}/visible-source-daily.csv");
+    assert!(
+        z.by_name(&hidden_member).is_err(),
+        "daily CSV blob whose source_id names a hidden cycle record must not be copied into the ZIP"
+    );
+    let visible_bytes = read(&mut z, &visible_member)?;
+    assert_eq!(visible_bytes, visible_csv.as_bytes());
+    Ok(())
+}

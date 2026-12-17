@@ -1095,9 +1095,15 @@ pub async fn retract_document(
         may_retract_study(&mut *conn, principal, *profile_id).await?;
     }
     let why = format!("{}{reason}", ownhealth_core::documents::RETRACTED_WITH_DOCUMENT);
-    let mut out =
-        ownhealth_ingest_structured::retract::retract_locked_document_facts(&mut *conn, document_id, &why, &locked)
-            .await?;
+    let can_touch_cycle = doc.perm.own_has(ownhealth_core::access::CYCLE_DATA);
+    let mut out = ownhealth_ingest_structured::retract::retract_locked_document_facts_with_cycle_access(
+        &mut *conn,
+        document_id,
+        &why,
+        &locked,
+        can_touch_cycle,
+    )
+    .await?;
     let ids: Vec<Uuid> = linked.iter().map(|(id, _)| *id).collect();
     let studies: Vec<Uuid> = sqlx::query_scalar(
         "update imaging_study set status = 'retracted', status_reason = $2, retracted_from = status \

@@ -34,6 +34,7 @@ async fn retract_cycle_rows(
     reason: &str,
     records: &mut Map<String, Value>,
     state: &DocumentState,
+    can_touch_cycle: bool,
 ) -> Result<()> {
     // A cycle import holds its profile's period lock from its plan to its commit. The withdrawal's plan
     // took that lock before the document row when the file held cycle data (`review_locks`), so a
@@ -93,6 +94,15 @@ async fn retract_cycle_rows(
         .bind(doc)
         .fetch_all(&mut *conn)
         .await?;
+        // A caller without Cycle access cannot withdraw a Cycle record or learn its date/id as a
+        // side effect of retracting an ordinary document that is its last live source.
+        if !rows.is_empty() && !can_touch_cycle {
+            return Err(ownhealth_core::Error::AccessDenied {
+                code: "insufficient_scope".into(),
+                message: "This document cannot be retracted with your current access.".into(),
+                allowed: Vec::new(),
+            });
+        }
         // Superseded versions are immutable and already have a successor. Only a new
         // correction can restore the old values without forking the version chain.
         if let Some((_, _, date)) = rows.iter().find(|(_, replaces, _)| *replaces) {
@@ -156,6 +166,18 @@ pub fn retract_locked_document_facts<'c>(
     reason: &'c str,
     state: &'c DocumentState,
 ) -> BoxFuture<'c, Result<Value>> {
+    retract_locked_document_facts_with_cycle_access(conn, document_id, reason, state, true)
+}
+
+/// [`retract_locked_document_facts`], requiring Cycle authority when `can_touch_cycle` is `false`
+/// and the withdrawal would retract or reveal a Cycle entry or period.
+pub fn retract_locked_document_facts_with_cycle_access<'c>(
+    conn: &'c mut PgConnection,
+    document_id: Uuid,
+    reason: &'c str,
+    state: &'c DocumentState,
+    can_touch_cycle: bool,
+) -> BoxFuture<'c, Result<Value>> {
     Box::pin(async move {
         let locked = state.tree.get(&document_id).cloned().unwrap_or_default();
         let mut observations: Vec<Value> = Vec::new();
@@ -170,9 +192,9 @@ pub fn retract_locked_document_facts<'c>(
         .fetch_all(&mut *conn)
         .await?;
         for child in &children {
-            retract_locked_document_facts(&mut *conn, *child, reason, state).await?;
+            retract_locked_document_facts_with_cycle_access(&mut *conn, *child, reason, state, can_touch_cycle).await?;
         }
-        retract_cycle_rows(&mut *conn, document_id, reason, &mut records, state).await?;
+        retract_cycle_rows(&mut *conn, document_id, reason, &mut records, state, can_touch_cycle).await?;
         let mut tables: Vec<&str> = LIFECYCLE_TABLES.to_vec();
         tables.sort_unstable();
         for table in tables {
