@@ -445,6 +445,22 @@ impl<'a> Judged<'a> {
                 (age, applies_to)
             },
         );
+        // When a range is evidence-only (`inactive`), emit no `low`, `high`, or `referenceRange.text`
+        // so an older importer that ignores our extensions has nothing to judge from. Carry the
+        // inactive marker and evidence text solely in our extensions so our importer restores them.
+        if self.basis.is_some_and(|b| b.inactive) {
+            let mut extensions = Vec::new();
+            if self.printed_ref_range.is_some() || self.ref_low.is_some() || self.ref_high.is_some() {
+                extensions.push(json!({"url": local::REF_BASIS_INACTIVE_EXTENSION, "valueBoolean": true}));
+                if let Some(t) = self.printed_ref_range.filter(|t| !t.is_empty()) {
+                    extensions.push(json!({"url": local::REF_BASIS_INACTIVE_TEXT_EXTENSION, "valueString": t}));
+                }
+            }
+            if extensions.is_empty() {
+                return Value::Null;
+            }
+            return Value::Array(vec![json!({"extension": extensions})]);
+        }
         // Write `REF_BASIS_UNITLESS_EXTENSION` only when the value actually carries a real unit
         // (skip dimensionless UCUM codes like `1`, `{INR}`, and `[pH]` when `printed_unit` is
         // absent, so unitless analytes survive an export->import round trip and keep judging).
@@ -458,11 +474,6 @@ impl<'a> Judged<'a> {
             && has_real_unit
         {
             extensions.push(json!({"url": local::REF_BASIS_UNITLESS_EXTENSION, "valueBoolean": true}));
-        }
-        if self.basis.is_some_and(|b| b.inactive)
-            && (self.printed_ref_range.is_some() || self.ref_low.is_some() || self.ref_high.is_some())
-        {
-            extensions.push(json!({"url": local::REF_BASIS_INACTIVE_EXTENSION, "valueBoolean": true}));
         }
         let range_extensions = if extensions.is_empty() {
             Value::Null
@@ -484,11 +495,13 @@ impl<'a> Judged<'a> {
         }
     }
 
-    /// `valueQuantity` `unit`, `system` and `code`: the display unit, and the UCUM code when the row
-    /// stores one.
+    /// `valueQuantity` `unit`, `system` and `code`: the display unit (or carried authoritative
+    /// UCUM when an archive re-expression keeps the paper's `printed_unit` as evidence), and the
+    /// UCUM code when the row stores one.
     fn quantity_unit(&self) -> [(&'static str, Value); 3] {
+        let display = self.basis.and_then(|b| b.carried_ucum.as_deref()).or(self.printed_unit);
         [
-            ("unit", s(self.printed_unit)),
+            ("unit", s(display)),
             (
                 "system",
                 if self.unit_ucum.is_some_and(|u| !u.is_empty()) {
@@ -1449,11 +1462,24 @@ mod tests {
             carried_ucum: None,
         });
         let rr_inactive = Judged::of_new(&inactive_obs, timing).reference_range();
+        assert!(
+            rr_inactive[0].get("text").is_none(),
+            "evidence-only range must not emit referenceRange.text: {rr_inactive}"
+        );
+        assert!(
+            rr_inactive[0].get("low").is_none() && rr_inactive[0].get("high").is_none(),
+            "evidence-only range must not emit numeric endpoints: {rr_inactive}"
+        );
         assert_eq!(
             rr_inactive[0]["extension"][0]["url"],
             json!(local::REF_BASIS_INACTIVE_EXTENSION)
         );
         assert_eq!(rr_inactive[0]["extension"][0]["valueBoolean"], json!(true));
+        assert_eq!(
+            rr_inactive[0]["extension"][1]["url"],
+            json!(local::REF_BASIS_INACTIVE_TEXT_EXTENSION)
+        );
+        assert_eq!(rr_inactive[0]["extension"][1]["valueString"], json!("70 - 110"));
     }
 
     #[test]

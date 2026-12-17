@@ -576,23 +576,6 @@ impl<'a> UnitInput<'a> {
             .map(Self::Display)
     }
 
-    /// Build a [`UnitInput`] when an edit did not change the row's unit: prefer an explicit
-    /// received `source_ucum`, else the row's own stored `unit_ucum` when a printed unit is
-    /// present (after O3, `unit_ucum` only ever holds parsed UCUM, so it is authoritative even on
-    /// a row with no reference range), else the display string.
-    pub fn unchanged(
-        source_ucum: Option<&'a str>,
-        stored_ucum: Option<&'a str>,
-        display: Option<&'a str>,
-    ) -> Option<Self> {
-        let auth = source_ucum.filter(|s| !s.trim().is_empty()).or_else(|| {
-            display
-                .filter(|d| !d.trim().is_empty())
-                .and(stored_ucum.filter(|s| !s.trim().is_empty()))
-        });
-        Self::from_pair(auth, display)
-    }
-
     /// Classify an already-resolved unit string (such as a stored `RefBasis::unit` or `RangeInput`
     /// scale unit): valid UCUM stays [`UnitInput::Ucum`] (never rewritten by display synonyms),
     /// while an unreadable display unit stays [`UnitInput::Display`] (preserved rather than dropped).

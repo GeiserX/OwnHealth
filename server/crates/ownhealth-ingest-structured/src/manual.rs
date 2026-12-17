@@ -332,11 +332,6 @@ pub async fn prepare_manual_observation(
         Some(prev) => Some((prev, normalize::stored_basis(&mut *conn, prev).await?)),
         None => None,
     };
-    let source_ucum = match input.previous {
-        Some(prev) if prev.printed_unit.as_deref() == unit => normalize::stored_value_ucum(&mut *conn, prev).await?,
-        _ => None,
-    };
-    let carried_ucum = normalize::carried_ucum_for(source_ucum.as_deref(), unit);
     let identity_changed = input.previous.is_some_and(|prev| {
         !ownhealth_core::observations::same_printed_name(&prev.printed_name, input.name)
             || input.loinc.map(str::trim).is_some_and(|l| {
@@ -344,14 +339,14 @@ pub async fn prepare_manual_observation(
                 next != prev.loinc.as_deref()
             })
     });
-    let unit_input = match input.previous {
-        Some(prev) if prev.printed_unit.as_deref() == unit => normalize::UnitInput::unchanged(
-            source_ucum.as_deref(),
-            (!identity_changed).then_some(prev.unit_ucum.as_deref()).flatten(),
-            unit,
-        ),
-        _ => unit.map(normalize::UnitInput::Display),
+    let source_ucum = match input.previous {
+        Some(prev) if !identity_changed && prev.printed_unit.as_deref() == unit => {
+            normalize::stored_value_ucum(&mut *conn, prev).await?
+        }
+        _ => None,
     };
+    let carried_ucum = normalize::carried_ucum_for(source_ucum.as_deref(), unit);
+    let unit_input = normalize::UnitInput::from_pair(source_ucum.as_deref(), unit);
     let keep_prev_identity = prev_with_basis.as_ref().is_some_and(|(_, b)| b.keep_identity) && !identity_changed;
     let (basis, resolved, printed_range) = if let Some(text) = typed_range {
         let mut basis = normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang);

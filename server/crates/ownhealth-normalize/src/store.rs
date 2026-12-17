@@ -306,7 +306,9 @@ async fn normalize_with_previous(
         _ => None,
     };
     let prev_source_ucum = match previous {
-        Some(old) if old.printed_unit.as_deref() == row.printed_unit => stored_value_ucum(&mut *conn, old).await?,
+        Some(old) if !identity_changed && old.printed_unit.as_deref() == row.printed_unit => {
+            stored_value_ucum(&mut *conn, old).await?
+        }
         _ => None,
     };
     // judged as the row will be stored: the value it stores, in the unit saved now, with the range
@@ -387,14 +389,9 @@ async fn normalize_with_previous(
         checks.push(c.clone());
     }
     let range: Option<RefRange> = resolved.range().cloned();
-    let derive_unit = match (received, previous) {
-        (Some(rc), _) => UnitInput::from_pair(rc.value_ucum.as_deref(), rc.printed_unit.as_deref()),
-        (None, Some(old)) if old.printed_unit.as_deref() == row.printed_unit => UnitInput::unchanged(
-            prev_source_ucum.as_deref(),
-            (!identity_changed).then_some(old.unit_ucum.as_deref()).flatten(),
-            row.printed_unit,
-        ),
-        (None, _) => row.printed_unit.map(UnitInput::Display),
+    let derive_unit = match received {
+        Some(rc) => UnitInput::from_pair(rc.value_ucum.as_deref(), rc.printed_unit.as_deref()),
+        None => UnitInput::from_pair(prev_source_ucum.as_deref(), row.printed_unit),
     };
     let (derived, _res, dchecks) = derive_measurement(
         Some(&mut *conn),
@@ -932,7 +929,7 @@ fn find_matching_band(
     if let Some(range) = parse_range(text, lang, unit)?.into_iter().find(&matches_bounds) {
         return Ok(Some(range));
     }
-    if let Some(range) = crate::text::parse_manual_range(text).filter(&matches_bounds) {
+    if let Some(range) = parse_typed_bounds_text(text, unit).filter(&matches_bounds) {
         return Ok(Some(range));
     }
     for l in tables::LANGS {
@@ -1266,25 +1263,10 @@ pub fn value_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option
     {
         return edited.ucum.clone();
     }
-    let Some(sent) = source
+    let sent = source
         .resource
         .and_then(|res| sent_ucum(res, source.part, source.loinc))
-        .or_else(|| source.carried_ucum.map(str::to_string))
-    else {
-        // After O3, stored `unit_ucum` only ever holds parsed UCUM. When a row has no FHIR source
-        // (e.g. after a correction on a row with no reference range), recover its authoritative
-        // UCUM code when `display` parses as a DIFFERENT display unit (such as UCUM `m/uL` vs
-        // display `10*6/uL`), while leaving unitless rows (`printed_unit: None`, `unit_ucum: {INR}`)
-        // and unreadable display units returning `None` so they keep matching their basis.
-        if let ReviewedUnit::Stored { unit_ucum, display } = reviewed
-            && let Some(disp) = crate::units::read_unit(display, crate::units::UnitOrigin::DisplayUcum)
-            && let Some(code) = crate::units::read_unit(unit_ucum, crate::units::UnitOrigin::UcumCode)
-            && code != disp
-        {
-            return Some(code);
-        }
-        return None;
-    };
+        .or_else(|| source.carried_ucum.map(str::to_string))?;
     let ReviewedUnit::Stored { unit_ucum, display } = reviewed else {
         return Some(sent);
     };
@@ -1390,7 +1372,7 @@ fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(Re
     let Some(pr) = row.printed_ref_range.filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
-    if row.basis.source == BoundsSource::Typed && crate::text::parse_manual_range(pr).is_some() {
+    if row.basis.source == BoundsSource::Typed && parse_typed_bounds_text(pr, row.basis.unit.as_deref()).is_some() {
         return Ok(None);
     }
     let lang = row.basis.lang.as_str();
@@ -1429,7 +1411,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
 
     if let Some(pr) = printed {
         let typed = (basis.source == BoundsSource::Typed)
-            .then(|| crate::text::parse_manual_range(pr))
+            .then(|| parse_typed_bounds_text(pr, range_unit))
             .flatten();
         if let Some(m) = typed {
             check = Some(inverted(&m).unwrap_or_else(|| Check::pass("range")));
@@ -1822,12 +1804,13 @@ pub fn derive_canonical_fields(obs: &mut ObservationIn, value_unit: Option<Strin
     Ok(())
 }
 
-fn parse_typed_bounds_text(text: &str) -> Option<RefRange> {
+fn parse_typed_bounds_text(text: &str, value_unit: Option<&str>) -> Option<RefRange> {
     if let Some(parsed) = crate::text::parse_manual_range(text) {
         return Some(parsed);
     }
-    // Strip a trailing non-numeric unit token (e.g. `"100 - 130 mmHg"` -> `"100 - 130"`) so
-    // vital-sign or lab range text that carries its unit still validates against typed bounds.
+    // Strip a trailing non-numeric unit token (e.g. `"100 - 130 mmHg"` -> `"100 - 130"`) ONLY when
+    // the tail reads as Display on the same scale as `value_unit`; reject cross-scale tails such
+    // as `"70 - 110 mg/dL"` on a `mmol/L` value.
     let trimmed = text.trim();
     let (prefix, tail) = trimmed.rsplit_once(char::is_whitespace)?;
     let bare_number = tail
@@ -1840,6 +1823,10 @@ fn parse_typed_bounds_text(text: &str) -> Option<RefRange> {
     {
         return None;
     }
+    let tail_unit = crate::units::read_unit(Some(tail), crate::units::UnitOrigin::Display)?;
+    if !crate::units::same_scale(Some(&tail_unit), value_unit) {
+        return None;
+    }
     crate::text::parse_manual_range(prefix.trim())
 }
 
@@ -1847,9 +1834,10 @@ fn validate_typed_bounds(
     printed_ref_range: Option<&str>,
     ref_low: Option<Decimal>,
     ref_high: Option<Decimal>,
+    value_unit: Option<&str>,
 ) -> Result<()> {
     if let Some(text) = printed_ref_range {
-        let typed = parse_typed_bounds_text(text)
+        let typed = parse_typed_bounds_text(text, value_unit)
             .ok_or_else(|| Error::Invalid("Reference range could not be understood.".into()))?;
         if (typed.low, typed.high) != (ref_low, ref_high) {
             return Err(Error::Invalid(
@@ -1872,7 +1860,13 @@ pub fn judge<'c>(
     Box::pin(async move {
         if obs.category != "laboratory" {
             if edited.bounds {
-                validate_typed_bounds(obs.printed_ref_range.as_deref(), obs.ref_low, obs.ref_high)?;
+                let non_lab_unit = crate::units::unit_of(obs.unit_ucum.as_deref(), obs.printed_unit.as_deref());
+                validate_typed_bounds(
+                    obs.printed_ref_range.as_deref(),
+                    obs.ref_low,
+                    obs.ref_high,
+                    non_lab_unit.as_deref(),
+                )?;
             }
             return Ok(obs);
         }
@@ -1971,7 +1965,12 @@ pub fn judge<'c>(
                 // printed or typed bounds of a row with no basis were read in the pre-edit value's unit
                 (None, None) => {
                     if edited.unit {
-                        match UnitInput::from_stored(edited.previous_unit.as_deref()).and_then(UnitInput::resolve) {
+                        match UnitInput::from_pair(
+                            edited.previous_unit_ucum.as_deref(),
+                            edited.previous_display.as_deref(),
+                        )
+                        .and_then(UnitInput::resolve)
+                        {
                             Some(prev) => KeptUnit::Known(Some(prev)),
                             None if known_unitless => KeptUnit::Known(None),
                             None => KeptUnit::Unknown,
@@ -2073,6 +2072,9 @@ pub fn judge<'c>(
         // text; clear both if they cannot be converted
         let mut converted_printed = false;
         let mut unconvertible_printed = false;
+        let prev_resolved_unit =
+            UnitInput::from_pair(edited.previous_unit_ucum.as_deref(), edited.previous_display.as_deref())
+                .and_then(UnitInput::resolve);
         if edited.archive_reexpression
             && edited.unit
             && !edited.bounds
@@ -2080,7 +2082,7 @@ pub fn judge<'c>(
             && !analyte_changed
             && printed_bounds
             && (obs.ref_low.is_some() || obs.ref_high.is_some())
-            && let Some(from) = edited.previous_unit.as_deref()
+            && let Some(from) = prev_resolved_unit.as_deref()
             && !crate::units::same_scale(Some(from), value_unit.as_deref())
         {
             let convert_bound = |value: Option<Decimal>| match (value, value_unit.as_deref()) {
@@ -2116,7 +2118,7 @@ pub fn judge<'c>(
                 Some(prev_unit) => read_basis(BoundsSource::Printed, UnitInput::from_stored(Some(prev_unit)), lang),
                 None => read_basis(
                     BoundsSource::Printed,
-                    UnitInput::from_stored(edited.previous_unit.as_deref()),
+                    UnitInput::from_pair(edited.previous_unit_ucum.as_deref(), edited.previous_display.as_deref()),
                     lang,
                 ),
             }
@@ -2182,12 +2184,19 @@ pub fn judge<'c>(
         };
         basis.carried_ucum = if edited.unit {
             carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref())
+        } else if identity_changed && !received {
+            None
         } else {
             carried_ucum_for(source.as_deref(), obs.printed_unit.as_deref())
         };
         if edited.bounds {
             // a range typed beside the bounds must say what the bounds say
-            validate_typed_bounds(obs.printed_ref_range.as_deref(), obs.ref_low, obs.ref_high)?;
+            validate_typed_bounds(
+                obs.printed_ref_range.as_deref(),
+                obs.ref_low,
+                obs.ref_high,
+                value_unit.as_deref(),
+            )?;
         }
         let clear_analyte_bounds = analyte_changed && !edited.bounds && !edited.range;
         let resolved = if clear_analyte_bounds {
@@ -2248,12 +2257,14 @@ pub fn judge<'c>(
             return Ok(obs);
         };
         // the derived layer rederive stores for the row as it is committed: an accept commits with
-        // `accepted_by = person`, so only a FHIR source's codes are received truth
-        let layer_unit = if edited.unit {
-            UnitInput::from_pair(source.as_deref(), obs.printed_unit.as_deref())
+        // `accepted_by = person`, so only a FHIR source's codes are received truth; never feed back
+        // a derived `obs.unit_ucum`, and drop any carried code when identity changes on a non-FHIR row
+        let explicit_source = if edited.unit || received || !identity_changed {
+            source.as_deref()
         } else {
-            UnitInput::unchanged(source.as_deref(), obs.unit_ucum.as_deref(), obs.printed_unit.as_deref())
+            None
         };
+        let layer_unit = UnitInput::from_pair(explicit_source, obs.printed_unit.as_deref());
         let derived = derived_layer(
             &mut *conn,
             &LayerIn {
@@ -2439,7 +2450,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 &mut *conn,
                 &LayerIn {
                     printed_name: &r.printed_name,
-                    unit: UnitInput::unchanged(source.as_deref(), r.unit_ucum.as_deref(), r.printed_unit.as_deref()),
+                    unit: UnitInput::from_pair(source.as_deref(), r.printed_unit.as_deref()),
                     value_num: r.value_num,
                     value_cmp: r.value_cmp.as_deref(),
                     value_code: r.value_code.as_deref(),
@@ -2885,13 +2896,15 @@ mod tests {
 
     #[test]
     fn validate_typed_bounds_accepts_unit_tail_and_rejects_mismatch() {
-        // Opus m5: vital-sign range text with a unit tail validates against matching typed bounds
-        // and still rejects mismatched bounds.
+        // Opus m5 + Round 8 item 4: vital-sign range text with a unit tail validates only when the
+        // tail is on the same scale as the value's unit; cross-scale tails (e.g. mg/dL on mmol/L)
+        // and mismatched bounds are rejected.
         assert!(
             validate_typed_bounds(
                 Some("100 - 130 mmHg"),
                 Some(Decimal::from(100)),
-                Some(Decimal::from(130))
+                Some(Decimal::from(130)),
+                Some("mm[Hg]"),
             )
             .is_ok()
         );
@@ -2899,9 +2912,50 @@ mod tests {
             validate_typed_bounds(
                 Some("100 - 130 mmHg"),
                 Some(Decimal::from(90)),
-                Some(Decimal::from(120))
+                Some(Decimal::from(120)),
+                Some("mm[Hg]"),
             )
             .is_err()
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("70 - 110 mg/dL"),
+                Some(Decimal::from(70)),
+                Some(Decimal::from(110)),
+                Some("mmol/L"),
+            )
+            .is_err(),
+            "cross-scale unit tail mg/dL on mmol/L value must be refused"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("70 - 100 mmol/L"),
+                Some(Decimal::from(70)),
+                Some(Decimal::from(100)),
+                Some("mg/dL"),
+            )
+            .is_err(),
+            "cross-scale unit tail mmol/L on mg/dL value must be refused"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("1,200 - 2,200 mg/dL"),
+                Some(Decimal::new(12, 1)),
+                Some(Decimal::new(22, 1)),
+                Some("mg/dL"),
+            )
+            .is_ok(),
+            "comma decimal with same-scale unit tail matches typed 1.2 - 2.2"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("1,200 - 2,200 mg/dL"),
+                Some(Decimal::from(1200)),
+                Some(Decimal::from(2200)),
+                Some("mg/dL"),
+            )
+            .is_err(),
+            "typed 1200 - 2200 disagrees with comma-decimal 1,200 - 2,200 mg/dL"
         );
     }
 }

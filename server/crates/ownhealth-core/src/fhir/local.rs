@@ -24,6 +24,11 @@ pub const REF_BASIS_UNITLESS_EXTENSION: &str = "urn:ownhealth:ref-basis-unitless
 /// inactive instead of re-judging against the retained text.
 pub const REF_BASIS_INACTIVE_EXTENSION: &str = "urn:ownhealth:ref-basis-inactive";
 
+/// Carries the printed range text of an evidence-only (`inactive`) `referenceRange` inside an
+/// extension rather than `referenceRange.text`, so an older importer that ignores our extensions
+/// has no text or numeric bounds to judge from while our importer still restores the evidence.
+pub const REF_BASIS_INACTIVE_TEXT_EXTENSION: &str = "urn:ownhealth:ref-basis-inactive-text";
+
 /// The HL7 v3-ActCode label external readers understand for one of our sensitivity tags. HL7 SEX
 /// covers sexual and reproductive health; our exact tag rides in `meta.tag` beside it.
 pub fn hl7_label(tag: &str) -> Option<&'static str> {

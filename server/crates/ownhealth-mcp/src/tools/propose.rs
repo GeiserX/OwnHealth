@@ -1650,9 +1650,17 @@ pub async fn accept_proposal(
                         lang: row_lang,
                         ..ownhealth_core::observations::Edited::default()
                     };
+                    // Strip any queued `keep_identity` and clear `loinc`/`alias_group` on the probe
+                    // so `judged` genuinely re-derives against the current alias table (including
+                    // catching the case where the current table now derives no LOINC at all).
+                    let mut probe = obs.clone();
+                    if let Some(b) = probe.ref_basis.as_mut() {
+                        b.keep_identity = false;
+                    }
+                    probe.loinc = None;
+                    probe.alias_group.clear();
                     let fresh =
-                        ownhealth_core::observations::judged(&mut *conn, obs.clone(), timing, None, &check_fresh)
-                            .await?;
+                        ownhealth_core::observations::judged(&mut *conn, probe, timing, None, &check_fresh).await?;
                     if fresh.loinc != obs.loinc || fresh.alias_group != obs.alias_group {
                         return Err(Error::Lifecycle(
                             "The analyte mapping for this proposal has changed; refresh the proposal before accepting."

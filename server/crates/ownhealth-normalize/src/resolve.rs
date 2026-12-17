@@ -654,6 +654,14 @@ mod tests {
     }
 
     #[test]
+    fn is_substance_fraction_strips_ucum_annotations() {
+        assert!(is_substance_fraction("mmol/mol{ratio}"));
+        assert!(is_substance_fraction("mmol/mol{Hb}"));
+        assert!(!is_substance_fraction("1"));
+        assert!(!is_substance_fraction("{ratio}"));
+    }
+
+    #[test]
     fn round3_is_pythons_round() {
         assert_eq!(round3(0.8500000000000001), 0.85);
         assert_eq!(round3(0.9 * 0.99), 0.891);

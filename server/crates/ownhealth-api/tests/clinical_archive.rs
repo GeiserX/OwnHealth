@@ -1510,38 +1510,52 @@ async fn edit_conflicting_glucose(app: &App, edits: Value) -> R {
 }
 
 #[tokio::test]
-async fn editing_a_pdf_unit_converts_both_bounds_updates_printed_unit_and_preserves_the_printed_range() -> R {
+async fn editing_a_pdf_unit_converts_both_bounds_keeps_printed_evidence_and_preserves_the_printed_range() -> R {
     use ownhealth_normalize::convert;
     use rust_decimal::Decimal;
     let app = app().await?;
     edit_conflicting_glucose(&app, json!({"unit_ucum":"mmol/L", "value_num":"5.1"})).await?;
-    let (id, unit, printed_unit, printed, low, high): (Uuid, String, String, String, Decimal, Decimal) =
-        sqlx::query_as(
-            "select id, unit_ucum, printed_unit, printed_ref_range, ref_low, ref_high
-             from observation where document_id is not null and superseded_at is null",
-        )
-        .fetch_one(&app.rt.pool)
-        .await?;
+    let (id, unit, printed_unit, printed_value, printed, low, high): (
+        Uuid,
+        String,
+        String,
+        String,
+        String,
+        Decimal,
+        Decimal,
+    ) = sqlx::query_as(
+        "select id, unit_ucum, printed_unit, printed_value, printed_ref_range, ref_low, ref_high
+         from observation where document_id is not null and superseded_at is null",
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
     assert_eq!(unit, "mmol/L");
-    assert_eq!(printed_unit, "mmol/L");
+    assert_eq!(printed_unit, "mg/dL");
+    assert_eq!(printed_value, "92");
     assert_eq!(printed, "70 - 110");
     assert_eq!(Some(low), convert(70.into(), "mg/dL", "mmol/L", "glucose")?);
     assert_eq!(Some(high), convert(110.into(), "mg/dL", "mmol/L", "glucose")?);
     let mut conn = app.rt.pool.acquire().await?;
     ownhealth_normalize::rederive(&mut conn, Some(app.family.profile("alex")), None).await?;
-    let after_id: Uuid =
-        sqlx::query_scalar("select id from observation where document_id is not null and superseded_at is null")
-            .fetch_one(&app.rt.pool)
-            .await?;
+    let (after_id, after_unit, after_printed_unit, after_printed_value): (Uuid, String, String, String) =
+        sqlx::query_as(
+            "select id, unit_ucum, printed_unit, printed_value
+             from observation where document_id is not null and superseded_at is null",
+        )
+        .fetch_one(&app.rt.pool)
+        .await?;
     assert_eq!(
         after_id, id,
         "rederive must leave the re-expressed archive row untouched"
     );
+    assert_eq!(after_unit, "mmol/L");
+    assert_eq!(after_printed_unit, "mg/dL");
+    assert_eq!(after_printed_value, "92");
     Ok(())
 }
 
 #[tokio::test]
-async fn editing_a_pdf_unit_to_an_unconvertible_unit_updates_printed_unit_and_clears_bounds() -> R {
+async fn editing_a_pdf_unit_to_an_unconvertible_unit_keeps_printed_evidence_and_clears_bounds() -> R {
     let app = app().await?;
     edit_conflicting_glucose(&app, json!({"unit_ucum":"U/L"})).await?;
     let (id, unit, printed_unit, printed, cleared): (Uuid, String, String, String, bool) = sqlx::query_as(
@@ -1551,7 +1565,7 @@ async fn editing_a_pdf_unit_to_an_unconvertible_unit_updates_printed_unit_and_cl
     .fetch_one(&app.rt.pool)
     .await?;
     assert_eq!(unit, "U/L");
-    assert_eq!(printed_unit, "U/L");
+    assert_eq!(printed_unit, "mg/dL");
     assert_eq!(printed, "70 - 110");
     assert!(cleared);
     let mut conn = app.rt.pool.acquire().await?;

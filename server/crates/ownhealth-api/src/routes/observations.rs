@@ -181,9 +181,19 @@ fn group_unit(group: &str, key: &str) -> Option<String> {
         .map(|(_, v)| v)
 }
 
+/// Display unit for `r`'s stored numeric value: when the row carries an authoritative UCUM code
+/// that disagrees with `printed_unit` (e.g. an archive re-expression `5.1 mmol/L` from a PDF
+/// printing `92 mg/dL`), show that unit instead of the paper's `printed_unit`.
+fn displayed_unit(r: &Observation) -> Option<String> {
+    r.basis()
+        .and_then(|b| b.carried_ucum.as_deref())
+        .map(pretty_unit)
+        .or_else(|| r.printed_unit.clone())
+}
+
 /// (value, unit as shown) for one observation in the requested units.
 fn shown(r: &Observation, units: &str) -> ApiResult<(Option<f64>, Option<String>)> {
-    let printed = r.printed_unit.clone();
+    let printed = displayed_unit(r);
     let Some(value) = r.value_num else {
         return Ok((None, printed));
     };
@@ -1106,7 +1116,7 @@ async fn trend(
         let point = json!({
             "date": day.format("%Y-%m-%d").to_string(),
             "value": decimal_to_f64(&value),
-            "unit": match target_set { Some(t) => json!(pretty_unit(t)), None => json!(r.printed_unit) },
+            "unit": match target_set { Some(t) => json!(pretty_unit(t)), None => json!(displayed_unit(r)) },
             "printed": printed.join(" "),
             "range": r.printed_ref_range,
             "ref_low": lo.map(|v| decimal_to_f64(&v)),
@@ -1359,7 +1369,7 @@ async fn trend(
         None => rows
             .iter()
             .find(|r| in_unit(r))
-            .map_or(json!(""), |r| json!(r.printed_unit)),
+            .map_or(json!(""), |r| json!(displayed_unit(r))),
     };
     Ok(Json(json!({
         "name": name,

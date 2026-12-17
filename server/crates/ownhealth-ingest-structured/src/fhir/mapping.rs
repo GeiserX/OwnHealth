@@ -698,6 +698,14 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
             };
             let unitless_bounds = has_bool_ext(ownhealth_core::fhir::local::REF_BASIS_UNITLESS_EXTENSION);
             let inactive = has_bool_ext(ownhealth_core::fhir::local::REF_BASIS_INACTIVE_EXTENSION);
+            let inactive_text = extensions.iter().find_map(|e| {
+                (e.get("url").and_then(Value::as_str)
+                    == Some(ownhealth_core::fhir::local::REF_BASIS_INACTIVE_TEXT_EXTENSION))
+                .then(|| e.get("valueString").and_then(Value::as_str))
+                .flatten()
+                .map(str::to_string)
+            });
+            let text = text.or(inactive_text);
             SentRange {
                 text,
                 low,
@@ -2806,15 +2814,22 @@ mod tests {
         assert_eq!(ranges[0].unit.as_deref(), Some("mg/dL"));
         assert!(!ranges[0].scale_conflict);
 
-        // 4944597905: REF_BASIS_INACTIVE_EXTENSION maps to SentRange.inactive = true.
+        // 4944597905 + CR Round 8 item 13: REF_BASIS_INACTIVE_EXTENSION maps to SentRange.inactive = true,
+        // and REF_BASIS_INACTIVE_TEXT_EXTENSION restores the evidence text when referenceRange.text and
+        // numeric endpoints are omitted so older importers have nothing to judge from.
         let inactive_src = json!({
             "referenceRange": [{
-                "text": "70 - 110",
-                "extension": [{"url": ownhealth_core::fhir::local::REF_BASIS_INACTIVE_EXTENSION, "valueBoolean": true}]
+                "extension": [
+                    {"url": ownhealth_core::fhir::local::REF_BASIS_INACTIVE_EXTENSION, "valueBoolean": true},
+                    {"url": ownhealth_core::fhir::local::REF_BASIS_INACTIVE_TEXT_EXTENSION, "valueString": "70 - 110"}
+                ]
             }]
         });
         let inactive = ref_ranges(&inactive_src);
         assert_eq!(inactive.len(), 1);
         assert!(inactive[0].inactive);
+        assert_eq!(inactive[0].text.as_deref(), Some("70 - 110"));
+        assert_eq!(inactive[0].low, None);
+        assert_eq!(inactive[0].high, None);
     }
 }

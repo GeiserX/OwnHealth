@@ -567,7 +567,10 @@ pub struct Edited {
     /// checks its scale against `ucum`; false when `printed_unit` was synthesized from `ucum`).
     pub display_unit_sent: bool,
     /// The unit the row carried before a unit edit, when it had one.
-    pub previous_unit: Option<String>,
+    /// The UCUM code the row carried before a unit edit (when one was stored).
+    pub previous_unit_ucum: Option<String>,
+    /// The display unit (`printed_unit`) the row carried before a unit edit.
+    pub previous_display: Option<String>,
     /// The reviewer changed `printed_name`.
     pub name: bool,
     /// The reviewer included `loinc` in the edit.
@@ -671,22 +674,30 @@ mod edit {
     }
 }
 
-/// Fold an observation printed name for identity-change comparison: strips accents (NFKD),
-/// folds case, normalises `µ`/`ß`/`œ`/dashes/NBSP, and collapses surrounding/internal whitespace
-/// so every writer (`ObservationEdit`, `normalize_with_previous`, `manual`) agrees on whether
-/// a name edit changed the analyte (e.g. `"Hemoglobína"` == `"Hemoglobina"`).
+/// Matching key for observation printed names: lower case, no accents (NFKD), `µ` as `u`, `ß` as
+/// `ss`, `œ` as `oe`, dashes/NBSP/whitespace/punctuation folded, and trailing ` .:*` trimmed.
+/// Shared by `tables::fold` and every writer (`ObservationEdit`, `normalize_with_previous`,
+/// `manual`) so identity-change comparisons always match alias resolution.
 pub fn fold_printed_name(text: &str) -> String {
+    use std::sync::LazyLock;
+
+    use regex::Regex;
     use unicode_normalization::UnicodeNormalization;
     use unicode_normalization::char::canonical_combining_class;
 
+    static SPACE_AROUND_PUNCT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\s*([/(),:])\s*").expect("static regex"));
+    static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\s_]+").expect("static regex"));
+
     let s = text.replace(['µ', 'μ'], "u").replace('ß', "ss");
     let s: String = s.nfkd().filter(|c| canonical_combining_class(*c) == 0).collect();
-    let s = s
-        .to_lowercase()
-        .replace('œ', "oe")
-        .replace(['–', '−'], "-")
-        .replace('\u{a0}', " ");
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let s = s.to_lowercase();
+    let s = s.replace('œ', "oe").replace(['–', '−'], "-").replace('\u{a0}', " ");
+    let s = SPACE_AROUND_PUNCT.replace_all(&s, "$1");
+    let s = SPACES.replace_all(&s, " ");
+    s.trim_matches(|c| " .:*".contains(c))
+        .replace("( ", "(")
+        .replace(" )", ")")
 }
 
 /// True when two printed observation names are the same after [`fold_printed_name`].
@@ -828,24 +839,30 @@ impl ObservationEdit {
         };
         // the unit: a code alone is the value's unit, so the display follows it (the paper's
         // original printed unit stays on the candidate row and document)
-        let previous_unit = obs.unit_ucum.clone().or_else(|| obs.printed_unit.clone());
+        let previous_unit_ucum = obs.unit_ucum.clone();
+        let previous_display = obs.printed_unit.clone();
         let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
         let display = changed(&self.printed_unit, &obs.printed_unit);
         if ucum.is_some() || display.is_some() {
             edited.unit = true;
-            edited.previous_unit = previous_unit;
+            edited.previous_unit_ucum = previous_unit_ucum;
+            edited.previous_display = previous_display;
             // the code the reviewer sent with the edit, changed or not: the judge checks the pair
             // (a code it cannot read, or one on another scale than the display, is refused); a
             // display edited with no code sent drops the old code, which named the old display
             edited.ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
             edited.display_unit_sent = self.printed_unit.is_some();
+            let prev_printed_unit = obs.printed_unit.clone();
             obs.printed_unit = match (&self.printed_unit, &ucum) {
                 (Some(d), _) => d.clone(),
+                (None, Some(_)) if archive_reexpression => obs.printed_unit,
                 (None, Some(code)) => code.clone(),
                 (None, None) => obs.printed_unit,
             };
             obs.unit_ucum = edited.ucum.clone();
-            mark("printed_unit");
+            if obs.printed_unit != prev_printed_unit {
+                mark("printed_unit");
+            }
             mark("unit_ucum");
         }
         // the range: typed bounds are a typed range, a new text is read as printed.
