@@ -820,33 +820,203 @@ fn is_sql_clause_keyword(word: &str) -> bool {
     NOT_ALIAS.contains(&word)
 }
 
-fn relative_aliases(sql: &str) -> BTreeSet<String> {
+/// Top-level `WITH [RECURSIVE] name [(cols)] AS [[NOT] MATERIALIZED] (body)` definitions in a
+/// query block, returning `(normalized_name, raw_body_slice)` in declaration order.
+fn cte_definitions(sql: &str) -> Vec<(String, &str)> {
+    let clean = String::from_utf8(strip_sql_noise(sql)).expect("valid utf-8");
+    let bytes = clean.as_bytes();
+    let quoted = double_quoted_spans(&clean);
+    let mut paren_end: BTreeMap<usize, usize> = BTreeMap::new();
+    for (s, e) in sql_paren_spans(sql) {
+        paren_end.insert(s - 1, e);
+    }
+    let skip_ws = |mut i: usize| -> usize {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let match_kw = |pos: usize, kw: &str| -> Option<usize> {
+        let end = pos + kw.len();
+        if end > bytes.len() || !clean[pos..end].eq_ignore_ascii_case(kw) {
+            return None;
+        }
+        if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+            return None;
+        }
+        if end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            return None;
+        }
+        Some(end)
+    };
+    let read_ident = |pos: usize| -> Option<(String, usize)> {
+        if pos >= bytes.len() {
+            return None;
+        }
+        if bytes[pos] == b'"' {
+            let mut i = pos + 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        return Some((sql_ident(&clean[pos..i]), i));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            return None;
+        }
+        if bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_' {
+            let mut i = pos + 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            return Some((sql_ident(&clean[pos..i]), i));
+        }
+        None
+    };
+
+    let mut defs = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(&close) = paren_end.get(&i) {
+            i = close + 1;
+            continue;
+        }
+        if quoted.iter().any(|&(qs, qe)| i >= qs && i < qe) {
+            i += 1;
+            continue;
+        }
+        let Some(after_with) = match_kw(i, "with") else {
+            i += 1;
+            continue;
+        };
+        let mut p = skip_ws(after_with);
+        if let Some(after_rec) = match_kw(p, "recursive") {
+            p = skip_ws(after_rec);
+        }
+        loop {
+            let Some((name, after_name)) = read_ident(p) else {
+                break;
+            };
+            p = skip_ws(after_name);
+            if bytes.get(p) == Some(&b'(') {
+                let Some(&close) = paren_end.get(&p) else {
+                    break;
+                };
+                p = skip_ws(close + 1);
+            }
+            let Some(after_as) = match_kw(p, "as") else {
+                break;
+            };
+            p = skip_ws(after_as);
+            if let Some(after_not) = match_kw(p, "not") {
+                p = skip_ws(after_not);
+            }
+            if let Some(after_mat) = match_kw(p, "materialized") {
+                p = skip_ws(after_mat);
+            }
+            if bytes.get(p) != Some(&b'(') {
+                break;
+            }
+            let Some(&close) = paren_end.get(&p) else {
+                break;
+            };
+            defs.push((name, &sql[p + 1..close]));
+            p = skip_ws(close + 1);
+            if bytes.get(p) == Some(&b',') {
+                p = skip_ws(p + 1);
+            } else {
+                break;
+            }
+        }
+        i = p.max(after_with);
+    }
+    defs
+}
+
+/// CTE names in scope within `sql` whose body reads `family_member` (directly or through another
+/// relative CTE), starting from any outer CTEs already known to read `family_member`.
+fn relative_ctes_in(sql: &str, outer: &BTreeSet<String>) -> BTreeSet<String> {
+    let defs = cte_definitions(sql);
+    let mut rel = outer.clone();
+    for (name, _) in &defs {
+        rel.remove(name);
+    }
+    let fam = names_family_member();
+    let clean_bodies: Vec<(String, String)> = defs
+        .into_iter()
+        .map(|(name, body)| (name, String::from_utf8(strip_sql_noise(body)).expect("valid utf-8")))
+        .collect();
+    loop {
+        let mut added = false;
+        for (name, clean_body) in &clean_bodies {
+            if rel.contains(name) {
+                continue;
+            }
+            if fam.is_match(clean_body) || !relative_aliases_for(clean_body, &rel).is_empty() {
+                rel.insert(name.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    rel
+}
+
+/// Aliases bound to `family_member` or any CTE in `rel_ctes` within `sql`.
+fn relative_aliases_for(sql: &str, rel_ctes: &BTreeSet<String>) -> BTreeSet<String> {
     let clean = String::from_utf8(strip_sql_noise(sql)).expect("valid utf-8");
     let quoted = double_quoted_spans(&clean);
     let named = Regex::new(
-        r#"(?i)(?:\b(?:from|join|update|into|using)\s+(?:\(\s*)*|,\s*)(?:only\s+(?:\(\s*(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b)\s*\)|(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b))|(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b))(?:\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*))?"#,
+        r#"(?i)(?:\b(?:from|join|update|into|using)\s+(?:\(\s*)*|,\s*)(?:only\s+(?:\(\s*((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*))\s*\)|((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*)))|((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*)))"#,
     )
     .expect("alias pattern");
-    named
-        .captures_iter(&clean)
-        .filter(|c| {
-            c.get(0).is_some_and(|m| {
-                !quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe) && !clean[m.end()..].starts_with('_')
-            })
-        })
-        .map(|c| match c.get(1).map(|m| m.as_str()) {
-            Some(raw) if raw.starts_with('"') => sql_ident(raw),
+    let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*)"#).expect("next alias pattern");
+    let mut out = BTreeSet::new();
+    for c in named.captures_iter(&clean) {
+        let m = c.get(0).expect("full match");
+        if quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe) || clean[m.end()..].starts_with('_') {
+            continue;
+        }
+        let parts = sql_table_parts(
+            c.get(1)
+                .or_else(|| c.get(2))
+                .or_else(|| c.get(3))
+                .expect("table name")
+                .as_str(),
+        );
+        let is_rel = parts.last().is_some_and(|t| t == "family_member")
+            || (parts.len() == 1 && rel_ctes.contains(&parts[0]));
+        if !is_rel {
+            continue;
+        }
+        let fallback = parts.last().cloned().unwrap_or_else(|| "family_member".to_string());
+        let alias = match next_alias.captures(&clean[m.end()..]).map(|a| a[1].to_string()) {
+            Some(raw) if raw.starts_with('"') => sql_ident(&raw),
             Some(raw) => {
                 let a = raw.to_lowercase();
                 if is_sql_clause_keyword(&a) {
-                    "family_member".to_string()
+                    fallback
                 } else {
                     a
                 }
             }
-            None => "family_member".to_string(),
-        })
-        .collect()
+            None => fallback,
+        };
+        out.insert(alias);
+    }
+    out
+}
+
+fn relative_aliases(sql: &str) -> BTreeSet<String> {
+    let rel_ctes = relative_ctes_in(sql, &BTreeSet::new());
+    relative_aliases_for(sql, &rel_ctes)
 }
 
 /// Whether label filter `fragment` can filter one of `aliases`: its qualifier (`m` in
@@ -1112,15 +1282,22 @@ fn aliases_at(sql: &str, at: usize) -> BTreeMap<String, String> {
     // Outermost to innermost so inner bindings shadow outer bindings.
     blocks.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
     let mut env = BTreeMap::new();
+    let mut rel_ctes = BTreeSet::new();
     for (s, e) in blocks {
+        rel_ctes = relative_ctes_in(&sql[s..e], &rel_ctes);
         let surface = block_surface_sql(&sql[s..e], &is_select);
         let branch = branch_slice(&surface, at.saturating_sub(s));
         let explicit = relation_aliases(branch);
         for (alias, table) in &explicit {
-            env.insert(alias.clone(), table.clone());
+            let resolved = if !table.contains('.') && rel_ctes.contains(table) {
+                "family_member".to_string()
+            } else {
+                table.clone()
+            };
+            env.insert(alias.clone(), resolved);
         }
-        if fam_table.is_match(branch) {
-            for alias in relative_aliases(branch) {
+        if fam_table.is_match(branch) || !rel_ctes.is_empty() {
+            for alias in relative_aliases_for(branch, &rel_ctes) {
                 if !explicit.contains_key(&alias) {
                     env.insert(alias, "family_member".to_string());
                 }
@@ -2607,6 +2784,55 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
                JOIN family_member_access a ON a.id = f.id \
                WHERE NOT a.sensitive AND cardinality(o.sensitivity) = 0 \
              )",
+            false,
+        ),
+        (
+            "comma-listed quoted \"family_member\" alias m shadows outer observation alias m",
+            "SELECT 1 FROM observation m \
+             WHERE EXISTS (SELECT 1 FROM review_item r, \"family_member\" m WHERE cardinality(m.sensitivity) = 0)",
+            true,
+        ),
+        (
+            "CTE wrapping family_member is flagged when filtered on sensitivity",
+            "WITH fm AS (SELECT * FROM family_member) \
+             SELECT 1 FROM fm m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "CTE wrapping family_member shadows outer observation alias m",
+            "SELECT 1 FROM observation m \
+             WHERE EXISTS ( \
+               WITH fm AS (SELECT * FROM family_member) \
+               SELECT 1 FROM fm m WHERE cardinality(m.sensitivity) = 0 \
+             )",
+            true,
+        ),
+        (
+            "chained CTE wrapping family_member is flagged",
+            "WITH fm AS (SELECT * FROM family_member), fm2 AS (SELECT * FROM fm) \
+             SELECT 1 FROM fm2 m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "comma-listed CTE wrapping family_member shadows outer observation alias m",
+            "WITH fm AS (SELECT * FROM family_member) \
+             SELECT 1 FROM observation m \
+             WHERE EXISTS (SELECT 1 FROM review_item r, fm m WHERE cardinality(m.sensitivity) = 0)",
+            true,
+        ),
+        (
+            "quoted CTE name wrapping family_member is flagged",
+            "WITH \"fm\" AS MATERIALIZED (SELECT * FROM family_member) \
+             SELECT 1 FROM \"fm\" m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "CTE not reading family_member passes when joined beside gated family_member",
+            "WITH obs AS (SELECT * FROM observation) \
+             SELECT m.id FROM family_member m \
+             JOIN family_member_access a ON a.id = m.id \
+             JOIN obs o ON o.profile_id = m.profile_id \
+             WHERE NOT a.sensitive AND cardinality(o.sensitivity) = 0",
             false,
         ),
     ];
