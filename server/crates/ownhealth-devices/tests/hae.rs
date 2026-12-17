@@ -238,6 +238,12 @@ fn import(
     }
 }
 
+/// The removal jobs the pruned pushes queued (`blobs::queue_removal`), run to the end.
+async fn removals(env: &Env) -> anyhow::Result<usize> {
+    let kinds = [ownhealth_core::blobs::REMOVE_UPLOAD_JOB.to_string()];
+    Ok(ownhealth_core::jobs::drain(&env.ctx, "core", 10, Some(&kinds)).await?)
+}
+
 #[tokio::test]
 async fn a_day_bucket_resent_after_the_phone_changed_time_zone_stays_one_sample() -> R {
     let env = Env::new().await?;
@@ -336,13 +342,6 @@ async fn points_lost_to_an_unknown_unit_make_the_run_partial() -> R {
     Ok(())
 }
 
-/// Run the removals a prune queued: they run once the push commits.
-async fn run_removals(env: &Env) -> anyhow::Result<()> {
-    ownhealth_auth::household::register();
-    ownhealth_core::jobs::drain(&env.ctx, "core", 20, None).await?;
-    Ok(())
-}
-
 #[tokio::test]
 async fn push_bodies_older_than_the_keep_window_are_removed() -> R {
     let env = Env::new().await?;
@@ -378,7 +377,7 @@ async fn push_bodies_older_than_the_keep_window_are_removed() -> R {
         .execute(&env.db.pool)
         .await?;
     import(&env, &source, &push(start() + Duration::hours(5))).await?;
-    run_removals(&env).await?;
+    removals(&env).await?;
     let kept: Vec<String> =
         sqlx::query_scalar("select encode(blob_sha256, 'hex') from source_item where source_id = $1 order by seen_at")
             .bind(source.id)
@@ -440,7 +439,7 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
     // Alex's push expires first: his copy goes, Sam's stays
     age(mine.id).await?;
     import(&env, &mine, &push(start() + Duration::hours(4))).await?;
-    run_removals(&env).await?;
+    removals(&env).await?;
     assert!(
         !env.blobs.exists(owner(alex), &sha),
         "Alex's copy stayed after his last push went"
@@ -449,7 +448,7 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
     // then Sam's: his copy goes too
     age(theirs.id).await?;
     import(&env, &theirs, &push(start() + Duration::hours(5))).await?;
-    run_removals(&env).await?;
+    removals(&env).await?;
     assert!(
         !env.blobs.exists(owner(sam), &sha),
         "Sam's copy stayed after his last push went"
@@ -496,7 +495,7 @@ async fn a_prune_removes_the_copy_of_the_person_the_expired_push_was_filed_to() 
         [alex.to_string()],
         "the prune queued the removal for the wrong person"
     );
-    run_removals(&env).await?;
+    removals(&env).await?;
     assert!(
         !env.blobs.exists(ownhealth_core::blobs::BlobOwner::Profile(alex), &sha),
         "Alex's copy of the expired push stayed"
@@ -540,7 +539,7 @@ async fn a_push_sent_again_after_its_inbox_moved_removes_the_old_persons_copy() 
         [alex.to_string()],
         "the move of the item queued no removal of Alex's copy"
     );
-    run_removals(&env).await?;
+    removals(&env).await?;
     let owner = ownhealth_core::blobs::BlobOwner::Profile;
     assert!(
         !env.blobs.exists(owner(alex), &sha),
@@ -607,7 +606,7 @@ async fn a_push_that_fails_after_its_prune_keeps_the_pruned_files() -> R {
     .fetch_one(&env.db.pool)
     .await?;
     assert_eq!(queued, 0, "a removal of the pruned file outlived the rollback");
-    run_removals(&env).await?;
+    removals(&env).await?;
     let rows: i64 =
         sqlx::query_scalar("select count(*) from source_item where source_id = $1 and blob_sha256 = decode($2, 'hex')")
             .bind(source.id)
@@ -857,7 +856,7 @@ async fn a_queued_removal_waits_for_a_running_push_of_the_same_body() -> R {
         pushing.commit().await?;
         waited
     };
-    let (removed, committed) = tokio::join!(run_removals(&env), commit);
+    let (removed, committed) = tokio::join!(removals(&env), commit);
     removed?;
     committed?;
     // the removal ran to its end and found the bytes held, rather than failing on the way
@@ -1847,5 +1846,48 @@ async fn a_late_half_hour_inside_a_newer_hourly_bucket_is_left_out_on_retry() ->
     hae::import_push_at(&mut c, &env.blobs, &source, &b, at(2, 0)).await?;
     let late = hae::import_push_at(&mut c, &env.blobs, &source, &b, at(4, 0)).await?;
     assert_eq!((late.seen, late.new), (1, 1), "{late:?}");
+    Ok(())
+}
+
+/// A dead removal that kept its dedupe key (its unlink failed and rolled back its key release) never
+/// blocks a later push that prunes the same body and revives dead removals.
+#[tokio::test]
+async fn a_dead_removal_with_a_retained_key_never_blocks_a_push_that_prunes_the_same_body() -> R {
+    use ownhealth_core::blobs::{REMOVE_UPLOAD_JOB, queue_removal, sha256_of};
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let alex = env.fam.profile("alex");
+    let first = json!({"data": {"metrics": [{"name": "step_count", "units": "count", "data": [
+        {"date": "2026-11-02 10:00:00 +0100", "qty": 100.0}]}]}});
+    let first_bytes = serde_json::to_vec(&first)?;
+    let first_sha = sha256_of(&first_bytes);
+    let mut c = env.db.pool.acquire().await?;
+    hae::import_push(&mut c, &env.blobs, &source, &first_bytes).await?;
+    // Age the push body so the next push prunes it, and leave an older dead removal with its dedupe key.
+    sqlx::query("update source_item set seen_at = now() - interval '60 days' where source_id = $1")
+        .bind(source.id)
+        .execute(&mut *c)
+        .await?;
+    queue_removal(&mut c, env.fam.household_id, alex, &first_sha).await?;
+    sqlx::query(
+        "update job set state = 'dead', finished_at = now() - interval '2 days' \
+         where kind = $1 and payload->>'blob' = $2",
+    )
+    .bind(REMOVE_UPLOAD_JOB)
+    .bind(&first_sha)
+    .execute(&mut *c)
+    .await?;
+    let second = json!({"data": {"metrics": [{"name": "step_count", "units": "count", "data": [
+        {"date": "2026-11-02 11:00:00 +0100", "qty": 200.0}]}]}});
+    let second_bytes = serde_json::to_vec(&second)?;
+    let out = hae::import_push(&mut c, &env.blobs, &source, &second_bytes).await?;
+    assert_eq!(out.new, 1, "{out:?}");
+    let queued: i64 =
+        sqlx::query_scalar("select count(*) from job where kind = $1 and state = 'queued' and payload->>'blob' = $2")
+            .bind(REMOVE_UPLOAD_JOB)
+            .bind(&first_sha)
+            .fetch_one(&mut *c)
+            .await?;
+    assert!(queued >= 1, "expected queued removal after prune + revival");
     Ok(())
 }

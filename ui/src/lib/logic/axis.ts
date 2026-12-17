@@ -1,11 +1,18 @@
 // Pure chart helpers (no Svelte, no imports), so node --test can run them: ui/tests/*.test.ts.
 
-/** 1, 2, 2.5, 5 or 10 times a power of ten, the smallest not below `raw`. */
+/**
+ * 1, 2, 2.5, 5 or 10 times a power of ten, the smallest not below `raw`. A range too small to divide
+ * (it rounds to 0) or too large to hold gets a step of 1, never 0 or a step that is not finite.
+ */
 export function niceStep(raw: number): number {
+	if (!(raw > 0) || !Number.isFinite(raw)) return 1;
 	const p = 10 ** Math.floor(Math.log10(raw));
 	const m = raw / p;
 	return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
 }
+
+/** An axis never needs more: the step keeps about 4-5 ticks on any finite range. */
+const MAX_TICKS = 24;
 
 /**
  * Y axis for a wearables chart. `floor` fixes the bottom first (0 for bars, a whole number for sleep),
@@ -42,8 +49,14 @@ export function axisTicks(
 		hi = Math.ceil((max + step * 0.2) / step) * step;
 	}
 	if (limits.max != null && hi > limits.max) hi = Math.max(limits.max, lo + step);
+	// A bounded count, each tick from `lo` rather than the last tick: where `step` is below the
+	// precision of the values (two imported values near 1e20), the next tick would not move.
 	const ticks: number[] = [];
-	for (let v = lo; v <= hi + 1e-9; v += step) ticks.push(+v.toFixed(4));
+	for (let i = 0; i < MAX_TICKS; i++) {
+		const v = lo + i * step;
+		if (!Number.isFinite(v) || v > hi + 1e-9 || (i > 0 && v <= lo + (i - 1) * step)) break;
+		ticks.push(+v.toFixed(4));
+	}
 	return { lo, hi, step, ticks };
 }
 

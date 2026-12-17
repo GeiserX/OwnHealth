@@ -44,11 +44,11 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, add_alias, age_at, judging_range, normalize_correction, normalize_pdf_row, normalize_row, range_language,
-    rederive, register, report_provider, stored_numeric_range,
+    AliasIn, add_alias, age_at, judging_range, normalize_coded_row, normalize_correction, normalize_pdf_row,
+    normalize_row, range_language, rederive, register, report_provider, stored_numeric_range,
 };
 
-pub const NORMALIZER_VERSION: &str = "0.1.0";
+pub const NORMALIZER_VERSION: &str = "0.1.1";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -57,6 +57,21 @@ pub fn derivation_version() -> String {
 
 /// es | en | de | fr
 pub type Locale = str;
+
+/// A fallback lets us display a reading, but cannot settle ambiguous separators.
+pub struct PrintedLanguage<'a> {
+    pub locale: &'a str,
+    pub known: bool,
+}
+
+/// Values and ranges copied from a report use its separators whenever its language is supported.
+pub fn printed_language<'a>(report: Option<&str>, fallback: &'a str) -> PrintedLanguage<'a> {
+    let known = tables::LANGS.into_iter().find(|&lang| Some(lang) == report);
+    PrintedLanguage {
+        locale: known.unwrap_or(fallback),
+        known: known.is_some(),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedValue {
@@ -306,6 +321,15 @@ pub fn interpret(
     text::interpret(value, text_code, r, comparator)
 }
 
+/// The interpretation with the lab's printed critical flag: `HH` or `LL` only when the lab printed it
+/// and the range gives the same direction (`H` or `L`). Otherwise the interpretation stands.
+pub fn with_printed_critical(interp: Option<&'static str>, printed_flag: Option<&str>) -> Option<&'static str> {
+    match text::printed_flag_code(printed_flag) {
+        Some(flag @ ("HH" | "LL")) if interp == Some(&flag[..1]) => Some(flag),
+        _ => interp,
+    }
+}
+
 pub use text::{
     ParsedTitre, interpret_titre, is_meaningful_text, normalize_comparator, parse_manual_decimal, parse_manual_range,
     parse_titre,
@@ -323,6 +347,16 @@ pub async fn resolve_analyte(
     q: &ResolveQuery<'_>,
 ) -> Result<Resolution> {
     let ucum = non_empty(q.unit).and_then(to_ucum);
+    resolve_read(conn, printed_name, q, ucum).await
+}
+
+/// `resolve_analyte` with the unit already read: a received code is read by `units::read_code`.
+async fn resolve_read(
+    conn: Option<&mut PgConnection>,
+    printed_name: &str,
+    q: &ResolveQuery<'_>,
+    ucum: Option<String>,
+) -> Result<Resolution> {
     let query = resolve::Query {
         lang: q.lang,
         unit_ucum: ucum.as_deref(),
@@ -490,6 +524,9 @@ pub fn apply_derived_identity(
 pub struct DeriveIn<'a> {
     pub printed_name: &'a str,
     pub printed_unit: Option<&'a str>,
+    /// A UCUM code a structured source sent. When present it is the unit, read by
+    /// `units::read_code`: a valid code keeps its meaning and no printed spelling rereads it.
+    pub unit_ucum: Option<&'a str>,
     pub value: Option<Decimal>,
     pub comparator: Option<&'a str>,
     pub text_code: Option<&'a str>,
@@ -524,7 +561,11 @@ async fn derive_measurement(
     use text::py_repr;
     let mut checks: Vec<Check> = Vec::new();
     let text_result = x.value.is_none() && x.text_code.is_some();
-    let mut res = resolve_analyte(
+    let printed_ucum = match non_empty(x.unit_ucum) {
+        Some(code) => units::read_code(code),
+        None => non_empty(x.printed_unit).and_then(to_ucum),
+    };
+    let mut res = resolve_read(
         conn,
         x.printed_name,
         &ResolveQuery {
@@ -538,12 +579,12 @@ async fn derive_measurement(
             text_result,
             lookup: false,
         },
+        printed_ucum.clone(),
     )
     .await?;
     let codes = tables::loinc_codes();
     let given = non_empty(x.loinc);
     let code = given.and_then(|l| codes.get(l));
-    let printed_ucum = non_empty(x.printed_unit).and_then(to_ucum);
     if let (Some(l), None) = (given, code) {
         // A structured source can supply a valid code with no local mapping. A candidate
         // group suggested by the name needs a separate identity check even in that case.
@@ -718,11 +759,7 @@ async fn derive_measurement(
         interp = None;
     }
     let flag = text::printed_flag_code(x.printed_flag);
-    if let Some(f @ ("HH" | "LL")) = flag
-        && interp == Some(&f[..1])
-    {
-        interp = Some(f); // critical only when the lab prints it
-    }
+    interp = with_printed_critical(interp, x.printed_flag); // critical only when the lab prints it
     if text::flag_disagrees(flag, interp) {
         checks.push(fail(
             "flag",

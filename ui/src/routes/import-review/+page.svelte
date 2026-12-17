@@ -1,4 +1,5 @@
 <script lang="ts">
+	import DailyPreview from '../wearables/DailyPreview.svelte';
 	// Mockup screen #import-review: inbox tiles, upload, and the split view (document page with the
 	// extracted rows boxed on the left, the rows waiting for a person on the right).
 	import '#lib/components/pages2/pages2.css';
@@ -27,7 +28,9 @@
 	import type { InboxSource } from '#lib/api/inbox';
 	import AgentContext from '#lib/components/inbox/AgentContext.svelte';
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
-	import { FHIR_ITEM_KINDS, clinvarFailing, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import SharedRelative from '#lib/components/inbox/SharedRelative.svelte';
+	import { familyTitle, isFamilyKind } from '#lib/logic/sharedFamily';
+	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -38,12 +41,13 @@
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
 	import ReviewRow from '#lib/components/pages2/ReviewRow.svelte';
 	import UploadPanel from '#lib/components/pages2/UploadPanel.svelte';
+	import ArchiveReview from '#lib/components/pages2/ArchiveReview.svelte';
 	import ShcPanel from '#lib/components/pages2/ShcPanel.svelte';
 	import ShcDocument from '#lib/components/pages2/ShcDocument.svelte';
 	import { shcCards, shcWaiting, shcWithheld } from '#lib/logic/shc';
 	import { cgmDoc, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocLines } from '#lib/logic/fit_import';
-	import { changeRows, storedValuesUnknown } from '#lib/logic/mcp_change';
+	import { changeRows, dailySeriesLabel, storedValuesUnknown } from '#lib/logic/mcp_change';
 	import { fieldKey, kindUi, optionKey, reviewFields } from '../health-log/kinds';
 	import { proposalTitle, type FamilyProposal } from '#lib/logic/gedcom';
 	import { focusOrder } from '#lib/logic/imaging';
@@ -58,7 +62,7 @@
 
 	const THRESHOLD = 0.95;
 	const transferFormats: Readonly<Record<string, string>> = {
-		pdf: 'PDF', image: 'PNG / JPEG', fhir_json: 'FHIR (JSON)', fhir_ndjson: 'FHIR (NDJSON)', ccda: 'C-CDA',
+		pdf: 'PDF', image: 'PNG / JPEG', fhir_json: 'FHIR (JSON)', fhir_ndjson: 'FHIR (NDJSON)', ccda: 'C-CDA', clinical_archive_jsonl: 'JSONL',
 	};
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
@@ -66,6 +70,10 @@
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
+	const documentProfile = $derived(app.me?.profiles.find((profile) => profile.id === doc.data?.profile_id));
+	const canReviewArchive = $derived(
+		documentProfile && ['owner', 'guardian', 'caregiver'].includes(documentProfile.role)
+	);
 	const transfer = new Loader<Awaited<ReturnType<typeof getImportReview>>>();
 	let inspectingTransfer = $state<string | null>(null);
 	function inspectTransfer(id: string) {
@@ -99,6 +107,8 @@
 	// The observations saved for the scan being entered; "Done" needs at least one.
 	let enteredIds = $state<string[]>([]);
 	let confirmDismiss = $state<string | null>(null);
+	// "Discard" on an Apple Health export held for its birth date waits for a second click: it retracts the export.
+	let confirmDiscard = $state<string | null>(null);
 	function enter(id: string | null) {
 		entering = id;
 		enteredIds = [];
@@ -239,7 +249,8 @@
 		const id = docId;
 		if (id) doc.run(() => getDocument(id), id);
 	}
-	const rows = $derived(items.filter((i) => i.kind === 'candidate_row' && i.document_id === docId));
+	// The queue can arrive before the document flags. Archive rows always need a versioned preview.
+	const rows = $derived(items.filter((i) => i.kind === 'candidate_row' && i.document_id === docId && !i.payload.archive_pdf));
 	const docProposals = $derived(items.filter((i) => isObsProposal(i) && i.document_id === docId).map((i) => ({ item: i, rows: proposalRows(i) ?? [] })));
 	// v0.2: "probably the same as document X" (dedup level 2) is a banner over that document's rows.
 	const near = $derived(nearDuplicateOf(items, docId));
@@ -460,6 +471,8 @@
 	function otherTitle(i: ReviewItem): string {
 		const p = i.payload as Record<string, unknown>;
 		const change = mcpChange(i);
+		if (change?.draft.record_kind === 'wearable_derived_import') return t('wd_import');
+		if (change?.draft.record_kind === 'wearable_derived_day') return t('wd_correct');
 		if (change?.draft.record_kind === 'inbox_import') return t('i2_transfer_title');
 		if (change) {
 			const kind = change.draft.record_kind;
@@ -492,8 +505,11 @@
 			return p.patient_name ? tf('i2_img_t', { what, who: String(p.patient_name) }) : what;
 		}
 		// A scan's chip already says what it is; the line names the file.
+		if (isFamilyKind(i.kind)) return familyTitle(i.kind, p, null, (k, v) => (v ? tf(k, v) : t(k)));
 		if (i.kind === 'family_proposal') return proposalTitle(p as FamilyProposal, i18n.lang, (k, v) => (v ? tf(k, v) : t(k)));
 		if (i.kind === 'pending_document' && i.document_id && docName(i.document_id)) return docName(i.document_id);
+		const hold = birthDateHold(i, i18n.lang);
+		if (hold) return t(hold.confirmable ? 'i2_bd_t' : 'i2_bd_far_t');
 		return t('i2_kind_' + i.kind);
 	}
 	function otherText(i: ReviewItem): string {
@@ -513,6 +529,16 @@
 	const imagingAcceptable = (i: ReviewItem) => ['identity_mismatch', 'second_patient', 'unsupported_charset'].includes(String((i.payload as Record<string, unknown>).reason));
 </script>
 
+{#snippet proposals()}
+	{#each docProposals as p (p.item.id)}
+		<div class="prop" data-row={p.item.id} tabindex="-1">
+			<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
+			<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
+			<AgentContext item={p.item} docName={docNameOf} />
+		</div>
+	{/each}
+{/snippet}
+
 <PageHeader title={t('nav_imp')} sub={t('i2_imp_sub')}>
 	{#snippet right()}
 		<button class="btn" onclick={() => (showShc = !showShc)} aria-expanded={showShc}>{t('shc_btn')}</button>
@@ -526,6 +552,7 @@
 		<UploadPanel
 			profile={prof.slug}
 			profileName={prof.display_name}
+			archiveAllowed={prof.archive_intake}
 			rowsOf={(id) => items.filter((i) => i.kind === 'candidate_row' && i.document_id === id).length}
 			failedOf={(id) => failedDocs.has(id)}
 			ondone={(ids) => {
@@ -657,6 +684,8 @@
 				</div>
 			{:else if doc.data && docId && doc.data.id === docId && exportDoc}
 				<GarminResult summary={exportDoc} />
+			{:else if doc.data?.flags?.clinical_archive}
+				<a class="btn sm" href={documentFileUrl(docId)}>{t('i2_open_doc')}</a>
 			{:else if doc.data && !doc.data.pages_info.length}
 				<div class="empty">{t('i2_no_pages')}</div>
 			{:else}
@@ -664,6 +693,16 @@
 			{/if}
 		</div>
 
+		{#if canReviewArchive && doc.data?.id === docId && doc.data.status === 'active' && (doc.data.flags?.clinical_archive || doc.data.flags?.archive_source)}
+			<div class="archive-panel">
+				{#key docId}
+					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
+				{/key}
+				{#if docProposals.length}
+					<div class="card" style="padding:0">{@render proposals()}</div>
+				{/if}
+			</div>
+		{:else}
 		<div class="card" style="padding:0;overflow:hidden;align-self:start">
 			<div class="rowshd">
 				<b style="white-space:nowrap">{t('i2_rows')}</b>
@@ -735,13 +774,7 @@
 			{:else}
 				{#if !docProposals.length}<div class="empty">{docFailed ? t('i2_doc_failed_rows') : cgm ? t('i2_doc_cgm_rows') : t('i2_doc_done')}</div>{/if}
 			{/each}
-			{#each docProposals as p (p.item.id)}
-				<div class="prop" data-row={p.item.id} tabindex="-1">
-					<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
-					<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
-					<AgentContext item={p.item} docName={docNameOf} />
-				</div>
-			{/each}
+			{@render proposals()}
 			<div style="padding:10px 12px;display:flex;flex-direction:column;gap:6px">
 				{#if agentCount}
 					<div class="muted" style="font-size:11.5px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> {t('i2_agent_note')}</div>
@@ -754,6 +787,7 @@
 				{/if}
 			</div>
 		</div>
+		{/if}
 	</div>
 {/if}
 
@@ -768,9 +802,10 @@
 					{@const prows = proposalRows(it)}
 					{@const change = mcpChange(it)}
 					{@const log = it.kind === 'fhir_unmapped' ? reviewFields(it.payload) : null}
-					{@const isTransfer = change?.draft.record_kind === 'inbox_import'}
-					{@const transferFormat = transferFormats[String(change?.draft.fields?.format ?? '')]}
+					{@const isTransfer = change?.draft.record_kind === 'inbox_import' || change?.draft.record_kind === 'wearable_derived_import'}
+					{@const transferFormat = isTransfer && change?.draft.record_kind === 'wearable_derived_import' ? t('wd_file') : transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
+					{@const hold = birthDateHold(it, i18n.lang)}
 					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change || it.id === itemParam ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
 						<td class="mtxt">
@@ -783,6 +818,8 @@
 								{#if it.kind === 'imaging_study' && imagingAcceptable(it)}<div class="dim" style="font-size:11.5px">{t('i2_img_accept_d')}</div>{/if}
 								{#if it.kind === 'fhir_unmapped_summary'}<div class="dim" style="font-size:11.5px">{t(unmappedKeys(unmappedSummary(it) ?? {}).note)}</div>{/if}
 								{#if it.kind === 'family_proposal'}<div class="dim" style="font-size:11.5px">{t('i2_fp_d')}</div>{/if}
+								{#if hold}<div style="font-size:11.5px">{tf(hold.confirmable ? 'i2_bd_d' : 'i2_bd_far_d', { export: hold.export, profile: hold.profile })}</div>{/if}
+								{#if isFamilyKind(it.kind)}<SharedRelative item={it} {busy} onact={(fn) => act(fn)} />{/if}
 								{#if syncGapMessage(it, i18n.lang)}<div style="font-size:11.5px">{syncGapMessage(it, i18n.lang)}</div>{/if}
 								{#if prows}
 									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
@@ -792,6 +829,7 @@
 										{#if transferFile.token_label}
 											<p style="overflow-wrap:anywhere">{tf('i2_transfer_sender', { name: plain(transferFile.token_label) })}</p>
 										{/if}
+										{#if transferFile.daily}<DailyPreview preview={transferFile.daily} />{/if}
 									{:else if inspectingTransfer === it.id && transfer.loading}
 										<p role="status">{t('i2_transfer_loading')}</p>
 									{:else if inspectingTransfer === it.id && transfer.error}
@@ -814,11 +852,15 @@
 										</div>
 									{/if}
 									{#if storedValuesUnknown(change)}<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_mc_stored_unknown')}</div>{/if}
+									{#if change.draft.record_kind === 'wearable_derived_day'}
+										<p>{changeValue(change.previous_fields.date)} · {t('wd_' + changeValue(change.previous_fields.metric))} · {t('wd_' + changeValue(change.previous_fields.statistic))} · {changeValue(change.previous_fields.unit)} · {t('wd_csv_row')} {changeValue(change.previous_fields.row)}</p>
+										{#if dailySeriesLabel(change)}<p class="dim" style="overflow-wrap:anywhere">{t('wd_imported_source')} · {dailySeriesLabel(change)}</p>{/if}
+									{/if}
 									<dl class="mcp-change-fields">
 										<!-- the fields the proposal names and the ones approval changes with them -->
 										{#each changeRows(change) as row (row.field)}
 											{#if !procedureTarget || change.draft.fields || (row.field !== 'text' && row.field !== 'performed')}
-												<dt>{logKind?.fields.some((f) => f.name === row.field) ? t(fieldKey(logKind.kind, row.field)) : kindWord('i2_mc_', row.field)}</dt>
+												<dt>{change.draft.record_kind === 'wearable_derived_day' ? t('wd_value') : logKind?.fields.some((f) => f.name === row.field) ? t(fieldKey(logKind.kind, row.field)) : kindWord('i2_mc_', row.field)}</dt>
 												<dd>
 													{#if row.hasBefore}
 														<span class="dim">{t('i2_mc_before')} · {reviewValue(change.draft.record_kind, row.field, row.before)}</span>
@@ -865,9 +907,15 @@
 							{:else if it.kind === 'source_gap'}
 								<a class="btn sm" href="/connections">{t('con_nav')}</a>
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
+							{:else if isFamilyKind(it.kind)}
+								<!-- the item's own controls sit with its fields -->
 							{:else if it.kind === 'family_proposal'}
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
+							{:else if hold}
+								<!-- an Apple Health export one day off the profile's birth date: kept and imported, or discarded; two or more days off: only discarded -->
+								{#if hold.confirmable}<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, birthDateConfirmEdits(it)))} disabled={busy}>{t('i2_bd_yes')}</button>{/if}
+								<button class="btn sm no" onclick={() => (confirmDiscard = it.id)} aria-expanded={confirmDiscard === it.id} disabled={busy}>{t('i2_bd_discard')}</button>
 							{:else if it.kind === 'imaging_study'}
 								<!-- a patient who is not the profile's, or one of several on the disc, can still be added; a UID that another record or patient holds cannot -->
 								{#if imagingAcceptable(it)}<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>{/if}
@@ -877,6 +925,13 @@
 							{/if}
 						</td>
 					</tr>
+					{#if confirmDiscard === it.id && hold && it.document_id}
+						{@const held = it.document_id}
+						<tr class="sub" data-row-of={it.id}><td colspan="4">
+							<!-- retracting the export closes its open items, this one with it -->
+							<ConfirmRow text={t('i2_bd_discard_d')} confirmLabel={t('i2_bd_discard')} {busy} onconfirm={() => act(async () => { await retractDocument(held, 'Apple Health export discarded: its birth date differs from the profile'); confirmDiscard = null; })} oncancel={() => (confirmDiscard = null)} />
+						</td></tr>
+					{/if}
 					{#if confirmDismiss === it.id}
 						<tr class="sub" data-row-of={it.id}><td colspan="4">
 							<ConfirmRow text={t('i2_scan_dismiss_d')} confirmLabel={t('i2_dismiss')} {busy} onconfirm={() => act(async () => { await dismissReview(it.id); enter(null); })} oncancel={() => (confirmDismiss = null)} />
@@ -1094,6 +1149,13 @@
 	}
 	a.lnkt {
 		color: inherit;
+	}
+	.archive-panel {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 12px;
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.prop {
 		padding: 8px 12px;

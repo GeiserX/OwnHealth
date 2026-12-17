@@ -112,7 +112,11 @@ async fn a_label_photo_is_a_document_with_no_job_and_no_review_item() -> R {
     assert_eq!(made["labels"], json!([]), "a new record has no label yet");
     let id = id_of(&made);
     let pid = a.family.profile("alex");
-    let jobs_before = count(&a, "select count(*) from job where $1::uuid is not null", pid).await?;
+    let hold_kind = ownhealth_core::blobs::HOLD_JOB;
+    let jobs_before: i64 = sqlx::query_scalar("select count(*) from job where kind <> $1")
+        .bind(hold_kind)
+        .fetch_one(&a.db.pool)
+        .await?;
     let reviews_before = count(&a, "select count(*) from review_item where profile_id = $1", pid).await?;
 
     let uri = format!("/profiles/alex/records/medication/{id}/label");
@@ -121,8 +125,8 @@ async fn a_label_photo_is_a_document_with_no_job_and_no_review_item() -> R {
     let doc = Uuid::parse_str(out["document_id"].as_str().unwrap_or_default())?;
     assert_eq!(out["medication_id"], json!(id));
 
-    let (doc_type, mime, owner): (Option<String>, String, Option<Uuid>) =
-        sqlx::query_as("select doc_type, mime, profile_id from document where id = $1")
+    let (doc_type, mime, owner, sha): (Option<String>, String, Option<Uuid>, String) =
+        sqlx::query_as("select doc_type, mime, profile_id, encode(blob_sha256, 'hex') from document where id = $1")
             .bind(doc)
             .fetch_one(&a.db.pool)
             .await?;
@@ -130,10 +134,23 @@ async fn a_label_photo_is_a_document_with_no_job_and_no_review_item() -> R {
         (doc_type.as_deref(), mime.as_str(), owner),
         (Some("other"), "image/png", Some(pid))
     );
+    let jobs_after: i64 = sqlx::query_scalar("select count(*) from job where kind <> $1")
+        .bind(hold_kind)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert_eq!(jobs_after, jobs_before, "no extraction job");
+    let hold_row: (String, Option<Value>) = sqlx::query_as(
+        "select state, result from job where kind = $1 and payload->>'profile_id' = $2 and payload->>'blob_sha256' = $3",
+    )
+    .bind(hold_kind)
+    .bind(pid.to_string())
+    .bind(&sha)
+    .fetch_one(&a.db.pool)
+    .await?;
     assert_eq!(
-        count(&a, "select count(*) from job where $1::uuid is not null", pid).await?,
-        jobs_before,
-        "no extraction job"
+        hold_row,
+        ("done".to_string(), Some(json!({"released": true}))),
+        "label upload hold should be released in the filing transaction"
     );
     assert_eq!(
         count(&a, "select count(*) from review_item where profile_id = $1", pid).await?,

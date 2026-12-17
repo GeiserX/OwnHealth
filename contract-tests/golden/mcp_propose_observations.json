@@ -29,6 +29,11 @@
           "text": "string",
           "trust": "=untrusted_text"
         },
+        "read_as": {
+          "origin": "=agent_note",
+          "text": "string",
+          "trust": "=untrusted_text"
+        },
         "unit": {
           "origin": "=agent_note",
           "text": "string",
@@ -47,7 +52,12 @@
         }
       }
     },
-    "status": "=queued_for_review"
+    "status": "=queued_for_review",
+    "summary": {
+      "grounded": "int",
+      "rows": "int",
+      "with_failed_checks": "int"
+    }
   },
   "db_versions": {},
   "evidence": {

@@ -26,13 +26,13 @@ use std::io::Cursor;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
+use ownhealth_core::Result;
 use ownhealth_core::access::Profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jose::{self, JoseError};
 use ownhealth_core::net::{self, Egress, NetError};
-use ownhealth_core::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -1070,6 +1070,8 @@ pub async fn store(
         bytes, filename, input, ..
     } = *received;
     let held: Vec<Value> = cards.iter().map(|c| json!({"jws": c.jws_sha})).collect();
+    // a card may add shared family history, whose head every shared writer locks first
+    ownhealth_core::family::shared::lock_history(&mut *conn, profile.household_id).await?;
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
     // one store per profile at a time, so two forms of one card sent together share a document
     sqlx::query("select pg_advisory_xact_lock(hashtext($1))")
@@ -1107,9 +1109,10 @@ pub async fn store(
                 (Form::Text, _) | (_, None) => named,
                 (_, Some(given)) => given.to_string(),
             };
-            let sha = blobs
-                .put_bytes(BlobOwner::Profile(profile.id), bytes)
-                .map_err(|e| Error::Other(e.into()))?;
+            // lands under this transaction's write claim, held until the document row commits
+            let (sha, _) =
+                ownhealth_core::arrive::store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile.id), bytes.to_vec())
+                    .await?;
             let doc = create_document(
                 &mut *conn,
                 &NewDocument {
@@ -1146,15 +1149,41 @@ pub async fn store(
         }
     };
 
+    // Every card is read and classified before any of them imports: the cards share one document,
+    // so a relative on the first card is compared with the sensitivity of the whole document, a
+    // sensitive entry or a labelled Bundle on a later card included, never with the cards read
+    // before it (#305 review round 4).
+    let files = cards
+        .iter()
+        .map(|card| fhir::read(&serde_json::to_vec(&card.bundle)?, false))
+        .collect::<Result<Vec<_>>>()?;
+    let sensitive: i64 = files.iter().map(|f| fhir::file_sensitive(f, profile.id)).sum();
+    if sensitive > 0 {
+        sqlx::query(
+            "update document set flags = flags || jsonb_build_object('sensitive', \
+             greatest($1::bigint, coalesce((flags->>'sensitive')::bigint, 0))) where id = $2",
+        )
+        .bind(sensitive)
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     let mut summary = ImportSummary::new(document_id.to_string());
     let mut identity: Option<String> = None;
-    for card in &cards {
-        let bundle = serde_json::to_vec(&card.bundle)?;
-        let file = fhir::read(&bundle, false)?;
+    for (card, file) in cards.iter().zip(&files) {
         let key = format!("shc-{}", &card.jws_sha[..16]);
         let label = format!("SMART Health Card · {}", card.host);
-        let (one, who) =
-            fhir::import_read_with_signer(conn, &file, profile, document_id, &key, &label, Some(&card.iss)).await?;
+        // each card's relatives live under its own verified signer, never the document's flags
+        let (one, who) = fhir::import_read_ns(
+            &mut *conn,
+            file,
+            profile,
+            document_id,
+            &key,
+            &label,
+            fhir::FamilyNs::Signer(card.iss.clone()),
+        )
+        .await?;
         summary.accepted += one.accepted;
         summary.queued += one.queued;
         summary.skipped += one.skipped;

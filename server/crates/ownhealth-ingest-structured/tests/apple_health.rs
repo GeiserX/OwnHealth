@@ -958,6 +958,147 @@ async fn a_fresh_apple_health_job_returns_the_saved_import_without_staging() -> 
     Ok(())
 }
 
+/// The open `document_identity` items of a document: (id, reasons, payload).
+async fn identity_items(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<(Uuid, Vec<String>, Value)>> {
+    Ok(sqlx::query_as(
+        "select id, reasons, payload from review_item where document_id = $1 and kind = 'document_identity' \
+         and status = 'open' order by created_at",
+    )
+    .bind(doc)
+    .fetch_all(conn)
+    .await?)
+}
+
+#[tokio::test]
+async fn an_export_one_day_off_waits_for_its_owner_and_imports_once_confirmed() -> R {
+    use ownhealth_ingest_structured::apple_health::{
+        BIRTH_DATE_CHANGED, BIRTH_DATE_REASON, BirthDates, confirm_birth_date,
+    };
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    // the phone stored the birth date one day early
+    let s = ExportSpec {
+        birth_date: alex_dob() - Duration::days(1),
+        ..spec(3)
+    };
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &zip_of(&s), "export.zip", ZIP).await?;
+    let held = import_apple_health(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((held.accepted, held.queued), (0, 1));
+    assert_eq!(held.reasons.get(BIRTH_DATE_REASON), Some(&1));
+    let samples = "select count(*) from wearable_sample where profile_id = $1";
+    assert_eq!(count(&mut tx, samples, p).await?, 0);
+    let items = identity_items(&mut tx, doc).await?;
+    assert_eq!(items.len(), 1);
+    let (item_id, reasons, payload) = &items[0];
+    assert_eq!(reasons, &vec![BIRTH_DATE_REASON.to_string()]);
+    assert_eq!(payload["export_birth_date"], "1979-05-13");
+    assert_eq!(payload["profile_birth_date"], "1979-05-14");
+    assert_eq!(payload["suggested_profile_id"], json!(p.to_string()));
+    // the document is kept, not imported: a second run files no second item
+    let status: String = sqlx::query_scalar("select status from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(status, "active");
+    import_apple_health(&mut tx, &env.blobs, doc).await?;
+    assert_eq!(identity_items(&mut tx, doc).await?.len(), 1);
+
+    // the owner confirms: the same stored export is queued again, and then imports
+    let item = ownhealth_core::review::get_item(&mut tx, *item_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no item"))?;
+    // a reviewer who was shown another profile date confirms nothing
+    let stale = BirthDates {
+        export: alex_dob() - Duration::days(1),
+        profile: alex_dob() + Duration::days(1),
+    };
+    let refused = confirm_birth_date(&mut tx, &item, fam.user("alex"), stale).await;
+    assert!(
+        matches!(&refused, Err(ownhealth_core::Error::Review(m)) if m == BIRTH_DATE_CHANGED),
+        "{refused:?}"
+    );
+    let shown = BirthDates {
+        export: alex_dob() - Duration::days(1),
+        profile: alex_dob(),
+    };
+    let confirmed = confirm_birth_date(&mut tx, &item, fam.user("alex"), shown).await?;
+    assert_eq!(confirmed.recorded, Some(shown));
+    let job = confirmed.job;
+    assert!(job.is_some());
+    let payload: Value = sqlx::query_scalar("select payload from job where id = $1")
+        .bind(job)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(payload["document_id"], json!(doc.to_string()));
+    let done = import_apple_health(&mut tx, &env.blobs, doc).await?;
+    assert!(done.accepted > 0, "{done:?}");
+    assert_eq!(count(&mut tx, samples, p).await?, done.accepted);
+    let identity: Option<String> = sqlx::query_scalar("select identity_match from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(identity.as_deref(), Some("matched"));
+    // the profile's birth date never changes
+    let born: Option<NaiveDate> = sqlx::query_scalar("select birth_date from profile where id = $1")
+        .bind(p)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(born, Some(alex_dob()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_export_two_days_off_is_still_refused() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    for days in [2, -2] {
+        let s = ExportSpec {
+            birth_date: alex_dob() + Duration::days(days),
+            ..spec(2)
+        };
+        let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &zip_of(&s), "export.zip", ZIP).await?;
+        let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+        match import_apple_health(&mut sp, &env.blobs, doc).await {
+            Err(Error::Upload(m)) => assert!(m.contains("birth date does not match"), "{m}"),
+            other => panic!("expected the birth date refusal, got {other:?}"),
+        }
+        sp.rollback().await?;
+        assert!(identity_items(&mut tx, doc).await?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_export_without_a_birth_date_imports_as_before() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let records = rec(
+        "HKQuantityTypeIdentifierStepCount",
+        "2026-11-06 10:00:00 +0100",
+        "2026-11-06 10:05:00 +0100",
+        "420",
+        "count",
+        "iPhone",
+    );
+    let xml =
+        handmade_xml(&records, "1979-05-14").replace(" HKCharacteristicTypeIdentifierDateOfBirth=\"1979-05-14\"", "");
+    let zip = unflagged_zip(&[("apple_health_export/export.xml", &xml)])?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &zip, "nodob.zip", ZIP).await?;
+    let summary = import_apple_health(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0));
+    assert!(identity_items(&mut tx, doc).await?.is_empty());
+    let identity: Option<String> = sqlx::query_scalar("select identity_match from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(identity.as_deref(), Some("missing"));
+    Ok(())
+}
+
 /// Whether another transaction holds any lock on document `id` (a `FOR UPDATE NOWAIT` read fails at
 /// once then).
 async fn export_row_locked(pool: &sqlx::PgPool, id: Uuid) -> anyhow::Result<bool> {
@@ -1091,7 +1232,7 @@ async fn apple_health_import_and_an_upload_of_its_files_meet_at_the_profile() ->
             .execute(&mut *tx)
             .await?;
         let files: Vec<&str> = files.iter().map(String::as_str).collect();
-        ownhealth_core::review_locks::lock_upload_profiles(&mut tx, alex, &files).await?;
+        let _ = ownhealth_core::review_locks::lock_upload_profiles(&mut tx, alex, &files).await?;
         tx.commit().await?;
         Ok::<_, anyhow::Error>(())
     });

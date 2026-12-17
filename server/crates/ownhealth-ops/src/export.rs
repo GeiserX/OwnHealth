@@ -46,8 +46,11 @@ pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
 /// break-glass contacts, requests and the owner's notices (v1.0: access control), and tables that only
 /// repeat the profile. MCP receipts and staged import transfers are tied to an access token.
 /// Staged bytes enter the profile record only through document intake. The profile archive
-/// includes cycle records in every lifecycle state.
-const SKIP_RAW: [&str; 16] = [
+/// includes cycle records in every lifecycle state. The shared-relative routing state (which stay of a
+/// file fed which household ancestor, and which ancestor a stream means) is household bookkeeping:
+/// it names other people and files that moved to other profiles, and nothing reads it back; the
+/// profile's relatives leave through the family files below (#305).
+const SKIP_RAW: [&str; 21] = [
     "imaging_import",
     "profile",
     "break_glass_contact",
@@ -64,6 +67,11 @@ const SKIP_RAW: [&str; 16] = [
     "shl",
     "source",
     "source_item",
+    "family_document_placement",
+    "family_publication",
+    "family_source_binding",
+    "wearable_derivation",
+    "wearable_derived_day",
 ];
 /// These name the person `patient`, not `subject`.
 const PATIENT_FIELD: [&str; 3] = ["AllergyIntolerance", "FamilyMemberHistory", "Immunization"];
@@ -343,6 +351,19 @@ pub async fn export_profile<W: Write + Seek>(
     out: W,
     fmt: &str,
 ) -> Result<Value> {
+    export_profile_with_wearables(conn, blobs, profile_id, out, fmt, (true, true)).await
+}
+
+/// Export derived records from the same profile snapshot, with the caller's wearable scopes.
+/// The administrative export uses both scopes.
+pub async fn export_profile_with_wearables<W: Write + Seek>(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    profile_id: Uuid,
+    out: W,
+    fmt: &str,
+    wearables_access: (bool, bool),
+) -> Result<Value> {
     if fmt != "zip" {
         return Err(Error::Invalid(format!("unknown export format {fmt}")));
     }
@@ -385,6 +406,7 @@ pub async fn export_profile<W: Write + Seek>(
     let patient_ref = json!({"reference": format!("Patient/{pid}")});
     let (fhir_tables, raw_tables) = tables(conn).await?;
     let mut cites: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_fact = HashMap::new();
     let mut counts = Map::new();
     type FhirRow = (
         String,
@@ -415,22 +437,19 @@ pub async fn export_profile<W: Write + Seek>(
         } else if table == family::TABLE {
             // An edited review item generates a fresh snapshot while keeping the import provenance.
             // Compare against the received FHIR to preserve untouched imports, including those accepted in review.
-            "select m.id::text, m.fhir, m.status, case when r.previous_id is not null then rs.id else coalesce(rs.id, m.src_id) end,
+            "select m.id::text, m.fhir, m.status, m.src_id,
              case when s.kind <> 'fhir_import' or ( \
                m.accepted_by = 'person' and exists ( \
                  select 1 from review_item ri where ri.document_id = s.document_id and ri.profile_id = m.profile_id \
                  and ri.kind = 'fhir_unmapped' and ri.payload->>'projection' = 'family_member' \
                  and m.id = any(ri.result_ids) and ri.payload #> '{member,fhir}' is distinct from m.fhir \
                ) \
-             ) then m.conditions end, m.ancestor_id,
-             case when a.id is not null then r.facts || jsonb_build_object('profile_id', m.profile_id,
-                'relationship', m.relationship, 'deceased', true) end,
+             ) then m.conditions end, m.ancestor_id, null::jsonb,
              jsonb_build_object('sensitivity', m.sensitivity)
              from family_member m join src s on s.id = m.src_id
              left join family_ancestor a on a.id = m.ancestor_id and a.household_id = (select household_id from profile where id = $1)
-             left join family_ancestor_revision r on r.id = a.revision_id
-             left join src rs on rs.id = r.src_id and rs.profile_id = m.profile_id
-             where m.profile_id = $1 and (m.ancestor_id is null or (a.id is not null and m.status = 'current')) order by m.id"
+             where m.profile_id = $1 and (m.ancestor_id is null or (a.id is not null and m.status = 'current'
+               and exists (select 1 from family_link_visible v where v.member_id = m.id))) order by m.id"
                 .to_string()
         } else {
             let cols = columns(conn, table).await?;
@@ -458,19 +477,41 @@ pub async fn export_profile<W: Write + Seek>(
                 quote(table)
             )
         };
+        // A shared relative's facts and citation come from its resolved inputs.
+        let shared: HashMap<String, (Value, Option<String>)> = if table == family::TABLE {
+            family::gate::whole_profile(&mut *conn, profile_id)
+                .await?
+                .into_iter()
+                .filter(|m| m.ancestor_id.is_some())
+                .map(|m| {
+                    let facts = family::shared_member_in(&m);
+                    let mut fhir = family::fhir(&facts)?;
+                    // a relative sensitive only through its files has no category label to carry:
+                    // the generic restriction keeps it closed after a restore (#305 review round 4)
+                    if m.is_sensitive() && m.sensitivity.is_empty() {
+                        family::mark_restricted(&mut fhir);
+                    }
+                    Ok((m.id.to_string(), (fhir, m.citation().map(str::to_string))))
+                })
+                .collect::<Result<_>>()?
+        } else {
+            HashMap::new()
+        };
         let mut rows = sqlx::query_as::<_, FhirRow>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
-        while let Some((id, fhir, status, src_id, family_conditions, ancestor, shared_facts, row_columns)) =
+        while let Some((id, fhir, status, src_id, family_conditions, ancestor, _, row_columns)) =
             rows.try_next().await?
         {
-            let fhir = match shared_facts {
-                Some(value) => Some(family::fhir(&serde_json::from_value(value)?)?),
+            let (fhir, src_id) = match ancestor.and(shared.get(&id)) {
+                Some((value, citation)) => (Some(value.clone()), citation.clone()),
+                None if ancestor.is_some() => continue,
                 None => match (log_kind, fhir) {
-                    (Some(spec), Some(Value::Object(row))) => {
-                        Some(health_log::fhir_resource(spec, &health_log::stored_fields(spec, row)))
-                    }
-                    (_, fhir) => fhir,
+                    (Some(spec), Some(Value::Object(row))) => (
+                        Some(health_log::fhir_resource(spec, &health_log::stored_fields(spec, row))),
+                        src_id,
+                    ),
+                    (_, fhir) => (fhir, src_id),
                 },
             };
             let mut res = match fhir {
@@ -528,9 +569,17 @@ pub async fn export_profile<W: Write + Seek>(
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                cites.entry(s).or_default().push(format!("{rtype}/{rid}"));
+                let reference = format!("{rtype}/{rid}");
+                by_fact.insert((table.clone(), id.clone()), reference.clone());
+                cites.entry(s).or_default().push(reference);
             }
             res.insert("meta".into(), Value::Object(meta));
+            // a relative is the exported profile's: it names the Patient above, never the Patient
+            // of the file it came from, which the export does not carry (#305 review round 3,
+            // finding 3)
+            if table == family::TABLE {
+                res.insert("patient".into(), patient_ref.clone());
+            }
             if !res.contains_key("subject") && !res.contains_key("patient") {
                 let field = if PATIENT_FIELD.contains(&rtype.as_str()) {
                     "patient"
@@ -558,11 +607,17 @@ pub async fn export_profile<W: Write + Seek>(
         Option<DateTime<Utc>>,
         DateTime<Utc>,
     );
-    let docs: Vec<DocRow> = sqlx::query_as(
-        "select id, blob_sha256, filename, mime, size_bytes, doc_type, status, collected_at, created_at \
-         from document where profile_id = $1 order by created_at, id",
-    )
+    let sensitive = ownhealth_core::documents::sensitive_document_sql("d.id");
+    let docs: Vec<DocRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "select id, blob_sha256, filename, mime, size_bytes, doc_type, status, collected_at, created_at
+         from document d where profile_id = $1 and not exists (
+             select 1 from wearable_derivation w where w.document_id = d.id and
+             (not $2 or (not $3 and (w.sensitive or {sensitive}))))
+         order by created_at, id"
+    )))
     .bind(profile_id)
+    .bind(wearables_access.0)
+    .bind(wearables_access.1)
     .fetch_all(&mut *conn)
     .await?;
     for (id, sha, filename, mime, size, doc_type, status, collected, created) in &docs {
@@ -583,8 +638,8 @@ pub async fn export_profile<W: Write + Seek>(
         }
     }
     let shared_docs = sqlx::query(
-        "select d.*, m.id as member_id from family_ancestor_document d
-         join family_member m on m.ancestor_id = d.ancestor_id and m.status = 'current'
+        "select d.*, m.member_id from family_ancestor_document d
+         join family_link_visible m on m.ancestor_id = d.ancestor_id
          join family_ancestor a on a.id = m.ancestor_id
          join profile p on p.id = m.profile_id and p.household_id = a.household_id
          where m.profile_id = $1 and d.revoked_at is null order by d.created_at, d.id",
@@ -631,6 +686,46 @@ pub async fn export_profile<W: Write + Seek>(
         exported_evidence.insert(row.try_get("id")?);
     }
 
+    // A daily CSV's citations go only with its document: active, and readable with the caller's
+    // wearable scopes. The same rule filters the raw `src` rows below.
+    let allowed_daily_docs: Vec<Uuid> = docs.iter().filter(|doc| doc.6 == "active").map(|doc| doc.0).collect();
+    let hidden_daily_src = |import_ref: Option<&str>, document: Option<Uuid>| {
+        import_ref.is_some_and(|reference| reference.starts_with("csv:line:"))
+            && !document.is_some_and(|id| allowed_daily_docs.contains(&id))
+    };
+
+    // The protected export includes the native link and the matching FHIR Provenance target.
+    let links: Vec<(String, String, String)> = sqlx::query_as(
+        "select c.src_id, c.record_kind, c.record_id::text from corroborated_fact c
+         join src s on s.id = c.src_id where c.profile_id = $1 and s.profile_id = $1 order by c.src_id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (src, kind, id) in links {
+        if let Some(target) = by_fact.get(&(kind, id)) {
+            cites.entry(src).or_default().push(target.clone());
+        }
+    }
+    let observation_links: Vec<Value> = sqlx::query_scalar(
+        "select to_jsonb(l) from observation_link l join observation o on o.id = l.observation_id
+         join src s on s.id = l.src_id left join document d on d.id = l.document_id
+         where o.profile_id = $1 and s.profile_id = $1 and (l.document_id is null or d.profile_id = $1)
+         order by l.observation_id, l.src_id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !observation_links.is_empty() {
+        bump(
+            &mut counts,
+            "ownhealth/observation_link",
+            observation_links.len() as u64,
+        );
+        for link in observation_links {
+            w.line("ownhealth/observation_link.ndjson", &link)?;
+        }
+    }
     // provenance: one per src id of the profile
     w.touch("fhir/Provenance.ndjson");
     {
@@ -648,6 +743,9 @@ pub async fn export_profile<W: Write + Seek>(
             let page_no: Option<i32> = s.try_get("page_no")?;
             let bbox: Option<Vec<f32>> = s.try_get("bbox")?;
             let import_ref: Option<String> = s.try_get("import_ref")?;
+            if hidden_daily_src(import_ref.as_deref(), document_id) {
+                continue;
+            }
             let created_at: DateTime<Utc> = s.try_get("created_at")?;
             let targets: Vec<Value> = match cites.get(&id) {
                 Some(refs) if !refs.is_empty() => refs.iter().map(|r| json!({"reference": r})).collect(),
@@ -702,10 +800,13 @@ pub async fn export_profile<W: Write + Seek>(
         }
     }
 
+    let daily_sources = export_daily(conn, &mut w, &mut counts, pid, &patient_ref, &allowed_daily_docs).await?;
     // everything else, as stored
     for table in &raw_tables {
         let path = format!("ownhealth/{table}.ndjson");
-        w.touch(&path);
+        if table != "archive_record_source" {
+            w.touch(&path);
+        }
         // `t.*`, not `t`: in a table with a column named t (wearable_sample, wearable_rollup,
         // vendor_score), `to_jsonb(t)` reads that column and each line would be a bare timestamp
         let row = health_log::kind_for_table(table).map_or_else(|| "to_jsonb(t.*)".into(), |spec| spec.row_sql("t"));
@@ -715,6 +816,45 @@ pub async fn export_profile<W: Write + Seek>(
             .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(mut row) = rows.try_next().await? {
+            if table == "document"
+                && !row["id"]
+                    .as_str()
+                    .and_then(|id| id.parse().ok())
+                    .is_some_and(|id| exported_docs.contains(&id))
+            {
+                continue;
+            }
+            if table == "review_item"
+                && row.pointer("/payload/draft/record_kind").and_then(Value::as_str)
+                    == Some(ownhealth_core::derived_wearables::KIND)
+                && (!wearables_access.0 || (row["payload"]["sensitive"] == true && !wearables_access.1))
+            {
+                continue;
+            }
+            if table == "wearable_source"
+                && row["provider"] == "derived_csv"
+                && !row["id"].as_i64().is_some_and(|id| daily_sources.contains(&id))
+            {
+                continue;
+            }
+            if table == "src"
+                && hidden_daily_src(
+                    row["import_ref"].as_str(),
+                    row["document_id"].as_str().and_then(|id| id.parse().ok()),
+                )
+            {
+                continue;
+            }
+            if table == "review_item"
+                && row.pointer("/payload/draft/record_kind").and_then(Value::as_str)
+                    == Some(ownhealth_core::derived_wearables::DAY_KIND)
+                && !row["document_id"]
+                    .as_str()
+                    .and_then(|id| id.parse().ok())
+                    .is_some_and(|id| allowed_daily_docs.contains(&id))
+            {
+                continue;
+            }
             if table == "review_item"
                 && let Some(obj) = row.as_object()
             {
@@ -760,7 +900,9 @@ pub async fn export_profile<W: Write + Seek>(
             w.line(&path, &row)?;
             n += 1;
         }
-        counts.insert(format!("ownhealth/{table}"), json!(n));
+        if n > 0 || table != "archive_record_source" {
+            counts.insert(format!("ownhealth/{table}"), json!(n));
+        }
     }
     // Linked rows without their own profile_id are reached through their parent record.
     for (table, query) in [
@@ -841,6 +983,117 @@ pub async fn export_profile<W: Write + Seek>(
     });
     blocking(|| w.finish(&manifest))?;
     Ok(manifest)
+}
+
+async fn export_daily<W: Write + Seek>(
+    conn: &mut PgConnection,
+    w: &mut Writer<W>,
+    counts: &mut Map<String, Value>,
+    profile: Uuid,
+    patient_ref: &Value,
+    documents: &[Uuid],
+) -> Result<HashSet<i64>> {
+    let mut sources = HashSet::new();
+    let methods: Vec<Value> = sqlx::query_scalar(
+        "select to_jsonb(d.*) || jsonb_build_object('source', s.external_id)
+         from wearable_derivation d join wearable_source s on s.id = d.source_id
+         where d.profile_id = $1 and d.document_id = any($2) order by d.id",
+    )
+    .bind(profile)
+    .bind(documents)
+    .fetch_all(&mut *conn)
+    .await?;
+    if methods.is_empty() {
+        return Ok(sources);
+    }
+    for method in methods {
+        w.line("ownhealth/wearable_derivation.ndjson", &method)?;
+        bump(counts, "ownhealth/wearable_derivation", 1);
+        let source = method["source_id"].as_i64().unwrap_or_default();
+        let device = format!("wearable-source-{source}");
+        if sources.insert(source) {
+            w.line(
+                "fhir/Device.ndjson",
+                &json!({
+                    "resourceType": "Device", "id": device, "identifier": [{"value": method["source"]}]
+                }),
+            )?;
+            bump(counts, "Device", 1);
+        }
+        let id: Uuid = serde_json::from_value(method["id"].clone())?;
+        let document = format!(
+            "DocumentReference/{}",
+            method["document_id"].as_str().unwrap_or_default()
+        );
+        let mut rows = sqlx::query_scalar::<_, Value>(
+            "select to_jsonb(d.*) from wearable_derived_day d where derivation_id = $1
+             order by local_date, metric, statistic, recorded_at, id",
+        )
+        .bind(id)
+        .fetch(&mut *conn);
+        while let Some(row) = rows.try_next().await? {
+            w.line("ownhealth/wearable_derived_day.ndjson", &row)?;
+            bump(counts, "ownhealth/wearable_derived_day", 1);
+            if row["status"] != "current" {
+                continue;
+            }
+            write_daily_fhir(w, counts, patient_ref, &method, &row, &device, &document)?;
+        }
+    }
+    Ok(sources)
+}
+
+fn write_daily_fhir<W: Write + Seek>(
+    w: &mut Writer<W>,
+    counts: &mut Map<String, Value>,
+    patient_ref: &Value,
+    method: &Value,
+    row: &Value,
+    device: &str,
+    document: &str,
+) -> Result<()> {
+    let id = row["id"].as_str().unwrap_or_default();
+    let unit = row["unit"].as_str().unwrap_or_default();
+    let code = match unit {
+        "bpm" => "/min",
+        "count" => "{steps}",
+        _ => unit,
+    };
+    let mut obs = json!({
+        "resourceType": "Observation", "id": id, "status": if row["quality"] == "corrected" { "corrected" } else { "final" },
+        "code": {"text": row["metric"]}, "subject": patient_ref, "device": {"reference": format!("Device/{device}")},
+        "effectivePeriod": {"start": row["starts_at"], "end": row["ends_at"]},
+        "method": {"text": format!("{} ({}) / {}",
+            method["method_key"].as_str().unwrap_or_default(),
+            method["method_version"].as_str().unwrap_or_default(),
+            row["statistic"].as_str().unwrap_or_default()
+        )},
+        "derivedFrom": [{"reference": document, "display": format!("CSV line {}", row["source_row"])}],
+    });
+    if row["value_numeric"].is_null() {
+        obs["dataAbsentReason"] = json!({"coding": [{
+            "system": "http://terminology.hl7.org/CodeSystem/data-absent-reason", "code": "unknown"
+        }]});
+    } else {
+        obs["valueQuantity"] = json!({
+            "value": row["value_numeric"], "unit": unit, "system": "http://unitsofmeasure.org", "code": code
+        });
+    }
+    if method["sensitive"] == true {
+        obs["meta"] =
+            json!({"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-Confidentiality", "code": "R"}]});
+    }
+    w.line("fhir/Observation.ndjson", &obs)?;
+    bump(counts, "Observation", 1);
+    w.line("fhir/Provenance.ndjson", &json!({
+        "resourceType": "Provenance", "id": id,
+        "target": [{"reference": format!("Observation/{id}")}], "recorded": row["recorded_at"],
+        "activity": {"text": if row["quality"] == "corrected" { "CSV value corrected in review" } else { "Daily CSV import" }},
+        "agent": [{"who": {"display": "OwnHealth"}}],
+        "entity": [{"role": "source", "what": {"reference": document, "display": format!("CSV line {}", row["source_row"])}}]
+    }))?;
+    bump(counts, "Provenance", 1);
+    Ok(())
 }
 
 #[cfg(test)]

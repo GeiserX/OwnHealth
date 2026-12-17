@@ -2362,6 +2362,10 @@ async fn a_legacy_link_import_keeps_its_open_items_when_the_same_bytes_are_pulle
             "the pull opened a second item for what the link holds: {pulled:?}"
         );
     }
+    // each import is its own transaction, as its job is: a pull locks the profile, and an upload's
+    // import takes the history head before the profile (the debug build checks that order)
+    tx.commit().await?;
+    let mut tx = env.tx().await?;
     let mut elsewhere = issued.clone();
     elsewhere["id"] = json!("synthetic-link-elsewhere");
     let (_, repeat) = import_file(&mut tx, &env, &fam, &elsewhere, "elsewhere.json").await?;
@@ -2376,14 +2380,22 @@ async fn a_legacy_link_import_keeps_its_open_items_when_the_same_bytes_are_pulle
 /// Shared relatives, their revisions and the shared links still current, household-wide.
 async fn shared_state(conn: &mut PgConnection) -> anyhow::Result<(i64, i64, i64)> {
     Ok(sqlx::query_as(
-        "select (select count(*) from family_ancestor), (select count(*) from family_ancestor_revision),
+        "select (select count(*) from family_ancestor),
+                (select count(distinct change_set) from family_authored_change),
                 (select count(*) from family_member where ancestor_id is not null and status = 'current')",
     )
     .fetch_one(conn)
     .await?)
 }
 
-/// `relatives` with `died` as the death date, from one issuer, as the file `id`.
+/// [`shared_card_relative`] without its shared tag.
+fn untagged_card_relative(died: &str) -> Value {
+    let mut relative = shared_card_relative(died);
+    relative.as_object_mut().expect("the relative").shift_remove("meta");
+    relative
+}
+
+/// Two untagged relatives with `died` as the death date, from one issuer, as the file `id`.
 async fn relatives_file(
     conn: &mut PgConnection,
     fam: &ownhealth_core::demo::Family,
@@ -2394,17 +2406,19 @@ async fn relatives_file(
         conn,
         fam,
         "urn:synthetic-relatives-issuer",
-        &[&shared_card_relative(died), &legacy_relative(died)],
+        &[&untagged_card_relative(died), &legacy_relative(died)],
     )
     .await?;
     bundle["id"] = json!(id);
     Ok(bundle)
 }
 
-/// Alex already has a grandfather a person shared. FHIR files about a grandfather, one copy tagged
-/// as shared and one not, are the profile's own relatives through every step v1.0.4 knows: the first
-/// import, a replay, a changed copy approved with and without edits, and retraction before and after
-/// approval. None of them writes a shared relative or revision, or withdraws the manual link.
+/// Alex already has a grandfather a person shared. A file whose grandfather carries a shared tag
+/// that names no ancestor of the household adds its own shared relative (#305) and leaves the
+/// person's link alone. FHIR files about a grandfather with no shared tag are the profile's own
+/// relatives through every step v1.0.4 knows: the first import, a replay, a changed copy approved
+/// with and without edits, and retraction before and after approval. None of them writes a shared
+/// relative or an authored change, or withdraws the manual link.
 #[tokio::test]
 async fn fhir_files_keep_their_relatives_local_and_never_touch_a_manual_shared_relative() -> R {
     use ownhealth_core::family::{self, ancestors};
@@ -2424,8 +2438,27 @@ async fn fhir_files_keep_their_relatives_local_and_never_touch_a_manual_shared_r
         ..SrcIn::manual(Some(actor))
     });
     let link = ancestors::create(&mut tx, &grandfather, &manual, "person", Some(actor)).await?;
+    assert_eq!(shared_state(&mut tx).await?, (1, 1, 1));
+    let manual_ancestor = family::get(&mut tx, link.id).await?.and_then(|m| m.ancestor_id);
+    let mut tagged = issued_bundle(
+        &mut tx,
+        &fam,
+        "urn:synthetic-relatives-issuer",
+        &[&shared_card_relative("1951")],
+    )
+    .await?;
+    tagged["id"] = json!("synthetic-tagged-relatives");
+    let (_, summary) = import_file(&mut tx, &env, &fam, &tagged, "tagged.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let own: Vec<Uuid> = family::list(&mut tx, alex, true)
+        .await?
+        .into_iter()
+        .filter_map(|row| row.ancestor_id)
+        .filter(|a| Some(*a) != manual_ancestor)
+        .collect();
+    assert_eq!(own.len(), 1, "the tagged file adds its own shared relative");
     let shared = shared_state(&mut tx).await?;
-    assert_eq!(shared, (1, 1, 1));
+    assert_eq!(shared, (2, 1, 2), "no authored change; the person's link stays");
     let local = async |tx: &mut PgConnection| -> anyhow::Result<Vec<Uuid>> {
         let mut ids: Vec<Uuid> = family::list(tx, alex, true)
             .await?
@@ -2944,7 +2977,7 @@ async fn matching_never_resolves_a_relative_to_a_shared_link() -> R {
         .await?;
     // A shared link keeps its facts in the revision; the row keeps only the received resource.
     sqlx::query(
-        "update family_member set ancestor_id = $1, display_name = null, sex_at_birth = null,
+        "update family_member set ancestor_id = $1, link_kind = 'manual', linked_in = 0, manual_in = 0, display_name = null, sex_at_birth = null,
                 born_year = null, death_age = null, born_date = null, born_precision = null,
                 born_place = null, death_date = null, death_precision = null, death_place = null,
                 notes = null, conditions = '[]', sensitivity = '{}'
@@ -3166,6 +3199,259 @@ async fn a_valid_loinc_outside_the_cut_needs_review() -> R {
     Ok(())
 }
 
+/// A code sent under the UCUM system is evidence: it is read as any unit is read, and only the
+/// canonical code is stored. A valid code in another spelling (`mg/dl`, `mmol/l`) and a lab's own
+/// spelling the normalizer reads (`bil/L`, `K/uL`) all import at once, never as sent.
+#[tokio::test]
+async fn a_received_ucum_code_is_stored_as_its_canonical_code() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let at = "2026-06-02T09:00:00+02:00";
+    let bundle = lab_bundle(
+        "cbc-1",
+        &[
+            ("wbc", "6690-2", 6, "bil/L", at),
+            ("plt", "777-3", 250, "K/uL", at),
+            ("neut", "751-8", 4, "10*9/L", at),
+            ("glu", "2345-7", 95, "mg/dl", at),
+            ("na", "2951-2", 140, "mmol/l", at),
+        ],
+    )?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "cbc.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (5, 0), "{:?}", s.reasons);
+    assert!(!s.reasons.contains_key("unit_unconvertible"), "{:?}", s.reasons);
+    let mut got: Vec<(Option<String>, Option<String>)> = obs(&mut tx, p)
+        .await?
+        .into_iter()
+        .map(|o| (o.loinc, o.unit_ucum))
+        .collect();
+    got.sort();
+    let want: Vec<(Option<String>, Option<String>)> = [
+        ("2345-7", "mg/dL"),
+        ("2951-2", "mmol/L"),
+        ("6690-2", "10*9/L"),
+        ("751-8", "10*9/L"),
+        ("777-3", "10*3/uL"),
+    ]
+    .iter()
+    .map(|(l, u)| (Some(l.to_string()), Some(u.to_string())))
+    .collect();
+    assert_eq!(got, want);
+    Ok(())
+}
+
+/// A valid UCUM code outside our parser's subset stays as received: US weights, heights and
+/// temperatures coded `[lb_av]`, `[in_i]`, `Cel` and `[degF]` import and keep their code, as on main.
+#[tokio::test]
+async fn a_valid_ucum_code_our_parser_does_not_know_still_imports() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let at = "2026-06-02T09:00:00+02:00";
+    let bundle = lab_bundle(
+        "vitals-1",
+        &[
+            ("temp-c", "8310-5", 37, "Cel", at),
+            ("temp-f", "8310-5", 99, "[degF]", "2026-06-03T09:00:00+02:00"),
+            ("weight", "29463-7", 176, "[lb_av]", at),
+            ("height", "8302-2", 70, "[in_i]", at),
+        ],
+    )?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "vitals.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (4, 0), "{:?}", s.reasons);
+    let mut units: Vec<Option<String>> = obs(&mut tx, p).await?.into_iter().map(|o| o.unit_ucum).collect();
+    units.sort();
+    let want = ["Cel", "[degF]", "[in_i]", "[lb_av]"].map(|u| Some(u.to_string()));
+    assert_eq!(units, want);
+    Ok(())
+}
+
+/// A result coded `bil/L` but displayed in `/uL` is read on its code at import, and re-derivation
+/// reads the code the same way: the row is stored in `10*9/L` and replay changes nothing.
+#[tokio::test]
+async fn rederive_reads_a_received_code_as_the_import_did() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let mut bundle = lab_bundle("wbc-1", &[("wbc", "6690-2", 6, "bil/L", "2026-06-02T09:00:00+02:00")])?;
+    bundle["entry"][1]["resource"]["valueQuantity"]["unit"] = json!("/uL");
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "wbc.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (1, 0), "{:?}", s.reasons);
+    let before = obs(&mut tx, p).await?;
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        (before[0].unit_ucum.as_deref(), before[0].value_canonical),
+        (Some("10*9/L"), Some(Decimal::from(6))),
+        "{before:?}"
+    );
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(p), None).await?, 0);
+    let after = obs(&mut tx, p).await?;
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        (after[0].id, after[0].unit_ucum.as_deref(), after[0].value_canonical),
+        (before[0].id, Some("10*9/L"), Some(Decimal::from(6)))
+    );
+    Ok(())
+}
+
+/// A row stored before the import read its code keeps `K/uL` in `unit_ucum`. That is the same unit
+/// as `10*3/uL`, so re-derivation finds nothing to change.
+#[tokio::test]
+async fn rederive_leaves_a_row_stored_with_the_code_as_sent() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let bundle = lab_bundle("plt-1", &[("plt", "777-3", 250, "K/uL", "2026-06-02T09:00:00+02:00")])?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "plt.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (1, 0), "{:?}", s.reasons);
+    // the row as the importer stored it before it read received codes
+    sqlx::query("alter table observation disable trigger user")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update observation set unit_ucum = 'K/uL' where profile_id = $1")
+        .bind(p)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("alter table observation enable trigger user")
+        .execute(&mut *tx)
+        .await?;
+    let before = obs(&mut tx, p).await?;
+    assert_eq!(before[0].unit_ucum.as_deref(), Some("K/uL"));
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(p), None).await?, 0);
+    let after = obs(&mut tx, p).await?;
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        (after[0].id, after[0].unit_ucum.as_deref(), after[0].value_canonical),
+        (before[0].id, Some("K/uL"), before[0].value_canonical)
+    );
+    Ok(())
+}
+
+/// A received code that is valid UCUM keeps its own meaning through import and re-derivation:
+/// `uS`, `mS` and `S` are conductances, never the microseconds, milliseconds and seconds a printed
+/// unit would be read as.
+#[tokio::test]
+async fn a_siemens_code_keeps_its_meaning_through_import_and_rederive() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let bundle = lab_bundle(
+        "conductance-1",
+        &[
+            ("c1", "99999-5", 5, "uS", "2026-06-02T09:00:00+02:00"),
+            ("c2", "99999-5", 6, "mS", "2026-06-03T09:00:00+02:00"),
+            ("c3", "99999-5", 7, "S", "2026-06-04T09:00:00+02:00"),
+        ],
+    )?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "conductance.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (3, 0), "{:?}", s.reasons);
+    let mut stored: Vec<Option<String>> = obs(&mut tx, p).await?.into_iter().map(|o| o.unit_ucum).collect();
+    stored.sort();
+    let want = ["S", "mS", "uS"].map(|u| Some(u.to_string()));
+    assert_eq!(stored, want, "imported with the code as sent");
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(p), None).await?, 0);
+    let mut after: Vec<Option<String>> = obs(&mut tx, p).await?.into_iter().map(|o| o.unit_ucum).collect();
+    after.sort();
+    assert_eq!(after, want, "re-derivation keeps the code");
+    Ok(())
+}
+
+/// `m/uL` is valid UCUM for metres per microlitre. A printed `m/uL` means millions per microlitre,
+/// but a received code keeps its own meaning: a red cell count coded `m/uL` cannot convert, so it
+/// waits in review and is never stored as millions per microlitre, at import or after re-derivation.
+#[tokio::test]
+async fn a_metre_code_on_a_cell_count_waits_in_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let bundle = lab_bundle("rbc-1", &[("rbc", "789-8", 5, "m/uL", "2026-06-02T09:00:00+02:00")])?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "rbc.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (0, 1), "{:?}", s.reasons);
+    assert!(s.reasons.contains_key("unit_unconvertible"), "{:?}", s.reasons);
+    let held = items(&mut tx, doc, Some("candidate_row")).await?;
+    let row = &held[0].payload["observation"];
+    assert_eq!(row["unit_ucum"], "m/uL", "{row}");
+    assert!(row["value_canonical"].is_null(), "{row}");
+    // a person who accepts it anyway keeps the code; re-derivation never reads it as millions
+    review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
+    ownhealth_normalize::rederive(&mut tx, Some(p), None).await?;
+    let after = obs(&mut tx, p).await?;
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        (after[0].unit_ucum.as_deref(), after[0].value_canonical),
+        (Some("m/uL"), None),
+        "{after:?}"
+    );
+    Ok(())
+}
+
 /// A lab bundle for alex: one Observation per `(id, loinc, value, unit, effectiveDateTime)`.
 fn lab_bundle(bundle_id: &str, results: &[(&str, &str, u32, &str, &str)]) -> anyhow::Result<Value> {
     let ips: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
@@ -3287,5 +3573,50 @@ async fn timed_fhir_results_on_one_day_stay_two_collections() -> R {
             .all(|h| h["status"] == "refused" && h["reason_code"] == "inputs_not_same_draw"),
         "{homa:?}"
     );
+    Ok(())
+}
+
+/// Our generic restriction names no category, so only a relative may carry it as a known mark. A lab
+/// Observation whose only privacy tag is `restricted` is a tag this version cannot place: it waits for
+/// a person and never lands as an unlabelled lab that a `read:labs` reader without `read:sensitive`
+/// could list (#328 review round 14). The same Observation without the tag lands, as a control.
+#[tokio::test]
+async fn a_lab_carrying_only_the_relative_restriction_is_held_not_stored_unlabelled() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let mut docs = Vec::new();
+    for (restricted, name) in [(true, "restricted.json"), (false, "plain.json")] {
+        let mut bundle = ferritin_bundle("Ferritin", "ng/mL")?;
+        bundle["id"] = json!(format!("vendor-{name}"));
+        bundle["entry"][1]["resource"]["id"] = json!(format!("ferritin-{name}"));
+        if restricted {
+            bundle["entry"][1]["resource"]["meta"] = json!({"tag": [{"system": ownhealth_core::family::SENSITIVITY_TAG, "code": ownhealth_core::family::RESTRICTED}]});
+        }
+        let doc = store_doc(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            bundle.to_string().as_bytes(),
+            name,
+            JSON,
+        )
+        .await?;
+        import_fhir(&mut tx, &env.blobs, doc).await?;
+        docs.push(doc);
+    }
+    let landed: Vec<Option<Uuid>> = obs(&mut tx, p)
+        .await?
+        .into_iter()
+        .filter(|o| o.loinc.as_deref() == Some("2276-4"))
+        .map(|o| o.document_id)
+        .collect();
+    assert_eq!(landed, vec![Some(docs[1])], "only the untagged lab lands");
+    let held = items(&mut tx, docs[0], Some("fhir_unmapped")).await?;
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0].payload["resource_type"], "Observation", "{held:?}");
+    assert!(items(&mut tx, docs[1], Some("fhir_unmapped")).await?.is_empty());
     Ok(())
 }

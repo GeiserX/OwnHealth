@@ -5,8 +5,9 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::NaiveDate;
 use ownhealth_core::Error;
+use ownhealth_core::derived_wearables as daily;
 use ownhealth_core::documents::import_transfer::{
-    self, BeginImport, CHUNK_BYTES_MAX, DOCUMENT_BYTES_MAX, DocumentFormat, FHIR_BYTES_MAX, FILE_BYTES_MAX, ImportKind,
+    self, BeginImport, CHUNK_BYTES_MAX, DOCUMENT_BYTES_MAX, DocumentFormat, FHIR_BYTES_MAX, FILE_BYTES_MAX,
     TransferAccess, TransferError, TransferStatus, VerifiedImport,
 };
 use ownhealth_core::mcp_receipts::{Receipt, ReceiptKey, TokenLock, lock_token};
@@ -27,9 +28,9 @@ fn begin_schema() -> Value {
         "properties": {
             "profile": v2::id_schema(),
             "request_id": uuid_schema(),
-            "purpose": {"const": "document"},
-            "format": {"enum": ["pdf", "image", "fhir_json", "fhir_ndjson", "ccda"],
-                       "description": "Use image for a PNG or JPEG file."},
+            "purpose": {"enum": ["document", daily::KIND]},
+            "format": {"enum": ["pdf", "image", "fhir_json", "fhir_ndjson", "ccda", "clinical_archive_jsonl", daily::FORMAT],
+                       "description": "Use image for PNG or JPEG. clinical_archive_jsonl uses the ownhealth.clinical-archive/v1 header, up to 8 MiB, and also needs read:sensitive."},
             "filename": {"type": "string", "minLength": 1, "maxLength": 255,
                          "description": "Base filename with extension."},
             "bytes": {"type": "integer", "minimum": 1, "maximum": DOCUMENT_BYTES_MAX},
@@ -39,6 +40,14 @@ fn begin_schema() -> Value {
         "required": ["profile", "request_id", "purpose", "format", "filename", "bytes", "sha256"],
         "if": {"properties": {"format": {"enum": ["fhir_json", "fhir_ndjson"]}}},
         "then": {"properties": {"bytes": {"maximum": FHIR_BYTES_MAX}}},
+        "else": {
+            "if": {"properties": {"format": {"const": ownhealth_core::archive::FORMAT}}},
+            "then": {"properties": {"bytes": {"maximum": ownhealth_core::archive::MAX_BYTES}}},
+            "else": {
+                "if": {"properties": {"format": {"const": daily::FORMAT}}},
+                "then": {"properties": {"bytes": {"maximum": daily::MAX_BYTES}}}
+            }
+        },
         "additionalProperties": false
     })
 }
@@ -86,7 +95,7 @@ const fn spec(
         title,
         description,
         input_schema,
-        any_scope: &["read:records"],
+        any_scope: &["read:records", "read:wearables"],
         all_scopes: &["write:propose"],
         profile_bound: true,
         read_only,
@@ -95,19 +104,22 @@ const fn spec(
 
 pub static BEGIN: ToolSpec = spec(
     "begin_import",
-    "Start a document import",
-    "Reserve encrypted staging for a document file that you will send as bytes. \
-     Set purpose to document and supply the filename, format, byte length and SHA-256. \
+    "Start a file import",
+    "Reserve encrypted staging for a document or daily wearable CSV. \
+     Set purpose to document for a document file. For daily values, set purpose to wearable_derived_import and format to wearable_daily_csv. \
+     Supply the filename, byte length and SHA-256. \
      Use transfer_id with append_import_chunk. Staging expires after 24 hours. \
      Each token can have four open transfers, including those waiting for review. \
-     Requires an import role, read:records and write:propose on the profile.",
+     Requires an import role and write:propose, plus read:records for documents or read:wearables for CSV. \
+     A glucose monitor export (LibreView or Dexcom Clarity CSV) or another device export is not a document: \
+     ask the person to upload it in Import & review in the app, which reads its wall-clock times in their time zone.",
     begin_schema,
     false,
 );
 
 pub static APPEND: ToolSpec = spec(
     "append_import_chunk",
-    "Send a document chunk",
+    "Send a file chunk",
     "Send a base64 chunk at the next byte offset. Use a new request_id for each chunk and reuse it \
      when retrying that chunk. The response gives the next offset and says when all bytes are present.",
     append_schema,
@@ -116,7 +128,7 @@ pub static APPEND: ToolSpec = spec(
 
 pub static SUBMIT: ToolSpec = spec(
     "submit_import",
-    "Send a document for review",
+    "Send a file for review",
     "Verify the staged file's format, length and SHA-256 and send it to Import & review. \
      Retrying returns the same proposal. Use a new request_id to get the current review state. \
      A reviewer must approve the file before it enters the document store.",
@@ -124,9 +136,20 @@ pub static SUBMIT: ToolSpec = spec(
     false,
 );
 
+pub static CANCEL: ToolSpec = spec(
+    "cancel_import",
+    "Cancel a file import",
+    "Discard a transfer you started with this token that is not submitted yet: its staged bytes are \
+     erased and its staging slot is free at once. Use it after a checksum or format error, or for a file \
+     you no longer want to send, then start again with begin_import. Cancelling twice gives the same answer. \
+     A submitted transfer stays in Import & review until a person decides it.",
+    status_schema,
+    false,
+);
+
 pub static STATUS: ToolSpec = spec(
     "get_import_status",
-    "Check a document import",
+    "Check a file import",
     "Check a transfer you started with this token. A staging transfer reports the next byte offset. \
      A submitted transfer reports whether it is queued for review, accepted or rejected. \
      An unsubmitted transfer returns unknown after 24 hours.",
@@ -137,19 +160,12 @@ pub static STATUS: ToolSpec = spec(
 pub fn is_transfer(name: &str) -> bool {
     matches!(
         name,
-        "begin_import" | "append_import_chunk" | "submit_import" | "get_import_status"
+        "begin_import" | "append_import_chunk" | "submit_import" | "get_import_status" | "cancel_import"
     )
 }
 
 fn field_error(message: &'static str) -> ToolError {
     ToolError::fix("bad_input", message, "Check the tool's input schema.")
-}
-
-fn uuid(args: &Map<String, Value>, field: &'static str) -> ToolResult<Uuid> {
-    args.get(field)
-        .and_then(Value::as_str)
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(|| v2::bad_input().into())
 }
 
 fn transfer_error(error: TransferError) -> super::Fail {
@@ -175,26 +191,37 @@ fn transfer_error(error: TransferError) -> super::Fail {
         }
         TransferError::BadInput => ("bad_input", "Check filename, bytes and sha256 in the input schema."),
         TransferError::TooLarge => ("bad_input", "Check the declared bytes and the bytes_base64 chunk size."),
-        TransferError::Quota => ("staging_quota", "Finish an open transfer or wait for one to expire."),
+        TransferError::Quota => (
+            "staging_quota",
+            "Each token holds four transfers. Discard an unsubmitted one with cancel_import, or submit it; \
+             an unsubmitted transfer also frees its slot 24 hours after begin_import. A submitted transfer \
+             counts until a person decides it in Import & review.",
+        ),
         TransferError::Incomplete => (
             "bad_input",
             "Send the remaining bytes from next_offset before submitting.",
         ),
         TransferError::Checksum => (
             "bad_input",
-            "Start a new transfer using the SHA-256 of the complete file.",
+            "Discard this transfer with cancel_import, then start a new one with the SHA-256 of the complete file.",
         ),
         TransferError::Unsupported => (
             "bad_input",
-            "Set format to pdf, image (PNG or JPEG), fhir_json, fhir_ndjson or ccda and send matching bytes.",
+            "Discard this transfer with cancel_import, then begin again with format pdf, image (PNG or JPEG), \
+             fhir_json, fhir_ndjson, ccda, clinical_archive_jsonl or wearable_daily_csv and matching bytes. \
+             A glucose monitor or other device export goes through Import & review in the app instead.",
         ),
+        TransferError::DailyCsv(issue) => {
+            return ToolError::fix("bad_input", issue.to_string(), "Use the Wearables daily CSV template.").into();
+        }
+        TransferError::ProviderTerms => ("vendor_terms", "Import the file in the Wearables page."),
         TransferError::Submitted => ("bad_input", "Check the submitted transfer with get_import_status."),
     };
     ToolError::fix(code, error.to_string(), fix).into()
 }
 
 async fn access(conn: &mut PgConnection, token: Uuid, profile: Uuid) -> ToolResult<TransferAccess> {
-    TransferAccess::for_document_token(conn, token, profile)
+    TransferAccess::for_mcp_token(conn, token, profile)
         .await
         .map_err(|error| transfer_error(error.into()))
 }
@@ -203,6 +230,7 @@ async fn access(conn: &mut PgConnection, token: Uuid, profile: Uuid) -> ToolResu
 struct Declaration {
     filename: String,
     format: DocumentFormat,
+    purpose: String,
     bytes: i64,
     sha256: String,
 }
@@ -240,7 +268,7 @@ pub(super) async fn begin_submit(
     args: &Map<String, Value>,
 ) -> ToolResult<Transaction<'static, Postgres>> {
     let token = token.ok_or_else(v2::scope_missing)?;
-    let id = uuid(args, "transfer_id")?;
+    let id = v2::uuid_arg(args, "transfer_id")?;
     loop {
         let mut tx = pool.begin().await?;
         let claimed: bool = sqlx::query_scalar(
@@ -271,8 +299,8 @@ pub(super) async fn verify_submit(
 ) -> ToolResult<Verification> {
     let profile = args.get("profile").and_then(Value::as_str).ok_or_else(v2::bad_input)?;
     let token = principal.token_id.ok_or_else(v2::scope_missing)?;
-    let id = uuid(args, "transfer_id")?;
-    let request_id = uuid(args, "request_id")?;
+    let id = v2::uuid_arg(args, "transfer_id")?;
+    let request_id = v2::uuid_arg(args, "request_id")?;
     let fingerprint = fingerprint(args, Some(id))?;
 
     let mut preflight = conn.begin().await?;
@@ -316,8 +344,14 @@ pub(super) async fn write(
     let access = access(call.conn, token, profile_id).await?;
     let tool = call.tool.as_str();
     let id = (tool != BEGIN.name)
-        .then(|| uuid(&call.args, "transfer_id"))
+        .then(|| v2::uuid_arg(&call.args, "transfer_id"))
         .transpose()?;
+    if let Some(id) = id.filter(|_| tool == CANCEL.name) {
+        import_transfer::cancel(call.conn, &access, id)
+            .await
+            .map_err(transfer_error)?;
+        return answer(json!({"transfer_id": id, "status": "cancelled"}));
+    }
     let submit = match id {
         Some(id) if tool == APPEND.name => {
             import_transfer::check_owner(call.conn, &access, id)
@@ -332,10 +366,15 @@ pub(super) async fn write(
         ),
         None => None,
     };
+    if tool == BEGIN.name && call.arg_str("format") == Some(ownhealth_core::archive::FORMAT) {
+        access
+            .require_archive_access()
+            .map_err(|error| transfer_error(error.into()))?;
+    }
     let key = ReceiptKey {
         tool,
         profile_id,
-        request_id: uuid(&call.args, "request_id")?,
+        request_id: v2::uuid_arg(&call.args, "request_id")?,
         fingerprint: &fingerprint(&call.args, id)?,
     };
     match lock.receipt(call.conn, &key).await? {
@@ -362,12 +401,20 @@ pub(super) async fn write(
         None => {
             let input: Declaration =
                 serde_json::from_value(Value::Object(call.args.clone())).map_err(|_| v2::bad_input())?;
+            let kind = input.format.kind();
+            let expected_purpose = match kind {
+                import_transfer::ImportKind::WearableDerivedImport => daily::KIND,
+                _ => "document",
+            };
+            if input.purpose != expected_purpose {
+                return Err(field_error("purpose and format must describe the same file kind.").into());
+            }
             let staged = import_transfer::begin_document(
                 call.conn,
                 &call.rt.blobs,
                 &access,
                 BeginImport {
-                    kind: ImportKind::Document,
+                    kind,
                     filename: &input.filename,
                     bytes: input.bytes,
                     sha256: &input.sha256,
@@ -426,7 +473,7 @@ pub async fn status(call: &mut Call<'_>) -> ToolResult<Answer> {
     let profile = call.profile_id()?;
     let token = call.principal.token_id.ok_or_else(v2::scope_missing)?;
     let access = access(call.conn, token, profile).await?;
-    let id = uuid(&call.args, "transfer_id")?;
+    let id = v2::uuid_arg(&call.args, "transfer_id")?;
     let status = import_transfer::inspect(call.conn, &access, id)
         .await
         .map_err(transfer_error)?;

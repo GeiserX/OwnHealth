@@ -185,7 +185,7 @@
   {
     "name": "get_timeline",
     "title": "Dated history",
-    "description": "Dated events of a profile: lab draws, conditions, medications, immunizations, procedures, visits, imaging studies and documents (lab report files included), each with its source citation and the handle of the record behind it. Events are derived views: read or correct the record by its handle.",
+    "description": "Dated events of a profile: lab draws, conditions, medications, immunizations, procedures, visits, imaging studies and documents (lab report files included), each with its source citation and the handle of the record behind it. Events are derived views: read or correct the record by its handle. Vitals and wearable data are not events here: read them with search_observations or get_wearables.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -414,7 +414,7 @@
   {
     "name": "get_wearables",
     "title": "Wearable rollups",
-    "description": "Daily rollups of a profile's wearable metrics over a date window: the latest value and coverage of every metric (coverage_pct, 0 to 100, over every day of the window), or one metric's daily series (coverage per day, a fraction 0 to 1). One source per day and one source per heart-rate variability series; days from vendors whose terms keep their data from AI agents are counted in withheld.vendor_terms, never shown.",
+    "description": "Daily rollups of a profile's wearable metrics over a date window: the latest value and coverage of every metric (coverage_pct, 0 to 100, over every day of the window), or one metric's daily series (coverage per day, a fraction 0 to 1). One source per day and one source per heart-rate variability series; days from vendors whose terms keep their data from AI agents are counted in withheld.vendor_terms, never shown. Use view derived to find a CSV series, then choose derived_series, metric and statistic in view series to read its daily values, method and row citations.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -422,6 +422,21 @@
         "from",
         "to"
       ],
+      "if": {
+        "properties": {
+          "view": {
+            "const": "series"
+          }
+        },
+        "required": [
+          "view"
+        ]
+      },
+      "then": {
+        "required": [
+          "metric"
+        ]
+      },
       "properties": {
         "limit": {
           "type": "integer",
@@ -442,14 +457,42 @@
         "view": {
           "enum": [
             "summary",
-            "series"
+            "series",
+            "derived"
           ],
           "default": "summary"
         },
         "metric": {
+          "enum": [
+            "steps",
+            "hr",
+            "hr_resting",
+            "hrv_sdnn",
+            "hrv_rmssd",
+            "vo2max",
+            "spo2",
+            "resp_rate",
+            "weight",
+            "bp_systolic",
+            "bp_diastolic",
+            "active_energy",
+            "distance",
+            "sleep_asleep",
+            "sleep_in_bed",
+            "glucose_cgm"
+          ],
+          "description": "Required when view is series; omitted in summary: every metric."
+        },
+        "derived_series": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "format": "uuid"
+        },
+        "statistic": {
+          "enum": [
+            "mean",
+            "median",
+            "sum"
+          ]
         },
         "from": {
           "type": "string",
@@ -517,11 +560,18 @@
             "view": {
               "enum": [
                 "summary",
-                "series"
+                "series",
+                "derived"
               ]
             },
             "metric": {
               "type": "string"
+            },
+            "method": {
+              "type": "object"
+            },
+            "series": {
+              "type": "array"
             },
             "items": {
               "type": "array",
@@ -549,7 +599,10 @@
                     "type": "string"
                   },
                   "coverage": {
-                    "type": "number",
+                    "type": [
+                      "number",
+                      "null"
+                    ],
                     "minimum": 0,
                     "maximum": 1,
                     "description": "Series view: the share of the day's expected samples the rollup holds, 0 to 1."
@@ -559,6 +612,37 @@
                     "minimum": 0,
                     "maximum": 100,
                     "description": "Summary view: the mean of the daily coverage over every day of the window, missing days counted as 0, in percent (0 to 100)."
+                  },
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "version": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "row": {
+                    "type": "integer"
+                  },
+                  "statistic": {
+                    "type": "string"
+                  },
+                  "quality": {
+                    "type": "string"
+                  },
+                  "sample_count": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "starts_at": {
+                    "type": "string"
+                  },
+                  "ends_at": {
+                    "type": "string"
                   },
                   "src": {
                     "type": "string",
@@ -1040,6 +1124,14 @@
                   "fields": {
                     "type": "object"
                   },
+                  "corroborating_sources": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^src_[a-z0-9_]+$",
+                      "maxLength": 128
+                    }
+                  },
                   "src": {
                     "type": "string",
                     "pattern": "^src_[a-z0-9_]+$",
@@ -1134,7 +1226,7 @@
   {
     "name": "propose_change",
     "title": "Propose a record change",
-    "description": "Propose, for a person to review, a new record (op add), a correction (op correct) or a retraction (op retract) of a condition, medication, allergy, immunization, procedure, visit, observation, appointment, supplement plan or family history entry. A correction or retraction names the target's id and version from list_records (or, for an observation, from search_observations; for a family_member, from get_family_history view members; for a family_edge, from get_family_history view pedigree). fields follow the record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off a document page, notes and genome finding statuses go through propose.",
+    "description": "Propose, for a person to review, a new record (op add), a correction (op correct) or a retraction (op retract) of a condition, medication, allergy, immunization, procedure, visit, observation, appointment, supplement plan or family history entry. A correction or retraction names the target's id and version from list_records (or, for an observation, from search_observations; for a family_member, from get_family_history view members; for a family_edge, from get_family_history view pedigree). fields follow the record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off a document page and notes go through propose. A genome finding status cannot be proposed.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -1168,7 +1260,8 @@
             "observation",
             "procedure",
             "supplement_plan",
-            "visit"
+            "visit",
+            "wearable_derived_day"
           ]
         },
         "op": {
@@ -2389,6 +2482,26 @@
                     "minLength": 1,
                     "maxLength": 40
                   },
+                  "range": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "\\S",
+                    "minLength": 1,
+                    "maxLength": 80,
+                    "description": "The lab's printed reference range, as printed (e.g. '70 - 100' or '< 200'). Left out: the stored range stays. null: the range is cleared."
+                  },
+                  "flag": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "\\S",
+                    "minLength": 1,
+                    "maxLength": 10,
+                    "description": "The lab's printed flag beside the value (e.g. 'H', 'L', '*'). Left out: the stored flag stays. null: the flag is cleared."
+                  },
                   "note": {
                     "type": [
                       "string",
@@ -2396,6 +2509,14 @@
                     ],
                     "minLength": 1,
                     "maxLength": 500
+                  },
+                  "note_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 80,
+                    "description": "With note, when list_records showed this reading a note: its fields.note_id. The change is refused as stale_version if that note changed since."
                   }
                 },
                 "additionalProperties": false
@@ -2641,6 +2762,35 @@
         {
           "if": {
             "properties": {
+              "record_kind": {
+                "const": "wearable_derived_day"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "value"
+                ],
+                "properties": {
+                  "value": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "op": {
                 "const": "add"
               }
@@ -2732,6 +2882,156 @@
                 "required": [
                   "name",
                   "decision"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "condition"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "text"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "medication"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "allergy"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "substance"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "immunization"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "vaccine"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "procedure"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "text"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "visit"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "period_start"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "observation"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "name",
+                  "value",
+                  "timing",
+                  "category"
                 ]
               }
             }

@@ -864,3 +864,26 @@ async fn a_removal_that_finds_a_new_held_study_says_the_upload_changed() -> R {
     assert_eq!(imports(&a, a.family.profile("alex")).await?.len(), 1);
     Ok(())
 }
+
+/// A disc upload holds one connection at a time: its zip's hold commits before the transaction that
+/// records the upload opens, so a pool with one connection left still files it.
+#[tokio::test]
+async fn a_disc_upload_files_on_a_pool_of_one_connection() -> R {
+    let mut a = imaging_app().await?;
+    a.on_one_connection().await?;
+    let zip = zip_of(&[
+        ("DICOMDIR", b"synthetic directory"),
+        ("DICOM/IM0001", b"synthetic image"),
+    ])?;
+    let (s, v) = post(
+        &a,
+        "alex",
+        "/imaging/import",
+        &[("profile", "alex")],
+        &[("disc.zip".into(), zip)],
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(imports(&a, a.family.profile("alex")).await?.len(), 1);
+    Ok(())
+}

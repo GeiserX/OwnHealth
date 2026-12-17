@@ -108,7 +108,12 @@ async fn the_supplements_hook_adds_a_label_and_two_decisions_and_moves_no_state_
         ("Hierro bisglicinato".to_string(), Some("do_not_repurchase".to_string()))
     );
 
-    // deleting the demo profile that has the label removes the record, the link and the photo
+    // deleting the demo profile that has the label removes the record, the link and the photo. The
+    // delete runs in its own transaction, as the profile delete route runs it: it takes the
+    // household's family history head before any profile lock (#305 review round 6), and the seeding
+    // above locked profiles.
+    tx.commit().await?;
+    let mut tx = db.pool.begin().await?;
     let deleted = ownhealth_auth::household::delete_profile(&mut tx, alex).await?;
     assert!(
         deleted.rows.iter().any(|(t, n)| t == "medication_statement" && *n >= 4),

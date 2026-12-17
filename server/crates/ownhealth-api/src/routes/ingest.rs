@@ -12,8 +12,6 @@
 //! as a page: a request with `Sec-Fetch-Mode: navigate` is answered with a redirect to the review queue
 //! instead of JSON.
 
-use std::path::PathBuf;
-
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -29,6 +27,7 @@ use ownhealth_core::{Error, Runtime, ids};
 use ownhealth_inbox::{paperless, share};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::routes::auth::{Fail, R};
@@ -82,19 +81,15 @@ async fn paperless_webhook(
 
 // ------------------------------------------------------- phone uploads ----
 
-/// A spooled file part, removed from disk when dropped.
+/// A pushed file inside the request's locked [`ownhealth_core::blobs::SpoolDir`]: its own file
+/// descriptor is closed right after writing, while the directory lock keeps the spool sweep away.
 struct Spool {
     filename: String,
-    path: PathBuf,
-}
-
-impl Drop for Spool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+    path: std::path::PathBuf,
 }
 
 struct Form {
+    dir: ownhealth_core::blobs::SpoolDir,
     profile: Option<String>,
     files: Vec<Spool>,
 }
@@ -103,7 +98,9 @@ async fn read_form(rt: &Runtime, req: Request, file_fields: &[&str]) -> R<Form> 
     let mut form = Multipart::from_request(req, rt)
         .await
         .map_err(|_| bad_body("Send the files as multipart/form-data."))?;
+    let dir = rt.blobs.spool_dir().map_err(Error::from)?;
     let mut out = Form {
+        dir,
         profile: None,
         files: Vec::new(),
     };
@@ -118,16 +115,11 @@ async fn read_form(rt: &Runtime, req: Request, file_fields: &[&str]) -> R<Form> 
                 .filter(|f| !f.is_empty())
                 .unwrap_or("shared")
                 .to_string();
-            let path = rt
-                .blobs
-                .staging_path(&format!("push-{}", ids::token_hex(16)))
+            let (path, mut f) = out
+                .dir
+                .create_async_file(&format!("push-{}-{}", out.files.len(), ids::token_hex(8)))
                 .map_err(Error::from)?;
-            out.files.push(Spool {
-                filename,
-                path: path.clone(),
-            });
-            // plaintext until the store takes it: readable by this user only
-            let mut f = ownhealth_core::blobs::create_spool(&path).await.map_err(Error::from)?;
+            out.files.push(Spool { filename, path });
             while let Some(chunk) = field.chunk().await.map_err(|_| bad_body("The form is broken."))? {
                 f.write_all(&chunk).await.map_err(Error::from)?;
             }
@@ -155,22 +147,87 @@ async fn read_form(rt: &Runtime, req: Request, file_fields: &[&str]) -> R<Form> 
     Ok(out)
 }
 
-/// Put the spooled files in the blob store (off the async threads).
-async fn store(rt: &Runtime, owner: BlobOwner, files: &[Spool]) -> R<Vec<StoredFile>> {
-    let mut stored = Vec::with_capacity(files.len());
-    for f in files {
-        let (blobs, path) = (rt.blobs.clone(), f.path.clone());
-        let (sha256, size) = tokio::task::spawn_blocking(move || blobs.put_file(owner, &path))
-            .await
-            .map_err(|e| Error::Other(e.into()))?
-            .map_err(Error::from)?;
-        stored.push(StoredFile {
-            filename: f.filename.clone(),
-            sha256,
-            size: i64::try_from(size).unwrap_or(i64::MAX),
-        });
+/// What the spooled files land as, staged off the async threads before any connection or lock is
+/// held: each file's staged copy, its sha256, and the export keys of the account exports among them
+/// (`arrive::export_of`).
+struct Spooled {
+    staged: Vec<ownhealth_core::blobs::Staged>,
+    shas: Vec<String>,
+    exports: std::collections::BTreeSet<&'static str>,
+}
+
+async fn read_spools(rt: &Runtime, profile: Uuid, form: &Form) -> R<Spooled> {
+    let owner = BlobOwner::Profile(profile);
+    let mut read = Spooled {
+        staged: Vec::with_capacity(form.files.len()),
+        shas: Vec::with_capacity(form.files.len()),
+        exports: std::collections::BTreeSet::new(),
+    };
+    for f in &form.files {
+        let (blobs, dir, path, name) = (rt.blobs.clone(), form.dir.clone(), f.path.clone(), f.filename.clone());
+        let (staged, export) = tokio::task::spawn_blocking(move || -> ownhealth_core::error::Result<_> {
+            let export = ownhealth_core::arrive::export_of(&name, std::fs::File::open(&path)?)?;
+            let staged = blobs.stage_in(&dir, owner, std::fs::File::open(&path)?)?;
+            Ok((staged, export))
+        })
+        .await
+        .map_err(|e| Error::Other(e.into()))??;
+        read.shas.push(staged.sha256().to_string());
+        read.staged.push(staged);
+        read.exports.extend(export);
     }
-    Ok(stored)
+    Ok(read)
+}
+
+/// How many times a push holds its files again when their hold's time came before they landed.
+const HOLD_TRIES: usize = 3;
+
+/// Hold the spooled files of `profile` ([`read_spools`]), committed on a connection of its own before the
+/// filing transaction opens, so a push holds one connection at a time.
+async fn hold(rt: &Runtime, household: Uuid, profile: Uuid, read: &Spooled) -> R<ownhealth_core::blobs::Hold> {
+    let shas: Vec<&str> = read.shas.iter().map(String::as_str).collect();
+    let mut c = rt.pool.acquire().await?;
+    Ok(ownhealth_core::blobs::hold_request_files(&mut c, household, profile, &shas).await?)
+}
+
+/// Publish the already-staged files in the blob store under the write claims of `conn`'s
+/// transaction, which the arrivals of the same transaction hold until they commit. The export keys
+/// of the account exports among them come first (`arrive::lock_arrival`): the lock order puts them
+/// before file claims. `hold`, committed before the transaction opened ([`hold`]), keeps the files
+/// until the transaction commits and ends it (`blobs::land_staged_held`); when it does not commit,
+/// the hold removes them at its time. None, with nothing landed and `read.staged` intact, when the
+/// hold's time came first: roll back and hold them again.
+async fn store(
+    conn: &mut sqlx::PgConnection,
+    hold: &ownhealth_core::blobs::Hold,
+    profile: Uuid,
+    files: &[Spool],
+    read: &mut Spooled,
+) -> R<Option<Vec<StoredFile>>> {
+    let owner = BlobOwner::Profile(profile);
+    ownhealth_core::arrive::lock_arrival(&mut *conn, profile, read.exports.iter().copied()).await?;
+    let pairs: Vec<(BlobOwner, &str)> = read.shas.iter().map(|sha| (owner, sha.as_str())).collect();
+    let claim =
+        ownhealth_core::blobs::claim_writes(&mut *conn, &pairs, ownhealth_core::blobs::ClaimMode::Write).await?;
+    let Some(landed) = ownhealth_core::blobs::land_staged_held(conn, claim, hold, &mut read.staged).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        files
+            .iter()
+            .zip(landed)
+            .map(|(f, (sha256, size))| StoredFile {
+                filename: f.filename.clone(),
+                sha256,
+                size: i64::try_from(size).unwrap_or(i64::MAX),
+            })
+            .collect(),
+    ))
+}
+
+/// The push's files outlived [`HOLD_TRIES`] holds before they could land.
+fn hold_lapsed() -> Fail {
+    Error::Lifecycle("The push waited too long to file its files. Send it again.".into()).into()
 }
 
 fn items(stored: &[StoredFile], arrived: &[Arrived]) -> R<Value> {
@@ -193,28 +250,55 @@ async fn share_target(State(rt): State<Runtime>, caller: Caller, headers: Header
         .clone()
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| "me".into());
-    let mut tx = rt.pool.begin().await?;
-    let perm = caller.require(&mut tx, profile.trim(), None, Some("import")).await?;
-    let stored = store(&rt, BlobOwner::Profile(perm.profile.id), &form.files).await?;
+    // the profile is resolved, and the files held, before the filing transaction opens ([`hold`])
+    let (household, profile_id) = {
+        let mut c = rt.pool.acquire().await?;
+        let perm = caller.require(&mut c, profile.trim(), None, Some("import")).await?;
+        (perm.profile.household_id, perm.profile.id)
+    };
+    // the files land before the transaction that names them commits: when it does not, their hold
+    // removes them (`store`)
+    let filed = async {
+        let mut read = read_spools(&rt, profile_id, &form).await?;
+        for _ in 0..HOLD_TRIES {
+            let held = hold(&rt, household, profile_id, &read).await?;
+            let mut tx = rt.pool.begin().await?;
+            let perm = caller.require(&mut tx, profile.trim(), None, Some("import")).await?;
+            if perm.profile.id != profile_id {
+                return Err(Fail::Api(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "profile_changed",
+                    "The profile changed during the upload. Share the files again.",
+                )));
+            }
+            let Some(stored) = store(&mut tx, &held, profile_id, &form.files, &mut read).await? else {
+                continue;
+            };
+            let arrived = share::ingest_files(
+                &mut tx,
+                &rt.blobs,
+                perm.profile.household_id,
+                perm.profile.id,
+                None,
+                "share",
+                &stored,
+            )
+            .await?;
+            let mut audit = AuditEvent::new(caller.0.actor_kind(), "ui", "import");
+            audit.actor_id = caller.0.user_id;
+            audit.tool = Some("POST /api/ingest/share".into());
+            audit.profile_id = Some(perm.profile.id);
+            audit.resource_type = Some("upload".into());
+            audit.resource_ids = Some(stored.iter().map(|s| s.sha256.clone()).collect());
+            write_audit(&mut tx, &audit).await?;
+            tx.commit().await?;
+            return Ok::<_, Fail>((stored, arrived));
+        }
+        Err(hold_lapsed())
+    }
+    .await;
     drop(form);
-    let arrived = share::ingest_files(
-        &mut tx,
-        &rt.blobs,
-        perm.profile.household_id,
-        perm.profile.id,
-        None,
-        "share",
-        &stored,
-    )
-    .await?;
-    let mut audit = AuditEvent::new(caller.0.actor_kind(), "ui", "import");
-    audit.actor_id = caller.0.user_id;
-    audit.tool = Some("POST /api/ingest/share".into());
-    audit.profile_id = Some(perm.profile.id);
-    audit.resource_type = Some("upload".into());
-    audit.resource_ids = Some(stored.iter().map(|s| s.sha256.clone()).collect());
-    write_audit(&mut tx, &audit).await?;
-    tx.commit().await?;
+    let (stored, arrived) = filed?;
     if headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) == Some("navigate") {
         return Ok((StatusCode::SEE_OTHER, [(header::LOCATION, "/import-review")]).into_response());
     }
@@ -230,21 +314,35 @@ async fn shortcut_push(rt: &Runtime, source: &Source, req: Request) -> R<(RunOut
         ))
     })?;
     let form = read_form(rt, req, &["file", "files"]).await?;
-    let mut tx = rt.pool.begin().await?;
-    ownhealth_core::sources::lock_personal_feed(&mut tx, source).await?;
-    let stored = store(rt, BlobOwner::Profile(profile_id), &form.files).await?;
+    // the files land before the transaction that names them commits: when it does not, their hold
+    // removes them (`store`); the hold commits before that transaction opens ([`hold`])
+    let filed = async {
+        let mut read = read_spools(rt, profile_id, &form).await?;
+        for _ in 0..HOLD_TRIES {
+            let held = hold(rt, source.household_id, profile_id, &read).await?;
+            let mut tx = rt.pool.begin().await?;
+            ownhealth_core::sources::lock_personal_feed(&mut tx, source).await?;
+            let Some(stored) = store(&mut tx, &held, profile_id, &form.files, &mut read).await? else {
+                continue;
+            };
+            let arrived = share::ingest_files(
+                &mut tx,
+                &rt.blobs,
+                source.household_id,
+                profile_id,
+                Some(source.id),
+                "shortcut",
+                &stored,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok::<_, Fail>((stored, arrived));
+        }
+        Err(hold_lapsed())
+    }
+    .await;
     drop(form);
-    let arrived = share::ingest_files(
-        &mut tx,
-        &rt.blobs,
-        source.household_id,
-        profile_id,
-        Some(source.id),
-        "shortcut",
-        &stored,
-    )
-    .await?;
-    tx.commit().await?;
+    let (stored, arrived) = filed?;
     let mut o = RunOutcome::default();
     for a in &arrived {
         o.seen += 1;
@@ -270,16 +368,10 @@ async fn shortcut(State(rt): State<Runtime>, SourceCaller(source): SourceCaller,
     };
     let result = shortcut_push(&rt, &source, req).await;
     let mut conn = rt.pool.acquire().await?;
-    let finished = match &result {
-        Ok((o, _)) => finish_run(&mut conn, run_id, Ok(o)).await,
-        Err(Fail::Api(e)) => finish_run(&mut conn, run_id, Err(&e.message)).await,
-        Err(Fail::Invalid(_)) => finish_run(&mut conn, run_id, Err("invalid request")).await,
-    };
-    match finished {
-        // The source was deleted while the push waited, and its run went with it by cascade. The push
-        // answers its refusal; a run that is gone cannot be finished, and that is no new fault.
-        Err(Error::Db(sqlx::Error::RowNotFound)) => {}
-        finished => finished?,
+    match &result {
+        Ok((o, _)) => finish_run(&mut conn, run_id, Ok(o)).await?,
+        Err(Fail::Api(e)) => finish_run(&mut conn, run_id, Err(&e.message)).await?,
+        Err(Fail::Invalid(_)) => finish_run(&mut conn, run_id, Err("invalid request")).await?,
     }
     result.map(|(_, v)| Json(v))
 }

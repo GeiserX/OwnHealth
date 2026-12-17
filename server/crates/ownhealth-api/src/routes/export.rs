@@ -25,7 +25,7 @@ use ownhealth_auth::household::require_manage;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::today_utc;
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
-use ownhealth_ops::export::{blocking, export_profile};
+use ownhealth_ops::export::{blocking, export_profile_with_wearables};
 use ownhealth_rules::summary::LANGS;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,7 +93,9 @@ async fn export(
         OpenOptions::new().create_new(true).read(true).write(true).open(&path)
     })
     .map_err(internal)?;
-    let manifest = export_profile(&mut tx, &rt.blobs, perm.profile.id, &out, &body.fmt).await?;
+    let wearable_access = (perm.has("read:wearables"), perm.may_read_sensitive("read:wearables"));
+    let manifest =
+        export_profile_with_wearables(&mut tx, &rt.blobs, perm.profile.id, &out, &body.fmt, wearable_access).await?;
     drop(out);
     let size = blocking(|| std::fs::metadata(&path)).map_err(internal)?.len();
     let rows: u64 = manifest

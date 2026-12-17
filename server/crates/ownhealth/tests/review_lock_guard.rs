@@ -75,11 +75,11 @@ const AUDITED: &[(&str, &str)] = &[
     // OAuth tables only, the lock clauses of one statement built in place.
     ("ownhealth-core/src/access.rs", "for share of c"),
     ("ownhealth-core/src/access.rs", "for share of t, u"),
-    // A transfer locks its own row (`of t`); its proposal's review item is read, not locked. A document
-    // token (`$4`) sees only document transfers.
+    // A transfer locks its own row (`of t`); its proposal's review item is read, not locked. An MCP
+    // token (`$4`) sees only document and daily wearable CSV transfers.
     (
         "ownhealth-core/src/documents/import_transfer.rs",
-        "select t.*, (t.expires_at <= clock_timestamp()) as expired, r.status as review_status from import_transfer t left join review_item r on r.id = t.proposal_id where t.id = $1 and t.token_id = $2 and t.profile_id = $3 and (not $4 or t.kind = 'document') for update of t",
+        "select t.*, (t.expires_at <= clock_timestamp()) as expired, r.status as review_status from import_transfer t left join review_item r on r.id = t.proposal_id where t.id = $1 and t.token_id = $2 and t.profile_id = $3 and (not $4 or t.kind in ('document', 'wearable_derived_import')) for update of t",
     ),
     // A FHIR import locks its version rows (`of f`) in a projection table, which the function checks
     // against observation, the family table and `records::KINDS` before it builds the statement.
@@ -130,12 +130,11 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-ops/src/partition.rs",
         "lock table only {table} in access share mode",
     ),
-    // A column list from a constant (`EDGE_COLUMNS`, `NOTE_COLS`, `DIRECTIVE_COLS`, `CYCLE_COLS`, the
-    // quarantine `COLS`): the row of its own table, none of the review order. A released mail takes its
-    // review-order place through the mail-move advisory key, not this row.
+    // A column list from a constant (`EDGE_COLUMNS`, `NOTE_COLS`, `DIRECTIVE_COLS`, `CYCLE_COLS`): the
+    // row of its own table, none of the review order.
     (
         "ownhealth-core/src/family.rs",
-        "select {edge_columns} from family_edge where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) for update",
+        "select {edge_columns} from family_edge where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) order by recorded_at, id for update",
     ),
     (
         "ownhealth-core/src/notes.rs",
@@ -165,15 +164,6 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-core/src/private_records.rs",
         "select {cycle_cols} from cycle_entry where id = $1 for update",
     ),
-    (
-        "ownhealth-core/src/quarantine.rs",
-        "select {cols} from quarantine_item where id = $1 for update",
-    ),
-    // Not a `format!` string: `'{}'` is SQL's empty array. A journal note row, none of the review order.
-    (
-        "ownhealth-mcp/src/tools/records/changes.rs",
-        "select id, src_id, sensitivity <> '{}' from note where profile_id = $1 and attach_to = $2 and status = 'current' and kind = 'journal' for share",
-    ),
 ];
 
 /// The tables of the review lock order whose rows a path locks only through `lock_set.rs`. `profile`
@@ -187,6 +177,7 @@ const GUARDED: &[&str] = &[
     "source",
     "genome_dataset",
     "imaging_study",
+    "quarantine_item",
 ];
 
 /// The key prefixes of the advisory locks of the review lock order (`lock_set.rs`).
@@ -195,6 +186,7 @@ const ADVISORY_KEYS: &[&str] = &[
     "ownhealth:exports:",
     "ownhealth.blob_copy",
     "ownhealth.mail_move",
+    "ownhealth.blob_plain",
 ];
 
 /// Where the scan reads Rust: each crate's library and binaries, and its examples.

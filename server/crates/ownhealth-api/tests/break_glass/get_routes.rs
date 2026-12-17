@@ -32,6 +32,8 @@ const GET_ROUTES: &[&str] = &[
     "/documents/{document_id}/file",
     "/documents/{document_id}/pages/{page_no}/words",
     "/documents/{document_id}/pages/{page}",
+    "/documents/{id}/archive",
+    "/documents/{id}/facts",
     "/genome/carrier-couple",
     "/household",
     "/ics/{file}",
@@ -95,10 +97,13 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/timeline",
     "/profiles/{p}/trend",
     "/profiles/{p}/vendor-scores",
+    "/profiles/{p}/wearables/derived",
+    "/profiles/{p}/wearables/derived/{id}",
     "/profiles/{p}/wearables/summary",
     "/profiles/{p}/wearables/{metric}",
     "/review",
     "/review/{item_id}",
+    "/review/{item_id}/family-preview",
     "/rules",
     "/shl/{id}/file/{ticket}",
     "/shl/{id}/ice",
@@ -302,6 +307,24 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
     assert_eq!(cycle.status, 201, "{:?}", cycle.json);
     let entry_id = cycle.json["id"].as_str().expect("cycle entry id").to_string();
 
+    // Read an existing series so the emergency grant changes the response on both wearable routes.
+    let mut upload = json!({"filename": "steps.csv", "csv": concat!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n",
+        "2026-03-29,steps,sum,280,count,Sample phone,apple_health,step-sum,1,null,Europe/Madrid,day,0.5,10,false\n",
+    )});
+    let preview = b
+        .alex
+        .post("/api/profiles/alex/wearables/derived/preview", &upload)
+        .await?;
+    assert_eq!(preview.status, 200, "{:?}", preview.json);
+    upload["checksum"] = preview.json["checksum"].clone();
+    let saved = b
+        .alex
+        .post("/api/profiles/alex/wearables/derived/import", &upload)
+        .await?;
+    assert_eq!(saved.status, 200, "{:?}", saved.json);
+    let series = saved.json["id"].as_str().expect("derived series id");
+
     let dose = b
         .alex
         .post(
@@ -320,9 +343,11 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
     let unavailable = Uuid::nil().to_string();
     let doc = doc.to_string();
     let item = item.to_string();
+    let document_path = format!("/documents/{doc}/");
     let mut paths = Vec::new();
     for &route in GET_ROUTES {
         let path = route
+            .replace("/documents/{id}/", &document_path)
             .replace("{p}", "alex")
             .replace("{document_id}", &doc)
             .replace("{doc}", &doc)
@@ -338,6 +363,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{plan_id}", &supplement_plan)
             .replace("{metric}", "resting_hr")
             .replace("{file}", file)
+            .replace("wearables/derived/{id}", &format!("wearables/derived/{series}"))
             .replace("{id}", &unavailable)
             .replace("{note_id}", &note_id)
             .replace("{directive_id}", &directive_id)
@@ -357,6 +383,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             "/profiles/{p}/genome/variant" => "?rsid=rs4244285",
             "/profiles/{p}/observations" => "?category=laboratory",
             "/profiles/{p}/trend" => "?code=ldl_c",
+            "/profiles/{p}/wearables/derived/{id}" => "?metric=steps&statistic=sum&from=2026-03-29&to=2026-03-29",
             "/review" => "?profile=alex",
             "/sources/{src_id}" => "?include_text=true",
             _ => "",
@@ -454,6 +481,10 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     assert!(changed.contains(&("read:records", "/profiles/{p}/supplement-plans/{plan_id}")));
     assert!(changed.contains(&("read:documents_text", "/profiles/{p}/documents")));
     assert!(changed.contains(&("read:wearables", "/jobs")));
+    assert!(changed.contains(&("read:wearables", "/profiles/{p}/wearables/derived")));
+    assert!(changed.contains(&("read:wearables", "/profiles/{p}/wearables/derived/{id}")));
+    assert!(changed.contains(&("read:labs", "/documents/{id}/facts")));
+    assert!(!changed.iter().any(|(_, route)| *route == "/documents/{id}/archive"));
     assert!(changed.contains(&("read:labs", "/jobs")));
     assert!(changed.contains(&("read:labs", "/profiles/{p}/notes/{note_id}")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}")));
@@ -633,5 +664,79 @@ async fn a_note_citation_only_break_glass_opens_is_a_use_and_no_change_follows_i
         )
         .await?;
     assert_eq!((r.status.as_u16(), r.code()), (404, "unknown"), "{:?}", r.json);
+    Ok(())
+}
+
+/// `/review/{item_id}/family-preview` returns 200 with preview data on an ordinary grant that
+/// supplies `read:records`, and stays unavailable when only emergency access supplies `read:records`.
+#[tokio::test]
+async fn family_preview_requires_own_grant_not_emergency_access() -> R {
+    let mut b = setup().await?;
+    let mut sam = b.sam().await?;
+    let alex = b.alex_id();
+
+    // Seed a real shared ancestor + family_conflict review item on Alex's profile.
+    let mut conn = b.env.pool().acquire().await?;
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(alex)
+        .fetch_one(&mut *conn)
+        .await?;
+    let mut member = ownhealth_core::family::MemberIn::new(alex, "GGRFTH");
+    member.display_name = Some("Synthetic Preview Ancestor".into());
+    member.deceased = true;
+    member.death_date = Some("1955".into());
+    let mut src = SrcIn::manual(Some(b.env.user("alex")));
+    src.profile_id = Some(alex);
+    let created = ownhealth_core::family::ancestors::create(
+        &mut conn,
+        &member,
+        &SrcRef::New(src),
+        "person",
+        Some(b.env.user("alex")),
+    )
+    .await?;
+    let ancestor: Uuid = sqlx::query_scalar("select ancestor_id from family_member where id = $1")
+        .bind(created.id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let item_id = ownhealth_core::review::create_item(
+        &mut conn,
+        &ownhealth_core::review::ReviewItemIn {
+            kind: "family_conflict".into(),
+            household_id: Some(household),
+            profile_id: Some(alex),
+            payload: json!({"ancestor_id": ancestor}),
+            ..ownhealth_core::review::ReviewItemIn::default()
+        },
+    )
+    .await?;
+    drop(conn);
+
+    // With an ordinary grant (guardian with read:records), preview returns 200 and shows the ancestor.
+    b.grant_sam("guardian", &["read:records"]).await?;
+    let ok = sam.get(&format!("/api/review/{item_id}/family-preview")).await?;
+    assert_eq!(
+        ok.status, 200,
+        "ordinary grant should reach family-preview: {:?}",
+        ok.json
+    );
+    assert_eq!(
+        ok.json["ancestor_id"],
+        json!(ancestor),
+        "ordinary grant should see preview data: {:?}",
+        ok.json
+    );
+
+    // When Sam's own grant lacks read:records and emergency access supplies read:records,
+    // the preview must stay unavailable (emergency access never opens shared relatives).
+    b.grant_sam("guardian", &[]).await?;
+    let _req = b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    let denied = sam.get(&format!("/api/review/{item_id}/family-preview")).await?;
+    assert!(
+        denied.status == 403 || denied.status == 404 || denied.json["unavailable"] == json!(true),
+        "emergency access must not open family-preview: status={} body={:?}",
+        denied.status,
+        denied.json
+    );
     Ok(())
 }

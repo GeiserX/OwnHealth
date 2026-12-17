@@ -1268,6 +1268,127 @@ async fn test_a_held_fhir_resource_shows_only_with_its_scope_and_read_sensitive(
     Ok(())
 }
 
+/// #328 review round 4: a relative an export marked restricted (the generic restriction, no category
+/// label) is as sensitive in review as a labelled one. A `FamilyMemberHistory` a file import held
+/// unmapped shows its resource only with read:sensitive, a held relative (`member`) that carries the
+/// restriction does too, and its document counts as sensitive (`oh_held_is_sensitive`). The same
+/// relative without the restriction shows with read:records alone.
+#[tokio::test]
+async fn test_a_restricted_relative_held_in_review_needs_read_sensitive() -> R {
+    use ownhealth_core::family;
+    let a = app().await?;
+    let relative = |restricted: bool| {
+        let mut r = json!({"resourceType": "FamilyMemberHistory", "status": "completed",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "XGRFTH"}]},
+            "name": "Synthetic relative"});
+        if restricted {
+            family::mark_restricted(&mut r);
+            // our tag alone: no HL7 confidentiality code, no category label
+            r["meta"]["security"] = json!([]);
+        }
+        r
+    };
+    let held_resource = |resource: Value| {
+        json!({"projection": null, "note": "relationship not mapped", "resource_type": "FamilyMemberHistory",
+               "json_pointer": "/entry/1/resource", "src": {"import_ref": "familia#1"}, "resource": resource})
+    };
+    let held_member = |restricted: bool| json!({"projection": null, "member": {"relationship": "PGRFTH", "sensitivity": [], "restricted": restricted}});
+    let mut ids = Vec::new();
+    let mut docs = Vec::new();
+    for (name, payload) in [
+        ("restricted.json", held_resource(relative(true))),
+        ("plain.json", held_resource(relative(false))),
+        ("restricted-member.json", held_member(true)),
+        ("plain-member.json", held_member(false)),
+    ] {
+        let doc = carmen_document(&a, name, json!({})).await?;
+        let id = item(&a, "carmen", "fhir_unmapped", Some(payload), json!({})).await?;
+        sqlx::query("update review_item set document_id = $1 where id = $2")
+            .bind(doc)
+            .bind(id)
+            .execute(&a.rt.pool)
+            .await?;
+        ids.push(id);
+        docs.push(doc);
+    }
+    let shown = |grant: &'static [&'static str]| {
+        let a = &a;
+        let ids = ids.clone();
+        async move {
+            alex_on_carmen(a, grant).await?;
+            let (s, queue) = a.get("alex", "/review?profile=carmen").await?;
+            assert_eq!(s, StatusCode::OK, "{queue}");
+            let mut listed = Vec::new();
+            for (i, id) in ids.iter().enumerate() {
+                let in_list = queue["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|item| item["id"] == json!(id));
+                let one = a.get("alex", &format!("/review/{id}")).await?.0;
+                assert_eq!(
+                    in_list,
+                    one == StatusCode::OK,
+                    "{grant:?}: list and item disagree on {i}"
+                );
+                if in_list {
+                    listed.push(i);
+                }
+            }
+            anyhow::Ok(listed)
+        }
+    };
+    assert_eq!(
+        shown(&["read:summary", "read:records"]).await?,
+        [1, 3],
+        "a restricted relative held in review showed without read:sensitive"
+    );
+    assert_eq!(
+        shown(&["read:summary", "read:records", "read:sensitive"]).await?,
+        [0, 1, 2, 3],
+        "control: read:sensitive shows every one"
+    );
+    // the document of a held restricted relative is sensitive; the plain one's is not
+    let sensitive = |doc: Uuid| {
+        let pool = a.rt.pool.clone();
+        async move {
+            anyhow::Ok(
+                sqlx::query_scalar::<_, bool>("select oh_document_is_sensitive($1)")
+                    .bind(doc)
+                    .fetch_one(&pool)
+                    .await?,
+            )
+        }
+    };
+    assert!(
+        sensitive(docs[2]).await?,
+        "the document of a restricted held relative is not sensitive"
+    );
+    assert!(
+        !sensitive(docs[3]).await?,
+        "control: the plain held relative's document"
+    );
+    // A raw held resource counts through its document's `sensitive` flag, which the importer
+    // writes from every entry before any routes (fhir `Run::scan`); the SQL rule does not read
+    // `payload->'resource'`. Flag both documents of raw relatives as the importer does: the
+    // restricted one is sensitive, the plain one is not (#328 review round 5, Gemini 8).
+    for (i, restricted) in [(0, true), (1, false)] {
+        let flagged = ownhealth_ingest_structured::fhir::mapping::is_sensitive(&relative(restricted));
+        if flagged {
+            sqlx::query("update document set flags = flags || '{\"sensitive\": 1}' where id = $1")
+                .bind(docs[i])
+                .execute(&a.rt.pool)
+                .await?;
+        }
+        assert_eq!(
+            sensitive(docs[i]).await?,
+            restricted,
+            "the document of a held raw relative (restricted {restricted}) as the importer flags it"
+        );
+    }
+    Ok(())
+}
+
 /// CR-REVIEWPAGE: a page holds only items the reader may see. With 450 older held activity values a
 /// labs-only reviewer may not see and one newer lab value they may, the first page shows the lab value
 /// and `open` counts it. 450 is more than two read batches (review_shown::SCAN_BATCH, 200), so the lab
@@ -2917,5 +3038,610 @@ async fn review_lock_order_agent_accept_exhausted_retries_returns_conflict() -> 
     assert_eq!(body["detail"]["code"], "conflict");
     assert_eq!(status_of(&a, item).await?, "open");
     assert_eq!(count(&a, "observation", profile).await?, 0);
+    Ok(())
+}
+
+/// A shared relative Alex's caregiver grant on Carmen reads only when `sensitive` is false: an
+/// ancestor written by a person, manually linked to Carmen, with a free-text condition.
+async fn carmen_relative(a: &App, sensitive: bool) -> anyhow::Result<Uuid> {
+    use ownhealth_core::family::{FamilyCondition, MemberIn, ancestors};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let mut m = MemberIn::new(a.family.profile("carmen"), "MGRMTH");
+    m.display_name = Some("Synthetic grandmother".into());
+    m.deceased = true;
+    m.conditions.push(FamilyCondition {
+        kind: "other".into(),
+        text: Some("synthetic private wording".into()),
+        ..FamilyCondition::default()
+    });
+    if sensitive {
+        m.sensitivity = vec!["mental_health".into()];
+    }
+    let mut c = a.conn().await?;
+    let user = a.family.user("alex");
+    let made = ancestors::create(
+        &mut c,
+        &m,
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        "person",
+        Some(user),
+    )
+    .await?;
+    Ok(
+        sqlx::query_scalar("select ancestor_id from family_member where id = $1")
+            .bind(made.id)
+            .fetch_one(&mut *c)
+            .await?,
+    )
+}
+
+/// A conflict about a shared relative shows only to who sees the relative: a reader without
+/// read:sensitive is not listed it, does not count it, gets 404 on its detail and its dismiss, and the
+/// item that does show carries no field key, which may hold a condition's own words (#305 review
+/// round 2, finding 2).
+#[tokio::test]
+async fn test_a_family_conflict_shows_only_to_who_sees_its_relative() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &["read:records", "read:summary"]).await?;
+    let mut ids = Vec::new();
+    for sensitive in [true, false] {
+        let ancestor = carmen_relative(&a, sensitive).await?;
+        let payload = json!({"ancestor_id": ancestor, "fields": ["condition:text:synthetic private wording"],
+                             "digest_seen": Uuid::new_v4()});
+        ids.push(
+            item(
+                &a,
+                "carmen",
+                ownhealth_core::family::intake::CONFLICT,
+                Some(payload),
+                json!({}),
+            )
+            .await?,
+        );
+    }
+    let (hidden, shown) = (ids[0], ids[1]);
+    let (s, listed) = a.get("alex", "/review?profile=carmen").await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    let text = listed.to_string();
+    assert!(text.contains(&shown.to_string()), "positive control: {listed}");
+    assert!(!text.contains(&hidden.to_string()), "{listed}");
+    assert!(!text.contains("private wording"), "a field key leaks: {listed}");
+    assert_eq!(listed["open"], json!(1), "{listed}");
+    let (s, v) = a.get("alex", &format!("/review/{hidden}")).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, v) = a.post("alex", &format!("/review/{hidden}/dismiss"), None).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(status_of(&a, hidden).await?, "open");
+    let (s, v) = a.get("alex", &format!("/review/{shown}")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["payload"].get("fields").is_none(), "{v}");
+    let (s, me) = a.get("alex", "/me").await?;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!(me["review_open"], json!(1), "the count holds the hidden conflict: {me}");
+    Ok(())
+}
+
+/// A caller with a grant on the profile but no right to review there gets the answer a missing item
+/// gets for a family item hidden from them, and 403 only for one they would see (#305 review round 2,
+/// finding 8).
+#[tokio::test]
+async fn test_a_hidden_family_item_answers_as_a_missing_one_whatever_the_role() -> R {
+    let a = app().await?;
+    // Sam views Alex's profile only: no review role, no read:sensitive
+    let ancestor = {
+        use ownhealth_core::family::{MemberIn, ancestors};
+        use ownhealth_core::provenance::{SrcIn, SrcRef};
+        let mut m = MemberIn::new(a.family.profile("alex"), "MGRMTH");
+        m.display_name = Some("Synthetic grandmother".into());
+        m.deceased = true;
+        m.sensitivity = vec!["mental_health".into()];
+        let mut c = a.conn().await?;
+        let user = a.family.user("alex");
+        let made = ancestors::create(
+            &mut c,
+            &m,
+            &SrcRef::New(SrcIn::manual(Some(user))),
+            "person",
+            Some(user),
+        )
+        .await?;
+        sqlx::query_scalar::<_, Uuid>("select ancestor_id from family_member where id = $1")
+            .bind(made.id)
+            .fetch_one(&mut *c)
+            .await?
+    };
+    let payload = json!({"ancestor_id": ancestor, "fields": [], "digest_seen": Uuid::new_v4()});
+    let hidden = item(
+        &a,
+        "alex",
+        ownhealth_core::family::intake::CONFLICT,
+        Some(payload),
+        json!({}),
+    )
+    .await?;
+    let missing = Uuid::new_v4();
+    for path in ["", "/family-preview"] {
+        let (s, v) = a.get("sam", &format!("/review/{hidden}{path}")).await?;
+        let (s_missing, v_missing) = a.get("sam", &format!("/review/{missing}{path}")).await?;
+        assert_eq!((s, &v), (s_missing, &v_missing), "{path}");
+    }
+    let (s, v) = a
+        .post("sam", &format!("/review/{hidden}/accept"), Some(json!({})))
+        .await?;
+    let (s_missing, v_missing) = a
+        .post("sam", &format!("/review/{missing}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!((s, v), (s_missing, v_missing));
+    Ok(())
+}
+
+/// A relative a FHIR file holds on the local path (its patient does not match the profile) shows only
+/// while its file shows: another entry that makes the file sensitive hides it from a reader without
+/// read:sensitive, though the relative itself carries no tag (#305 review round 2, finding 2).
+#[tokio::test]
+async fn test_a_held_relative_from_a_sensitive_file_stays_closed_without_read_sensitive() -> R {
+    use ownhealth_core::documents::{NewDocument, create_document};
+    let a = app().await?;
+    alex_on_carmen(&a, &["read:summary", "read:records"]).await?;
+    let carmen = a.family.profile("carmen");
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": "synthetic-held", "entry": [
+        {"resource": {"resourceType": "Patient", "id": "subject", "name": [{"text": "Someone Unrelated"}],
+                      "birthDate": "1971-03-04"}},
+        {"resource": {"resourceType": "Condition", "id": "c1",
+            "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "HIV"}]},
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": "86406008"}]},
+            "subject": {"reference": "Patient/subject"}}},
+        {"resource": {"resourceType": "FamilyMemberHistory", "id": "r1", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Synthetic Relative", "deceasedDate": "1951",
+            "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]}}},
+    ]});
+    let data = serde_json::to_vec(&bundle)?;
+    let mut c = a.conn().await?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(carmen), &data)?;
+    let doc = create_document(
+        &mut c,
+        &NewDocument {
+            filename: Some("relatives.json"),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(carmen),
+                &sha,
+                "application/fhir+json",
+                data.len() as i64,
+            )
+        },
+    )
+    .await?
+    .id;
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_structured::fhir::import_fhir(&mut c, &a.rt.blobs, doc).await?;
+    let held: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'fhir_unmapped'
+         and payload->>'projection' = 'family_member'",
+    )
+    .bind(doc)
+    .fetch_one(&mut *c)
+    .await?;
+    drop(c);
+    let (s, listed) = a.get("alex", "/review?profile=carmen").await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    assert!(!listed.to_string().contains(&held.to_string()), "{listed}");
+    assert!(!listed.to_string().contains("Synthetic Relative"), "{listed}");
+    assert_eq!(
+        a.get("alex", &format!("/review/{held}")).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    // positive control: with read:sensitive the held relative shows
+    alex_on_carmen(&a, &["read:summary", "read:records", "read:sensitive"]).await?;
+    let (_, listed) = a.get("alex", "/review?profile=carmen").await?;
+    assert!(listed.to_string().contains(&held.to_string()), "{listed}");
+    Ok(())
+}
+
+/// An Apple Health export whose birth date is one day before `slug`'s, uploaded by alex and imported:
+/// (its document, its open birth-date item).
+async fn held_apple_export(a: &App, slug: &str, born: chrono::NaiveDate, days: i64) -> anyhow::Result<(Uuid, Uuid)> {
+    use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
+    let spec = ExportSpec {
+        days,
+        birth_date: born - chrono::Duration::days(1),
+        ..ExportSpec::default()
+    };
+    let mut buf = std::io::Cursor::new(Vec::new());
+    write_export_to(&mut buf, &spec)?;
+    let name = format!("export-{slug}-{days}.zip");
+    let bytes = buf.into_inner();
+    let (s, v) = a
+        .upload("alex", &[("profile", slug)], &[(name.as_str(), bytes.as_slice())])
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let kinds = ["import.apple_health".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    let (doc, item): (Uuid, Uuid) = sqlx::query_as(
+        "select d.id, r.id from document d join review_item r on r.document_id = d.id \
+         where d.filename = $1 and r.kind = 'document_identity' and r.status = 'open' \
+         and 'birth_date_one_day' = any(r.reasons)",
+    )
+    .bind(&name)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    Ok((doc, item))
+}
+
+/// The accept body of a reviewer who was shown these two birth dates.
+fn shown(export: &str, profile: &str) -> serde_json::Value {
+    json!({"edits": {"birth_dates": {"export": export, "profile": profile}}})
+}
+
+async fn confirm_audits(a: &App) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(args_summary, '') from audit_event where action = 'apple_health_birth_date_confirm' order by id",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?)
+}
+
+async fn confirmed_flag(a: &App, doc: Uuid) -> anyhow::Result<bool> {
+    Ok(
+        sqlx::query_scalar("select flags ? 'birth_date_confirmed' from document where id = $1")
+            .bind(doc)
+            .fetch_one(&a.rt.pool)
+            .await?,
+    )
+}
+
+async fn samples_of(a: &App, slug: &str) -> anyhow::Result<i64> {
+    count(a, "wearable_sample", a.family.profile(slug)).await
+}
+
+#[tokio::test]
+async fn an_apple_export_one_day_off_is_confirmed_by_who_may_import_and_audited() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex_born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", alex_born, 3).await?;
+    assert_eq!(samples_of(&a, "alex").await?, 0);
+    let (s, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    assert_eq!(listed["payload"]["export_birth_date"], "1979-05-13");
+    assert_eq!(listed["payload"]["profile_birth_date"], "1979-05-14");
+
+    // sam only reads alex's profile: no confirming
+    let (s, v) = a
+        .post("sam", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(status_of(&a, item).await?, "open");
+
+    // alex owns the profile: the same stored export imports, on the same profile
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/review/{item}/accept"),
+            Some(shown("1979-05-13", "1979-05-14")),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"id": item, "status": "accepted", "result_ids": []}));
+    let kinds = ["import.apple_health".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert!(samples_of(&a, "alex").await? > 0);
+    let (owner, born): (Uuid, Option<chrono::NaiveDate>) = sqlx::query_as(
+        "select d.profile_id, p.birth_date from document d join profile p on p.id = d.profile_id where d.id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!((owner, born), (a.family.profile("alex"), Some(alex_born)));
+    let audit: (Option<Uuid>, Option<Uuid>, Vec<String>, Option<String>) = sqlx::query_as(
+        "select actor_id, profile_id, resource_ids, args_summary from audit_event \
+         where action = 'apple_health_birth_date_confirm'",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        audit,
+        (
+            Some(a.family.user("alex")),
+            Some(a.family.profile("alex")),
+            vec![doc.to_string(), item.to_string()],
+            Some("export birth date 1979-05-13; profile birth date 1979-05-14".into()),
+        )
+    );
+
+    // alex is carmen's caregiver, with write rights: confirming carmen's export works the same way
+    let carmen_born = chrono::NaiveDate::from_ymd_opt(1955, 1, 30).unwrap_or_default();
+    let (_, carmen_item) = held_apple_export(&a, "carmen", carmen_born, 2).await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/review/{carmen_item}/accept"),
+            Some(shown("1955-01-29", "1955-01-30")),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert!(samples_of(&a, "carmen").await? > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn discarding_an_apple_export_one_day_off_retracts_it_and_closes_its_item() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex_born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", alex_born, 2).await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/documents/{doc}/retract"),
+            Some(json!({"reason": "not this person's export"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(status_of(&a, item).await?, "dismissed");
+    let status: String = sqlx::query_scalar("select status from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(status, "retracted");
+    assert_eq!(samples_of(&a, "alex").await?, 0);
+    let confirms = a
+        .count("select count(*) from audit_event where action = 'apple_health_birth_date_confirm'")
+        .await?;
+    assert_eq!(confirms, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirming_an_apple_export_after_the_profile_birth_date_changed_asks_again() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    // the export says 1979-05-13; the item is filed against 1979-05-14
+    let (doc, item) = held_apple_export(&a, "alex", born, 2).await?;
+    // while the item is open, the profile's birth date moves to the other side of the export's
+    sqlx::query("update profile set birth_date = '1979-05-12' where id = $1")
+        .bind(alex)
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/review/{item}/accept"),
+            Some(shown("1979-05-13", "1979-05-14")),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["detail"]["code"], "birth_date_changed", "{v}");
+    // nothing of the confirmation is kept: the item stays open and now names the current dates
+    assert_eq!(status_of(&a, item).await?, "open");
+    let (_, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(listed["payload"]["export_birth_date"], "1979-05-13");
+    assert_eq!(listed["payload"]["profile_birth_date"], "1979-05-12");
+    let flagged: bool = sqlx::query_scalar("select flags ? 'birth_date_confirmed' from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert!(!flagged);
+    let confirms = a
+        .count("select count(*) from audit_event where action = 'apple_health_birth_date_confirm'")
+        .await?;
+    assert_eq!(confirms, 0);
+    let kinds = ["import.apple_health".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert_eq!(samples_of(&a, "alex").await?, 0);
+
+    // the owner confirms the current pair: the export imports and no second item is filed
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/review/{item}/accept"),
+            Some(shown("1979-05-13", "1979-05-12")),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        confirm_audits(&a).await?,
+        vec!["export birth date 1979-05-13; profile birth date 1979-05-12".to_string()]
+    );
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert!(samples_of(&a, "alex").await? > 0);
+    let open: i64 = sqlx::query_scalar("select count(*) from review_item where document_id = $1 and status = 'open'")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(open, 0);
+    Ok(())
+}
+
+/// Two review pages show the same held export with 1979-05-13 against 1979-05-14. The profile's birth
+/// date then moves to 1979-05-12. The first page's accept is refused and the item now names
+/// 1979-05-12. The second page still shows 1979-05-14: its accept must not confirm the new pair, which
+/// it never displayed.
+#[tokio::test]
+async fn a_stale_review_page_cannot_confirm_dates_it_never_showed() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", born, 2).await?;
+    sqlx::query("update profile set birth_date = '1979-05-12' where id = $1")
+        .bind(alex)
+        .execute(&a.rt.pool)
+        .await?;
+    let accept = format!("/review/{item}/accept");
+    // the first page: refused, and the item is refreshed to the current dates
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-14"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (_, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(listed["payload"]["profile_birth_date"], "1979-05-12");
+    // the second, stale page sends what it showed: refused too, before anything is recorded
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-14"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["detail"]["code"], "birth_date_changed", "{v}");
+    // an accept that names no dates is refused: it could only act on what the item says by then
+    for body in [json!({}), json!({"edits": {"birth_dates": {"export": "1979-05-13"}}})] {
+        let (s, v) = a.post("alex", &accept, Some(body)).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(v.to_string().contains("edits.birth_dates"), "{v}");
+    }
+    // so is one about another export date
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-11", "1979-05-12"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert!(!confirmed_flag(&a, doc).await?);
+    assert!(confirm_audits(&a).await?.is_empty());
+    let kinds = ["import.apple_health".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert_eq!(samples_of(&a, "alex").await?, 0);
+
+    // a page showing the current dates confirms them, and the record and audit name exactly those
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-12"))).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let flag: serde_json::Value =
+        sqlx::query_scalar("select flags -> 'birth_date_confirmed' from document where id = $1")
+            .bind(doc)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(
+        (&flag["export"], &flag["profile"]),
+        (&json!("1979-05-13"), &json!("1979-05-12"))
+    );
+    assert_eq!(
+        confirm_audits(&a).await?,
+        vec!["export birth date 1979-05-13; profile birth date 1979-05-12".to_string()]
+    );
+    Ok(())
+}
+
+/// A held export says 1979-05-13 against a profile date of 1979-05-14. The profile then moves to
+/// 1979-05-16, two days from the export. The refused confirmation refreshes the item to the new pair
+/// and marks it as no longer confirmable, so the page stops offering a confirmation that can only be
+/// refused. If the profile comes back to one day off, the next refusal makes it confirmable again.
+#[tokio::test]
+async fn an_apple_export_two_days_off_after_a_refresh_is_no_longer_confirmable() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", born, 2).await?;
+    let set_born = |date: &'static str| {
+        sqlx::query("update profile set birth_date = $2::date where id = $1")
+            .bind(alex)
+            .bind(date)
+            .execute(&a.rt.pool)
+    };
+    let accept = format!("/review/{item}/accept");
+    let reasons = |listed: &serde_json::Value| listed["reasons"].clone();
+
+    set_born("1979-05-16").await?;
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-14"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["detail"]["code"], "birth_date_changed", "{v}");
+    let (_, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(listed["payload"]["profile_birth_date"], "1979-05-16");
+    // two days apart: the item no longer says one day, so the page offers no confirmation
+    assert_eq!(reasons(&listed), json!(["birth_date_mismatch"]), "{listed}");
+    // an accept of the pair it now names is refused too, and leaves it as it is
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-16"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (_, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(reasons(&listed), json!(["birth_date_mismatch"]), "{listed}");
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert!(!confirmed_flag(&a, doc).await?);
+    assert!(confirm_audits(&a).await?.is_empty());
+
+    // the profile comes back to one day off: the next refusal makes the item confirmable again
+    set_born("1979-05-14").await?;
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-16"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (_, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(listed["payload"]["profile_birth_date"], "1979-05-14");
+    assert_eq!(reasons(&listed), json!(["birth_date_one_day"]), "{listed}");
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-14"))).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        confirm_audits(&a).await?,
+        vec!["export birth date 1979-05-13; profile birth date 1979-05-14".to_string()]
+    );
+    Ok(())
+}
+
+/// Discarding a held export that is no longer confirmable closes its item: no dead end.
+#[tokio::test]
+async fn discarding_an_apple_export_two_days_off_closes_its_item() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", born, 2).await?;
+    sqlx::query("update profile set birth_date = '1979-05-16' where id = $1")
+        .bind(alex)
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/review/{item}/accept"),
+            Some(shown("1979-05-13", "1979-05-14")),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/documents/{doc}/retract"),
+            Some(json!({"reason": "not this person's export"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(status_of(&a, item).await?, "dismissed");
+    assert_eq!(samples_of(&a, "alex").await?, 0);
+    Ok(())
+}
+
+/// The profile's birth date meanwhile became the export's: nothing is left to confirm. The accept keeps
+/// the export and imports it, and the audit says only that the item was accepted, never that a pair of
+/// dates one day apart was confirmed.
+#[tokio::test]
+async fn accepting_once_the_profile_carries_the_export_date_confirms_nothing() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", born, 2).await?;
+    sqlx::query("update profile set birth_date = '1979-05-13' where id = $1")
+        .bind(alex)
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/review/{item}/accept"),
+            Some(shown("1979-05-13", "1979-05-14")),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(status_of(&a, item).await?, "accepted");
+    assert!(!confirmed_flag(&a, doc).await?);
+    assert!(confirm_audits(&a).await?.is_empty());
+    let accepts = a
+        .count("select count(*) from audit_event where action = 'review_accept'")
+        .await?;
+    assert_eq!(accepts, 1);
+    let kinds = ["import.apple_health".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert!(samples_of(&a, "alex").await? > 0);
     Ok(())
 }
