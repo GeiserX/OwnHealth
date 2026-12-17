@@ -346,17 +346,11 @@ async fn normalize_with_previous(
             b.carried_ucum = carried_ucum_for(rc.value_ucum.as_deref(), rc.printed_unit.as_deref());
             b
         }
-        (None, None) => {
-            let unit_in = match previous {
-                Some(old) if old.printed_unit.as_deref() == row.printed_unit => UnitInput::unchanged(
-                    prev_source_ucum.as_deref(),
-                    (!identity_changed).then_some(old.unit_ucum.as_deref()).flatten(),
-                    row.printed_unit,
-                ),
-                _ => row.printed_unit.map(UnitInput::Display),
-            };
-            read_basis(BoundsSource::Printed, unit_in, range_lang)
-        }
+        (None, None) => read_basis(
+            BoundsSource::Printed,
+            UnitInput::from_pair(prev_source_ucum.as_deref(), row.printed_unit),
+            range_lang,
+        ),
     };
     if received.is_none() {
         basis.carried_ucum = carried_ucum_for(prev_source_ucum.as_deref(), row.printed_unit);
