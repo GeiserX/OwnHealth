@@ -12,6 +12,7 @@
 pub mod activity;
 pub mod care_plans;
 pub mod change;
+pub mod doc_ref;
 pub mod documents;
 pub mod drug;
 pub mod family_records;
@@ -38,7 +39,6 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset,
 use ownhealth_core::access::{self, Permission, Principal, ProfileRef, Scopes};
 use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
 use ownhealth_core::mcp_receipts::lock_token;
-use ownhealth_core::pyjson::py_isoformat;
 use ownhealth_core::{Error, Runtime};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -47,8 +47,7 @@ use uuid::Uuid;
 
 use crate::egress::{Admission, Egress, Sealed};
 use crate::envelope::{
-    self, Fields, ToolError, collect_src_ids, count_facts, decode_cursor, dumps, encode_cursor, estimate_tokens,
-    query_hash, tokens_of,
+    self, Fields, ToolError, collect_src_ids, count_facts, dumps, estimate_tokens, query_hash, tokens_of,
 };
 use crate::gate::{self, GenomeGate, Withheld};
 use crate::limits::{self, Limits, Usage};
@@ -177,6 +176,9 @@ pub struct Call<'c> {
     pub tool: String,
     /// The profile household's age of majority (`access::majority`), read once per call.
     pub majority: i32,
+    /// The household's shared family history this call reads at: captured for a current read,
+    /// carried by a v2 cursor to its later pages. None for an explicit `as_of`.
+    pub family_history: Option<ownhealth_core::family::shared::History>,
 }
 
 impl Call<'_> {
@@ -353,9 +355,10 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 25] = [
+pub static REGISTRY: [&ToolSpec; 26] = [
     &imports::APPEND,
     &imports::BEGIN,
+    &imports::CANCEL,
     &drug::SPEC,
     &page::SPEC,
     &family_records::SPEC,
@@ -385,6 +388,7 @@ const V2_REGISTRY: &[&ToolSpec] = &[
     &documents::SPEC,
     &imports::APPEND,
     &imports::BEGIN,
+    &imports::CANCEL,
     &imports::STATUS,
     &imports::SUBMIT,
     &profiles::SPEC,
@@ -579,7 +583,7 @@ pub async fn db_now(conn: &mut PgConnection) -> ToolResult<DateTime<FixedOffset>
     Ok(now.fixed_offset())
 }
 
-/// What this token can reach on at least one of its profiles; tools/list is filtered by it.
+/// What this token can reach on at least one of its profiles. Tool discovery checks each separately.
 pub async fn union_scopes(conn: &mut PgConnection, principal: &Principal) -> Result<Scopes, Error> {
     let mut out = Scopes::new();
     for perm in access::accessible_profiles(conn, principal).await? {
@@ -1013,6 +1017,9 @@ fn v2_schema_error(v: &jsonschema::Validator, instance: &Value) -> Option<ToolEr
 }
 
 fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
+    if spec.name == propose::SPEC.name {
+        propose::check_limits(args)?;
+    }
     let v2 = spec.is_v2();
     if let Some(v) = VALIDATORS.get(spec.name) {
         let instance = Value::Object(args.clone());
@@ -1068,15 +1075,14 @@ async fn run(
     egress: &Egress,
 ) -> ToolResult<Sealed> {
     let v2 = spec.is_v2();
-    if v2 && !spec.profile_bound {
+    if !v2 || !spec.profile_bound {
         let profiles = access::accessible_profiles(&mut *conn, principal).await?;
-        if !v2_contract::can_discover(spec, &profiles, &Scopes::new()) {
-            return Err(spec_scope_missing(spec, None).into());
-        }
-    } else if !v2 {
-        let held = union_scopes(&mut *conn, principal).await?;
-        if !spec.visible(&held) {
-            return Err(spec_scope_missing(spec, Some(&held)).into());
+        if !v2_contract::can_discover(spec, &profiles) {
+            // Use the union only to explain missing scopes. Split grants still fail the
+            // per-profile check above, even if the union would satisfy the tool.
+            let held: Scopes = profiles.into_iter().flat_map(|p| p.scopes).collect();
+            let partial = (!v2 && !spec.visible(&held)).then_some(&held);
+            return Err(spec_scope_missing(spec, partial).into());
         }
     }
     validate_args(spec, args)?;
@@ -1167,38 +1173,34 @@ async fn run(
         as_of.at = Some(db_now(&mut *conn).await?);
     }
     let secret = rt.settings.secret_key.clone();
-    if v2 && let Some(cursor) = args.get("cursor").and_then(Value::as_str) {
+    let mut family_history = None;
+    // Every cursor is sealed: its sort key can hold a raw id or date that a pseudonymous or minimal
+    // token must never read, so no tool hands out a cursor an agent can decode.
+    if let Some(cursor) = args
+        .get("cursor")
+        .and_then(Value::as_str)
+        .filter(|c| v2 || !c.is_empty())
+    {
         let page = v2_contract::decode_page(&secret, &qhash, cursor)?;
-        as_of.day = page.cutoff.date_naive();
-        as_of.label = as_of.day.to_string();
         as_of.at = Some(page.cutoff);
-        inner = Some(page.after);
-    } else if let Some(cursor) = args.get("cursor").and_then(Value::as_str).filter(|c| !c.is_empty()) {
-        let (cur_as_of, key) = decode_cursor(&secret, cursor, &qhash).map_err(|e| {
-            ToolError::fix(
-                "bad_input",
-                format!("Bad cursor: {e}."),
-                "Repeat the call without cursor.",
-            )
-        })?;
-        offset = match key.get("off") {
-            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
-            _ => 0,
-        };
-        inner = key.get("inner").cloned().filter(|v| !v.is_null());
-        if let Some(a) = cur_as_of {
-            let at = DateTime::parse_from_rfc3339(&a)
-                .ok()
-                .or_else(|| parse_iso_datetime(&a))
-                .ok_or_else(|| {
-                    ToolError::fix(
-                        "bad_input",
-                        "Bad cursor: malformed cursor.",
-                        "Repeat the call without cursor.",
-                    )
-                })?;
-            as_of.at = Some(at);
+        // later pages read shared relatives at the history the first page captured
+        family_history = page.family_history;
+        if v2 {
+            as_of.day = page.cutoff.date_naive();
+            as_of.label = as_of.day.to_string();
+            inner = Some(page.after);
+        } else {
+            offset = page.after.get("off").and_then(Value::as_u64).unwrap_or(0) as usize;
+            inner = page.after.get("inner").cloned().filter(|v| !v.is_null());
         }
+    }
+
+    if v2
+        && requested_as_of.is_none()
+        && args.get("cursor").is_none()
+        && let Some(household) = principal.household_id
+    {
+        family_history = Some(ownhealth_core::family::shared::capture(&mut *conn, household).await?);
     }
 
     let token_id = principal.token_id.unwrap_or_default();
@@ -1233,6 +1235,7 @@ async fn run(
         limits: lim,
         tool: spec.name.to_string(),
         majority,
+        family_history,
     };
     let answer = if transfer && !spec.read_only {
         let lock = token_lock.as_ref().ok_or_else(v2_contract::scope_missing)?;
@@ -1264,8 +1267,9 @@ async fn run(
         return Err(ToolError::fix(
             "egress_budget_exhausted",
             "This token's daily budget is used up.",
-            "It resets at 00:00 in the install's timezone; a person can raise it in Settings.",
+            "It resets at 00:00 in the install's timezone, on resets_on. Until then ask for less: a lower limit or narrower filters.",
         )
+        .with("resets_on", json!(day.succ_opt().unwrap_or(day).to_string()))
         .with("facts_today", json!(usage.facts))
         .with("bytes_today", json!(usage.bytes))
         .into());
@@ -1441,7 +1445,7 @@ async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) -> 
     Ok(gate::prune_v2(data, &hidden, withheld))
 }
 
-/// Prune, redact, cut to the budget, sign the cursor, render the text block.
+/// Prune, redact, cut to the budget, seal the cursor, render the text block.
 async fn finish_envelope(
     call: &mut Call<'_>,
     mut answer: Answer,
@@ -1496,10 +1500,26 @@ async fn finish_envelope(
         Some(a) => a,
         None => db_now(&mut *call.conn).await?,
     };
-    let pin_s = py_isoformat(&pin);
+    // every page carries the family history the first page captured (section 5.3)
+    let seal = |after: Value| {
+        v2_contract::encode_page(
+            secret,
+            qhash,
+            &v2_contract::Cursor {
+                cutoff: pin,
+                after,
+                family_history: call.family_history,
+            },
+        )
+    };
     let profile = match call.perm.as_ref() {
-        // a slug is a first name: minimal mode names the profile by its opaque handle on every tool
-        Some(p) if answer.keyset.is_some() || v2 || call.mode == "minimal" => {
+        // a slug is a first name: minimal mode names the profile by its opaque handle on every tool;
+        // a legacy tool with a keyset (list_pending_documents) otherwise keeps naming it by slug
+        Some(p)
+            if v2
+                || call.mode == "minimal"
+                || (answer.keyset.is_some() && spec(&call.tool).is_some_and(ToolSpec::is_v2)) =>
+        {
             if call.mode == "minimal" {
                 json!(v2_contract::minimal_profile_handle(secret, call.principal, p))
             } else {
@@ -1510,6 +1530,8 @@ async fn finish_envelope(
         None => json!(answer.profile_slug),
     };
 
+    // the cursor format the call's decoder reads (`spec.is_v2()`, as `call_tool` decodes it)
+    let v2_cursor = spec(&call.tool).is_some_and(ToolSpec::is_v2);
     let build = |n: usize| -> ToolResult<(Sealed, String, bool)> {
         let mut d = data.clone();
         let mut more = false;
@@ -1518,7 +1540,14 @@ async fn finish_envelope(
             d.insert(k.to_string(), Value::Array(items[..n.min(items.len())].to_vec()));
             more = n < items.len();
             if answer.keyset.is_none() && more {
-                cursor_key = Some(json!({"off": call.offset + n}));
+                let mut cursor = json!({"off": call.offset + n});
+                if call.tool == propose::SPEC.name {
+                    cursor["inner"] = json!(propose::page_seal(
+                        d["proposal_id"].as_str().unwrap_or_default(),
+                        data.get(k)
+                    ));
+                }
+                cursor_key = Some(cursor);
             }
         }
         if let Some(inner) = &answer.inner_next_cursor
@@ -1532,19 +1561,17 @@ async fn finish_envelope(
                     .as_ref()
                     .and_then(|keys| n.checked_sub(1).and_then(|i| keys.get(i)))
             {
-                Some(v2_contract::encode_page(
-                    secret,
-                    qhash,
-                    &v2_contract::Cursor {
-                        cutoff: pin,
-                        after: last.clone(),
-                    },
-                )?)
+                // a legacy tool reads its key back as the inner cursor
+                Some(seal(if v2_cursor {
+                    last.clone()
+                } else {
+                    json!({"inner": last})
+                })?)
             } else {
                 None
             }
         } else {
-            cursor_key.map(|k| encode_cursor(secret, qhash, &pin_s, &k))
+            cursor_key.map(seal).transpose()?
         };
         if let Some(f) = answer.finalize {
             d = f(d);
@@ -1580,9 +1607,24 @@ async fn finish_envelope(
         Ok((sealed, body_text, fits))
     };
 
-    let (env, body_text, fits) = build(items.len())?;
-    if fits || items.is_empty() {
-        return Ok((env, body_text));
+    // An answer that cannot fit even with one item says so: an agent must not read an overrun
+    // as a whole answer that happened to be long.
+    let over = |(sealed, body_text, fits): (Sealed, String, bool)| {
+        let sealed = if fits {
+            sealed
+        } else {
+            sealed.frame(|mut env| {
+                if let Some(b) = env.get_mut("budget").and_then(Value::as_object_mut) {
+                    b.insert("over_budget".into(), Value::Bool(true));
+                }
+                env
+            })
+        };
+        (sealed, body_text)
+    };
+    let first = build(items.len())?;
+    if first.2 || items.is_empty() {
+        return Ok(over(first));
     }
     // always return at least one item, so paging moves forward
     let (mut lo, mut hi) = (1usize, items.len() - 1);
@@ -1600,7 +1642,7 @@ async fn finish_envelope(
             hi = mid - 1;
         }
     }
-    Ok((best.0, best.1))
+    Ok(over(best))
 }
 
 /// Finish the envelope and record any document content before the read can commit.
@@ -1633,6 +1675,7 @@ pub async fn finish(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use ownhealth_core::pyjson::py_isoformat;
 
     #[tokio::test]
     async fn submit_proposal_cap_uses_the_day_charged_by_the_pipeline() -> anyhow::Result<()> {
@@ -1664,7 +1707,7 @@ mod tests {
         let principal = access::live_mcp_principal(&mut tx, token.id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("live test token"))?;
-        let access = TransferAccess::for_document_token(&mut tx, token.id, profile).await?;
+        let access = TransferAccess::for_mcp_token(&mut tx, token.id, profile).await?;
         let staging = ownhealth_core::documents::import_transfer::begin_document(
             &mut tx,
             &rt.blobs,

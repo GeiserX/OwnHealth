@@ -75,18 +75,21 @@ async fn argument_errors_read_as_python_jsonschema_wrote_them() -> R {
     Ok(())
 }
 
-/// Shipped schemas and simpler v2 schemas remain covered by the legacy walker.
+/// Conditional schemas use the JSON Schema validator. Simple schemas keep the legacy wording.
 #[test]
-fn every_tool_schema_is_walked() {
+fn every_tool_schema_is_walked() -> R {
     use ownhealth_mcp::tools::{REGISTRY, pyschema};
-    for spec in REGISTRY
-        .into_iter()
-        .filter(|spec| !matches!(spec.name, "propose_change" | "begin_import"))
-    {
+    let invalid = json!({"profile": 1, "unexpected": [1.5, null]});
+    for spec in REGISTRY {
         let schema = (spec.input_schema)();
-        let walked = pyschema::iter_errors(&json!({"profile": 1, "unexpected": [1.5, null]}), &schema);
-        assert!(walked.is_some_and(|e| !e.is_empty()), "{}", spec.name);
+        if schema.get("allOf").is_some() || schema.get("if").is_some() {
+            assert!(!jsonschema::validator_for(&schema)?.is_valid(&invalid), "{}", spec.name);
+        } else {
+            let walked = pyschema::iter_errors(&invalid, &schema);
+            assert!(walked.is_some_and(|e| !e.is_empty()), "{}", spec.name);
+        }
     }
+    Ok(())
 }
 
 /// Conditional limits in the import schema use the v2 JSON Schema validator.
@@ -111,5 +114,26 @@ fn begin_import_schema_enforces_the_fhir_limit() -> R {
     assert!(!validator.is_valid(&arguments));
     arguments["format"] = json!("pdf");
     assert!(validator.is_valid(&arguments));
+    Ok(())
+}
+
+/// A daily wearables CSV is capped at the size the import accepts, not the document cap.
+#[test]
+fn begin_import_schema_enforces_the_daily_csv_limit() -> R {
+    let schema = (ownhealth_mcp::tools::imports::BEGIN.input_schema)();
+    let validator = jsonschema::validator_for(&schema)?;
+    let maximum = ownhealth_core::derived_wearables::MAX_BYTES;
+    let mut arguments = json!({
+        "profile": "alex",
+        "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f771",
+        "purpose": ownhealth_core::derived_wearables::KIND,
+        "format": ownhealth_core::derived_wearables::FORMAT,
+        "filename": "synthetic.csv",
+        "bytes": maximum,
+        "sha256": "0".repeat(64)
+    });
+    assert!(validator.is_valid(&arguments));
+    arguments["bytes"] = json!(maximum + 1);
+    assert!(!validator.is_valid(&arguments));
     Ok(())
 }

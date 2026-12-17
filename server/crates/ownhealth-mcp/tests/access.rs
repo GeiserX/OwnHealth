@@ -279,3 +279,64 @@ async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
     }
     Ok(())
 }
+
+/// A tool shows only when one profile holds every scope it needs: a scope granted on one profile and
+/// another granted on a second never add up to a tool neither profile can use.
+#[tokio::test]
+async fn split_grants_never_add_up_to_a_tool() -> R {
+    let w = world().await?;
+    let grant = |slug: &'static str, cats: &'static [&'static str]| {
+        let w = &w;
+        async move {
+            sqlx::query("update profile_grant set categories = $1 where user_id = $2 and profile_id = $3")
+                .bind(cats.iter().map(|c| c.to_string()).collect::<Vec<_>>())
+                .bind(w.user("alex"))
+                .bind(w.pid(slug))
+                .execute(&w.db.pool)
+                .await
+        }
+    };
+    grant("alex", &["read:documents_text"]).await?;
+    grant("lucia", &["write:propose"]).await?;
+    let token = w
+        .token(Tok {
+            profiles: vec!["alex", "lucia"],
+            ..Tok::default()
+        })
+        .await?;
+    let c = w.connect(&token).await?;
+    assert!(!c.tool_names().await?.contains("get_document_page"));
+    let e = c
+        .call_tool(
+            "get_document_page",
+            json!({"doc_id": "doc_undated_00000000", "page": 1}),
+        )
+        .await?
+        .err();
+    assert_eq!(e["code"], "scope_missing");
+
+    grant("alex", &["read:documents_text", "write:propose"]).await?;
+    let c = w.connect(&token).await?;
+    assert!(c.tool_names().await?.contains("get_document_page"));
+    Ok(())
+}
+
+/// The timeline is offered only to scopes it has events for; vitals and wearables readers go to
+/// their own tools.
+#[tokio::test]
+async fn the_timeline_is_offered_only_with_an_event_scope() -> R {
+    let w = world().await?;
+    for (granted, offered) in [
+        (&["read:wearables", "read:vitals"][..], false),
+        (&["read:labs"][..], true),
+        (&["read:records"][..], true),
+    ] {
+        let c = w.connect(&w.tok_scopes(scopes(granted)).await?).await?;
+        let names = c.tool_names().await?;
+        assert_eq!(names.contains("get_timeline"), offered, "{granted:?}");
+        if !offered {
+            assert!(names.contains("get_wearables") || names.contains("search_observations"));
+        }
+    }
+    Ok(())
+}

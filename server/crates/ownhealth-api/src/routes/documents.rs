@@ -76,12 +76,12 @@ pub(super) async fn genome_step_up_is_fresh(conn: &mut PgConnection, principal: 
 }
 
 const COLS: &str = "d.id, d.profile_id, d.filename, d.doc_type, d.provider_name, d.collected_at, d.pages, d.status, \
-                    d.flags, d.mime, d.size_bytes, d.created_at";
+                    d.flags, d.mime, d.size_bytes, d.created_at, d.identity_match";
 
 /// The import flags that tell what a document holds that the reader may not see: the C-CDA section
 /// titles, how many sensitive or unprojected resources the import held, and the import's own summary,
 /// whose review counts take in the items the review list hides. They need read:sensitive.
-const SENSITIVE_FLAGS: [&str; 4] = ["ccda", "import", "sensitive", "unprojected"];
+const SENSITIVE_FLAGS: [&str; 5] = ["ccda", "import", "sensitive", "unprojected", "clinical_archive"];
 
 /// A SMART Health Card's rows: type, date and `name: value` of every resource on the card, so the
 /// file's own content. They show on the terms of the file ([`visible_document`] with `content`): a
@@ -299,6 +299,11 @@ async fn check_document_row(
     let doc_type = json_row.get("doc_type").and_then(Value::as_str);
     let cgm = json_row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
     let doc_scope = scope_for(doc_type, cgm);
+    if json_row.get("flags").and_then(|f| f.get("archive_private")) == Some(&Value::Bool(true))
+        && !perm.own_only().may_read_sensitive("read:records")
+    {
+        return Err(unknown_document());
+    }
     let scopes = [Some(doc_scope), scope_extra];
     for scope in scopes.into_iter().flatten() {
         if !perm.has(scope) {
@@ -332,7 +337,7 @@ async fn check_document_row(
     })
 }
 
-fn hex(b: &[u8]) -> String {
+pub(super) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -393,6 +398,9 @@ pub async fn list_for(
         "d.profile_id = $1".to_string(),
         format!("({scope}) in ('{}')", readable.join("', '")),
     ];
+    if !perm.own_only().may_read_sensitive("read:records") {
+        wh.push("not (d.flags ? 'archive_private')".into());
+    }
     wh.push("($2::text is null or d.doc_type = $2)".into());
     if fhir_newest {
         wh.push(FHIR_IMPORT.into());
@@ -637,7 +645,14 @@ async fn document_file(
     Ok((
         file_headers(mime),
         [
-            (header::CONTENT_DISPOSITION, "inline".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                if mime == ownhealth_core::archive::MIME || mime == "application/octet-stream" {
+                    "attachment".to_string()
+                } else {
+                    "inline".to_string()
+                },
+            ),
             (header::CONTENT_LENGTH, size.to_string()),
         ],
         body,
@@ -808,6 +823,23 @@ pub async fn reassign_document(
     };
 
     let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
+    // A move of a document with shared-relative placements closes and opens them, which writes the
+    // household's history: its head comes before the profile and document locks below (#305
+    // review, finding 9). Only a document of the caller's household takes it: another household's
+    // id waits on nothing. A document with no placements writes no history and takes no head,
+    // unless a first family import adds placements before the locks below are held: the loop
+    // then starts over with the head first (round 2, finding 6).
+    let household_of = async |conn: &mut PgConnection| -> R<Option<Uuid>> {
+        let h: Option<Uuid> = sqlx::query_scalar("select household_id from document where id = $1")
+            .bind(document_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(h.filter(|h| principal.household_id == Some(*h)))
+    };
+    let mut head = false;
+    if household_of(&mut *conn).await?.is_some() {
+        head = ownhealth_core::family::intake::lock_for_document_event(&mut *conn, document_id).await?;
+    }
     let mut attempts = 0usize;
     let target = 'attempt: loop {
         attempts += 1;
@@ -907,6 +939,14 @@ pub async fn reassign_document(
             sp.rollback().await?;
             continue;
         };
+        if !head && ownhealth_core::family::intake::tracked(&mut sp, document_id).await? {
+            sp.rollback().await?;
+            if let Some(household) = household_of(&mut *conn).await? {
+                ownhealth_core::family::shared::lock_history(&mut *conn, household).await?;
+                head = true;
+            }
+            continue;
+        }
         // Classification and scope flags may have changed while we waited for the locks.
         let mut doc = visible_document(&mut sp, principal, document_id, None, false).await?;
         doc.perm = source_perm;

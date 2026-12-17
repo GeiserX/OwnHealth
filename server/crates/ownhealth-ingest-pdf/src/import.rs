@@ -7,6 +7,7 @@ use std::sync::RwLock;
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept, failed_reasons};
+use ownhealth_core::archive::PrintedTiming;
 use ownhealth_core::arrive::{enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::dedup::{
@@ -15,12 +16,12 @@ use ownhealth_core::dedup::{
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{
-    CommitOptions, ObservationIn, confirm_observation, supersede_observation_with_options,
+    CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, supersede_observation_with_options,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
-    payload_precision, put_precision, submit_candidate,
+    payload_precision, put_precision, submit_archive_candidate, submit_candidate,
 };
 use ownhealth_core::review_locks::DocumentState;
 use ownhealth_core::{Error, Result};
@@ -31,7 +32,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
-use crate::classify::{HouseholdMember, fold, identity_match_in_household, name_tokens};
+use crate::classify::{HouseholdMember, PrintedClock, fold, identity_match_in_household, name_tokens};
 use crate::extract::{Extraction, extract, extract_model};
 use crate::pages::page_phashes;
 use crate::tables::Row;
@@ -91,13 +92,15 @@ struct Doc {
     /// The locked original of an email PDF (`flags.encrypted`); its unlocked copy is the one read.
     encrypted: bool,
     reviewed_ingest: bool,
+    archive_source: bool,
 }
 
 async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
     let row = sqlx::query(
         "select id, household_id, profile_id, status, mime, blob_sha256, doc_type, created_at, \
          coalesce(flags->>'encrypted' = 'true', false) as encrypted, \
-         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest from document where id = $1",
+         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest, \
+         coalesce(flags->'archive_source' = 'true'::jsonb, false) as archive_source from document where id = $1",
     )
     .bind(document_id)
     .fetch_optional(conn)
@@ -114,6 +117,7 @@ async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Opti
             created_at: r.try_get("created_at")?,
             encrypted: r.try_get("encrypted")?,
             reviewed_ingest: r.try_get("reviewed_ingest")?,
+            archive_source: r.try_get("archive_source")?,
         })
     })
     .transpose()
@@ -436,14 +440,8 @@ async fn import_locked(
     let (effective_at, date_check) = effective_at(&ext, &profile);
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
-    // a collection date printed without a time reads as midnight: level 3 cannot tell two draws apart.
-    // A printed 00:00 is a time. With no collection date the fallback date states no timing.
-    let time_known = ext.cls.collected_at.is_some() && ext.cls.collected_clock;
-    let effective_precision = match ext.cls.collected_at {
-        None => ownhealth_core::observations::EffectivePrecision::Unspecified,
-        Some(_) if time_known => ownhealth_core::observations::EffectivePrecision::Exact,
-        Some(_) => ownhealth_core::observations::EffectivePrecision::Date,
-    };
+    let (effective_precision, timing) = printed_timing(&ext.cls);
+    let time_known = timing == PrintedTiming::Exact;
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
 
@@ -598,8 +596,12 @@ async fn import_locked(
             effective_precision,
             checks,
         };
-        if doc.reviewed_ingest {
-            let result = submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?;
+        if doc.reviewed_ingest || doc.archive_source {
+            let result = if doc.archive_source {
+                submit_archive_candidate(&mut *conn, run_id, &cand, identity, threshold, provisional, timing).await?
+            } else {
+                submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
+            };
             summary.queued += 1;
             for reason in &result.reasons {
                 bump(&mut summary, reason);
@@ -860,6 +862,7 @@ async fn store_pages(
 ) -> Result<()> {
     let stored = ext.trusted_cls.as_ref().unwrap_or(&ext.cls);
     let cfg = fts_config(stored.language.as_deref());
+    let mut layers = Vec::new();
     for page in &ext.pdf.pages {
         let is_ocr = ocr.is_some_and(|o| o.pages.iter().any(|p| p.page_no == page.page_no));
         if ocr.is_some() && !is_ocr {
@@ -878,7 +881,22 @@ async fn store_pages(
             "height": page.height,
             "words": page.words.iter().map(|w| w.as_dict()).collect::<Vec<_>>(),
         });
-        let words_sha = blobs.put_bytes(owner, &serde_json::to_vec(&layer)?)?;
+        layers.push((page, is_ocr, layer_kind, serde_json::to_vec(&layer)?));
+    }
+    // The word layers land under their write claims. This import holds the document row, so the claims
+    // are tried, never waited for: a removal of the same bytes that holds or waits for its claim makes
+    // the import fail and run again.
+    let shas: Vec<String> = layers
+        .iter()
+        .map(|(.., bytes)| ownhealth_core::blobs::sha256_of(bytes))
+        .collect();
+    let Some(claim) = ownhealth_core::blobs::try_claim_writes(&mut *conn, owner, &shas).await? else {
+        return Err(Error::Lifecycle(
+            "a removal of the same bytes holds a word layer's claim; the import runs again".into(),
+        ));
+    };
+    for (page, is_ocr, layer_kind, bytes) in layers {
+        let words_sha = blobs.write_bytes(&claim, owner, &bytes)?;
         sqlx::query(
             "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, words_blob, \
              flags, text_content, fts, word_layer, text_simhash) values ($1, $2, $3, $4, $5, $6, $7, $8, \
@@ -1299,6 +1317,13 @@ pub(crate) async fn accept_identity(
         .document_id
         .ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
     let locked = locked.ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
+    // an Apple Health export held for a birth date one day off: kept on its profile, the owner
+    // confirms the two dates they were shown, and its import runs again
+    if ownhealth_ingest_structured::apple_health::holds_birth_date(item) && Some(target) == item.profile_id {
+        use ownhealth_ingest_structured::apple_health::{BirthDates, confirm_birth_date};
+        confirm_birth_date(conn, item, user_id, BirthDates::seen(edits)?).await?;
+        return Ok(Vec::new());
+    }
     assign_locked_document(conn, blobs, locked, document_id, target, user_id, Some(item.id)).await?;
     Ok(Vec::new())
 }
@@ -1322,10 +1347,13 @@ fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
 }
 
 /// Confirm or change a document's profile. Open items of the old reading are dismissed, values
-/// already committed from it are retracted, and the import runs again for the new profile.
+/// already committed from it are retracted, and the import runs again for the new profile (except
+/// for a family-only SMART Health Card whose shared family observations are rerouted directly).
 /// Everything the old reading brought in (observations, records, wearable samples) is withdrawn.
-/// Returns the new import job id (None when the profile did not change). A refusal (another
-/// household, the file already on that profile, a genome-facts file) is `Error::Review` (409).
+/// Returns the new import job id (None when the profile did not change, or when a family-only SMART
+/// Health Card moved with no re-import). A refusal (another household, the file already on that
+/// profile, a genome-facts file, a document that added local relatives, or a SMART Health Card that
+/// added records or has non-family items waiting for review) is `Error::Review` (409).
 /// The files move to the new profile's key in the same transaction, from the owner the locked row
 /// holds, and the removal of the old copies is queued with it
 /// (`ownhealth_core::documents::rekey_document`): every move path re-keys, and the re-import opens them.
@@ -1404,18 +1432,38 @@ pub async fn assign_locked_document(
     if clash.is_some() {
         return Err(Error::Review("that profile already holds this file".into()));
     }
-    let cgm: bool = sqlx::query_scalar("select flags ? 'cgm_csv' from document where id = $1")
+    // A daily CSV's series stays on the profile it was imported for, with its original: moving the
+    // file alone would leave the series readable from neither profile.
+    let derived: bool = sqlx::query_scalar("select exists(select 1 from wearable_derivation where document_id = $1)")
         .bind(document_id)
         .fetch_one(&mut *conn)
         .await?;
+    if derived {
+        return Err(Error::Review(
+            "this file holds a daily wearable series, so it cannot move to another profile".into(),
+        ));
+    }
+    let (cgm, is_shc, shc_only): (bool, bool, bool) = sqlx::query_as(
+        "select flags ? 'cgm_csv', \
+         (flags ? 'shc' or mime = $2 or exists (select 1 from document_source where document_id = $1 and channel = $3)), \
+         coalesce((select bool_and(channel = $3) from document_source where document_id = $1), false) \
+         from document where id = $1",
+    )
+    .bind(document_id)
+    .bind(ownhealth_ingest_structured::shc::MIME)
+    .bind(ownhealth_ingest_structured::shc::CHANNEL)
+    .fetch_one(&mut *conn)
+    .await?;
     let kind = reimport_kind(&doc.mime, cgm);
     // No job replays a card's bundle on the new profile (it re-runs as a PDF). Whatever the card
     // gave the family history would be retracted or dismissed with nothing to bring it back: the
     // relatives it added and a family candidate still open for review.
     if kind == "import.pdf" {
+        // Relatives the card shared move with it (their observations route again on the new
+        // profile, below); its own local relatives would be lost, as in v1.0.4.
         let relatives: bool = sqlx::query_scalar(
             "select exists (select 1 from family_member fm join src s on s.id = fm.src_id \
-             where s.document_id = $1 and fm.status in ('current', 'provisional')) \
+             where s.document_id = $1 and fm.ancestor_id is null and fm.status in ('current', 'provisional')) \
              or exists (select 1 from review_item where document_id = $1 and status = 'open' \
                         and payload->>'projection' = 'family_member' and id is distinct from $2)",
         )
@@ -1428,7 +1476,66 @@ pub async fn assign_locked_document(
                 "this document added relatives to the family history, so it cannot move to another profile".into(),
             ));
         }
+        if is_shc {
+            // `import.pdf` does not replay a SMART Health Card's signed bundles, so moving one
+            // would permanently retract any non-family clinical records and dismiss any non-family
+            // open review items it supplied. Allow the move only when the card's sole contribution
+            // is shared family data that `reroute_document_with` transfers below.
+            let mut has_clinical = false;
+            for table in ownhealth_core::lifecycle::LIFECYCLE_TABLES {
+                if table == ownhealth_core::family::TABLE {
+                    continue;
+                }
+                let direct = if table == "observation" {
+                    " or f.document_id = $1"
+                } else {
+                    ""
+                };
+                let sql = format!(
+                    "select exists (select 1 from {table} f left join src s on s.id = f.src_id \
+                     where (s.document_id = $1{direct}) and f.status in ('current', 'provisional'))"
+                );
+                if sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(document_id)
+                    .fetch_one(&mut *conn)
+                    .await?
+                {
+                    has_clinical = true;
+                    break;
+                }
+            }
+            let has_non_family_open: bool = if has_clinical {
+                false
+            } else {
+                // For mixed-channel documents (not SHC-only), `import.pdf` re-runs on the
+                // destination and recreates ordinary image-review items (`pending_document` /
+                // `job_failed`), so only non-replayable open items block the move.
+                sqlx::query_scalar(
+                    "select exists (select 1 from review_item where document_id = $1 and status = 'open' \
+                     and id is distinct from $2 and kind not in ($3, $4, $5, $6) \
+                     and ($7 or kind not in ('pending_document', 'job_failed')))",
+                )
+                .bind(document_id)
+                .bind(skip_item)
+                .bind(ownhealth_core::family::intake::LINK)
+                .bind(ownhealth_core::family::intake::CHANGE)
+                .bind(ownhealth_core::family::intake::CONFLICT)
+                .bind(ownhealth_core::family::intake::ADOPT)
+                .bind(shc_only)
+                .fetch_one(&mut *conn)
+                .await?
+            };
+            if has_clinical || has_non_family_open {
+                return Err(Error::Review(
+                    "this SMART Health Card added records or has items waiting for review that would be lost, so it cannot move to another profile; retract it and import it on the right profile".into(),
+                ));
+            }
+        }
     }
+    // Capture pending family observations (and their failed import checks) before dismissing open
+    // items so a card move only reroutes prior publications and pending items, never rejected-only ones.
+    let pending_family =
+        ownhealth_core::family::intake::pending_before_move(&mut *conn, document_id, skip_item).await?;
     let open: Vec<Uuid> = sqlx::query_scalar(
         "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2 order by id",
     )
@@ -1444,15 +1551,48 @@ pub async fn assign_locked_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
+    // the file's stay on the old profile ends as a move, before its facts are withdrawn; the shared
+    // relatives it fed are checked for conflicts once it stops counting (#305 review round 4)
+    let mut fed = ownhealth_core::family::intake::fed_ancestors(&mut *conn, document_id).await?;
+    ownhealth_core::family::intake::close(&mut *conn, document_id, "moved").await?;
     retract_locked_document_facts(&mut *conn, document_id, "document moved to another profile", locked).await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
+    // a person placed the file here: that decision stands in for the identity check of its
+    // relatives' shared route on the new profile (#305 review round 2, finding 7)
+    ownhealth_core::family::intake::mark_placed(&mut *conn, document_id, profile_id).await?;
+    if kind == "import.pdf" && doc.status == "active" {
+        // no job reads an active card's bundle again: its relatives route on the new profile now
+        // (retracted documents stay retracted without reopening placements)
+        let routed =
+            ownhealth_core::family::intake::reroute_document_with(&mut *conn, document_id, profile_id, &pending_family)
+                .await?;
+        for r in routed {
+            if let ownhealth_core::family::intake::Routed::Published { ancestor, .. } = r {
+                let pair = (doc.household_id, ancestor);
+                if !fed.contains(&pair) {
+                    fed.push(pair);
+                }
+            }
+        }
+    }
+    // after the move, and after a card's relatives route again: values the moved file decided may
+    // now disagree with nobody to choose, and any destination target it published to is reconciled too
+    ownhealth_core::family::intake::flag_fed(&mut *conn, &fed).await?;
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, locked, document_id, doc.profile_id, Some(profile_id))
         .await?;
+    if kind == "import.pdf" && shc_only {
+        // Family-only SMART Health Cards (every document_source channel is `shc`) were already
+        // rerouted above; queuing `import.pdf` would treat the card as an unreadable PDF and open
+        // a `pending_document` item that blocks any subsequent move. A file that also arrived
+        // through a non-`shc` channel (e.g. a photo uploaded normally and later scanned as a card)
+        // still queues `import.pdf` so it is read again on the destination profile.
+        return Ok(None);
+    }
     let key = format!("{kind}:{document_id}:{profile_id}");
     // a run of an earlier move to this profile that is still marked running may have read the document
     // before this move (its work commits before it is marked done): one more run is queued after it
@@ -1535,6 +1675,20 @@ fn row_checks(row: &Row, page: &PageModel, uncertain_visibility: bool) -> Vec<Ch
         });
     }
     checks
+}
+
+/// The one rule for how much of a reading's collection time the report states. A collection date
+/// printed without a clock reads as midnight: level 3 cannot tell two draws apart. A printed 00:00 is
+/// a time. A clock in another zone keeps its date only. With no collection date the fallback date
+/// states no timing, and with no date at all the reading is undated: its date would be invented.
+fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision, PrintedTiming) {
+    match (cls.collected_at, cls.collected_clock) {
+        (None, _) if cls.reported_at.is_none() => (EffectivePrecision::Unspecified, PrintedTiming::Undated),
+        (None, _) => (EffectivePrecision::Unspecified, PrintedTiming::Date),
+        (Some(_), PrintedClock::Utc) => (EffectivePrecision::Exact, PrintedTiming::Exact),
+        (Some(_), PrintedClock::OtherZone) => (EffectivePrecision::Date, PrintedTiming::ClockDropped),
+        (Some(_), PrintedClock::None) => (EffectivePrecision::Date, PrintedTiming::Date),
+    }
 }
 
 fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check) {

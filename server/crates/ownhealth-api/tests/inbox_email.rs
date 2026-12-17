@@ -111,11 +111,12 @@ async fn drain(ctx: &JobContext) -> R {
 }
 
 async fn hold(env: &Env, source: Uuid, raw: &[u8]) -> anyhow::Result<Uuid> {
-    let mut c = env.pool().acquire().await?;
-    let s = sources::get_source(&mut c, source)
+    let mut tx = env.pool().begin().await?;
+    let s = sources::get_source(&mut tx, source)
         .await?
         .ok_or_else(|| anyhow::anyhow!("no source"))?;
-    let out = email::ingest_message(&mut c, &env.rt.blobs, None, &s, raw, None).await?;
+    let out = email::ingest_message(&mut tx, &env.rt.blobs, None, &s, raw, None).await?;
+    tx.commit().await?;
     out.quarantine_id.ok_or_else(|| anyhow::anyhow!("not held: {out:?}"))
 }
 

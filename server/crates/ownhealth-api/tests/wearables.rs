@@ -400,6 +400,175 @@ async fn the_wearables_page_reads_the_providers_agents_never_see() -> R {
     Ok(())
 }
 
+const DAILY_CSV: &str = concat!(
+    "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n",
+    "2026-03-29,hrv_rmssd,median,38.5,ms,Sample phone,apple_health,rmssd,2,0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef,Europe/Madrid,day,0.5,8,false\n",
+    "2026-03-30,hrv_rmssd,median,null,ms,Sample phone,apple_health,rmssd,2,0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef,Europe/Madrid,day,null,null,false\n",
+);
+
+async fn daily_csv(a: &App, endpoint: &str, csv: &str, preview: Option<&Value>) -> anyhow::Result<(StatusCode, Value)> {
+    daily_csv_on(&a.rt, &a.family, endpoint, csv, preview).await
+}
+
+async fn daily_csv_on(
+    rt: &Runtime,
+    family: &Family,
+    endpoint: &str,
+    csv: &str,
+    preview: Option<&Value>,
+) -> anyhow::Result<(StatusCode, Value)> {
+    let mut c = rt.pool.acquire().await?;
+    let secret = create_session(&mut c, family.user("sam"), None, None, "passkey").await?;
+    drop(c);
+    let req = Request::post(format!("/profiles/lucia/wearables/derived/{endpoint}"))
+        .header(header::COOKIE, format!("{COOKIE}={secret}"))
+        .header(header::ORIGIN, rt.settings.base_url.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({"filename": "sample.csv", "csv": csv, "checksum": preview}).to_string(),
+        ))?;
+    let res = ownhealth_api::router().with_state(rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 26).await?;
+    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+}
+
+#[tokio::test]
+async fn derived_csv_preview_is_read_only_and_retains_local_days() -> R {
+    let a = app().await?;
+    let (status, preview) = daily_csv(&a, "preview", DAILY_CSV, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["missing"], 1);
+    assert_eq!(preview["series"][0]["unit"], "ms");
+    assert_eq!(preview["days"][0]["ends_at"], "2026-03-29T22:00:00Z");
+    let documents: i64 = sqlx::query_scalar("select count(*) from document")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(documents, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn derived_csv_import_is_idempotent_and_stays_out_of_native_rollups() -> R {
+    let a = app().await?;
+    let (_, preview) = daily_csv(&a, "preview", DAILY_CSV, None).await?;
+    let (status, saved) = daily_csv(&a, "import", DAILY_CSV, Some(&preview["checksum"])).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, repeated) = daily_csv(&a, "import", DAILY_CSV, Some(&preview["checksum"])).await?;
+    assert_eq!(saved, repeated);
+    let changed = DAILY_CSV.replace("38.5", "39.5");
+    let (_, reviewed) = daily_csv(&a, "preview", &changed, None).await?;
+    let (status, _) = daily_csv(&a, "import", &changed, Some(&reviewed["checksum"])).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, catalog) = get(&a, "sam", "/profiles/lucia/wearables/derived").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog[0]["source"], "Sample phone");
+    let uri = format!(
+        "/profiles/lucia/wearables/derived/{}?metric=hrv_rmssd&statistic=median&from=2026-03-29&to=2026-03-30",
+        saved["id"].as_str().unwrap_or_default()
+    );
+    let (status, series) = get(&a, "sam", &uri).await?;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(series["items"][0]["value"], 38.5);
+    assert_eq!(series["items"][0]["row"], 2);
+    assert!(series["items"][1]["value"].is_null());
+    let (_, native) = get(&a, "sam", "/profiles/lucia/wearables/summary").await?;
+    assert_eq!(native["metrics"], serde_json::json!([]));
+    assert_eq!(native["devices"], serde_json::json!([]));
+    let series_id = saved["id"].as_str().expect("imported series");
+    let (status, _) = get(
+        &a,
+        "sam",
+        &format!("/profiles/carmen/wearables/derived/{series_id}?from=invalid"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = get(
+        &a,
+        "sam",
+        &format!("/profiles/lucia/wearables/derived/{series_id}?from=invalid"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn derived_series_window_defaults_to_today_in_the_series_zone() -> R {
+    let a = app().await?;
+    let now = Utc::now();
+    // Pick the zone whose date differs from UTC's right now. Kiritimati (+14) differs from 10:00
+    // UTC and Pago Pago (-11) until 11:00 UTC, so splitting at 10:30 leaves 30 minutes either side.
+    // Both zones keep one fixed offset all year.
+    let (zone, hours) = if chrono::Timelike::num_seconds_from_midnight(&now) >= 10 * 3600 + 1800 {
+        ("Pacific/Kiritimati", 14)
+    } else {
+        ("Pacific/Pago_Pago", -11)
+    };
+    let offset = chrono::FixedOffset::east_opt(hours * 3600).expect("valid offset");
+    let local = now.with_timezone(&offset).date_naive();
+    let utc = now.date_naive();
+    assert_ne!(local, utc, "the test zone must disagree with UTC");
+    let csv = DAILY_CSV
+        .replace("2026-03-29", &local.to_string())
+        .replace("2026-03-30", &utc.to_string())
+        .replace("Europe/Madrid", zone);
+    let (status, preview) = daily_csv(&a, "preview", &csv, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let (_, saved) = daily_csv(&a, "import", &csv, Some(&preview["checksum"])).await?;
+    let uri = format!(
+        "/profiles/lucia/wearables/derived/{}?metric=hrv_rmssd&statistic=median",
+        saved["id"].as_str().expect("imported series")
+    );
+    let (status, series) = get(&a, "sam", &uri).await?;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    let dates: Vec<_> = series["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|i| i["date"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(dates.last(), Some(&local.to_string()), "{series}");
+    assert!(
+        dates.iter().all(|d| d.as_str() <= local.to_string().as_str()),
+        "{series}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn derived_csv_compares_different_hrv_methods_on_the_same_dates() -> R {
+    let a = app().await?;
+    import_lucia(&a).await?;
+    let csv = DAILY_CSV
+        .replace("2026-03-29", "2026-11-06")
+        .replace("2026-03-30", "2026-11-07");
+    let (status, preview) = daily_csv(&a, "preview", &csv, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let (_, saved) = daily_csv(&a, "import", &csv, Some(&preview["checksum"])).await?;
+    let (_, native) = get(&a, "sam", "/profiles/lucia/wearables/summary?as_of=2026-11-07").await?;
+    let watch = native["devices"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|d| d["device"] == "Apple Watch"));
+    let watch_id = watch
+        .and_then(|row| row["source_id"].as_i64())
+        .expect("synthetic watch");
+    let series_id = saved["id"].as_str().expect("imported series");
+    let base = format!(
+        "/profiles/lucia/wearables/derived/{series_id}?metric=hrv_rmssd&statistic=median&from=2026-11-06&to=2026-11-07&device={watch_id}"
+    );
+    let (status, comparison) = get(&a, "sam", &format!("{base}&device_metric=hrv_sdnn")).await?;
+    assert_eq!(status, StatusCode::OK, "{comparison}");
+    assert_eq!(comparison["items"][0]["value"], 38.5);
+    assert!(comparison["device"][0]["value"].is_number());
+    let (status, _) = get(&a, "sam", &format!("{base}&device_metric=steps")).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
+
 fn metric_entry(body: &Value, m: &str) -> Value {
     body["metrics"]
         .as_array()
@@ -581,5 +750,289 @@ async fn a_summary_as_of_a_day_keeps_that_local_days_late_samples() -> R {
     assert_eq!(listed.len(), 1, "{body}");
     assert_eq!(listed[0].0, "West Band", "{body}");
     assert_eq!(DateTime::parse_from_rfc3339(&listed[0].1)?, late, "{body}");
+    Ok(())
+}
+
+async fn import_daily(a: &App, csv: &str) -> anyhow::Result<(StatusCode, Value)> {
+    let (status, preview) = daily_csv(a, "preview", csv, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    daily_csv(a, "import", csv, Some(&preview["checksum"])).await
+}
+
+async fn daily_document_sha(a: &App) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar(
+        "select encode(d.blob_sha256, 'hex') from wearable_derivation w join document d on d.id = w.document_id",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn derived_csv_retry_takes_no_new_source_id() -> R {
+    let a = app().await?;
+    let (status, saved) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let last = || async {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "select pg_sequence_last_value(pg_get_serial_sequence('wearable_source', 'id')::regclass)",
+        )
+        .fetch_one(&a.rt.pool)
+        .await
+    };
+    let before = last().await?;
+    for _ in 0..3 {
+        let (status, repeated) = import_daily(&a, DAILY_CSV).await?;
+        assert_eq!((status, &repeated), (StatusCode::OK, &saved));
+    }
+    assert_eq!(last().await?, before, "a retry used up wearable source ids");
+    Ok(())
+}
+
+#[tokio::test]
+async fn derived_csv_retry_stores_a_missing_original_again() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    let a = app().await?;
+    let (status, saved) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let owner = BlobOwner::Profile(a.family.profile("lucia"));
+    let sha = daily_document_sha(&a).await?;
+    assert!(a.rt.blobs.exists(owner, &sha));
+    assert!(a.rt.blobs.delete(owner, &sha)?);
+    let (status, repeated) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!((status, &repeated), (StatusCode::OK, &saved));
+    assert!(
+        a.rt.blobs.exists(owner, &sha),
+        "the retry answered without the original"
+    );
+    assert_eq!(a.rt.blobs.get_bytes(owner, &sha)?, DAILY_CSV.as_bytes());
+    Ok(())
+}
+
+#[tokio::test]
+async fn derived_csv_import_that_fails_to_commit_leaves_no_original() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    let a = app().await?;
+    sqlx::raw_sql(
+        "create function fail_daily_commit() returns trigger language plpgsql as $$
+         begin raise exception 'forced daily import rollback' using errcode = 'check_violation'; end;
+         $$;
+         create constraint trigger fail_daily_commit after insert on wearable_derivation
+         deferrable initially deferred for each row execute function fail_daily_commit()",
+    )
+    .execute(&a.rt.pool)
+    .await?;
+    let (status, body) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let documents: i64 = sqlx::query_scalar("select count(*) from document")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(documents, 0);
+    let sha: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(DAILY_CSV.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let owner = BlobOwner::Profile(a.family.profile("lucia"));
+    assert!(
+        !a.rt.blobs.exists(owner, &sha),
+        "the rolled-back import left its original"
+    );
+    let cleanup: i64 = sqlx::query_scalar("select count(*) from job where kind = 'blobs.settle_reviewed'")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(cleanup, 0, "the request settled its own staged file");
+    assert!(
+        std::fs::read_dir(a.rt.settings.blobs_path().join("tmp"))?
+            .filter_map(Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().starts_with("copy-"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_derived_day_changes_only_by_a_new_revision() -> R {
+    let a = app().await?;
+    let (status, saved) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let changed = sqlx::query("update wearable_derived_day set value_numeric = 1 where source_row = 2")
+        .execute(&a.rt.pool)
+        .await;
+    assert!(changed.is_err(), "an in-place value change was accepted");
+    let superseded = sqlx::query(
+        "update wearable_derived_day set status = 'superseded', superseded_at = now() where source_row = 2",
+    )
+    .execute(&a.rt.pool)
+    .await?;
+    assert_eq!(superseded.rows_affected(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_correction_committed_after_a_page_stays_out_of_its_continuation() -> R {
+    use ownhealth_core::derived_wearables as dw;
+    let a = app().await?;
+    let (status, saved) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let series: uuid::Uuid = saved["id"].as_str().unwrap_or_default().parse()?;
+    let pid = a.family.profile("lucia");
+    let date = |d| NaiveDate::from_ymd_opt(2026, 3, d).expect("synthetic date");
+    let day: uuid::Uuid = sqlx::query_scalar("select id from wearable_derived_day where source_row = 2")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let page = |cutoff| {
+        let pool = a.rt.pool.clone();
+        async move {
+            let mut conn = pool.acquire().await?;
+            let rows = dw::series(&mut conn, series, "hrv_rmssd", "median", date(29), date(29), cutoff).await?;
+            Ok::<_, anyhow::Error>(rows.into_iter().map(|r| r.day.value).collect::<Vec<_>>())
+        }
+    };
+    // The correction's transaction starts before the first page and commits after it.
+    let mut correction = a.rt.pool.begin().await?;
+    sqlx::query("select 1").execute(&mut *correction).await?;
+    let cutoff: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&a.rt.pool).await?;
+    assert_eq!(page(Some(cutoff)).await?, vec![Some(38.5)]);
+    let original = dw::target(&mut correction, pid, day).await?.expect("stored day");
+    dw::correct(&mut correction, &original, Some(41.0), "Synthetic correction").await?;
+    correction.commit().await?;
+    assert_eq!(
+        page(Some(cutoff)).await?,
+        vec![Some(38.5)],
+        "a continuation admitted a revision its first page did not see"
+    );
+    assert_eq!(page(None).await?, vec![Some(41.0)]);
+
+    // A read while a correction is in progress waits for it, so it sees the committed revision.
+    let mut second = a.rt.pool.begin().await?;
+    let current: uuid::Uuid =
+        sqlx::query_scalar("select id from wearable_derived_day where status = 'current' and source_row = 2")
+            .fetch_one(&mut *second)
+            .await?;
+    let current = dw::target(&mut second, pid, current).await?.expect("current day");
+    dw::correct(&mut second, &current, Some(42.0), "Synthetic second correction").await?;
+    let waiting = tokio::spawn(page(None));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished(), "a read went past a correction in progress");
+    second.commit().await?;
+    assert_eq!(waiting.await??, vec![Some(42.0)]);
+    Ok(())
+}
+
+async fn post_json(a: &App, who: &str, uri: &str, body: Value) -> anyhow::Result<(StatusCode, Value)> {
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, a.family.user(who), None, None, "passkey").await?;
+    let req = Request::post(uri)
+        .header(header::COOKIE, format!("{COOKIE}={secret}"))
+        .header(header::ORIGIN, a.rt.settings.base_url.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))?;
+    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 26).await?;
+    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+}
+
+#[tokio::test]
+async fn a_daily_csv_original_does_not_move_to_another_profile() -> R {
+    let a = app().await?;
+    let (status, saved) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let document: uuid::Uuid = sqlx::query_scalar("select document_id from wearable_derivation")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let lucia = a.family.profile("lucia");
+    let assign = |profile: &'static str| {
+        let uri = format!("/documents/{document}/assign");
+        let a = &a;
+        async move { post_json(a, "sam", &uri, serde_json::json!({"profile": profile})).await }
+    };
+    let (status, refused) = assign("sam").await?;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a daily CSV moved away from its series: {refused}"
+    );
+    let owners: (Option<uuid::Uuid>, uuid::Uuid) = sqlx::query_as(
+        "select d.profile_id, w.profile_id from wearable_derivation w join document d on d.id = w.document_id",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        owners,
+        (Some(lucia), lucia),
+        "the refusal changed the document or its series"
+    );
+    let jobs: i64 = sqlx::query_scalar("select count(*) from job where payload->>'document_id' = $1")
+        .bind(document.to_string())
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(jobs, 0, "the refusal queued a re-import");
+    // Confirming the profile it is on still works.
+    let (status, kept) = assign("lucia").await?;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    let uri = format!(
+        "/profiles/lucia/wearables/derived/{}?metric=hrv_rmssd&statistic=median&from=2026-03-29&to=2026-03-30",
+        saved["id"].as_str().unwrap_or_default()
+    );
+    let (status, series) = get(&a, "sam", &uri).await?;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(series["items"][0]["value"], 38.5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_read_without_a_cutoff_returns_a_correction_committed_after_its_transaction_began() -> R {
+    use ownhealth_core::derived_wearables as dw;
+    let a = app().await?;
+    let (status, saved) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let series: uuid::Uuid = saved["id"].as_str().unwrap_or_default().parse()?;
+    let pid = a.family.profile("lucia");
+    let date = |d| NaiveDate::from_ymd_opt(2026, 3, d).expect("synthetic date");
+    // The REST read's transaction starts, as a permission check starts it, before the correction.
+    let mut read = a.rt.pool.begin().await?;
+    sqlx::query("select now()").execute(&mut *read).await?;
+    let mut correction = a.rt.pool.begin().await?;
+    let day: uuid::Uuid = sqlx::query_scalar("select id from wearable_derived_day where source_row = 2")
+        .fetch_one(&mut *correction)
+        .await?;
+    let original = dw::target(&mut correction, pid, day).await?.expect("stored day");
+    dw::correct(&mut correction, &original, Some(41.0), "Synthetic correction").await?;
+    correction.commit().await?;
+    let rows = dw::series(&mut read, series, "hrv_rmssd", "median", date(29), date(29), None).await?;
+    let seen: Vec<_> = rows.iter().map(|r| (r.day.value, r.status.as_str())).collect();
+    assert_eq!(
+        seen,
+        vec![(Some(41.0), "current")],
+        "a read without a cutoff returned a superseded value"
+    );
+    read.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_daily_import_needs_only_one_pool_connection_at_a_time() -> R {
+    let a = app().await?;
+    // One connection: an import that keeps its decision open while it waits for another to stage the
+    // original cannot finish.
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with((*a.rt.pool.connect_options()).clone())
+        .await?;
+    let narrow = Runtime::with_pool((*a.rt.settings).clone(), one)?;
+    let (status, preview) = daily_csv_on(&narrow, &a.family, "preview", DAILY_CSV, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let (status, saved) = daily_csv_on(&narrow, &a.family, "import", DAILY_CSV, Some(&preview["checksum"])).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an import on a one-connection pool failed: {saved}"
+    );
+    let (status, catalog) = get(&a, "sam", "/profiles/lucia/wearables/derived").await?;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    assert_eq!(catalog[0]["id"], saved["id"]);
     Ok(())
 }

@@ -26,6 +26,10 @@ use crate::observations::{ACCEPTED_BY, Committed, SENSITIVITY};
 use crate::provenance::{SrcIn, SrcRef, ensure_src};
 
 pub mod ancestors;
+pub mod gate;
+pub mod intake;
+pub mod resolve;
+pub mod shared;
 
 pub const TABLE: &str = "family_member";
 pub const EDGE_TABLE: &str = "family_edge";
@@ -35,6 +39,12 @@ pub const GENDER: &str = "http://hl7.org/fhir/administrative-gender";
 pub const SNOMED: &str = "http://snomed.info/sct";
 /// Our exact sensitivity tag, kept in `meta.tag` beside the HL7 label, which is coarser.
 pub const SENSITIVITY_TAG: &str = "urn:ownhealth:sensitivity";
+/// The code of our generic restriction under [`SENSITIVITY_TAG`]: an exported shared relative that is
+/// sensitive through its files with no category label of its own carries it ([`mark_restricted`]).
+/// Our importer reads it as a sensitive entry, so the file it comes back in is sensitive and so is the
+/// relative it restores; it adds no category (#305 review round 4).
+pub const RESTRICTED: &str = "restricted";
+const CONFIDENTIALITY: &str = "http://terminology.hl7.org/CodeSystem/v3-Confidentiality";
 /// An approximate onset age travels as `onsetString` with this prefix (`~52`): FHIR R4 Age has no
 /// "about" comparator.
 pub const APPROX: &str = "~";
@@ -466,6 +476,11 @@ pub struct MemberIn {
     /// The received FamilyMemberHistory (an import); otherwise built from the fields.
     #[serde(default)]
     pub fhir: Option<Value>,
+    /// A local relative under our generic restriction ([`RESTRICTED`]): a reader needs read:sensitive,
+    /// with no clinical label on it. A relative read from a file carrying the marker has it, and a
+    /// correction keeps it (#305 review round 5).
+    #[serde(default)]
+    pub restricted: bool,
     /// A relative a release before 1.1 held for review, one read from a file whose age at death the
     /// years since its birth rule out, or a correction that keeps every date value of the stored
     /// version ([`MemberIn::normalized_correction`]): it is checked as 1.0.4 checked it, which never
@@ -493,6 +508,14 @@ pub struct MemberIn {
 }
 
 impl MemberIn {
+    /// Whether a reader of this version needs `read:sensitive`: its own labels or the generic
+    /// restriction. The same rule as [`Member::is_sensitive`] for a version not stored yet, and the
+    /// local branch of `family_member_access.sensitive` in SQL.
+    pub fn is_sensitive(&self) -> bool {
+        // gate: labels, the one place they join the restriction
+        !self.sensitivity.is_empty() || self.restricted
+    }
+
     pub fn new(profile_id: Uuid, relationship: &str) -> MemberIn {
         MemberIn {
             profile_id,
@@ -512,12 +535,57 @@ impl MemberIn {
             death_place: None,
             notes: None,
             fhir: None,
+            restricted: false,
             queued_before_dates: false,
             queued_before_onset_limit: false,
             drop_late_onsets: false,
             late_onsets: Vec::new(),
             from_file: false,
         }
+    }
+
+    /// The importer's rules this relative was read under ([`MemberIn::queued_before_dates`],
+    /// [`MemberIn::queued_before_onset_limit`], [`MemberIn::drop_late_onsets`],
+    /// [`MemberIn::from_file`]), which its JSON leaves out. A held relative keeps them beside it, so
+    /// its approval checks it as the import did ([`MemberIn::with_file_rules`]).
+    pub fn file_rules(&self) -> Value {
+        serde_json::json!({
+            "queued_before_dates": self.queued_before_dates,
+            "queued_before_onset_limit": self.queued_before_onset_limit,
+            "drop_late_onsets": self.drop_late_onsets,
+            "from_file": self.from_file,
+        })
+    }
+
+    /// This relative under the importer's rules `rules` kept ([`MemberIn::file_rules`]). Without them
+    /// (an item written before they were kept) it is read as a relative from a file
+    /// ([`MemberIn::read_from_file`]). The one way a held relative from a file gets its rules back
+    /// (#328 review round 15); a relative a person typed never goes through here.
+    pub fn with_file_rules(mut self, rules: Option<&Value>) -> MemberIn {
+        let Some(rules) = rules.filter(|r| r.is_object()) else {
+            return self.read_from_file();
+        };
+        let flag = |k: &str| rules.get(k).and_then(Value::as_bool).unwrap_or(false);
+        self.queued_before_dates = flag("queued_before_dates");
+        self.queued_before_onset_limit = flag("queued_before_onset_limit");
+        self.drop_late_onsets = flag("drop_late_onsets");
+        self.from_file = flag("from_file");
+        self
+    }
+
+    /// This relative as the importer reads one from a file: its deceased flag as stated, a late
+    /// age at onset dropped instead of ruling it out, and an age at death the years since its birth
+    /// rule out kept under 1.0.4's checks, as the mapper keeps it. For a relative read back from a
+    /// stored observation, which keeps the facts but not the rules.
+    pub fn read_from_file(mut self) -> MemberIn {
+        self.from_file = true;
+        self.drop_late_onsets = true;
+        if self.clone().normalized().is_err() {
+            let mut kept = self.clone();
+            kept.queued_before_dates = true;
+            self.queued_before_dates = kept.normalized().is_ok();
+        }
+        self
     }
 
     /// Check every field and fill what a person leaves out: a trimmed name (empty is none), the sex
@@ -727,19 +795,78 @@ pub struct Member {
     pub recorded_at: DateTime<Utc>,
     pub linked_profile_id: Option<Uuid>,
     pub ancestor_id: Option<Uuid>,
+    /// A local relative's generic restriction ([`MemberIn::restricted`]); [`Member::is_sensitive`]
+    /// reads it.
+    #[sqlx(default)]
+    pub restricted: bool,
     #[sqlx(skip)]
     pub ancestor_revision: Option<Uuid>,
     #[sqlx(skip)]
     #[serde(skip)]
     revision_citation: RevisionCitation,
+    /// A shared relative's sensitivity as its resolved inputs give it (labels of its eligible files
+    /// and their documents, authored labels), now or at the read, whichever is sensitive. Only the
+    /// hydration sets it; [`Member::is_sensitive`] reads it.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    shared_sensitive: bool,
 }
 
 impl Member {
+    /// An empty shared relative of `profile_id`, for facts to fill.
+    pub fn shell(profile_id: Uuid, relationship: &str) -> Member {
+        Member {
+            id: Uuid::nil(),
+            profile_id,
+            relationship: relationship.into(),
+            display_name: None,
+            sex_at_birth: None,
+            born_year: None,
+            deceased: true,
+            death_age: None,
+            born_date: None,
+            born_precision: None,
+            born_place: None,
+            death_date: None,
+            death_precision: None,
+            death_place: None,
+            notes: None,
+            conditions: Json(Vec::new()),
+            sensitivity: Vec::new(),
+            src_id: String::new(),
+            status: "current".into(),
+            status_reason: None,
+            supersedes: None,
+            recorded_at: DateTime::<Utc>::MIN_UTC,
+            linked_profile_id: None,
+            ancestor_id: None,
+            restricted: false,
+            ancestor_revision: None,
+            revision_citation: RevisionCitation::default(),
+            shared_sensitive: false,
+        }
+    }
+
     /// Whether this version is living with a condition that contributed to death. Only a file gives
     /// that (a person's entry marks such a relative deceased), so a correction of it keeps the
     /// deceased flag as stated, unless the person sets it.
     pub fn keeps_stated_deceased(&self) -> bool {
         !self.deceased && self.conditions.0.iter().any(|c| c.contributed_to_death == Some(true))
+    }
+
+    /// Whether a reader needs `read:sensitive` to see this relative: its own labels or restriction, or, for a shared
+    /// relative, the sensitivity of its resolved inputs (a sensitive file behind it with no label of
+    /// its own on the relative). Every access check on a relative reads this, never the labels alone
+    /// ([`gate`]).
+    pub fn is_sensitive(&self) -> bool {
+        // gate: labels, the one place they join the restriction and the inputs
+        !self.sensitivity.is_empty() || self.restricted || self.shared_sensitive
+    }
+
+    /// Withhold the citation of a relative whose facts the reader may see but whose source they may
+    /// not open.
+    pub fn restrict_citation(&mut self) {
+        self.revision_citation = RevisionCitation::Restricted;
     }
 
     pub fn citation(&self) -> Option<&str> {
@@ -831,6 +958,41 @@ pub fn fhir_conditions(conditions: &[FamilyCondition]) -> Result<Vec<Value>> {
         .collect())
 }
 
+/// Whether `resource` carries our generic restriction ([`RESTRICTED`]).
+pub fn restricted(resource: &Value) -> bool {
+    resource
+        .pointer("/meta/tag")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter().any(|t| {
+                t.get("system").and_then(Value::as_str) == Some(SENSITIVITY_TAG)
+                    && t.get("code").and_then(Value::as_str) == Some(RESTRICTED)
+            })
+        })
+}
+
+/// Mark an exported FamilyMemberHistory restricted ([`RESTRICTED`]): HL7's `R` confidentiality for
+/// other readers and our own tag for our importer, beside whatever `meta` it has.
+pub fn mark_restricted(resource: &mut Value) {
+    if !resource["meta"].is_object() {
+        resource["meta"] = json!({});
+    }
+    let meta = &mut resource["meta"];
+    for (key, label) in [
+        ("security", json!({"system": CONFIDENTIALITY, "code": "R"})),
+        ("tag", json!({"system": SENSITIVITY_TAG, "code": RESTRICTED})),
+    ] {
+        if !meta[key].is_array() {
+            meta[key] = json!([]);
+        }
+        if let Some(list) = meta[key].as_array_mut()
+            && !list.contains(&label)
+        {
+            list.push(label);
+        }
+    }
+}
+
 /// The FamilyMemberHistory we store for a version we create. The export adds `patient` and `meta`.
 pub fn fhir(m: &MemberIn) -> Result<Value> {
     let cat = catalog()?;
@@ -845,6 +1007,13 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
     if !meta.is_empty() {
         r.insert("meta".into(), Value::Object(meta));
     }
+    let mut r = Value::Object(r);
+    if m.restricted {
+        mark_restricted(&mut r);
+    }
+    let Value::Object(mut r) = r else {
+        unreachable!("a FamilyMemberHistory is an object")
+    };
     r.insert("status".into(), json!("completed"));
     r.insert(
         "relationship".into(),
@@ -1016,7 +1185,7 @@ pub fn read_condition_notes(notes: &[Value], has_local_detail: bool) -> (Option<
 pub const MEMBER_COLUMNS: &str = "m.id, m.profile_id, m.relationship, m.display_name, m.sex_at_birth, m.born_year, m.deceased, \
                        m.death_age, m.conditions, m.sensitivity, m.src_id, m.status, m.status_reason, m.supersedes, \
                        m.recorded_at, l.linked_profile_id, m.born_date, m.born_precision, m.born_place, \
-                       m.death_date, m.death_precision, m.death_place, m.notes, m.ancestor_id";
+                       m.death_date, m.death_precision, m.death_place, m.notes, m.ancestor_id, m.restricted";
 
 /// A linked profile must be another profile of the same household.
 async fn check_link(conn: &mut PgConnection, profile_id: Uuid, linked: Uuid) -> Result<()> {
@@ -1078,6 +1247,22 @@ async fn add_version(
     link: Option<Uuid>,
     ancestor_id: Option<Uuid>,
 ) -> Result<Committed> {
+    add_endpoint(conn, member, src, accepted_by, supersedes, link, ancestor_id, None).await
+}
+
+/// [`add_version`], naming the kind of a shared endpoint: `manual` (a person linked it, the
+/// default) or `file` (it shows while a file supports it).
+#[allow(clippy::too_many_arguments)]
+async fn add_endpoint(
+    conn: &mut PgConnection,
+    member: &MemberIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    supersedes: Option<Uuid>,
+    link: Option<Uuid>,
+    ancestor_id: Option<Uuid>,
+    link_kind: Option<&str>,
+) -> Result<Committed> {
     if !ACCEPTED_BY.contains(&accepted_by) {
         return Err(Error::Invalid(format!("accepted_by: unknown value {accepted_by:?}")));
     }
@@ -1094,10 +1279,7 @@ async fn add_version(
         member.clone().normalized()?
     };
     let profile_id = member.profile_id;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await?;
+    crate::access::lock_profile_for_update(&mut *conn, profile_id).await?;
     if let Some(l) = link {
         check_link(&mut *conn, profile_id, l).await?;
     }
@@ -1109,15 +1291,38 @@ async fn add_version(
         other => other.clone(),
     };
     let src_id = ensure_src(&mut *conn, &src, Some(profile_id)).await?;
+    // a local relative's generic restriction only grows: a file's marker sets it, and a correction
+    // keeps the restriction of the version it replaces, in the row and in its stored FHIR, so an
+    // export carries it (#305 review round 5)
+    let mut member = member;
+    if ancestor_id.is_none() && !member.restricted {
+        member.restricted = member.fhir.as_ref().is_some_and(restricted)
+            || match supersedes {
+                Some(old) => sqlx::query_scalar("select restricted from family_member where id = $1")
+                    .bind(old)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .unwrap_or(false),
+                None => false,
+            };
+    }
     let resource = match &member.fhir {
-        Some(r) => r.clone(),
+        Some(r) => {
+            let mut r = r.clone();
+            if member.restricted && !restricted(&r) {
+                mark_restricted(&mut r);
+            }
+            r
+        }
         None => fhir(&member)?,
     };
+    let restricted = ancestor_id.is_none() && member.restricted;
     let id: Uuid = sqlx::query_scalar(
         "insert into family_member (profile_id, relationship, display_name, sex_at_birth, born_year, deceased, \
          death_age, conditions, sensitivity, src_id, accepted_by, supersedes, fhir, born_date, born_precision, \
-         born_place, death_date, death_precision, death_place, notes, ancestor_id) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) returning id",
+         born_place, death_date, death_precision, death_place, notes, ancestor_id, link_kind, restricted) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, \
+         case when $21::uuid is not null then coalesce($22, 'manual') end, $23) returning id",
     )
     .bind(profile_id)
     .bind(&member.relationship)
@@ -1140,6 +1345,8 @@ async fn add_version(
     .bind(&member.death_place)
     .bind(&member.notes)
     .bind(ancestor_id)
+    .bind(link_kind)
+    .bind(restricted)
     .fetch_one(&mut *conn)
     .await?;
     if let Some(l) = link {
@@ -1164,10 +1371,7 @@ pub async fn supersede(
     link: LinkChange,
 ) -> Result<Committed> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(new.profile_id)
-        .execute(&mut *tx)
-        .await?;
+    crate::access::lock_profile_for_update(&mut tx, new.profile_id).await?;
     let old = lifecycle::lock_current(&mut tx, TABLE, old_id).await?;
     if old.get("profile_id").and_then(Value::as_str) != Some(new.profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle(
@@ -1186,8 +1390,7 @@ pub async fn supersede(
     };
     lifecycle::mark_superseded(&mut tx, TABLE, old_id, Some(reason)).await?;
     let committed = add(&mut tx, new, src, accepted_by, Some(old_id), linked).await?;
-    carry_documents(&mut tx, old_id, committed.id).await?;
-    repoint_edges_for_member(&mut tx, new.profile_id, old_id, committed.id, reason).await?;
+    carry_relative(&mut tx, new.profile_id, old_id, committed.id, reason).await?;
     tx.commit().await?;
     Ok(committed)
 }
@@ -1196,13 +1399,30 @@ pub async fn supersede(
 /// whether it stays local (a correction) or becomes this profile's link to a shared ancestor (a
 /// promotion). The links stay on this profile's rows, so no other profile sees them. A document
 /// since moved to another profile stays behind: its old link no longer shows anywhere.
+/// Everything of the profile's that hangs on relative `old` follows it to `new`, the row that
+/// replaces it on the same profile: its private documents ([`carry_documents`]) and its pedigree
+/// edges ([`repoint_edges_for_member`]). The one step for every replacement (a correction, a
+/// promotion, an adoption, a manual link over a dormant file endpoint), so none carries one and
+/// forgets the other. Returns the edges dropped because they would close a cycle.
+async fn carry_relative(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    old: Uuid,
+    new: Uuid,
+    reason: &str,
+) -> Result<Vec<Uuid>> {
+    carry_documents(&mut *conn, old, new).await?;
+    repoint_edges_for_member(conn, profile_id, old, new, reason).await
+}
+
 async fn carry_documents(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
     sqlx::query(
         "insert into family_member_document (family_member_id, document_id)
          select $2, l.document_id from family_member_document l
          join family_member m on m.id = l.family_member_id
          join document d on d.id = l.document_id and d.profile_id = m.profile_id
-         where l.family_member_id = $1",
+         where l.family_member_id = $1
+         on conflict do nothing",
     )
     .bind(from)
     .bind(to)
@@ -1251,10 +1471,14 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
             .await?;
     let mut shared = None;
     if let Some((profile, ancestor)) = link {
-        let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1 for no key update")
-            .bind(profile)
-            .fetch_one(&mut *tx)
-            .await?;
+        if ancestor.is_some() {
+            // an unlink ends a shared link, which advances the history head: the head comes before
+            // the profile (#305 review round 6)
+            shared::lock_history_of_profile(&mut tx, profile).await?;
+        }
+        let household = crate::access::lock_profile(&mut tx, profile, crate::access::ProfileLock::NoKeyUpdate)
+            .await?
+            .ok_or_else(|| Error::NotFound("This profile is unavailable.".into()))?;
         if let Some(ancestor) = ancestor {
             ancestors::lock(&mut tx, &[ancestor]).await?;
             shared = Some((ancestor, household));
@@ -1263,13 +1487,38 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
     withdraw_member(&mut tx, member_id, reason).await?;
     if let Some((ancestor, household)) = shared {
         ancestors::prune_links(&mut tx, &[ancestor], household).await?;
+        // a conflict asked on this profile can no longer open there (#305 review round 5)
+        intake::close_unshown_conflicts(&mut tx, ancestor).await?;
     }
     tx.commit().await?;
     Ok(())
 }
 
 async fn withdraw_member(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {
-    lifecycle::retract(&mut *conn, TABLE, member_id, reason).await?;
+    let shared: bool = sqlx::query_scalar("select ancestor_id is not null from family_member where id = $1")
+        .bind(member_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .unwrap_or(false);
+    if shared {
+        // An explicit unlink of a shared endpoint: files cannot publish on it again until a person
+        // links it again (docs/design/shared-ancestor-sources.md, section 5.7).
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(Error::Lifecycle("a retraction needs a reason".into()));
+        }
+        lifecycle::lock_current(&mut *conn, TABLE, member_id).await?;
+        sqlx::query(
+            "update family_member set status = 'retracted', status_reason = $2,
+                 superseded_at = clock_timestamp(), unlinked_at = clock_timestamp() where id = $1",
+        )
+        .bind(member_id)
+        .bind(reason)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        lifecycle::retract(&mut *conn, TABLE, member_id, reason).await?;
+    }
     sqlx::query(
         "update family_edge set status = 'retracted', status_reason = $2, superseded_at = now()
          where status = 'current' and (from_member_id = $1 or to_member_id = $1)",
@@ -1290,23 +1539,37 @@ pub async fn linked_profile(conn: &mut PgConnection, member_id: Uuid) -> Result<
     )
 }
 
+/// Which state a read of shared facts wants: the current one, a time (before the cutover to
+/// resolved history it reads the retained revisions; a later past time is unsupported), or a
+/// captured history version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cutoff {
+    Now,
+    Time(DateTime<Utc>),
+    History(shared::History),
+}
+
+impl From<Option<DateTime<Utc>>> for Cutoff {
+    fn from(t: Option<DateTime<Utc>>) -> Self {
+        t.map_or(Cutoff::Now, Cutoff::Time)
+    }
+}
+
+impl From<shared::History> for Cutoff {
+    fn from(h: shared::History) -> Self {
+        Cutoff::History(h)
+    }
+}
+
 pub async fn get(conn: &mut PgConnection, member_id: Uuid) -> Result<Option<Member>> {
-    get_at(conn, member_id, None).await
+    get_at(conn, member_id, Cutoff::Now).await
 }
 
-pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: Option<DateTime<Utc>>) -> Result<Option<Member>> {
-    Ok(get_at_with_current_sensitivity(conn, member_id, cutoff)
-        .await?
-        .map(|(member, _)| member))
-}
-
-/// [`get_at`], with whether a shared relative's current revision is sensitive, read in the same
-/// statement as its facts at `cutoff`, so an access check on both sees one state of the ancestor.
-pub async fn get_at_with_current_sensitivity(
-    conn: &mut PgConnection,
-    member_id: Uuid,
-    cutoff: Option<DateTime<Utc>>,
-) -> Result<Option<(Member, bool)>> {
+/// Relative `member_id` with a shared relative's facts at `cutoff` ([`ancestors::hydrate_with_current_sensitivity`]):
+/// [`Member::is_sensitive`] then reads its sensitivity now and at the cutoff. Readers outside this
+/// module go through [`gate`], which also checks the caller's grant.
+pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: impl Into<Cutoff>) -> Result<Option<Member>> {
+    let cutoff = cutoff.into();
     let sql = format!(
         "select {MEMBER_COLUMNS} from family_member m left join family_member_link l on l.family_member_id = m.id \
          where m.id = $1"
@@ -1320,67 +1583,94 @@ pub async fn get_at_with_current_sensitivity(
     };
     Ok(ancestors::hydrate_with_current_sensitivity(conn, &mut member, cutoff)
         .await?
-        .map(|now_sensitive| (member, now_sensitive)))
-}
-
-/// Whether a caller may see a relative of its profile. A shared relative (`shared`) needs the
-/// caller's own grant, because emergency access never opens one; `sensitive` is the relative's
-/// sensitivity as `family_member_access` reads it (a shared relative's is its ancestor's). The family
-/// list and a note's relative links both apply this one rule.
-pub fn relative_visible(perm: &crate::access::Permission, shared: bool, sensitive: bool) -> bool {
-    let sees =
-        |p: &crate::access::Permission| p.has("read:records") && (!sensitive || p.may_read_sensitive("read:records"));
-    if shared { sees(&perm.own_only()) } else { sees(perm) }
+        .map(|_| member))
 }
 
 /// The current relatives of a profile, oldest first. Rows with a sensitivity tag only with
-/// `include_sensitive`.
+/// `include_sensitive`. Readers outside this module go through [`gate`], which also checks the
+/// caller's grant. The links and the facts they show come from one [`shared::Snapshot`] of the
+/// family history (#305 review round 5).
 pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: bool) -> Result<Vec<Member>> {
-    #[derive(sqlx::FromRow)]
-    struct ListedMember {
-        #[sqlx(flatten)]
-        member: Member,
-        revision_id: Option<Uuid>,
-        revision_facts: Option<Value>,
-        revision_source: Option<String>,
-        is_correction: bool,
+    let households = shared::household_of_profile(&mut *conn, profile_id).await?;
+    let mut snapshot = shared::Snapshot::begin(conn, &households).await?;
+    loop {
+        let rows = list_once(snapshot.conn(), profile_id, include_sensitive).await?;
+        if snapshot.settled().await? {
+            snapshot.finish().await?;
+            return Ok(rows);
+        }
     }
+}
 
+async fn list_once(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: bool) -> Result<Vec<Member>> {
     let sql = format!(
-        "select {MEMBER_COLUMNS}, r.id as revision_id, r.facts as revision_facts, s.id as revision_source,
-                r.previous_id is not null as is_correction
+        "select {MEMBER_COLUMNS}
          from family_member m left join family_member_link l on l.family_member_id = m.id
+         join family_member_access access on access.id = m.id
          join profile p on p.id = m.profile_id
          left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
-         left join family_ancestor_revision r on r.id = a.revision_id and r.ancestor_id = a.id
-         left join src s on s.id = r.src_id and s.profile_id = p.id
-         where m.profile_id = $1 and m.status = 'current' and ($2 or m.sensitivity = '{{}}')
+         where m.profile_id = $1 and m.status = 'current' and ($2 or not access.sensitive)
+           and (m.ancestor_id is null
+                or (a.id is not null and exists (select 1 from family_link_visible v where v.member_id = m.id)))
          order by m.recorded_at, m.id"
     );
-    let rows = sqlx::query_as::<_, ListedMember>(sqlx::AssertSqlSafe(sql))
+    let rows = sqlx::query_as::<_, Member>(sqlx::AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(include_sensitive)
         .fetch_all(&mut *conn)
         .await?;
+    let ancestors: Vec<Uuid> = rows.iter().filter_map(|m| m.ancestor_id).collect();
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::checkpoint("family.list.selected", profile_id).await;
+    let resolved = shared::current(&mut *conn, &ancestors).await?;
+    // The first statement chose the links; a file may have left or turned sensitive before the
+    // resolver read the facts. As direct hydration does, each shared relative's link and present
+    // sensitivity are read again in one statement after the resolver, so a link that went dormant
+    // meanwhile is dropped and a sensitivity that arrived meanwhile counts (#305 review round 4).
+    let shared_members: Vec<Uuid> = rows.iter().filter(|m| m.ancestor_id.is_some()).map(|m| m.id).collect();
+    let access = shared::endpoint_access_many(&mut *conn, &shared_members).await?;
     let mut visible = Vec::with_capacity(rows.len());
-    for ListedMember {
-        mut member,
-        revision_id,
-        revision_facts,
-        revision_source,
-        is_correction,
-    } in rows
-    {
-        if let Some((revision, facts)) = revision_id.zip(revision_facts) {
-            ancestors::apply_revision(&mut member, revision, facts, revision_source, is_correction)?;
-        } else if member.ancestor_id.is_some() {
-            continue;
+    for mut member in rows {
+        if let Some(ancestor) = member.ancestor_id {
+            let Some((r, loaded)) = resolved.get(&ancestor) else {
+                continue;
+            };
+            let Some(&(true, sensitive_now)) = access.get(&member.id) else {
+                continue;
+            };
+            let sensitive = r.sensitive || sensitive_now;
+            if sensitive && !include_sensitive {
+                continue;
+            }
+            shared::hydrate(&mut member, r, loaded);
+            member.shared_sensitive = sensitive;
         }
-        if include_sensitive || member.sensitivity.is_empty() {
+        if include_sensitive || !member.is_sensitive() {
             visible.push(member);
         }
     }
     Ok(visible)
+}
+
+/// The fields of a hydrated shared relative as a version would carry them (export, comparisons).
+pub fn shared_member_in(m: &Member) -> MemberIn {
+    MemberIn {
+        display_name: m.display_name.clone(),
+        sex_at_birth: m.sex_at_birth.clone(),
+        born_year: m.born_year,
+        deceased: true,
+        death_age: m.death_age,
+        conditions: m.conditions.0.clone(),
+        sensitivity: m.sensitivity.clone(),
+        born_date: m.born_date.clone(),
+        born_precision: m.born_precision,
+        born_place: m.born_place.clone(),
+        death_date: m.death_date.clone(),
+        death_precision: m.death_precision,
+        death_place: m.death_place.clone(),
+        notes: m.notes.clone(),
+        ..MemberIn::new(m.profile_id, &m.relationship)
+    }
 }
 
 /// A document's label is shown only on the same terms as its file.
@@ -1579,10 +1869,7 @@ pub async fn add_edge(
             "family_edge: a relative cannot be their own parent".into(),
         ));
     }
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(edge.profile_id)
-        .execute(&mut *conn)
-        .await?;
+    crate::access::lock_profile_for_update(&mut *conn, edge.profile_id).await?;
     ensure_current_member(&mut *conn, edge.profile_id, edge.from_member_id, "from_id").await?;
     if let Some(to_id) = edge.to_member_id {
         ensure_current_member(&mut *conn, edge.profile_id, to_id, "to_id").await?;
@@ -1635,10 +1922,7 @@ pub async fn supersede_edge(
     reason: &str,
 ) -> Result<Committed> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(new.profile_id)
-        .execute(&mut *tx)
-        .await?;
+    crate::access::lock_profile_for_update(&mut tx, new.profile_id).await?;
     let row: Option<(Uuid, String)> =
         sqlx::query_as("select profile_id, status from family_edge where id = $1 for update")
             .bind(old_id)
@@ -1681,10 +1965,7 @@ pub async fn retract_edge(conn: &mut PgConnection, edge_id: Uuid, reason: &str) 
         .fetch_optional(&mut *tx)
         .await?
     {
-        sqlx::query("select 1 from profile where id = $1 for no key update")
-            .bind(pid)
-            .execute(&mut *tx)
-            .await?;
+        crate::access::lock_profile_for_update(&mut tx, pid).await?;
     }
     let status: Option<String> = sqlx::query_scalar("select status from family_edge where id = $1 for update")
         .bind(edge_id)
@@ -1709,41 +1990,169 @@ pub async fn retract_edge(conn: &mut PgConnection, edge_id: Uuid, reason: &str) 
     Ok(())
 }
 
+/// What moving one current edge of a replaced relative to its new version does ([`edge_moves`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeMove {
+    /// The edge moves to the new member, as `from -> to`.
+    Moved { from: Uuid, to: Option<Uuid> },
+    /// The new member holds the same edge already: it ends with no successor, and nothing of the
+    /// pedigree is lost.
+    Merged,
+    /// The edge would close a cycle, a direct link between the old and the new member included (it
+    /// would join the member to itself): it ends with no successor, its reason says why, and an
+    /// adoption reports it (#328 review round 15).
+    Dropped,
+}
+
+/// A current edge as the cycle check reads it: `(id, from, to, relationship)`.
+type EdgeKey = (Uuid, Uuid, Option<Uuid>, String);
+
+/// What moving each of `rows` (the current edges of `old`, in their order) to `new` does, against
+/// `graph`, the profile's other current edges. Each edge is checked against `graph` and the edges
+/// moved before it, so the result is acyclic, as [`add_edge`] keeps it; the new member's own edges
+/// win. Pure, so the preview of an adoption and the adoption itself decide alike.
+fn edge_moves(mut graph: Vec<EdgeKey>, rows: &[FamilyEdge], old: Uuid, new: Uuid) -> Vec<EdgeMove> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let from = if row.from_member_id == old {
+            new
+        } else {
+            row.from_member_id
+        };
+        let to = match row.to_member_id {
+            Some(id) if id == old => Some(new),
+            other => other,
+        };
+        // a link between the two versions would join the member to itself: the link is lost, so
+        // it is a drop the reviewer sees, never a merge (#328 review round 15)
+        if to == Some(from) {
+            out.push(EdgeMove::Dropped);
+            continue;
+        }
+        let merged = graph
+            .iter()
+            .any(|(_, f, t, rel)| *f == from && *t == to && *rel == row.relationship);
+        if merged {
+            out.push(EdgeMove::Merged);
+            continue;
+        }
+        let pairs: Vec<(Uuid, Uuid, Option<Uuid>)> = graph.iter().map(|(id, f, t, _)| (*id, *f, *t)).collect();
+        if would_cycle(&pairs, from, to, None) {
+            out.push(EdgeMove::Dropped);
+            continue;
+        }
+        graph.push((row.id, from, to, row.relationship.clone()));
+        out.push(EdgeMove::Moved { from, to });
+    }
+    out
+}
+
+/// The current edges of `old_member_id` and what moving each to `new_member_id` does, in a fixed
+/// order (#328 review round 5, Gemini 5): by `recorded_at`, then id, as [`list_edges`] reads them,
+/// so which of two edges that close a cycle together moves and which drops never depends on the
+/// table's physical order. `lock` takes the edges `FOR UPDATE` for a writer.
+async fn plan_edge_moves(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    old_member_id: Uuid,
+    new_member_id: Uuid,
+    lock: bool,
+) -> Result<Vec<(FamilyEdge, EdgeMove)>> {
+    // two whole statements, so the profile lock guard reads the lock clause where it stands
+    let sql = if lock {
+        format!(
+            "select {EDGE_COLUMNS} from family_edge \
+             where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) \
+             order by recorded_at, id for update"
+        )
+    } else {
+        format!(
+            "select {EDGE_COLUMNS} from family_edge \
+             where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) \
+             order by recorded_at, id"
+        )
+    };
+    let rows: Vec<FamilyEdge> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(old_member_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    if rows.is_empty() {
+        // nothing to move: the rest of the profile's pedigree has nothing to check against
+        return Ok(Vec::new());
+    }
+    let moving: std::collections::BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
+    let mut graph: Vec<EdgeKey> = sqlx::query_as(
+        "select id, from_member_id, to_member_id, relationship from family_edge \
+         where profile_id = $1 and status = 'current' order by recorded_at, id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    graph.retain(|(id, _, _, _)| !moving.contains(id));
+    let moves = edge_moves(graph, &rows, old_member_id, new_member_id);
+    Ok(rows.into_iter().zip(moves).collect())
+}
+
+/// The current edges that moving `old_member_id`'s edges to `new_member_id` would drop because they
+/// would close a cycle ([`repoint_edges_for_member`]), read without a lock: what an adoption's
+/// preview shows before the reviewer approves (#328 review round 5, Gemini 4).
+async fn edges_a_move_drops(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    old_member_id: Uuid,
+    new_member_id: Uuid,
+) -> Result<Vec<FamilyEdge>> {
+    Ok(plan_edge_moves(conn, profile_id, old_member_id, new_member_id, false)
+        .await?
+        .into_iter()
+        .filter(|(_, m)| *m == EdgeMove::Dropped)
+        .map(|(edge, _)| edge)
+        .collect())
+}
+
 /// Re-point current edges when a relative is superseded by a new version so current edges stay
-/// attached to current member IDs.
+/// attached to current member IDs. When the new member already holds the same edge (an adoption into
+/// an endpoint that has its own), the old edge ends with no successor instead of a duplicate. An edge
+/// that would close a cycle, or join the member to itself, ends with no successor too,
+/// and its `status_reason` says so (`"{reason}: would close a cycle"`): the new member's own edges
+/// win, so an endpoint that is X's parent never becomes X's child through an adoption (#328 review
+/// round 4). The edges are moved in a fixed order ([`plan_edge_moves`]), each checked against the
+/// profile's other current edges and the edges moved before it, so the pedigree stays acyclic, as
+/// [`add_edge`] keeps it. Returns the dropped edges.
 async fn repoint_edges_for_member(
     conn: &mut PgConnection,
     profile_id: Uuid,
     old_member_id: Uuid,
     new_member_id: Uuid,
     reason: &str,
-) -> Result<()> {
-    let rows: Vec<FamilyEdge> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select {EDGE_COLUMNS} from family_edge          where profile_id = $1 and status = 'current'          and (from_member_id = $2 or to_member_id = $2) for update"
-    )))
-    .bind(profile_id)
-    .bind(old_member_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    for row in rows {
-        let from_id = if row.from_member_id == old_member_id {
-            new_member_id
+) -> Result<Vec<Uuid>> {
+    let plan = plan_edge_moves(&mut *conn, profile_id, old_member_id, new_member_id, true).await?;
+    let mut dropped = Vec::new();
+    for (row, change) in plan {
+        let why = if change == EdgeMove::Dropped {
+            format!("{reason}: would close a cycle")
         } else {
-            row.from_member_id
-        };
-        let to_id = match row.to_member_id {
-            Some(id) if id == old_member_id => Some(new_member_id),
-            other => other,
+            reason.to_string()
         };
         sqlx::query(
-            "update family_edge set status = 'superseded', status_reason = $2, superseded_at = now()              where id = $1",
+            "update family_edge set status = 'superseded', status_reason = $2, superseded_at = now() where id = $1",
         )
         .bind(row.id)
-        .bind(reason)
+        .bind(&why)
         .execute(&mut *conn)
         .await?;
+        let (from_id, to_id) = match change {
+            EdgeMove::Moved { from, to } => (from, to),
+            EdgeMove::Dropped => {
+                dropped.push(row.id);
+                continue;
+            }
+            EdgeMove::Merged => continue,
+        };
         sqlx::query(
-            "insert into family_edge (profile_id, from_member_id, to_member_id, relationship,              src_id, accepted_by, supersedes)              values ($1, $2, $3, $4, $5, $6, $7)",
+            "insert into family_edge (profile_id, from_member_id, to_member_id, relationship, \
+             src_id, accepted_by, supersedes) values ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(row.profile_id)
         .bind(from_id)
@@ -1755,7 +2164,7 @@ async fn repoint_edges_for_member(
         .execute(&mut *conn)
         .await?;
     }
-    Ok(())
+    Ok(dropped)
 }
 
 pub async fn get_edge(conn: &mut PgConnection, edge_id: Uuid) -> Result<Option<FamilyEdge>> {
@@ -2185,8 +2594,10 @@ mod tests {
             recorded_at: Utc::now(),
             linked_profile_id: None,
             ancestor_id: None,
+            restricted: false,
             ancestor_revision: None,
             revision_citation: RevisionCitation::default(),
+            shared_sensitive: false,
         }
     }
 
@@ -2265,6 +2676,91 @@ mod tests {
         let masked = derive_placements(&visible_without_pgpa, &edges, cat);
         assert_eq!((masked[&ggpa].generation, masked[&ggpa].side.as_str()), (-1, "own"));
         assert_eq!((masked[&gggpa].generation, masked[&gggpa].side.as_str()), (-2, "own"));
+    }
+
+    /// Which moved edges drop never depends on the order they are read in (#328 review round 5,
+    /// Gemini 5): from an acyclic profile, a new cycle runs through exactly one moved edge, so each
+    /// edge's fate is decided by the graph alone. Every order of the moving edges gives each the
+    /// same outcome.
+    #[test]
+    fn the_edges_an_adoption_drops_do_not_depend_on_their_order() {
+        let [old, new, a, b, c, d] = std::array::from_fn(|_| Uuid::new_v4());
+        let key = |f: Uuid, t: Uuid| (Uuid::new_v4(), f, Some(t), EDGE_PARENT_OF.to_string());
+        // the new member is a's parent, a is b's parent; d is the new member's parent
+        let graph = vec![key(new, a), key(a, b), key(d, new)];
+        let rows = [
+            fake_edge(Uuid::new_v4(), b, Some(old)), // b -> new closes new -> a -> b -> new
+            fake_edge(Uuid::new_v4(), old, Some(d)), // new -> d closes d -> new
+            fake_edge(Uuid::new_v4(), old, Some(c)), // moves
+            fake_edge(Uuid::new_v4(), old, Some(a)), // the new member holds it already
+        ];
+        let fate = |order: &[usize]| {
+            let picked: Vec<FamilyEdge> = order.iter().map(|&i| rows[i].clone()).collect();
+            let mut out: Vec<(Uuid, bool)> = edge_moves(graph.clone(), &picked, old, new)
+                .into_iter()
+                .zip(&picked)
+                .map(|(m, e)| (e.id, matches!(m, EdgeMove::Dropped)))
+                .collect();
+            out.sort();
+            out
+        };
+        let first = fate(&[0, 1, 2, 3]);
+        let dropped: Vec<Uuid> = first.iter().filter(|(_, d)| *d).map(|(id, _)| *id).collect();
+        let mut want = vec![rows[0].id, rows[1].id];
+        want.sort();
+        assert_eq!(dropped, want, "the edges that close a cycle with the graph");
+        let mut order = [0, 1, 2, 3];
+        let mut differ = Vec::new();
+        permute(&mut order, 0, &mut |o| {
+            if fate(o) != first {
+                differ.push(o.to_vec());
+            }
+        });
+        assert!(differ.is_empty(), "the order decided which edges drop: {differ:?}");
+    }
+
+    /// Every way moving an edge can end, each named (#328 review round 15): only an edge the new
+    /// member already holds merges silently; a direct link between the two versions, either way,
+    /// and an edge that closes a cycle are drops, so an adoption reports them and a link drawn after
+    /// its preview changes its digest.
+    #[test]
+    fn only_a_duplicate_edge_merges_and_every_other_lost_edge_is_a_drop() {
+        let [old, new, a, b, c] = std::array::from_fn(|_| Uuid::new_v4());
+        let key = |f: Uuid, t: Uuid| (Uuid::new_v4(), f, Some(t), EDGE_PARENT_OF.to_string());
+        // the new member is a's parent, a is b's parent
+        let graph = vec![key(new, a), key(a, b)];
+        let cases = [
+            ("moves", fake_edge(Uuid::new_v4(), old, Some(c)), "moved"),
+            ("moves with no other end", fake_edge(Uuid::new_v4(), old, None), "moved"),
+            (
+                "the new member holds it",
+                fake_edge(Uuid::new_v4(), old, Some(a)),
+                "merged",
+            ),
+            ("old -> new", fake_edge(Uuid::new_v4(), old, Some(new)), "dropped"),
+            ("new -> old", fake_edge(Uuid::new_v4(), new, Some(old)), "dropped"),
+            ("closes a cycle", fake_edge(Uuid::new_v4(), b, Some(old)), "dropped"),
+        ];
+        for (name, row, want) in cases {
+            let got = match edge_moves(graph.clone(), std::slice::from_ref(&row), old, new)[0] {
+                EdgeMove::Moved { .. } => "moved",
+                EdgeMove::Merged => "merged",
+                EdgeMove::Dropped => "dropped",
+            };
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    fn permute(items: &mut [usize], k: usize, visit: &mut dyn FnMut(&[usize])) {
+        if k == items.len() {
+            visit(items);
+            return;
+        }
+        for i in k..items.len() {
+            items.swap(k, i);
+            permute(items, k + 1, visit);
+            items.swap(k, i);
+        }
     }
 
     #[test]

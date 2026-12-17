@@ -162,6 +162,8 @@ pub async fn list(call: &mut Call<'_>) -> ToolResult<Answer> {
               and ($7::text is null or strpos(lower(d.title), lower($7)) > 0 or strpos(lower(d.filename), lower($7)) > 0)
               and ($8::date is null or dates.evidence_date >= $8)
               and ($9::date is null or dates.evidence_date <= $9)
+              and not exists (select 1 from wearable_derivation wd where wd.document_id = d.id
+                   and (wd.profile_id <> d.profile_id or not (wd.providers <@ $13::text[])))
          ), page as (
             select * from visible where $10::timestamptz is null or (created_at, id) < ($10, $11::uuid)
             order by created_at desc, id desc limit $12
@@ -187,6 +189,7 @@ pub async fn list(call: &mut Call<'_>) -> ToolResult<Answer> {
         .bind(after_created)
         .bind(after_id)
         .bind(limit as i64 + 1)
+        .bind(ownhealth_core::providers::served_providers())
         .fetch_one(&mut *call.conn)
         .await?;
     let more = rows.0.len() > limit;

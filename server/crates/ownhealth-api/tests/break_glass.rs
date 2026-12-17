@@ -3970,7 +3970,7 @@ async fn emergency_patterns_leave_out_a_shared_relative_that_is_sensitive_now() 
         ..SrcIn::manual(None)
     });
     let link = ancestors::create(&mut conn, &brother, &src, "person", Some(alex_user)).await?;
-    // The link and its first revision date from a month ago.
+    // The link dates from a month ago.
     sqlx::query("alter table family_member disable trigger family_member_lifecycle")
         .execute(&mut *conn)
         .await?;
@@ -3981,14 +3981,8 @@ async fn emergency_patterns_leave_out_a_shared_relative_that_is_sensitive_now() 
     sqlx::query("alter table family_member enable trigger family_member_lifecycle")
         .execute(&mut *conn)
         .await?;
-    sqlx::query(
-        "update family_ancestor_revision set recorded_at = recorded_at - interval '30 days'
-         where ancestor_id = (select ancestor_id from family_member where id = $1)",
-    )
-    .bind(link.id)
-    .execute(&mut *conn)
-    .await?;
-    let as_of = (Utc::now() - Duration::days(10)).date_naive();
+    // Shared facts after the #305 cutover read by history version, so the patterns read today.
+    let as_of = Utc::now().date_naive();
     let member = link.id.to_string();
     let pool = bg.env.pool().clone();
     // As the REST layer does for every request: Sam's open request counts only while armed.
@@ -4067,14 +4061,8 @@ async fn a_relative_made_sensitive_during_the_patterns_read_is_left_out() -> R {
     sqlx::query("alter table family_member enable trigger family_member_lifecycle")
         .execute(&mut *conn)
         .await?;
-    sqlx::query(
-        "update family_ancestor_revision set recorded_at = recorded_at - interval '30 days'
-         where ancestor_id = (select ancestor_id from family_member where id = $1)",
-    )
-    .bind(link.id)
-    .execute(&mut *conn)
-    .await?;
-    let as_of = (Utc::now() - Duration::days(10)).date_naive();
+    // Shared facts after the #305 cutover read by history version, so the patterns read today.
+    let as_of = Utc::now().date_naive();
     let member = link.id.to_string();
     let pool = bg.env.pool().clone();
     let reads = async |conn: &mut sqlx::PgConnection, user: Uuid| -> anyhow::Result<bool> {
@@ -4311,5 +4299,50 @@ async fn a_timeline_records_emergency_use_only_for_the_events_it_returns() -> R 
         before + 1,
         "a returned event recorded no emergency use"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_intake_requires_records_on_the_guardians_own_grant() -> R {
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary", "read:sensitive"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    let profile = me_alex(&mut sam).await?;
+    assert_eq!(profile["break_glass"], true);
+    assert_eq!(profile["archive_intake"], false);
+
+    b.grant_sam("guardian", &["read:summary", "read:sensitive", "read:records"])
+        .await?;
+    assert_eq!(b.request(id).await?.0, "active");
+    assert_eq!(me_alex(&mut sam).await?["archive_intake"], true);
+    Ok(())
+}
+
+/// The get-route sweep reaches `/archive` with an ordinary lab PDF, which the route refuses for its
+/// missing archive flag whatever the grant. A real archive PDF opens for a reviewer's own grant and
+/// stays closed when only emergency access adds the scope its file needs: review never reads through
+/// break-glass.
+#[tokio::test]
+async fn archive_review_opens_with_the_reviewers_own_grant_and_not_with_emergency_access() -> R {
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    sqlx::query("update document set flags = flags || '{\"archive_source\":true}' where id = $1")
+        .bind(doc)
+        .execute(b.env.pool())
+        .await?;
+    let path = format!("/api/documents/{doc}/archive");
+    b.grant_sam("guardian", &["read:summary", "read:labs"]).await?;
+    let mut sam = b.sam().await?;
+    let own = sam.get(&path).await?;
+    assert_eq!(own.status, 200, "{:?}", own.json);
+    assert_eq!(own.json["rows"], json!([]));
+
+    b.grant_sam("guardian", &["read:summary"]).await?;
+    b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    let facts = sam.get(&format!("/api/documents/{doc}/facts")).await?;
+    assert_eq!(facts.status, 200, "{:?}", facts.json);
+    let emergency = sam.get(&path).await?;
+    assert_eq!(emergency.status, 404, "{:?}", emergency.json);
     Ok(())
 }

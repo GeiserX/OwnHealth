@@ -15,6 +15,7 @@ use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
 };
+use ownhealth_normalize::units::received_code;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -335,6 +336,18 @@ fn social_history_words_sensitivity(text: &str) -> Vec<&'static str> {
     tags
 }
 
+/// Whether a FHIR resource as received is sensitive: a category label of its own ([`sensitivity`]),
+/// or the generic restriction OwnHealth's export writes for a relative that is sensitive through its
+/// files ([`family::restricted`]). The one rule for a raw resource: the file's `sensitive` count, a
+/// held resource in the review list and a C-CDA file's count all read it (#328 review round 4). A
+/// code under our tag system that this release does not know fails closed: it counts as sensitive.
+pub fn is_sensitive(resource: &Value) -> bool {
+    // gate: labels, the one place a raw resource's labels join the restriction
+    !sensitivity(resource).is_empty()
+        || family::restricted(resource)
+        || !ownhealth_core::fhir::local::exported_sensitivity(resource).1.is_empty()
+}
+
 /// A resource's sensitivity tags. Our own export carries the exact tags beside the HL7 labels: keep
 /// the exact tags, and add any HL7 label they do not cover (we export reproductive as SEX, so SEX is
 /// covered by it). Any other source gives the HL7 labels and, for Social History, what it asks.
@@ -539,11 +552,16 @@ fn value(src: &Value) -> Option<ValueFields> {
     if let Some(q) = src.get("valueQuantity").filter(|q| !q.is_null())
         && q.get("value").is_some_and(|v| !v.is_null())
     {
-        let ucum = (q.get("system").and_then(Value::as_str) == Some(UCUM))
+        let code = (q.get("system").and_then(Value::as_str) == Some(UCUM))
             .then(|| q.get("code").filter(|c| !c.is_null()).map(text_of))
-            .flatten();
+            .flatten()
+            .filter(|c| !c.is_empty());
+        // The received code is evidence. A valid UCUM code keeps its meaning (`uS`, `m/uL`), with
+        // the litre spelled `L` (`mg/dl` is `mg/dL`); only a code UCUM rejects is read as a printed
+        // unit, so `bil/L` is stored as `10*9/L`, never as sent.
+        let ucum = code.map(|c| received_code(&c));
         let mut checks = Vec::new();
-        if ucum.as_deref().is_none_or(str::is_empty) {
+        if ucum.is_none() {
             checks.push(Check {
                 detail: Some("no UCUM code".into()),
                 ..Check::fail("ucum_unit", "unit_unconvertible")
@@ -1493,6 +1511,7 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
         });
     }
     m.sensitivity = sensitivity(r);
+    m.restricted = family::restricted(r);
     m.fhir = Some(r.clone());
     m.from_file = true;
     // An age at onset above the relative's age is the condition's fault, not the dates': it is

@@ -1109,11 +1109,11 @@ async fn a_mail_with_nothing_to_import_goes_with_the_person() -> R {
                MIME-Version: 1.0\r\n\
                Content-Type: text/plain; charset=utf-8\r\n\r\n\
                Sus resultados de Alex Rivera ya estan disponibles en el portal de LabNorte.\r\n";
-    let mut c = env.pool().acquire().await?;
+    let mut c = env.pool().begin().await?;
     let source = sources::get_source(&mut c, mailbox).await?.expect("mailbox");
     let out =
         ownhealth_inbox::email::ingest_message(&mut c, &env.rt.blobs, None, &source, raw.as_bytes(), None).await?;
-    drop(c);
+    c.commit().await?;
     assert!(out.document_ids.is_empty(), "{out:?}");
     let eml = env
         .rt
@@ -1183,13 +1183,13 @@ async fn a_released_mail_with_only_a_body_goes_with_the_person() -> R {
                MIME-Version: 1.0\r\n\
                Content-Type: text/plain; charset=utf-8\r\n\r\n\
                La cita de Alex Rivera queda confirmada para el lunes.\r\n";
-    let mut c = env.pool().acquire().await?;
+    let mut c = env.pool().begin().await?;
     let source = sources::get_source(&mut c, mailbox).await?.expect("mailbox");
     let held = ownhealth_inbox::email::ingest_message(&mut c, &env.rt.blobs, None, &source, raw.as_bytes(), None)
         .await?
         .quarantine_id
         .expect("held");
-    drop(c);
+    c.commit().await?;
     let mut me = env.as_user(env.user("alex")).await?;
     let r = me
         .post(

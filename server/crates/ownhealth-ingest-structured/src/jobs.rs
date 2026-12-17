@@ -31,6 +31,18 @@ pub(crate) fn blob_job_profile_id(payload: &Value) -> Option<Uuid> {
         .flatten()
 }
 
+/// The first lock step of an import that may add shared family history on `profile`: the
+/// household's history head, then the profile (`FOR NO KEY UPDATE`). A move of a tracked file takes
+/// the head and then waits for the profile, so an import that locked the profile first and then
+/// waited for the head would deadlock with it (`docs/design/shared-ancestor-sources.md`, section
+/// 5.7). Every import entry point that can publish relatives takes its first locks here; a debug
+/// build fails any path that locks a profile before the head (`access::note_profile_locked`).
+/// Returns whether the profile exists.
+pub async fn lock_history_then_profile(conn: &mut PgConnection, profile: Uuid) -> ownhealth_core::Result<bool> {
+    ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile).await?;
+    ownhealth_core::access::lock_profile_for_update(conn, profile).await
+}
+
 /// The sanctioned C-CDA and FHIR job helper for locking a document and fetching its metadata.
 /// Follow the order in [`ownhealth_core::review_locks`].
 ///
@@ -203,7 +215,9 @@ pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>,
             .then(|| uuid_field(&job.payload, "profile_id").ok())
             .flatten()
     }) {
-        ownhealth_core::access::lock_profile_for_update(&mut tx, pid).await?;
+        // a FHIR file may carry relatives: the history head before the profile, as every entry
+        // point that imports them takes it (#305 review round 4)
+        lock_history_then_profile(&mut tx, pid).await?;
     }
     let doc = document_for(&mut tx, &ctx.blobs, &job.payload, mime, "fhir").await?;
     let reviewed = approved_profile.map(|profile| (profile, ndjson));
@@ -248,7 +262,8 @@ async fn lock_apple_health_job(conn: &mut PgConnection, job: &Job) -> Result<Opt
         if let Some(done) = receipt.filter(|value| value["document_id"].is_string()) {
             return Ok(Some(done));
         }
-        if state == "dead" {
+        // a job recorded as failed (its file removals still owed) has ended as surely as a dead one
+        if state == "dead" || state == "failed" {
             return Err(JobError::retry("Apple Health job ended before staging finished"));
         }
     }
@@ -336,7 +351,13 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
             None
         };
         let mut tx = ctx.pool.begin().await?;
-        ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
+        // an export whose clinical records hold a relative may publish shared family history: the
+        // history head before the profile then (#305 review round 4)
+        if matches!(&parsed, Some(Ok(p)) if p.carries_relatives()) {
+            lock_history_then_profile(&mut tx, profile_id).await?;
+        } else {
+            ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
+        }
         // A different lease may have committed while this worker was staging, even if staging failed.
         if let Some(done) = lock_apple_health_job(&mut tx, &job).await? {
             return Ok(Some(done));

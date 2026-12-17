@@ -524,7 +524,17 @@ static DATE_NUM: LazyLock<Regex> =
     LazyLock::new(|| rx(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b|\b(\d{4})-(\d{2})-(\d{2})\b"));
 static DATE_WORD: LazyLock<Regex> =
     LazyLock::new(|| rx(r"\b(\d{1,2})\.?\s+([a-z]{3,10})\.?\s+(\d{4})\b|\b([a-z]{3,10})\.?\s+(\d{1,2}),\s*(\d{4})\b"));
-static TIME: LazyLock<Regex> = LazyLock::new(|| rx(r"\b([01]?\d|2[0-3])[:h]([0-5]\d)\b"));
+/// A clock with optional seconds (`08:15`, `08h15`, `08:15:30`) and a 12-hour clock's `am` or `pm`,
+/// spaced or attached (`8:15 p. m.`, `08:15PM`). One token, so an attached `pm` cannot push the match
+/// past the clock to the digits of a zone offset.
+static TIME: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"\b([01]?\d|2[0-3])[:h]([0-5]\d)(?::([0-5]\d))?(?:\s*([ap])\.?\s?m\b\.?|\b)"));
+/// A zone printed right after a clock: `UTC+2`, `GMT -05:00`, `+0200`, `-03:00`, or a common abbreviation.
+static ZONE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(
+        r"^\s*(?:(?:utc|gmt)\s*[+-]\s*(\d{1,2})(?::?(\d{2}))?|[+-](\d{2}):?(\d{2})|(cet|cest|wet|west|eet|eest|bst|est|edt|cst|cdt|mst|mdt|pst|pdt)\b)",
+    )
+});
 static AZ_RUN: LazyLock<Regex> = LazyLock::new(|| rx(r"[a-z]+"));
 static TWO_LETTERS: LazyLock<Regex> = LazyLock::new(|| rx(r"[A-Za-zÀ-ÿ]{2}"));
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| rx(r"\d"));
@@ -640,15 +650,63 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
 }
 
 pub fn parse_datetime(s: &str) -> Option<NaiveDateTime> {
-    let d = parse_date(s)?;
-    Some(d.and_time(parse_clock(s).unwrap_or(NaiveTime::MIN)))
+    datetime_with_clock(s).map(|(date, _)| date)
 }
 
-/// The clock time printed beside a date, 00:00 included; None when only a date is printed.
-fn parse_clock(s: &str) -> Option<NaiveTime> {
+/// The importer stores a printed clock as UTC. A clock printed with another zone keeps its date but
+/// not its clock, so the reading is matched and saved as date-only and needs review.
+fn zone_not_utc(after_clock: &str) -> bool {
+    ZONE.captures(after_clock).is_some_and(|m| {
+        m.get(5).is_some()
+            || (1..=4).any(|i| {
+                m.get(i)
+                    .is_some_and(|digits| digits.as_str().bytes().any(|b| b != b'0'))
+            })
+    })
+}
+
+/// The clock printed beside a collection date.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PrintedClock {
+    /// Only a date.
+    #[default]
+    None,
+    /// A clock that reads as UTC (00:00 included): kept as an exact instant.
+    Utc,
+    /// A clock that does not read as UTC (printed in another zone, or an hour no 12-hour clock
+    /// prints): the date is kept, the clock is not.
+    OtherZone,
+}
+
+/// The date with its printed clock (midnight when none), and what that clock is.
+fn datetime_with_clock(s: &str) -> Option<(NaiveDateTime, PrintedClock)> {
+    let d = parse_date(s)?;
+    Some(match parse_clock(s) {
+        Some((t, true)) => (d.and_time(t), PrintedClock::Utc),
+        Some((t, false)) => (d.and_time(t), PrintedClock::OtherZone),
+        None => (d.and_time(NaiveTime::MIN), PrintedClock::None),
+    })
+}
+
+/// The clock time printed beside a date, 00:00 and seconds included, and whether it reads as UTC; None
+/// when only a date is printed. The zone is read after the whole clock, seconds and `am`/`pm`
+/// included. A 12-hour clock reads as its 24-hour time; an hour no 12-hour clock prints (`00:15 pm`,
+/// `20:15 pm`) is not kept.
+fn parse_clock(s: &str) -> Option<(NaiveTime, bool)> {
     let rest = DATE_NUM.replace_all(&fold(s), " ").into_owned();
-    TIME.captures(&rest)
-        .and_then(|m| NaiveTime::from_hms_opt(num(&m, 1)? as u32, num(&m, 2)? as u32, 0))
+    let m = TIME.captures(&rest)?;
+    let seconds = m.get(3).map_or(Some(0), |_| num(&m, 3))?;
+    let mut hour = u32::try_from(num(&m, 1)?).ok()?;
+    let after = &rest[m.get(0)?.end()..];
+    let mut kept = true;
+    if let Some(meridiem) = m.get(4) {
+        kept = (1..=12).contains(&hour);
+        if kept {
+            hour = hour % 12 + if meridiem.as_str() == "p" { 12 } else { 0 };
+        }
+    }
+    let t = NaiveTime::from_hms_opt(hour, num(&m, 2)? as u32, seconds as u32)?;
+    Some((t, kept && !zone_not_utc(after)))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -660,8 +718,8 @@ pub struct Classification {
     pub birth_date: Option<NaiveDate>,
     pub sample_id: Option<String>,
     pub collected_at: Option<NaiveDateTime>,
-    /// `collected_at` was printed with a clock time (00:00 included), not as a date alone.
-    pub collected_clock: bool,
+    /// The clock printed with `collected_at`.
+    pub collected_clock: PrintedClock,
     pub reported_at: Option<NaiveDateTime>,
     pub report_status: String,
 }
@@ -676,7 +734,7 @@ impl Default for Classification {
             birth_date: None,
             sample_id: None,
             collected_at: None,
-            collected_clock: false,
+            collected_clock: PrintedClock::None,
             reported_at: None,
             report_status: "final".into(),
         }
@@ -1004,8 +1062,10 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
                     }
                 }
                 "collected" if c.collected_at.is_none() => {
-                    c.collected_at = parse_datetime(&value);
-                    c.collected_clock = c.collected_at.is_some() && parse_clock(&value).is_some();
+                    if let Some((date, clock)) = datetime_with_clock(&value) {
+                        c.collected_at = Some(date);
+                        c.collected_clock = clock;
+                    }
                 }
                 "reported" if c.reported_at.is_none() => c.reported_at = parse_datetime(&value),
                 _ => {}
@@ -1208,8 +1268,77 @@ mod tests {
         assert_eq!(c.patient_name.as_deref(), Some("RIVERA, ALEX"));
         assert_eq!(c.birth_date, Some(d(1979, 5, 14)));
         assert_eq!(c.collected_at, d(2026, 9, 14).and_hms_opt(8, 15, 0));
+        assert_eq!(c.collected_clock, PrintedClock::Utc);
         assert_eq!(c.reported_at, d(2026, 9, 14).and_hms_opt(13, 40, 0));
         assert_eq!(c.sample_id.as_deref(), Some("LN-1"));
+    }
+
+    #[test]
+    fn test_collection_clock_reads_seconds_before_the_zone() {
+        let collected = |when: &str| {
+            let c = classify(&[
+                "LabNorte".into(),
+                "Informe de resultados de laboratorio".into(),
+                format!("Fecha de toma: {when}"),
+            ]);
+            (c.collected_at, c.collected_clock)
+        };
+        let day = d(2026, 9, 14);
+        assert_eq!(
+            collected("14/09/2026 08:15:30 +02:00"),
+            (day.and_hms_opt(8, 15, 30), PrintedClock::OtherZone)
+        );
+        assert_eq!(
+            collected("14/09/2026 08:15:30"),
+            (day.and_hms_opt(8, 15, 30), PrintedClock::Utc)
+        );
+        assert_eq!(
+            collected("14/09/2026 00:00 +02:00"),
+            (day.and_hms_opt(0, 0, 0), PrintedClock::OtherZone)
+        );
+        assert_eq!(collected("14/09/2026"), (day.and_hms_opt(0, 0, 0), PrintedClock::None));
+    }
+
+    #[test]
+    fn test_collection_clock_reads_am_and_pm_before_the_zone() {
+        let collected = |when: &str| {
+            let c = classify(&[
+                "LabNorte".into(),
+                "Informe de resultados de laboratorio".into(),
+                format!("Fecha de toma: {when}"),
+            ]);
+            (c.collected_at, c.collected_clock)
+        };
+        let day = d(2026, 9, 14);
+        for (when, clock) in [
+            ("14/09/2026 08:15 PM", (20, 15)),
+            ("14/09/2026 8:15 p. m.", (20, 15)),
+            ("14/09/2026 08:15 am", (8, 15)),
+            ("14/09/2026 08:15PM", (20, 15)),
+            ("14/09/2026 8:15p.m.", (20, 15)),
+            ("14/09/2026 12:05 AM", (0, 5)),
+            ("14/09/2026 12:05 p.m.", (12, 5)),
+            ("14/09/2026 08:15", (8, 15)),
+            ("14/09/2026 00:00", (0, 0)),
+        ] {
+            assert_eq!(
+                collected(when),
+                (day.and_hms_opt(clock.0, clock.1, 0), PrintedClock::Utc),
+                "{when}"
+            );
+        }
+        // An attached `PM` is part of the clock, so the zone after it is still read, never its digits.
+        for when in ["14/09/2026 08:15 PM +02:00", "14/09/2026 08:15PM +02:00"] {
+            assert_eq!(
+                collected(when),
+                (day.and_hms_opt(20, 15, 0), PrintedClock::OtherZone),
+                "{when}"
+            );
+        }
+        // No 12-hour clock prints these: the date stays and the clock is not kept.
+        for when in ["14/09/2026 20:15 PM", "14/09/2026 00:15 am"] {
+            assert_eq!(collected(when).1, PrintedClock::OtherZone, "{when}");
+        }
     }
 
     #[test]
@@ -2580,5 +2709,33 @@ mod tests {
     #[test]
     fn fold_strips_accents_and_ordinals() {
         assert_eq!(fold("Nº Análisis"), "no analisis");
+    }
+
+    #[test]
+    fn a_clock_printed_with_another_zone_is_not_kept_as_exact() {
+        for (printed, exact) in [
+            ("14/09/2026 00:00", true),
+            ("14/09/2026 00:00 UTC", true),
+            ("14/09/2026 00:00 +00:00", true),
+            ("14/09/2026 08:15      Nº muestra: LN-1", true),
+            ("14/09/2026 00:00 +02:00", false),
+            ("14/09/2026 00:00 +0200", false),
+            ("14/09/2026 08:15 UTC+2", false),
+            ("14/09/2026 08:15 GMT -05:00", false),
+            ("14/09/2026 08:15 CEST", false),
+        ] {
+            let (at, clock) = datetime_with_clock(printed).expect("a printed date");
+            assert_eq!(at.date(), d(2026, 9, 14), "{printed}");
+            let expected = if exact {
+                PrintedClock::Utc
+            } else {
+                PrintedClock::OtherZone
+            };
+            assert_eq!(clock, expected, "{printed}");
+        }
+        assert_eq!(
+            datetime_with_clock("14/09/2026").map(|(_, clock)| clock),
+            Some(PrintedClock::None)
+        );
     }
 }

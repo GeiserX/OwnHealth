@@ -95,3 +95,34 @@ async fn callers_are_resolved_checked_and_mapped() -> R {
     );
     Ok(())
 }
+
+/// A profile lock that another transaction holds, asked without waiting after a file claim, fails with
+/// `lock_not_available` (55P03). Every route answers it as a retryable 503 with `Retry-After`, never a
+/// 500: the change rolled back whole and the same request succeeds once the other transaction ends.
+#[tokio::test]
+async fn a_lock_taken_without_waiting_that_another_change_holds_answers_busy() -> R {
+    use axum::response::IntoResponse;
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    drop(c);
+    let alex = fam.profile("alex");
+    let mut holder = db.pool.begin().await?;
+    sqlx::query("select id from profile where id = $1 for update")
+        .bind(alex)
+        .execute(&mut *holder)
+        .await?;
+    let busy = sqlx::query("select id from profile where id = $1 for update nowait")
+        .bind(alex)
+        .execute(&db.pool)
+        .await
+        .expect_err("the holder keeps the profile");
+    holder.rollback().await?;
+    let response = ownhealth_api::ApiError::from(ownhealth_core::Error::Db(busy)).into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(body["detail"]["code"], "busy");
+    assert_eq!(body["detail"]["retry_after_s"], 1);
+    Ok(())
+}

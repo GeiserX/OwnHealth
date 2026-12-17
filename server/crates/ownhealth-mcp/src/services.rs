@@ -58,6 +58,8 @@ pub struct ProposedRow {
     pub printed_value: String,
     pub printed_unit: Option<String>,
     pub printed_range: Option<String>,
+    /// The lab's printed flag beside the value (`H`, `L`, `*`), when the row has one.
+    pub printed_flag: Option<String>,
     pub effective_at: DateTime<FixedOffset>,
     pub lang: String,
 }
@@ -127,7 +129,7 @@ pub trait Services: Send + Sync {
         value: &'a str,
         unit: Option<&'a str>,
         near: Option<[f64; 4]>,
-    ) -> BoxFuture<'a, Result<Option<[f64; 4]>>>;
+    ) -> BoxFuture<'a, Result<Option<crate::grounding::Located>>>;
     /// The words of one page, in reading order.
     fn page_words<'a>(
         &'a self,
@@ -255,7 +257,9 @@ impl Services for Lanes {
                 ..Default::default()
             };
             match ownhealth_normalize::resolve_analyte(Some(conn), name, &q).await {
-                Ok(r) if r.refused || r.alias_group.is_empty() => Ok(None),
+                // An unmapped name still gets a storage slug. It is not a vocabulary match:
+                // search the printed names so a panel can offer each matching analyte.
+                Ok(r) if r.refused || r.candidates.is_empty() || r.alias_group.is_empty() => Ok(None),
                 Ok(r) => Ok(Some(r.alias_group)),
                 Err(Error::NotFound(_)) => Ok(None),
                 Err(e) => Err(e),
@@ -275,7 +279,7 @@ impl Services for Lanes {
                 printed_value: &row.printed_value,
                 printed_unit: row.printed_unit.as_deref(),
                 printed_range: row.printed_range.as_deref(),
-                printed_flag: None,
+                printed_flag: row.printed_flag.as_deref(),
                 effective_at: row.effective_at,
                 effective_precision: ownhealth_core::observations::EffectivePrecision::Date,
                 lang: &row.lang,
@@ -299,10 +303,10 @@ impl Services for Lanes {
         value: &'a str,
         unit: Option<&'a str>,
         near: Option<[f64; 4]>,
-    ) -> BoxFuture<'a, Result<Option<[f64; 4]>>> {
+    ) -> BoxFuture<'a, Result<Option<crate::grounding::Located>>> {
         Box::pin(async move {
             let words = ownhealth_ingest_pdf::page_words(conn, blobs, document_id, page_no).await?;
-            Ok(crate::grounding::ground_row(&words, name, value, unit, near))
+            Ok(crate::grounding::locate_row(&words, name, value, unit, near))
         })
     }
 

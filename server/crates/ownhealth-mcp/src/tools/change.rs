@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 use super::{Call, ToolResult};
 
+#[path = "wearables_change.rs"]
+mod wearables;
+
 pub struct ChangeContext<'a> {
     pub principal: &'a Principal,
     pub permission: &'a Permission,
@@ -24,6 +27,8 @@ pub struct ReviewContext<'a> {
     pub reviewer_permission: &'a Permission,
     pub proposal_id: Uuid,
     pub(super) locked_documents: &'a BTreeSet<Uuid>,
+    /// The documents the proposal named when it was made (a medication label's document).
+    pub(super) submitted_documents: &'a [Uuid],
 }
 
 pub type AuthorizeChange =
@@ -92,6 +97,7 @@ static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> 
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
     domains.insert("note", &super::notes::NOTE);
     domains.insert("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN);
+    domains.insert(ownhealth_core::derived_wearables::DAY_KIND, &wearables::DAY);
     for domain in super::health_log::DOMAINS {
         domains.insert(domain.kind, *domain);
     }
@@ -147,6 +153,7 @@ fn input_schema() -> Value {
     let health_log = super::health_log::add_required();
     let required = super::care_plans::ADD_REQUIRED
         .iter()
+        .chain(super::records::ADD_REQUIRED.iter())
         .chain(&super::notes::ADD_REQUIRED)
         .map(|(kind, required)| (*kind, required.to_vec()))
         .chain(health_log);
@@ -204,7 +211,7 @@ from get_family_history view members; for a family_edge, from get_family_history
 record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a \
 repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it \
 in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off \
-a document page, notes and genome finding statuses go through propose.",
+a document page and notes go through propose. A genome finding status cannot be proposed.",
     input_schema,
     any_scope: &[
         "read:summary",
@@ -255,10 +262,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     use sha2::{Digest, Sha256};
 
     use crate::v2_contract as v2;
-    let request_id = call
-        .arg_str("request_id")
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or_else(v2::bad_input)?;
+    let request_id = v2::uuid_arg(&call.args, "request_id")?;
     let profile_id = call.profile_id()?;
     let mut args = call.args.clone();
     args.shift_remove("request_id");
@@ -610,6 +614,18 @@ pub(crate) async fn review_documents_open(
         .checked_sub(detach_count)
         .map(|start| &change.required_documents[start..]);
     for &doc in &change.required_documents {
+        if change.draft.record_kind == ownhealth_core::derived_wearables::DAY_KIND {
+            let active: bool = sqlx::query_scalar(
+                "select exists(select 1 from document where id = $1 and profile_id = $2 and status = 'active')",
+            )
+            .bind(doc)
+            .bind(permission.profile.id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !active {
+                return Ok(false);
+            }
+        }
         if required_document_opens(&mut *conn, permission, doc).await? {
             continue;
         }
@@ -641,6 +657,17 @@ pub async fn accept_queued(
     use crate::v2_contract as v2;
     if edits.is_some_and(|edits| edits.as_object().is_none_or(|map| !map.is_empty())) {
         return Err(v2::bad_input().into());
+    }
+    // A change may write shared family history, whose head every shared writer locks first, before
+    // the profile and proposal locks below.
+    let hint: Option<Option<Uuid>> =
+        sqlx::query_scalar("select profile_id from review_item where id = $1 and kind = $2")
+            .bind(item_id)
+            .bind(ownhealth_core::review::MCP_CHANGE_KIND)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(Some(profile_id)) = hint {
+        ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     }
     let item = lock_mcp_change_profile(conn, item_id)
         .await?
@@ -728,6 +755,7 @@ pub async fn accept_queued(
         reviewer_permission: &permission,
         proposal_id: item_id,
         locked_documents: &locked_documents,
+        submitted_documents: item.context_documents.as_deref().unwrap_or_default(),
     };
     let result = (domain.apply)(&mut *conn, &review_context, &change).await?;
     mark_mcp_change_accepted(&mut *conn, &item, user_id, &result.ids).await?;

@@ -110,6 +110,9 @@ async fn store_pull(
     bytes: &[u8],
 ) -> anyhow::Result<Uuid> {
     let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(fam.profile("alex")), bytes)?;
+    // The upload locks its profile, and `pull` then imports in the same transaction, where relatives
+    // take the household's history head: take the head first, as the poller does.
+    ownhealth_core::family::shared::lock_history(&mut *conn, fam.household_id).await?;
     let doc = create_document(
         conn,
         &NewDocument {

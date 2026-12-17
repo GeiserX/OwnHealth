@@ -1,12 +1,8 @@
 //! The MCP response envelope (`mcp/envelope.py`, mcp.md 3, 9.1): the common shape, Python's compact
-//! JSON (byte for byte, so budgets and hashes match the Python server), the token estimate, signed
-//! cursors and the walkers that count facts and collect src ids.
+//! JSON (byte for byte, so budgets and hashes match the Python server), the token estimate
+//! and the walkers that count facts and collect src ids.
 
-use base64::Engine;
-use base64::alphabet::URL_SAFE;
-use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -299,65 +295,10 @@ pub fn z_time(dt: &DateTime<Utc>) -> String {
 
 // ------------------------------------------------------------------- cursors ----
 
-const B64: GeneralPurpose = GeneralPurpose::new(
-    &URL_SAFE,
-    GeneralPurposeConfig::new()
-        .with_encode_padding(false)
-        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
-        .with_decode_allow_trailing_bits(true),
-);
-
-fn mac(secret: &str, body: &[u8]) -> Vec<u8> {
-    let mut key = Sha256::new();
-    key.update(b"ownhealth.mcp.cursor:");
-    key.update(secret.as_bytes());
-    let key = key.finalize();
-    let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap_or_else(|_| {
-        // HMAC accepts keys of any length; this branch cannot run.
-        <Hmac<Sha256> as KeyInit>::new_from_slice(&[0u8; 32]).unwrap_or_else(|_| unreachable!())
-    });
-    m.update(body);
-    m.finalize().into_bytes()[..16].to_vec()
-}
-
 /// A short stable hash of the query a cursor belongs to (tool, token, profile, arguments).
 pub fn query_hash(parts: &[Value]) -> String {
     let s = dumps(&Value::Array(parts.to_vec()));
     hex::encode(Sha256::digest(s.as_bytes()))[..24].to_string()
-}
-
-/// Opaque, stateless, signed: base64url of `{q, as_of, k}` plus an HMAC (mcp.md 3).
-pub fn encode_cursor(secret: &str, query_hash: &str, as_of: &str, last_key: &Value) -> String {
-    let body = dumps(&json!({"q": query_hash, "as_of": as_of, "k": last_key}));
-    format!(
-        "{}.{}",
-        B64.encode(body.as_bytes()),
-        B64.encode(mac(secret, body.as_bytes()))
-    )
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CursorError(pub &'static str);
-
-/// `(as_of, last_key)` for a cursor this server signed for this exact query.
-pub fn decode_cursor(secret: &str, cursor: &str, query_hash: &str) -> Result<(Option<String>, Value), CursorError> {
-    let (body_s, mac_s) = cursor.split_once('.').ok_or(CursorError("malformed cursor"))?;
-    let body = B64.decode(body_s).map_err(|_| CursorError("malformed cursor"))?;
-    let got = B64.decode(mac_s).map_err(|_| CursorError("malformed cursor"))?;
-    let want = mac(secret, &body);
-    if !constant_eq(&got, &want) {
-        return Err(CursorError("cursor signature does not match"));
-    }
-    let data: Value = serde_json::from_slice(&body).map_err(|_| CursorError("malformed cursor"))?;
-    if data.get("q").and_then(Value::as_str) != Some(query_hash) {
-        return Err(CursorError("cursor belongs to a different query or token"));
-    }
-    let as_of = data.get("as_of").and_then(Value::as_str).map(str::to_string);
-    Ok((as_of, data.get("k").cloned().unwrap_or(Value::Null)))
-}
-
-fn constant_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 // ----------------------------------------------------------------- walkers ----
@@ -393,11 +334,11 @@ fn walk(v: &Value, f: &mut dyn FnMut(&Value)) {
 
 /// Every src id cited anywhere in `v`, in first-seen order.
 pub fn collect_src_ids(v: &Value) -> Vec<String> {
-    collect_sources(v, &["src"])
+    collect_sources(v, &["src", "corroborating_sources"])
 }
 
 pub(crate) fn collect_v2_src_ids(v: &Value) -> Vec<String> {
-    collect_sources(v, &["src", "based_on"])
+    collect_sources(v, &["src", "based_on", "corroborating_sources"])
 }
 
 fn collect_sources(v: &Value, keys: &[&str]) -> Vec<String> {
@@ -442,12 +383,6 @@ pub fn wrap_plain(items: Option<&mut Value>, key: &str, origin: &str) {
     }
 }
 
-impl std::fmt::Display for CursorError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -484,30 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_round_trip_and_tamper() {
-        let q = query_hash(&[json!("t"), json!("tok"), Value::Null, json!({"a": 1})]);
-        let c = encode_cursor("s3cret", &q, "2026-11-07T10:00:00+00:00", &json!({"off": 5}));
-        let (as_of, k) = decode_cursor("s3cret", &c, &q).unwrap();
-        assert_eq!(as_of.as_deref(), Some("2026-11-07T10:00:00+00:00"));
-        assert_eq!(k, json!({"off": 5}));
-        assert_eq!(
-            decode_cursor("other", &c, &q).unwrap_err().0,
-            "cursor signature does not match"
-        );
-        assert_eq!(
-            decode_cursor("s3cret", &c, "x").unwrap_err().0,
-            "cursor belongs to a different query or token"
-        );
-        assert_eq!(decode_cursor("s3cret", "nodot", &q).unwrap_err().0, "malformed cursor");
-    }
-
-    #[test]
-    fn cursor_signed_by_python_verifies() {
-        // envelope.encode_cursor("k", "abc", "2026-11-07T10:00:00+00:00", {"off": 3}) in Python 0.1.1
-        let py =
-            "eyJxIjoiYWJjIiwiYXNfb2YiOiIyMDI2LTExLTA3VDEwOjAwOjAwKzAwOjAwIiwiayI6eyJvZmYiOjN9fQ.bkWbHvMau1T37uA8Sx8GHA";
-        let c = encode_cursor("k", "abc", "2026-11-07T10:00:00+00:00", &json!({"off": 3}));
-        assert_eq!(c, py);
+    fn query_hash_matches_python() {
         // envelope.query_hash("t", "tok", None, {"a": 1})
         assert_eq!(
             query_hash(&[json!("t"), json!("tok"), Value::Null, json!({"a": 1})]),

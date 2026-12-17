@@ -21,6 +21,70 @@ pub(crate) fn note_keyring_wait(lock: &Path) {
     }
 }
 
+/// A pause point a test arms for one key (a row id): a call that reaches [`checkpoint`] with that
+/// key signals `arrived` and waits for `resume`, so the test can commit another transaction between
+/// two statements of the call. Unarmed keys pass straight through, so tests running alongside are
+/// never paused.
+#[derive(Default)]
+pub struct Checkpoint {
+    pub arrived: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+/// The armed pause points, by (name, key).
+type Checkpoints = HashMap<(&'static str, uuid::Uuid), std::sync::Arc<Checkpoint>>;
+
+static CHECKPOINTS: LazyLock<Mutex<Checkpoints>> = LazyLock::new(Mutex::default);
+
+/// Arm pause point `name` for `key`; [`disarm`] removes it.
+pub fn arm(name: &'static str, key: uuid::Uuid) -> std::sync::Arc<Checkpoint> {
+    let cp = std::sync::Arc::new(Checkpoint::default());
+    if let Ok(mut all) = CHECKPOINTS.lock() {
+        all.insert((name, key), cp.clone());
+    }
+    cp
+}
+
+/// Remove pause point `name` for `key`.
+pub fn disarm(name: &'static str, key: uuid::Uuid) {
+    if let Ok(mut all) = CHECKPOINTS.lock() {
+        all.remove(&(name, key));
+    }
+}
+
+/// Wait until a call reaches pause point `name` for `key` (armed as `cp`), and fail instead of
+/// hanging when the call `task` ends first or `limit` passes: the point is disarmed, a call still
+/// running is stopped, and the error says which happened and what the call returned.
+pub async fn reached<T: std::fmt::Debug>(
+    name: &'static str,
+    key: uuid::Uuid,
+    cp: &Checkpoint,
+    task: &mut tokio::task::JoinHandle<T>,
+    limit: std::time::Duration,
+) -> anyhow::Result<()> {
+    tokio::select! {
+        () = cp.arrived.notified() => Ok(()),
+        done = &mut *task => {
+            disarm(name, key);
+            anyhow::bail!("{name}: the call ended before its pause point: {done:?}")
+        }
+        () = tokio::time::sleep(limit) => {
+            disarm(name, key);
+            task.abort();
+            anyhow::bail!("{name}: no call reached its pause point within {limit:?}")
+        }
+    }
+}
+
+/// Called by production code at pause point `name` for `key`: waits there while a test holds it.
+pub(crate) async fn checkpoint(name: &'static str, key: uuid::Uuid) {
+    let armed = CHECKPOINTS.lock().ok().and_then(|all| all.get(&(name, key)).cloned());
+    if let Some(cp) = armed {
+        cp.arrived.notify_one();
+        cp.resume.notified().await;
+    }
+}
+
 /// How many calls so far began to wait for the keyring lock file `lock`: a test that holds the lock
 /// learns when another call is blocked on it, without a timer.
 pub fn keyring_waits(lock: &Path) -> usize {
@@ -119,6 +183,76 @@ impl Drop for TestDb {
     }
 }
 
+/// The store writers with the signatures they had before claims, for a test that writes into a store
+/// no other transaction sees. Production code calls the claimed writers (`write_bytes`,
+/// `write_reader`, `write_async`, `write_file`, `rekey_claimed`); `tests/blob_claims.rs` fails a
+/// source outside this file that calls one of these.
+impl crate::blobs::BlobStore {
+    /// [`crate::blobs::BlobStore::write_bytes`] without a claim.
+    pub fn put_bytes(&self, owner: crate::blobs::BlobOwner, data: &[u8]) -> Result<String, crate::blobs::BlobError> {
+        self.write_bytes(
+            &crate::blobs::Claim::unclaimed("a test writes into its own store"),
+            owner,
+            data,
+        )
+    }
+
+    /// [`crate::blobs::BlobStore::write_reader`] without a claim.
+    pub fn put_reader(
+        &self,
+        owner: crate::blobs::BlobOwner,
+        reader: impl std::io::Read,
+    ) -> Result<(String, u64), crate::blobs::BlobError> {
+        self.write_reader(
+            &crate::blobs::Claim::unclaimed("a test writes into its own store"),
+            owner,
+            reader,
+        )
+    }
+
+    /// [`crate::blobs::BlobStore::write_async`] without a claim.
+    pub async fn put_async(
+        &self,
+        owner: crate::blobs::BlobOwner,
+        reader: impl tokio::io::AsyncRead + Unpin,
+    ) -> Result<(String, u64), crate::blobs::BlobError> {
+        self.write_async(
+            &crate::blobs::Claim::unclaimed("a test writes into its own store"),
+            owner,
+            reader,
+        )
+        .await
+    }
+
+    /// [`crate::blobs::BlobStore::write_file`] without a claim.
+    pub fn put_file(
+        &self,
+        owner: crate::blobs::BlobOwner,
+        path: &Path,
+    ) -> Result<(String, u64), crate::blobs::BlobError> {
+        self.write_file(
+            &crate::blobs::Claim::unclaimed("a test writes into its own store"),
+            owner,
+            path,
+        )
+    }
+
+    /// [`crate::blobs::BlobStore::rekey_claimed`] without a claim.
+    pub fn rekey(
+        &self,
+        from: crate::blobs::BlobOwner,
+        to: crate::blobs::BlobOwner,
+        sha256: &str,
+    ) -> Result<bool, crate::blobs::BlobError> {
+        self.rekey_claimed(
+            &crate::blobs::Claim::unclaimed("a test writes into its own store"),
+            from,
+            to,
+            sha256,
+        )
+    }
+}
+
 /// A notes source gate that opens every source, for tests that write as a profile's owner.
 pub struct OpensEverySource;
 
@@ -130,5 +264,46 @@ impl crate::notes::SourceGate for OpensEverySource {
         _: crate::notes::SourceUse,
     ) -> futures::future::BoxFuture<'a, crate::Result<std::collections::HashSet<String>>> {
         Box::pin(async move { Ok(ids.iter().cloned().collect()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A call that ends before its pause point, or never reaches it, fails the wait at once or at
+    /// the limit, instead of hanging the test; a call that reaches it passes (#305 review round 4).
+    #[tokio::test]
+    async fn a_wait_for_a_pause_point_never_hangs() {
+        const POINT: &str = "testing.reached";
+        let key = uuid::Uuid::new_v4();
+        let cp = arm(POINT, key);
+        let mut ended = tokio::spawn(async { "failed early" });
+        let err = reached(POINT, key, &cp, &mut ended, Duration::from_secs(30))
+            .await
+            .expect_err("the call ended first");
+        assert!(err.to_string().contains("failed early"), "{err}");
+        assert!(
+            CHECKPOINTS.lock().expect("lock").get(&(POINT, key)).is_none(),
+            "disarmed"
+        );
+
+        let cp = arm(POINT, key);
+        let mut idle = tokio::spawn(std::future::pending::<()>());
+        let err = reached(POINT, key, &cp, &mut idle, Duration::from_millis(50))
+            .await
+            .expect_err("nothing reached the point");
+        assert!(err.to_string().contains("within"), "{err}");
+        assert!(idle.await.expect_err("stopped").is_cancelled());
+
+        let cp = arm(POINT, key);
+        let mut call = tokio::spawn(async move { checkpoint(POINT, key).await });
+        reached(POINT, key, &cp, &mut call, Duration::from_secs(30))
+            .await
+            .expect("the call reached its point");
+        cp.resume.notify_one();
+        call.await.expect("the call finishes");
+        disarm(POINT, key);
     }
 }

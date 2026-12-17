@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ownhealth_core::derived_wearables as dw;
 use ownhealth_core::pyjson::py_date;
 use ownhealth_core::text::untrusted;
 use ownhealth_ingest_structured::py::round as py_round;
@@ -24,7 +25,8 @@ pub static SPEC: ToolSpec = ToolSpec {
 coverage of every metric (coverage_pct, 0 to 100, over every day of the window), or one metric's daily series \
 (coverage per day, a fraction 0 to 1). One source per day and one source per heart-rate \
 variability series; days from vendors whose terms keep their data from AI agents are counted in \
-withheld.vendor_terms, never shown.",
+withheld.vendor_terms, never shown. Use view derived to find a CSV series, then choose derived_series, \
+metric and statistic in view series to read its daily values, method and row citations.",
     input_schema,
     any_scope: &["read:wearables"],
     all_scopes: &[],
@@ -39,12 +41,15 @@ fn input_schema() -> Value {
         ("profile".into(), v2::id_schema()),
         (
             "view".into(),
-            json!({"enum": ["summary", "series"], "default": "summary"}),
+            json!({"enum": ["summary", "series", "derived"], "default": "summary"}),
         ),
         (
             "metric".into(),
-            json!({"type": "string", "minLength": 1, "maxLength": 64}),
+            json!({"enum": w::METRICS.iter().map(|m| m.0).collect::<Vec<_>>(),
+                   "description": "Required when view is series; omitted in summary: every metric."}),
         ),
+        ("derived_series".into(), json!({"type": "string", "format": "uuid"})),
+        ("statistic".into(), json!({"enum": ["mean", "median", "sum"]})),
         ("from".into(), json!({"type": "string", "format": "date"})),
         ("to".into(), json!({"type": "string", "format": "date"})),
         ("resolution".into(), json!({"enum": ["day"], "default": "day"})),
@@ -52,6 +57,8 @@ fn input_schema() -> Value {
     json!({
         "type": "object",
         "required": ["profile", "from", "to"],
+        "if": {"properties": {"view": {"const": "series"}}, "required": ["view"]},
+        "then": {"required": ["metric"]},
         "properties": properties,
         "additionalProperties": false,
     })
@@ -62,8 +69,10 @@ pub fn data_schema() -> Value {
         "type": "object",
         "required": ["view", "items"],
         "properties": {
-            "view": {"enum": ["summary", "series"]},
+            "view": {"enum": ["summary", "series", "derived"]},
             "metric": {"type": "string"},
+            "method": {"type": "object"},
+            "series": {"type": "array"},
             "items": {
                 "type": "array",
                 "items": {
@@ -75,7 +84,7 @@ pub fn data_schema() -> Value {
                         "value": {"type": ["number", "null"]},
                         "unit": {"type": "string"},
                         "coverage": {
-                            "type": "number", "minimum": 0, "maximum": 1,
+                            "type": ["number", "null"], "minimum": 0, "maximum": 1,
                             "description": "Series view: the share of the day's expected samples the rollup holds, 0 to 1.",
                         },
                         "coverage_pct": {
@@ -83,6 +92,14 @@ pub fn data_schema() -> Value {
                             "description": "Summary view: the mean of the daily coverage over every day of the window, \
     missing days counted as 0, in percent (0 to 100).",
                         },
+                        "id": v2::id_schema(),
+                        "version": v2::version_schema(),
+                        "row": {"type": "integer"},
+                        "statistic": {"type": "string"},
+                        "quality": {"type": "string"},
+                        "sample_count": {"type": ["integer", "null"]},
+                        "starts_at": {"type": "string"},
+                        "ends_at": {"type": "string"},
                         "src": v2::src_schema(),
                         "based_on": {"type": "array", "items": v2::src_schema()},
                     },
@@ -218,23 +235,136 @@ fn key(row: &Value) -> Value {
     json!([row["date"], row["metric"]])
 }
 
-pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
-    let date_arg = |name| {
-        call.arg_str(name)
-            .and_then(v2::date)
-            .ok_or_else(|| super::Fail::from(v2::bad_input()))
-    };
-    let (from, to) = (date_arg("from")?, date_arg("to")?);
-    if from > to {
-        return Err(v2::bad_input().into());
+fn derived_metadata(d: &dw::Derivation) -> ToolResult<Value> {
+    Ok(json!({
+        "id": d.id,
+        "source": untrusted(Some(&d.source), "document_metadata")?,
+        "method_key": untrusted(Some(&d.method.method_key), "document_metadata")?,
+        "method_version": untrusted(Some(&d.method.method_version), "document_metadata")?,
+        "config_digest": d.method.config_digest,
+        "timezone": d.method.timezone,
+        "boundary": d.method.boundary,
+        "method_status": if d.method.config_digest.is_none() { "reported" } else { "supplied_config_digest" }
+    }))
+}
+
+fn derived_key(row: &Value) -> Value {
+    row["id"].clone()
+}
+
+async fn derived_read(
+    call: &mut Call<'_>,
+    view: &str,
+    metric: Option<&str>,
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+) -> ToolResult<Answer> {
+    let perm = call.perm()?.clone();
+    let selected = call
+        .arg_str("derived_series")
+        .map(str::parse::<Uuid>)
+        .transpose()
+        .map_err(|_| v2::bad_input())?;
+    let statistic = call.arg_str("statistic").map(str::to_owned);
+    let now = call.as_of.at_utc();
+    let limit = v2::collection_limit(&call.args);
+    // Wait for an import still stamping a series: it stamps under the exclusive side and commits before
+    // letting go, so a series a cutoff admits was visible to every page read at that cutoff.
+    dw::lock_catalogue(&mut *call.conn, perm.profile.id, false).await?;
+    let mut available = dw::derivations(call.conn, &perm, selected).await?;
+    available.retain(|d| now.is_none_or(|end| d.created_at <= end));
+    if view == "derived" && selected.is_none() && statistic.is_none() {
+        let after: Option<Uuid> = call
+            .inner_cursor
+            .clone()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| v2::bad_cursor())?;
+        available.retain(|d| dw::terms_allow(w::Reader::Shared, &d.providers) && after.is_none_or(|a| d.id > a));
+        available.sort_by_key(|d| d.id);
+        let more = available.len() > limit;
+        let mut series = Vec::new();
+        for d in available.iter().take(limit) {
+            let mut metadata = derived_metadata(d)?;
+            metadata["metrics"] = json!(
+                dw::series_keys(call.conn, d.id)
+                    .await?
+                    .into_iter()
+                    .filter(|entry| metric.is_none_or(|wanted| wanted == entry.metric))
+                    .collect::<Vec<_>>()
+            );
+            series.push(metadata);
+        }
+        let mut answer = Answer::new(Map::from_iter([
+            ("view".into(), json!("derived")),
+            ("items".into(), json!([])),
+            ("series".into(), json!(series)),
+        ]));
+        answer.pageable = Some("series");
+        answer.keyset = Some(Keyset { more, key: derived_key });
+        answer.prune = false;
+        return Ok(answer);
     }
+    let (Some(_), Some(metric), Some(statistic)) = (selected, metric, statistic) else {
+        return Err(v2::bad_input().into());
+    };
+    if view != "series" || (to - from).num_days() >= 366 {
+        return Err(crate::envelope::ToolError::fix(
+            "bad_input",
+            "A derived series requires view series and up to 366 local dates.",
+            "Set derived_series, metric, statistic, from and to.",
+        )
+        .into());
+    }
+    let d = available.pop().ok_or_else(super::source::unknown)?;
+    let mut rows = dw::series(call.conn, d.id, metric, &statistic, from, to, now).await?;
+    let mut data = Map::from_iter([("view".into(), json!("series")), ("metric".into(), json!(metric))]);
+    if !dw::terms_allow(w::Reader::Shared, &d.providers) {
+        data.insert("items".into(), json!([]));
+        let mut answer = Answer::new(data);
+        answer.limitations = vec![json!(w::VENDOR_TERMS_SENTENCE)];
+        answer.withheld = Some(json!({"vendor_terms": rows.len()}));
+        return Ok(answer);
+    }
+    let after: Option<chrono::NaiveDate> = call
+        .inner_cursor
+        .clone()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| v2::bad_cursor())?;
+    rows.retain(|row| after.is_none_or(|a| row.day.date < a));
+    let more = rows.len() > limit;
+    let items: Vec<Value> = rows.into_iter().rev().take(limit).map(|r| json!({
+        "id": r.id, "version": r.id, "metric": r.metric, "statistic": r.statistic, "date": r.day.date,
+        "value": r.day.value, "unit": r.unit, "coverage": r.day.coverage, "sample_count": r.day.sample_count,
+        "row": r.day.row, "src": r.src, "quality": r.quality, "starts_at": r.day.starts_at, "ends_at": r.day.ends_at
+    })).collect();
+    data.insert("items".into(), json!(items));
+    data.insert("method".into(), derived_metadata(&d)?);
+    let mut answer = Answer::new(data);
+    answer.audit_resources = Some(("wearable_derivation", vec![d.id.to_string()]));
+    answer.pageable = Some("items");
+    answer.keyset = Some(Keyset {
+        more,
+        key: |row| row["date"].clone(),
+    });
+    answer.prune = false;
+    Ok(answer)
+}
+
+pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
+    let (from, to) = v2::date_window(&call.args)?;
     let view = call.arg_str("view").unwrap_or("summary").to_string();
     let metric = call.arg_str("metric").map(str::to_owned);
+    let metrics: Vec<Value> = w::METRICS.iter().map(|m| json!(m.0)).collect();
     if metric.as_deref().is_some_and(|m| w::metric_info(m).is_none()) {
-        return Err(v2::bad_input().into());
+        return Err(v2::bad_input_at("metric", "is not a metric OwnHealth keeps", Some(&metrics)).into());
+    }
+    if view == "derived" || call.args.contains_key("derived_series") || call.args.contains_key("statistic") {
+        return derived_read(call, &view, metric.as_deref(), from, to).await;
     }
     if view == "series" && metric.is_none() {
-        return Err(v2::bad_input().into());
+        return Err(v2::bad_input_at("metric", "is required when view is series", Some(&metrics)).into());
     }
     let after: Option<(String, String)> = call
         .inner_cursor

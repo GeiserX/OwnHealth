@@ -516,7 +516,7 @@ fn test_every_language_has_aliases_for_the_core_panel() {
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();
     assert!(
-        v.starts_with("norm-0.1.0+t") && v.split("+t").nth(1).map(str::len) == Some(8),
+        v.starts_with("norm-0.1.1+t") && v.split("+t").nth(1).map(str::len) == Some(8),
         "{v}"
     );
     // a table edit changes the version, so rederive runs
@@ -826,6 +826,73 @@ async fn test_giga_and_tera_per_litre_are_counts_not_grams() {
     assert!(grams.reasons.iter().any(|x| x == "unit_dimension_mismatch"));
 }
 
+/// Some US labs spell the multiplier of a cell count out (short scale: a billion is 10^9, a trillion
+/// 10^12), write micro as `mc`, put the exponent in parentheses, write gram as `gm` or print HbA1c
+/// as `% of total Hgb`. Each is the scale the result is on, not a unit we cannot read.
+#[tokio::test]
+async fn test_us_unit_spellings_are_read_on_their_scale() {
+    for (printed, ucum) in [
+        ("bil/L", "10*9/L"),
+        ("tril/L", "10*12/L"),
+        ("Thousand/uL", "10*3/uL"),
+        ("Thous/mcL", "10*3/uL"),
+        ("x10(3)/uL", "10*3/uL"),
+        ("Million/uL", "10*6/uL"),
+        ("Mill/mcL", "10*6/uL"),
+        ("x10(6)/uL", "10*6/uL"),
+        ("Cells/mcL", "/uL"),
+        ("gm/dL", "g/dL"),
+        ("% of total Hgb", "%"),
+    ] {
+        assert_eq!(to_ucum(printed).as_deref(), Some(ucum), "{printed}");
+    }
+    for (name, unit, group) in [
+        ("WBC", "bil/L", "wbc"),
+        ("RBC", "tril/L", "rbc"),
+        ("Platelet count", "Thousand/uL", "platelets"),
+        ("Red blood cells", "Mill/mcL", "rbc"),
+        ("Absolute neutrophils", "Cells/mcL", "neutrophils_abs"),
+        ("Hemoglobin", "gm/dL", "hemoglobin"),
+        ("Hemoglobin A1c", "% of total Hgb", "hba1c"),
+    ] {
+        let r = res(name, "en", Some(unit), None).await;
+        assert!(
+            r.alias_group == group && r.reasons.is_empty(),
+            "{name} in {unit}: {r:?}"
+        );
+    }
+}
+
+/// Micro written `mc` and an exponent in parentheses are read as rules, not one spelling at a time:
+/// every multiplier pairs with `uL` and `mcL`, and every exponent with any unit. `M/mcL` is millions
+/// per microlitre, not metres. A long-scale `billón`, the ambiguous `Mil/mcL` (US millions, Spanish
+/// `mil` thousands) and a code that is not UCUM after the exponent is read stay unread.
+#[tokio::test]
+async fn test_mc_micro_and_parenthesised_exponents_read_in_any_combination() {
+    for (printed, ucum) in [
+        ("Thous/uL", "10*3/uL"),
+        ("Thousand/mcL", "10*3/uL"),
+        ("K/mcL", "10*3/uL"),
+        ("x10(3)/mcL", "10*3/uL"),
+        ("10(3)/uL", "10*3/uL"),
+        ("Million/mcL", "10*6/uL"),
+        ("M/mcL", "10*6/uL"),
+        ("x10(9)/L", "10*9/L"),
+        ("x10(12)/L", "10*12/L"),
+        ("mg/mcL", "mg/uL"),
+        // beside the None cases below: the Spanish lowercase mil and a single slash still read
+        ("mil/uL", "10*3/uL"),
+        ("10(3)/L", "10*3/L"),
+    ] {
+        assert_eq!(to_ucum(printed).as_deref(), Some(ucum), "{printed}");
+    }
+    for printed in ["billón/L", "x10()/uL", "x10(3/uL", "Mil/mcL", "10(3)//L", "x10^3//L"] {
+        assert_eq!(to_ucum(printed), None, "{printed}");
+    }
+    let rbc = res("Red blood cells", "en", Some("M/mcL"), None).await;
+    assert!(rbc.alias_group == "rbc" && rbc.reasons.is_empty(), "{rbc:?}");
+}
+
 #[tokio::test]
 async fn test_a_method_word_is_kept_when_the_name_is_reduced() {
     for (name, lang, loinc) in [
@@ -965,4 +1032,80 @@ fn test_count_multipliers_and_powers_of_ten() {
     for printed in ["103/uL", "x103/uL", "109/L", "x1012/L"] {
         assert_eq!(to_ucum(printed), None, "{printed}");
     }
+}
+
+/// A code received in a FHIR UCUM field is read as any printed unit is read and stored canonical.
+/// A valid code outside our parser's subset reads to nothing and stays as received.
+#[test]
+fn test_a_received_ucum_code_is_stored_as_its_canonical_code() {
+    use ownhealth_normalize::units::received_code;
+    for (code, want) in [
+        ("bil/L", "10*9/L"),
+        ("K/uL", "10*3/uL"),
+        ("Thous/uL", "10*3/uL"),
+        ("mg/dl", "mg/dL"),
+        ("mmol/l", "mmol/L"),
+        ("10*9/L", "10*9/L"),
+        ("mg/dL", "mg/dL"),
+        ("Cel", "Cel"),
+        ("[degF]", "[degF]"),
+        ("[lb_av]", "[lb_av]"),
+        ("[in_i]", "[in_i]"),
+    ] {
+        assert_eq!(received_code(code), want, "{code}");
+    }
+}
+
+/// A received code our parser accepts keeps its own meaning. The siemens atom `S` is a conductance,
+/// never a time, and `m/uL` is metres per microlitre, never millions. The only rewrite is the litre
+/// spelled `l`, which UCUM defines beside `L`.
+#[test]
+fn test_a_valid_received_code_keeps_its_meaning() {
+    use ownhealth_normalize::units::{parse_ucum, received_code};
+    let read = |code: &str| parse_ucum(code).unwrap_or_else(|e| panic!("{code}: {e:?}"));
+    let seconds = read("s");
+    for code in ["uS", "mS", "kS", "S", "uS/cm"] {
+        assert_ne!(read(code).dims, seconds.dims, "{code} is a conductance, not a time");
+        assert_eq!(received_code(code), code, "{code}");
+    }
+    assert_eq!(read("mS").factor, read("uS").factor * read("10*3").factor);
+    assert_eq!(read("m/uL").dims, read("/m2").dims, "m/uL is metres per microlitre");
+    assert_eq!(received_code("m/uL"), "m/uL");
+    for (code, want) in [
+        ("l", "L"),
+        ("dl", "dL"),
+        ("fl", "fL"),
+        ("mL/min", "mL/min"),
+        ("ml/min", "mL/min"),
+    ] {
+        assert_eq!(received_code(code), want, "{code}");
+        assert_eq!(read(code).factor, read(want).factor, "{code}");
+    }
+}
+
+/// The siemens and lower-case litre atoms are read only in a received code. Every printed unit reads
+/// as it did before they existed: an upper-case `S` on a report is still seconds, `m/uL` still
+/// millions per microlitre, and a time still converts.
+#[test]
+fn test_printed_units_read_as_before_the_siemens_and_litre_atoms() {
+    for (printed, ucum) in [
+        ("S", "s"),
+        ("s", "s"),
+        ("sec", "s"),
+        ("ms", "ms"),
+        ("uS", "us"),
+        ("mg/dl", "mg/dL"),
+        ("mmol/l", "mmol/L"),
+        ("U/l", "U/L"),
+        ("fl", "fL"),
+        ("m/uL", "10*6/uL"),
+    ] {
+        assert_eq!(to_ucum(printed).as_deref(), Some(ucum), "{printed}");
+    }
+    assert_eq!(conv(d("90"), "s", "min", "pt"), Some(d("1.5")));
+    assert_eq!(
+        conv(d("1"), "mS", "s", "pt"),
+        None,
+        "a conductance never converts to a time"
+    );
 }

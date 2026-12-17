@@ -241,20 +241,54 @@ pub(crate) async fn hidden_reasons_for(
     };
     let foreign = |p: Option<Uuid>| p.is_some_and(|p| p != pid);
 
-    type SrcRow = (String, String, Option<Uuid>, Option<Uuid>, Option<Uuid>, bool);
+    type SrcRow = (String, String, Option<Uuid>, Option<Uuid>, Option<Uuid>, bool, bool);
     let rows: Vec<SrcRow> = sqlx::query_as(
-        "select s.id, s.kind, s.profile_id, s.document_id, d.profile_id, s.document_detached \
+        "select s.id, s.kind, s.profile_id, s.document_id, d.profile_id, s.document_detached, \
+         (s.import_ref like 'archive:%') is true \
          from src s left join document d on d.id = s.document_id where s.id = any($1)",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
-    for (id, kind, profile_id, doc_id, doc_profile_id, detached) in rows {
+    // archive sources need the corroboration check below; most calls cite none and skip that query
+    let mut archive = false;
+    for (id, kind, profile_id, doc_id, doc_profile_id, detached, from_archive) in rows {
+        archive |= from_archive;
         if detached || foreign(profile_id) || (doc_id.is_some() && doc_profile_id != Some(pid)) {
             hide(&mut out, &id, Why::Foreign);
         }
         if kind == "genome_facts" {
             need(&mut out, &id, "read:genome");
+        }
+    }
+
+    let attached = if archive {
+        sqlx::query_as::<_, ownhealth_core::archive::Corroboration>(
+            "select c.src_id, c.record_id, c.profile_id, d.id as document_id, c.category, c.sensitivity
+             from corroborated_fact c join src s on s.id = c.src_id
+             left join document d on d.id = s.document_id and d.profile_id = c.profile_id and d.status = 'active'
+             where c.src_id = any($1) and s.import_ref like 'archive:%'",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?
+    } else {
+        Vec::new()
+    };
+    let docs: Vec<_> = attached.iter().filter_map(|r| r.document_id).collect();
+    let opened = ownhealth_core::documents::files_open(conn, perm, &docs).await?;
+    for row in attached {
+        let scope = row
+            .category
+            .as_deref()
+            .map_or("read:records", ownhealth_core::observations::category_scope);
+        // gate: labels of a corroborated observation or clinical record, never a relative's
+        if row.profile_id != pid || !row.document_id.is_some_and(|d| opened.contains(&d)) {
+            hide(&mut out, &row.src_id, Why::Foreign);
+        } else if !perm.has(scope) {
+            need(&mut out, &row.src_id, scope);
+        } else if !row.sensitivity.is_empty() && !perm.may_read_sensitive(scope) {
+            hide(&mut out, &row.src_id, Why::Sensitive);
         }
     }
 
@@ -267,6 +301,7 @@ pub(crate) async fn hidden_reasons_for(
     .fetch_all(&mut *conn)
     .await?;
     for (sid, profile_id, sensitivity) in rows {
+        // gate: labels of a care directive or cycle entry, never a relative's
         if profile_id != pid {
             hide(&mut out, &sid, Why::Foreign);
         } else if !perm.has("read:records") {
@@ -287,6 +322,7 @@ pub(crate) async fn hidden_reasons_for(
         }
         let scope = obs_category_scope(Some(&category));
         need(&mut out, &sid, scope);
+        // gate: labels of an observation, never a relative's
         if !sensitivity.is_empty() && !perm.may_read_sensitive(scope) {
             hide(&mut out, &sid, Why::Sensitive);
         }
@@ -310,6 +346,7 @@ pub(crate) async fn hidden_reasons_for(
                 hide(&mut out, &sid, Why::Foreign);
             }
             need(&mut out, &sid, "read:records");
+            // gate: labels of a clinical record, never a relative's
             if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
                 hide(&mut out, &sid, Why::Sensitive);
             }
@@ -331,6 +368,7 @@ pub(crate) async fn hidden_reasons_for(
         if profile_id != pid {
             hide(&mut out, &sid, Why::Foreign);
         } else if ownhealth_core::notes::read_scope(&kind) == "read:records" {
+            // gate: labels of a note, never a relative's
             if !perm.has("read:records") {
                 hide(&mut out, &sid, Why::PrivateRecordScope);
             } else if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
@@ -338,6 +376,7 @@ pub(crate) async fn hidden_reasons_for(
             }
         } else {
             need(&mut out, &sid, "read:summary");
+            // gate: labels of a note, never a relative's
             if !sensitivity.is_empty() && !perm.may_read_sensitive("read:summary") {
                 hide(&mut out, &sid, Why::Sensitive);
             }
@@ -383,14 +422,19 @@ pub(crate) async fn hidden_reasons_for(
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
-    let edges: Vec<(String, Uuid, bool, bool)> = sqlx::query_as(
+    // an edge's endpoint reads as the family read shows it: an older version of a shared link stays
+    // available while its profile has a visible link to the same ancestor, so an edge a relink moved
+    // keeps its source on a resumed page (#328 review round 14)
+    let edges: Vec<(String, Uuid, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
         "select e.src_id, e.profile_id, f.sensitive or coalesce(t.sensitive, false),
-             f.unavailable or coalesce(t.unavailable, false)
+             (f.unavailable and not {from_visible}) or coalesce(t.unavailable and not {to_visible}, false)
          from family_edge e
          join family_member_access f on f.id = e.from_member_id
          left join family_member_access t on t.id = e.to_member_id
          where e.src_id = any($1)",
-    )
+        from_visible = ownhealth_core::family::shared::endpoint_visible_of("f.id"),
+        to_visible = ownhealth_core::family::shared::endpoint_visible_of("t.id"),
+    )))
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
@@ -543,15 +587,16 @@ pub(crate) fn prune_v2(obj: Value, hidden: &HashMap<String, Why>, withheld: &mut
 
 /// The page still waits for extraction: an open pending_document item lists it (or lists no pages).
 pub async fn page_pending(conn: &mut PgConnection, document_id: Uuid, page_no: i32) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "select exists (select 1 from review_item where document_id = $1 and kind = 'pending_document' \
-         and status = 'open' and (jsonb_typeof(payload->'pages') is distinct from 'array' \
-         or payload->'pages' @> to_jsonb($2::int)))",
-    )
-    .bind(document_id)
-    .bind(page_no)
-    .fetch_one(conn)
-    .await?)
+    let sql = format!(
+        "select coalesce(bool_or(whole or $2 = any(pages)), false) from ({} and r.document_id = $1 \
+         group by r.document_id) pend",
+        crate::tools::pending::PENDING_PAGES
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(document_id)
+        .bind(page_no)
+        .fetch_one(conn)
+        .await?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -600,11 +645,14 @@ pub async fn page_refusal(
             GenomeDocumentRefusal::Consent => PageRefusal::Sensitive,
         }));
     }
-    let src_ids: Vec<String> = sqlx::query_scalar("select id from src where document_id = $1 and page_no = $2")
-        .bind(document_id)
-        .bind(page_no)
-        .fetch_all(&mut *conn)
-        .await?;
+    let sources: Vec<(String, bool)> = sqlx::query_as(
+        "select id, (import_ref like 'archive:%' and import_ref not like 'archive:review:%') is true
+         from src where document_id = $1 and page_no = $2",
+    )
+    .bind(document_id)
+    .bind(page_no)
+    .fetch_all(&mut *conn)
+    .await?;
     // rows read from the page that wait in the review queue are on the page too
     let queued: Vec<Option<Value>> = sqlx::query_scalar(
         "select payload->'observation' from review_item where document_id = $1 and status = 'open' \
@@ -614,7 +662,8 @@ pub async fn page_refusal(
     .bind(page_no.to_string())
     .fetch_all(&mut *conn)
     .await?;
-    let unextracted = src_ids.is_empty() && queued.is_empty();
+    // Sidecar links are evidence for their selected facts. They do not index the rest of the page.
+    let unextracted = sources.iter().all(|(_, sidecar)| *sidecar) && queued.is_empty();
     if unextracted || page_pending(&mut *conn, document_id, page_no).await? {
         let missing: Vec<String> = PAGE_ALL_SCOPES
             .iter()
@@ -630,8 +679,8 @@ pub async fn page_refusal(
         if !gate.include_sensitive {
             return Ok(Some(PageRefusal::Sensitive));
         }
-        return Ok(None);
     }
+    let src_ids: Vec<_> = sources.into_iter().map(|(id, _)| id).collect();
     let mut reasons: Vec<Why> = hidden_reasons(&mut *conn, perm, gate, &src_ids)
         .await?
         .into_values()
@@ -642,6 +691,7 @@ pub async fn page_refusal(
         if !perm.scopes.contains(scope) {
             reasons.push(Why::Scope(scope_label(scope)));
         }
+        // gate: labels of a queued observation, never a relative's
         if obs.get("sensitivity").is_some_and(crate::envelope::truthy) && !perm.may_read_sensitive(scope) {
             reasons.push(Why::Sensitive);
         }

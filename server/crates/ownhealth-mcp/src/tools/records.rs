@@ -18,7 +18,7 @@ use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source};
 use crate::gate::{self, Why, Withheld};
 use crate::v2_contract as v2;
 
-pub(super) use changes::{DOMAINS, label_documents_for_approval};
+pub(super) use changes::{ADD_REQUIRED, DOMAINS, label_documents_for_approval};
 
 const CLINICAL_SCOPE: &str = "read:records";
 const OBSERVATION_SCOPES: &[&str] = &["read:labs", "read:vitals", "read:wearables"];
@@ -101,6 +101,7 @@ pub fn data_schema() -> Value {
                         "recorded_at": {"type": "string"},
                         "fields": {"type": "object"},
                         "src": v2::src_schema(),
+                        "corroborating_sources": {"type": "array", "items": v2::src_schema()},
                         "based_on": {"type": "array", "items": v2::src_schema()},
                     },
                     "additionalProperties": false,
@@ -276,7 +277,9 @@ async fn document_provider_visible(conn: &mut PgConnection, document_id: Uuid) -
         return Ok(false);
     }
     let providers: Vec<String> = sqlx::query_scalar(
-        "select distinct s.provider from wearable_sample w join wearable_source s on s.id = w.source_id          where w.document_id = $1",
+        "select s.provider from wearable_sample w join wearable_source s on s.id = w.source_id
+         where w.document_id = $1
+         union select unnest(providers) from wearable_derivation where document_id = $1",
     )
     .bind(document_id)
     .fetch_all(conn)
@@ -578,6 +581,7 @@ async fn observation_views(
 #[derive(sqlx::FromRow)]
 struct LinkedNote {
     id: Uuid,
+    kind: String,
     attach_to: String,
     body: String,
     author_kind: String,
@@ -626,7 +630,7 @@ async fn add_links(
         .map(|row| &row.1)
         .collect();
     let mut notes = sqlx::query_as::<_, LinkedNote>(
-        "select id, attach_to, body, author_kind, src_id from note \
+        "select id, kind, attach_to, body, author_kind, src_id from note \
          where profile_id = $1 and attach_to = any($2) and src_id is not null and status = 'current' \
          and recorded_at <= $3 and ($4 or sensitivity = '{}') order by recorded_at desc, id",
     )
@@ -643,8 +647,10 @@ async fn add_links(
     for row in records {
         let Some(src) = row["src"].as_str() else { continue };
         let linked: Vec<_> = notes.iter().filter(|note| note.attach_to == src).collect();
+        // the note a note correction replaces (changes.rs `shown_note`): the newest journal note;
+        // notes of other kinds are listed in note_ids only
         if kind == "observation"
-            && let Some(note) = linked.first()
+            && let Some(note) = linked.iter().find(|note| note.kind == "journal")
         {
             let origin = match note.author_kind.as_str() {
                 "agent" => "agent_note",
@@ -652,6 +658,7 @@ async fn add_links(
                 _ => "fhir_note",
             };
             row["fields"]["note"] = untrusted(Some(&note.body), origin)?;
+            row["fields"]["note_id"] = json!(handle(secret, call.principal, "note", note.id));
         }
         let handles: Vec<_> = linked
             .into_iter()
@@ -659,6 +666,23 @@ async fn add_links(
             .collect();
         if !handles.is_empty() {
             row["fields"]["note_ids"] = json!(handles);
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn add_corroborating<T>(
+    call: &mut Call<'_>,
+    perm: &Permission,
+    records: &mut [Value],
+    backing: &HashMap<String, (Uuid, T)>,
+) -> ToolResult<()> {
+    let id_for = |row: &Value| backing.get(row["id"].as_str()?).map(|(id, _)| *id);
+    let ids: Vec<_> = records.iter().filter_map(id_for).collect();
+    let sources = ownhealth_core::archive::visible_corroborations(call.conn, perm, &ids, call.as_of.at_utc()).await?;
+    for row in records {
+        if let Some(sources) = id_for(row).and_then(|id| sources.get(&id)) {
+            row["corroborating_sources"] = json!(sources);
         }
     }
     Ok(())
@@ -751,6 +775,7 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
     let more = records.len() > limit;
     records.truncate(limit);
     add_links(call, &perm, kind, &mut records, &backing).await?;
+    add_corroborating(call, &perm, &mut records, &backing).await?;
     let audit = records
         .iter()
         .filter_map(|row| {

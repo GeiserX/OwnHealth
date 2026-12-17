@@ -666,3 +666,52 @@ async fn two_pregnancies_and_an_uncertain_start_keep_their_history_and_their_lab
     assert!(unlabelled.is_err(), "a pregnancy row always carries the label");
     Ok(())
 }
+
+/// A file a dose was read from is sensitive once the course the dose links carries a label, even
+/// when the dose itself has none: the one SQL rule (`oh_document_is_sensitive`) reads the health
+/// log, so the shared family views and document access agree.
+#[tokio::test]
+async fn a_dose_keeps_its_file_closed_when_its_course_turns_sensitive() -> R {
+    use ownhealth_core::documents::{NewDocument, create_document, document_is_sensitive};
+
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let pid = f.profile("alex");
+    let sha = "cd".repeat(32);
+    let doc = create_document(
+        &mut c,
+        &NewDocument::upload(f.household_id, Some(pid), &sha, "application/fhir+json", 10),
+    )
+    .await?
+    .id;
+    let v1 = course(&mut c, &f, pid, "Synthetic course", &[]).await?;
+    let from_file = SrcRef::New(SrcIn {
+        profile_id: Some(pid),
+        document_id: Some(doc),
+        import_ref: Some("Bundle/synthetic-doses".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    let fields = obj(json!({"course_id":v1, "dose_state":"taken", "occurred_at":"2026-03-02T08:00:00Z"}));
+    log::add(
+        &mut c,
+        kinds::DOSE_EVENT,
+        pid,
+        &fields,
+        &[],
+        &from_file,
+        &WriteOptions::new("import", false),
+    )
+    .await?;
+    assert!(!document_is_sensitive(&mut c, doc).await?, "nothing labelled yet");
+    let med = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid,"name":"Synthetic course","sensitivity":["mental_health"]}),
+    )?;
+    supersede_record(&mut c, v1, &med, &manual(&f, pid), "person", "private").await?;
+    assert!(
+        document_is_sensitive(&mut c, doc).await?,
+        "the course's label closes the file"
+    );
+    Ok(())
+}
