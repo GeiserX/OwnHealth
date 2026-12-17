@@ -1033,3 +1033,17 @@ fn test_count_multipliers_and_powers_of_ten() {
         assert_eq!(to_ucum(printed), None, "{printed}");
     }
 }
+
+/// A code in a FHIR UCUM field is a display spelling only when our parser rejects it and `to_ucum`
+/// reads it as another code. A valid code outside our subset reads to nothing and stays received.
+#[test]
+fn test_a_display_spelling_is_told_from_a_ucum_code_we_cannot_parse() {
+    for code in ["bil/L", "K/uL", "Thous/uL", "cells/uL"] {
+        assert!(ownhealth_normalize::units::is_display_spelling(code), "{code}");
+    }
+    for code in [
+        "10*9/L", "10*3/uL", "mg/dL", "Cel", "[degF]", "[lb_av]", "[in_i]", "kPa", "foo",
+    ] {
+        assert!(!ownhealth_normalize::units::is_display_spelling(code), "{code}");
+    }
+}

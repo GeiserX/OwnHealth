@@ -15,7 +15,7 @@ use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
 };
-use ownhealth_normalize::units::parse_ucum;
+use ownhealth_normalize::units::is_display_spelling;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -558,12 +558,12 @@ fn value(src: &Value) -> Option<ValueFields> {
             .filter(|c| !c.is_empty());
         // A display spelling sent in the UCUM field (`bil/L`, `K/uL`) is no UCUM code: it never
         // counts as received UCUM, so the row waits in review and the spelling never reaches
-        // `unit_ucum`.
-        let ucum = code.clone().filter(|c| parse_ucum(c).is_ok());
+        // `unit_ucum`. A valid code our parser does not know (`Cel`, `[lb_av]`) stays received.
+        let ucum = code.clone().filter(|c| !is_display_spelling(c));
         let mut checks = Vec::new();
         if ucum.is_none() {
             let detail = if code.is_some() {
-                "UCUM code does not parse"
+                "UCUM code is a display spelling"
             } else {
                 "no UCUM code"
             };

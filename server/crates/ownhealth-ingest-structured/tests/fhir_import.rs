@@ -3249,6 +3249,88 @@ async fn a_display_spelling_sent_as_a_ucum_code_waits_in_review() -> R {
     Ok(())
 }
 
+/// A valid UCUM code outside our parser's subset is not a display spelling: US weights, heights and
+/// temperatures coded `[lb_av]`, `[in_i]`, `Cel` and `[degF]` import and keep their code, as on main.
+#[tokio::test]
+async fn a_valid_ucum_code_our_parser_does_not_know_still_imports() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let at = "2026-06-02T09:00:00+02:00";
+    let bundle = lab_bundle(
+        "vitals-1",
+        &[
+            ("temp-c", "8310-5", 37, "Cel", at),
+            ("temp-f", "8310-5", 99, "[degF]", "2026-06-03T09:00:00+02:00"),
+            ("weight", "29463-7", 176, "[lb_av]", at),
+            ("height", "8302-2", 70, "[in_i]", at),
+        ],
+    )?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "vitals.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (4, 0), "{:?}", s.reasons);
+    let mut units: Vec<Option<String>> = obs(&mut tx, p).await?.into_iter().map(|o| o.unit_ucum).collect();
+    units.sort();
+    let want = ["Cel", "[degF]", "[in_i]", "[lb_av]"].map(|u| Some(u.to_string()));
+    assert_eq!(units, want);
+    Ok(())
+}
+
+/// A result coded `bil/L` but displayed in `/uL` waits in review, and review derives it on `/uL`.
+/// Re-derivation must keep that reading: the display spelling in the code never outranks the
+/// display unit, so the count does not jump a thousandfold.
+#[tokio::test]
+async fn rederive_never_reads_a_display_spelling_over_the_approved_unit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let mut bundle = lab_bundle(
+        "wbc-1",
+        &[("wbc", "6690-2", 6000, "bil/L", "2026-06-02T09:00:00+02:00")],
+    )?;
+    bundle["entry"][1]["resource"]["valueQuantity"]["unit"] = json!("/uL");
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "wbc.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (0, 1), "{:?}", s.reasons);
+    let held = items(&mut tx, doc, Some("candidate_row")).await?;
+    review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
+    let before = obs(&mut tx, p).await?;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].value_canonical, Some(Decimal::from(6)), "{before:?}");
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(p), None).await?, 0);
+    let current: Vec<Obs> = obs(&mut tx, p)
+        .await?
+        .into_iter()
+        .filter(|o| o.status == "current")
+        .collect();
+    assert_eq!(current.len(), 1);
+    assert_eq!(
+        (current[0].value_canonical, current[0].unit_canonical.as_deref()),
+        (before[0].value_canonical, before[0].unit_canonical.as_deref())
+    );
+    Ok(())
+}
+
 /// A lab bundle for alex: one Observation per `(id, loinc, value, unit, effectiveDateTime)`.
 fn lab_bundle(bundle_id: &str, results: &[(&str, &str, u32, &str, &str)]) -> anyhow::Result<Value> {
     let ips: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;

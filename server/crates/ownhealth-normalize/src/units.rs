@@ -523,6 +523,14 @@ pub fn to_ucum(printed: Option<&str>) -> Option<String> {
     from_printed(&low)
 }
 
+/// Whether a code sent in a UCUM field is a display spelling: our UCUM parser rejects it, and
+/// `to_ucum` reads it as some other code (`bil/L` reads as `10*9/L`, `K/uL` as `10*3/uL`). Such a
+/// code is no received UCUM. A valid code outside our parser's subset (`Cel`, `[lb_av]`) reads to
+/// nothing and is not a display spelling.
+pub fn is_display_spelling(code: &str) -> bool {
+    parse_ucum(code).is_err() && to_ucum(Some(code)).is_some_and(|ucum| ucum != code)
+}
+
 /// `re.split(r"([/.])", s)`: the pieces with the separators kept.
 fn split_keep(s: &str) -> Vec<&str> {
     let mut out = Vec::new();

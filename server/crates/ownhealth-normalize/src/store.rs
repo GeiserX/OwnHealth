@@ -703,8 +703,10 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .loinc
             .as_deref()
             .filter(|l| received || !tables::loinc_codes().contains_key(*l));
+        // A display spelling in the UCUM field was never received UCUM (the import held the row
+        // for review on its display unit), so it never outranks the printed unit here.
         let keep_unit = if fhir_import {
-            received_ucum(Some(&r.fhir), r.loinc.as_deref())
+            received_ucum(Some(&r.fhir), r.loinc.as_deref()).filter(|u| !crate::units::is_display_spelling(u))
         } else {
             None
         };
