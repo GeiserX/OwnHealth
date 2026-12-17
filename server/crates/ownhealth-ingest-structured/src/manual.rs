@@ -361,6 +361,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         &normalize::DeriveIn {
             printed_name: input.name.trim(),
             printed_unit: unit,
+            unit_ucum: None,
             value: value_num,
             comparator: value_cmp,
             text_code,

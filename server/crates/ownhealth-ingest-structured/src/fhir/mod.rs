@@ -1569,7 +1569,7 @@ impl Run<'_> {
             "en"
         };
         let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
-        let normalized = normalize::normalize_row(
+        let normalized = normalize::normalize_coded_row(
             &mut *conn,
             &normalize::RowIn {
                 profile_id: self.profile.id,
@@ -1589,6 +1589,7 @@ impl Run<'_> {
                 method: None,
                 document_id: Some(self.document_id),
             },
+            received_ucum.as_deref(),
         )
         .await;
         let normalized = normalized?;
