@@ -3199,11 +3199,11 @@ async fn a_valid_loinc_outside_the_cut_needs_review() -> R {
     Ok(())
 }
 
-/// A code sent under the UCUM system is received UCUM only when it parses as UCUM. A display
-/// spelling such as `bil/L` or `K/uL` in that field waits in review and never lands in
-/// `unit_ucum`, even when the normalizer can read the spelling. A valid code imports as before.
+/// A code sent under the UCUM system is evidence: it is read as any unit is read, and only the
+/// canonical code is stored. A valid code in another spelling (`mg/dl`, `mmol/l`) and a lab's own
+/// spelling the normalizer reads (`bil/L`, `K/uL`) all import at once, never as sent.
 #[tokio::test]
-async fn a_display_spelling_sent_as_a_ucum_code_waits_in_review() -> R {
+async fn a_received_ucum_code_is_stored_as_its_canonical_code() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
@@ -3215,6 +3215,8 @@ async fn a_display_spelling_sent_as_a_ucum_code_waits_in_review() -> R {
             ("wbc", "6690-2", 6, "bil/L", at),
             ("plt", "777-3", 250, "K/uL", at),
             ("neut", "751-8", 4, "10*9/L", at),
+            ("glu", "2345-7", 95, "mg/dl", at),
+            ("na", "2951-2", 140, "mmol/l", at),
         ],
     )?;
     let doc = store_doc(
@@ -3228,28 +3230,29 @@ async fn a_display_spelling_sent_as_a_ucum_code_waits_in_review() -> R {
     )
     .await?;
     let s = import_fhir(&mut tx, &env.blobs, doc).await?;
-    assert_eq!((s.accepted, s.queued), (1, 2), "{:?}", s.reasons);
-    let accepted = obs(&mut tx, p).await?;
-    assert_eq!(accepted.len(), 1);
-    assert_eq!(
-        (accepted[0].loinc.as_deref(), accepted[0].unit_ucum.as_deref()),
-        (Some("751-8"), Some("10*9/L"))
-    );
-    let held = items(&mut tx, doc, Some("candidate_row")).await?;
-    assert_eq!(held.len(), 2);
-    for item in &held {
-        assert!(
-            item.reasons.contains(&"unit_unconvertible".to_string()),
-            "{:?}",
-            item.reasons
-        );
-        let unit = item.payload["observation"]["unit_ucum"].as_str();
-        assert!(!matches!(unit, Some("bil/L" | "K/uL")), "{unit:?}");
-    }
+    assert_eq!((s.accepted, s.queued), (5, 0), "{:?}", s.reasons);
+    assert!(!s.reasons.contains_key("unit_unconvertible"), "{:?}", s.reasons);
+    let mut got: Vec<(Option<String>, Option<String>)> = obs(&mut tx, p)
+        .await?
+        .into_iter()
+        .map(|o| (o.loinc, o.unit_ucum))
+        .collect();
+    got.sort();
+    let want: Vec<(Option<String>, Option<String>)> = [
+        ("2345-7", "mg/dL"),
+        ("2951-2", "mmol/L"),
+        ("6690-2", "10*9/L"),
+        ("751-8", "10*9/L"),
+        ("777-3", "10*3/uL"),
+    ]
+    .iter()
+    .map(|(l, u)| (Some(l.to_string()), Some(u.to_string())))
+    .collect();
+    assert_eq!(got, want);
     Ok(())
 }
 
-/// A valid UCUM code outside our parser's subset is not a display spelling: US weights, heights and
+/// A valid UCUM code outside our parser's subset stays as received: US weights, heights and
 /// temperatures coded `[lb_av]`, `[in_i]`, `Cel` and `[degF]` import and keep their code, as on main.
 #[tokio::test]
 async fn a_valid_ucum_code_our_parser_does_not_know_still_imports() -> R {
@@ -3286,19 +3289,15 @@ async fn a_valid_ucum_code_our_parser_does_not_know_still_imports() -> R {
     Ok(())
 }
 
-/// A result coded `bil/L` but displayed in `/uL` waits in review, and review derives it on `/uL`.
-/// Re-derivation must keep that reading: the display spelling in the code never outranks the
-/// display unit, so the count does not jump a thousandfold.
+/// A result coded `bil/L` but displayed in `/uL` is read on its code at import, and re-derivation
+/// reads the code the same way: the row is stored in `10*9/L` and replay changes nothing.
 #[tokio::test]
-async fn rederive_never_reads_a_display_spelling_over_the_approved_unit() -> R {
+async fn rederive_reads_a_received_code_as_the_import_did() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
     let p = fam.profile("alex");
-    let mut bundle = lab_bundle(
-        "wbc-1",
-        &[("wbc", "6690-2", 6000, "bil/L", "2026-06-02T09:00:00+02:00")],
-    )?;
+    let mut bundle = lab_bundle("wbc-1", &[("wbc", "6690-2", 6, "bil/L", "2026-06-02T09:00:00+02:00")])?;
     bundle["entry"][1]["resource"]["valueQuantity"]["unit"] = json!("/uL");
     let doc = store_doc(
         &mut tx,
@@ -3311,22 +3310,64 @@ async fn rederive_never_reads_a_display_spelling_over_the_approved_unit() -> R {
     )
     .await?;
     let s = import_fhir(&mut tx, &env.blobs, doc).await?;
-    assert_eq!((s.accepted, s.queued), (0, 1), "{:?}", s.reasons);
-    let held = items(&mut tx, doc, Some("candidate_row")).await?;
-    review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
+    assert_eq!((s.accepted, s.queued), (1, 0), "{:?}", s.reasons);
     let before = obs(&mut tx, p).await?;
     assert_eq!(before.len(), 1);
-    assert_eq!(before[0].value_canonical, Some(Decimal::from(6)), "{before:?}");
-    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(p), None).await?, 0);
-    let current: Vec<Obs> = obs(&mut tx, p)
-        .await?
-        .into_iter()
-        .filter(|o| o.status == "current")
-        .collect();
-    assert_eq!(current.len(), 1);
     assert_eq!(
-        (current[0].value_canonical, current[0].unit_canonical.as_deref()),
-        (before[0].value_canonical, before[0].unit_canonical.as_deref())
+        (before[0].unit_ucum.as_deref(), before[0].value_canonical),
+        (Some("10*9/L"), Some(Decimal::from(6))),
+        "{before:?}"
+    );
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(p), None).await?, 0);
+    let after = obs(&mut tx, p).await?;
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        (after[0].id, after[0].unit_ucum.as_deref(), after[0].value_canonical),
+        (before[0].id, Some("10*9/L"), Some(Decimal::from(6)))
+    );
+    Ok(())
+}
+
+/// A row stored before the import read its code keeps `K/uL` in `unit_ucum`. That is the same unit
+/// as `10*3/uL`, so re-derivation finds nothing to change.
+#[tokio::test]
+async fn rederive_leaves_a_row_stored_with_the_code_as_sent() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let bundle = lab_bundle("plt-1", &[("plt", "777-3", 250, "K/uL", "2026-06-02T09:00:00+02:00")])?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "plt.json",
+        JSON,
+    )
+    .await?;
+    let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((s.accepted, s.queued), (1, 0), "{:?}", s.reasons);
+    // the row as the importer stored it before it read received codes
+    sqlx::query("alter table observation disable trigger user")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update observation set unit_ucum = 'K/uL' where profile_id = $1")
+        .bind(p)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("alter table observation enable trigger user")
+        .execute(&mut *tx)
+        .await?;
+    let before = obs(&mut tx, p).await?;
+    assert_eq!(before[0].unit_ucum.as_deref(), Some("K/uL"));
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(p), None).await?, 0);
+    let after = obs(&mut tx, p).await?;
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        (after[0].id, after[0].unit_ucum.as_deref(), after[0].value_canonical),
+        (before[0].id, Some("K/uL"), before[0].value_canonical)
     );
     Ok(())
 }

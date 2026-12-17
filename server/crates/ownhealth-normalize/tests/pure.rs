@@ -516,7 +516,7 @@ fn test_every_language_has_aliases_for_the_core_panel() {
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();
     assert!(
-        v.starts_with("norm-0.1.0+t") && v.split("+t").nth(1).map(str::len) == Some(8),
+        v.starts_with("norm-0.1.1+t") && v.split("+t").nth(1).map(str::len) == Some(8),
         "{v}"
     );
     // a table edit changes the version, so rederive runs
@@ -1034,16 +1034,24 @@ fn test_count_multipliers_and_powers_of_ten() {
     }
 }
 
-/// A code in a FHIR UCUM field is a display spelling only when our parser rejects it and `to_ucum`
-/// reads it as another code. A valid code outside our subset reads to nothing and stays received.
+/// A code received in a FHIR UCUM field is read as any printed unit is read and stored canonical.
+/// A valid code outside our parser's subset reads to nothing and stays as received.
 #[test]
-fn test_a_display_spelling_is_told_from_a_ucum_code_we_cannot_parse() {
-    for code in ["bil/L", "K/uL", "Thous/uL", "cells/uL"] {
-        assert!(ownhealth_normalize::units::is_display_spelling(code), "{code}");
-    }
-    for code in [
-        "10*9/L", "10*3/uL", "mg/dL", "Cel", "[degF]", "[lb_av]", "[in_i]", "kPa", "foo",
+fn test_a_received_ucum_code_is_stored_as_its_canonical_code() {
+    use ownhealth_normalize::units::received_code;
+    for (code, want) in [
+        ("bil/L", "10*9/L"),
+        ("K/uL", "10*3/uL"),
+        ("Thous/uL", "10*3/uL"),
+        ("mg/dl", "mg/dL"),
+        ("mmol/l", "mmol/L"),
+        ("10*9/L", "10*9/L"),
+        ("mg/dL", "mg/dL"),
+        ("Cel", "Cel"),
+        ("[degF]", "[degF]"),
+        ("[lb_av]", "[lb_av]"),
+        ("[in_i]", "[in_i]"),
     ] {
-        assert!(!ownhealth_normalize::units::is_display_spelling(code), "{code}");
+        assert_eq!(received_code(code), want, "{code}");
     }
 }

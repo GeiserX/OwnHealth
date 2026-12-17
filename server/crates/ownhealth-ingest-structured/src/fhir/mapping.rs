@@ -15,7 +15,7 @@ use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
 };
-use ownhealth_normalize::units::is_display_spelling;
+use ownhealth_normalize::units::received_code;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -556,19 +556,13 @@ fn value(src: &Value) -> Option<ValueFields> {
             .then(|| q.get("code").filter(|c| !c.is_null()).map(text_of))
             .flatten()
             .filter(|c| !c.is_empty());
-        // A display spelling sent in the UCUM field (`bil/L`, `K/uL`) is no UCUM code: it never
-        // counts as received UCUM, so the row waits in review and the spelling never reaches
-        // `unit_ucum`. A valid code our parser does not know (`Cel`, `[lb_av]`) stays received.
-        let ucum = code.clone().filter(|c| !is_display_spelling(c));
+        // The received code is evidence: read it as any unit is read and keep only the canonical
+        // code, so `bil/L` is stored as `10*9/L` and `mg/dl` as `mg/dL`, never as sent.
+        let ucum = code.map(|c| received_code(&c));
         let mut checks = Vec::new();
         if ucum.is_none() {
-            let detail = if code.is_some() {
-                "UCUM code is a display spelling"
-            } else {
-                "no UCUM code"
-            };
             checks.push(Check {
-                detail: Some(detail.into()),
+                detail: Some("no UCUM code".into()),
                 ..Check::fail("ucum_unit", "unit_unconvertible")
             });
         }

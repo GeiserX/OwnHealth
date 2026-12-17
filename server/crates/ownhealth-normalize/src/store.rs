@@ -559,7 +559,9 @@ fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
     let group = Some(o.alias_group.clone());
     text("alias_group", &group, &Some(d.alias_group.clone()));
     text("method", &o.method, &d.method);
-    text("unit_ucum", &o.unit_ucum, &d.unit_ucum);
+    // A row stored before import read its code (`K/uL`) has the same unit as its canonical code.
+    let stored_ucum = o.unit_ucum.as_deref().map(crate::units::received_code);
+    text("unit_ucum", &stored_ucum, &d.unit_ucum);
     if o.value_canonical != d.value_canonical {
         out.insert(
             "value_canonical".into(),
@@ -703,10 +705,9 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .loinc
             .as_deref()
             .filter(|l| received || !tables::loinc_codes().contains_key(*l));
-        // A display spelling in the UCUM field was never received UCUM (the import held the row
-        // for review on its display unit), so it never outranks the printed unit here.
+        // The received code is read exactly as the import read it, so replay and import agree.
         let keep_unit = if fhir_import {
-            received_ucum(Some(&r.fhir), r.loinc.as_deref()).filter(|u| !crate::units::is_display_spelling(u))
+            received_ucum(Some(&r.fhir), r.loinc.as_deref()).map(|u| crate::units::received_code(&u))
         } else {
             None
         };
