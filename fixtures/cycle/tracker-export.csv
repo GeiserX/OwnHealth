@@ -1,0 +1,7 @@
+record,date,flow,pain,symptoms,note,start,end,date_basis,item_id
+day,2026-09-01,heavy,6,cramps;fatigue,Synthetic note: long walk,,,,d-0901
+day,2026-09-02,medium,4,cramps,,,,,d-0902
+day,2026-09-03,light,,headache,,,,,d-0903
+day,2026-09-29,spotting,,,,,,,d-0929
+period,,,,,,2026-09-01,2026-09-04,recorded,p-0901
+period,,,,,,2026-08-04,2026-08-08,recorded,p-0804

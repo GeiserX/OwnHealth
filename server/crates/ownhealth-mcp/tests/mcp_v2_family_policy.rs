@@ -3257,7 +3257,8 @@ async fn an_old_cursor_never_shows_what_a_sensitive_file_said() -> R {
     assert!(first["next_cursor"].is_string(), "{first}");
 
     let mut c = w.conn().await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, sensitive, "synthetic withdrawal").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut c, sensitive, "synthetic withdrawal")
+        .await?;
     drop(c);
     let mut rest = args.clone();
     rest["cursor"] = first["next_cursor"].clone();
@@ -3399,7 +3400,8 @@ async fn a_pedigree_cursor_keeps_an_edge_a_relink_moved() -> R {
     assert!(first["next_cursor"].is_string(), "{first}");
 
     let mut c = w.conn().await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, on_alex, "synthetic withdrawal").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut c, on_alex, "synthetic withdrawal")
+        .await?;
     let source = family::list(&mut c, w.pid("lucia"), true)
         .await?
         .into_iter()

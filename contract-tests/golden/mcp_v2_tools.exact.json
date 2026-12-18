@@ -1,5 +1,319 @@
 [
   {
+    "name": "get_cycle_history",
+    "title": "Cycle history",
+    "description": "A profile's cycle history over a date window (a year by default, at most ten): the stored periods (known only by their first and last day, each with how precisely it is known), the cycles between period starts, the cycles derived from the daily log, and how many days were logged. A stored period is never a daily value, and days nobody logged are counted as unknown. Needs read:records and read:sensitive.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "profile"
+      ],
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 25
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "from": {
+          "type": "string",
+          "format": "date"
+        },
+        "to": {
+          "type": "string",
+          "format": "date"
+        }
+      },
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "required": [
+        "profile",
+        "as_of",
+        "generated_at",
+        "lang",
+        "identity_mode",
+        "data",
+        "withheld",
+        "budget",
+        "notice"
+      ],
+      "properties": {
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "as_of": {
+          "type": "string"
+        },
+        "generated_at": {
+          "type": "string"
+        },
+        "lang": {
+          "enum": [
+            "es",
+            "en"
+          ]
+        },
+        "identity_mode": {
+          "enum": [
+            "full",
+            "pseudonymous",
+            "minimal"
+          ]
+        },
+        "data": {
+          "type": "object",
+          "required": [
+            "from",
+            "to",
+            "periods",
+            "period_cycles",
+            "logged_cycles",
+            "coverage"
+          ],
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            },
+            "periods": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "version",
+                  "lifecycle",
+                  "recorded_at",
+                  "fields",
+                  "src"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "version": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "lifecycle": {
+                    "enum": [
+                      "current",
+                      "superseded",
+                      "retracted"
+                    ]
+                  },
+                  "recorded_at": {
+                    "type": "string"
+                  },
+                  "fields": {
+                    "type": "object",
+                    "required": [
+                      "start_on",
+                      "start_precision",
+                      "classification",
+                      "sensitivity"
+                    ],
+                    "properties": {
+                      "start_on": {
+                        "type": "string"
+                      },
+                      "end_on": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "start_precision": {
+                        "enum": [
+                          "day",
+                          "month",
+                          "year"
+                        ]
+                      },
+                      "end_precision": {
+                        "enum": [
+                          "day",
+                          "month",
+                          "year",
+                          null
+                        ]
+                      },
+                      "classification": {
+                        "enum": [
+                          "recorded",
+                          "reported",
+                          "inferred"
+                        ]
+                      },
+                      "sensitivity": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "src": {
+                    "type": "string",
+                    "pattern": "^src_[a-z0-9_]+$",
+                    "maxLength": 128
+                  },
+                  "based_on": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^src_[a-z0-9_]+$",
+                      "maxLength": 128
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "period_cycles": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "period_cycles_total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "logged_cycles": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "logged_cycles_total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "coverage": {
+              "type": "object",
+              "required": [
+                "days",
+                "logged",
+                "in_period_only",
+                "unknown",
+                "through"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer"
+                },
+                "logged": {
+                  "type": "integer"
+                },
+                "in_period_only": {
+                  "type": "integer"
+                },
+                "unknown": {
+                  "type": "integer"
+                },
+                "through": {
+                  "type": "string",
+                  "description": "The last day counted: a date (YYYY-MM-DD), or in minimal mode that day relative to as_of."
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "evidence": {
+          "type": "array"
+        },
+        "limitations": {
+          "type": "array"
+        },
+        "not_assessed": {
+          "type": "array"
+        },
+        "withheld": {
+          "type": "object",
+          "required": [
+            "sensitive",
+            "by_scope",
+            "minor_rule"
+          ],
+          "properties": {
+            "sensitive": {
+              "type": "integer"
+            },
+            "by_scope": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "minor_rule": {
+              "type": "integer"
+            },
+            "vendor_terms": {
+              "type": "integer"
+            }
+          }
+        },
+        "db_versions": {
+          "type": "object"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "budget": {
+          "type": "object",
+          "required": [
+            "tokens_est",
+            "truncated"
+          ],
+          "properties": {
+            "tokens_est": {
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          }
+        },
+        "notice": {
+          "type": "string"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Cycle history",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "get_family_history",
     "title": "Family history",
     "description": "Read a profile's family history: relatives, parent-link pedigree edges, or derived clinical family patterns. Use staged_evidence to find files you uploaded for an ancestor. Sensitive branches and evidence are visible only with read:sensitive.",
@@ -736,6 +1050,299 @@
     }
   },
   {
+    "name": "list_cycle_entries",
+    "title": "Cycle log",
+    "description": "The daily cycle log of a profile, newest day first: flow, pain from 0 to 10, symptom IDs and a note for each logged day. A day with no entry was not logged; it says nothing about bleeding. Corrected and retracted versions are listed with lifecycle history or all. Needs read:records and read:sensitive.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "profile"
+      ],
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 25
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "from": {
+          "type": "string",
+          "format": "date"
+        },
+        "to": {
+          "type": "string",
+          "format": "date"
+        },
+        "lifecycle": {
+          "enum": [
+            "current",
+            "history",
+            "all"
+          ],
+          "default": "current"
+        }
+      },
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "required": [
+        "profile",
+        "as_of",
+        "generated_at",
+        "lang",
+        "identity_mode",
+        "data",
+        "withheld",
+        "budget",
+        "notice"
+      ],
+      "properties": {
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "as_of": {
+          "type": "string"
+        },
+        "generated_at": {
+          "type": "string"
+        },
+        "lang": {
+          "enum": [
+            "es",
+            "en"
+          ]
+        },
+        "identity_mode": {
+          "enum": [
+            "full",
+            "pseudonymous",
+            "minimal"
+          ]
+        },
+        "data": {
+          "type": "object",
+          "required": [
+            "records",
+            "symptom_ids"
+          ],
+          "properties": {
+            "records": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "version",
+                  "lifecycle",
+                  "recorded_at",
+                  "fields",
+                  "src"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "version": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "lifecycle": {
+                    "enum": [
+                      "current",
+                      "superseded",
+                      "retracted"
+                    ]
+                  },
+                  "recorded_at": {
+                    "type": "string"
+                  },
+                  "fields": {
+                    "type": "object",
+                    "required": [
+                      "date",
+                      "symptoms",
+                      "sensitivity"
+                    ],
+                    "properties": {
+                      "date": {
+                        "type": "string"
+                      },
+                      "flow": {
+                        "enum": [
+                          "none",
+                          "spotting",
+                          "light",
+                          "medium",
+                          "heavy"
+                        ]
+                      },
+                      "pain": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10
+                      },
+                      "symptoms": {
+                        "type": "array",
+                        "items": {
+                          "enum": [
+                            "cramps",
+                            "headache",
+                            "migraine",
+                            "bloating",
+                            "fatigue",
+                            "back_pain",
+                            "pelvic_pain",
+                            "breast_tenderness",
+                            "nausea",
+                            "acne",
+                            "mood_changes",
+                            "anxiety",
+                            "irritability",
+                            "insomnia",
+                            "hot_flashes",
+                            "dizziness",
+                            "cravings",
+                            "constipation",
+                            "diarrhea",
+                            "discharge_changes"
+                          ]
+                        }
+                      },
+                      "note": {
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "sensitivity": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "src": {
+                    "type": "string",
+                    "pattern": "^src_[a-z0-9_]+$",
+                    "maxLength": 128
+                  },
+                  "based_on": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^src_[a-z0-9_]+$",
+                      "maxLength": 128
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "symptom_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "evidence": {
+          "type": "array"
+        },
+        "limitations": {
+          "type": "array"
+        },
+        "not_assessed": {
+          "type": "array"
+        },
+        "withheld": {
+          "type": "object",
+          "required": [
+            "sensitive",
+            "by_scope",
+            "minor_rule"
+          ],
+          "properties": {
+            "sensitive": {
+              "type": "integer"
+            },
+            "by_scope": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "minor_rule": {
+              "type": "integer"
+            },
+            "vendor_terms": {
+              "type": "integer"
+            }
+          }
+        },
+        "db_versions": {
+          "type": "object"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "budget": {
+          "type": "object",
+          "required": [
+            "tokens_est",
+            "truncated"
+          ],
+          "properties": {
+            "tokens_est": {
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          }
+        },
+        "notice": {
+          "type": "string"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Cycle log",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "list_profiles",
     "title": "Available profiles",
     "description": "List the profiles this token may read with read:summary. Each profile has a source citation.",
@@ -1251,6 +1858,8 @@
             "appointment",
             "care_directive",
             "condition",
+            "cycle_entry",
+            "cycle_interval",
             "dose_event",
             "family_edge",
             "family_member",
@@ -1622,6 +2231,143 @@
                   }
                 },
                 "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "cycle_entry"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "date": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "flow": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "none",
+                      "spotting",
+                      "light",
+                      "medium",
+                      "heavy",
+                      null
+                    ]
+                  },
+                  "pain": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "maximum": 10
+                  },
+                  "symptoms": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "maxItems": 20,
+                    "items": {
+                      "enum": [
+                        "cramps",
+                        "headache",
+                        "migraine",
+                        "bloating",
+                        "fatigue",
+                        "back_pain",
+                        "pelvic_pain",
+                        "breast_tenderness",
+                        "nausea",
+                        "acne",
+                        "mood_changes",
+                        "anxiety",
+                        "irritability",
+                        "insomnia",
+                        "hot_flashes",
+                        "dizziness",
+                        "cravings",
+                        "constipation",
+                        "diarrhea",
+                        "discharge_changes"
+                      ]
+                    }
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 4000
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "cycle_interval"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "start_on": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "end_on": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date"
+                  },
+                  "start_precision": {
+                    "enum": [
+                      "day",
+                      "month",
+                      "year"
+                    ]
+                  },
+                  "end_precision": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "day",
+                      "month",
+                      "year",
+                      null
+                    ]
+                  },
+                  "classification": {
+                    "enum": [
+                      "recorded",
+                      "reported",
+                      "inferred"
+                    ]
+                  }
+                }
               }
             }
           }
@@ -2882,6 +3628,92 @@
                 "required": [
                   "name",
                   "decision"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "cycle_entry"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "date"
+                ],
+                "anyOf": [
+                  {
+                    "required": [
+                      "flow"
+                    ],
+                    "properties": {
+                      "flow": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "pain"
+                    ],
+                    "properties": {
+                      "pain": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "symptoms"
+                    ],
+                    "properties": {
+                      "symptoms": {
+                        "type": "array",
+                        "minItems": 1
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "note"
+                    ],
+                    "properties": {
+                      "note": {
+                        "type": "string",
+                        "pattern": "[^\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "cycle_interval"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "start_on"
                 ]
               }
             }

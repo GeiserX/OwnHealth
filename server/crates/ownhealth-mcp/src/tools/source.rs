@@ -228,12 +228,13 @@ async fn authorize_source(
     let majority = access::majority(&mut *conn, perm.profile.household_id).await?;
     let g = gate::genome_gate(&perm, access::today(), majority);
     let citations = [src_id.to_string()];
-    let care_plan = resolved.facts.iter().any(|fact| {
+    let v2_inheriting = resolved.facts.iter().any(|fact| {
         let table = fact.get("table").and_then(Value::as_str);
-        matches!(table, Some("appointment" | "supplement_plan"))
-            || table.is_some_and(|t| ownhealth_core::health_log::kind_for_table(t).is_some())
+        table.is_some_and(|t| {
+            gate::INHERITING_TABLES.contains(&t) || ownhealth_core::health_log::kind_for_table(t).is_some()
+        })
     });
-    let hidden = if care_plan {
+    let hidden = if v2_inheriting {
         gate::hidden_v2_record_sources(conn, &perm, g, &citations).await?
     } else {
         gate::hidden_reasons_for(conn, &perm, g, &citations, true).await?

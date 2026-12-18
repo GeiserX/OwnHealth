@@ -1,6 +1,6 @@
 //! Reviewed MCP changes. Domain providers validate and apply on the caller's transaction.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use futures::future::BoxFuture;
 use ownhealth_core::access::{Permission, Principal};
@@ -93,6 +93,8 @@ static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> 
         .collect();
     domains.insert("appointment", &super::care_plans::APPOINTMENT);
     domains.insert("care_directive", &super::notes::CARE_DIRECTIVE);
+    domains.insert("cycle_entry", &super::cycle::ENTRY_DOMAIN);
+    domains.insert("cycle_interval", &super::cycle::INTERVAL_DOMAIN);
     domains.insert("family_edge", &super::family_records::EDGE_DOMAIN);
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
     domains.insert("note", &super::notes::NOTE);
@@ -153,14 +155,19 @@ fn input_schema() -> Value {
     let health_log = super::health_log::add_required();
     let required = super::care_plans::ADD_REQUIRED
         .iter()
+        .chain(&super::cycle::ADD_REQUIRED)
         .chain(super::records::ADD_REQUIRED.iter())
         .chain(&super::notes::ADD_REQUIRED)
         .map(|(kind, required)| (*kind, required.to_vec()))
         .chain(health_log);
     branches.extend(required.map(|(kind, required)| {
+        let mut fields = json!({"required": required});
+        if kind == super::cycle::ENTRY {
+            fields["anyOf"] = super::cycle::entry_add_any_of();
+        }
         json!({
             "if": {"properties": {"record_kind": {"const": kind}, "op": {"const": "add"}}},
-            "then": {"properties": {"fields": {"required": required}}}
+            "then": {"properties": {"fields": fields}}
         })
     }));
     json!({
@@ -518,9 +525,87 @@ pub(crate) async fn review_record_sources_visible(
             }
         }
     }
-    Ok(crate::gate::hidden_record_sources(conn, perm, &access.sources)
+    let mut sources = access.sources;
+    if let Some((table, col)) = match payload.pointer("/draft/record_kind").and_then(Value::as_str) {
+        Some(super::cycle::ENTRY) => Some((super::cycle::ENTRY, "entry_id")),
+        Some(super::cycle::INTERVAL) => Some((super::cycle::INTERVAL, "interval_id")),
+        _ => None,
+    } {
+        let live: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select l.src_id from cycle_source_link l \
+             join {table} t on t.id = l.{col} \
+             where t.profile_id = $1 and l.profile_id = $1 and t.src_id = any($2) and {}",
+            ownhealth_core::cycle_history::live_link_sql("l")
+        )))
+        .bind(perm.profile.id)
+        .bind(&sources)
+        .fetch_all(&mut *conn)
+        .await?;
+        sources.extend(live);
+        sources.sort_unstable();
+        sources.dedup();
+    }
+    Ok(crate::gate::hidden_record_sources(conn, perm, &sources)
         .await?
         .is_empty())
+}
+
+/// Filter accepted cycle `result_ids` through the cycle read rule: resolve each entry or interval
+/// id to its primary `src_id` and live `cycle_source_link` rows, and omit any id whose sources the
+/// caller may not read.
+pub async fn visible_cycle_result_ids(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    record_kind: &str,
+    ids: &[Uuid],
+) -> ownhealth_core::Result<Vec<Uuid>> {
+    let (table, col) = match record_kind {
+        super::cycle::ENTRY => (super::cycle::ENTRY, "entry_id"),
+        super::cycle::INTERVAL => (super::cycle::INTERVAL, "interval_id"),
+        _ => return Ok(ids.to_vec()),
+    };
+    if ids.is_empty() || !ownhealth_core::cycle_reach::reads(perm) {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select id, src_id from {table} where profile_id = $1 and id = any($2)"
+    )))
+    .bind(perm.profile.id)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let primary: HashMap<Uuid, String> = rows.into_iter().collect();
+    let link_rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select l.{col}, l.src_id from cycle_source_link l \
+         where l.profile_id = $1 and l.{col} = any($2) and {}",
+        ownhealth_core::cycle_history::live_link_sql("l")
+    )))
+    .bind(perm.profile.id)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut links: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let mut all_sources: Vec<String> = primary.values().cloned().collect();
+    for (id, src_id) in link_rows {
+        all_sources.push(src_id.clone());
+        links.entry(id).or_default().push(src_id);
+    }
+    all_sources.sort_unstable();
+    all_sources.dedup();
+    let hidden = crate::gate::hidden_record_sources(conn, perm, &all_sources).await?;
+    Ok(ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            let Some(src) = primary.get(id) else {
+                return false;
+            };
+            !hidden.contains_key(src)
+                && links
+                    .get(id)
+                    .is_none_or(|srcs| srcs.iter().all(|s| !hidden.contains_key(s)))
+        })
+        .collect())
 }
 
 pub(super) fn record_source(row: &Map<String, Value>) -> Option<String> {
@@ -702,7 +787,8 @@ pub async fn accept_queued(
     if item.status == "accepted" {
         lock_mcp_change_after_dependencies(conn, &item).await?;
         ownhealth_core::audit::write_audit(conn, &event("mcp_change_accept_replay")).await?;
-        return Ok(item.result_ids.unwrap_or_default());
+        let ids = item.result_ids.unwrap_or_default();
+        return Ok(visible_cycle_result_ids(conn, &permission, &change.draft.record_kind, &ids).await?);
     }
     if item.status != "open" {
         return Err(ownhealth_core::Error::Review("This proposal is no longer open.".into()).into());
@@ -746,9 +832,18 @@ pub async fn accept_queued(
     {
         return Err(v2::scope_missing().into());
     }
+    // A cycle writer takes the profile's period lock in the lock order: after the profile, before the
+    // documents and the proposal row (`cycle_history::lock_profile_periods`).
+    if matches!(domain.kind, super::cycle::INTERVAL | super::cycle::ENTRY) {
+        ownhealth_core::cycle_history::lock_profile_periods(&mut *conn, profile_id).await?;
+    }
     let locked_documents = super::records::label_documents_for_approval(conn, &proposer_context, &change.draft).await?;
     lock_mcp_change_documents(conn, profile_id, &locked_documents).await?;
     let item = lock_mcp_change_after_dependencies(conn, &item).await?;
+    // Re-verify cited `based_on` sources under the held locks so a concurrent import or document
+    // change cannot make a cited source hidden between the pre-lock check and apply.
+    authorize_sources(&mut *conn, &proposer_context, &change.draft.based_on).await?;
+    authorize_sources(&mut *conn, &reviewer_context, &change.draft.based_on).await?;
     let review_context = ReviewContext {
         proposer: proposer_context,
         reviewer,
