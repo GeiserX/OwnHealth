@@ -75,7 +75,12 @@ const SKIP_RAW: [&str; 21] = [
     "wearable_derived_day",
 ];
 /// These name the person `patient`, not `subject`.
-const PATIENT_FIELD: [&str; 3] = ["AllergyIntolerance", "FamilyMemberHistory", "Immunization"];
+const PATIENT_FIELD: [&str; 4] = [
+    "AllergyIntolerance",
+    "EpisodeOfCare",
+    "FamilyMemberHistory",
+    "Immunization",
+];
 const GENOME_FILES: [(&str, &str); 4] = [
     ("facts_blob", "genome-facts.json"),
     ("vcf_blob", "genome.vcf.gz"),
@@ -799,6 +804,7 @@ pub async fn export_profile_for<W: Write + Seek>(
             };
             let mut split_panel = false;
             let mut split_panel_root_key: Option<(String, Option<Uuid>)> = None;
+            let mut split_panel_component_key: Option<(String, Option<Uuid>)> = None;
             if table == "observation"
                 && let Some(src_key) = src_id.as_ref()
                 && let Some((base_ref, document_id, part)) = parts.get(src_key)
@@ -843,7 +849,7 @@ pub async fn export_profile_for<W: Write + Seek>(
                     if part.is_empty() {
                         split_panel_root_key = Some(panel_key);
                     } else {
-                        entry.component_refs.push((format!("Observation/{id}"), status.clone()));
+                        split_panel_component_key = Some(panel_key);
                     }
                 }
                 crate::ips::only_shown(&mut res, std::slice::from_ref(part));
@@ -947,6 +953,11 @@ pub async fn export_profile_for<W: Write + Seek>(
                     bump(&mut counts, "Observation", 1);
                 }
             } else if w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))? {
+                if let Some(comp_key) = split_panel_component_key
+                    && let Some(panel) = split_panels.get_mut(&comp_key)
+                {
+                    panel.component_refs.push((format!("Observation/{id}"), status.clone()));
+                }
                 if let Some((s, reference)) = cite_ref {
                     by_fact.insert((table.clone(), id.clone()), reference.clone());
                     cites.entry(s).or_default().push(reference);

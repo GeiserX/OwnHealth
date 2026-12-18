@@ -11653,6 +11653,98 @@ async fn non_lab_fhir_unit_correction_records_carried_ucum_for_trend_bounds() ->
         json!(80.0),
         "weight trend ref_high must be 80 kg: {trend}"
     );
+
+    // CR 4978580733: when the reviewer changes 70000 g -> 70 kg AND supplies replacement bounds
+    // 60 - 80 kg, the judge must store a typed basis in kg (not g) so trend and FHIR both read kg.
+    let bundle2 = json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [
+            {
+                "resource": {
+                    "resourceType": "Patient",
+                    "id": "alex-rivera",
+                    "name": [{"text": "Alex Rivera"}],
+                    "birthDate": "2008-12-07"
+                }
+            },
+            {
+                "resource": {
+                    "resourceType": "Observation",
+                    "id": "weight-g-replaced-bounds",
+                    "status": "final",
+                    "category": [{"coding": [{"code": "vital-signs"}]}],
+                    "code": {"text": "Unmapped Weight Replaced Bounds"},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": AT18,
+                    "valueQuantity": {
+                        "value": 70000,
+                        "unit": "g",
+                        "system": "http://unitsofmeasure.org",
+                        "code": "g"
+                    },
+                    "referenceRange": [{
+                        "low": {"value": 60000, "unit": "g", "system": "http://unitsofmeasure.org", "code": "g"},
+                        "high": {"value": 80000, "unit": "g", "system": "http://unitsofmeasure.org", "code": "g"}
+                    }]
+                }
+            }
+        ]
+    });
+    let file2 = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle2)?, false)?;
+    let doc2 = synthetic_doc(&a, "en", "application/fhir+json").await?;
+    {
+        let mut conn = a.rt.pool.acquire().await?;
+        let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("profile"))?;
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        ownhealth_ingest_structured::fhir::import_read(
+            &mut tx,
+            &file2,
+            &profile,
+            doc2,
+            "r12-cr-nonlab-replaced-bounds",
+            "FHIR",
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    let item_id2: Uuid = sqlx::query_scalar(
+        "select id from review_item where profile_id = $1 and status = 'open' order by created_at desc limit 1",
+    )
+    .bind(pid)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item_id2}/accept"),
+        json!({"edits": {
+            "value_num": "70",
+            "printed_unit": "kg",
+            "unit_ucum": "kg",
+            "ref_low": "60",
+            "ref_high": "80",
+            "printed_ref_range": "60 - 80",
+            "loinc": "29463-7",
+            "alias_group": "body_weight"
+        }}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "non-lab replaced bounds accept: {out}");
+    let row2 = fixpoint_row(&a, pid, "Unmapped Weight Replaced Bounds").await?;
+    assert_eq!(
+        row2.basis()
+            .map(|b| (b.source, b.unit.as_deref(), b.carried_ucum.as_deref())),
+        Some((
+            ownhealth_core::observations::BoundsSource::Typed,
+            Some("kg"),
+            Some("kg")
+        )),
+        "replacement vital-sign bounds must store a Typed basis in kg: {:?}",
+        row2.basis()
+    );
     Ok(())
 }
 

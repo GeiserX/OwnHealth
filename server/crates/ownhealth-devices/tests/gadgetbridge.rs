@@ -200,6 +200,7 @@ async fn a_gadgetbridge_database_imports_its_device_tables() -> R {
             .bind(sam)
             .fetch_one(&env.db.pool)
             .await?;
+    assert_eq!(flags["gadgetbridge"]["user_check_passed"], true);
     // sleep stages are listed, not guessed; an empty table is not listed
     assert_eq!(
         flags["gadgetbridge"]["not_imported"],
@@ -418,6 +419,88 @@ async fn an_export_deleted_before_its_queued_import_again_stays_deleted() -> R {
         .count("select count(*) from wearable_sample where profile_id = $1", sam)
         .await?;
     assert_eq!(left, 0, "a deleted export brings nothing back");
+    Ok(())
+}
+
+/// Two people sharing one scale, or using separate devices. Even the older rows without a user
+/// column are ambiguous. A retry must not create samples, means or device links for either person.
+#[tokio::test]
+async fn a_database_naming_two_people_keeps_their_readings_out_of_one_profile() -> R {
+    let env = Env::new().await?;
+    let sam = env.fam.profile("sam");
+    let dir = tempfile::tempdir()?;
+    for device in [2, 3] {
+        let path = dir.path().join(format!("Gadgetbridge-{device}"));
+        build(&path)?;
+        {
+            let db = Connection::open(&path)?;
+            if device == 3 {
+                db.execute_batch("insert into DEVICE values (3, 'Scale', 'Test', 'third', 0, 'SCALE', null, null)")?;
+            }
+            db.execute(
+                "insert into MI_SCALE_WEIGHT_SAMPLE values (?1, ?2, 2, 90.0)",
+                (T0 * 1000 + 25_260_000, device),
+            )?;
+        }
+        let bytes = std::fs::read(&path)?;
+        for _ in 0..2 {
+            let (state, result, err) = job(&env, upload(&env, bytes.clone(), "sam").await?).await?;
+            assert_eq!(state, "done", "{err:?}");
+            assert_eq!(result["accepted"], 0, "{result}");
+            let left_out = (1440 - 30) + 600 + 3 + 3 + 3 + 3 + 1;
+            assert_eq!(result["reasons"]["several_people"], json!(left_out), "{result}");
+            for table in ["wearable_sample", "wearable_rollup", "wearable_source"] {
+                let sql = format!("select count(*) from {table} where profile_id = $1");
+                assert_eq!(env.count(&sql, sam).await?, 0, "{table}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unsupported_sample_table_can_identify_a_second_person() -> R {
+    let env = Env::new().await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mixed");
+    build(&path)?;
+    Connection::open(&path)?.execute_batch(
+        "alter table HUAMI_STRESS_SAMPLE add column USER_ID integer;
+         insert into HUAMI_STRESS_SAMPLE values (1793000000, 1, 0, 70, 2);",
+    )?;
+    let (state, result, err) = job(&env, upload(&env, std::fs::read(path)?, "sam").await?).await?;
+    assert_eq!(state, "done", "{err:?}");
+    assert_eq!(result["accepted"], 0, "{result}");
+    assert!(result["reasons"]["several_people"].as_i64().unwrap_or_default() > 0);
+    for table in ["wearable_sample", "wearable_rollup", "wearable_source"] {
+        let sql = format!("select count(*) from {table} where profile_id = $1");
+        assert_eq!(env.count(&sql, env.fam.profile("sam")).await?, 0, "{table}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mixed_legacy_export_cannot_keep_advertising_recovery_after_replay() -> R {
+    let env = Env::new().await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy");
+    build(&path)?;
+    Connection::open(&path)?.execute_batch("update MI_SCALE_WEIGHT_SAMPLE set USER_ID = 2")?;
+    let (state, result, err) = job(&env, upload(&env, std::fs::read(path)?, "sam").await?).await?;
+    assert_eq!(state, "done", "{err:?}");
+    let id: uuid::Uuid = result["document_id"].as_str().expect("document").parse()?;
+    // Reproduce the retained metadata after a retraction has cleared the old summary.
+    sqlx::query("update document set flags = (flags - 'import') || jsonb_build_object('gadgetbridge', jsonb_build_object('samples', 3)) where id = $1")
+        .bind(id).execute(&env.db.pool).await?;
+    let mut c = env.db.pool.acquire().await?;
+    let replay = gadgetbridge::import_gadgetbridge(&mut c, &env.blobs, id, None).await?;
+    assert_eq!(replay.accepted, 0);
+    assert!(replay.reasons.contains_key("several_people"));
+    let eligible: bool = sqlx::query_scalar("select flags ? 'gadgetbridge' from document where id = $1")
+        .bind(id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert!(!eligible, "a mixed file cannot restore shared readings");
     Ok(())
 }
 

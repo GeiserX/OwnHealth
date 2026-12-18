@@ -415,7 +415,7 @@ async fn normalize_with_previous(
     }
     let range: Option<RefRange> = resolved.range().cloned();
     let explicit_unit = received
-        .and_then(|rc| rc.value_ucum.as_deref())
+        .and_then(|rc| rc.value_ucum.as_deref().map(str::trim).filter(|c| !c.is_empty()))
         .or(unit_ucum)
         .or(prev_source_ucum.as_deref());
     let (derived, _res, dchecks) = derive_measurement(
@@ -1444,6 +1444,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
     let printed = row.printed_ref_range.filter(|s| !s.trim().is_empty());
     let mut check: Option<Check> = None;
     let mut picked: Option<RefRange> = None;
+    let mut operator_hint: Option<RefRange> = None;
     let mut bands: Vec<RefRange> = Vec::new();
 
     if let Some(pr) = printed {
@@ -1468,6 +1469,10 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
                     "range_bounds_mismatch",
                     format!("stored bounds do not match {}", py_repr(pr)),
                 ));
+                operator_hint = candidates
+                    .into_iter()
+                    .find(|c| c.low.is_some() == row.ref_low.is_some() && c.high.is_some() == row.ref_high.is_some())
+                    .filter(|c| inverted(c).is_none());
             } else {
                 check = Some(fail(
                     "range",
@@ -1574,7 +1579,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
                 return Ok((RangeOutcome::Band(new_band.clone()), check));
             }
         }
-        let r = stored_numeric_range(row, picked)?;
+        let r = stored_numeric_range(row, picked.or(operator_hint))?;
         return Ok((RangeOutcome::KeptStored(r), check));
     }
 
@@ -1835,7 +1840,7 @@ fn original_fhir_value_unit(obs: &ObservationIn, part: Option<ValuePart>) -> Opt
                 .and_then(Value::as_str)
                 .or_else(|| q.get("code").and_then(Value::as_str))
         });
-    UnitInput::from_pair(orig_source.as_deref(), orig_display).and_then(UnitInput::resolve)
+    crate::units::unit_of(orig_source.as_deref(), orig_display)
 }
 
 /// The unit a FHIR source sent for a legacy row's stored `(low, high)` bounds, when every matching
@@ -2031,46 +2036,63 @@ pub fn judge<'c>(
                     non_lab_unit.as_deref(),
                 )?;
             }
-            if edited.unit {
-                let mut basis = obs.ref_basis.clone().unwrap_or_else(|| {
-                    read_basis(
-                        if received {
-                            BoundsSource::Received
-                        } else {
-                            BoundsSource::Printed
-                        },
-                        UnitInput::from_stored(orig_fhir_unit.as_deref().or(non_lab_unit.as_deref())),
+            if edited.unit || edited.bounds {
+                let mut basis = if edited.bounds {
+                    let mut b = read_basis(
+                        BoundsSource::Typed,
+                        UnitInput::from_stored(non_lab_unit.as_deref()),
                         "en",
-                    )
-                });
-                basis.carried_ucum =
-                    carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref()).or_else(|| {
-                        received
-                            .then(|| non_lab_unit.clone())
-                            .flatten()
-                            .filter(|u| Some(u.as_str()) != orig_fhir_unit.as_deref())
-                    });
-                basis.unit_cleared =
-                    received && edited.ucum.is_none() && crate::units::is_absent_unit(obs.printed_unit.as_deref());
-                basis.reexpressed =
-                    edited.archive_reexpression && !edited.display_unit_sent && basis.carried_ucum.is_some();
-                if !edited.bounds
-                    && (obs.ref_low.is_some() || obs.ref_high.is_some())
-                    && let (Some(from_u), Some(to_u)) = (basis.unit.as_deref(), non_lab_unit.as_deref())
-                    && from_u != to_u
-                {
-                    let conv = |v: Option<Decimal>| -> Result<Option<Decimal>> {
-                        match v {
-                            Some(v) => crate::convert(v, from_u, to_u, &obs.alias_group),
-                            None => Ok(None),
+                    );
+                    if let Some(prev) = obs.ref_basis.as_ref() {
+                        b.keep_identity = prev.keep_identity;
+                        b.carried_ucum.clone_from(&prev.carried_ucum);
+                        b.reexpressed = prev.reexpressed;
+                        b.unit_cleared = prev.unit_cleared;
+                    }
+                    b
+                } else {
+                    obs.ref_basis.clone().unwrap_or_else(|| {
+                        read_basis(
+                            if received {
+                                BoundsSource::Received
+                            } else {
+                                BoundsSource::Printed
+                            },
+                            UnitInput::from_stored(orig_fhir_unit.as_deref().or(non_lab_unit.as_deref())),
+                            "en",
+                        )
+                    })
+                };
+                if edited.unit {
+                    basis.carried_ucum =
+                        carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref()).or_else(|| {
+                            received
+                                .then(|| non_lab_unit.clone())
+                                .flatten()
+                                .filter(|u| Some(u.as_str()) != orig_fhir_unit.as_deref())
+                        });
+                    basis.unit_cleared =
+                        received && edited.ucum.is_none() && crate::units::is_absent_unit(obs.printed_unit.as_deref());
+                    basis.reexpressed =
+                        edited.archive_reexpression && !edited.display_unit_sent && basis.carried_ucum.is_some();
+                    if !edited.bounds
+                        && (obs.ref_low.is_some() || obs.ref_high.is_some())
+                        && let (Some(from_u), Some(to_u)) = (basis.unit.as_deref(), non_lab_unit.as_deref())
+                        && from_u != to_u
+                    {
+                        let conv = |v: Option<Decimal>| -> Result<Option<Decimal>> {
+                            match v {
+                                Some(v) => crate::convert(v, from_u, to_u, &obs.alias_group),
+                                None => Ok(None),
+                            }
+                        };
+                        let low = conv(obs.ref_low)?;
+                        let high = conv(obs.ref_high)?;
+                        if (obs.ref_low.is_none() || low.is_some()) && (obs.ref_high.is_none() || high.is_some()) {
+                            obs.ref_low = low;
+                            obs.ref_high = high;
+                            basis.unit = Some(to_u.to_string());
                         }
-                    };
-                    let low = conv(obs.ref_low)?;
-                    let high = conv(obs.ref_high)?;
-                    if (obs.ref_low.is_none() || low.is_some()) && (obs.ref_high.is_none() || high.is_some()) {
-                        obs.ref_low = low;
-                        obs.ref_high = high;
-                        basis.unit = Some(to_u.to_string());
                     }
                 }
                 obs.ref_basis = Some(basis);
@@ -2398,10 +2420,13 @@ pub fn judge<'c>(
                 // `valueQuantity.code`, a reviewer unit edit (even when the new code matches
                 // `printed_unit`) must record `carried_ucum` so `explicit_ucum` overrides the
                 // original FHIR code on trend, rules, and rederive.
-                received
-                    .then(|| value_unit.clone())
-                    .flatten()
-                    .filter(|u| Some(u.as_str()) != orig_fhir_unit.as_deref())
+                received.then(|| value_unit.clone()).flatten().filter(|u| {
+                    let mut orig_src = ValueSource::committing(&obs, received.then_some(part));
+                    orig_src.carried_ucum = None;
+                    orig_src.unit_cleared = false;
+                    let orig_code = value_ucum(orig_src, ReviewedUnit::Stored);
+                    Some(u.as_str()) != orig_code.as_deref()
+                })
             })
         } else {
             carried_ucum_for(source.as_deref(), obs.printed_unit.as_deref())
@@ -3307,6 +3332,45 @@ mod tests {
             )
             .is_err(),
             "mismatched unit suffix on multi-comma thousands must still be rejected"
+        );
+    }
+
+    #[test]
+    fn decide_typed_bounds_mismatch_keeps_stored_bound_and_exclusive_operator() {
+        // CR 4978580712: stored upper bound 110 with typed text `< 100` keeps 110, emits
+        // `range_bounds_mismatch`, and preserves `high_inclusive == false` from `< 100`.
+        let basis = RefBasis {
+            source: BoundsSource::Typed,
+            unit: Some("mg/dL".into()),
+            lang: "en".into(),
+            inactive: false,
+            keep_identity: false,
+            carried_ucum: None,
+            reexpressed: false,
+            unit_cleared: false,
+        };
+        let row = RangeInput {
+            printed_ref_range: Some("< 100"),
+            ref_low: None,
+            ref_high: Some(Decimal::from(110)),
+            ref_applies: None,
+            numeric_value: true,
+            unit: Some("mg/dL".into()),
+            basis: &basis,
+            fresh: false,
+        };
+        let (outcome, check) = decide(&row, &adult_ctx()).expect("decide");
+        assert_eq!(
+            check.as_ref().and_then(|c| c.reason.as_deref()),
+            Some("range_bounds_mismatch")
+        );
+        assert!(
+            matches!(
+                outcome,
+                RangeOutcome::KeptStored(ref r)
+                    if r.low.is_none() && r.high == Some(Decimal::from(110)) && !r.high_inclusive
+            ),
+            "expected KeptStored(< 110, exclusive), got {outcome:?}"
         );
     }
 }

@@ -360,6 +360,7 @@ fn scan_unit_ucum_reads(
     stream: TokenStream,
     current_fn: Option<&str>,
     in_changed_call: bool,
+    in_pat_group: bool,
     out: &mut Vec<String>,
 ) {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
@@ -401,7 +402,7 @@ fn scan_unit_ucum_reads(
                 if let Some(TokenTree::Group(g)) = tokens.get(i + 1)
                     && g.delimiter() == Delimiter::Parenthesis
                 {
-                    scan_unit_ucum_reads(relative, g.stream(), active_fn.as_deref(), true, out);
+                    scan_unit_ucum_reads(relative, g.stream(), active_fn.as_deref(), true, false, out);
                     i += 2;
                     continue;
                 }
@@ -464,22 +465,34 @@ fn scan_unit_ucum_reads(
                 }
             }
             TokenTree::Group(g) => {
+                let next_starts_pat = match tokens.get(i + 1) {
+                    Some(TokenTree::Punct(p)) if matches!(p.as_char(), '=' | '|') => true,
+                    Some(TokenTree::Punct(p)) if in_pat_group && p.as_char() == ',' => true,
+                    Some(TokenTree::Ident(id)) if id == "if" => true,
+                    None => in_pat_group,
+                    _ => false,
+                };
                 if judge_or_derive && g.delimiter() == Delimiter::Brace {
-                    // Flag struct destructuring patterns like `let Observation { unit_ucum, .. } = ...`
-                    // or `Observation { unit_ucum, .. } => ...` in judge/derive files.
-                    let followed_by_pat_op = match tokens.get(i + 1) {
-                        Some(TokenTree::Punct(p)) if p.as_char() == '=' => true,
-                        Some(TokenTree::Ident(id)) if id == "if" => true,
-                        _ => false,
-                    };
-                    if followed_by_pat_op && is_destructuring_unit_ucum(g.stream()) {
+                    // Flag struct destructuring patterns like `let Observation { unit_ucum, .. } = ...`,
+                    // `Observation { unit_ucum, .. } => ...`, or nested `Some(Obs { unit_ucum, .. }) => ...`
+                    // in judge/derive files.
+                    if next_starts_pat && is_destructuring_unit_ucum(g.stream()) {
                         let fn_name = active_fn.as_deref().unwrap_or("<top>");
                         out.push(format!(
                             "{relative} ({fn_name}): destructures `unit_ucum` in judge/derive file"
                         ));
                     }
                 }
-                scan_unit_ucum_reads(relative, g.stream(), active_fn.as_deref(), in_changed_call, out);
+                let child_in_pat =
+                    matches!(g.delimiter(), Delimiter::Parenthesis | Delimiter::Bracket) && next_starts_pat;
+                scan_unit_ucum_reads(
+                    relative,
+                    g.stream(),
+                    active_fn.as_deref(),
+                    in_changed_call,
+                    child_in_pat,
+                    out,
+                );
             }
             _ => {}
         }
@@ -493,6 +506,7 @@ fn unit_ucum_breaks(relative: &str, source: &str) -> Vec<String> {
         relative,
         source.parse().expect("tokenize Rust source"),
         None,
+        false,
         false,
         &mut out,
     );
@@ -580,6 +594,15 @@ fn derived_unit_ucum_guard_catches_judge_alias_and_patterns() {
         "fn judge(obs: Obs) { let Obs { unit_ucum, .. } = obs; let _ = unit_ucum; }",
     );
     assert_eq!(b3.len(), 1, "must catch destructuring `unit_ucum` in judge: {b3:?}");
+    let b4 = unit_ucum_breaks(
+        "ownhealth-normalize/src/store.rs",
+        "fn judge(opt: Option<Obs>) { match opt { Some(Obs { unit_ucum, .. }) => { let _ = unit_ucum; } None => {} } }",
+    );
+    assert_eq!(
+        b4.len(),
+        1,
+        "must catch nested match-arm destructuring `Some(Obs {{ unit_ucum, .. }})` in judge: {b4:?}"
+    );
 }
 
 #[test]
