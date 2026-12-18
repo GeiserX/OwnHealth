@@ -1315,6 +1315,7 @@ pub(crate) async fn accept_identity(
     locked: Option<&DocumentState>,
     user_id: Uuid,
     edits: Option<&Value>,
+    can_touch_cycle: bool,
 ) -> Result<Vec<Uuid>> {
     let target = identity_destination(item, edits)?
         .ok_or_else(|| Error::Invalid("document_identity item without a profile".into()))?;
@@ -1329,7 +1330,17 @@ pub(crate) async fn accept_identity(
         confirm_birth_date(conn, item, user_id, BirthDates::seen(edits)?).await?;
         return Ok(Vec::new());
     }
-    assign_locked_document(conn, blobs, locked, document_id, target, user_id, Some(item.id)).await?;
+    assign_locked_document(
+        conn,
+        blobs,
+        locked,
+        document_id,
+        target,
+        user_id,
+        Some(item.id),
+        can_touch_cycle,
+    )
+    .await?;
     Ok(Vec::new())
 }
 
@@ -1351,6 +1362,10 @@ fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
     }
 }
 
+/// System/test-only helper: locks the document and moves it to `profile_id` with full Cycle
+/// authority (`can_touch_cycle = true`). User-facing routes must lock first and call
+/// [`assign_locked_document`] with the caller's `CYCLE_DATA` permission.
+///
 /// Confirm or change a document's profile. Open items of the old reading are dismissed, values
 /// already committed from it are retracted, and the import runs again for the new profile (except
 /// for a family-only SMART Health Card whose shared family observations are rerouted directly).
@@ -1362,7 +1377,7 @@ fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
 /// The files move to the new profile's key in the same transaction, from the owner the locked row
 /// holds, and the removal of the old copies is queued with it
 /// (`ownhealth_core::documents::rekey_document`): every move path re-keys, and the re-import opens them.
-pub async fn assign_document(
+pub async fn assign_document_as_system(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,
@@ -1375,7 +1390,18 @@ pub async fn assign_document(
     use sqlx::Connection as _;
     let mut tx = conn.begin().await?;
     let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, document_id, Some(profile_id)).await?;
-    match assign_locked_document(&mut tx, blobs, &locked, document_id, profile_id, user_id, skip_item).await {
+    match assign_locked_document(
+        &mut tx,
+        blobs,
+        &locked,
+        document_id,
+        profile_id,
+        user_id,
+        skip_item,
+        true,
+    )
+    .await
+    {
         Ok(moved) => {
             tx.commit().await?;
             Ok(moved)
@@ -1387,10 +1413,11 @@ pub async fn assign_document(
     }
 }
 
-/// [`assign_document`] for a caller that already locked the move
+/// [`assign_document_as_system`] for a caller that already locked the move
 /// (`review_locks::lock_document_for_change` or `try_lock_document_change` with `profile_id` as the
 /// destination, or a review decision's move): `locked` is what it holds. The move takes no lock of a
 /// lower step after them; a child that became active since is not in them and stays as it is.
+#[allow(clippy::too_many_arguments)]
 pub async fn assign_locked_document(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -1399,6 +1426,7 @@ pub async fn assign_locked_document(
     profile_id: Uuid,
     user_id: Uuid,
     skip_item: Option<Uuid>,
+    can_touch_cycle: bool,
 ) -> Result<Option<i64>> {
     if !locked.is_move_of(document_id, Some(profile_id)) {
         return Err(Error::Other(anyhow::anyhow!(
@@ -1415,6 +1443,18 @@ pub async fn assign_locked_document(
     if target != Some(doc.household_id) {
         return Err(Error::Review("the profile is not in this document's household".into()));
     }
+    // A cycle CSV original stays with the rows it brought: they are on its profile and its sources
+    // corroborate them there. The person retracts it and imports the file on the right profile.
+    if doc.doc_type.as_deref() == Some(ownhealth_core::documents::CYCLE_DOC_TYPE) && doc.profile_id != Some(profile_id)
+    {
+        return Err(Error::coded(
+            "cycle_wrong_profile",
+            "A cycle file cannot move. In Cycle, correct any records it replaced, then retract the file \
+             and import it on the right profile.",
+            json!({}),
+            true,
+        ));
+    }
     sqlx::query(
         "update document set flags = jsonb_set(flags, '{guess,confirmed}', 'true') where id = $1 and flags ? 'guess'",
     )
@@ -1427,14 +1467,11 @@ pub async fn assign_locked_document(
     // The destination's blob lock, taken with the document's locks before the document row: an
     // approval of the same bytes holds it while it files them, so it either committed first and this
     // move sees its document, or waits for this move and finds the moved one.
-    let clash: Option<i32> =
-        sqlx::query_scalar("select 1 from document where profile_id = $1 and blob_sha256 = $2 and id <> $3")
-            .bind(profile_id)
-            .bind(&doc.blob_sha256)
-            .bind(document_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if clash.is_some() {
+    let family = ownhealth_core::documents::DocumentFamily::of_doc_type(doc.doc_type.as_deref());
+    let clash = ownhealth_core::documents::find_by_blob(&mut *conn, None, Some(profile_id), &doc.blob_sha256, family)
+        .await?
+        .is_some_and(|d| d.id != document_id);
+    if clash {
         return Err(Error::Review("that profile already holds this file".into()));
     }
     // A daily CSV's series stays on the profile it was imported for, with its original: moving the
@@ -1560,7 +1597,15 @@ pub async fn assign_locked_document(
     // relatives it fed are checked for conflicts once it stops counting (#305 review round 4)
     let mut fed = ownhealth_core::family::intake::fed_ancestors(&mut *conn, document_id).await?;
     ownhealth_core::family::intake::close(&mut *conn, document_id, "moved").await?;
-    retract_locked_document_facts(&mut *conn, document_id, "document moved to another profile", locked).await?;
+    retract_locked_document_facts(
+        &mut *conn,
+        document_id,
+        "document moved to another profile",
+        locked,
+        can_touch_cycle,
+        ownhealth_ingest_structured::retract::WithdrawOp::Move,
+    )
+    .await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)

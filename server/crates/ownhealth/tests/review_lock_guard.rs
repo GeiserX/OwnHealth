@@ -165,6 +165,12 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-core/src/private_records.rs",
         "select {cycle_cols} from cycle_entry where id = $1 for update",
     ),
+    // Cycle rows (`cycle_interval`, none of the review order), taken after the profile's period
+    // lock (`cycle_history::lock_profile_periods`, step 2).
+    (
+        "ownhealth-core/src/cycle_history.rs",
+        "select {interval_cols} from cycle_interval where id = $1 and profile_id = $2 for update",
+    ),
 ];
 
 /// The tables of the review lock order whose rows a path locks only through `lock_set.rs`. `profile`

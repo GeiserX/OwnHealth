@@ -25,8 +25,12 @@ const CLINVAR: i32 = 1120;
 /// that `ownhealth_normalize::judge` reads while seeding labs, 1780 its `ref_basis`, 1781 its
 /// `source_fhir`). The family seed needs the fields in 1381, and its shared relative needs the
 /// household history head and authored changes of 1394 (which reads the revision reason of 1384).
-/// The FHIR demo import needs the bundle key column in 1392 and signer table in 1393.
-const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1381, 1384, 1392, 1393, 1394, 1770, 1780, 1781];
+/// The FHIR demo import needs the bundle key column in 1392 and signer table in 1393. The
+/// state_hash read before 1120 runs today's state code too: `provenance::FACT_TABLES` includes
+/// `cycle_entry` (1320) and `cycle_interval` (1520), so that read needs both tables.
+const SEED_NEEDS: &[i32] = &[
+    1202, 1250, 1310, 1320, 1381, 1384, 1392, 1393, 1394, 1520, 1770, 1780, 1781,
+];
 
 async fn hashes(
     conn: &mut PgConnection,

@@ -12,6 +12,7 @@
 pub mod activity;
 pub mod care_plans;
 pub mod change;
+pub mod cycle;
 pub mod doc_ref;
 pub mod documents;
 pub mod drug;
@@ -336,6 +337,10 @@ impl ToolSpec {
             output["properties"]["data"] = genome_comparisons::data_schema();
         } else if self.name == family_records::SPEC.name {
             output["properties"]["data"] = family_records::data_schema();
+        } else if self.name == cycle::LIST_SPEC.name {
+            output["properties"]["data"] = cycle::list_data_schema();
+        } else if self.name == cycle::HISTORY_SPEC.name {
+            output["properties"]["data"] = cycle::history_data_schema();
         }
         json!({
             "name": self.name,
@@ -355,11 +360,12 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 26] = [
+pub static REGISTRY: [&ToolSpec; 28] = [
     &imports::APPEND,
     &imports::BEGIN,
     &imports::CANCEL,
     &drug::SPEC,
+    &cycle::HISTORY_SPEC,
     &page::SPEC,
     &family_records::SPEC,
     &genome::FINDINGS_SPEC,
@@ -371,6 +377,7 @@ pub static REGISTRY: [&ToolSpec; 26] = [
     &observations::TREND_SPEC,
     &wearables::SPEC,
     &notes::DIRECTIVES_SPEC,
+    &cycle::LIST_SPEC,
     &documents::SPEC,
     &genome_comparisons::SPEC,
     &notes::LIST_SPEC,
@@ -398,6 +405,8 @@ const V2_REGISTRY: &[&ToolSpec] = &[
     &wearables::SPEC,
     &genome_comparisons::SPEC,
     &family_records::SPEC,
+    &cycle::LIST_SPEC,
+    &cycle::HISTORY_SPEC,
     &notes::LIST_SPEC,
     &notes::GET_SPEC,
     &notes::DIRECTIVES_SPEC,
@@ -426,6 +435,7 @@ async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
         "get_import_status" => imports::status(call).await,
         "list_documents" => documents::list(call).await,
         "check_drug" => drug::check_drug(call).await,
+        "get_cycle_history" => cycle::get_cycle_history(call).await,
         "get_document_page" => page::get_document_page(call).await,
         "get_family_history" => family_records::get_family_history(call).await,
         "get_genome_findings" => genome::get_genome_findings(call).await,
@@ -436,6 +446,7 @@ async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
         "get_trend" => observations::get_trend(call).await,
         "get_wearables" => wearables::get_wearables(call).await,
         "list_care_directives" => notes::list_care_directives(call).await,
+        "list_cycle_entries" => cycle::list_cycle_entries(call).await,
         "list_genome_comparisons" => genome_comparisons::list_genome_comparisons(call).await,
         "list_notes" => notes::list_notes(call).await,
         "list_pending_documents" => pending::list_pending_documents(call).await,
@@ -581,6 +592,42 @@ pub async fn majority_of(conn: &mut PgConnection, perm: Option<&Permission>) -> 
 pub async fn db_now(conn: &mut PgConnection) -> ToolResult<DateTime<FixedOffset>> {
     let now: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(conn).await?;
     Ok(now.fixed_offset())
+}
+
+/// The latest cutoff `at` or earlier that no cycle write still in flight on `profile_id` can fall
+/// before: just before the start of the oldest transaction of this database holding the shared
+/// per-profile cycle-write advisory lock, when that is earlier. Every cycle writer takes that lock
+/// before stamping `recorded_at`, `superseded_at`, or `linked_at` with `clock_timestamp()`, so a
+/// cycle writer not yet visible in `pg_locks` stamps later than the cutoff and unrelated readers,
+/// unrelated writers, or cycle writers on other profiles never hold it back.
+pub async fn committed_cutoff(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    at: DateTime<FixedOffset>,
+) -> ToolResult<DateTime<FixedOffset>> {
+    let writer: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "select min(a.xact_start) \
+         from pg_stat_activity a \
+         join pg_locks l on l.pid = a.pid \
+         where a.datname = current_database() \
+           and a.pid <> pg_backend_pid() \
+           and l.database = (select oid from pg_database where datname = current_database()) \
+           and l.locktype = 'advisory' \
+           and l.classid = $1::oid \
+           and l.objid = pg_catalog.hashtext($2::text)::oid \
+           and l.objsubid = 2 \
+           and l.granted",
+    )
+    .bind(ownhealth_core::cycle_history::CYCLE_WRITE_LOCK_CLASSID)
+    .bind(profile_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(
+        match writer.map(|w| (w - chrono::Duration::microseconds(1)).fixed_offset()) {
+            Some(before) if before < at => before,
+            _ => at,
+        },
+    )
 }
 
 /// What this token can reach on at least one of its profiles. Tool discovery checks each separately.
@@ -955,6 +1002,16 @@ pub async fn execute(
     }
 }
 
+/// The rule a value broke, from the schema alone: its keyword and the schema's value for it, such as
+/// `maximum 10` or `enum ["light", ...]`. Never the refused value.
+fn schema_rule(schema: &Value, e: &jsonschema::ValidationError<'_>) -> String {
+    let keyword = e.kind().keyword();
+    match schema.pointer(e.schema_path().as_str()) {
+        Some(rule) => format!("must satisfy {keyword} {rule}"),
+        None => format!("must satisfy the schema's {keyword} rule"),
+    }
+}
+
 /// `scope_missing` for a tool the token cannot use: what the tool needs, and what of it `held`
 /// (the profile's scopes; None when no granted profile holds them) lacks.
 fn spec_scope_missing(spec: &ToolSpec, held: Option<&Scopes>) -> ToolError {
@@ -988,7 +1045,9 @@ fn spec_scope_missing(spec: &ToolSpec, held: Option<&Scopes>) -> ToolError {
 
 /// The schema error a v2 call reports: the deepest one, so an agent reads which field failed
 /// (`fields.conditions.0.condition_kind`) and why, and the accepted values of a closed set.
-fn v2_schema_error(v: &jsonschema::Validator, instance: &Value) -> Option<ToolError> {
+/// The reason comes from the schema alone (`must satisfy maximum 10`), never from the refused
+/// value: an agent-written string is never echoed back unwrapped.
+fn v2_schema_error(spec: &ToolSpec, v: &jsonschema::Validator, instance: &Value) -> Option<ToolError> {
     let best = v
         .iter_errors(instance)
         .max_by_key(|e| e.instance_path().as_str().split('/').count())?;
@@ -1009,9 +1068,10 @@ fn v2_schema_error(v: &jsonschema::Validator, instance: &Value) -> Option<ToolEr
         jsonschema::error::ValidationErrorKind::Constant { expected_value } => Some(vec![(**expected_value).clone()]),
         _ => None,
     };
-    let reason = match &allowed {
-        Some(_) => format!("{} is not an accepted value", chars(&best.instance().to_string(), 80)),
-        None => chars(&best.to_string(), 300),
+    let reason = match (&allowed, best.kind()) {
+        (Some(_), _) => "not an accepted value".to_string(),
+        (None, jsonschema::error::ValidationErrorKind::Required { .. }) => "is required".to_string(),
+        (None, _) => chars(&schema_rule(&(spec.input_schema)(), &best), 300),
     };
     Some(v2_contract::bad_input_at(&path.join("."), &reason, allowed.as_deref()))
 }
@@ -1030,7 +1090,7 @@ fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
                 {
                     return Err(detail.into());
                 }
-                return Err(v2_schema_error(v, &instance)
+                return Err(v2_schema_error(spec, v, &instance)
                     .unwrap_or_else(v2_contract::bad_input)
                     .into());
             }
@@ -1376,6 +1436,13 @@ async fn run(
             "doc_id",
             &audit_record_handles,
         ));
+    } else if spec.name == cycle::LIST_SPEC.name {
+        e.resource_type = Some("cycle_entry".into());
+        e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
+    } else if spec.name == cycle::HISTORY_SPEC.name {
+        // the periods and every day or period a derived cycle cites, as the REST history names them
+        e.resource_type = Some("cycle_history".into());
+        e.resource_ids = Some(cycle::history_returned_ids(&data, &audit_record_handles));
     } else if spec.name == notes::LIST_SPEC.name {
         e.resource_type = Some("note".into());
         e.resource_ids = Some(v2_contract::returned_ids(&data, "notes", "id", &audit_record_handles));

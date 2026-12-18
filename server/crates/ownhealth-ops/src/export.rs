@@ -22,6 +22,7 @@ use std::io::{self, Read, Seek, Write};
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use futures::TryStreamExt;
 use ownhealth_core::blobs::{BlobError, BlobOwner, BlobStore};
+use ownhealth_core::cycle_reach::ProfileIds;
 use ownhealth_core::family::{self, FamilyCondition};
 use ownhealth_core::health_log;
 use ownhealth_core::pyjson::{py_date, py_isoformat_utc};
@@ -131,25 +132,33 @@ struct Lines {
     bytes: u64,
 }
 
-/// Writes zip entries and remembers sha256, size and line count for the manifest.
+/// Writes zip entries and remembers sha256, size and line count for the manifest. Every line passes
+/// the reader's cycle reach: a line that names an id of the cycle history the reader may not see is
+/// never written ([`ownhealth_core::cycle_reach::ProfileIds`]), whichever table or file it is for.
 struct Writer<W: Write + Seek> {
     zip: ZipWriter<W>,
     files: Vec<Value>,
     paths: HashSet<String>,
     open: BTreeMap<String, Lines>,
+    hidden: ProfileIds,
 }
 
 impl<W: Write + Seek> Writer<W> {
-    fn new(out: W) -> Self {
+    fn new(out: W, hidden: ProfileIds) -> Self {
         Writer {
             zip: ZipWriter::new(out),
             files: Vec::new(),
             paths: HashSet::new(),
             open: BTreeMap::new(),
+            hidden,
         }
     }
 
-    fn line(&mut self, path: &str, obj: &Value) -> Result<()> {
+    /// Write one line; false when the line names a hidden id and was left out (count only written lines).
+    fn line(&mut self, path: &str, obj: &Value) -> Result<bool> {
+        if self.hidden.names(obj) {
+            return Ok(false);
+        }
         let mut data = serde_json::to_vec(obj)?;
         data.push(b'\n');
         let l = self.open.entry(path.to_string()).or_insert_with(|| Lines {
@@ -162,7 +171,7 @@ impl<W: Write + Seek> Writer<W> {
         l.hash.update(&data);
         l.lines += 1;
         l.bytes += data.len() as u64;
-        Ok(())
+        Ok(true)
     }
 
     /// Make sure the file exists in the zip even when no line is written (Python opened it eagerly).
@@ -291,6 +300,15 @@ fn py_float(v: f32) -> String {
 }
 
 /// `json.dumps({"document_id": ..., "page": ..., "bbox": ...})` with Python's default separators.
+/// Whether a linked row names, as its `document_id`, a document the archive did not write: such a
+/// row would point at nothing, so the archive leaves it out.
+fn names_unexported(row: &Value, exported_docs: &HashSet<Uuid>) -> bool {
+    row.get("document_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .is_some_and(|doc_id| !exported_docs.contains(&doc_id))
+}
+
 fn location(document_id: Uuid, page: Option<i32>, bbox: Option<&[f32]>) -> String {
     let page = page.map_or_else(|| "null".into(), |p| p.to_string());
     let bbox = bbox.map_or_else(
@@ -398,6 +416,53 @@ mod panel_wrapper_id_tests {
 /// Write the full export of one profile into `out` and return the manifest. `out` is written to,
 /// never stored: the export does not land in the blob store or in backups.
 ///
+/// What an archive holds beyond the rows every manager of the profile exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportReach {
+    /// The cycle history: its rows ([`CYCLE_TABLES`]), the originals of its CSV imports, the sources
+    /// behind them, and the proposed cycle changes. Only for a caller whose own grant reads it
+    /// (`access::CYCLE_DATA`). Without it the archive looks as if the profile held none: the cycle
+    /// tables' files are left out, and no line of any other file names an id of the history
+    /// (`cycle_reach::ProfileIds`, applied by the writer to every line).
+    pub cycle: bool,
+    /// CGM-backed cycle records: only for a caller whose own grant reads both cycle history
+    /// (`access::CYCLE_DATA`) and wearables (`read:wearables`). Without it, CGM-backed cycle
+    /// records and their provenance are left out while ordinary cycle data still follows `cycle`.
+    pub cycle_cgm: bool,
+    /// Caller's wearable scopes `(read:wearables, sensitive read:wearables)` for derived wearable records.
+    pub wearables: (bool, bool),
+}
+
+impl ExportReach {
+    /// Every row of the profile.
+    pub const FULL: ExportReach = ExportReach {
+        cycle: true,
+        cycle_cgm: true,
+        wearables: (true, true),
+    };
+
+    /// What the caller's own grant reads (`Permission::own_has`, as a change needs it).
+    pub fn of(perm: &ownhealth_core::access::Permission) -> ExportReach {
+        ExportReach {
+            cycle: perm.own_has(ownhealth_core::access::CYCLE_DATA),
+            cycle_cgm: perm.own_has(ownhealth_core::access::CYCLE_DATA) && perm.own_has("read:wearables"),
+            wearables: (perm.has("read:wearables"), perm.may_read_sensitive("read:wearables")),
+        }
+    }
+
+    /// Whether the archive holds a document that needs `scope` (`documents::scope_for`): the cycle
+    /// key follows `cycle`; every other document goes to every manager of the profile.
+    pub fn opens(self, scope: &str) -> bool {
+        match scope {
+            s if s == ownhealth_core::access::CYCLE_DATA => self.cycle,
+            _ => true,
+        }
+    }
+}
+
+/// The tables of the cycle history.
+pub const CYCLE_TABLES: [&str; 3] = ["cycle_entry", "cycle_interval", "cycle_source_link"];
+
 /// The export runs several queries (FHIR tables, documents, sources). For a consistent archive
 /// the caller passes a connection inside a `repeatable read` transaction, so a concurrent import
 /// cannot add a source whose document the export already skipped.
@@ -408,7 +473,7 @@ pub async fn export_profile<W: Write + Seek>(
     out: W,
     fmt: &str,
 ) -> Result<Value> {
-    export_profile_with_wearables(conn, blobs, profile_id, out, fmt, (true, true)).await
+    export_profile_for(conn, blobs, profile_id, out, fmt, ExportReach::FULL).await
 }
 
 /// Export derived records from the same profile snapshot, with the caller's wearable scopes.
@@ -421,6 +486,30 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
     fmt: &str,
     wearables_access: (bool, bool),
 ) -> Result<Value> {
+    export_profile_for(
+        conn,
+        blobs,
+        profile_id,
+        out,
+        fmt,
+        ExportReach {
+            wearables: wearables_access,
+            ..ExportReach::FULL
+        },
+    )
+    .await
+}
+
+/// [`export_profile`], holding only what `reach` allows.
+pub async fn export_profile_for<W: Write + Seek>(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    profile_id: Uuid,
+    out: W,
+    fmt: &str,
+    reach: ExportReach,
+) -> Result<Value> {
+    let wearables_access = reach.wearables;
     if fmt != "zip" {
         return Err(Error::Invalid(format!("unknown export format {fmt}")));
     }
@@ -442,7 +531,104 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
     let Some((pid, slug, display_name, birth, sex, deceased, country)) = prof else {
         return Err(Error::NotFound("profile not found".into()));
     };
-    let mut w = Writer::new(out);
+    let mut hidden = ProfileIds::hidden(&mut *conn, profile_id, reach.cycle).await?;
+    // A document the reach does not open, by the file route's own rule: the file and every line
+    // naming it stay out.
+    let classified: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select d.id, d.doc_type, {} from document d where d.profile_id = $1",
+        ownhealth_core::documents::CGM_SQL
+    )))
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut hidden_docs: HashSet<Uuid> = HashSet::new();
+    for (id, doc_type, cgm) in classified {
+        let doc_hidden = !reach.opens(ownhealth_core::documents::scope_for(doc_type.as_deref(), cgm));
+        let cgm_cycle_hidden = !reach.cycle_cgm && cgm;
+        if doc_hidden {
+            hidden.hide(id.to_string());
+        }
+        if doc_hidden || cgm_cycle_hidden {
+            hidden_docs.insert(id);
+        }
+    }
+    // Cycle records backed by a hidden document (e.g. a CGM-gated cycle CSV when the caller lacks
+    // `read:wearables`) stay out of the archive along with their provenance and corrections.
+    if reach.cycle && !hidden_docs.is_empty() {
+        let doc_ids: Vec<Uuid> = hidden_docs.iter().copied().collect();
+        let live = ownhealth_core::cycle_history::live_link_sql("l");
+        let hidden_cycle_ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "with recursive hidden_src(id) as (
+                 select id from src where profile_id = $1 and document_id = any($2)
+             ),
+             hidden_entries(id, src_id) as (
+                 select e.id, e.src_id from cycle_entry e
+                 where e.profile_id = $1 and (
+                     e.src_id in (select id from hidden_src)
+                     or exists (
+                         select 1 from cycle_source_link l
+                         where l.profile_id = $1 and l.entry_id = e.id
+                           and l.src_id in (select id from hidden_src) and {live}
+                     )
+                 )
+                 union
+                 select e.id, e.src_id from cycle_entry e
+                 join hidden_entries h on e.supersedes = h.id
+                 where e.profile_id = $1
+             ),
+             hidden_intervals(id, src_id) as (
+                 select i.id, i.src_id from cycle_interval i
+                 where i.profile_id = $1 and (
+                     i.src_id in (select id from hidden_src)
+                     or exists (
+                         select 1 from cycle_source_link l
+                         where l.profile_id = $1 and l.interval_id = i.id
+                           and l.src_id in (select id from hidden_src) and {live}
+                     )
+                 )
+                 union
+                 select i.id, i.src_id from cycle_interval i
+                 join hidden_intervals h on i.supersedes = h.id
+                 where i.profile_id = $1
+             )
+             select id::text from hidden_entries
+             union select id::text from hidden_intervals
+             union select id from hidden_src
+             union select src_id from hidden_entries
+             union select src_id from hidden_intervals"
+        )))
+        .bind(profile_id)
+        .bind(&doc_ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        for id in hidden_cycle_ids {
+            hidden.hide(id);
+        }
+    }
+    // A daily CSV whose metadata (`source_id`, `method_key`, `method_version`, `providers`,
+    // `timezone`) names a hidden id (e.g. a hidden cycle record) must be hidden before its
+    // DocumentReference is written or its blob is copied into the ZIP.
+    let daily_sources: Vec<(Uuid, String, String, String, Vec<String>, String)> = sqlx::query_as(
+        "select d.document_id, s.external_id, d.method_key, d.method_version, d.providers, d.timezone
+         from wearable_derivation d join wearable_source s on s.id = d.source_id
+         where d.profile_id = $1",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (doc_id, external_id, method_key, method_version, providers, timezone) in daily_sources {
+        if hidden.names(&json!([external_id, method_key, method_version, providers, timezone])) {
+            hidden.hide(doc_id.to_string());
+        }
+    }
+    let mut w = Writer::new(out, hidden.clone());
+    // A hidden standalone id in the profile's display name redacts only that field rather than
+    // dropping the whole Patient resource; the manifest uses the same redacted display name.
+    let display_name = if hidden.names(&Value::String(display_name.clone())) {
+        "[redacted]".to_string()
+    } else {
+        display_name
+    };
     let mut patient = Map::new();
     patient.insert("resourceType".into(), json!("Patient"));
     patient.insert("id".into(), json!(pid.to_string()));
@@ -582,7 +768,7 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
             orig_id: Option<String>,
             min_src_id: String,
             shell: Map<String, Value>,
-            root: Option<(Map<String, Value>, Option<String>)>,
+            root: Option<(Map<String, Value>, Option<String>, Option<(String, String)>, String)>,
             component_refs: Vec<(String, Option<String>)>,
         }
         let mut split_panels: BTreeMap<(String, Option<Uuid>), SplitPanel> = BTreeMap::new();
@@ -700,15 +886,14 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                     tags.push(json!({"system": MEMBER_ID, "code": id}));
                 }
             }
+            let mut cite_ref = None;
             if let Some(s) = src_id.filter(|s| !s.is_empty()) {
                 meta.insert("source".into(), json!(format!("urn:ownhealth:src:{s}")));
                 let rid = match &res["id"] {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                let reference = format!("{rtype}/{rid}");
-                by_fact.insert((table.clone(), id.clone()), reference.clone());
-                cites.entry(s).or_default().push(reference);
+                cite_ref = Some((s, format!("{rtype}/{rid}")));
             }
             res.insert("meta".into(), Value::Object(meta));
             // a relative is the exported profile's: it names the Patient above, never the Patient
@@ -732,16 +917,30 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                 let existing_current = panel
                     .root
                     .as_ref()
-                    .is_some_and(|(_, s)| s.as_deref() == Some("current"));
+                    .is_some_and(|(_, s, _, _)| s.as_deref() == Some("current"));
                 if existing_current && !incoming_current {
-                    w.line("fhir/Observation.ndjson", &Value::Object(res))?;
-                    bump(&mut counts, "Observation", 1);
-                } else if let Some((prev_root, _)) = panel.root.replace((res, status)) {
-                    w.line("fhir/Observation.ndjson", &Value::Object(prev_root))?;
+                    if w.line("fhir/Observation.ndjson", &Value::Object(res))? {
+                        if let Some((s, reference)) = cite_ref {
+                            by_fact.insert((table.clone(), id.clone()), reference.clone());
+                            cites.entry(s).or_default().push(reference);
+                        }
+                        bump(&mut counts, "Observation", 1);
+                    }
+                } else if let Some((prev_root, _, prev_cite, prev_id)) =
+                    panel.root.replace((res, status, cite_ref, id.clone()))
+                    && w.line("fhir/Observation.ndjson", &Value::Object(prev_root))?
+                {
+                    if let Some((s, reference)) = prev_cite {
+                        by_fact.insert((table.clone(), prev_id), reference.clone());
+                        cites.entry(s).or_default().push(reference);
+                    }
                     bump(&mut counts, "Observation", 1);
                 }
-            } else {
-                w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))?;
+            } else if w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))? {
+                if let Some((s, reference)) = cite_ref {
+                    by_fact.insert((table.clone(), id.clone()), reference.clone());
+                    cites.entry(s).or_default().push(reference);
+                }
                 bump(&mut counts, &rtype, 1);
             }
         }
@@ -758,7 +957,7 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                 .into_iter()
                 .filter(|(_, s)| s.as_deref() != Some("retracted"))
                 .collect();
-            if let Some((mut root, root_status)) = panel.root {
+            if let Some((mut root, root_status, root_cite, root_id)) = panel.root {
                 let members: Vec<Value> = active_components
                     .into_iter()
                     .filter(|(_, s)| match root_status.as_deref() {
@@ -769,8 +968,13 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                     .map(|(r, _)| json!({"reference": r}))
                     .collect();
                 merge_has_member(&mut root, members);
-                w.line("fhir/Observation.ndjson", &Value::Object(root))?;
-                bump(&mut counts, "Observation", 1);
+                if w.line("fhir/Observation.ndjson", &Value::Object(root))? {
+                    if let Some((s, reference)) = root_cite {
+                        by_fact.insert((table.clone(), root_id), reference.clone());
+                        cites.entry(s).or_default().push(reference);
+                    }
+                    bump(&mut counts, "Observation", 1);
+                }
             } else {
                 let has_current = active_components.iter().any(|(_, s)| s.as_deref() == Some("current"));
                 let members: Vec<Value> = active_components
@@ -791,8 +995,9 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                         panel.shell.insert("identifier".into(), Value::Array(ids));
                     }
                     merge_has_member(&mut panel.shell, members);
-                    w.line("fhir/Observation.ndjson", &Value::Object(panel.shell))?;
-                    bump(&mut counts, "Observation", 1);
+                    if w.line("fhir/Observation.ndjson", &Value::Object(panel.shell))? {
+                        bump(&mut counts, "Observation", 1);
+                    }
                 }
             }
         }
@@ -825,6 +1030,12 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
     .bind(wearables_access.1)
     .fetch_all(&mut *conn)
     .await?;
+    // the original of a cycle CSV import, without the cycle reach: neither its entry nor its file
+    let docs: Vec<DocRow> = docs
+        .into_iter()
+        .filter(|d| !hidden.contains(&d.0.to_string()))
+        .collect();
+    let mut written_docs: HashSet<Uuid> = HashSet::new();
     for (id, sha, filename, mime, size, doc_type, status, collected, created) in &docs {
         let sha = hex::encode(sha);
         let path = format!("files/{sha}/{}", safe_name(filename.as_deref()));
@@ -837,7 +1048,12 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
             "date": py_isoformat_utc(&collected.unwrap_or(*created)),
             "content": [{"attachment": {"contentType": mime, "url": path, "title": filename, "size": size}}],
         });
-        w.line("fhir/DocumentReference.ndjson", &doc)?;
+        // A line the writer left out (its file name names a hidden id) takes its file and its count
+        // with it: no file without its entry.
+        if !w.line("fhir/DocumentReference.ndjson", &doc)? {
+            continue;
+        }
+        written_docs.insert(*id);
         if !blocking(|| w.blob(&path, blobs, BlobOwner::Profile(profile_id), &sha))? {
             missing.push(json!({"path": path, "source_blob": sha}));
         }
@@ -854,6 +1070,8 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
     .await?;
     let shared_links = "ownhealth/family_ancestor_document.ndjson";
     w.touch(shared_links);
+    let mut written_shared: HashSet<Uuid> = HashSet::new();
+    let mut shared_link_lines = 0usize;
     for row in &shared_docs {
         let id: Uuid = row.try_get("id")?;
         let ancestor: Uuid = row.try_get("ancestor_id")?;
@@ -861,7 +1079,7 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
         let sha = hex::encode(row.try_get::<Vec<u8>, _>("blob_sha256")?);
         let filename: Option<String> = row.try_get("filename")?;
         let path = format!("files/{sha}/{}", safe_name(filename.as_deref()));
-        w.line(
+        let written = w.line(
             "fhir/DocumentReference.ndjson",
             &json!({
                 "resourceType": "DocumentReference",
@@ -874,26 +1092,37 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                 }}],
             }),
         )?;
-        w.line(
+        if !written {
+            continue;
+        }
+        written_shared.insert(id);
+        if w.line(
             shared_links,
             &json!({"ancestor_id": ancestor, "family_member_id": member, "document_id": id}),
-        )?;
+        )? {
+            shared_link_lines += 1;
+        }
         if !blocking(|| w.blob(&path, blobs, BlobOwner::Pending(id), &sha))? {
             missing.push(json!({"path": path, "source_blob": sha}));
         }
     }
-    counts.insert("DocumentReference".into(), json!(docs.len() + shared_docs.len()));
-    counts.insert("ownhealth/family_ancestor_document".into(), json!(shared_docs.len()));
-    let exported_docs: HashSet<Uuid> = docs.iter().map(|d| d.0).collect();
+    counts.insert(
+        "DocumentReference".into(),
+        json!(written_docs.len() + written_shared.len()),
+    );
+    counts.insert("ownhealth/family_ancestor_document".into(), json!(shared_link_lines));
+    let exported_docs: HashSet<Uuid> = written_docs;
     // A family proposal can name shared evidence as well as the profile's own documents.
     let mut exported_evidence = exported_docs.clone();
-    for row in &shared_docs {
-        exported_evidence.insert(row.try_get("id")?);
-    }
+    exported_evidence.extend(written_shared.iter().copied());
 
-    // A daily CSV's citations go only with its document: active, and readable with the caller's
-    // wearable scopes. The same rule filters the raw `src` rows below.
-    let allowed_daily_docs: Vec<Uuid> = docs.iter().filter(|doc| doc.6 == "active").map(|doc| doc.0).collect();
+    // A daily CSV's citations go only with its document: active, written to the ZIP, and readable
+    // with the caller's wearable scopes. The same rule filters the raw `src` rows below.
+    let allowed_daily_docs: Vec<Uuid> = docs
+        .iter()
+        .filter(|doc| doc.6 == "active" && exported_docs.contains(&doc.0))
+        .map(|doc| doc.0)
+        .collect();
     let hidden_daily_src = |import_ref: Option<&str>, document: Option<Uuid>| {
         import_ref.is_some_and(|reference| reference.starts_with("csv:line:"))
             && !document.is_some_and(|id| allowed_daily_docs.contains(&id))
@@ -922,13 +1151,17 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
     .fetch_all(&mut *conn)
     .await?;
     if !observation_links.is_empty() {
-        bump(
-            &mut counts,
-            "ownhealth/observation_link",
-            observation_links.len() as u64,
-        );
+        let mut written = 0u64;
         for link in observation_links {
-            w.line("ownhealth/observation_link.ndjson", &link)?;
+            if names_unexported(&link, &exported_docs) {
+                continue;
+            }
+            if w.line("ownhealth/observation_link.ndjson", &link)? {
+                written += 1;
+            }
+        }
+        if written > 0 {
+            bump(&mut counts, "ownhealth/observation_link", written);
         }
     }
     // provenance: one per src id of the profile
@@ -942,6 +1175,9 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
         .fetch(&mut *conn);
         while let Some(s) = rows.try_next().await? {
             let id: String = s.try_get("id")?;
+            if hidden.contains(&id) {
+                continue;
+            }
             let kind: String = s.try_get("kind")?;
             let actor_kind: String = s.try_get("actor_kind")?;
             let document_id: Option<Uuid> = s.try_get("document_id")?;
@@ -981,8 +1217,9 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
             if let Some(e) = entity {
                 entry.insert("entity".into(), e);
             }
-            w.line("fhir/Provenance.ndjson", &Value::Object(entry))?;
-            bump(&mut counts, "Provenance", 1);
+            if w.line("fhir/Provenance.ndjson", &Value::Object(entry))? {
+                bump(&mut counts, "Provenance", 1);
+            }
         }
     }
 
@@ -1008,19 +1245,38 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
     let daily_sources = export_daily(conn, &mut w, &mut counts, pid, &patient_ref, &allowed_daily_docs).await?;
     // everything else, as stored
     for table in &raw_tables {
+        // Without the cycle reach the archive does not even name the cycle tables.
+        if !reach.cycle && CYCLE_TABLES.contains(&table.as_str()) {
+            continue;
+        }
         let path = format!("ownhealth/{table}.ndjson");
         if table != "archive_record_source" {
             w.touch(&path);
         }
+        // ... nor keep an audit row that traces the cycle history: the log is read as every reader
+        // of it reads it.
+        let from = if table == "audit_event" && !reach.cycle {
+            ownhealth_core::cycle_reach::audit_rows_sql("t", "array[]::uuid[]")
+        } else {
+            format!("{} t", quote(table))
+        };
         // `t.*`, not `t`: in a table with a column named t (wearable_sample, wearable_rollup,
         // vendor_score), `to_jsonb(t)` reads that column and each line would be a bare timestamp
         let row = health_log::kind_for_table(table).map_or_else(|| "to_jsonb(t.*)".into(), |spec| spec.row_sql("t"));
-        let q = format!("select {row} from {} t where profile_id = $1", quote(table));
+        let q = format!("select {row} from {from} where t.profile_id = $1");
         let mut rows = sqlx::query_scalar::<_, Value>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(mut row) = rows.try_next().await? {
+            // a review item shows without the hidden ids its agent read, or not at all when it is
+            // about hidden data itself; any other row that names a hidden id the writer leaves out
+            if table == "review_item" {
+                let Some(shown) = hidden.review_row(row) else {
+                    continue;
+                };
+                row = shown;
+            }
             if table == "document"
                 && !row["id"]
                     .as_str()
@@ -1102,8 +1358,9 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                     obj.shift_remove("label");
                 }
             }
-            w.line(&path, &row)?;
-            n += 1;
+            if w.line(&path, &row)? {
+                n += 1;
+            }
         }
         if n > 0 || table != "archive_record_source" {
             counts.insert(format!("ownhealth/{table}"), json!(n));
@@ -1137,17 +1394,12 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
         let mut rows = sqlx::query_scalar::<_, Value>(query).bind(profile_id).fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(row) = rows.try_next().await? {
-            if table == "medication_label"
-                && row
-                    .get("document_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                    .is_some_and(|doc_id| !exported_docs.contains(&doc_id))
-            {
+            if matches!(table, "medication_label" | "note_quote") && names_unexported(&row, &exported_docs) {
                 continue;
             }
-            w.line(&path, &row)?;
-            n += 1;
+            if w.line(&path, &row)? {
+                n += 1;
+            }
         }
         counts.insert(format!("ownhealth/{table}"), json!(n));
     }
@@ -1166,8 +1418,13 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
         .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(row) = rows.try_next().await? {
-            w.line(path, &row)?;
-            n += 1;
+            // a link to a file the archive left out would point at nothing
+            if names_unexported(&row, &exported_docs) {
+                continue;
+            }
+            if w.line(path, &row)? {
+                n += 1;
+            }
         }
         counts.insert("ownhealth/family_member_document".into(), json!(n));
     }
@@ -1199,6 +1456,7 @@ async fn export_daily<W: Write + Seek>(
     documents: &[Uuid],
 ) -> Result<HashSet<i64>> {
     let mut sources = HashSet::new();
+    let mut rejected_sources = HashSet::new();
     let methods: Vec<Value> = sqlx::query_scalar(
         "select to_jsonb(d.*) || jsonb_build_object('source', s.external_id)
          from wearable_derivation d join wearable_source s on s.id = d.source_id
@@ -1212,17 +1470,26 @@ async fn export_daily<W: Write + Seek>(
         return Ok(sources);
     }
     for method in methods {
-        w.line("ownhealth/wearable_derivation.ndjson", &method)?;
+        if !w.line("ownhealth/wearable_derivation.ndjson", &method)? {
+            continue;
+        }
         bump(counts, "ownhealth/wearable_derivation", 1);
         let source = method["source_id"].as_i64().unwrap_or_default();
         let device = format!("wearable-source-{source}");
-        if sources.insert(source) {
-            w.line(
+        if rejected_sources.contains(&source) {
+            continue;
+        }
+        if !sources.contains(&source) {
+            if !w.line(
                 "fhir/Device.ndjson",
                 &json!({
                     "resourceType": "Device", "id": device, "identifier": [{"value": method["source"]}]
                 }),
-            )?;
+            )? {
+                rejected_sources.insert(source);
+                continue;
+            }
+            sources.insert(source);
             bump(counts, "Device", 1);
         }
         let id: Uuid = serde_json::from_value(method["id"].clone())?;
@@ -1237,7 +1504,9 @@ async fn export_daily<W: Write + Seek>(
         .bind(id)
         .fetch(&mut *conn);
         while let Some(row) = rows.try_next().await? {
-            w.line("ownhealth/wearable_derived_day.ndjson", &row)?;
+            if !w.line("ownhealth/wearable_derived_day.ndjson", &row)? {
+                continue;
+            }
             bump(counts, "ownhealth/wearable_derived_day", 1);
             if row["status"] != "current" {
                 continue;
@@ -1288,16 +1557,22 @@ fn write_daily_fhir<W: Write + Seek>(
         obs["meta"] =
             json!({"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-Confidentiality", "code": "R"}]});
     }
-    w.line("fhir/Observation.ndjson", &obs)?;
+    if !w.line("fhir/Observation.ndjson", &obs)? {
+        return Ok(());
+    }
     bump(counts, "Observation", 1);
-    w.line("fhir/Provenance.ndjson", &json!({
-        "resourceType": "Provenance", "id": id,
-        "target": [{"reference": format!("Observation/{id}")}], "recorded": row["recorded_at"],
-        "activity": {"text": if row["quality"] == "corrected" { "CSV value corrected in review" } else { "Daily CSV import" }},
-        "agent": [{"who": {"display": "OwnHealth"}}],
-        "entity": [{"role": "source", "what": {"reference": document, "display": format!("CSV line {}", row["source_row"])}}]
-    }))?;
-    bump(counts, "Provenance", 1);
+    if w.line(
+        "fhir/Provenance.ndjson",
+        &json!({
+            "resourceType": "Provenance", "id": id,
+            "target": [{"reference": format!("Observation/{id}")}], "recorded": row["recorded_at"],
+            "activity": {"text": if row["quality"] == "corrected" { "CSV value corrected in review" } else { "Daily CSV import" }},
+            "agent": [{"who": {"display": "OwnHealth"}}],
+            "entity": [{"role": "source", "what": {"reference": document, "display": format!("CSV line {}", row["source_row"])}}]
+        }),
+    )? {
+        bump(counts, "Provenance", 1);
+    }
     Ok(())
 }
 

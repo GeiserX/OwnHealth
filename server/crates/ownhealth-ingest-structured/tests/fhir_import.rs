@@ -2432,7 +2432,7 @@ async fn relatives_file(
 async fn fhir_files_keep_their_relatives_local_and_never_touch_a_manual_shared_relative() -> R {
     use ownhealth_core::family::{self, ancestors};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
-    use ownhealth_ingest_structured::retract::retract_document_facts;
+    use ownhealth_ingest_structured::retract::retract_document_facts_as_system;
 
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
@@ -2522,7 +2522,7 @@ async fn fhir_files_keep_their_relatives_local_and_never_touch_a_manual_shared_r
     let later = relatives_file(&mut tx, &fam, "synthetic-relatives-later", "1970").await?;
     let (later_doc, held) = import_file(&mut tx, &env, &fam, &later, "later.json").await?;
     assert_eq!((held.accepted, held.queued), (0, 2), "{held:?}");
-    retract_document_facts(&mut tx, later_doc, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, later_doc, "synthetic withdrawal").await?;
     assert_eq!(local(&mut tx).await?, approved);
     for item in items(&mut tx, later_doc, None).await? {
         let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
@@ -2551,7 +2551,7 @@ async fn fhir_files_keep_their_relatives_local_and_never_touch_a_manual_shared_r
         from_last.extend(review::accept(&mut tx, item.id, actor, None).await?);
     }
     assert_eq!(from_last.len(), 2);
-    retract_document_facts(&mut tx, last_doc, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, last_doc, "synthetic withdrawal").await?;
     for id in &from_last {
         let row = family::get(&mut tx, *id).await?.expect("approved relative");
         assert_eq!(row.status, "retracted");
