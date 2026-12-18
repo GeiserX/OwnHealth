@@ -303,7 +303,12 @@ fn read_printed<'a>(line: &[&'a Word], first: usize, n: usize) -> PrintedRow<'a>
 fn classify(text: &str) -> Printed<'_> {
     use ownhealth_normalize::text::{looks_like_range, printed_flag_code};
 
-    if text == "L" {
+    // a flag stays a flag with a method note glued to it (`L(calc)`, `H(calc)`): the note is no
+    // evidence of a unit, so the flag and litre rules read the word without it
+    let bare = ownhealth_normalize::units::method_note(text)
+        .and(text.rfind('('))
+        .map_or(text, |i| text[..i].trim_end());
+    if bare == "L" {
         Printed::FlagOrLitre
     } else if looks_like_range(text)
         || comparator(text).is_some()
@@ -311,7 +316,7 @@ fn classify(text: &str) -> Printed<'_> {
         || text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
     {
         Printed::Range
-    } else if !matches!(text, "h" | "l") && printed_flag_code(Some(text)).is_some() {
+    } else if !matches!(bare, "h" | "l") && printed_flag_code(Some(bare)).is_some() {
         Printed::Flag
     } else if ownhealth_normalize::to_ucum(text).is_some() || text.contains(['/', '%']) {
         Printed::Unit(text)
@@ -503,14 +508,41 @@ mod tests {
     /// `L` nor `L (calc)` grounds on it.
     #[test]
     fn a_note_after_a_low_flag_never_shows_litre() {
-        let page = [
+        let apart = vec![
             w("LDL", 56.0, 150.0, 80.0),
             w("100", 300.0, 150.0, 315.0),
             w("L", 330.0, 150.0, 336.0),
             w("(calc)", 345.0, 150.0, 375.0),
         ];
-        assert!(ground_row(&page, "LDL", "100", Some("L"), None).is_none());
-        assert!(ground_row(&page, "LDL", "100", Some("L (calc)"), None).is_none());
+        let glued = vec![
+            w("LDL", 56.0, 150.0, 80.0),
+            w("100", 300.0, 150.0, 315.0),
+            w("L(calc)", 330.0, 150.0, 365.0),
+        ];
+        let value_glued = vec![w("LDL", 56.0, 150.0, 80.0), w("100L(calc)", 300.0, 150.0, 350.0)];
+        for page in [apart, glued, value_glued] {
+            assert!(ground_row(&page, "LDL", "100", Some("L"), None).is_none());
+            assert!(ground_row(&page, "LDL", "100", Some("L (calc)"), None).is_none());
+        }
+        // a real unit keeps its note, glued or apart, and a high flag glued to a note is a flag
+        let unit = |words: &[&str]| {
+            let mut page = vec![w("LDL", 56.0, 150.0, 80.0), w("100", 300.0, 150.0, 315.0)];
+            page.extend(words.iter().enumerate().map(|(i, t)| {
+                let x = 330.0 + 50.0 * i as f64;
+                w(t, x, 150.0, x + 45.0)
+            }));
+            page
+        };
+        for page in [
+            unit(&["mg/dL(calc)"]),
+            unit(&["mg/dL", "(calc)"]),
+            unit(&["H(calc)", "mg/dL"]),
+        ] {
+            assert!(ground_row(&page, "LDL", "100", Some("mg/dL"), None).is_some());
+        }
+        for page in [unit(&["mg/dL(calc)"]), unit(&["mg/dL", "(calc)"])] {
+            assert!(ground_row(&page, "LDL", "100", Some("mg/dL (calc)"), None).is_some());
+        }
     }
 
     /// A unitless result whose page prints the note alone (`(calc)` on a ratio): the faithful `(calc)`
