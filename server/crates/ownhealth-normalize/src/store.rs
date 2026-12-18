@@ -2035,11 +2035,8 @@ fn validate_kept_bound(
         // printed or typed bounds of a row with no basis were read in the pre-edit value's unit
         (None, None) => {
             if edited.unit {
-                match UnitInput::from_pair(
-                    edited.previous_unit_ucum.as_deref(),
-                    edited.previous_display.as_deref(),
-                )
-                .and_then(UnitInput::resolve)
+                match UnitInput::from_pair(edited.previous_unit_ucum.as_deref(), edited.previous_display.as_deref())
+                    .and_then(UnitInput::resolve)
                 {
                     Some(prev) => KeptUnit::Known(Some(prev)),
                     None if known_unitless => KeptUnit::Known(None),
@@ -2076,7 +2073,13 @@ fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edite
     };
     let non_lab_unit = crate::units::unit_of(explicit_code.as_deref(), obs.printed_unit.as_deref());
     let orig_fhir_display = original_fhir_value_unit(&obs, part);
-    validate_kept_bound(&obs, edited, part, non_lab_unit.as_deref(), orig_fhir_display.as_deref())?;
+    validate_kept_bound(
+        &obs,
+        edited,
+        part,
+        non_lab_unit.as_deref(),
+        orig_fhir_display.as_deref(),
+    )?;
     if edited.bounds {
         validate_typed_bounds(
             obs.printed_ref_range.as_deref(),
@@ -2113,13 +2116,12 @@ fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edite
             })
         };
         if edited.unit {
-            basis.carried_ucum =
-                carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref()).or_else(|| {
-                    received
-                        .then(|| non_lab_unit.clone())
-                        .flatten()
-                        .filter(|u| Some(u.as_str()) != orig_fhir_unit.as_deref())
-                });
+            basis.carried_ucum = carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref()).or_else(|| {
+                received
+                    .then(|| non_lab_unit.clone())
+                    .flatten()
+                    .filter(|u| Some(u.as_str()) != orig_fhir_unit.as_deref())
+            });
             basis.unit_cleared =
                 received && edited.ucum.is_none() && crate::units::is_absent_unit(obs.printed_unit.as_deref());
             basis.reexpressed =
@@ -2141,7 +2143,9 @@ fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edite
                     obs.ref_low = low;
                     obs.ref_high = high;
                     basis.unit = Some(to_u.to_string());
-                    basis.unit_is_ucum = UnitInput::from_stored(Some(to_u)).and_then(UnitInput::as_ucum).is_some();
+                    basis.unit_is_ucum = UnitInput::from_stored(Some(to_u))
+                        .and_then(UnitInput::as_ucum)
+                        .is_some();
                 }
             }
         }
@@ -3440,10 +3444,7 @@ mod tests {
         };
         let err = judge_non_lab(obs.clone(), part, &cross_scale_edit)
             .expect_err("cross-scale retained bound on non-lab row must be rejected");
-        assert!(
-            matches!(err, Error::Invalid(_)),
-            "expected Error::Invalid, got {err:?}"
-        );
+        assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
 
         let same_scale_edit = Edited {
             bounds: true,
