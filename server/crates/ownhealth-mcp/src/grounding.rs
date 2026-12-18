@@ -306,7 +306,13 @@ fn classify(text: &str) -> Printed<'_> {
     // a flag stays a flag with a method note glued to it (`L(calc)`, `H(calc)`): the note is no
     // evidence of a unit, so the flag and litre rules read the word without it
     let bare = ownhealth_normalize::units::method_note(text)
-        .and(text.rfind(['(', '\u{ff08}']))
+        .and_then(|_| {
+            // the note's opening parenthesis in any form `method_note` folds to `(`
+            text.char_indices()
+                .rev()
+                .find(|&(_, c)| ownhealth_normalize::units::fold_unit(c.encode_utf8(&mut [0; 4])) == "(")
+                .map(|(i, _)| i)
+        })
         .map_or(text, |i| text[..i].trim_end());
     if bare == "L" {
         Printed::FlagOrLitre
@@ -523,13 +529,19 @@ mod tests {
             w("L(calc)", 330.0, 150.0, 365.0),
         ];
         let value_glued = vec![w("LDL", 56.0, 150.0, 80.0), w("100L(calc)", 300.0, 150.0, 350.0)];
-        // the note read in fullwidth parentheses is the same note
-        let fullwidth = vec![
-            w("LDL", 56.0, 150.0, 80.0),
-            w("100", 300.0, 150.0, 315.0),
-            w("L\u{ff08}calc\u{ff09}", 330.0, 150.0, 365.0),
-        ];
-        for page in [apart, glued, value_glued, fullwidth] {
+        // the note in any parentheses the note reading folds (fullwidth, small, superscript) is the
+        // same note
+        let variant = |note: &str| {
+            vec![
+                w("LDL", 56.0, 150.0, 80.0),
+                w("100", 300.0, 150.0, 315.0),
+                w(&format!("L{note}"), 330.0, 150.0, 365.0),
+            ]
+        };
+        let fullwidth = variant("\u{ff08}calc\u{ff09}");
+        let small = variant("\u{fe59}calc\u{fe5a}");
+        let superscript = variant("\u{207d}calc\u{207e}");
+        for page in [apart, glued, value_glued, fullwidth, small, superscript] {
             assert!(ground_row(&page, "LDL", "100", Some("L"), None).is_none());
             assert!(ground_row(&page, "LDL", "100", Some("L (calc)"), None).is_none());
         }
