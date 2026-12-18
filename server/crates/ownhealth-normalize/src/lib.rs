@@ -53,7 +53,7 @@ pub use store::{
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.3";
+pub const NORMALIZER_VERSION: &str = "0.1.4";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
