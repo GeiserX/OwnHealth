@@ -31,6 +31,7 @@ Mean corpuscular hemoglobin concentration	mchc		curated	2026-11-08
 RDW	rdw		curated	2026-11-08
 Red cell distribution width	rdw		curated	2026-11-08
 RDW-CV	rdw		curated	2026-11-08
+RDW CV	rdw		curated	2026-12-17
 Platelets	platelets		curated	2026-11-08
 Platelet count	platelets		curated	2026-11-08
 PLT	platelets		curated	2026-11-08
@@ -38,30 +39,45 @@ MPV	mpv		curated	2026-11-08
 Mean platelet volume	mpv		curated	2026-11-08
 Neutrophils %	neutrophils_pct		curated	2026-11-08
 % Neutrophils	neutrophils_pct		curated	2026-11-08
+Neutrophil %	neutrophils_pct		curated	2026-12-17
+Total neutrophils,%	neutrophils_pct		curated	2026-12-17
 Neutrophils	neutrophils_abs		curated	2026-11-08
 Absolute neutrophils	neutrophils_abs		curated	2026-11-08
 Neutrophils (absolute)	neutrophils_abs		curated	2026-11-08
 ANC	neutrophils_abs		curated	2026-11-08
+Polys	neutrophils_abs		curated	2026-12-17
 Lymphocytes %	lymphocytes_pct		curated	2026-11-08
 % Lymphocytes	lymphocytes_pct		curated	2026-11-08
+Lymphocyte %	lymphocytes_pct		curated	2026-12-17
+Total lymphocytes,%	lymphocytes_pct		curated	2026-12-17
 Lymphocytes	lymphocytes_abs		curated	2026-11-08
 Absolute lymphocytes	lymphocytes_abs		curated	2026-11-08
 Lymphocytes (absolute)	lymphocytes_abs		curated	2026-11-08
+Lymphs	lymphocytes_abs		curated	2026-12-17
 Monocytes %	monocytes_pct		curated	2026-11-08
 % Monocytes	monocytes_pct		curated	2026-11-08
+Monocyte %	monocytes_pct		curated	2026-12-17
+Monocytes,%	monocytes_pct		curated	2026-12-17
 Monocytes	monocytes_abs		curated	2026-11-08
 Absolute monocytes	monocytes_abs		curated	2026-11-08
 Monocytes (absolute)	monocytes_abs		curated	2026-11-08
+Monos	monocytes_abs		curated	2026-12-17
 Eosinophils %	eosinophils_pct		curated	2026-11-08
 % Eosinophils	eosinophils_pct		curated	2026-11-08
+Eosinophil %	eosinophils_pct		curated	2026-12-17
+Eosinophils,%	eosinophils_pct		curated	2026-12-17
 Eosinophils	eosinophils_abs		curated	2026-11-08
 Absolute eosinophils	eosinophils_abs		curated	2026-11-08
 Eosinophils (absolute)	eosinophils_abs		curated	2026-11-08
+Eos	eosinophils_abs		curated	2026-12-17
 Basophils %	basophils_pct		curated	2026-11-08
 % Basophils	basophils_pct		curated	2026-11-08
+Basophil %	basophils_pct		curated	2026-12-17
+Basophils,%	basophils_pct		curated	2026-12-17
 Basophils	basophils_abs		curated	2026-11-08
 Absolute basophils	basophils_abs		curated	2026-11-08
 Basophils (absolute)	basophils_abs		curated	2026-11-08
+Basos	basophils_abs		curated	2026-12-17
 Reticulocytes %	reticulocytes_pct		curated	2026-11-08
 Reticulocyte count %	reticulocytes_pct		curated	2026-11-08
 Reticulocytes	reticulocytes_abs		curated	2026-11-08
@@ -86,6 +102,7 @@ Glucose, fasting	glucose	fasting	curated	2026-11-08
 Fasting glucose	glucose	fasting	curated	2026-11-08
 Blood sugar	glucose		curated	2026-11-08
 Glucose (fasting)	glucose	fasting	curated	2026-11-08
+Gluc	glucose		curated	2026-12-17
 Capillary glucose	glucose_blood		curated	2026-11-08
 Glucose, whole blood	glucose_blood		curated	2026-11-08
 Hemoglobin A1c	hba1c		curated	2026-11-08
@@ -99,12 +116,14 @@ HbA1c (NGSP)	hba1c		curated	2026-11-08
 Creatinine	creatinine		curated	2026-11-08
 Creatinine, serum	creatinine		curated	2026-11-08
 Serum creatinine	creatinine		curated	2026-11-08
+Creat	creatinine		curated	2026-12-17
 Cystatin C	cystatin_c		curated	2026-11-11
 Cystatin C, serum	cystatin_c		curated	2026-11-11
 Serum cystatin C	cystatin_c		curated	2026-11-11
 BUN	bun		curated	2026-11-08
 Blood urea nitrogen	bun		curated	2026-11-08
 Urea nitrogen	bun		curated	2026-11-08
+Blood urea nitrogen -BUN	bun		curated	2026-12-17
 Urea	urea		curated	2026-11-08
 Uric acid	uric_acid		curated	2026-11-08
 Urate	uric_acid		curated	2026-11-08
@@ -120,6 +139,8 @@ CO2	co2_total		curated	2026-11-08
 Carbon dioxide, total	co2_total		curated	2026-11-08
 Total CO2	co2_total		curated	2026-11-08
 CO2, total	co2_total		curated	2026-11-08
+Carbon dioxide -CO2	co2_total		curated	2026-12-17
+Carbon dioxide	co2_total		curated	2026-12-17
 Anion gap	anion_gap		curated	2026-11-08
 Calcium	calcium		curated	2026-11-08
 Calcium, total	calcium		curated	2026-11-08
@@ -135,6 +156,11 @@ Total protein	total_protein		curated	2026-11-08
 Protein, total	total_protein		curated	2026-11-08
 Albumin	albumin		curated	2026-11-08
 Albumin, serum	albumin		curated	2026-11-08
+Globulin	globulin		curated	2026-12-17
+Globulin, total	globulin		curated	2026-12-17
+Globulin, calculated	globulin	calculated	curated	2026-12-17
+Albumin/globulin ratio	albumin_globulin_ratio		curated	2026-12-17
+A/G ratio	albumin_globulin_ratio		curated	2026-12-17
 eGFR	egfr	ckd-epi	curated	2026-11-08
 eGFR (CKD-EPI)	egfr	ckd-epi	curated	2026-11-08
 eGFR (CKD-EPI 2021)	egfr	ckd-epi-2021	curated	2026-11-08
@@ -157,6 +183,7 @@ High-sensitivity CRP	crp_hs		curated	2026-11-08
 hsCRP	crp_hs		curated	2026-11-08
 C-reactive protein, high sensitivity	crp_hs		curated	2026-11-08
 Cardio CRP	crp_hs		curated	2026-11-08
+C reactive protein, high sensitivity	crp_hs		curated	2026-12-17
 CK	ck		curated	2026-11-08
 Creatine kinase	ck		curated	2026-11-08
 CPK	ck		curated	2026-11-08
@@ -187,6 +214,8 @@ Vitamin D (25-OH)	vitamin_d_25oh		curated	2026-11-08
 25(OH)D	vitamin_d_25oh		curated	2026-11-08
 Vitamin D	vitamin_d_25oh		curated	2026-11-08
 25-OH vitamin D3	vitamin_d_25oh	d3	curated	2026-11-08
+Vit D-25 OH	vitamin_d_25oh		curated	2026-12-17
+Vitamin D, 25 hydroxy	vitamin_d_25oh		curated	2026-12-17
 TSH	tsh		curated	2026-11-08
 Thyroid stimulating hormone	tsh		curated	2026-11-08
 Thyrotropin	tsh		curated	2026-11-08
@@ -217,10 +246,12 @@ Thyroglobulin	thyroglobulin		curated	2026-11-08
 Total cholesterol	total_cholesterol		curated	2026-11-08
 Cholesterol	total_cholesterol		curated	2026-11-08
 Cholesterol, total	total_cholesterol		curated	2026-11-08
+Chol	total_cholesterol		curated	2026-12-17
 HDL cholesterol	hdl_c		curated	2026-11-08
 HDL-C	hdl_c		curated	2026-11-08
 HDL	hdl_c		curated	2026-11-08
 Cholesterol, HDL	hdl_c		curated	2026-11-08
+HDL chol	hdl_c		curated	2026-12-17
 LDL Cholesterol	ldl_c	calculated	curated	2026-11-08
 LDL-C	ldl_c	calculated	curated	2026-11-08
 LDL cholesterol (calculated)	ldl_c	calculated	curated	2026-11-08
@@ -229,15 +260,21 @@ Cholesterol, LDL	ldl_c	calculated	curated	2026-11-08
 LDL cholesterol, direct	ldl_c	direct	curated	2026-11-08
 Direct LDL	ldl_c	direct	curated	2026-11-08
 LDL	ldl_c		curated	2026-11-08
+LDL chol	ldl_c		curated	2026-12-17
 Triglycerides	triglycerides		curated	2026-11-08
 Triglyceride	triglycerides		curated	2026-11-08
 TG	triglycerides		curated	2026-11-08
+Trig	triglycerides		curated	2026-12-17
+Triglycerides by NMR	triglycerides		curated	2026-12-17
 Non-HDL cholesterol	non_hdl_c		curated	2026-11-08
 Non HDL Cholesterol	non_hdl_c		curated	2026-11-08
 Non-HDL-C	non_hdl_c		curated	2026-11-08
+Non-HDL cholesterol, calculated	non_hdl_c		curated	2026-12-17
 Cholesterol/HDL ratio	chol_hdl_ratio		curated	2026-11-08
 Total cholesterol/HDL ratio	chol_hdl_ratio		curated	2026-11-08
 Chol/HDLC ratio	chol_hdl_ratio		curated	2026-11-08
+Chol/HDL ratio	chol_hdl_ratio		curated	2026-12-17
+Chol/HDL C ratio	chol_hdl_ratio		curated	2026-12-17
 VLDL cholesterol	vldl_c	calculated	curated	2026-11-08
 VLDL-C	vldl_c	calculated	curated	2026-11-08
 Systolic blood pressure	bp_systolic		curated	2026-11-13
@@ -258,10 +295,12 @@ ALT	alt		curated	2026-11-08
 ALT (SGPT)	alt		curated	2026-11-08
 Alanine aminotransferase	alt		curated	2026-11-08
 SGPT	alt		curated	2026-11-08
+Alanine aminotransferase -ALT	alt		curated	2026-12-17
 AST	ast		curated	2026-11-08
 AST (SGOT)	ast		curated	2026-11-08
 Aspartate aminotransferase	ast		curated	2026-11-08
 SGOT	ast		curated	2026-11-08
+Aspartate aminotransferase -AST	ast		curated	2026-12-17
 GGT	ggt		curated	2026-11-08
 Gamma-glutamyl transferase	ggt		curated	2026-11-08
 Gamma GT	ggt		curated	2026-11-08
@@ -269,9 +308,12 @@ GGTP	ggt		curated	2026-11-08
 Alkaline phosphatase	alp		curated	2026-11-08
 ALP	alp		curated	2026-11-08
 Alk phos	alp		curated	2026-11-08
+Alkaline phosphatase -ALP	alp		curated	2026-12-17
 Bilirubin, total	bilirubin_total		curated	2026-11-08
 Total bilirubin	bilirubin_total		curated	2026-11-08
 Bilirubin	bilirubin_total		curated	2026-11-08
+Bilirubin total	bilirubin_total		curated	2026-12-17
+Tot bili	bilirubin_total		curated	2026-12-17
 Bilirubin, direct	bilirubin_direct		curated	2026-11-08
 Direct bilirubin	bilirubin_direct		curated	2026-11-08
 Conjugated bilirubin	bilirubin_direct		curated	2026-11-08
@@ -295,6 +337,7 @@ Protein, 24 hour urine	urine_protein_24h		curated	2026-11-08
 24 hour urine protein	urine_protein_24h		curated	2026-11-08
 Specific gravity	urine_sg		curated	2026-11-08
 Urine specific gravity	urine_sg		curated	2026-11-08
+Sp gravity	urine_sg		curated	2026-12-17
 pH, urine	urine_ph		curated	2026-11-08
 Urine pH	urine_ph		curated	2026-11-08
 Protein (dipstick)	urine_protein_strip		curated	2026-11-08
@@ -345,6 +388,7 @@ SHBG	shbg		curated	2026-11-08
 Sex hormone binding globulin	shbg		curated	2026-11-08
 Insulin	insulin		curated	2026-11-08
 Insulin, fasting	insulin		curated	2026-11-08
+Insulin level	insulin		curated	2026-12-17
 IGF-1	igf1		curated	2026-11-08
 IGF-I	igf1		curated	2026-11-08
 Somatomedin C	igf1		curated	2026-11-08
@@ -418,3 +462,5 @@ Ammonia	ammonia		curated	2026-11-08
 Zinc	zinc		curated	2026-11-08
 Copper	copper		curated	2026-11-08
 Protein	total_protein		curated	2026-11-08
+Protein total	total_protein		curated	2026-12-17
+T prot	total_protein		curated	2026-12-17
