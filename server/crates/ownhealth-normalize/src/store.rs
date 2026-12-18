@@ -1835,7 +1835,7 @@ fn original_fhir_value_unit(obs: &ObservationIn, part: Option<ValuePart>) -> Opt
                 .and_then(Value::as_str)
                 .or_else(|| q.get("code").and_then(Value::as_str))
         });
-    crate::units::unit_of(orig_source.as_deref(), orig_display)
+    UnitInput::from_pair(orig_source.as_deref(), orig_display).and_then(UnitInput::resolve)
 }
 
 /// The unit a FHIR source sent for a legacy row's stored `(low, high)` bounds, when every matching
