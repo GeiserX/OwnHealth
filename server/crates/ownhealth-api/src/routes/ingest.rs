@@ -203,12 +203,20 @@ async fn store(
     profile: Uuid,
     files: &[Spool],
     read: &mut Spooled,
+    shortcut: Option<&Source>,
 ) -> R<Option<Vec<StoredFile>>> {
     let owner = BlobOwner::Profile(profile);
     ownhealth_core::arrive::lock_arrival(&mut *conn, profile, read.exports.iter().copied()).await?;
     let pairs: Vec<(BlobOwner, &str)> = read.shas.iter().map(|sha| (owner, sha.as_str())).collect();
     let claim =
         ownhealth_core::blobs::claim_writes(&mut *conn, &pairs, ownhealth_core::blobs::ClaimMode::Write).await?;
+    // The export and file locks precede the source. Recheck the authenticated snapshot
+    // under the source lock before publishing any bytes, and hold it through filing.
+    if let Some(source) = shortcut {
+        use ownhealth_core::lock_set::{RowMode, lock_source};
+        lock_source(conn, source.id, RowMode::Update).await?;
+        ownhealth_core::sources::check_personal_feed(conn, source).await?;
+    }
     let Some(landed) = ownhealth_core::blobs::land_staged_held(conn, claim, hold, &mut read.staged).await? else {
         return Ok(None);
     };
@@ -271,7 +279,7 @@ async fn share_target(State(rt): State<Runtime>, caller: Caller, headers: Header
                     "The profile changed during the upload. Share the files again.",
                 )));
             }
-            let Some(stored) = store(&mut tx, &held, profile_id, &form.files, &mut read).await? else {
+            let Some(stored) = store(&mut tx, &held, profile_id, &form.files, &mut read, None).await? else {
                 continue;
             };
             let arrived = share::ingest_files(
@@ -317,11 +325,23 @@ async fn shortcut_push(rt: &Runtime, source: &Source, req: Request) -> R<(RunOut
     // the files land before the transaction that names them commits: when it does not, their hold
     // removes them (`store`); the hold commits before that transaction opens ([`hold`])
     let filed = async {
-        let mut read = read_spools(rt, profile_id, &form).await?;
+        let mut read = match read_spools(rt, profile_id, &form).await {
+            Ok(read) => read,
+            Err(Fail::Api(ref e)) if e.code == "profile_deleted" => {
+                return Err(Error::Lifecycle(ownhealth_core::sources::STALE_DELIVERY.into()).into());
+            }
+            Err(err) => return Err(err),
+        };
         for _ in 0..HOLD_TRIES {
             let held = hold(rt, source.household_id, profile_id, &read).await?;
             let mut tx = rt.pool.begin().await?;
-            let Some(stored) = store(&mut tx, &held, profile_id, &form.files, &mut read).await? else {
+            // Preserve the stale-delivery response if the profile disappeared during upload.
+            if !ownhealth_core::lock_set::lock_profile(&mut tx, profile_id, ownhealth_core::lock_set::RowMode::Share)
+                .await?
+            {
+                return Err(Error::Lifecycle(ownhealth_core::sources::STALE_DELIVERY.into()).into());
+            }
+            let Some(stored) = store(&mut tx, &held, profile_id, &form.files, &mut read, Some(source)).await? else {
                 continue;
             };
             let arrived = share::ingest_files(
@@ -363,14 +383,26 @@ async fn shortcut(State(rt): State<Runtime>, SourceCaller(source): SourceCaller,
     }
     let run_id = {
         let mut conn = rt.pool.acquire().await?;
-        begin_run(&mut conn, source.id, "push", None).await?
+        match begin_run(&mut conn, source.id, "push", None).await {
+            Ok(run_id) => run_id,
+            Err(Error::Db(sqlx::Error::Database(db))) if db.code().as_deref() == Some("23503") => {
+                return Err(Error::Lifecycle(ownhealth_core::sources::STALE_DELIVERY.into()).into());
+            }
+            Err(err) => return Err(err.into()),
+        }
     };
     let result = shortcut_push(&rt, &source, req).await;
     let mut conn = rt.pool.acquire().await?;
-    match &result {
-        Ok((o, _)) => finish_run(&mut conn, run_id, Ok(o)).await?,
-        Err(Fail::Api(e)) => finish_run(&mut conn, run_id, Err(&e.message)).await?,
-        Err(Fail::Invalid(_)) => finish_run(&mut conn, run_id, Err("invalid request")).await?,
+    let finished = match &result {
+        Ok((o, _)) => finish_run(&mut conn, run_id, Ok(o)).await,
+        Err(Fail::Api(e)) => finish_run(&mut conn, run_id, Err(&e.message)).await,
+        Err(Fail::Invalid(_)) => finish_run(&mut conn, run_id, Err("invalid request")).await,
+    };
+    match finished {
+        // A deleted inbox takes its run with it by cascade. The push keeps its stale-delivery
+        // conflict, and the missing run is no new fault to expose as a 500.
+        Err(Error::Db(sqlx::Error::RowNotFound)) => {}
+        finished => finished?,
     }
     result.map(|(_, v)| Json(v))
 }

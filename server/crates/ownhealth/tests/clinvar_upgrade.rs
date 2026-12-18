@@ -29,7 +29,7 @@ const CLINVAR: i32 = 1120;
 /// state_hash read before 1120 runs today's state code too: `provenance::FACT_TABLES` includes
 /// `cycle_entry` (1320) and `cycle_interval` (1520), so that read needs both tables.
 const SEED_NEEDS: &[i32] = &[
-    1202, 1250, 1310, 1320, 1381, 1384, 1392, 1393, 1394, 1520, 1770, 1780, 1781,
+    1202, 1250, 1310, 1320, 1381, 1384, 1392, 1393, 1394, 1520, 1770, 1780, 1781, 1802,
 ];
 
 async fn hashes(

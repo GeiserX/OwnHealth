@@ -357,3 +357,11 @@ test('the folder source form and card name the inbox folder in words, not by its
 		assert.ok(src.includes("t('fu_inbox_dir')"), `${name} does not say the folder in words`);
 	}
 });
+
+test('editing a bound Nightscout keeps its stored address exactly, even with a trailing slash', () => {
+	const stored = { base_url: 'https://ns.rivera.example/site/', allow_private: false };
+	const f = formOf({ kind: 'nightscout', label: 'Sensor', profile_id: 'p3', config: stored, poll_seconds: 300 });
+	const r = sourceBody({ ...f, label: 'New label' }, true, stored);
+	assert.ok('body' in r);
+	assert.deepEqual(r.body.config, stored);
+});
