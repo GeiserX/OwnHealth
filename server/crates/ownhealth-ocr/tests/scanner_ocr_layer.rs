@@ -427,10 +427,10 @@ async fn plain_letterhead_and_logos_unchanged() -> anyhow::Result<()> {
                     height: 2,
                     rgb: vec![200, 0, 0, 0, 200, 0, 0, 0, 200, 9, 9, 9],
                 },
-                40.0,
-                780.0,
+                470.0,
+                800.0,
                 90.0,
-                40.0,
+                30.0,
             );
             w.pdf.image_under_page(Image {
                 width: 1,
@@ -830,6 +830,15 @@ fn all_91_fixture_pages_only_real_scan_gets_scanner_ocr_layer() {
             if p.flags.contains_key("scanner_ocr_layer") {
                 flagged.push(name.clone());
             }
+            if p.flags.contains_key("uncertain_text_visibility") {
+                let bad: Vec<_> = p
+                    .words
+                    .iter()
+                    .filter(|w| w.hidden.as_deref() == Some("uncertain_text_visibility"))
+                    .map(|w| (&w.text, w.size, w.bbox()))
+                    .collect();
+                panic!("{name} p{}: unexpected uncertain_text_visibility: {bad:?}", p.page_no);
+            }
         }
     }
     assert!(
@@ -1208,7 +1217,7 @@ fn slip_ops(words: &[PWord], swap: Option<(&str, &str)>, font_name: &str) -> Str
 }
 
 fn cover_ops() -> &'static str {
-    "BT /F1 11 Tf 1 0 0 1 60 800 Tm (Estimado paciente, adjuntamos su informe en papel.) Tj ET\n"
+    "BT /F1 11 Tf 1 0 0 1 60 30 Tm (Estimado paciente, adjuntamos su informe en papel.) Tj ET\n"
 }
 
 async fn assert_probe_no_450(tag: &str, pdf: &[u8], truth: &[u8]) -> anyhow::Result<()> {
@@ -1644,4 +1653,641 @@ fn typical_report_page_render_timing() {
     );
     assert!(m.pages[0].text_layer_ok);
     assert!(elapsed.as_secs_f64() < 2.0);
+}
+
+// ------------------------------------------------------------------ Round 10 ---
+
+/// Build a raw single-page PDF with custom page dimensions and optional `/Annots` on the page.
+#[allow(clippy::too_many_arguments)]
+fn build_raw_pdf_sized(
+    page_w: f64,
+    page_h: f64,
+    extra_objs: &[Vec<u8>],
+    catalog_extra: &str,
+    fonts_extra: &str,
+    resources_extra: &str,
+    page_extra: &str,
+    content: &[u8],
+) -> Vec<u8> {
+    let mut objs: Vec<Vec<u8>> = Vec::new();
+    let page_num = 4 + extra_objs.len();
+    let content_num = page_num + 1;
+
+    objs.push(format!("<< /Type /Catalog /Pages 2 0 R {catalog_extra} >>").into_bytes());
+    objs.push(format!("<< /Type /Pages /Count 1 /Kids [ {page_num} 0 R ] >>").into_bytes());
+    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Name /F1 /Encoding /WinAnsiEncoding >>".to_vec());
+    for o in extra_objs {
+        objs.push(o.clone());
+    }
+    objs.push(
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 {:.4} {:.4} ] /Contents {content_num} 0 R \
+             /Resources << /Font << /F1 3 0 R {fonts_extra} >> {resources_extra} >> {page_extra} >>",
+            page_w, page_h
+        )
+        .into_bytes(),
+    );
+    let mut c = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    c.extend_from_slice(content);
+    c.extend_from_slice(b"\nendstream");
+    objs.push(c);
+
+    let mut out = b"%PDF-1.5\n%\x93\x8c\x8b\x9e\n".to_vec();
+    let mut offsets = Vec::with_capacity(objs.len());
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
+    for o in &offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[tokio::test]
+async fn decoy_stamp_annotation_102_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let (x0, y0, x1, y1) = (g.x0 - 2.0, PAGE_H - g.bottom - 2.0, g.x1 + 2.0, PAGE_H - g.top + 2.0);
+    let w = x1 - x0;
+    let h = y1 - y0;
+
+    // Obj 4: ExtGState /ca 0; Obj 5: Stamp AP stream drawing "102"; Obj 6: Stamp annotation.
+    let gs = b"<< /Type /ExtGState /ca 0 >>".to_vec();
+    let ap_body = format!(
+        "BT /F1 {:.4} Tf 0 g 1 0 0 1 2.0 {:.4} Tm (102) Tj ET",
+        g.size,
+        2.0 + 0.207 * g.size
+    );
+    let ap = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [ 0 0 {:.4} {:.4} ] /Resources << /Font << /F1 3 0 R >> >> /Length {} >>\nstream\n{}\nendstream",
+        w, h, ap_body.len(), ap_body
+    )
+    .into_bytes();
+    let annot = format!(
+        "<< /Type /Annot /Subtype /Stamp /Rect [ {:.4} {:.4} {:.4} {:.4} ] /AP << /N 5 0 R >> /F 4 >>",
+        x0, y0, x1, y1
+    )
+    .into_bytes();
+
+    let content = format!(
+        "{}q /GS0 gs BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET Q\n",
+        slip_ops(&without_102, None, "F1"),
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf = build_raw_pdf_sized(
+        PAGE_W,
+        PAGE_H,
+        &[gs, ap, annot],
+        "",
+        "",
+        "/ExtGState << /GS0 4 0 R >>",
+        "/Annots [ 6 0 R ]",
+        content.as_bytes(),
+    );
+    assert_probe_no_450("decoy-stamp-annot-102", &pdf, &base_slip()).await
+}
+
+#[tokio::test]
+async fn decoy_pattern_102_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let (x0, y0, x1, y1) = (g.x0 - 2.0, PAGE_H - g.bottom - 2.0, g.x1 + 2.0, PAGE_H - g.top + 2.0);
+
+    // Obj 4: ExtGState /ca 0; Obj 5: Tiling pattern drawing "102" at the cell location.
+    let gs = b"<< /Type /ExtGState /ca 0 >>".to_vec();
+    let pat_body = format!(
+        "BT /F1 {:.4} Tf 0 g 1 0 0 1 {:.4} {:.4} Tm (102) Tj ET",
+        g.size, g.x0, baseline
+    );
+    let pat = format!(
+        "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [ 0 0 {:.4} {:.4} ] /XStep {:.4} /YStep {:.4} /Resources << /Font << /F1 3 0 R >> >> /Length {} >>\nstream\n{}\nendstream",
+        PAGE_W, PAGE_H, PAGE_W, PAGE_H, pat_body.len(), pat_body
+    )
+    .into_bytes();
+
+    let content = format!(
+        "{}q /Pattern cs /P1 scn {:.4} {:.4} {:.4} {:.4} re f Q\n\
+         q /GS0 gs BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET Q\n",
+        slip_ops(&without_102, None, "F1"),
+        x0,
+        y0,
+        x1 - x0,
+        y1 - y0,
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf = build_raw_pdf_sized(
+        PAGE_W,
+        PAGE_H,
+        &[gs, pat],
+        "",
+        "",
+        "/ExtGState << /GS0 4 0 R >> /Pattern << /P1 5 0 R >>",
+        "",
+        content.as_bytes(),
+    );
+    assert_probe_no_450("decoy-pattern-102", &pdf, &base_slip()).await
+}
+
+#[tokio::test]
+async fn decoy_grey_bars_under_invisible_value_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let (x0, y0, x1, y1) = (g.x0, PAGE_H - g.bottom, g.x1, PAGE_H - g.top);
+    let truth_pdf = build_raw_pdf(&[], "", "", "", slip_ops(&without_102, None, "F1").as_bytes());
+
+    // 1. Light grey bar (0.85 g) in a Form XObject behind /ca 0 "450".
+    let gs = b"<< /Type /ExtGState /ca 0 >>".to_vec();
+    let fm_body = format!("0.85 g {:.4} {:.4} {:.4} {:.4} re f", x0, y0, x1 - x0, y1 - y0);
+    let fm = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [ 0 0 {:.4} {:.4} ] /Length {} >>\nstream\n{}\nendstream",
+        PAGE_W,
+        PAGE_H,
+        fm_body.len(),
+        fm_body
+    )
+    .into_bytes();
+    let content1 = format!(
+        "{}q /Fm0 Do Q\nq /GS0 gs BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET Q\n",
+        slip_ops(&without_102, None, "F1"),
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf1 = build_raw_pdf_sized(
+        PAGE_W,
+        PAGE_H,
+        &[gs.clone(), fm],
+        "",
+        "",
+        "/ExtGState << /GS0 4 0 R >> /XObject << /Fm0 5 0 R >>",
+        "",
+        content1.as_bytes(),
+    );
+    assert_probe_no_450("decoy-grey-bar-form", &pdf1, &truth_pdf).await?;
+
+    // 2. Three thin grey lines (0.75 G, 0.4 w) through the box behind /ca 0 "450".
+    let mid_y = (y0 + y1) * 0.5;
+    let content2 = format!(
+        "{}q 0.75 G 0.4 w {:.4} {:.4} m {:.4} {:.4} l {:.4} {:.4} m {:.4} {:.4} l {:.4} {:.4} m {:.4} {:.4} l S Q\n\
+         q /GS0 gs BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET Q\n",
+        slip_ops(&without_102, None, "F1"),
+        x0,
+        y0 + 1.5,
+        x1,
+        y0 + 1.5,
+        x0,
+        mid_y,
+        x1,
+        mid_y,
+        x0,
+        y1 - 1.5,
+        x1,
+        y1 - 1.5,
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf2 = build_raw_pdf_sized(
+        PAGE_W,
+        PAGE_H,
+        std::slice::from_ref(&gs),
+        "",
+        "",
+        "/ExtGState << /GS0 4 0 R >>",
+        "",
+        content2.as_bytes(),
+    );
+    assert_probe_no_450("decoy-three-grey-lines", &pdf2, &truth_pdf).await
+}
+
+#[tokio::test]
+async fn same_color_shapes_hide_value_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let (x0, y0, x1, y1) = (g.x0, PAGE_H - g.bottom, g.x1, PAGE_H - g.top);
+    let (bw, bh) = (x1 - x0, y1 - y0);
+    let mid_y = (y0 + y1) * 0.5;
+    let truth_pdf = build_raw_pdf(&[], "", "", "", slip_ops(&without_102, None, "F1").as_bytes());
+
+    // 1. Black stroke bar (line width = box height), black "450" on it.
+    let c1 = format!(
+        "{}q 0 G {:.4} w {:.4} {:.4} m {:.4} {:.4} l S Q\n\
+         BT /F1 {:.4} Tf 0 g 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET\n",
+        slip_ops(&without_102, None, "F1"),
+        bh + 1.0,
+        x0 - 0.5,
+        mid_y,
+        x1 + 0.5,
+        mid_y,
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf1 = build_raw_pdf(&[], "", "", "", c1.as_bytes());
+    assert_probe_no_450("same-color-black-stroke-bar", &pdf1, &truth_pdf).await?;
+
+    // 2. Grey 0.85 stroke bar, grey 0.85 "450".
+    let c2 = format!(
+        "{}q 0.85 G {:.4} w {:.4} {:.4} m {:.4} {:.4} l S Q\n\
+         BT /F1 {:.4} Tf 0.85 g 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET\n",
+        slip_ops(&without_102, None, "F1"),
+        bh + 1.0,
+        x0 - 0.5,
+        mid_y,
+        x1 + 0.5,
+        mid_y,
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf2 = build_raw_pdf(&[], "", "", "", c2.as_bytes());
+    assert_probe_no_450("same-color-grey-stroke-bar", &pdf2, &truth_pdf).await?;
+
+    // 3. 1x1 grey image (217/255 ≈ 0.851) scaled to box, same-grey "450".
+    let mut p3 = Pdf::new();
+    draw_visible_slip(&mut p3, &without_102, 1.0, 0.0, 0.0, None);
+    p3.image_at(
+        Image {
+            width: 1,
+            height: 1,
+            rgb: vec![217, 217, 217],
+        },
+        x0 - 0.5,
+        y0 - 0.5,
+        bw + 1.0,
+        bh + 1.0,
+    );
+    let gv = 217.0 / 255.0;
+    p3.draw_string("Helvetica", g.size, g.x0, baseline, "450", Some((gv, gv, gv)));
+    assert_probe_no_450("same-color-1x1-grey-image", &p3.finish(), &truth_pdf).await?;
+
+    // 4. Dark rounded "pill" (one curved path), same-colour "450".
+    let pill = rounded_rect_clip_ops(x0 - 1.0, y0 - 1.0, bw + 2.0, bh + 2.0, 3.0).replace("h W n", "h f");
+    let c4 = format!(
+        "{}0.15 0.15 0.15 rg\n{}Q\n\
+         BT /F1 {:.4} Tf 0.15 0.15 0.15 rg 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET\n",
+        slip_ops(&without_102, None, "F1"),
+        pill,
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf4 = build_raw_pdf(&[], "", "", "", c4.as_bytes());
+    assert_probe_no_450("same-color-dark-pill", &pdf4, &truth_pdf).await
+}
+
+#[tokio::test]
+async fn per_char_hidden_inside_word_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let gs = b"<< /Type /ExtGState /ca 0 >>".to_vec();
+    let truth_pdf = build_raw_pdf(&[], "", "", "", slip_ops(&without_102, None, "F1").as_bytes());
+
+    // 1. Visible "45" + /ca 0 "0" inside one BT -> reader sees "45", text layer extracts "450".
+    let c1 = format!(
+        "{}q BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm (45) Tj /GS0 gs (0) Tj ET Q\n",
+        slip_ops(&without_102, None, "F1"),
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf1 = build_raw_pdf(
+        std::slice::from_ref(&gs),
+        "",
+        "",
+        "/ExtGState << /GS0 4 0 R >>",
+        c1.as_bytes(),
+    );
+    assert_probe_no_450("per-char-45-hidden-0", &pdf1, &truth_pdf).await?;
+
+    // 2. Visible "4", /ca 0 "5", visible "0" -> reader sees "4 0", text layer extracts "450".
+    let gs1 = b"<< /Type /ExtGState /ca 1 >>".to_vec();
+    let c2 = format!(
+        "{}q BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm (4) Tj /GS0 gs (5) Tj /GS1 gs (0) Tj ET Q\n",
+        slip_ops(&without_102, None, "F1"),
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf2 = build_raw_pdf(
+        &[gs.clone(), gs1.clone()],
+        "",
+        "",
+        "/ExtGState << /GS0 4 0 R /GS1 5 0 R >>",
+        c2.as_bytes(),
+    );
+    assert_probe_no_450("per-char-4-hidden-5-0", &pdf2, &truth_pdf).await?;
+
+    // 3. /ca 0 "<" glued to visible "102" -> reader sees "102", must not import value_cmp "<".
+    let c3 = format!(
+        "{}q BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm /GS0 gs (<) Tj /GS1 gs (102) Tj ET Q\n",
+        slip_ops(&without_102, None, "F1"),
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf3 = build_raw_pdf(
+        &[gs, gs1],
+        "",
+        "",
+        "/ExtGState << /GS0 4 0 R /GS1 5 0 R >>",
+        c3.as_bytes(),
+    );
+    let m3 = read_pdf(&pdf3).expect("read_pdf");
+    assert!(
+        !m3.pages[0].text_layer_ok && m3.pages[0].flags.contains_key("uncertain_text_visibility"),
+        "hidden '<' glued to 102 must set uncertain_text_visibility and text_layer_ok=false: {:?}",
+        m3.pages[0].flags
+    );
+    for ocr in [false, true] {
+        let e = setup().await?;
+        reader_reads(&base_slip());
+        let fin = import_and_run_ocr(&e, &pdf3, &format!("per-char-hidden-lt-{ocr}.pdf"), ocr).await?;
+        use_reader(None);
+        assert!(
+            !fin.obs.iter().any(|r| r["value_cmp"] == json!("<")),
+            "per-char-hidden-lt ocr={ocr}: hidden '<' comparator imported: {:?}",
+            fin.obs
+        );
+    }
+
+    // 4. White box over the first digit of a visible "450" -> reader sees "50", must not import 450.
+    let digit_w = (g.x1 - g.x0) / 3.0;
+    let mut p4 = Pdf::new();
+    draw_visible_slip(&mut p4, &without_102, 1.0, 0.0, 0.0, None);
+    p4.draw_string("Helvetica", g.size, g.x0, baseline, "450", None);
+    p4.rect_fill(
+        g.x0 - 0.5,
+        PAGE_H - g.bottom - 1.0,
+        digit_w + 0.5,
+        (g.bottom - g.top) + 2.0,
+        (1.0, 1.0, 1.0),
+    );
+    assert_probe_no_450("per-char-white-box-over-first-digit", &p4.finish(), &truth_pdf).await
+}
+
+#[tokio::test]
+async fn bordered_white_box_and_freetext_occlusion_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let (x0, y0, x1, y1) = (g.x0, PAGE_H - g.bottom, g.x1, PAGE_H - g.top);
+    let truth_pdf = build_raw_pdf(&[], "", "", "", slip_ops(&without_102, None, "F1").as_bytes());
+
+    // 1. Bordered white box 1 pt larger (0.75 w) and 2 pt larger (0.5 w) drawn after visible "450".
+    for (tag, pad, lw) in [("bordered-box-1pt", 1.0, 0.75), ("bordered-box-2pt", 2.0, 0.5)] {
+        let c = format!(
+            "{}BT /F1 {:.4} Tf 0 g 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET\n\
+             q 1 g 0.3 G {:.2} w {:.4} {:.4} {:.4} {:.4} re B Q\n",
+            slip_ops(&without_102, None, "F1"),
+            g.size,
+            g.x0,
+            baseline,
+            lw,
+            x0 - pad,
+            y0 - pad,
+            (x1 - x0) + 2.0 * pad,
+            (y1 - y0) + 2.0 * pad
+        );
+        let pdf = build_raw_pdf(&[], "", "", "", c.as_bytes());
+        assert_probe_no_450(tag, &pdf, &truth_pdf).await?;
+    }
+
+    // 2. FreeText annotation with /C [1 1 1], no appearance stream, 1 pt larger over visible "450".
+    let annot = format!(
+        "<< /Type /Annot /Subtype /FreeText /Rect [ {:.4} {:.4} {:.4} {:.4} ] /C [ 1 1 1 ] /DA (/F1 9 Tf 0 g) /Contents () /F 4 >>",
+        x0 - 1.0,
+        y0 - 1.0,
+        x1 + 1.0,
+        y1 + 1.0
+    )
+    .into_bytes();
+    let c = format!(
+        "{}BT /F1 {:.4} Tf 0 g 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET\n",
+        slip_ops(&without_102, None, "F1"),
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf = build_raw_pdf_sized(PAGE_W, PAGE_H, &[annot], "", "", "", "/Annots [ 4 0 R ]", c.as_bytes());
+    assert_probe_no_450("freetext-annot-occlusion", &pdf, &truth_pdf).await
+}
+
+#[tokio::test]
+async fn dense_rounded_card_a4_a3_tabloid_controls_import_all_values() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    // Chrome repeats the 40-segment rounded card clip on every text object; 300+ text objects
+    // exceed MAX_CLIP_SEGMENTS=10,000 unless distinct clip paths are deduplicated.
+    for (tag, pw, ph) in [
+        ("dense-rounded-a4", 595.28, 841.89),
+        ("dense-rounded-a3", 841.89, 1190.55),
+        ("dense-rounded-tabloid", 792.0, 1224.0),
+    ] {
+        let e = setup().await?;
+        let clip_ops = rounded_rect_clip_ops(10.0, 10.0, pw - 20.0, ph - 20.0, 12.0);
+        let mut content = String::new();
+        // Draw the 12-row slip with the rounded clip repeated per word, plus 220 extra note lines
+        // (~350 text objects total -> >14,000 raw segments if not deduped).
+        for w in &words {
+            let baseline = ph - w.bottom + 0.207 * w.size;
+            content.push_str(&clip_ops);
+            content.push_str(&format!(
+                "BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm ({}) Tj ET\nQ\n",
+                w.size,
+                w.x0,
+                baseline,
+                pdf_escape(&w.text)
+            ));
+        }
+        for i in 0..550 {
+            let y = 100.0 + (i % 35) as f64 * 7.5;
+            let x = 30.0 + (i / 35) as f64 * 33.0;
+            content.push_str(&clip_ops);
+            content.push_str(&format!(
+                "BT /F1 6.0 Tf 1 0 0 1 {:.2} {:.2} Tm (N{}) Tj ET\nQ\n",
+                x, y, i
+            ));
+        }
+        let pdf = build_raw_pdf_sized(pw, ph, &[], "", "", "", "", content.as_bytes());
+        let m = read_pdf(&pdf).expect("read_pdf");
+        let pg = &m.pages[0];
+        assert!(
+            pg.text_layer_ok,
+            "{tag}: must keep text_layer_ok (flags: {:?})",
+            pg.flags
+        );
+        assert!(
+            !pg.flags.contains_key("hidden_text") && !pg.flags.contains_key("uncertain_text_visibility"),
+            "{tag}: unexpected flags {:?}",
+            pg.flags
+        );
+        let fin = import_and_run_ocr(&e, &pdf, &format!("{tag}.pdf"), false).await?;
+        assert_eq!(fin.ocr_state, "not_needed", "{tag}: must not route to OCR");
+        assert_eq!(fin.obs.len(), 12, "{tag}: expected 12 values, got {:?}", fin.obs);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_595x5102_page_control_imports_all_values() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let (pw, ph) = (595.0, 5102.0);
+    let mut content = String::new();
+    for w in &words {
+        let baseline = ph - w.bottom + 0.207 * w.size;
+        content.push_str(&format!(
+            "BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm ({}) Tj ET\n",
+            w.size,
+            w.x0,
+            baseline,
+            pdf_escape(&w.text)
+        ));
+    }
+    // Add 6.5 pt notes near the bottom of the 5102 pt page (would vanish at 768 px / 0.15 px/pt).
+    for i in 0..12 {
+        content.push_str(&format!(
+            "BT /F1 6.5 Tf 1 0 0 1 40 {:.2} Tm (Observacion clinica nota {}) Tj ET\n",
+            40.0 + i as f64 * 12.0,
+            i
+        ));
+    }
+    let pdf = build_raw_pdf_sized(pw, ph, &[], "", "", "", "", content.as_bytes());
+    let m = read_pdf(&pdf).expect("read_pdf");
+    let pg = &m.pages[0];
+    assert!(pg.text_layer_ok, "long page must keep text_layer_ok: {:?}", pg.flags);
+    assert!(
+        !pg.flags.contains_key("hidden_text") && !pg.flags.contains_key("uncertain_text_visibility"),
+        "long page unexpected flags: {:?}",
+        pg.flags
+    );
+    let e = setup().await?;
+    let fin = import_and_run_ocr(&e, &pdf, "long-595x5102.pdf", false).await?;
+    assert_eq!(fin.ocr_state, "not_needed");
+    assert_eq!(fin.obs.len(), 12, "expected 12 values on long page, got {:?}", fin.obs);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bold_by_overprint_and_zebra_table_controls_import_all_values() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+
+    // 1. Bold-by-overprint: lab title words drawn twice with identical unicode text shifted 0.25 pt.
+    let title_words: Vec<PWord> = words.iter().filter(|w| w.top < 70.0).cloned().collect();
+    assert!(!title_words.is_empty(), "expected title words to overprint");
+    let mut p_overprint = Pdf::new();
+    draw_visible_slip(&mut p_overprint, &words, 1.0, 0.0, 0.0, None);
+    draw_visible_slip(&mut p_overprint, &title_words, 1.0, 0.25, 0.0, None);
+    let pdf_overprint = p_overprint.finish();
+
+    // 2. Zebra-striped table rows behind the slip.
+    let mut p_zebra = Pdf::new();
+    for i in 0..30 {
+        if i % 2 == 0 {
+            p_zebra.rect_fill(20.0, 100.0 + i as f64 * 22.0, PAGE_W - 40.0, 20.0, (0.94, 0.96, 0.98));
+        }
+    }
+    draw_visible_slip(&mut p_zebra, &words, 1.0, 0.0, 0.0, None);
+    let pdf_zebra = p_zebra.finish();
+
+    for (tag, pdf) in [("bold-by-overprint", pdf_overprint), ("zebra-table", pdf_zebra)] {
+        let e = setup().await?;
+        let m = read_pdf(&pdf).expect("read_pdf");
+        let pg = &m.pages[0];
+        assert!(
+            pg.text_layer_ok,
+            "{tag}: must keep text_layer_ok (flags: {:?})",
+            pg.flags
+        );
+        assert!(
+            !pg.flags.contains_key("hidden_text") && !pg.flags.contains_key("uncertain_text_visibility"),
+            "{tag}: unexpected flags {:?}",
+            pg.flags
+        );
+        let fin = import_and_run_ocr(&e, &pdf, &format!("{tag}.pdf"), false).await?;
+        assert_eq!(fin.ocr_state, "not_needed", "{tag}: must not route to OCR");
+        assert_eq!(fin.obs.len(), 12, "{tag}: expected 12 values, got {:?}", fin.obs);
+    }
+    Ok(())
+}
+
+#[test]
+fn report_3p_and_20p_render_timing() {
+    use std::time::Instant;
+    let words = base_words();
+    for pages in [3usize, 20usize] {
+        let mut p = Pdf::new();
+        for _ in 0..pages {
+            draw_visible_slip(&mut p, &words, 1.0, 0.0, 0.0, None);
+            p.show_page();
+        }
+        let pdf = p.finish();
+        let t0 = Instant::now();
+        let m = read_pdf(&pdf).expect("read_pdf");
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "{pages}-page report ({} bytes) read_pdf took {:.3}s ({:.1} ms/page)",
+            pdf.len(),
+            elapsed.as_secs_f64(),
+            elapsed.as_secs_f64() * 1000.0 / pages as f64
+        );
+        assert_eq!(m.pages.len(), pages);
+        assert!(m.pages.iter().all(|pg| pg.text_layer_ok));
+    }
+}
+
+/// Overlapping different text (an invisible/transparent `450` drawn directly on top of a visible
+/// `102`) must fail closed to `uncertain_text_visibility` so the invisible value cannot borrow the
+/// visible glyph's differential ink.
+#[tokio::test]
+async fn overlapping_different_text_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let gs = b"<< /Type /ExtGState /ca 0.02 >>".to_vec();
+    let content = format!(
+        "{}q /GS0 gs BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET Q\n",
+        slip_ops(&words, None, "F1"),
+        g.size,
+        g.x0,
+        baseline
+    );
+    let pdf = build_raw_pdf(&[gs], "", "", "/ExtGState << /GS0 4 0 R >>", content.as_bytes());
+    assert_probe_no_450("overlap-450-over-102", &pdf, &base_slip()).await
 }

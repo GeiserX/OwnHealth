@@ -10,6 +10,7 @@
 //! descents pdfminer used. Pure functions over PDF bytes; nothing here touches the database.
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 
 use ownhealth_core::Result;
@@ -370,14 +371,22 @@ struct PChar {
     top: f64,
     x1: f64,
     bottom: f64,
+    /// PDFium's exact rendered glyph box `[left, bottom, right, top]` in unrotated PDF user space
+    /// (without AFM shift), used for differential ink and overlap checks.
+    render_box: [f64; 4],
+    obj_key: Option<TextObjKey>,
     font: String,
     size: f64,
     color: [u8; 3],
+    fill_alpha: u8,
+    stroke_alpha: u8,
+    render_mode: u8,
+    has_transparency: bool,
     /// Drawn in text render mode 3 or 7: PDFium returns the character, the page never shows it.
     invisible: bool,
     /// Center lies outside the proven intersection of its text object's axis-aligned clip rects.
     clipped: bool,
-    /// Clip or text-clip state could not be proven visible (fail-closed -> `uncertain_text_visibility`).
+    /// Clip, text-clip, paint, or overlap state could not be proven visible (fail-closed).
     uncertain: bool,
 }
 
@@ -396,6 +405,20 @@ fn char_text(ch: &PdfPageTextChar<'_>) -> Option<String> {
         return Some(format!("(cid:{code})"));
     }
     Some(c.to_string())
+}
+
+fn render_mode_code(m: PdfPageTextRenderMode) -> u8 {
+    match m {
+        PdfPageTextRenderMode::Unknown => 0,
+        PdfPageTextRenderMode::FilledUnstroked => 1,
+        PdfPageTextRenderMode::StrokedUnfilled => 2,
+        PdfPageTextRenderMode::FilledThenStroked => 3,
+        PdfPageTextRenderMode::Invisible => 4,
+        PdfPageTextRenderMode::FilledUnstrokedClipping => 5,
+        PdfPageTextRenderMode::StrokedUnfilledClipping => 6,
+        PdfPageTextRenderMode::FilledThenStrokedClipping => 7,
+        PdfPageTextRenderMode::InvisibleClipping => 8,
+    }
 }
 
 fn page_chars(page: &PdfPage<'_>, height: f64, clips: &PageClipMap) -> Result<Vec<PChar>> {
@@ -417,15 +440,24 @@ fn page_chars(page: &PdfPage<'_>, height: f64, clips: &PageClipMap) -> Result<Ve
             continue;
         };
         let (ox, oy) = (ox.value as f64, oy.value as f64);
+        let render_box = [
+            loose.left().value as f64,
+            loose.bottom().value as f64,
+            loose.right().value as f64,
+            loose.top().value as f64,
+        ];
         let obj = ch.text_object().ok();
+        let rm = obj.as_ref().map_or(PdfPageTextRenderMode::Unknown, |o| o.render_mode());
         // Mode 3 paints nothing. Mode 7 only adds the glyphs to the clip path; any render mode
         // 4–7 on the page also sets `clips.page_uncertain` during the page object walk.
-        let invisible = obj.as_ref().is_some_and(|o| {
-            matches!(
-                o.render_mode(),
-                PdfPageTextRenderMode::Invisible | PdfPageTextRenderMode::InvisibleClipping
-            )
-        });
+        let invisible = matches!(
+            rm,
+            PdfPageTextRenderMode::Invisible | PdfPageTextRenderMode::InvisibleClipping
+        );
+        let fill_color = ch.fill_color().ok();
+        let fill_alpha = fill_color.map_or(255, |c| c.alpha());
+        let stroke_alpha = ch.stroke_color().ok().map_or(255, |c| c.alpha());
+        let has_transparency = obj.as_ref().is_some_and(|o| o.has_transparency());
         let embedded = obj.as_ref().and_then(|o| o.font().is_embedded().ok()).unwrap_or(true);
         let descent = match base14_descent(&font).filter(|_| !embedded) {
             Some(d) => d * size / 1000.0,
@@ -458,13 +490,11 @@ fn page_chars(page: &PdfPage<'_>, height: f64, clips: &PageClipMap) -> Result<Ve
         // Fail-closed clip check: characters count as visible only when their whole box (with
         // `CLIP_TOL` tolerance) lies inside their text object's effective clip (including ancestor
         // Form XObject clips). Centre outside stays `clipped`; anything in between is uncertain.
-        let (clipped, uncertain) = if clips.page_uncertain {
+        let obj_key = obj.as_ref().and_then(TextObjKey::from_text);
+        let (clipped, mut uncertain) = if clips.page_uncertain {
             (false, true)
         } else {
-            let state = obj
-                .as_ref()
-                .and_then(TextObjKey::from_text)
-                .and_then(|k| clips.text_clips.get(&k));
+            let state = obj_key.and_then(|k| clips.text_clips.get(&k));
             match state {
                 Some(ClipState::None) => (false, false),
                 Some(ClipState::Shapes(shapes)) => {
@@ -485,19 +515,94 @@ fn page_chars(page: &PdfPage<'_>, height: f64, clips: &PageClipMap) -> Result<Ve
                 Some(ClipState::Uncertain) | None => (false, true),
             }
         };
+        // Cheap per-character paint early out: zero alpha on the active paint channel(s).
+        if !invisible && !clipped {
+            let zero_paint = match rm {
+                PdfPageTextRenderMode::FilledUnstroked => fill_alpha == 0,
+                PdfPageTextRenderMode::StrokedUnfilled => stroke_alpha == 0,
+                PdfPageTextRenderMode::FilledThenStroked => fill_alpha == 0 && stroke_alpha == 0,
+                _ => false,
+            };
+            if zero_paint {
+                uncertain = true;
+            }
+        }
         out.push(PChar {
             text: t,
             x0,
             top: bottom - size,
             x1: x0 + advance,
             bottom,
+            render_box,
+            obj_key,
             font,
             size,
-            color: ch.fill_color().map(rgb).unwrap_or([0, 0, 0]),
+            color: fill_color.map(rgb).unwrap_or([0, 0, 0]),
+            fill_alpha,
+            stroke_alpha,
+            render_mode: render_mode_code(rm),
+            has_transparency,
             invisible,
             clipped,
             uncertain,
         });
+    }
+    // Overlapping text check (character level for digits, value symbols, and transparent glyphs):
+    // when two characters with different unicode text overlap by more than `OVERLAP_FRAC` (30%) of
+    // the smaller box (or 70% within the same text object, allowing normal accent/kerning overhang
+    // such as `ía`/`íe`), mark both uncertain so an invisible glyph cannot borrow ink from a
+    // visible glyph underneath it. Identical-text overlap (bold-by-overprint) is allowed.
+    let is_sensitive_overlap_char = |c: &PChar| {
+        c.has_transparency
+            || c.fill_alpha < 255
+            || c.stroke_alpha < 255
+            || c.text
+                .chars()
+                .any(|ch| ch.is_ascii_digit() || matches!(ch, '<' | '>' | '≤' | '≥' | '-' | '+' | '.' | ','))
+    };
+    let mut active: Vec<usize> = (0..out.len())
+        .filter(|&i| {
+            let c = &out[i];
+            !c.invisible
+                && !c.clipped
+                && !c.text.trim().is_empty()
+                && c.render_box[2] > c.render_box[0]
+                && c.render_box[3] > c.render_box[1]
+        })
+        .collect();
+    active.sort_by(|&a, &b| out[a].render_box[0].total_cmp(&out[b].render_box[0]));
+    for idx_i in 0..active.len() {
+        let a = active[idx_i];
+        let ba = out[a].render_box;
+        let area_a = (ba[2] - ba[0]) * (ba[3] - ba[1]);
+        let sens_a = is_sensitive_overlap_char(&out[a]);
+        for &b in &active[idx_i + 1..] {
+            let bb = out[b].render_box;
+            if bb[0] >= ba[2] {
+                break;
+            }
+            if out[a].text == out[b].text {
+                continue;
+            }
+            if !sens_a && !is_sensitive_overlap_char(&out[b]) {
+                continue;
+            }
+            let ix = ba[2].min(bb[2]) - ba[0].max(bb[0]);
+            let iy = ba[3].min(bb[3]) - ba[1].max(bb[1]);
+            if ix > 0.0 && iy > 0.0 {
+                let area_b = (bb[2] - bb[0]) * (bb[3] - bb[1]);
+                let min_area = area_a.min(area_b);
+                let limit = if out[a].obj_key != out[b].obj_key {
+                    OVERLAP_FRAC
+                } else {
+                    0.70
+                };
+                if min_area > 0.0 && (ix * iy) / min_area > limit {
+                    out[a].uncertain = true;
+                    out[b].uncertain = true;
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -546,16 +651,20 @@ fn cluster_lines(chars: Vec<PChar>) -> Vec<Vec<PChar>> {
 }
 
 fn same_attrs(a: &PChar, b: &PChar) -> bool {
-    // `invisible`, `clipped`, and `uncertain` too, so a word is never part seen and part unseen
+    // Include paint and visibility attributes so an unseen character never merges into a seen word.
     a.font == b.font
         && a.size == b.size
         && a.color == b.color
+        && a.fill_alpha == b.fill_alpha
+        && a.stroke_alpha == b.stroke_alpha
+        && a.render_mode == b.render_mode
+        && a.has_transparency == b.has_transparency
         && a.invisible == b.invisible
         && a.clipped == b.clipped
         && a.uncertain == b.uncertain
 }
 
-fn merge(chars: &[PChar]) -> Option<PWord> {
+fn merge(chars: &[PChar]) -> Option<(PWord, Vec<PChar>)> {
     let first = chars.first()?;
     let text: String = chars.iter().map(|c| c.text.as_str()).collect();
     let fold = |f: fn(f64, f64) -> f64, g: fn(&PChar) -> f64, init: f64| chars.iter().map(g).fold(init, f);
@@ -583,11 +692,12 @@ fn merge(chars: &[PChar]) -> Option<PWord> {
     } else {
         None
     };
-    Some(w)
+    Some((w, chars.to_vec()))
 }
 
-/// pdfplumber's word extraction over one page's characters (content order).
-fn chars_to_words(chars: Vec<PChar>) -> Vec<PWord> {
+/// pdfplumber's word extraction over one page's characters (content order), keeping each word's
+/// constituent characters for per-character differential ink verification.
+fn chars_to_words(chars: Vec<PChar>) -> Vec<(PWord, Vec<PChar>)> {
     let mut groups: Vec<Vec<PChar>> = Vec::new();
     for c in chars {
         match groups.last_mut() {
@@ -622,16 +732,26 @@ fn chars_to_words(chars: Vec<PChar>) -> Vec<PWord> {
 
 const MAX_FORM_DEPTH: usize = 8;
 const MAX_CLIP_SEGMENTS: usize = 10_000;
+const MAX_TOTAL_CLIP_READS: usize = 500_000;
 const RECT_EPS: f64 = 1e-4;
 const CLIP_TOL: f64 = 0.5;
 const BEZIER_STEPS: usize = 8;
 const INK_RENDER_LONG_SIDE: i32 = 768;
-/// Per-pixel RGB contrast against the word's local background required to count as ink
-/// (~21/255 in any channel): rejects `/ca 0.02` (~0.02) and 0.02 pt clip bands (~0.018) while
-/// passing light gray `#999` (~0.40 peak) and thin 7 pt fonts.
-const INK_CONTRAST_DELTA: f64 = 0.08;
-/// Minimum fraction of pixels in a word's box that must show ink.
-const MIN_INK_SHARE: f64 = 0.02;
+const DIFF_TARGET_PX_PER_PT: f64 = 2.0;
+const MAX_DIFF_TILE_PIXELS: usize = 4_000_000;
+const MAX_DIFF_PAGE_PIXELS: usize = 25_000_000;
+const MIN_DIFF_PX_PER_PT: f64 = 0.5;
+/// Per-pixel max-channel RGB difference between the as-is render and the text-hidden render
+/// required to count as text ink (~21/255): rejects `/ca 0.02` (~0.020), `/ca 0.05` (~0.050),
+/// and 0.02 pt clip bands (~0.018), while passing `#999` light gray (~0.40 peak) and 6-7 pt thin
+/// fonts.
+const DIFF_INK_DELTA: f64 = 0.08;
+/// Minimum differential ink share inside an alphanumeric character's rendered box.
+const MIN_CHAR_INK_SHARE: f64 = 0.015;
+/// Minimum differential ink share inside a value-line symbol (`<`, `>`, `≤`, `≥`, `-`, `+`, `.`, `,`).
+const MIN_SYM_INK_SHARE: f64 = 0.005;
+/// Box intersection fraction above which two overlapping different-text characters fail closed.
+const OVERLAP_FRAC: f64 = 0.30;
 
 /// 2D affine transform `(a, b, c, d, e, f)` in PDF's row-vector convention `[x y 1] * M`.
 #[derive(Clone, Copy)]
@@ -1027,13 +1147,44 @@ fn path_as_curved_polygon(path: &PdfClipPathSegments<'_>, n: usize) -> Option<Cl
     })
 }
 
+struct ClipBudget {
+    distinct_segs: usize,
+    total_reads: usize,
+    seen_paths: HashMap<u64, ClipShape>,
+}
+
+fn hash_path_segments(path: &PdfClipPathSegments<'_>, n: usize) -> Option<u64> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    n.hash(&mut h);
+    for i in 0..n {
+        let seg = path.get(i as PdfPathSegmentIndex).ok()?;
+        let st = match seg.segment_type() {
+            PdfPathSegmentType::Unknown => 0u8,
+            PdfPathSegmentType::LineTo => 1,
+            PdfPathSegmentType::BezierTo => 2,
+            PdfPathSegmentType::MoveTo => 3,
+        };
+        st.hash(&mut h);
+        seg.is_close().hash(&mut h);
+        let (px, py) = seg.point();
+        let (x, y) = (px.value, py.value);
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        (if x == 0.0 { 0.0f32.to_bits() } else { x.to_bits() }).hash(&mut h);
+        (if y == 0.0 { 0.0f32.to_bits() } else { y.to_bits() }).hash(&mut h);
+    }
+    Some(h.finish())
+}
+
 /// Read an object's clip path once, enforcing either a single axis-aligned positive-area rectangle
-/// or a single closed curved subpath per path, plus the per-page segment budget
-/// (`MAX_CLIP_SEGMENTS`). PDFium returns a non-null `PdfClipPath` with `len() == 0` for unclipped
-/// objects (and for text-only clips, which `collect_page_clips` catches directly via render modes
-/// 4–7). Any unreadable path, multi-subpath shape, straight non-rectangle, or over-budget clip
-/// fails closed to `ClipState::Uncertain`.
-fn read_object_clip(obj: &PdfPageObject<'_>, seg_count: &mut usize, page_uncertain: &mut bool) -> ClipState {
+/// or a single closed curved subpath per path, plus the per-page distinct-segment budget
+/// (`MAX_CLIP_SEGMENTS`, deduplicated so repeated card clips on dense pages count once). PDFium
+/// returns a non-null `PdfClipPath` with `len() == 0` for unclipped objects (and for text-only
+/// clips, which `collect_page_clips` catches directly via render modes 4–7). Any unreadable path,
+/// multi-subpath shape, straight non-rectangle, or over-budget clip fails closed to
+/// `ClipState::Uncertain`.
+fn read_object_clip(obj: &PdfPageObject<'_>, budget: &mut ClipBudget, page_uncertain: &mut bool) -> ClipState {
     let Some(clip) = obj.get_clip_path() else {
         return ClipState::None;
     };
@@ -1047,16 +1198,34 @@ fn read_object_clip(obj: &PdfPageObject<'_>, seg_count: &mut usize, page_uncerta
             return ClipState::Uncertain;
         };
         let n = path.len() as usize;
-        *seg_count = seg_count.saturating_add(n);
-        if *seg_count > MAX_CLIP_SEGMENTS {
+        if n > MAX_CLIP_SEGMENTS {
             *page_uncertain = true;
             return ClipState::Uncertain;
         }
-        let shape = path_as_axis_aligned_rect(&path, n)
-            .map(ClipShape::Rect)
-            .or_else(|| path_as_curved_polygon(&path, n));
-        let Some(shape) = shape else {
+        budget.total_reads = budget.total_reads.saturating_add(n);
+        if budget.total_reads > MAX_TOTAL_CLIP_READS {
+            *page_uncertain = true;
             return ClipState::Uncertain;
+        }
+        let Some(sig) = hash_path_segments(&path, n) else {
+            return ClipState::Uncertain;
+        };
+        let shape = if let Some(cached) = budget.seen_paths.get(&sig) {
+            cached.clone()
+        } else {
+            budget.distinct_segs = budget.distinct_segs.saturating_add(n);
+            if budget.distinct_segs > MAX_CLIP_SEGMENTS {
+                *page_uncertain = true;
+                return ClipState::Uncertain;
+            }
+            let parsed = path_as_axis_aligned_rect(&path, n)
+                .map(ClipShape::Rect)
+                .or_else(|| path_as_curved_polygon(&path, n));
+            let Some(parsed) = parsed else {
+                return ClipState::Uncertain;
+            };
+            budget.seen_paths.insert(sig, parsed.clone());
+            parsed
         };
         out = out.intersect(ClipState::Shapes(vec![shape]));
     }
@@ -1071,9 +1240,13 @@ fn page_clip_map(page: &PdfPage<'_>) -> PageClipMap {
         page_uncertain: false,
         text_clips: HashMap::new(),
     };
-    let mut seg_count = 0usize;
+    let mut budget = ClipBudget {
+        distinct_segs: 0,
+        total_reads: 0,
+        seen_paths: HashMap::new(),
+    };
     for obj in page.objects().iter() {
-        collect_page_clips(&obj, &ClipState::None, &mut seg_count, &mut map, 0);
+        collect_page_clips(&obj, &ClipState::None, &mut budget, &mut map, 0);
         if map.page_uncertain {
             break;
         }
@@ -1084,7 +1257,7 @@ fn page_clip_map(page: &PdfPage<'_>) -> PageClipMap {
 fn collect_page_clips(
     obj: &PdfPageObject<'_>,
     ancestor_clip: &ClipState,
-    seg_count: &mut usize,
+    budget: &mut ClipBudget,
     map: &mut PageClipMap,
     depth: usize,
 ) {
@@ -1103,7 +1276,7 @@ fn collect_page_clips(
             map.page_uncertain = true;
             return;
         }
-        let own = read_object_clip(obj, seg_count, &mut map.page_uncertain);
+        let own = read_object_clip(obj, budget, &mut map.page_uncertain);
         if map.page_uncertain {
             return;
         }
@@ -1129,14 +1302,14 @@ fn collect_page_clips(
             }
             return;
         }
-        let form_clip = read_object_clip(obj, seg_count, &mut map.page_uncertain);
+        let form_clip = read_object_clip(obj, budget, &mut map.page_uncertain);
         if map.page_uncertain {
             return;
         }
         let child_clip = ancestor_clip.clone().intersect(form_clip);
         for idx in 0..form.len() {
             match form.get(idx) {
-                Ok(child) => collect_page_clips(&child, &child_clip, seg_count, map, depth + 1),
+                Ok(child) => collect_page_clips(&child, &child_clip, budget, map, depth + 1),
                 Err(_) => {
                     map.page_uncertain = true;
                     return;
@@ -1368,26 +1541,27 @@ fn raster_evidence(
     RasterEvidence::LightBackground { ink: ink >= 2 }
 }
 
-/// Map a word's unrotated PDF user-space box into rendered bitmap pixel bounds `(left, top, right,
-/// bottom)`, accounting for the page's CropBox/MediaBox and `/Rotate`.
-fn word_pixel_box(
-    word: &PWord,
-    height: f64,
+type PixelBox = (usize, usize, usize, usize);
+
+/// Map an unrotated PDF user-space box `[ux0, uy0, ux1, uy1]` into rendered bitmap pixel bounds
+/// `(left, top, right, bottom)`, accounting for the page's CropBox/MediaBox and `/Rotate`.
+fn user_box_to_pixel_box(
+    ubox: [f64; 4],
     clip: Option<UserRect>,
     rotation: PdfPageRenderRotation,
     bmp_w: usize,
     bmp_h: usize,
-) -> Option<(usize, usize, usize, usize)> {
+) -> Option<PixelBox> {
     let c = clip?;
     if bmp_w == 0 || bmp_h == 0 || c.x1 <= c.x0 || c.y1 <= c.y0 {
         return None;
     }
+    let [ux0, uy0, ux1, uy1] = ubox;
+    if !ux0.is_finite() || !uy0.is_finite() || !ux1.is_finite() || !uy1.is_finite() {
+        return None;
+    }
     let cw = c.x1 - c.x0;
     let ch = c.y1 - c.y0;
-    let ux0 = word.x0;
-    let ux1 = word.x1;
-    let uy0 = height - word.bottom;
-    let uy1 = height - word.top;
     let nx0 = (ux0 - c.x0) / cw;
     let nx1 = (ux1 - c.x0) / cw;
     let ny0 = (c.y1 - uy1) / ch;
@@ -1421,61 +1595,155 @@ fn word_pixel_box(
     Some((left, top, right, bottom))
 }
 
-/// Verify that a rendered word box contains real ink contrasting with its local background.
-/// Local background is the per-channel median of the 1–2 px perimeter ring around the box so
-/// coloured cells and nearby 1 px table borders are handled cleanly.
-fn word_has_ink(pixels: &[[u8; 4]], bmp_w: usize, bmp_h: usize, box_px: (usize, usize, usize, usize)) -> bool {
-    let (left, top, right, bottom) = box_px;
-    if left > right || top > bottom || right >= bmp_w || bottom >= bmp_h {
-        return false;
+/// Recursively toggle `is_active` on every text object on the page (including inside Form XObjects
+/// up to `MAX_FORM_DEPTH`). Returns `false` if any text object cannot be toggled so the caller
+/// fails closed.
+fn set_text_objects_active(page: &PdfPage<'_>, active: bool) -> bool {
+    for mut obj in page.objects().iter() {
+        if !set_obj_text_active(&mut obj, active, 0) {
+            return false;
+        }
     }
-    let mut rs = Vec::new();
-    let mut gs = Vec::new();
-    let mut bs = Vec::new();
-    let pad_l = left.saturating_sub(2);
-    let pad_r = (right + 2).min(bmp_w - 1);
-    let pad_t = top.saturating_sub(2);
-    let pad_b = (bottom + 2).min(bmp_h - 1);
-    for row in pad_t..=pad_b {
-        for col in pad_l..=pad_r {
-            if row >= top && row <= bottom && col >= left && col <= right {
+    true
+}
+
+fn set_obj_text_active(obj: &mut PdfPageObject<'_>, active: bool, depth: usize) -> bool {
+    if obj.as_text_object().is_some() {
+        let res = if active { obj.set_active() } else { obj.set_inactive() };
+        return res.is_ok();
+    }
+    if depth < MAX_FORM_DEPTH
+        && let Some(form) = obj.as_x_object_form_object()
+    {
+        for idx in 0..form.len() {
+            let Ok(mut child) = form.get(idx) else {
+                return false;
+            };
+            if !set_obj_text_active(&mut child, active, depth + 1) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn render_strip(
+    page: &PdfPage<'_>,
+    full_w: usize,
+    full_h: usize,
+    tile_y: usize,
+    tile_h: usize,
+    single_tile: bool,
+) -> Option<Vec<u8>> {
+    if single_tile {
+        let cfg = PdfRenderConfig::new().set_fixed_size(full_w as i32, full_h as i32);
+        return page.render_with_config(&cfg).ok().map(|b| b.as_rgba_bytes());
+    }
+    let mut bmp = PdfBitmap::empty(full_w as i32, tile_h as i32, PdfBitmapFormat::BGRA).ok()?;
+    let cfg = PdfRenderConfig::new()
+        .set_fixed_size(full_w as i32, full_h as i32)
+        .set_origin(0, -(tile_y as i32));
+    page.render_into_bitmap_with_config(&mut bmp, &cfg).ok()?;
+    Some(bmp.as_rgba_bytes())
+}
+
+/// Differential per-character ink verification: renders the page twice at ~2 px/pt (tiled into
+/// horizontal strips for long pages), once as is and once with every text object deactivated.
+/// A pixel counts as text ink only when it differs between the two renders by at least
+/// `DIFF_INK_DELTA`, so decoy annotations/patterns, background shapes, borders, and occluders
+/// cancel out. Returns `Some(failed_word_indices)` or `None` if rendering/toggling failed.
+fn diff_render_check(
+    page: &PdfPage<'_>,
+    clip: Option<UserRect>,
+    checked: &[(usize, [f64; 4], bool)],
+) -> Option<BTreeSet<usize>> {
+    if checked.is_empty() {
+        return Some(BTreeSet::new());
+    }
+    let pw = (page.width().value as f64).max(1.0);
+    let ph = (page.height().value as f64).max(1.0);
+    let mut scale = DIFF_TARGET_PX_PER_PT;
+    let raw_pixels = (pw * scale) * (ph * scale);
+    if raw_pixels > MAX_DIFF_PAGE_PIXELS as f64 {
+        scale *= (MAX_DIFF_PAGE_PIXELS as f64 / raw_pixels).sqrt();
+    }
+    if scale < MIN_DIFF_PX_PER_PT {
+        return None;
+    }
+    let full_w = (pw * scale).round().max(1.0) as usize;
+    let full_h = (ph * scale).round().max(1.0) as usize;
+    let rot = page.rotation().unwrap_or(PdfPageRenderRotation::None);
+
+    let mut failed_words = BTreeSet::new();
+    let mut boxes: Vec<(usize, PixelBox, bool)> = Vec::with_capacity(checked.len());
+    for &(w_idx, ubox, is_alnum) in checked {
+        match user_box_to_pixel_box(ubox, clip, rot, full_w, full_h) {
+            Some(b) => boxes.push((w_idx, b, is_alnum)),
+            None => {
+                failed_words.insert(w_idx);
+            }
+        }
+    }
+    if boxes.is_empty() {
+        return Some(failed_words);
+    }
+
+    let strip_h = (MAX_DIFF_TILE_PIXELS / full_w.max(1)).clamp(128, full_h);
+    let single_tile = strip_h >= full_h;
+    let mut char_ink = vec![(0usize, 0usize); boxes.len()];
+
+    let mut tile_y = 0usize;
+    while tile_y < full_h {
+        let tile_h = (full_h - tile_y).min(strip_h);
+        let tile_end = tile_y + tile_h;
+        let with_rgba = render_strip(page, full_w, full_h, tile_y, tile_h, single_tile)?;
+        if !set_text_objects_active(page, false) {
+            return None;
+        }
+        let without_rgba = render_strip(page, full_w, full_h, tile_y, tile_h, single_tile)?;
+        let next_y = tile_end;
+        if next_y < full_h && !set_text_objects_active(page, true) {
+            return None;
+        }
+        let with_px = with_rgba.as_chunks::<4>().0;
+        let without_px = without_rgba.as_chunks::<4>().0;
+        for (ci, &(_, (left, top, right, bottom), _)) in boxes.iter().enumerate() {
+            if bottom < tile_y || top >= tile_end {
                 continue;
             }
-            let p = pixels[row * bmp_w + col];
-            rs.push(p[0]);
-            gs.push(p[1]);
-            bs.push(p[2]);
-        }
-    }
-    if rs.is_empty() {
-        for row in top..=bottom {
-            for col in left..=right {
-                let p = pixels[row * bmp_w + col];
-                rs.push(p[0]);
-                gs.push(p[1]);
-                bs.push(p[2]);
+            let r0 = top.max(tile_y) - tile_y;
+            let r1 = bottom.min(tile_end - 1) - tile_y;
+            let mut ink = 0usize;
+            for row in r0..=r1 {
+                let row_off = row * full_w;
+                for col in left..=right {
+                    let a = with_px[row_off + col];
+                    let b = without_px[row_off + col];
+                    let diff = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2])) as f64 / 255.0;
+                    if diff >= DIFF_INK_DELTA {
+                        ink += 1;
+                    }
+                }
             }
+            char_ink[ci].0 += ink;
+            char_ink[ci].1 += (r1 - r0 + 1) * (right - left + 1);
         }
+        tile_y = next_y;
     }
-    rs.sort_unstable();
-    gs.sort_unstable();
-    bs.sort_unstable();
-    let mid = rs.len() / 2;
-    let bg = [rs[mid], gs[mid], bs[mid]];
 
-    let mut ink = 0usize;
-    for row in top..=bottom {
-        for col in left..=right {
-            let p = pixels[row * bmp_w + col];
-            let diff = p[0].abs_diff(bg[0]).max(p[1].abs_diff(bg[1])).max(p[2].abs_diff(bg[2])) as f64 / 255.0;
-            if diff >= INK_CONTRAST_DELTA {
-                ink += 1;
-            }
+    for (ci, &(w_idx, _, is_alnum)) in boxes.iter().enumerate() {
+        let (ink, area) = char_ink[ci];
+        let min_px = if area >= 9 { 2 } else { 1 };
+        let min_share = if is_alnum {
+            MIN_CHAR_INK_SHARE
+        } else {
+            MIN_SYM_INK_SHARE
+        };
+        if area == 0 || ink < min_px || (ink as f64 / area as f64) < min_share {
+            failed_words.insert(w_idx);
         }
     }
-    let area = (right - left + 1) * (bottom - top + 1);
-    let min_px = if area >= 9 { 2 } else { 1 };
-    ink >= min_px && (ink as f64 / area as f64) >= MIN_INK_SHARE
+    Some(failed_words)
 }
 
 pub(crate) const UNCERTAIN_VISIBILITY: &str = "uncertain_text_visibility";
@@ -1552,14 +1820,45 @@ fn read_pdf_pages_with(
         let suspicious_background = rects
             .iter()
             .any(|r| r.luma < 0.2 && (r.x1 - r.x0) * (r.bottom - r.top) > 0.75 * width * height);
-        let mut rendered = if suspicious_background && requested.is_none() {
-            render(&page)
-        } else {
-            None
-        };
+        let rendered = if suspicious_background { render(&page) } else { None };
         let clip = page_clip_rect(&page, width, height);
         let clips = page_clip_map(&page);
-        let mut words = chars_to_words(page_chars(&page, height, &clips)?);
+        let (mut words, word_chars): (Vec<PWord>, Vec<Vec<PChar>>) =
+            chars_to_words(page_chars(&page, height, &clips)?).into_iter().unzip();
+        // Word-level overlap check for non-numeric words with different text (catches an invisible
+        // alphabetic word stacked over a visible one without flagging touching column edges).
+        let mut vis_words: Vec<usize> = (0..words.len())
+            .filter(|&i| words[i].hidden.is_none() && words[i].text.chars().any(char::is_alphanumeric))
+            .collect();
+        vis_words.sort_by(|&a, &b| words[a].x0.total_cmp(&words[b].x0));
+        let mut word_overlap_uncertain = Vec::new();
+        for idx_i in 0..vis_words.len() {
+            let a = vis_words[idx_i];
+            let wa = &words[a];
+            let area_a = (wa.x1 - wa.x0) * (wa.bottom - wa.top);
+            for &b in &vis_words[idx_i + 1..] {
+                let wb = &words[b];
+                if wb.x0 >= wa.x1 {
+                    break;
+                }
+                if wa.text == wb.text {
+                    continue;
+                }
+                let ix = wa.x1.min(wb.x1) - wa.x0.max(wb.x0);
+                let iy = wa.bottom.min(wb.bottom) - wa.top.max(wb.top);
+                if ix > 0.0 && iy > 0.0 {
+                    let area_b = (wb.x1 - wb.x0) * (wb.bottom - wb.top);
+                    let min_area = area_a.min(area_b);
+                    if min_area > 0.0 && (ix * iy) / min_area > OVERLAP_FRAC {
+                        word_overlap_uncertain.push(a);
+                        word_overlap_uncertain.push(b);
+                    }
+                }
+            }
+        }
+        for idx in word_overlap_uncertain {
+            words[idx].hidden = Some(UNCERTAIN_VISIBILITY.into());
+        }
         let clip_uncertain =
             clips.page_uncertain || words.iter().any(|w| w.hidden.as_deref() == Some(UNCERTAIN_VISIBILITY));
         let mut uncertain_visibility = clip_uncertain;
@@ -1627,31 +1926,65 @@ fn read_pdf_pages_with(
         };
         let has_ocr_layer = in_image_words > 0;
         let ok = ok && !has_ocr_layer && !clip_uncertain;
-        // Primary visibility proof: render every page that still has a usable text layer once at
-        // ~768 px on the long side and require real ink inside every alphanumeric word's box.
-        // Covers fill/stroke opacity, soft masks, blend modes, optional content, empty/white
-        // patterns, empty Type 3 glyphs, white-on-white, and opaque occlusion.
+        // Primary visibility proof (also runs on the single-page `read_pdf_page` path): render the
+        // page as is and again with every text object deactivated at ~2 px/pt (tiled for long
+        // pages). On number-bearing words and value-line symbols (`<`, `>`, `≤`, `≥`, `-`, `+`,
+        // `.`, `,`), require differential ink inside every character's own box so per-character
+        // hiding (`45`+hidden`0`, hidden `<`+`102`, white box over one digit) always fails closed.
+        // On non-numeric alphabetic words, require differential ink per word.
         let mut ink_uncertain = false;
-        if ok && requested.is_none() {
-            if rendered.is_none() {
-                rendered = render(&page);
-            }
-            if let Some((rgba, w_px, h_px)) = rendered.as_ref() {
-                let pixels = rgba.as_chunks::<4>().0;
-                let rot = page.rotation().unwrap_or(PdfPageRenderRotation::None);
-                for w in &mut words {
-                    if w.hidden.is_some() || !w.text.chars().any(char::is_alphanumeric) {
-                        continue;
+        if ok {
+            let value_line_ys: Vec<f64> = words
+                .iter()
+                .filter(|w| w.hidden.is_none() && w.text.chars().any(|c| c.is_ascii_digit()))
+                .map(PWord::yc)
+                .collect();
+            let mut checked: Vec<(usize, [f64; 4], bool)> = Vec::new();
+            for (w_idx, (w, chars)) in words.iter().zip(word_chars.iter()).enumerate() {
+                if w.hidden.is_some() {
+                    continue;
+                }
+                let has_digit = w.text.chars().any(|c| c.is_ascii_digit());
+                let on_value_line = has_digit || value_line_ys.iter().any(|&vy| (vy - w.yc()).abs() <= Y_TOLERANCE);
+                let is_val_sym_char = |c: &PChar| {
+                    c.text
+                        .chars()
+                        .any(|ch| matches!(ch, '<' | '>' | '≤' | '≥' | '-' | '+' | '.' | ','))
+                };
+                if has_digit {
+                    for c in chars {
+                        let is_alnum = c.text.chars().any(char::is_alphanumeric);
+                        if is_alnum || is_val_sym_char(c) {
+                            checked.push((w_idx, c.render_box, is_alnum));
+                        }
                     }
-                    let has_ink = word_pixel_box(w, height, clip, rot, *w_px, *h_px)
-                        .is_some_and(|b| word_has_ink(pixels, *w_px, *h_px, b));
-                    if !has_ink {
-                        w.hidden = Some(UNCERTAIN_VISIBILITY.into());
+                } else if w.text.chars().any(char::is_alphanumeric) && !chars.is_empty() {
+                    let mut ubox = chars[0].render_box;
+                    for c in &chars[1..] {
+                        ubox[0] = ubox[0].min(c.render_box[0]);
+                        ubox[1] = ubox[1].min(c.render_box[1]);
+                        ubox[2] = ubox[2].max(c.render_box[2]);
+                        ubox[3] = ubox[3].max(c.render_box[3]);
+                    }
+                    checked.push((w_idx, ubox, true));
+                } else if on_value_line {
+                    for c in chars {
+                        if is_val_sym_char(c) {
+                            checked.push((w_idx, c.render_box, false));
+                        }
+                    }
+                }
+            }
+            match diff_render_check(&page, clip, &checked) {
+                Some(failed) => {
+                    for w_idx in failed {
+                        words[w_idx].hidden = Some(UNCERTAIN_VISIBILITY.into());
                         ink_uncertain = true;
                     }
                 }
-            } else {
-                ink_uncertain = true;
+                None => {
+                    ink_uncertain = true;
+                }
             }
         }
         if ink_uncertain {
