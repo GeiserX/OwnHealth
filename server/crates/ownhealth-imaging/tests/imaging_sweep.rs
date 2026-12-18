@@ -8,7 +8,7 @@
 mod support;
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ownhealth_core::Runtime;
 use ownhealth_core::blobs::BlobOwner;
@@ -464,9 +464,38 @@ fn spawn_run(e: &Env, kind: &str) -> JoinHandle<anyhow::Result<usize>> {
     tokio::spawn(async move { Ok(jobs::drain(&ctx, "core", 20, Some(&[kind])).await?) })
 }
 
+/// Backend PID of an open Postgres connection, used to verify another session is blocked by it.
+async fn backend_pid(conn: &mut PgConnection) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar("select pg_backend_pid()").fetch_one(conn).await?)
+}
+
+/// Waits until a session of this test's database is blocked by `holder_pid` (true), or `task` ended
+/// (false).
+async fn until_blocked_by<T>(e: &Env, holder_pid: i32, task: &JoinHandle<T>) -> anyhow::Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if task.is_finished() {
+            return Ok(false);
+        }
+        let blocked: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(holder_pid)
+        .fetch_one(&e.rt.pool)
+        .await?;
+        if blocked {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    anyhow::bail!("nothing waited on a lock held by {holder_pid}, and the task did not end")
+}
+
 /// Waits until a session of this test's database waits on a lock (true), or `task` ended (false).
 async fn until_waiting<T>(e: &Env, task: &JoinHandle<T>) -> anyhow::Result<bool> {
-    for _ in 0..400 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
         if task.is_finished() {
             return Ok(false);
         }
@@ -665,10 +694,11 @@ async fn a_rebuild_sends_nothing_for_a_study_the_record_let_go_while_it_waited()
     assert!(rebuild::enqueue(&mut conn, e.fam.profile("alex")).await?.is_some());
     drop(conn);
     let mut hold = e.rt.pool.begin().await?;
+    let holder_pid = backend_pid(&mut hold).await?;
     lock_study(&mut hold, U1).await?;
     let rebuilding = spawn_run(&e, rebuild::JOB);
     assert!(
-        until_waiting(&e, &rebuilding).await?,
+        until_blocked_by(&e, holder_pid, &rebuilding).await?,
         "the rebuild did not wait for the UID lock"
     );
     // the record lets the study go meanwhile
@@ -1362,10 +1392,11 @@ async fn a_rebuild_sends_nothing_from_an_upload_removed_while_it_waited() -> R {
     drop(conn);
     // the rebuild reads both uploads, then waits for the UID while the later one is removed
     let mut hold = e.rt.pool.begin().await?;
+    let holder_pid = backend_pid(&mut hold).await?;
     lock_study(&mut hold, U1).await?;
     let rebuilding = spawn_run(&e, rebuild::JOB);
     assert!(
-        until_waiting(&e, &rebuilding).await?,
+        until_blocked_by(&e, holder_pid, &rebuilding).await?,
         "the rebuild did not wait for the UID lock"
     );
     // the later upload's row goes (a removal refuses an upload from before the links while its
