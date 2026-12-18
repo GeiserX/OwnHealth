@@ -65,7 +65,10 @@ async fn recheck(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<
     let item_id = uuid_path("item_id", &item_id)?;
     let mut tx = rt.pool.begin().await?;
     let item = lock_changeable_item(&mut tx, &caller.0, item_id).await?;
-    let result = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, &item)
+    let permission = review_permission(&mut tx, &caller.0, item.profile_id.ok_or_else(no_item)?)
+        .await?
+        .own_only();
+    let result = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, &item, &permission)
         .await
         .map_err(|error| match error {
             Error::Review(ref message) if message == ownhealth_ingest_structured::fhir::RECHECK_UNAVAILABLE => {

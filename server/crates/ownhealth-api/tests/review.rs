@@ -3956,3 +3956,154 @@ async fn fhir_recheck_refuses_denied_closed_unsupported_and_incomplete_items() -
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn fhir_recheck_preserves_identity_failures_from_real_imports() -> R {
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    for identity in ["missing", "mismatch"] {
+        let mut patient = json!({"resourceType": "Patient", "id": "person"});
+        if identity == "mismatch" {
+            patient["name"] = json!([{"family": "Rivera", "given": ["Sam"]}]);
+            patient["birthDate"] = json!("1981-03-22");
+        }
+        let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": identity, "entry": [
+            {"resource": patient}, {"resource": {"resourceType": "Observation", "id": identity, "status": "final",
+                "subject": {"reference": "Patient/person"},
+                "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4", "display": "Diastolic"}]},
+                "effectiveDateTime": "2026-02-01T09:00:00Z",
+                "valueQuantity": {"value": 83, "code": "mm[Hg]", "system": "http://unitsofmeasure.org"}}}
+        ]});
+        let bytes = serde_json::to_vec(&bundle)?;
+        let sha =
+            a.rt.blobs
+                .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile), &bytes)?;
+        let mut conn = a.conn().await?;
+        let doc = create_document(
+            &mut conn,
+            &NewDocument::upload(
+                a.family.household_id,
+                Some(profile),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            ),
+        )
+        .await?;
+        let imported = ownhealth_ingest_structured::fhir::import_fhir(&mut conn, &a.rt.blobs, doc.id).await?;
+        let reason = format!("identity_{identity}");
+        assert_eq!((imported.accepted, imported.queued), (0, 1), "{imported:?}");
+        let held = ownhealth_core::review::list_items(
+            &mut conn,
+            &ItemQuery {
+                document_id: Some(doc.id),
+                status: Some("open".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(held.len(), 1);
+        assert!(held[0].reasons.contains(&reason));
+        assert!(
+            !held[0].payload["checks"]
+                .as_array()
+                .expect("checks")
+                .iter()
+                .any(|check| check["reason"] == reason)
+        );
+        let id = held[0].id;
+        drop(conn);
+        let (status, result) = a.post("alex", &format!("/review/{id}/recheck"), None).await?;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert!(
+            result["reasons"].as_array().expect("reasons").contains(&json!(reason)),
+            "{result}"
+        );
+        assert!(
+            result["checks"]
+                .as_array()
+                .expect("checks")
+                .iter()
+                .any(|check| check["name"] == "identity" && check["ok"] == false)
+        );
+        assert_eq!(status_of(&a, id).await?, "open");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_recheck_compares_only_observations_the_reviewer_can_read() -> R {
+    for (category, sensitive, added_scope) in [
+        ("vital-signs", false, "read:vitals"),
+        ("laboratory", true, "read:sensitive"),
+    ] {
+        for value in [83, 89] {
+            let a = app().await?;
+            let profile = a.family.profile("alex");
+            let scopes: ownhealth_core::access::Scopes = ["read:summary", "read:labs", "read:records"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            ownhealth_core::access::set_grant(
+                &mut *a.conn().await?,
+                a.family.user("sam"),
+                profile,
+                "caregiver",
+                Some(&scopes),
+                Some(a.family.user("alex")),
+                None,
+            )
+            .await?;
+            let held = held_pressure(&a, "visible", 83, "2026-02-01T09:00:00Z").await?;
+            let path = format!("/review/{held}/recheck");
+            let (status, before) = a.post("sam", &path, None).await?;
+            assert_eq!(status, StatusCode::OK, "{before}");
+            assert_eq!(before["reasons"], json!([]), "{before}");
+            // A new accepted measurement must not change the preview for a reader who cannot see it.
+            let hidden = held_pressure(&a, "hidden", value, "2026-02-01T09:00:00Z").await?;
+            let mut conn = a.conn().await?;
+            let item = ownhealth_core::review::get_item(&mut conn, hidden)
+                .await?
+                .expect("hidden item");
+            let mut observation = item.payload["observation"].clone();
+            observation["category"] = json!(category);
+            observation["sensitivity"] = if sensitive { json!(["mental_health"]) } else { json!([]) };
+            observation["fhir"]["category"] = json!([{"coding": [{"code": category}]}]);
+            sqlx::query("update review_item set payload = jsonb_set(payload, '{observation}', $2) where id = $1")
+                .bind(hidden)
+                .bind(observation)
+                .execute(&mut *conn)
+                .await?;
+            drop(conn);
+            let accepted = a
+                .post("alex", &format!("/review/{hidden}/accept"), Some(json!({})))
+                .await?;
+            assert_eq!(accepted.0, StatusCode::OK, "{accepted:?}");
+            let (status, after) = a.post("sam", &path, None).await?;
+            assert_eq!(status, StatusCode::OK, "{after}");
+            assert_eq!(before, after, "{category} sensitive={sensitive} value={value}");
+            // Granting the missing scope makes the same comparison visible, including its classification.
+            let mut scopes = scopes;
+            scopes.insert(added_scope.into());
+            ownhealth_core::access::set_grant(
+                &mut *a.conn().await?,
+                a.family.user("sam"),
+                profile,
+                "caregiver",
+                Some(&scopes),
+                Some(a.family.user("alex")),
+                None,
+            )
+            .await?;
+            let (status, shown) = a.post("sam", &path, None).await?;
+            assert_eq!(status, StatusCode::OK, "{shown}");
+            let reason = if value == 83 { "duplicate" } else { "conflict" };
+            assert!(
+                shown["reasons"].as_array().expect("reasons").contains(&json!(reason)),
+                "{shown}"
+            );
+            assert_eq!(status_of(&a, held).await?, "open");
+        }
+    }
+    Ok(())
+}

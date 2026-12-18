@@ -4,6 +4,7 @@
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
+use ownhealth_core::access::Permission;
 use ownhealth_core::fhir::received_ucum;
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
 use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation_with_precision};
@@ -23,6 +24,13 @@ use crate::{
 };
 
 const LANE: &str = "lane A (ownhealth-normalize)";
+
+#[derive(Clone, Copy)]
+enum ComparisonContext<'a> {
+    Other,
+    FhirImport,
+    FhirReview(&'a Permission),
+}
 
 fn fail(name: &str, reason: &str, detail: String) -> Check {
     Check {
@@ -58,7 +66,7 @@ pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, false, None, false).await
+    normalize_with_previous(conn, row, None, None, false, None, ComparisonContext::Other).await
 }
 
 /// Normalize a row from a structured source that sent a UCUM code: the code is the unit, read by
@@ -69,12 +77,31 @@ pub async fn normalize_coded_row(
     row: &RowIn<'_>,
     unit_ucum: Option<&str>,
 ) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, false, unit_ucum, true).await
+    normalize_with_previous(conn, row, None, None, false, unit_ucum, ComparisonContext::FhirImport).await
+}
+
+/// Normalize a held FHIR row, comparing only accepted observations the reviewer may read.
+pub async fn normalize_coded_row_for_review(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    unit_ucum: Option<&str>,
+    permission: &Permission,
+) -> Result<Normalized> {
+    normalize_with_previous(
+        conn,
+        row,
+        None,
+        None,
+        false,
+        unit_ucum,
+        ComparisonContext::FhirReview(permission),
+    )
+    .await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, true, None, false).await
+    normalize_with_previous(conn, row, None, None, true, None, ComparisonContext::Other).await
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -111,7 +138,16 @@ pub async fn normalize_correction(
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
-    normalize_with_previous(conn, row, Some(previous), corrected_value, false, None, false).await
+    normalize_with_previous(
+        conn,
+        row,
+        Some(previous),
+        corrected_value,
+        false,
+        None,
+        ComparisonContext::Other,
+    )
+    .await
 }
 
 async fn normalize_with_previous(
@@ -121,7 +157,7 @@ async fn normalize_with_previous(
     corrected_value: Option<ParsedValue>,
     pdf: bool,
     unit_ucum: Option<&str>,
-    structured: bool,
+    comparison_context: ComparisonContext<'_>,
 ) -> Result<Normalized> {
     let prof = profile(&mut *conn, row.profile_id).await?;
     let unchanged_value = previous.filter(|old| corrected_value.is_none() && old.printed_value == row.printed_value);
@@ -281,7 +317,7 @@ async fn normalize_with_previous(
             .then(|| row.printed_value.trim().to_string())
             .filter(|s| crate::text::is_meaningful_text(s))
     };
-    checks.extend(duplicates(&mut *conn, row, &derived, &pv, structured).await?);
+    checks.extend(duplicates(&mut *conn, row, &derived, &pv, comparison_context).await?);
     let ref_applies = range
         .as_ref()
         .map(|r| r.applies_to.clone())
@@ -349,6 +385,8 @@ struct Accepted {
     value_cmp: Option<String>,
     method: Option<String>,
     document_id: Option<Uuid>,
+    category: String,
+    sensitivity: Vec<String>,
 }
 
 /// True when two units read on one scale: the same UCUM code, or codes of one dimension that convert
@@ -378,7 +416,7 @@ async fn duplicates(
     row: &RowIn<'_>,
     derived: &Derived,
     pv: &ParsedValue,
-    structured: bool,
+    comparison_context: ComparisonContext<'_>,
 ) -> Result<Vec<Check>> {
     let (profile_id, effective_at, document_id) = (row.profile_id, row.effective_at, row.document_id);
     // Two FHIR exact times match only by instant. Other sources keep the same wall-clock
@@ -390,7 +428,7 @@ async fn duplicates(
     // instant, bound as fixed instants so the session's time zone never changes the window.
     let rows: Vec<Accepted> = sqlx::query_as(
         "select id, value_canonical, unit_canonical, value_num, unit_ucum, printed_unit, value_code, value_cmp, \
-         method, document_id from observation \
+         method, document_id, category, sensitivity from observation \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
          and superseded_at is null and case \
            when effective_precision = 'unspecified' or $4 = 'unspecified' then effective_at between $5 and $6 \
@@ -410,7 +448,7 @@ async fn duplicates(
     .bind(effective_at.naive_local())
     .bind(effective_at.date_naive())
     .bind(effective_at.offset().local_minus_utc() / 60)
-    .bind(structured)
+    .bind(!matches!(comparison_context, ComparisonContext::Other))
     .fetch_all(conn)
     .await?;
     if rows.is_empty() {
@@ -420,6 +458,12 @@ async fn duplicates(
     let mut conflict: Option<Uuid> = None;
     let mut uncertain: Option<Uuid> = None;
     for r in &rows {
+        if let ComparisonContext::FhirReview(permission) = comparison_context {
+            let scope = ownhealth_core::observations::category_scope(&r.category);
+            if !permission.has(scope) || (!r.sensitivity.is_empty() && !permission.may_read_sensitive(scope)) {
+                continue;
+            }
+        }
         if blank(&r.method) != blank(&derived.method) {
             continue;
         }

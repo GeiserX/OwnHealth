@@ -1449,8 +1449,14 @@ async fn blood_pressure_pulls_keep_distinct_times_and_replay_nothing() -> R {
     assert_eq!(revision.summary.queued, 2, "{revision:?}");
     let held = open_items(&mut tx, fam.profile("alex")).await?;
     assert!(held.iter().all(|item| item.reasons.contains(&"conflict".into())));
+    let permission = ownhealth_core::access::effective_permission(
+        &mut tx,
+        &ownhealth_core::access::Principal::session(fam.user("alex"), fam.household_id),
+        fam.profile("alex"),
+    )
+    .await?;
     for item in held {
-        let checked = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, &item).await?;
+        let checked = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, &item, &permission).await?;
         assert!(
             checked["reasons"]
                 .as_array()
@@ -1505,7 +1511,13 @@ async fn rechecking_a_pressure_panel_uses_the_selected_component() -> R {
             .ends_with("#component1")
     );
     let before = serde_json::to_value(&held[0])?;
-    let checked = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, &held[0]).await?;
+    let permission = ownhealth_core::access::effective_permission(
+        &mut tx,
+        &ownhealth_core::access::Principal::session(fam.user("alex"), fam.household_id),
+        fam.profile("alex"),
+    )
+    .await?;
+    let checked = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, &held[0], &permission).await?;
     assert!(
         checked["reasons"]
             .as_array()

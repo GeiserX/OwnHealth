@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, FixedOffset, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept};
-use ownhealth_core::access::{Profile, get_profile};
+use ownhealth_core::access::{Permission, Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::fhir::versions::{
@@ -57,7 +57,7 @@ const NAME_RESOLUTION: [&str; 2] = ["unmapped", "loinc_unknown"];
 pub const RECHECK_UNAVAILABLE: &str = "This item has insufficient saved FHIR content for a new check.";
 
 /// Recheck a held Observation without changing the item, source ledger or accepted facts.
-pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem) -> Result<Value> {
+pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem, permission: &Permission) -> Result<Value> {
     use ownhealth_core::fhir::versions::observation_tail;
 
     let unavailable = || Error::Review(RECHECK_UNAVAILABLE.into());
@@ -66,6 +66,9 @@ pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem) -> 
     }
     let profile_id = item.profile_id.ok_or_else(unavailable)?;
     let document_id = item.document_id.ok_or_else(unavailable)?;
+    if permission.profile.id != profile_id {
+        return Err(unavailable());
+    }
     let src = &item.payload["src"];
     if src["kind"] != "fhir_import"
         || src["profile_id"] != json!(profile_id)
@@ -97,7 +100,8 @@ pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem) -> 
     if row.effective_at.is_none() {
         return Err(unavailable());
     }
-    let (_, normalized) = normalize_observation(conn, profile_id, document_id, None, &row, resource).await?;
+    let (_, normalized) =
+        normalize_observation(conn, profile_id, document_id, None, &row, resource, Some(permission)).await?;
     let mut checks = row.checks.clone();
     let mapped_names: BTreeSet<_> = checks.iter().map(|check| check.name.clone()).collect();
     checks.extend(
@@ -110,6 +114,18 @@ pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem) -> 
     checks.extend(original.into_iter().filter(|check| {
         !matches!(check.name.as_str(), "duplicate" | "conflict") && !fresh_names.contains(&check.name)
     }));
+    let identity_reason = match item.payload["identity"].as_str() {
+        Some("mismatch") => Some("identity_mismatch"),
+        Some("missing") => Some("identity_missing"),
+        _ => None,
+    };
+    if let Some(reason) = identity_reason
+        && !checks
+            .iter()
+            .any(|check| !check.ok && check.reason.as_deref() == Some(reason))
+    {
+        checks.push(Check::fail("identity", reason));
+    }
     // Old items can name a revision target without carrying the upstream_version check.
     if item.payload["supersedes"].as_str().is_some() && !checks.iter().any(|check| check.name == "upstream_version") {
         checks.push(Check::fail("upstream_version", "conflict"));
@@ -1640,6 +1656,7 @@ impl Run<'_> {
             self.report_keys.get(tail).cloned(),
             row,
             resource,
+            None,
         )
         .await
     }
@@ -2834,6 +2851,7 @@ async fn normalize_observation(
     report_key: Option<String>,
     row: &mapping::ObsRow,
     resource: &Value,
+    permission: Option<&Permission>,
 ) -> Result<(ObservationIn, Vec<Check>)> {
     let when = row.effective_at.unwrap_or_else(|| Utc::now().fixed_offset());
     let nonempty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
@@ -2851,30 +2869,30 @@ async fn normalize_observation(
         "en"
     };
     let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
-    let normalized = normalize::normalize_coded_row(
-        &mut *conn,
-        &normalize::RowIn {
-            profile_id,
-            printed_name: &row.printed_name,
-            printed_value: &row.printed_value,
-            printed_unit,
-            printed_range: row.printed_ref_range.as_deref(),
-            printed_flag: row.interpretation.as_deref(),
-            effective_at: when,
-            effective_precision: row.effective_precision,
-            lang,
-            specimen: None,
-            provider: None,
-            // the received LOINC and UCUM code are truth like the printed text: they drive the
-            // derived layer (alias group, canonical value), not only the columns they land in
-            loinc: received_loinc.as_deref(),
-            method: None,
-            document_id: Some(document_id),
-        },
-        received_ucum.as_deref(),
-    )
-    .await;
-    let normalized = normalized?;
+    let input = normalize::RowIn {
+        profile_id,
+        printed_name: &row.printed_name,
+        printed_value: &row.printed_value,
+        printed_unit,
+        printed_range: row.printed_ref_range.as_deref(),
+        printed_flag: row.interpretation.as_deref(),
+        effective_at: when,
+        effective_precision: row.effective_precision,
+        lang,
+        specimen: None,
+        provider: None,
+        // the received LOINC and UCUM code are truth like the printed text: they drive the
+        // derived layer (alias group, canonical value), not only the columns they land in
+        loinc: received_loinc.as_deref(),
+        method: None,
+        document_id: Some(document_id),
+    };
+    let normalized = match permission {
+        Some(permission) => {
+            normalize::normalize_coded_row_for_review(conn, &input, received_ucum.as_deref(), permission).await?
+        }
+        None => normalize::normalize_coded_row(conn, &input, received_ucum.as_deref()).await?,
+    };
     let (mut obs, mut checks) = (normalized.observation, normalized.checks);
     // the fields the importer owns, then the received codes
     obs.profile_id = profile_id;
