@@ -1019,39 +1019,41 @@ fn relative_ctes_in(sql: &str, outer: &BTreeSet<String>) -> BTreeSet<String> {
 fn relative_aliases_for(sql: &str, rel_ctes: &BTreeSet<String>) -> BTreeSet<String> {
     let clean = String::from_utf8(strip_sql_noise(sql)).expect("valid utf-8");
     let quoted = double_quoted_spans(&clean);
-    let named = Regex::new(
-        r#"(?i)(?:\b(?:from|join|update|into|using)\s+(?:\(\s*)*|,\s*)(?:only\s+(?:\(\s*((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*))\s*\)|((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*)))|((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*)))"#,
-    )
-    .expect("alias pattern");
+    let table_pat = r#"(?:only\s+(?:\(\s*((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*))\s*\)|((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*)))|((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*)))"#;
+    let kw_pat = Regex::new(&format!(r"(?i)\b(?:from|join|update|into|using)\s+(?:\(\s*)*{table_pat}"))
+        .expect("keyword alias pattern");
+    let comma_pat = Regex::new(&format!(r"(?i),\s*{table_pat}")).expect("comma alias pattern");
     let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*)"#).expect("next alias pattern");
     let mut out = BTreeSet::new();
-    for c in named.captures_iter(&clean) {
-        let m = c.get(0).expect("full match");
-        if quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe) || clean[m.end()..].starts_with('_') {
-            continue;
-        }
-        let parts = sql_table_parts(
-            c.get(1)
-                .or_else(|| c.get(2))
-                .or_else(|| c.get(3))
-                .expect("table name")
-                .as_str(),
-        );
-        let is_rel =
-            parts.last().is_some_and(|t| t == "family_member") || (parts.len() == 1 && rel_ctes.contains(&parts[0]));
-        if !is_rel {
-            continue;
-        }
-        let fallback = parts.last().cloned().unwrap_or_else(|| "family_member".to_string());
-        let alias = match next_alias.captures(&clean[m.end()..]).map(|a| a[1].to_string()) {
-            Some(raw) if raw.starts_with('"') => sql_ident(&raw),
-            Some(raw) => {
-                let a = raw.to_lowercase();
-                if is_sql_clause_keyword(&a) { fallback } else { a }
+    for pat in [&kw_pat, &comma_pat] {
+        for c in pat.captures_iter(&clean) {
+            let m = c.get(0).expect("full match");
+            if quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe) || clean[m.end()..].starts_with('_') {
+                continue;
             }
-            None => fallback,
-        };
-        out.insert(alias);
+            let parts = sql_table_parts(
+                c.get(1)
+                    .or_else(|| c.get(2))
+                    .or_else(|| c.get(3))
+                    .expect("table name")
+                    .as_str(),
+            );
+            let is_rel =
+                parts.last().is_some_and(|t| t == "family_member") || (parts.len() == 1 && rel_ctes.contains(&parts[0]));
+            if !is_rel {
+                continue;
+            }
+            let fallback = parts.last().cloned().unwrap_or_else(|| "family_member".to_string());
+            let alias = match next_alias.captures(&clean[m.end()..]).map(|a| a[1].to_string()) {
+                Some(raw) if raw.starts_with('"') => sql_ident(&raw),
+                Some(raw) => {
+                    let a = raw.to_lowercase();
+                    if is_sql_clause_keyword(&a) { fallback } else { a }
+                }
+                None => fallback,
+            };
+            out.insert(alias);
+        }
     }
     out
 }
