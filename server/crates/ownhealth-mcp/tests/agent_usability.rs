@@ -38,7 +38,8 @@ async fn propose_change_errors_name_the_field_and_the_accepted_codes() -> R {
     assert_eq!(e["code"], "bad_input", "{e}");
     let message = e["message"].as_str().unwrap_or_default();
     assert!(message.contains("fields.conditions.0.condition_kind"), "{e}");
-    assert!(message.contains("breast_cancer"), "{e}");
+    // the refused value never comes back: the field, the fix and the allowed codes say what to send
+    assert!(!e.to_string().contains("breast_cancer"), "{e}");
     assert!(e["fix"].as_str().unwrap_or_default().contains("cancer_breast"), "{e}");
     assert!(
         e["allowed"]

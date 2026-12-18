@@ -37,12 +37,12 @@ pub(crate) async fn inherited_sources(conn: &mut PgConnection, ids: &[String]) -
         return Ok(Vec::new());
     }
     let mut edges = Vec::new();
-    for table in ["appointment", "supplement_plan"]
+    for table in INHERITING_TABLES
         .into_iter()
         .chain(ownhealth_core::health_log::tables())
     {
         let log = ownhealth_core::health_log::kind_for_table(table);
-        let kinds = if log.is_some() {
+        let kinds = if log.is_some() || matches!(table, "cycle_entry" | "cycle_interval") {
             "'agent_proposal', 'manual'"
         } else {
             "'agent_proposal'"
@@ -51,6 +51,21 @@ pub(crate) async fn inherited_sources(conn: &mut PgConnection, ids: &[String]) -
             "select p.src_id from {table} t join {table} p on p.id = t.supersedes
              where t.src_id = i.src_id and s.kind in ({kinds})"
         ));
+        if table == "cycle_entry" {
+            edges.push(format!(
+                "select l.src_id from cycle_entry t join cycle_source_link l
+                 on l.entry_id = t.id and l.profile_id = t.profile_id
+                 where t.src_id = i.src_id and {}",
+                ownhealth_core::cycle_history::live_link_sql("l")
+            ));
+        } else if table == "cycle_interval" {
+            edges.push(format!(
+                "select l.src_id from cycle_interval t join cycle_source_link l
+                 on l.interval_id = t.id and l.profile_id = t.profile_id
+                 where t.src_id = i.src_id and {}",
+                ownhealth_core::cycle_history::live_link_sql("l")
+            ));
+        }
         if let Some(spec) = log {
             for link in spec.link_fields() {
                 edges.push(format!(
@@ -295,7 +310,10 @@ pub(crate) async fn hidden_reasons_for(
     // A private record's source carries the record's own scope and sensitivity rules.
     let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(
         "select src_id, profile_id, sensitivity from care_directive where src_id = any($1) \
-         union all select src_id, profile_id, sensitivity from cycle_entry where src_id = any($1)",
+         union all select src_id, profile_id, sensitivity from cycle_entry where src_id = any($1) \
+         union all select src_id, profile_id, sensitivity from cycle_interval where src_id = any($1) \
+         union all select src_id, profile_id, array['reproductive']::text[] from cycle_source_link \
+         where src_id = any($1)",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
@@ -474,6 +492,11 @@ pub(crate) async fn hidden_v2_reasons(
     Ok(hidden)
 }
 
+/// The record tables whose agent corrections inherit the fields they do not change: the source of
+/// each earlier version still decides who may read those fields ([`inherited_sources`] adds the
+/// health-log tables, which also follow manual corrections and linked records).
+pub(crate) const INHERITING_TABLES: [&str; 4] = ["appointment", "supplement_plan", "cycle_entry", "cycle_interval"];
+
 /// Record sources must also point only to documents the caller can open. An unreadable
 /// document contributes no withheld count, so it cannot reveal the existence of a record.
 pub(crate) async fn hidden_v2_record_sources(
@@ -485,6 +508,8 @@ pub(crate) async fn hidden_v2_record_sources(
     if src_ids.is_empty() {
         return Ok(HashMap::new());
     }
+    // A proposal correction inherits fields from the previous version. Its own citation identifies
+    // the proposal, and the earlier citations still govern access to those inherited fields.
     let inherited = inherited_sources(conn, src_ids).await?;
     let sources: BTreeSet<_> = src_ids
         .iter()
@@ -516,7 +541,7 @@ pub(crate) async fn hidden_v2_record_sources(
 }
 
 /// Apply the record source gate outside the read pipeline.
-pub(crate) async fn hidden_record_sources(
+pub async fn hidden_record_sources(
     conn: &mut PgConnection,
     perm: &Permission,
     src_ids: &[String],
@@ -613,8 +638,8 @@ pub enum PageRefusal {
 /// page that still holds unextracted content can hold anything, so it needs every category, the
 /// agents genome switch, and a profile that is not a minor: a page an open pending_document item
 /// lists, and any page with no extracted fact at all (queued for OCR, its pending item dismissed,
-/// a document no importer read, or every row rejected). The document-wide sensitivity label is
-/// checked by the caller.
+/// a document no importer read, every row rejected, or only agent rows the page did not ground).
+/// The document-wide sensitivity label is checked by the caller.
 pub async fn page_refusal(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -646,7 +671,8 @@ pub async fn page_refusal(
         }));
     }
     let sources: Vec<(String, bool)> = sqlx::query_as(
-        "select id, (import_ref like 'archive:%' and import_ref not like 'archive:review:%') is true
+        "select id, ((import_ref like 'archive:%' and import_ref not like 'archive:review:%')
+                     or (kind = 'agent_proposal' and bbox is null)) is true
          from src where document_id = $1 and page_no = $2",
     )
     .bind(document_id)
@@ -663,6 +689,7 @@ pub async fn page_refusal(
     .fetch_all(&mut *conn)
     .await?;
     // Sidecar links are evidence for their selected facts. They do not index the rest of the page.
+    // Neither does an accepted agent row the page did not ground: its page is only the agent's claim.
     let unextracted = sources.iter().all(|(_, sidecar)| *sidecar) && queued.is_empty();
     if unextracted || page_pending(&mut *conn, document_id, page_no).await? {
         let missing: Vec<String> = PAGE_ALL_SCOPES

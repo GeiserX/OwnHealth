@@ -1360,7 +1360,8 @@ async fn a_retraction_that_waited_for_a_move_checks_the_permission_on_the_new_ow
     let doc = cgm_export_in(&a, "lucia", CLARITY, "Europe/Madrid").await?;
     // a move to Alex, held before its commit, with its locks in the order the assign route takes them
     let mut mv = a.rt.pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(&mut mv, &a.rt.blobs, doc, alex, a.family.user("alex"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut mv, &a.rt.blobs, doc, alex, a.family.user("alex"), None)
+        .await?;
     let path = format!("/documents/{doc}/retract");
     let (retracted, moved) = tokio::join!(a.post("sam", &path, Some(json!({"reason": "wrong file"}))), async {
         // once the retraction waits for the export lock, the move commits

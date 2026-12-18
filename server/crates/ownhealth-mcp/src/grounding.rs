@@ -244,7 +244,12 @@ fn reads_as_proposed(cell_words: &[&Word], hit: &[f64; 4], value: &str, unit: Op
     }
     let unit = unit.map(str::trim).filter(|u| !u.is_empty())?;
     match units_shown(&printed.after) {
-        Some(shown) => (!shown.is_empty() && !shown.iter().any(|s| same_unit(s, unit))).then_some("unit"),
+        // no unit printed: a plain proposal stands, but a method note (`mg/dL (calc)`) needs the page,
+        // which shows it only as a note printed alone (`(calc)` on a ratio)
+        Some(shown) if shown.is_empty() => (ownhealth_normalize::units::method_note(unit).is_some()
+            && !note_alone(&printed.after).is_some_and(|note| same_unit(note, unit)))
+        .then_some("unit"),
+        Some(shown) => (!shown.iter().any(|s| same_unit(s, unit))).then_some("unit"),
         // the page cannot settle the unit: a person compares
         None => Some("unit"),
     }
@@ -298,7 +303,12 @@ fn read_printed<'a>(line: &[&'a Word], first: usize, n: usize) -> PrintedRow<'a>
 fn classify(text: &str) -> Printed<'_> {
     use ownhealth_normalize::text::{looks_like_range, printed_flag_code};
 
-    if text == "L" {
+    // a flag stays a flag with a method note glued to it (`L(calc)`, `H(calc)`): the note is no
+    // evidence of a unit, so the flag and litre rules read the word without it
+    let bare = ownhealth_normalize::units::method_note(text)
+        .and(text.rfind('('))
+        .map_or(text, |i| text[..i].trim_end());
+    if bare == "L" {
         Printed::FlagOrLitre
     } else if looks_like_range(text)
         || comparator(text).is_some()
@@ -306,7 +316,7 @@ fn classify(text: &str) -> Printed<'_> {
         || text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
     {
         Printed::Range
-    } else if !matches!(text, "h" | "l") && printed_flag_code(Some(text)).is_some() {
+    } else if !matches!(bare, "h" | "l") && printed_flag_code(Some(bare)).is_some() {
         Printed::Flag
     } else if ownhealth_normalize::to_ucum(text).is_some() || text.contains(['/', '%']) {
         Printed::Unit(text)
@@ -327,21 +337,24 @@ fn units_shown(after: &[Printed<'_>]) -> Option<Vec<String>> {
         match word {
             Printed::Range | Printed::Flag => {}
             Printed::FlagOrLitre => {
-                // a compound joined by a slash is a unit; the loop reads on as if the `L` were a flag
+                // a compound joined by a slash is a unit; the loop reads on as if the `L` were a flag.
+                // A note after a bare `L` is no evidence that the `L` is a unit.
                 let (compound, next) = assemble(after, i);
                 if next > i + 1 {
-                    shown.push(compound);
+                    shown.push(with_note(after, compound, next));
                 } else {
                     bare_l = true;
                 }
             }
             Printed::Unit(_) => {
-                shown.push(assemble(after, i).0);
+                let (unit, next) = assemble(after, i);
+                shown.push(with_note(after, unit, next));
                 break;
             }
             // other text starts a unit only when a slash joins it to one (`x10^3 / µL`)
             Printed::Other(_) if matches!(after.get(i + 1), Some(Printed::Unit(u)) if u.starts_with('/')) => {
-                shown.push(assemble(after, i).0);
+                let (unit, next) = assemble(after, i);
+                shown.push(with_note(after, unit, next));
                 break;
             }
             Printed::Other(_) => break,
@@ -372,8 +385,36 @@ fn assemble(after: &[Printed<'_>], start: usize) -> (String, usize) {
     (unit, next)
 }
 
-/// Two spellings of one unit: the same UCUM code, or the same letters once folded.
-fn same_unit(a: &str, b: &str) -> bool {
+/// A unit already read, with the method note printed apart right after it (`mg/dL (calc)`): the
+/// note belongs to the unit. Only a word already read as a unit takes one.
+fn with_note(after: &[Printed<'_>], mut unit: String, next: usize) -> String {
+    if let Some(Printed::Other(note)) = after.get(next)
+        && ownhealth_normalize::units::method_note(note).is_some()
+    {
+        unit.push(' ');
+        unit.push_str(note);
+    }
+    unit
+}
+
+/// A method note printed alone where the unit would be (`(calc)` on a ratio), after any range or
+/// flag: the page shows the note and no unit.
+fn note_alone<'a>(after: &[Printed<'a>]) -> Option<&'a str> {
+    match after.iter().find(|p| !matches!(p, Printed::Range | Printed::Flag))? {
+        Printed::Other(note) if ownhealth_normalize::units::method_note(note).is_some() => Some(note),
+        _ => None,
+    }
+}
+
+/// Two spellings of one unit (`page` as printed, `proposed` as the agent wrote it): the same UCUM
+/// code, or the same letters once folded. A method note in the proposed unit (`mg/dL (calc)`) says
+/// how the value was obtained, so it grounds only where the page prints the same note.
+fn same_unit(page: &str, proposed: &str) -> bool {
+    use ownhealth_normalize::units::method_note;
+    if method_note(proposed).is_some_and(|m| method_note(page) != Some(m)) {
+        return false;
+    }
+    let (a, b) = (page, proposed);
     let fold_unit = |s: &str| -> String {
         fold(s)
             .replace(['µ', 'μ'], "u")
@@ -429,6 +470,93 @@ mod tests {
             w("Leucocitos", 56.0, 166.0, 110.0),
             w("5,8", 300.0, 166.0, 315.0),
         ]
+    }
+
+    /// A method note says how a value was obtained: a proposed `mg/dL (calc)` grounds only where the
+    /// page prints the note, apart or glued. A page's note adds nothing a plain proposal claims.
+    #[test]
+    fn a_method_note_in_the_proposed_unit_must_be_on_the_page() {
+        let line = |unit: &[&str]| {
+            let mut words = vec![w("LDL", 56.0, 150.0, 80.0), w("100", 300.0, 150.0, 315.0)];
+            words.extend(unit.iter().enumerate().map(|(i, u)| {
+                let x = 330.0 + 40.0 * i as f64;
+                w(u, x, 150.0, x + 35.0)
+            }));
+            words
+        };
+        let grounds = |page: &[Word], unit: &str| ground_row(page, "LDL", "100", Some(unit), None).is_some();
+        let plain = line(&["mg/dL"]);
+        assert!(grounds(&plain, "mg/dL"));
+        assert!(!grounds(&plain, "mg/dL (calc)"));
+        for noted in [line(&["mg/dL", "(calc)"]), line(&["mg/dL(calc)"])] {
+            assert!(grounds(&noted, "mg/dL (calc)"));
+            assert!(grounds(&noted, "mg/dL"));
+            assert!(!grounds(&noted, "mmol/L (calc)"));
+        }
+    }
+
+    /// A page that prints no unit for the value cannot show a method note: a plain proposal keeps the
+    /// missing-unit fallback, a proposed `mg/dL (calc)` does not ground.
+    #[test]
+    fn a_page_with_no_unit_never_grounds_a_method_note() {
+        let page = [w("LDL", 56.0, 150.0, 80.0), w("100", 300.0, 150.0, 315.0)];
+        assert!(ground_row(&page, "LDL", "100", Some("mg/dL"), None).is_some());
+        assert!(ground_row(&page, "LDL", "100", Some("mg/dL (calc)"), None).is_none());
+    }
+
+    /// A note printed after a low flag `L` is no evidence that the `L` is litre: neither a proposed
+    /// `L` nor `L (calc)` grounds on it.
+    #[test]
+    fn a_note_after_a_low_flag_never_shows_litre() {
+        let apart = vec![
+            w("LDL", 56.0, 150.0, 80.0),
+            w("100", 300.0, 150.0, 315.0),
+            w("L", 330.0, 150.0, 336.0),
+            w("(calc)", 345.0, 150.0, 375.0),
+        ];
+        let glued = vec![
+            w("LDL", 56.0, 150.0, 80.0),
+            w("100", 300.0, 150.0, 315.0),
+            w("L(calc)", 330.0, 150.0, 365.0),
+        ];
+        let value_glued = vec![w("LDL", 56.0, 150.0, 80.0), w("100L(calc)", 300.0, 150.0, 350.0)];
+        for page in [apart, glued, value_glued] {
+            assert!(ground_row(&page, "LDL", "100", Some("L"), None).is_none());
+            assert!(ground_row(&page, "LDL", "100", Some("L (calc)"), None).is_none());
+        }
+        // a real unit keeps its note, glued or apart, and a high flag glued to a note is a flag
+        let unit = |words: &[&str]| {
+            let mut page = vec![w("LDL", 56.0, 150.0, 80.0), w("100", 300.0, 150.0, 315.0)];
+            page.extend(words.iter().enumerate().map(|(i, t)| {
+                let x = 330.0 + 50.0 * i as f64;
+                w(t, x, 150.0, x + 45.0)
+            }));
+            page
+        };
+        for page in [
+            unit(&["mg/dL(calc)"]),
+            unit(&["mg/dL", "(calc)"]),
+            unit(&["H(calc)", "mg/dL"]),
+        ] {
+            assert!(ground_row(&page, "LDL", "100", Some("mg/dL"), None).is_some());
+        }
+        for page in [unit(&["mg/dL(calc)"]), unit(&["mg/dL", "(calc)"])] {
+            assert!(ground_row(&page, "LDL", "100", Some("mg/dL (calc)"), None).is_some());
+        }
+    }
+
+    /// A unitless result whose page prints the note alone (`(calc)` on a ratio): the faithful `(calc)`
+    /// grounds, a real unit with the note does not, and a plain unit keeps the missing-unit fallback.
+    #[test]
+    fn a_note_printed_alone_grounds_the_same_note_alone() {
+        let page = [
+            w("Ratio", 56.0, 150.0, 85.0),
+            w("3.5", 300.0, 150.0, 315.0),
+            w("(calc)", 330.0, 150.0, 360.0),
+        ];
+        assert!(ground_row(&page, "Ratio", "3.5", Some("(calc)"), None).is_some());
+        assert!(ground_row(&page, "Ratio", "3.5", Some("mg/dL (calc)"), None).is_none());
+        assert!(ground_row(&page, "Ratio", "3.5", Some("mg/dL"), None).is_some());
     }
 
     #[test]

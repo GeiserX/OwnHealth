@@ -420,6 +420,34 @@ async fn repeated_archive_rows_count_and_audit_only_the_created_source() -> R {
     Ok(())
 }
 
+/// A sidecar that copies `mg/dL (calc)` without a method field reads the method from the note, as
+/// the PDF derivation does, so it matches the calculated LDL saved from that row.
+#[tokio::test]
+async fn a_sidecar_reads_the_method_from_a_note_in_the_unit() -> R {
+    let app = app().await?;
+    let saved = ObservationIn::from_json(json!({
+        "profile_id": app.family.profile("alex"),
+        "source_kind": "self_reported", "printed_name": "LDL",
+        "printed_value": "100", "value_num": "100", "printed_unit": "mg/dL (calc)", "unit_ucum": "mg/dL",
+        "method": "calculated", "loinc": "13457-7",
+        "derivation_version": "test", "alias_group": "ldl_c",
+        "effective_at": "2026-09-14T00:00:00Z",
+    }))?;
+    store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    let (file, _) = original(&app).await?;
+    let row = json!({
+        "source": {"sha256": file["sha256"], "page": 1},
+        "kind": "observation",
+        "lab": {"alias_group":"ldl_c", "date":"2026-09-14", "name":"LDL", "value":"100", "unit":"mg/dL (calc)"}
+    });
+    let (status, sidecar) = sidecar_upload(&app, &[row]).await?;
+    assert_eq!(status, StatusCode::OK, "{sidecar}");
+    let doc = sidecar["items"][0]["document_id"].as_str().unwrap_or_default();
+    let (_, preview) = app.get("alex", &format!("/documents/{doc}/archive")).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn reupload_retracted_sidecar_reopens_its_preview() -> R {
     let app = app().await?;

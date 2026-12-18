@@ -519,6 +519,15 @@ pub fn method_note(printed: &str) -> Option<&'static str> {
     METHOD_NOTE.is_match(&fold_unit(printed)).then_some("calculated")
 }
 
+/// A stored row's method as its source's, for a replay or a correction to pass back: None when the
+/// note in the unit the row was read from (`mg/dL (calc)`) names that method. The note gave it, not
+/// the source, so the note is read again, last, from the unit being derived, and a note taken out
+/// takes its method with it. A `received` row (see [`crate::received`]) keeps its method: its code
+/// came from the source and named the method there.
+pub fn source_method<'a>(stored: Option<&'a str>, printed_unit: Option<&str>, received: bool) -> Option<&'a str> {
+    stored.filter(|m| received || printed_unit.and_then(method_note) != Some(*m))
+}
+
 /// The text of a unit cell that could name a unit, folded, or None when nothing is printed there:
 /// an empty cell, a placeholder dash, or a method note alone.
 fn unit_text(printed: &str) -> Option<String> {

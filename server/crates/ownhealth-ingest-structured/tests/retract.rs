@@ -1,7 +1,7 @@
 //! Retracting a structured document withdraws everything it brought in: observations, records (through
 //! `src.document_id`), wearable samples with their rollups, and the ECG documents an export created
 //! (`tests/imports/test_document_retract.py`). The cases that move a document to another profile go
-//! through `assign_document` (lane B) and the retract endpoint (lane I); they are tested there.
+//! through `assign_document_as_system` (lane B) and the retract endpoint (lane I); they are tested there.
 
 mod common;
 
@@ -15,7 +15,7 @@ use ownhealth_core::records::{active_medications, list_records};
 use ownhealth_ingest_structured::apple_health::import_apple_health;
 use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
 use ownhealth_ingest_structured::fhir::import_fhir;
-use ownhealth_ingest_structured::retract::retract_document_facts;
+use ownhealth_ingest_structured::retract::retract_document_facts_as_system;
 use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -109,7 +109,7 @@ async fn retracting_a_fhir_document_withdraws_its_records() -> R {
         .fetch_one(&mut *tx)
         .await?;
     assert!(has_provenance);
-    let out = retract_document_facts(&mut tx, doc, "document retracted: wrong patient").await?;
+    let out = retract_document_facts_as_system(&mut tx, doc, "document retracted: wrong patient").await?;
     assert!(active_medications(&mut tx, p, None, None, None, true).await?.is_empty());
     for kind in ["condition", "allergy", "immunization", "procedure", "visit"] {
         assert!(list_records(&mut tx, kind, p, None, true).await?.is_empty(), "{kind}");
@@ -143,7 +143,7 @@ async fn retracting_an_apple_export_deletes_its_samples_and_rollups() -> R {
     let fam = family(&mut tx).await?;
     let p = fam.profile("alex");
     let doc = apple_doc(&env, &mut tx, &fam, &spec(3, 0)).await?;
-    let out = retract_document_facts(&mut tx, doc, "document retracted: not mine").await?;
+    let out = retract_document_facts_as_system(&mut tx, doc, "document retracted: not mine").await?;
     assert!(out["wearable_samples"].as_i64().unwrap_or_default() > 0);
     assert_eq!(wearables(&mut tx, p).await?, (0, 0));
     assert!(active_medications(&mut tx, p, None, None, None, true).await?.is_empty()); // its clinical records go too
@@ -168,7 +168,7 @@ async fn another_exports_samples_stay() -> R {
         "application/pdf",
     )
     .await?;
-    let out = retract_document_facts(&mut tx, unrelated, "not mine").await?;
+    let out = retract_document_facts_as_system(&mut tx, unrelated, "not mine").await?;
     assert_eq!(out["wearable_samples"], 0);
     assert_eq!(wearables(&mut tx, p).await?, before);
     Ok(())
@@ -182,7 +182,7 @@ async fn retracting_an_apple_export_retracts_its_ecg_documents() -> R {
     let alex = fam.profile("alex");
     let doc = apple_doc(&env, &mut tx, &fam, &spec(2, 2)).await?;
     assert_eq!(ecgs(&mut tx, alex).await?, 2);
-    let out = retract_document_facts(&mut tx, doc, "document retracted: not mine").await?;
+    let out = retract_document_facts_as_system(&mut tx, doc, "document retracted: not mine").await?;
     assert_eq!(ecgs(&mut tx, alex).await?, 0);
     assert_eq!(out["documents"].as_array().map(Vec::len), Some(2));
     import_apple_health(&mut tx, &env.blobs, doc).await?; // the same export again brings them back
@@ -208,7 +208,7 @@ async fn an_ecg_the_person_uploaded_on_its_own_stays() -> R {
     let own = store_doc(&mut tx, &env.blobs, &fam, "alex", &csv, "ecg.csv", "text/csv").await?;
     let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &data, "e.zip", ZIP).await?;
     import_apple_health(&mut tx, &env.blobs, doc).await?;
-    retract_document_facts(&mut tx, doc, "document retracted: not mine").await?;
+    retract_document_facts_as_system(&mut tx, doc, "document retracted: not mine").await?;
     let status: String = sqlx::query_scalar("select status from document where id = $1")
         .bind(own)
         .fetch_one(&mut *tx)
