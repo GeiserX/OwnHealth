@@ -45,10 +45,10 @@ pub mod units;
 
 pub use store::{
     AliasIn, add_alias, age_at, judging_range, normalize_coded_row, normalize_correction, normalize_pdf_row,
-    normalize_row, range_language, rederive, register, report_provider, stored_numeric_range,
+    normalize_row, range_language, received, rederive, register, report_provider, row_received, stored_numeric_range,
 };
 
-pub const NORMALIZER_VERSION: &str = "0.1.3";
+pub const NORMALIZER_VERSION: &str = "0.1.4";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -362,6 +362,8 @@ async fn resolve_read(
         unit_ucum: ucum.as_deref(),
         specimen: q.specimen,
         method: q.method,
+        // A note in the unit column (`mg/dL (calc)`) names the method only when nothing else does.
+        unit_method: non_empty(q.unit).and_then(units::method_note),
         household_id: q.household_id,
         profile_id: q.profile_id,
         text_result: q.text_result,
