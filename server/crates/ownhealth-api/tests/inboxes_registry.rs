@@ -562,6 +562,242 @@ async fn two_folder_sources_never_read_the_same_folder() -> R {
     Ok(())
 }
 
+/// A phone's push inbox and a Nightscout site stay with the person and the site they were set up for:
+/// the phone keeps sending the first person's readings, and the cursor would skip the new site's
+/// history. Another person or another site is a new connection; the old one keeps its history and can
+/// still be renamed, slowed or switched off.
+#[tokio::test]
+async fn a_personal_feed_keeps_its_person_and_its_site() -> R {
+    let env = env().await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex
+        .post(
+            "/api/inboxes",
+            &json!({"kind": "health_auto_export", "label": "iPhone de Alex", "profile_id": env.profile("alex")}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let phone = r.json["id"].as_str().unwrap_or_default().to_string();
+    let r = alex
+        .post(
+            "/api/inboxes",
+            &json!({"kind": "nightscout", "label": "Sensor de Lucía", "profile_id": env.profile("lucia"),
+                    "secret": "ns-token", "config": {"base_url": "https://ns.rivera.example"}}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let site = r.json["id"].as_str().unwrap_or_default().to_string();
+
+    // The phone has already delivered a batch, and the site has a watermark.
+    let mut conn = env.pool().acquire().await?;
+    let phone_id = phone.parse()?;
+    let site_id = site.parse()?;
+    let run = ownhealth_core::sources::begin_run(&mut conn, phone_id, "push", None).await?;
+    let cursor = json!({"date_ms": 1_735_689_600_000i64});
+    ownhealth_core::sources::save_cursor(&mut conn, site_id, &cursor).await?;
+
+    // alex manages both profiles, and still cannot send his phone's readings to lucía
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{phone}"),
+            Some(&json!({"profile_id": env.profile("lucia")})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    assert!(
+        r.json["detail"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("new connection"),
+        "{}",
+        r.json
+    );
+    // nor read another site into lucía's sensor history: without its token the answer is that the site
+    // cannot change, not a request for a password that would not help
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{site}"),
+            Some(&json!({"config": {"base_url": "https://ns2.rivera.example"}})),
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        (r.status, r.json["detail"]["message"].as_str()),
+        (
+            StatusCode::CONFLICT,
+            Some(ownhealth_core::sources::FEED_KEEPS_ITS_BINDING)
+        ),
+        "{}",
+        r.json
+    );
+    // and even with that site's token
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{site}"),
+            Some(&json!({"config": {"base_url": "https://ns2.rivera.example"}, "secret": "ns2-token"})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{site}"),
+            Some(&json!({"profile_id": env.profile("alex")})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    let bound: Vec<(String, Option<uuid::Uuid>, Option<String>)> =
+        sqlx::query_as("select kind, profile_id, config->>'base_url' from source order by kind")
+            .fetch_all(env.pool())
+            .await?;
+    assert_eq!(
+        bound,
+        [
+            ("health_auto_export".into(), Some(env.profile("alex")), None),
+            (
+                "nightscout".into(),
+                Some(env.profile("lucia")),
+                Some("https://ns.rivera.example".into())
+            ),
+        ]
+    );
+
+    assert_eq!(
+        ownhealth_core::sources::get_source(&mut conn, site_id)
+            .await?
+            .and_then(|s| s.cursor),
+        Some(cursor)
+    );
+    let runs = ownhealth_core::sources::list_runs(&mut conn, phone_id, 10).await?;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, run);
+
+    // everything else still changes, and saving the same person and site again is no move
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{phone}"),
+            Some(&json!({"label": "iPhone viejo", "profile_id": env.profile("alex"), "enabled": false})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{site}"),
+            Some(&json!({"config": {"base_url": "https://ns.rivera.example"}, "poll_seconds": 600})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    Ok(())
+}
+
+/// Wait until a backend waits for a lock that backend `blocker` holds.
+async fn wait_for_lock(pool: &sqlx::PgPool, blocker: i32) -> R {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("no lock wait behind backend {blocker}"))?
+}
+
+/// A phone push whose inbox is switched off while the push waits is refused, stores nothing, and its
+/// run says why: the inbox screen shows the reason, not an internal error.
+#[tokio::test]
+async fn a_push_refused_because_its_inbox_was_switched_off_records_why() -> R {
+    let env = env().await?;
+    let mut c = env.as_user(env.user("alex")).await?;
+    let r = c
+        .post(
+            "/api/inboxes",
+            &json!({"kind": "health_auto_export", "label": "iPhone de Alex", "profile_id": env.profile("alex")}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let id = r.json["id"].as_str().unwrap_or_default().to_string();
+    let source: uuid::Uuid = id.parse()?;
+    let r = c.post0(&format!("/api/inboxes/{id}/token")).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let bearer = format!("Bearer {}", r.json["token"].as_str().unwrap_or_default());
+
+    // switched off in a transaction that has not committed: the push passes its token check, then
+    // waits for the inbox row
+    let mut off = env.pool().begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *off)
+        .await?;
+    sqlx::query("update source set enabled = false where id = $1")
+        .bind(source)
+        .execute(&mut *off)
+        .await?;
+    let body = json!({"data": {"metrics": [{"name": "heart_rate", "units": "count/min",
+        "data": [{"date": "2026-10-01 08:00:00 +0200", "Avg": 61}]}]}});
+    let mut phone = env.anon();
+    let headers = [("authorization", bearer.as_str())];
+    let switch_off = async {
+        wait_for_lock(env.pool(), blocker).await?;
+        off.commit().await?;
+        anyhow::Ok(())
+    };
+    let (pushed, switched) = tokio::join!(
+        phone.send(Method::POST, "/api/ingest/health-auto-export", Some(&body), &headers,),
+        switch_off,
+    );
+    switched?;
+    let r = pushed?;
+    assert_eq!(
+        (r.status, r.json["detail"]["message"].as_str()),
+        (StatusCode::CONFLICT, Some(ownhealth_core::sources::STALE_DELIVERY)),
+        "{}",
+        r.json
+    );
+    let (status, error): (String, Option<String>) =
+        sqlx::query_as("select status, error from source_run where source_id = $1 order by id desc limit 1")
+            .bind(source)
+            .fetch_one(env.pool())
+            .await?;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("error", Some(ownhealth_core::sources::STALE_DELIVERY))
+    );
+    let items: i64 = sqlx::query_scalar("select count(*) from source_item where source_id = $1")
+        .bind(source)
+        .fetch_one(env.pool())
+        .await?;
+    assert_eq!(items, 0);
+    use sha2::Digest as _;
+    let sha: String = sha2::Sha256::digest(serde_json::to_vec(&body)?)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        !env.rt
+            .blobs
+            .exists(ownhealth_core::blobs::BlobOwner::Profile(env.profile("alex")), &sha)
+    );
+    Ok(())
+}
+
 /// A new secret for a source waits for a deletion of the source's profile, which removes the source
 /// and its secret: the change then finds no source.
 #[tokio::test]
