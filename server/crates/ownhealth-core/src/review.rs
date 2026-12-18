@@ -94,7 +94,11 @@ pub struct ReviewItem {
     #[serde(serialize_with = "row::opt_f32")]
     pub row_conf: Option<f32>,
     pub proposed_by_token: Option<Uuid>,
+    /// The documents and src ids the proposing agent read ([`crate::cycle_reach`]): never serialized
+    /// with the item, since a reader sees only the ones [`crate::cycle_reach::review_item`] keeps.
+    #[serde(skip_serializing)]
     pub context_documents: Option<Vec<Uuid>>,
+    #[serde(skip_serializing)]
     pub context_src_ids: Option<Vec<String>>,
     pub status: String,
     pub decided_by: Option<Uuid>,
@@ -178,8 +182,9 @@ static ACCEPT_HANDLERS: LazyLock<RwLock<HashMap<String, AcceptHandler>>> = LazyL
 
 /// An [`AcceptHandler`] that also gets the blob store, for a kind whose accept moves files to another
 /// profile's key (`document_identity`): [`accept_with`] runs it, [`accept`] refuses it.
-/// The handler gets the move's locks, which the decision took before the review item: it moves the
-/// document under them and takes no lock of a lower step after the item.
+/// The handler gets the move's locks, which the decision took before the review item, and whether
+/// the caller holds Cycle authority (`CYCLE_DATA`) on the source profile: it moves the document
+/// under them and takes no lock of a lower step after the item.
 pub type MovingAcceptHandler = for<'c> fn(
     &'c mut PgConnection,
     &'c BlobStore,
@@ -187,6 +192,7 @@ pub type MovingAcceptHandler = for<'c> fn(
     Option<&'c DocumentState>,
     Uuid,
     Option<&'c Value>,
+    bool,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>>;
 
 static MOVING_HANDLERS: LazyLock<RwLock<HashMap<String, MovingAcceptHandler>>> =
@@ -784,11 +790,12 @@ async fn accept_candidate(
 /// Accept an open item (with optional edits). Returns the ids of the rows it created. A kind whose
 /// accept moves files needs the blob store: [`accept_with`].
 pub async fn accept(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, edits: Option<&Value>) -> Result<Vec<Uuid>> {
-    accept_in(conn, None, item_id, user_id, edits, None).await
+    accept_in(conn, None, item_id, user_id, edits, None, false).await
 }
 
 /// [`accept`] with the blob store, which a `document_identity` accept needs to move the document's
-/// files to the new profile's key.
+/// files to the new profile's key. `can_touch_cycle` must be `true` only when the caller holds
+/// Cycle authority (`CYCLE_DATA`) on the document's source profile.
 pub async fn accept_with(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -796,8 +803,9 @@ pub async fn accept_with(
     user_id: Uuid,
     edits: Option<&Value>,
     prelocked: Option<&DocumentState>,
+    can_touch_cycle: bool,
 ) -> Result<Vec<Uuid>> {
-    accept_in(conn, Some(blobs), item_id, user_id, edits, prelocked).await
+    accept_in(conn, Some(blobs), item_id, user_id, edits, prelocked, can_touch_cycle).await
 }
 
 /// Returns the profile id to lock `FOR NO KEY UPDATE` before locking `review_item` for family
@@ -910,6 +918,7 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
     prelocked: Option<&DocumentState>,
+    can_touch_cycle: bool,
 ) -> Result<Vec<Uuid>> {
     let mut decision = conn.begin().await?;
     let conn = &mut *decision;
@@ -944,7 +953,18 @@ async fn accept_in(
         }
     }
     let created = match (moving, handler, blobs) {
-        (Some(h), _, Some(blobs)) => h(&mut *conn, blobs, &item, change.as_ref(), user_id, edits).await?,
+        (Some(h), _, Some(blobs)) => {
+            h(
+                &mut *conn,
+                blobs,
+                &item,
+                change.as_ref(),
+                user_id,
+                edits,
+                can_touch_cycle,
+            )
+            .await?
+        }
         (Some(_), _, None) => {
             return Err(Error::Other(anyhow::anyhow!(
                 "items of kind {} move files: accept them with the blob store",

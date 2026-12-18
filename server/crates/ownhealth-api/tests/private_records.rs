@@ -1870,7 +1870,7 @@ async fn deleting_a_profile_removes_quotes_from_moved_documents() -> R {
     assert_eq!(source["location"]["page"], 1);
     let destination = a.family.profile("sam");
     let mut move_tx = a.rt.pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(
+    ownhealth_ingest_pdf::assign_document_as_system(
         &mut move_tx,
         &a.rt.blobs,
         doc_id,
@@ -3158,68 +3158,59 @@ async fn cycle_entry_rejects_out_of_range_date_and_allows_historical() -> R {
     .await?;
     assert_eq!(st, StatusCode::CREATED, "{corr}");
 
-    // PostgreSQL real date boundaries: proleptic Gregorian minimum -4713-11-24 through chrono::NaiveDate::MAX.
-    let (st, body) = req_as(
+    // Cycle dates run from 0001-01-01 to 9999-12-31 (`validate_cycle_date`): every one exports and
+    // imports as YYYY-MM-DD and no date arithmetic overflows. Dates just outside are refused.
+    for date in ["0000-12-31", "-4713-11-24", "+10000-01-01"] {
+        let (st, body) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            "/profiles/alex/cycle",
+            Some(json!({"date": date, "flow": "light"})),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{date}: {body}");
+    }
+    let (st, first) = req_as(
         &a,
         "alex",
         Method::POST,
         "/profiles/alex/cycle",
-        Some(json!({"date": "-4713-11-23", "flow": "light"})),
+        Some(json!({"date": "0001-01-01", "flow": "light"})),
     )
     .await?;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(st, StatusCode::CREATED, "{first}");
 
-    let (st, bc_min) = req_as(
+    let (st, last) = req_as(
         &a,
         "alex",
         Method::POST,
         "/profiles/alex/cycle",
-        Some(json!({"date": "-4713-11-24", "flow": "light"})),
+        Some(json!({"date": "9999-12-30", "flow": "light"})),
     )
     .await?;
-    assert_eq!(st, StatusCode::CREATED, "{bc_min}");
+    assert_eq!(st, StatusCode::CREATED, "{last}");
+    let last_id = last["id"].as_str().expect("last cycle id");
 
-    let (st, bc_dec) = req_as(
+    let (st, past_end) = req_as(
         &a,
         "alex",
         Method::POST,
-        "/profiles/alex/cycle",
-        Some(json!({"date": "-4713-12-31", "flow": "light"})),
+        &format!("/profiles/alex/cycle/{last_id}/correct"),
+        Some(json!({"date": "+10000-01-01", "flow": "medium", "reason": "Synthetic correction past the end"})),
     )
     .await?;
-    assert_eq!(st, StatusCode::CREATED, "{bc_dec}");
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{past_end}");
 
-    let max_date = chrono::NaiveDate::MAX.to_string();
-    let (st, max_ok) = req_as(
+    let (st, at_end) = req_as(
         &a,
         "alex",
         Method::POST,
-        "/profiles/alex/cycle",
-        Some(json!({"date": max_date, "flow": "light"})),
+        &format!("/profiles/alex/cycle/{last_id}/correct"),
+        Some(json!({"date": "9999-12-31", "flow": "medium", "reason": "Synthetic correction to the last day"})),
     )
     .await?;
-    assert_eq!(st, StatusCode::CREATED, "{max_ok}");
-
-    let (st, far_future) = req_as(
-        &a,
-        "alex",
-        Method::POST,
-        "/profiles/alex/cycle",
-        Some(json!({"date": "+10000-01-01", "flow": "light"})),
-    )
-    .await?;
-    assert_eq!(st, StatusCode::CREATED, "{far_future}");
-    let future_id = far_future["id"].as_str().expect("future cycle id");
-
-    let (st, far_future_corr) = req_as(
-        &a,
-        "alex",
-        Method::POST,
-        &format!("/profiles/alex/cycle/{future_id}/correct"),
-        Some(json!({"date": "+10000-01-02", "flow": "medium", "reason": "Synthetic far-future correction"})),
-    )
-    .await?;
-    assert_eq!(st, StatusCode::CREATED, "{far_future_corr}");
+    assert_eq!(st, StatusCode::CREATED, "{at_end}");
     Ok(())
 }
 

@@ -72,6 +72,30 @@ pub fn validate_postgres_date(field: &str, date: NaiveDate) -> Result<()> {
     Ok(())
 }
 
+/// The first and last day a cycle record may name: years 1 to 9999, the dates the cycle CSV writes and
+/// reads as `YYYY-MM-DD` (`cycle_csv`). One bound for every cycle writer (a daily entry, a period, an
+/// import row), so every stored cycle record survives an export and a re-import unchanged, and the
+/// day arithmetic of a period or a history never reaches the end of the calendar.
+// A const `match`: an invalid literal stops the build, and nothing can panic at run time.
+pub const CYCLE_DATE_MIN: NaiveDate = match NaiveDate::from_ymd_opt(1, 1, 1) {
+    Some(date) => date,
+    None => panic!("0001-01-01 is a date"),
+};
+pub const CYCLE_DATE_MAX: NaiveDate = match NaiveDate::from_ymd_opt(9999, 12, 31) {
+    Some(date) => date,
+    None => panic!("9999-12-31 is a date"),
+};
+
+/// Refuse a cycle date outside [`CYCLE_DATE_MIN`]..=[`CYCLE_DATE_MAX`], naming the field.
+pub fn validate_cycle_date(field: &str, date: NaiveDate) -> Result<()> {
+    if !(CYCLE_DATE_MIN..=CYCLE_DATE_MAX).contains(&date) {
+        return Err(Error::Invalid(format!(
+            "{field} must be a date from 0001-01-01 to 9999-12-31."
+        )));
+    }
+    Ok(())
+}
+
 fn check_no_nul(field: &str, value: &str) -> Result<()> {
     if value.contains('\0') {
         return Err(Error::Invalid(format!("{field} cannot contain NUL characters.")));
@@ -545,7 +569,7 @@ const CYCLE_COLS: &str = "id, profile_id, entry_date, flow, pain, symptoms, note
                           supersedes, superseded_at, sensitivity";
 
 fn validate_cycle_entry(input: &CycleEntryIn) -> Result<(Option<String>, Vec<String>, Vec<String>)> {
-    validate_postgres_date("cycle date", input.date)?;
+    validate_cycle_date("cycle date", input.date)?;
     if let Some(flow) = &input.flow
         && !CYCLE_FLOWS.contains(&flow.as_str())
     {
@@ -672,6 +696,7 @@ pub async fn add_cycle_entry(
     }
     require_sensitive_write(perm, "cycle records")?;
     let (note, symptoms, sensitivity) = validate_cycle_entry(input)?;
+    crate::cycle_history::claim_write_xid(&mut *conn, perm.profile.id).await?;
 
     let existing: Option<Uuid> = sqlx::query_scalar(
         "select id from cycle_entry where profile_id = $1 and entry_date = $2 and status = 'current' for update",
@@ -690,8 +715,8 @@ pub async fn add_cycle_entry(
     let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     let sql = format!(
         "insert into cycle_entry (profile_id, entry_date, flow, pain, symptoms, note, \
-         src_id, accepted_by, sensitivity) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         src_id, accepted_by, sensitivity, recorded_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp()) \
          returning {CYCLE_COLS}"
     );
     let row = sqlx::query_as::<_, CycleEntryRow>(AssertSqlSafe(sql.as_str()))
@@ -719,6 +744,11 @@ pub async fn add_cycle_entry(
     Ok(row)
 }
 
+/// The moment a replacement is recorded: the moment its predecessor (`$9`) stopped being current,
+/// so the two versions change places at one instant and no cutoff sees both as current (a resumed
+/// page reads at its first page's cutoff, `ownhealth-mcp` `committed_cutoff`).
+const REPLACES_AT: &str = "(select p.superseded_at from cycle_entry p where p.id = $9)";
+
 #[allow(clippy::too_many_arguments)]
 pub async fn correct_cycle_entry(
     conn: &mut PgConnection,
@@ -732,6 +762,7 @@ pub async fn correct_cycle_entry(
 ) -> Result<CycleEntryRow> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm, "cycle records")?;
+    crate::cycle_history::claim_write_xid(&mut *conn, perm.profile.id).await?;
 
     let lock_sql = format!("select {CYCLE_COLS} from cycle_entry where id = $1 for update");
     let Some(old) = sqlx::query_as::<_, CycleEntryRow>(AssertSqlSafe(lock_sql.as_str()))
@@ -788,8 +819,8 @@ pub async fn correct_cycle_entry(
 
     let insert_sql = format!(
         "insert into cycle_entry (profile_id, entry_date, flow, pain, symptoms, note, \
-         src_id, accepted_by, supersedes, sensitivity) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         src_id, accepted_by, supersedes, sensitivity, recorded_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, {REPLACES_AT}) \
          returning {CYCLE_COLS}"
     );
     let row = sqlx::query_as::<_, CycleEntryRow>(AssertSqlSafe(insert_sql.as_str()))
@@ -818,6 +849,7 @@ pub async fn correct_cycle_entry(
 pub async fn retract_cycle_entry(conn: &mut PgConnection, perm: &Permission, id: Uuid, reason: &str) -> Result<()> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm, "cycle records")?;
+    crate::cycle_history::claim_write_xid(&mut *conn, perm.profile.id).await?;
 
     let lock_sql = format!("select {CYCLE_COLS} from cycle_entry where id = $1 for update");
     let Some(old) = sqlx::query_as::<_, CycleEntryRow>(AssertSqlSafe(lock_sql.as_str()))
