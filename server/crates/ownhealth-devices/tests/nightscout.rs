@@ -544,6 +544,54 @@ async fn a_future_dated_entry_does_not_stop_later_imports() -> R {
     Ok(())
 }
 
+/// The source snapshot is taken before the network request. A newer run can already have advanced
+/// the cursor, or the person can have disabled this feed and set up another one.
+#[tokio::test]
+async fn stale_nightscout_poll_cannot_write_samples_or_move_the_cursor() -> R {
+    let env = Env::new().await?;
+    let now = Utc::now().duration_trunc(Duration::minutes(5))?;
+    let old = serve(fake_with(&[(now, 90.0)], "Old")).await?;
+    let new = serve(fake_with(&[(now - Duration::days(7), 80.0), (now, 150.0)], "New")).await?;
+    let source = ns_source(&env, &old, "v1", Some(TOKEN), true).await?;
+    let mut conn = env.db.pool.acquire().await?;
+    let advanced = json!({"date_ms": now.timestamp_millis()});
+    sources::save_cursor(&mut conn, source.id, &advanced).await?;
+    stale_refusal(nightscout::poll_nightscout(env.ctx.clone(), source.clone()).await)?;
+    let latest = sources::get_source(&mut conn, source.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("source"))?;
+    sqlx::query("update source set enabled = false where id = $1")
+        .bind(source.id)
+        .execute(&mut *conn)
+        .await?;
+    let replacement = ns_source(&env, &new, "v1", Some(TOKEN), true).await?;
+    assert_eq!(poll(&env, replacement.id).await?["items_new"], 2);
+    stale_refusal(nightscout::poll_nightscout(env.ctx.clone(), latest).await)?;
+    let values: Vec<f64> = sqlx::query_scalar("select v::float8 from wearable_sample where profile_id = $1 order by t")
+        .bind(env.fam.profile("lucia"))
+        .fetch_all(&mut *conn)
+        .await?;
+    assert_eq!(values, [80.0, 150.0]);
+    assert_eq!(
+        sources::get_source(&mut conn, source.id).await?.and_then(|s| s.cursor),
+        Some(advanced)
+    );
+    Ok(())
+}
+
+/// A poll refused because its feed changed while it read the site: the lifecycle refusal, by its text.
+fn stale_refusal(polled: Result<sources::RunOutcome, jobs::JobError>) -> R {
+    let Err(refused) = polled else {
+        anyhow::bail!("a stale poll was let through: {polled:?}");
+    };
+    assert_eq!(
+        (refused.type_name.as_str(), refused.message.as_str()),
+        ("LifecycleError", sources::STALE_DELIVERY),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
 /// Readings every minute from `from`, `n` of them, with value `v` (below 39: a sensor status code).
 fn minutes(from: DateTime<Utc>, n: i64, v: f64) -> Vec<(DateTime<Utc>, f64)> {
     (0..n).map(|i| (from + Duration::minutes(i), v)).collect()

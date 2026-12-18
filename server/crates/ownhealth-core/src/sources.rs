@@ -52,7 +52,7 @@ pub const TOKEN_PREFIX: &str = "oh_ing_";
 
 const COLS: &str = "id, household_id, profile_id, kind, label, config, secret_id, token_prefix, enabled, poll_seconds, \
     cursor, last_run_at, last_success_at, last_error_at, last_error, consecutive_failures, \
-    created_by, created_at, oauth_grant_id";
+    created_by, created_at, oauth_grant_id, delivery_generation";
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct Source {
@@ -77,6 +77,9 @@ pub struct Source {
     /// The grant in effect when this source snapshot was loaded.
     #[serde(skip_serializing)]
     pub oauth_grant_id: Option<Uuid>,
+    /// A disable invalidates earlier snapshots without rotating the push token.
+    #[serde(skip_serializing)]
+    pub delivery_generation: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +172,93 @@ pub async fn list_sources(conn: &mut PgConnection, household_id: Uuid) -> Result
         .await?)
 }
 
+/// Kinds that carry one person's readings from one place: a phone's Health Auto Export pushes or iOS
+/// Shortcut, and a Nightscout site. Each is bound for life to its person and, when it reads a site, to
+/// that site's address ([`site_address`]): its token, cursor, run history and readings belong to that
+/// binding. Pointing it elsewhere would write the next delivery (the phone keeps sending, the cursor
+/// skips the new site's history) into the wrong place, so another person or another site is a new
+/// connection, and this one keeps its history until it is switched off or deleted.
+pub const PERSONAL_FEED_KINDS: [&str; 3] = ["shortcut", "health_auto_export", "nightscout"];
+
+/// Shared by the secret destination check and the personal feed binding. Older sites use `url`.
+pub fn site_address(config: &Value) -> (&Value, bool) {
+    let url = config
+        .get("base_url")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&config["url"]);
+    (url, config["allow_private"].as_bool().unwrap_or(false))
+}
+
+fn same_feed(source: &Source, profile_id: Option<Uuid>, config: &Value) -> bool {
+    source.profile_id == profile_id
+        && (source.kind != "nightscout" || site_address(&source.config) == site_address(config))
+}
+
+/// Why a personal feed's delivery is refused when its inbox moved, was switched off or went while the
+/// delivery waited. Nothing of the delivery is stored.
+pub const STALE_DELIVERY: &str = "This delivery is out of date. Check the connection and try again.";
+
+/// Why a personal feed cannot be pointed at another person or site.
+pub const FEED_KEEPS_ITS_BINDING: &str = "This connection keeps its person, address and history. Switch it off and add \
+                                          a new connection for another person or site.";
+
+/// Refuse a change of a personal feed's person or site (`None`: that part stays). Other kinds pass.
+pub fn check_feed_binding(source: &Source, profile_id: Option<Option<Uuid>>, config: Option<&Value>) -> Result<()> {
+    if PERSONAL_FEED_KINDS.contains(&source.kind.as_str())
+        && !same_feed(
+            source,
+            profile_id.unwrap_or(source.profile_id),
+            config.unwrap_or(&source.config),
+        )
+    {
+        return Err(Error::Lifecycle(FEED_KEEPS_ITS_BINDING.into()));
+    }
+    Ok(())
+}
+
+/// Recheck a snapshot in the transaction that writes its delivery. A late poll must not write over
+/// another run's watermark, and switching off the old feed also stops deliveries already in flight.
+///
+/// The profile first, then the source row, as profile deletion takes them: the delivery then writes
+/// rows of the profile (its foreign keys lock it) and files documents (`arrive` locks it `FOR SHARE`),
+/// so a delivery that held the source while it waited for the profile would wait in a cycle with a
+/// deletion. `FOR SHARE` is the strongest mode the delivery asks for later, so it never upgrades.
+pub async fn lock_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> Result<()> {
+    let stale = || Error::Lifecycle(STALE_DELIVERY.into());
+    let profile = snapshot.profile_id.ok_or_else(stale)?;
+    let alive = crate::review_locks::lock_connector_source(
+        &mut *conn,
+        profile,
+        crate::lock_set::RowMode::Share,
+        snapshot.id,
+        crate::lock_set::RowMode::Update,
+    )
+    .await?;
+    if !alive {
+        return Err(stale());
+    }
+    check_personal_feed(conn, snapshot).await
+}
+
+/// [`lock_personal_feed`]'s recheck for a caller whose locks already hold the source row (a phone
+/// push's plan holds it `FOR NO KEY UPDATE`, which keeps any change of the source out): taking
+/// [`lock_personal_feed`]'s locks there would upgrade the plan's profile lock and its source lock.
+pub async fn check_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> Result<()> {
+    let current = query_source(conn, snapshot.id, false).await?;
+    if !current.is_some_and(|s| {
+        s.enabled
+            && s.delivery_generation == snapshot.delivery_generation
+            && s.kind == snapshot.kind
+            && PERSONAL_FEED_KINDS.contains(&s.kind.as_str())
+            && same_feed(&s, snapshot.profile_id, &snapshot.config)
+            && s.token_prefix == snapshot.token_prefix
+            && (s.kind != "nightscout" || s.cursor == snapshot.cursor)
+    }) {
+        return Err(Error::Lifecycle(STALE_DELIVERY.into()));
+    }
+    Ok(())
+}
+
 /// Lock a source for a change in the caller's transaction: its current profile and `destination`
 /// in profile order, as profile deletion takes them, then the source row. Take it before writing any
 /// row the source owns, such as its secret. False when the source is gone.
@@ -192,6 +282,13 @@ pub async fn update_source(conn: &mut PgConnection, id: Uuid, p: &SourcePatch) -
     let mut tx = sqlx::Connection::begin(conn).await?;
     if !crate::review_locks::lock_source_for_review(&mut tx, id, p.profile_id.flatten(), false).await? {
         return Err(Error::NotFound("Unknown source.".into()));
+    }
+    if p.profile_id.is_some() || p.config.is_some() {
+        // the row is locked above, in the review order: read it as it stands
+        let current = query_source(&mut tx, id, false)
+            .await?
+            .ok_or_else(|| Error::NotFound("Unknown source.".into()))?;
+        check_feed_binding(&current, p.profile_id, p.config.as_ref())?;
     }
     let row: Option<Source> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(id)
