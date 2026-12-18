@@ -991,8 +991,8 @@ fn relative_aliases_for(sql: &str, rel_ctes: &BTreeSet<String>) -> BTreeSet<Stri
                 .expect("table name")
                 .as_str(),
         );
-        let is_rel = parts.last().is_some_and(|t| t == "family_member")
-            || (parts.len() == 1 && rel_ctes.contains(&parts[0]));
+        let is_rel =
+            parts.last().is_some_and(|t| t == "family_member") || (parts.len() == 1 && rel_ctes.contains(&parts[0]));
         if !is_rel {
             continue;
         }
@@ -1001,11 +1001,7 @@ fn relative_aliases_for(sql: &str, rel_ctes: &BTreeSet<String>) -> BTreeSet<Stri
             Some(raw) if raw.starts_with('"') => sql_ident(&raw),
             Some(raw) => {
                 let a = raw.to_lowercase();
-                if is_sql_clause_keyword(&a) {
-                    fallback
-                } else {
-                    a
-                }
+                if is_sql_clause_keyword(&a) { fallback } else { a }
             }
             None => fallback,
         };
