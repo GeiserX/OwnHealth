@@ -306,7 +306,7 @@ fn classify(text: &str) -> Printed<'_> {
     // a flag stays a flag with a method note glued to it (`L(calc)`, `H(calc)`): the note is no
     // evidence of a unit, so the flag and litre rules read the word without it
     let bare = ownhealth_normalize::units::method_note(text)
-        .and(text.rfind('('))
+        .and(text.rfind(['(', '\u{ff08}']))
         .map_or(text, |i| text[..i].trim_end());
     if bare == "L" {
         Printed::FlagOrLitre
@@ -398,8 +398,11 @@ fn with_note(after: &[Printed<'_>], mut unit: String, next: usize) -> String {
 }
 
 /// A method note printed alone where the unit would be (`(calc)` on a ratio), after any range or
-/// flag: the page shows the note and no unit.
+/// flag: the page shows the note and no unit. A unit printed after the note is a unit shown.
 fn note_alone<'a>(after: &[Printed<'a>]) -> Option<&'a str> {
+    if after.iter().any(|p| matches!(p, Printed::Unit(_))) {
+        return None;
+    }
     match after.iter().find(|p| !matches!(p, Printed::Range | Printed::Flag))? {
         Printed::Other(note) if ownhealth_normalize::units::method_note(note).is_some() => Some(note),
         _ => None,
@@ -520,7 +523,13 @@ mod tests {
             w("L(calc)", 330.0, 150.0, 365.0),
         ];
         let value_glued = vec![w("LDL", 56.0, 150.0, 80.0), w("100L(calc)", 300.0, 150.0, 350.0)];
-        for page in [apart, glued, value_glued] {
+        // the note read in fullwidth parentheses is the same note
+        let fullwidth = vec![
+            w("LDL", 56.0, 150.0, 80.0),
+            w("100", 300.0, 150.0, 315.0),
+            w("L\u{ff08}calc\u{ff09}", 330.0, 150.0, 365.0),
+        ];
+        for page in [apart, glued, value_glued, fullwidth] {
             assert!(ground_row(&page, "LDL", "100", Some("L"), None).is_none());
             assert!(ground_row(&page, "LDL", "100", Some("L (calc)"), None).is_none());
         }
@@ -557,6 +566,14 @@ mod tests {
         assert!(ground_row(&page, "Ratio", "3.5", Some("(calc)"), None).is_some());
         assert!(ground_row(&page, "Ratio", "3.5", Some("mg/dL (calc)"), None).is_none());
         assert!(ground_row(&page, "Ratio", "3.5", Some("mg/dL"), None).is_some());
+        // a unit printed after the note: the page shows a unit, not the note alone
+        let unit_after = [
+            w("Ratio", 56.0, 150.0, 85.0),
+            w("3.5", 300.0, 150.0, 315.0),
+            w("(calc)", 330.0, 150.0, 360.0),
+            w("mg/dL", 370.0, 150.0, 400.0),
+        ];
+        assert!(ground_row(&unit_after, "Ratio", "3.5", Some("(calc)"), None).is_none());
     }
 
     #[test]
