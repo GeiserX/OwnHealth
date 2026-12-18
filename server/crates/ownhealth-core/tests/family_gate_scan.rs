@@ -1020,8 +1020,10 @@ fn relative_aliases_for(sql: &str, rel_ctes: &BTreeSet<String>) -> BTreeSet<Stri
     let clean = String::from_utf8(strip_sql_noise(sql)).expect("valid utf-8");
     let quoted = double_quoted_spans(&clean);
     let table_pat = r#"(?:only\s+(?:\(\s*((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*))\s*\)|((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*)))|((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*)))"#;
-    let kw_pat = Regex::new(&format!(r"(?i)\b(?:from|join|update|into|using)\s+(?:\(\s*)*{table_pat}"))
-        .expect("keyword alias pattern");
+    let kw_pat = Regex::new(&format!(
+        r"(?i)\b(?:from|join|update|into|using)\s+(?:\(\s*)*{table_pat}"
+    ))
+    .expect("keyword alias pattern");
     let comma_pat = Regex::new(&format!(r"(?i),\s*{table_pat}")).expect("comma alias pattern");
     let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*)"#).expect("next alias pattern");
     let mut out = BTreeSet::new();
@@ -1038,8 +1040,8 @@ fn relative_aliases_for(sql: &str, rel_ctes: &BTreeSet<String>) -> BTreeSet<Stri
                     .expect("table name")
                     .as_str(),
             );
-            let is_rel =
-                parts.last().is_some_and(|t| t == "family_member") || (parts.len() == 1 && rel_ctes.contains(&parts[0]));
+            let is_rel = parts.last().is_some_and(|t| t == "family_member")
+                || (parts.len() == 1 && rel_ctes.contains(&parts[0]));
             if !is_rel {
                 continue;
             }
