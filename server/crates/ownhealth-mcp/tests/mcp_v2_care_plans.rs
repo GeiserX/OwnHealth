@@ -1496,13 +1496,33 @@ async fn links_retracted_or_recorded_after_as_of_are_omitted() -> R {
         let mut cursor = page["next_cursor"].clone();
         assert!(cursor.is_string());
 
-        // The next page uses its original as_of. Only the linked fixture moves past that cutoff.
+        // The next page uses its original as_of. Move the linked fixture strictly past that cutoff
+        // while keeping it at or before the next page's current database time.
+        let page1_done: DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?;
         w.exec(&format!(
             "alter table {table} disable trigger user;
-             update {table} set recorded_at = clock_timestamp() where id = '{linked}';
-             alter table {table} enable trigger user;"
+             update {table}
+                set recorded_at = greatest(recorded_at, '{}'::timestamptz) + interval '1 microsecond'
+              where id = '{linked}';
+             alter table {table} enable trigger user;",
+            page1_done.to_rfc3339(),
         ))
         .await?;
+        let moved_at: DateTime<chrono::Utc> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select recorded_at from {table} where id = $1"
+        )))
+        .bind(linked)
+        .fetch_one(&mut *conn)
+        .await?;
+        while sqlx::query_scalar::<_, DateTime<chrono::Utc>>("select now()")
+            .fetch_one(&mut *conn)
+            .await?
+            < moved_at
+        {
+            tokio::task::yield_now().await;
+        }
         let mut found = false;
         while cursor.is_string() {
             let mut args = page_args.clone();
@@ -1594,7 +1614,7 @@ async fn live_mcp_care_changes_can_link_records_committed_after_transaction_star
     let secret = &w.rt.settings.secret_key;
     let mut refused = Vec::new();
 
-    for (kind, linked_kind, link, _) in CARE_LINKS {
+    for (kind, linked_kind, link, table) in CARE_LINKS {
         let domain = if kind == "appointment" {
             &APPOINTMENT
         } else {
@@ -1607,6 +1627,14 @@ async fn live_mcp_care_changes_can_link_records_committed_after_transaction_star
             .await?;
         // The fixture commits on a separate connection. The primary target predates this transaction.
         let recent = seed_link_from(&w, "alex", linked_kind, false, &SrcRef::New(manual(pid))).await?;
+        w.exec(&format!(
+            "alter table {table} disable trigger user;
+             update {table} set recorded_at = '{}'::timestamptz + interval '1 hour' where id = '{}';
+             alter table {table} enable trigger user;",
+            started.to_rfc3339(),
+            recent.id,
+        ))
+        .await?;
         let row = ownhealth_core::records::get_record(&mut tx, linked_kind, recent.id)
             .await?
             .context("committed linked record")?;
