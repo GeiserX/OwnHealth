@@ -610,16 +610,16 @@ impl LockPlan for RetryLockedPlan {
                 let _ = paused.send(());
                 let _ = resume.await;
             }
-            let matched: Vec<LockedOriginal> = rows
-                .into_iter()
-                .filter_map(|(item_id, original, household_id, profile_id, source_id, sha, filename)| {
-                    if profile_id != Some(rule_profile_id) {
-                        return None;
-                    }
-                    let source_id = source_id?;
-                    Some((item_id, original, household_id, rule_profile_id, source_id, sha, filename))
-                })
-                .collect();
+            let mut matched = Vec::new();
+            for (item_id, original, household_id, profile_id, source_id, sha, filename) in rows {
+                if profile_id != Some(rule_profile_id) {
+                    continue;
+                }
+                let Some(source_id) = source_id else {
+                    continue;
+                };
+                matched.push((item_id, original, household_id, rule_profile_id, source_id, sha, filename));
+            }
             if matched.is_empty() {
                 return Ok(None);
             }
