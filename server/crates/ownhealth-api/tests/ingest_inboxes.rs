@@ -964,6 +964,71 @@ async fn a_shortcut_waiting_for_a_file_does_not_block_disabling_its_source() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_paused_shortcut_stays_rejected_after_disable_and_reenable() -> R {
+    use ownhealth_core::lock_set::{self, BlobMode};
+    let a = app().await?;
+    let (source, token) = push_source(&a, "shortcut", Some("lucia")).await?;
+    let bearer = format!("Bearer {token}");
+    let pdf = report("LN-SC-REENABLE");
+    let sha: String = sqlx::query_scalar("select encode(sha256($1), 'hex')")
+        .bind(&pdf)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let mut gate = a.rt.pool.begin().await?;
+    lock_set::lock_blob(&mut gate, a.family.profile("lucia"), &sha, BlobMode::Exclusive).await?;
+    let req = push(
+        "/ingest/shortcut",
+        &[("authorization", &bearer)],
+        multipart(&[], &[("file", "Report.pdf", &pdf)]),
+    )?;
+    let toggle = async {
+        let started = Instant::now();
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_locks where locktype = 'advisory' and not granted
+                 and pg_backend_pid() = any(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *gate)
+            .await?;
+            if waiting {
+                break;
+            }
+            anyhow::ensure!(started.elapsed() < Duration::from_secs(15), "no wait for the file");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        sqlx::query("set local lock_timeout = '1s'").execute(&mut *gate).await?;
+        sqlx::query("update source set enabled = false where id = $1")
+            .bind(source.id)
+            .execute(&mut *gate)
+            .await?;
+        sqlx::query("update source set enabled = true where id = $1")
+            .bind(source.id)
+            .execute(&mut *gate)
+            .await?;
+        gate.commit().await?;
+        anyhow::Ok(())
+    };
+    let (pushed, toggled) = tokio::join!(a.send(req), toggle);
+    toggled?;
+    let (status, value) = pushed?;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["detail"]["message"], sources::STALE_DELIVERY);
+    assert_eq!(a.count("select count(*) from document").await?, 0);
+
+    // A new delivery authenticated after re-enabling uses the new generation and is accepted.
+    let (status, value) = a
+        .send(push(
+            "/ingest/shortcut",
+            &[("authorization", &bearer)],
+            multipart(&[], &[("file", "Report.pdf", &pdf)]),
+        )?)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(a.count("select count(*) from document").await?, 1);
+    Ok(())
+}
+
 // --------------------------------------------- dedup across the inboxes ----
 
 fn b64(data: &[u8]) -> String {
