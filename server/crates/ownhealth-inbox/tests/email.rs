@@ -1475,6 +1475,8 @@ async fn a_held_mail_waiting_two_days_keeps_its_key_and_file_through_the_sweep()
 
 #[tokio::test]
 async fn retry_locked_skips_original_moved_after_initial_read() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+
     let env = Env::new().await?;
     let source = env.mailbox(json!({})).await?;
     let locked = lock(&slip(), "12345678Z")?;
