@@ -1318,7 +1318,12 @@ impl Run<'_> {
             .pull
             .as_ref()
             .is_some_and(|p| p.unmapped.get(rtype).is_some_and(|g| g.keys.contains(&key)));
-        if grouped || ownhealth_core::dedup::pulled_before(&mut *conn, source_id, &key, self.profile.id).await? {
+        let pulled_before = ownhealth_core::dedup::pulled_before(&mut *conn, source_id, &key, self.profile.id).await?;
+        let pregnancy_projection =
+            matches!(m.as_ref(), Some(Mapped::Log { spec, .. }) if spec.kind == "pregnancy_episode");
+        let already_projected =
+            pregnancy_projection && self.pregnancy_projection_recorded(&mut *conn, source_id, &key).await?;
+        if grouped || pulled_before && (!pregnancy_projection || already_projected) {
             self.tally.duplicate += 1;
             self.skipped("duplicate");
             return Ok(());
@@ -1340,6 +1345,32 @@ impl Run<'_> {
             Held::Elsewhere => self.tally.duplicate += 1,
         }
         Ok(())
+    }
+
+    /// A receipt written by an older connector importer can point at an active bundle without
+    /// having projected an EpisodeOfCare. Such a receipt must not hide the pregnancy projection
+    /// added later. A receipt written by this importer has either a pregnancy row or its review
+    /// item on the same document, including a dismissed decision that should remain a duplicate.
+    async fn pregnancy_projection_recorded(&self, conn: &mut PgConnection, source_id: Uuid, key: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "select exists (\
+                 select 1 from source_item i\
+                 join src s on s.document_id = i.document_id\
+                 join pregnancy_episode p on p.src_id = s.id and p.profile_id = i.profile_id\
+                 where i.source_id = $1 and i.external_id = $2 and i.profile_id = $3\
+             ) or exists (\
+                 select 1 from source_item i\
+                 join review_item r on r.document_id = i.document_id and r.profile_id = i.profile_id\
+                 where i.source_id = $1 and i.external_id = $2 and i.profile_id = $3\
+                   and r.payload->>'projection' = 'health_log'\
+                   and r.payload->>'record_kind' = 'pregnancy_episode'\
+             )",
+        )
+        .bind(source_id)
+        .bind(key)
+        .bind(self.profile.id)
+        .fetch_one(conn)
+        .await?)
     }
 
     /// A pull's Observation, row by row: each row (the value, or a panel's component) has its own

@@ -421,11 +421,13 @@ fn pregnancy_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, Str
             .and_then(text)
             .map(Value::String),
     );
-    put(
-        &mut out,
-        "ended_on",
-        text(&r["period"]["end"]).map(|s| json!(received_date(&s).0)),
-    );
+    if let Some(end) = text(&r["period"]["end"]) {
+        let (day, precision) = received_date(&end);
+        if precision.is_some() {
+            return Err("period.end: a pregnancy end must include a full day".into());
+        }
+        out.insert("ended_on".into(), json!(day));
+    }
     put(&mut out, "outcome", code(PREGNANCY_OUTCOME_URL).map(Value::String));
     put(&mut out, "dating_source", code(DATING_SOURCE_URL).map(Value::String));
     put(
@@ -596,5 +598,17 @@ mod tests {
         ] {
             normalize(PREGNANCY_EPISODE, ok.as_object().expect("object"), None).expect("valid");
         }
+    }
+
+    #[test]
+    fn a_pregnancy_rejects_a_partial_fhir_end_date() {
+        let resource = json!({
+            "resourceType": "EpisodeOfCare",
+            "status": "finished",
+            "type": [{"coding": [{"system": RECORD_KIND_SYSTEM, "code": "pregnancy_episode"}]}],
+            "period": {"start": "2026-01-01", "end": "2026-03"}
+        });
+        let err = pregnancy_from_fhir(&resource).expect_err("a month is not an end day");
+        assert!(err.contains("full day"), "{err}");
     }
 }

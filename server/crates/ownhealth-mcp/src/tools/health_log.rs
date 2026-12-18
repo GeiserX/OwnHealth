@@ -707,6 +707,19 @@ async fn prepared(
     draft: ChangeDraft,
 ) -> ToolResult<PreparedChange> {
     let candidate = prepare(conn, ctx, spec, &draft).await?;
+    let next_fields = (!spec.forced_labels.is_empty())
+        .then(|| {
+            candidate.fields.as_ref().map(|fields| {
+                let mut next = fields.clone();
+                let mut labels = candidate.labels.clone().unwrap_or_default();
+                labels.extend(spec.forced_labels.iter().map(|label| (*label).to_string()));
+                labels.sort();
+                labels.dedup();
+                next.insert("sensitivity".into(), json!(labels));
+                next
+            })
+        })
+        .flatten();
     Ok(PreparedChange {
         document: None,
         payload: McpChange {
@@ -716,7 +729,7 @@ async fn prepared(
             manage: false,
             checks: Vec::new(),
             previous_fields: candidate.before,
-            next_fields: None,
+            next_fields,
             required_documents: Vec::new(),
             replaces_note: None,
         },

@@ -501,6 +501,20 @@ async fn an_agent_proposes_a_pregnancy_only_with_read_sensitive_and_never_sees_o
     assert_eq!(current["fields"]["estimated_due_on"], "2026-12-05", "kept");
     assert_eq!(current["fields"]["sensitivity"], json!(["reproductive"]));
 
+    let clear_labels = proposed(
+        &full,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "pregnancy_episode", "op": "correct",
+               "target": {"id": current["id"], "version": current["version"]}, "reason": "keep it private",
+               "fields": {"sensitivity": []}}),
+    )
+    .await?;
+    let mut conn = w.conn().await?;
+    let next: Value = sqlx::query_scalar("select payload->'next_fields' from review_item where id = $1")
+        .bind(clear_labels)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(next["sensitivity"], json!(["reproductive"]), "{next}");
+
     let refused = narrow
         .call(
             "list_records",

@@ -22,6 +22,7 @@ use ownhealth_core::net::Egress;
 use ownhealth_core::records::list_records;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::sources::{NewSource, create_source};
+use ownhealth_ingest_structured::fhir::pull_key;
 use ownhealth_ingest_structured::fhir::{PullSummary, import_fhir, import_pull};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -53,6 +54,14 @@ fn back_pain() -> Value {
 fn care_plan() -> Value {
     json!({"resourceType": "CarePlan", "id": "cp-1", "status": "active", "intent": "plan",
            "subject": {"reference": "Patient/alex-rivera"}})
+}
+
+fn pregnancy() -> Value {
+    json!({"resourceType": "EpisodeOfCare", "id": "preg-1", "meta": {"versionId": "1"},
+           "status": "active",
+           "type": [{"coding": [{"system": "urn:ownhealth:record-kind", "code": "pregnancy_episode"}]}],
+           "period": {"start": "2026-03"},
+           "patient": {"reference": "Patient/alex-rivera"}})
 }
 
 fn eob(n: usize) -> Value {
@@ -240,6 +249,36 @@ async fn a_pull_that_comes_again_adds_nothing_after_a_person_dismissed_its_items
         .find(|k| k.starts_with("CarePlan/cp-1@sha-"))
         .expect("no versionId: keyed by its JSON");
     assert_eq!(plan.len(), "CarePlan/cp-1@sha-".len() + 16, "{plan}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_legacy_receipt_does_not_hide_the_new_pregnancy_projection() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let bytes = searchset("legacy-pregnancy", vec![pregnancy()]);
+    let doc = store_pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+    let resource = pregnancy();
+    ownhealth_core::dedup::record_pulled(
+        &mut tx,
+        source,
+        &pull_key(&resource),
+        "00".repeat(32).as_str(),
+        doc,
+        fam.profile("alex"),
+    )
+    .await?;
+
+    let summary = import_pull(&mut tx, &env.blobs, source, doc).await?;
+    assert_eq!(summary.new, 1, "the old raw receipt must be projected");
+    assert_eq!(summary.duplicate, 0, "{summary:?}");
+    let count: i64 = sqlx::query_scalar("select count(*) from pregnancy_episode where profile_id = $1")
+        .bind(fam.profile("alex"))
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(count, 1);
     Ok(())
 }
 
