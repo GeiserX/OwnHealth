@@ -165,7 +165,12 @@ fn bounds_unit<'a>(
         None => (display.or(ucum), ucum),
         Some(RefBasis { unit: None, .. }) => (None, None),
         Some(RefBasis { unit: Some(u), .. }) if Some(u.as_str()) == ucum => (display.or(ucum), ucum),
-        Some(RefBasis { unit: Some(u), .. }) => (Some(u.as_str()), Some(u.as_str())),
+        Some(RefBasis { unit: Some(u), .. }) => {
+            // UCUM codes are printable ASCII without whitespace; display-only labels such as
+            // `"custom pressure"` or `"células/µL"` keep their label without a UCUM code/system.
+            let code = (!u.is_empty() && u.bytes().all(|b| b.is_ascii_graphic())).then_some(u.as_str());
+            (Some(u.as_str()), code)
+        }
     }
 }
 
@@ -1613,5 +1618,16 @@ mod tests {
             "cross-scale basis must emit UCUM code alongside unit: {diff_scale}"
         );
         assert_eq!(diff_scale["referenceRange"][0]["low"]["system"], json!(UCUM));
+
+        // Display-only basis unit (e.g. `"custom pressure"`) must keep its display label without
+        // emitting a UCUM `code` or `system`.
+        obs.ref_basis.as_mut().expect("basis").unit = Some("custom pressure".into());
+        let display_only = stored_observation(&obs, "final", timing, ValuePart::Resource);
+        assert_eq!(
+            display_only["referenceRange"][0]["low"]["unit"],
+            json!("custom pressure")
+        );
+        assert_eq!(display_only["referenceRange"][0]["low"]["code"], Value::Null);
+        assert_eq!(display_only["referenceRange"][0]["low"]["system"], Value::Null);
     }
 }
