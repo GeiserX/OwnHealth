@@ -168,16 +168,13 @@ async fn filter_visible_cycle(
     srcs.sort();
     srcs.dedup();
     let hidden = ownhealth_mcp::gate::hidden_record_sources(&mut *conn, perm, &srcs).await?;
-    let shown = |src: &str, row_links: Option<&Vec<String>>| {
-        !hidden.contains_key(src) && row_links.is_none_or(|l| l.iter().all(|s| !hidden.contains_key(s)))
-    };
     let mut entries: Vec<CycleEntryRow> = entries
         .into_iter()
-        .filter(|e| shown(&e.src_id, links.entries.get(&e.id)))
+        .filter(|e| ch::record_sources_visible(&e.src_id, links.entries.get(&e.id).map(Vec::as_slice), &hidden))
         .collect();
     let mut intervals: Vec<CycleIntervalRow> = intervals
         .into_iter()
-        .filter(|i| shown(&i.src_id, links.intervals.get(&i.id)))
+        .filter(|i| ch::record_sources_visible(&i.src_id, links.intervals.get(&i.id).map(Vec::as_slice), &hidden))
         .collect();
 
     // Withhold `status_reason` on a superseded record when its successor is hidden from `perm`:
@@ -293,40 +290,21 @@ pub(crate) async fn ensure_visible_cycle_target(
         )
         .into());
     }
-    let src_id: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "select src_id from {table} where id = $1 and profile_id = $2"
-    )))
-    .bind(id)
-    .bind(own.profile.id)
-    .fetch_optional(&mut *conn)
-    .await?;
     let label = if table == "cycle_entry" {
         "No such cycle entry."
     } else {
         "No such cycle period."
     };
-    let Some(src_id) = src_id else {
-        return Err(ownhealth_core::Error::NotFound(label.into()).into());
-    };
-    let (entry_ids, interval_ids) = if table == "cycle_entry" {
-        (vec![id], Vec::new())
+    let is_entry = table == "cycle_entry";
+    let (entry_ids, interval_ids): (&[Uuid], &[Uuid]) = if is_entry { (&[id], &[]) } else { (&[], &[id]) };
+    let loaded = ch::CycleRecordSources::load(&mut *conn, own.profile.id, entry_ids, interval_ids).await?;
+    let hidden = ownhealth_mcp::gate::hidden_record_sources(&mut *conn, &own, &loaded.all_sources).await?;
+    let visible = if is_entry {
+        loaded.is_entry_visible(id, &hidden)
     } else {
-        (Vec::new(), vec![id])
+        loaded.is_interval_visible(id, &hidden)
     };
-    let links = ch::corroborating_sources(&mut *conn, own.profile.id, &entry_ids, &interval_ids).await?;
-    let row_links = if table == "cycle_entry" {
-        links.entries.get(&id)
-    } else {
-        links.intervals.get(&id)
-    };
-    let mut srcs = vec![src_id.clone()];
-    if let Some(extra) = row_links {
-        srcs.extend(extra.iter().cloned());
-    }
-    srcs.sort();
-    srcs.dedup();
-    let hidden = ownhealth_mcp::gate::hidden_record_sources(&mut *conn, &own, &srcs).await?;
-    if hidden.contains_key(&src_id) || row_links.is_some_and(|l| l.iter().any(|s| hidden.contains_key(s))) {
+    if !visible {
         return Err(ownhealth_core::Error::NotFound(label.into()).into());
     }
     Ok(())
