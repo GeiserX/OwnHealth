@@ -180,16 +180,17 @@ async fn filter_visible_cycle(
         .filter(|i| shown(&i.src_id, links.intervals.get(&i.id)))
         .collect();
 
-    // Withhold `status_reason` on a superseded record when its successor is hidden from `perm`:
-    // a correction stores its free-text reason on the predecessor row.
+    // Mask `superseded` state, `superseded_at`, and `status_reason` on a visible predecessor when
+    // every successor is hidden from `perm`, so a caller without `read:wearables` cannot infer
+    // that a hidden correction exists.
     let sup_entries: Vec<Uuid> = entries
         .iter()
-        .filter(|e| e.status == "superseded" && e.status_reason.is_some())
+        .filter(|e| e.status == "superseded")
         .map(|e| e.id)
         .collect();
     let sup_intervals: Vec<Uuid> = intervals
         .iter()
-        .filter(|i| i.status == "superseded" && i.status_reason.is_some())
+        .filter(|i| i.status == "superseded")
         .map(|i| i.id)
         .collect();
     if !sup_entries.is_empty() || !sup_intervals.is_empty() {
@@ -231,35 +232,43 @@ async fn filter_visible_cycle(
         succ_srcs.sort();
         succ_srcs.dedup();
         let succ_hidden = ownhealth_mcp::gate::hidden_record_sources(&mut *conn, perm, &succ_srcs).await?;
-        let mut hide_entry_reason: HashSet<Uuid> = HashSet::new();
+        let mut has_entry_succ: HashSet<Uuid> = HashSet::new();
+        let mut visible_entry_succ: HashSet<Uuid> = HashSet::new();
         for (pred, succ_id, src) in &entry_succs {
+            has_entry_succ.insert(*pred);
             let is_hidden = succ_hidden.contains_key(src)
                 || succ_links
                     .entries
                     .get(succ_id)
                     .is_some_and(|l| l.iter().any(|s| succ_hidden.contains_key(s)));
-            if is_hidden {
-                hide_entry_reason.insert(*pred);
+            if !is_hidden {
+                visible_entry_succ.insert(*pred);
             }
         }
         for e in &mut entries {
-            if hide_entry_reason.contains(&e.id) {
+            if e.status == "superseded" && has_entry_succ.contains(&e.id) && !visible_entry_succ.contains(&e.id) {
+                e.status = "current".into();
+                e.superseded_at = None;
                 e.status_reason = None;
             }
         }
-        let mut hide_interval_reason: HashSet<Uuid> = HashSet::new();
+        let mut has_interval_succ: HashSet<Uuid> = HashSet::new();
+        let mut visible_interval_succ: HashSet<Uuid> = HashSet::new();
         for (pred, succ_id, src) in &interval_succs {
+            has_interval_succ.insert(*pred);
             let is_hidden = succ_hidden.contains_key(src)
                 || succ_links
                     .intervals
                     .get(succ_id)
                     .is_some_and(|l| l.iter().any(|s| succ_hidden.contains_key(s)));
-            if is_hidden {
-                hide_interval_reason.insert(*pred);
+            if !is_hidden {
+                visible_interval_succ.insert(*pred);
             }
         }
         for i in &mut intervals {
-            if hide_interval_reason.contains(&i.id) {
+            if i.status == "superseded" && has_interval_succ.contains(&i.id) && !visible_interval_succ.contains(&i.id) {
+                i.status = "current".into();
+                i.superseded_at = None;
                 i.status_reason = None;
             }
         }
@@ -438,9 +447,16 @@ async fn history(
     let (mut tx, read_at) = snapshot(&rt).await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
     let (from, to) = ch::history_range(from, to, as_of)?;
-    let all_entries = pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?;
-    let all_intervals = ch::list_intervals(&mut tx, &perm, &CycleListFilter::default()).await?;
-    let (all_entries, all_intervals, links) = filter_visible_cycle(&mut tx, &perm, all_entries, all_intervals).await?;
+    let all_filter = CycleListFilter {
+        lifecycle: LifecycleFilter::All,
+        ..CycleListFilter::default()
+    };
+    let all_entries = pr::list_cycle_entries(&mut tx, &perm, &all_filter).await?;
+    let all_intervals = ch::list_intervals(&mut tx, &perm, &all_filter).await?;
+    let (mut all_entries, mut all_intervals, links) =
+        filter_visible_cycle(&mut tx, &perm, all_entries, all_intervals).await?;
+    all_entries.retain(|e| e.status == "current");
+    all_intervals.retain(|i| i.status == "current");
     let h = ch::build_cycle_history(from, to, as_of, all_entries, all_intervals, links);
     tx.commit().await?;
     // Every record the answer names: the rows in range and those the derived cycles cite, which can
@@ -560,8 +576,17 @@ async fn list_intervals(
     };
     let mut tx = rt.pool.begin().await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
-    let rows = ch::list_intervals(&mut tx, &perm, &filter).await?;
-    let rows = filter_visible_intervals(&mut tx, &perm, rows).await?;
+    let query_filter = CycleListFilter {
+        lifecycle: LifecycleFilter::All,
+        ..filter
+    };
+    let rows = ch::list_intervals(&mut tx, &perm, &query_filter).await?;
+    let mut rows = filter_visible_intervals(&mut tx, &perm, rows).await?;
+    match filter.lifecycle {
+        LifecycleFilter::Current => rows.retain(|r| r.status == "current"),
+        LifecycleFilter::History => rows.retain(|r| r.status != "current"),
+        LifecycleFilter::All => {}
+    }
     audit(
         &mut tx,
         &caller.0,
@@ -938,9 +963,15 @@ async fn export_csv(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Str
         .into());
     }
     let own_perm = perm.own_only();
-    let entries = pr::list_cycle_entries(&mut tx, &own_perm, &CycleListFilter::default()).await?;
-    let intervals = ch::list_intervals(&mut tx, &own_perm, &CycleListFilter::default()).await?;
-    let (entries, intervals, _) = filter_visible_cycle(&mut tx, &own_perm, entries, intervals).await?;
+    let all_filter = CycleListFilter {
+        lifecycle: LifecycleFilter::All,
+        ..CycleListFilter::default()
+    };
+    let entries = pr::list_cycle_entries(&mut tx, &own_perm, &all_filter).await?;
+    let intervals = ch::list_intervals(&mut tx, &own_perm, &all_filter).await?;
+    let (mut entries, mut intervals, _) = filter_visible_cycle(&mut tx, &own_perm, entries, intervals).await?;
+    entries.retain(|e| e.status == "current");
+    intervals.retain(|i| i.status == "current");
     tx.commit().await?;
     let mut parts = csvi::write_csv_parts(&entries, &intervals)?;
     let mut read = ids(&entries, |e| e.id);
