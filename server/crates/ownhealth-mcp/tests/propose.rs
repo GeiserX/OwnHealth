@@ -119,6 +119,94 @@ async fn observations_are_checked_and_queued() -> R {
     Ok(())
 }
 
+/// A row the page could not ground is still read from the proposal's document: accepting it keeps
+/// the document and page on its source, so the source shows the whole page (ingestion.md, the
+/// paragraph on `bbox`). It stays an agent proposal and carries no box.
+#[tokio::test]
+async fn an_accepted_ungrounded_row_cites_its_document_and_page() -> R {
+    let w = world().await?;
+    let doc = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
+    let payload = json!({"doc_id": doc, "rows": [
+        {"name": "Hierro", "value": "1,62", "unit": "mg/dL", "date": "2026-09-14", "page": 1},
+    ]});
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call_tool(
+            "propose",
+            json!({"profile": "alex", "kind": "observations", "payload": payload}),
+        )
+        .await?
+        .ok();
+    let d = &env["data"];
+    assert_eq!(d["rows"][0]["grounded"], false, "{d}");
+    let it = item(&w, d["proposal_id"].as_str().unwrap_or_default()).await?;
+    assert_eq!(it["document_id"], json!(w.doc_id));
+
+    let mut conn = w.conn().await?;
+    let created = review::accept(&mut conn, item_id(&it)?, w.user("alex"), None).await?;
+    assert_eq!(created.len(), 1);
+    let (document, src): (Option<Uuid>, String) =
+        sqlx::query_as("select document_id, src_id from observation where id = $1")
+            .bind(created[0])
+            .fetch_one(&mut *conn)
+            .await?;
+    assert_eq!(document, Some(w.doc_id));
+    let (kind, src_document, page, bbox): (String, Option<Uuid>, Option<i32>, Option<Vec<f32>>) =
+        sqlx::query_as("select kind, document_id, page_no, bbox from src where id = $1")
+            .bind(&src)
+            .fetch_one(&mut *conn)
+            .await?;
+    assert_eq!(kind, "agent_proposal");
+    assert_eq!(
+        src_document,
+        Some(w.doc_id),
+        "the source names the document the row was read from"
+    );
+    assert_eq!(page, Some(1), "and the page the agent cited");
+    assert_eq!(bbox, None, "an ungrounded row has no box");
+    Ok(())
+}
+
+/// A page the document does not have is never recorded as where a value was read: the source
+/// keeps the document and no page.
+#[tokio::test]
+async fn an_accepted_row_citing_a_page_outside_the_document_keeps_no_page() -> R {
+    let w = world().await?;
+    // With the switch off, a page no fact was read from is refused before the row reaches its
+    // document (mcp.md section 5.7); only with it on does such a row keep the document.
+    sqlx::query("update profile set genome_sensitive_agents = true where id = $1")
+        .bind(w.pid("alex"))
+        .execute(&w.db.pool)
+        .await?;
+    let doc = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
+    let payload = json!({"doc_id": doc, "rows": [
+        {"name": "Hierro", "value": "1,62", "unit": "mg/dL", "date": "2026-09-14", "page": 2},
+    ]});
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call_tool(
+            "propose",
+            json!({"profile": "alex", "kind": "observations", "payload": payload}),
+        )
+        .await?
+        .ok();
+    let d = &env["data"];
+    assert_eq!(d["rows"][0]["grounded"], false, "{d}");
+    let it = item(&w, d["proposal_id"].as_str().unwrap_or_default()).await?;
+
+    let mut conn = w.conn().await?;
+    let created = review::accept(&mut conn, item_id(&it)?, w.user("alex"), None).await?;
+    let (src_document, page): (Option<Uuid>, Option<i32>) = sqlx::query_as(
+        "select s.document_id, s.page_no from observation o join src s on s.id = o.src_id where o.id = $1",
+    )
+    .bind(created[0])
+    .fetch_one(&mut *conn)
+    .await?;
+    assert_eq!(src_document, Some(w.doc_id));
+    assert_eq!(page, None, "the document has one page");
+    Ok(())
+}
+
 #[tokio::test]
 async fn proposals_treat_withheld_pages_like_an_unknown_document() -> R {
     let w = world().await?;
