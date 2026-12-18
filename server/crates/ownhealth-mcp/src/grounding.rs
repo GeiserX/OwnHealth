@@ -333,34 +333,51 @@ fn classify(text: &str) -> Printed<'_> {
 
 /// The units the words after a value can show: none, one, or two when an `L` starts a unit that
 /// may also be a low flag before the rest (`L / min`: `L/min` or `/min`). Ranges and flags are
-/// skipped; the first unit ends the search, and so does other text. None when the page cannot settle
+/// skipped, and so is a method note before the unit, which joins it; the first unit ends the
+/// search, and so does other text. None when the page cannot settle
 /// the unit: a bare `L` (a low flag or litre) with no unit after it. A bare `L` never shows litre, so
 /// it never makes a proposal match.
 fn units_shown(after: &[Printed<'_>]) -> Option<Vec<String>> {
     let mut shown = Vec::new();
     let mut bare_l = false;
+    // a method note printed before the unit (`(calc) mg/dL`) belongs to it, as one after it does
+    let mut lead_note: Option<&str> = None;
+    let noted = |after: &[Printed<'_>], unit: String, next: usize, lead: Option<&str>| {
+        let unit = with_note(after, unit, next);
+        match lead {
+            Some(note) if ownhealth_normalize::units::method_note(&unit).is_none() => format!("{unit} {note}"),
+            _ => unit,
+        }
+    };
     for (i, word) in after.iter().enumerate() {
         match word {
             Printed::Range | Printed::Flag => {}
+            Printed::Other(note)
+                if shown.is_empty()
+                    && lead_note.is_none()
+                    && ownhealth_normalize::units::method_note(note).is_some() =>
+            {
+                lead_note = Some(note);
+            }
             Printed::FlagOrLitre => {
                 // a compound joined by a slash is a unit; the loop reads on as if the `L` were a flag.
                 // A note after a bare `L` is no evidence that the `L` is a unit.
                 let (compound, next) = assemble(after, i);
                 if next > i + 1 {
-                    shown.push(with_note(after, compound, next));
+                    shown.push(noted(after, compound, next, lead_note));
                 } else {
                     bare_l = true;
                 }
             }
             Printed::Unit(_) => {
                 let (unit, next) = assemble(after, i);
-                shown.push(with_note(after, unit, next));
+                shown.push(noted(after, unit, next, lead_note));
                 break;
             }
             // other text starts a unit only when a slash joins it to one (`x10^3 / µL`)
             Printed::Other(_) if matches!(after.get(i + 1), Some(Printed::Unit(u)) if u.starts_with('/')) => {
                 let (unit, next) = assemble(after, i);
-                shown.push(with_note(after, unit, next));
+                shown.push(noted(after, unit, next, lead_note));
                 break;
             }
             Printed::Other(_) => break,
@@ -586,6 +603,12 @@ mod tests {
             w("mg/dL", 370.0, 150.0, 400.0),
         ];
         assert!(ground_row(&unit_after, "Ratio", "3.5", Some("(calc)"), None).is_none());
+        // and that unit is the one shown: a plain proposal compares against it, and the note before
+        // it belongs to it
+        assert!(ground_row(&unit_after, "Ratio", "3.5", Some("mg/dL"), None).is_some());
+        assert!(ground_row(&unit_after, "Ratio", "3.5", Some("mg/dL (calc)"), None).is_some());
+        assert!(ground_row(&unit_after, "Ratio", "3.5", Some("mL/min"), None).is_none());
+        assert!(ground_row(&unit_after, "Ratio", "3.5", Some("mmol/L (calc)"), None).is_none());
     }
 
     #[test]
