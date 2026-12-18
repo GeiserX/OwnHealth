@@ -272,9 +272,15 @@ async fn enrich_rederive_diff(
     .fetch_all(&mut *conn)
     .await?;
     let by_id: HashMap<Uuid, RederiveObsRow> = fetched.into_iter().map(|r| (r.id, r)).collect();
-    if by_id.is_empty() {
-        return Ok(());
+    let mut groups_shown: Vec<String> = by_id.values().map(|o| o.alias_group.clone()).collect();
+    for row in rows.iter() {
+        if let Some(c) = row.get("changed").and_then(Value::as_object) {
+            collect_group_pair(c.get("alias_group"), &mut groups_shown);
+        }
     }
+    let groups_shown =
+        ownhealth_core::issuer::shown_groups(&mut *conn, perm, profile_id, groups_shown.iter().map(String::as_str))
+            .await?;
     let mut readable_docs: HashMap<Uuid, bool> = HashMap::new();
     let mut read_labs = false;
     let mut read_sensitive = false;
@@ -282,6 +288,9 @@ async fn enrich_rederive_diff(
         let Some(obj) = row.as_object_mut() else {
             continue;
         };
+        if let Some(c) = obj.get_mut("changed").and_then(Value::as_object_mut) {
+            mask_group_pair(c.get_mut("alias_group"), &groups_shown);
+        }
         let obs = ["new", "old"]
             .into_iter()
             .filter_map(|k| obj.get(k).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()))
@@ -295,8 +304,7 @@ async fn enrich_rederive_diff(
         }
         obj.entry("printed_name".to_string())
             .or_insert_with(|| json!(obs.printed_name));
-        obj.entry("alias_group".to_string())
-            .or_insert_with(|| json!(obs.alias_group));
+        obj.insert("alias_group".into(), json!(groups_shown.group_shown(&obs.alias_group)));
         if let Some(loinc) = &obs.loinc {
             obj.entry("loinc".to_string()).or_insert_with(|| json!(loinc));
         }
@@ -332,6 +340,26 @@ async fn enrich_rederive_diff(
         perm.record_read(&["read:sensitive"]);
     }
     Ok(())
+}
+
+fn collect_group_pair(val: Option<&Value>, out: &mut Vec<String>) {
+    if let Some(arr) = val.and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                out.push(s.to_string());
+            }
+        }
+    }
+}
+
+fn mask_group_pair(val: Option<&mut Value>, groups: &ownhealth_core::issuer::GroupsShown) {
+    if let Some(arr) = val.and_then(Value::as_array_mut) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                *v = json!(groups.group_shown(s));
+            }
+        }
+    }
 }
 
 /// The caller's permission on the profile document `doc` is on now and the scope it needs, when the
