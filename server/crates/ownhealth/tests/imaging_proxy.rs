@@ -434,6 +434,10 @@ impl World {
         Ok(self.call(req).await?.0)
     }
 
+    async fn db_now(&self) -> anyhow::Result<DateTime<Utc>> {
+        Ok(sqlx::query_scalar("select now()").fetch_one(&self.db.pool).await?)
+    }
+
     /// Most recent `last_seen_at` across `slug`'s sessions.
     async fn last_seen(&self, slug: &str) -> anyhow::Result<DateTime<Utc>> {
         Ok(
@@ -997,25 +1001,30 @@ async fn reading_in_the_viewer_keeps_the_session_alive() -> R {
     let cap = w.open(&cookie, "alex", ALEX_CT).await?;
     let series = dw(&cap, &format!("studies/{ALEX_CT}/series"));
     // 25 minutes without the app: a viewer request makes the session fresh again.
-    let before = w.set_idle("alex", 25 * 60).await?;
+    let _before = w.set_idle("alex", 25 * 60).await?;
+    let req_start = w.db_now().await?;
     assert_eq!(w.viewer_get(&series, None).await?.0, StatusCode::OK);
     let after = w.last_seen("alex").await?;
-    assert!(after > before, "expected refresh: before={before}, after={after}");
+    assert!(
+        after >= req_start,
+        "expected refresh: req_start={req_start}, after={after}"
+    );
     // Within a minute of the last touch, a request writes nothing.
     let before = w.set_idle("alex", 30).await?;
     assert_eq!(w.viewer_get(&series, None).await?.0, StatusCode::OK);
     let after = w.last_seen("alex").await?;
     assert_eq!(after, before, "within-minute request touched last_seen_at");
     // The viewer files count too.
-    let before = w.set_idle("alex", 20 * 60).await?;
+    let _before = w.set_idle("alex", 20 * 60).await?;
+    let req_start = w.db_now().await?;
     assert_eq!(
         w.viewer_get(&format!("/ohif/t/{cap}/viewer"), None).await?.0,
         StatusCode::OK
     );
     let after = w.last_seen("alex").await?;
     assert!(
-        after > before,
-        "expected viewer refresh: before={before}, after={after}"
+        after >= req_start,
+        "expected viewer refresh: req_start={req_start}, after={after}"
     );
 
     // A refused request is no activity: a link that authorizes nothing any more, or a request the
