@@ -221,11 +221,16 @@ pub struct Image {
     pub rgb: Vec<u8>,
 }
 
+enum PageImage {
+    Direct(usize),
+    Form(usize),
+}
+
 pub struct Pdf {
     pub fonts: Fonts,
-    pages: Vec<(Vec<u8>, Option<usize>)>,
+    pages: Vec<(Vec<u8>, Option<PageImage>)>,
     cur: Vec<u8>,
-    cur_image: Option<usize>,
+    cur_image: Option<PageImage>,
     images: Vec<Image>,
     pub info: Vec<(String, String)>,
 }
@@ -322,9 +327,26 @@ impl Pdf {
 
     pub fn image_page(&mut self, img: Image) {
         self.images.push(img);
-        self.cur_image = Some(self.images.len() - 1);
+        self.cur_image = Some(PageImage::Direct(self.images.len() - 1));
         self.cur
             .extend(format!("q {} 0 0 {} 0 0 cm /Im0 Do Q\n", num(PAGE_W), num(PAGE_H)).bytes());
+    }
+
+    /// Draw `img` at `(x, y)` with width `w` and height `h` in PDF points.
+    pub fn image_at(&mut self, img: Image, x: f64, y: f64, w: f64, h: f64) {
+        self.images.push(img);
+        self.cur_image = Some(PageImage::Direct(self.images.len() - 1));
+        self.cur
+            .extend(format!("q {w:.6} 0 0 {h:.6} {x:.6} {y:.6} cm /Im0 Do Q\n").bytes());
+    }
+
+    /// Draw a full-page image inside a Form XObject (`/Fm0`), like a page-stamping tool does when
+    /// it wraps an existing scanned page as a Form XObject and adds a stamp on top.
+    pub fn form_image_page(&mut self, img: Image) {
+        self.images.push(img);
+        self.cur_image = Some(PageImage::Form(self.images.len() - 1));
+        self.cur
+            .extend(format!("q {} 0 0 {} 0 0 cm /Fm0 Do Q\n", num(PAGE_W), num(PAGE_H)).bytes());
     }
 
     pub fn show_page(&mut self) {
@@ -438,7 +460,21 @@ impl Pdf {
             c.extend(content);
             c.extend(b"endstream");
             let content_ref = add(c);
-            let xobj = image.map_or(String::new(), |i| format!(" /XObject << /Im0 {} 0 R >>", image_refs[i]));
+            let xobj = match image {
+                None => String::new(),
+                Some(PageImage::Direct(i)) => format!(" /XObject << /Im0 {} 0 R >>", image_refs[*i]),
+                Some(PageImage::Form(i)) => {
+                    let body = b"/Im0 Do\n";
+                    let form_ref = add(format!(
+                        "<< /Type /XObject /Subtype /Form /BBox [ 0 0 1 1 ] /Resources << /XObject << /Im0 {} 0 R >> >> /Length {} >>\nstream\n{}endstream",
+                        image_refs[*i],
+                        body.len(),
+                        std::str::from_utf8(body).expect("ascii")
+                    )
+                    .into_bytes());
+                    format!(" /XObject << /Fm0 {form_ref} 0 R >>")
+                }
+            };
             page_refs.push(add(format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 {} {} ] /Contents {content_ref} 0 R /Resources << \
                      /Font << {fonts} >>{xobj} >> /Rotate 0 >>",
