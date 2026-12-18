@@ -17,7 +17,7 @@
 //! unknown id. So does a sync-gap alert on a profile the caller does not manage. A `document_id`
 //! filter on a document the caller cannot read lists nothing, as one on an unknown document does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -101,6 +101,71 @@ const OUT_KEYS: [&str; 17] = [
     "created_at",
 ];
 
+/// Pre-resolved visible cycle `result_ids` for one page of accepted MCP cycle items, batched by
+/// `(profile_id, record_kind)` so `GET /review` resolves all accepted cycle items on a page in
+/// one pass per `(profile, kind)` instead of per row.
+#[derive(Default)]
+struct CycleResultBatch {
+    loaded: bool,
+    visible: HashMap<(Uuid, String), HashSet<Uuid>>,
+}
+
+impl CycleResultBatch {
+    async fn read(conn: &mut PgConnection, perms: &[Permission], items: &[&ReviewItem]) -> R<Self> {
+        let mut grouped: HashMap<(Uuid, String), (&Permission, Vec<Uuid>)> = HashMap::new();
+        for &item in items {
+            if item.kind != ownhealth_core::review::MCP_CHANGE_KIND || item.status != "accepted" {
+                continue;
+            }
+            let Some(ids) = item.result_ids.as_deref() else {
+                continue;
+            };
+            if ids.is_empty() {
+                continue;
+            }
+            let Some((perm, record_kind)) = mcp_change_result_filter(perms, item) else {
+                continue;
+            };
+            if !matches!(record_kind, "cycle_entry" | "cycle_interval") {
+                continue;
+            }
+            grouped
+                .entry((perm.profile.id, record_kind.to_string()))
+                .or_insert_with(|| (perm, Vec::new()))
+                .1
+                .extend_from_slice(ids);
+        }
+        let mut visible = HashMap::with_capacity(grouped.len());
+        for ((profile_id, record_kind), (perm, mut ids)) in grouped {
+            ids.sort_unstable();
+            ids.dedup();
+            let shown =
+                ownhealth_mcp::tools::change::visible_cycle_result_ids(&mut *conn, perm, &record_kind, &ids).await?;
+            visible.insert((profile_id, record_kind), shown.into_iter().collect());
+        }
+        Ok(Self { loaded: true, visible })
+    }
+
+    async fn filter(
+        &self,
+        conn: &mut PgConnection,
+        perm: &Permission,
+        record_kind: &str,
+        ids: &[Uuid],
+    ) -> R<Vec<Uuid>> {
+        if !matches!(record_kind, "cycle_entry" | "cycle_interval") {
+            return Ok(ids.to_vec());
+        }
+        if self.loaded {
+            let Some(shown) = self.visible.get(&(perm.profile.id, record_kind.to_string())) else {
+                return Ok(Vec::new());
+            };
+            return Ok(ids.iter().copied().filter(|id| shown.contains(id)).collect());
+        }
+        Ok(ownhealth_mcp::tools::change::visible_cycle_result_ids(conn, perm, record_kind, ids).await?)
+    }
+}
+
 /// The item as the caller sees it. The ids its agent read are the ones the cycle reach keeps
 /// ([`ownhealth_core::cycle_reach::review_item`]): `ReviewItem` never serializes them itself.
 /// None: the item names cycle data the caller does not read, and shows as if it did not exist.
@@ -110,6 +175,7 @@ async fn item_out(
     perms: &[Permission],
     item: &ReviewItem,
     batch: &ReviewBatch,
+    cycle_results: &CycleResultBatch,
 ) -> R<Option<Value>> {
     let reads = item
         .profile_id
@@ -135,9 +201,7 @@ async fn item_out(
             && let Some(ids) = item.result_ids.as_deref()
         {
             let visible_ids = match mcp_change_result_filter(perms, item) {
-                Some((perm, record_kind)) => {
-                    ownhealth_mcp::tools::change::visible_cycle_result_ids(conn, perm, record_kind, ids).await?
-                }
+                Some((perm, record_kind)) => cycle_results.filter(conn, perm, record_kind, ids).await?,
                 None => Vec::new(),
             };
             out.insert("result_ids".into(), json!(visible_ids));
@@ -411,6 +475,8 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     // returned.
     let mut shown_ids: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
+    let mut page: Vec<(usize, ReviewItem)> = Vec::new();
+    let mut review_batches: Vec<ReviewBatch> = Vec::new();
     let mut skipped = 0;
     let kinds = [
         (ownhealth_imaging::import::REVIEW_KIND, imaging_profiles.as_slice()),
@@ -427,14 +493,16 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         },
         &kinds,
     );
-    while filter_readable && (out.len() as i64) < limit {
+    while filter_readable && (page.len() as i64) < limit {
         let batch = scan.next(&mut tx).await?;
         if batch.is_empty() {
             break;
         }
         let cycle = ReviewBatch::read(&mut tx, &batch).await?;
+        let batch_idx = review_batches.len();
+        let mut kept_any = false;
         for i in batch {
-            if (out.len() as i64) >= limit {
+            if (page.len() as i64) >= limit {
                 break;
             }
             let show = match i.profile_id {
@@ -458,20 +526,30 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                 skipped += 1;
                 continue;
             }
-            // `-> dict`: pydantic's JSON mode writes the datetimes with `Z` (GET /review/{id} did not)
-            let Some(mut v) = item_out(&mut tx, &perms, &i, &cycle).await? else {
-                continue;
-            };
-            if let Some(p) = i.profile_id.and_then(|pid| by_profile.get(&pid))
-                && !visible(&i, &p.own_only())
-            {
-                p.read_scopes();
-            }
-            pydantic_datetimes(&mut v, &["decided_at", "created_at"]);
-            hide_unread_document(&mut tx, &perms, &i, &mut v).await?;
-            shown_ids.push(i.id.to_string());
-            out.push(v);
+            page.push((batch_idx, i));
+            kept_any = true;
         }
+        if kept_any {
+            review_batches.push(cycle);
+        }
+    }
+    let page_items: Vec<&ReviewItem> = page.iter().map(|(_, i)| i).collect();
+    let cycle_results = CycleResultBatch::read(&mut tx, &perms, &page_items).await?;
+    for (batch_idx, i) in page {
+        let cycle = &review_batches[batch_idx];
+        // `-> dict`: pydantic's JSON mode writes the datetimes with `Z` (GET /review/{id} did not)
+        let Some(mut v) = item_out(&mut tx, &perms, &i, cycle, &cycle_results).await? else {
+            continue;
+        };
+        if let Some(p) = i.profile_id.and_then(|pid| by_profile.get(&pid))
+            && !visible(&i, &p.own_only())
+        {
+            p.read_scopes();
+        }
+        pydantic_datetimes(&mut v, &["decided_at", "created_at"]);
+        hide_unread_document(&mut tx, &perms, &i, &mut v).await?;
+        shown_ids.push(i.id.to_string());
+        out.push(v);
     }
     let household = principal.household_id.unwrap_or_default();
     // per kind for the Import & review cards, which would otherwise count only this page
@@ -519,9 +597,15 @@ async fn get_one(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<
     };
     audit(&mut tx, &caller.0, &item, "read").await?;
     let perms = accessible_profiles(&mut tx, &caller.0).await?;
-    let mut out = item_out(&mut tx, &perms, &item, &ReviewBatch::default())
-        .await?
-        .ok_or_else(no_item)?;
+    let mut out = item_out(
+        &mut tx,
+        &perms,
+        &item,
+        &ReviewBatch::default(),
+        &CycleResultBatch::default(),
+    )
+    .await?
+    .ok_or_else(no_item)?;
     if item.document_id.is_some() {
         hide_unread_document(&mut tx, &perms, &item, &mut out).await?;
     }
@@ -1087,7 +1171,7 @@ pub async fn render_review_item_for_test(
     perms: &[Permission],
     item: &ReviewItem,
 ) -> ownhealth_core::Result<Option<Value>> {
-    item_out(conn, perms, item, &ReviewBatch::default())
+    item_out(conn, perms, item, &ReviewBatch::default(), &CycleResultBatch::default())
         .await
         .map_err(|_| ownhealth_core::Error::Invalid("item_out failed".into()))
 }
