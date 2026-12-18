@@ -568,13 +568,15 @@ type LockedOriginal = (Uuid, Uuid, Uuid, Uuid, Uuid, String, Option<String>);
 
 type RetryPause = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
 
-/// Stabilize the sender rule's profile, each open `encrypted_document` review item for that rule,
-/// its original document row, its sealed blob copy, and its source in the global review lock order
-/// before unlocking and filing. If a concurrent move changed the original's profile, the sender
-/// rule no longer applies and the second read under the locks omits it.
+/// Stabilize each open `encrypted_document` review item for a sender rule together with its
+/// original document row, that original's current profile, and its sealed blob copy in the global
+/// review lock order before unlocking and filing. If an original moves between the unlocked read
+/// and the lock acquisition, the second read under the locks names the new profile so
+/// `lock_planned` retries on the current owner.
 struct RetryLockedPlan {
     sender_rule_id: Uuid,
-    pause: Option<RetryPause>,
+    requested_profiles: std::collections::BTreeSet<Uuid>,
+    pause_before_lock: Option<RetryPause>,
 }
 
 impl LockPlan for RetryLockedPlan {
@@ -582,14 +584,11 @@ impl LockPlan for RetryLockedPlan {
 
     fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, Self::Out> {
         Box::pin(async move {
-            let rule_profile_id: Option<Uuid> = sqlx::query_scalar("select profile_id from sender_rule where id = $1")
+            let exists: bool = sqlx::query_scalar("select exists (select 1 from sender_rule where id = $1)")
                 .bind(self.sender_rule_id)
-                .fetch_optional(&mut *conn)
+                .fetch_one(&mut *conn)
                 .await?;
-            let Some(rule_profile_id) = rule_profile_id else {
-                return Ok(None);
-            };
-            if held.is_some_and(|h| !h.has_profile(rule_profile_id)) {
+            if !exists {
                 return Ok(None);
             }
             type WaitingRow = (Uuid, Uuid, Uuid, Option<Uuid>, Option<Uuid>, String, Option<String>);
@@ -605,24 +604,29 @@ impl LockPlan for RetryLockedPlan {
             .fetch_all(&mut *conn)
             .await?;
             if held.is_none()
-                && let Some((paused, resume)) = self.pause.take()
+                && let Some((paused, resume)) = self.pause_before_lock.take()
             {
                 let _ = paused.send(());
                 let _ = resume.await;
             }
             let mut matched = Vec::new();
+            let mut set = LockSet::new();
             for (item_id, original, household_id, profile_id, source_id, sha, filename) in rows {
-                if profile_id != Some(rule_profile_id) {
-                    continue;
-                }
-                let Some(source_id) = source_id else {
+                let (Some(profile_id), Some(source_id)) = (profile_id, source_id) else {
                     continue;
                 };
+                if held.is_some_and(|h| self.requested_profiles.contains(&profile_id) && !h.has_profile(profile_id)) {
+                    continue;
+                }
+                set.profile(profile_id, RowMode::NoKeyUpdate)
+                    .blob(profile_id, &sha, BlobMode::Shared)
+                    .document(original, RowMode::Share)
+                    .review_item(item_id);
                 matched.push((
                     item_id,
                     original,
                     household_id,
-                    rule_profile_id,
+                    profile_id,
                     source_id,
                     sha,
                     filename,
@@ -631,14 +635,7 @@ impl LockPlan for RetryLockedPlan {
             if matched.is_empty() {
                 return Ok(None);
             }
-            let mut set = LockSet::new();
-            set.profile(rule_profile_id, RowMode::NoKeyUpdate);
-            for (item_id, original, _, _, source_id, sha, _) in &matched {
-                set.blob(rule_profile_id, sha, BlobMode::Shared)
-                    .document(*original, RowMode::Share)
-                    .source(*source_id, RowMode::Share)
-                    .review_item(*item_id);
-            }
+            self.requested_profiles = set.profiles().collect();
             Ok(Some((set, matched)))
         })
     }
@@ -660,7 +657,7 @@ pub async fn retry_locked(
     sb: &SecretBox,
     sender_rule_id: Uuid,
 ) -> Result<Vec<Uuid>> {
-    retry_locked_paused(conn, blobs, sb, sender_rule_id, None).await
+    retry_locked_paused(conn, blobs, sb, sender_rule_id, None, None).await
 }
 
 #[doc(hidden)]
@@ -669,12 +666,21 @@ pub async fn retry_locked_paused(
     blobs: &BlobStore,
     sb: &SecretBox,
     sender_rule_id: Uuid,
-    pause: Option<RetryPause>,
+    pause_before_lock: Option<RetryPause>,
+    pause_after_lock: Option<RetryPause>,
 ) -> Result<Vec<Uuid>> {
-    let mut plan = RetryLockedPlan { sender_rule_id, pause };
+    let mut plan = RetryLockedPlan {
+        sender_rule_id,
+        requested_profiles: std::collections::BTreeSet::new(),
+        pause_before_lock,
+    };
     let Some((waiting, _held)) = lock_planned(&mut *conn, &mut plan).await? else {
         return Ok(Vec::new());
     };
+    if let Some((paused, resume)) = pause_after_lock {
+        let _ = paused.send(());
+        let _ = resume.await;
+    }
     let mut created = Vec::new();
     for (_item_id, original, household_id, profile_id, source_id, sha, filename) in waiting {
         if has_unlocked_copy(&mut *conn, original).await? {
