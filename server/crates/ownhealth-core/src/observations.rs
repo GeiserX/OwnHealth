@@ -187,11 +187,11 @@ pub struct RefBasis {
     /// trend, rules, or rederive while leaving `source_fhir` untouched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unit_cleared: bool,
-    /// When true, `unit` was received with a UCUM code or resolved to UCUM during normalization,
-    /// so FHIR export emits `system: UCUM` and `code: unit`. When false, `unit` is a display-only
-    /// label and FHIR export emits `unit` without `system` or `code`.
+    /// When true, `unit` is a display-only label that was neither received with a UCUM code nor
+    /// resolved to UCUM during normalization, so FHIR export emits `unit` without `system` or
+    /// `code`. False (omitted from JSON) for confirmed UCUM codes and unitless bases.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unit_is_ucum: bool,
+    pub unit_display_only: bool,
 }
 
 fn laboratory() -> String {

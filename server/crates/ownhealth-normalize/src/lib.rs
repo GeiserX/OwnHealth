@@ -1257,7 +1257,7 @@ mod tests {
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
-            unit_is_ucum: unit.is_some(),
+            unit_display_only: false,
         };
         let (low, high) = (Some(Decimal::from(70)), Some(Decimal::from(100)));
         let mg = basis(Some("mg/dL"));

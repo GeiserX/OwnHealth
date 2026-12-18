@@ -1005,7 +1005,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         UnitInput::Ucum(code) => crate::units::read_unit(Some(code), crate::units::UnitOrigin::UcumCode),
         UnitInput::Display(raw) => crate::units::read_unit(Some(raw), crate::units::UnitOrigin::Display),
     });
-    let unit_is_ucum = unit.and_then(UnitInput::as_ucum).is_some();
+    let unit_display_only = canonical.is_some() && unit.and_then(UnitInput::as_ucum).is_none();
     RefBasis {
         source,
         unit: canonical,
@@ -1015,7 +1015,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         carried_ucum: None,
         reexpressed: false,
         unit_cleared: false,
-        unit_is_ucum,
+        unit_display_only,
     }
 }
 
@@ -2143,9 +2143,9 @@ fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edite
                     obs.ref_low = low;
                     obs.ref_high = high;
                     basis.unit = Some(to_u.to_string());
-                    basis.unit_is_ucum = UnitInput::from_stored(Some(to_u))
+                    basis.unit_display_only = UnitInput::from_stored(Some(to_u))
                         .and_then(UnitInput::as_ucum)
-                        .is_some();
+                        .is_none();
                 }
             }
         }
@@ -2924,7 +2924,7 @@ mod tests {
             carried_ucum: Some(c.into()),
             reexpressed: false,
             unit_cleared: false,
-            unit_is_ucum: false,
+            unit_display_only: false,
         });
         value_ucum(
             ValueSource::new(true, Some(resource), Some("b/Observation/x"), None).with_carried_ucum(basis.as_ref()),
@@ -3375,7 +3375,7 @@ mod tests {
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
-            unit_is_ucum: true,
+            unit_display_only: false,
         };
         let row = RangeInput {
             printed_ref_range: Some("< 100"),

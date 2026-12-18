@@ -167,10 +167,10 @@ fn bounds_unit<'a>(
         Some(RefBasis { unit: Some(u), .. }) if Some(u.as_str()) == ucum => (display.or(ucum), ucum),
         Some(RefBasis {
             unit: Some(u),
-            unit_is_ucum,
+            unit_display_only,
             ..
         }) => {
-            let code = (*unit_is_ucum && !u.is_empty()).then_some(u.as_str());
+            let code = (!*unit_display_only && !u.is_empty()).then_some(u.as_str());
             (Some(u.as_str()), code)
         }
     }
@@ -1479,7 +1479,7 @@ mod tests {
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
-            unit_is_ucum: true,
+            unit_display_only: false,
         });
         let rr_inactive = Judged::of_new(&inactive_obs, timing).reference_range();
         assert!(
@@ -1599,7 +1599,7 @@ mod tests {
             carried_ucum: Some("mmol/L".into()),
             reexpressed: true,
             unit_cleared: false,
-            unit_is_ucum: true,
+            unit_display_only: false,
         });
         let exported = stored_observation(&obs, "final", timing, ValuePart::Resource);
         assert_eq!(
@@ -1628,7 +1628,7 @@ mod tests {
         for label in ["custom pressure", "custom-u"] {
             let basis = obs.ref_basis.as_mut().expect("basis");
             basis.unit = Some(label.into());
-            basis.unit_is_ucum = false;
+            basis.unit_display_only = true;
             let display_only = stored_observation(&obs, "final", timing, ValuePart::Resource);
             assert_eq!(display_only["referenceRange"][0]["low"]["unit"], json!(label));
             assert_eq!(
