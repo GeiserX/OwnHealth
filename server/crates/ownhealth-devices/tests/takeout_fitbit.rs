@@ -319,7 +319,7 @@ async fn an_unknown_fitbit_layout_fails_without_writing_samples() -> R {
 #[tokio::test]
 async fn retraction_restores_overlapping_samples_from_the_other_readings_document() -> R {
     use ownhealth_core::documents::FITBIT_READINGS_MIME;
-    use ownhealth_ingest_structured::retract::{lock_export_of, retract_document_facts};
+    use ownhealth_ingest_structured::retract::{lock_export_of, retract_document_facts_as_system};
 
     let env = Env::new().await?;
     let profile = env.fam.profile("lucia");
@@ -342,7 +342,7 @@ async fn retraction_restores_overlapping_samples_from_the_other_readings_documen
         .bind(first_id)
         .execute(&mut *tx)
         .await?;
-    retract_document_facts(&mut tx, first_id, "retracted").await?;
+    retract_document_facts_as_system(&mut tx, first_id, "retracted").await?;
     tx.commit().await?;
     jobs::drain(&env.ctx, "core", 10, None).await?;
 

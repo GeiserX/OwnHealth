@@ -293,6 +293,40 @@ fn care_plan_adds_require_their_core_fields_but_corrections_stay_partial() -> R 
     Ok(())
 }
 
+#[test]
+fn cycle_entry_add_requires_a_non_empty_field_while_corrections_stay_partial() -> R {
+    let validator = jsonschema::validator_for(&(change::SPEC.input_schema)())?;
+    let target = json!({"id": "record_cycle_entry_synthetic", "version": "version_cycle_entry_synthetic"});
+    for (op, fields, valid) in [
+        ("add", json!({"date": "2026-08-01"}), false),
+        (
+            "add",
+            json!({"date": "2026-08-01", "flow": null, "pain": null, "symptoms": [], "note": "   "}),
+            false,
+        ),
+        ("add", json!({"date": "2026-08-01", "flow": "light"}), true),
+        ("add", json!({"date": "2026-08-01", "pain": 0}), true),
+        ("add", json!({"date": "2026-08-01", "symptoms": ["cramps"]}), true),
+        ("add", json!({"date": "2026-08-01", "note": "mild"}), true),
+        ("correct", json!({"date": "2026-08-02"}), true),
+        ("correct", json!({"flow": null}), true),
+    ] {
+        let mut input = json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": op,
+            "fields": fields,
+        });
+        if op == "correct" {
+            input["target"] = target.clone();
+            input["reason"] = json!("Synthetic reason");
+        }
+        assert_eq!(validator.is_valid(&input), valid, "{input}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn proposal_drafts_with_nul_return_bad_input_before_storage() -> R {
     let w = world().await?;

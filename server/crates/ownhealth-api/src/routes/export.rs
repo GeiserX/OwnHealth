@@ -7,7 +7,8 @@
 //! ```
 //!
 //! Both need step-up and write one audit row. The zip needs the right to manage the profile (owner,
-//! or guardian of an unclaimed profile); it is built in a temporary file under the data directory and
+//! or guardian of an unclaimed profile), and holds the cycle history only when the caller's own grant
+//! reads it (`ExportReach`); it is built in a temporary file under the data directory and
 //! streamed, and the file is unlinked once it is open for sending, so no copy stays on the server.
 //! The IPS (`ownhealth_ops::ips`, a FHIR document Bundle as JSON) is the printed doctor summary's
 //! twin, so it needs what printing does: `read:summary`, each part following the caller's scopes.
@@ -25,7 +26,7 @@ use ownhealth_auth::household::require_manage;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::today_utc;
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
-use ownhealth_ops::export::{blocking, export_profile_with_wearables};
+use ownhealth_ops::export::{ExportReach, blocking, export_profile_for};
 use ownhealth_rules::summary::LANGS;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,9 +94,12 @@ async fn export(
         OpenOptions::new().create_new(true).read(true).write(true).open(&path)
     })
     .map_err(internal)?;
-    let wearable_access = (perm.has("read:wearables"), perm.may_read_sensitive("read:wearables"));
-    let manifest =
-        export_profile_with_wearables(&mut tx, &rt.blobs, perm.profile.id, &out, &body.fmt, wearable_access).await?;
+    // The cycle history and derived wearables go into the archive only for a caller whose grant reads them.
+    let reach = ExportReach::of(&perm);
+    // Totals that count cycle content follow the cycle gate in the audit log.
+    let cycle_content =
+        reach.cycle && ownhealth_core::cycle_reach::profile_has_cycle_content(&mut tx, perm.profile.id).await?;
+    let manifest = export_profile_for(&mut tx, &rt.blobs, perm.profile.id, &out, &body.fmt, reach).await?;
     drop(out);
     let size = blocking(|| std::fs::metadata(&path)).map_err(internal)?.len();
     let rows: u64 = manifest
@@ -118,7 +122,15 @@ async fn export(
             resource_ids: Some(vec![perm.profile.id.to_string()]),
             rows_out: Some(i32::try_from(rows).unwrap_or(i32::MAX)),
             bytes_out: Some(i32::try_from(size).unwrap_or(i32::MAX)),
-            args_summary: Some(format!("fmt={};files={files}", body.fmt)),
+            args_summary: Some(if cycle_content {
+                format!(
+                    "fmt={};files={files};{}",
+                    body.fmt,
+                    ownhealth_core::cycle_reach::CYCLE_CONTENT_ARG
+                )
+            } else {
+                format!("fmt={};files={files}", body.fmt)
+            }),
             ip: meta.ip.clone(),
             ..AuditEvent::new("user", "export", "export")
         },

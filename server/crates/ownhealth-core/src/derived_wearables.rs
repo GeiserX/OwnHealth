@@ -465,7 +465,7 @@ pub async fn save(
     let m = &preview.method;
     let prior = sqlx::query_as::<_, (Uuid, Uuid, bool)>(
         "select w.id, w.document_id, d.profile_id is not distinct from $1 and d.status = 'active'
-                 and d.blob_sha256 = decode($8, 'hex')
+                 and d.blob_sha256 = decode($8, 'hex') and (d.doc_type is not distinct from 'cycle') = false
          from wearable_derivation w join document d on d.id = w.document_id
          where w.profile_id = $1 and w.source_id = $2 and w.method_key = $3 and w.method_version = $4
          and w.config_digest is not distinct from $5 and w.timezone = $6 and w.boundary = $7",
@@ -490,6 +490,7 @@ pub async fn save(
         {
             let still: Option<bool> = sqlx::query_scalar(
                 "select profile_id is not distinct from $1 and status = 'active' and blob_sha256 = decode($2, 'hex')
+                 and (doc_type is not distinct from 'cycle') = false
                  from document where id = $3",
             )
             .bind(pid)
