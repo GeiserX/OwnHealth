@@ -13,6 +13,8 @@ export const PUSH_KINDS: Kind[] = ['paperless', 'shortcut', 'health_auto_export'
 export const POLL_KINDS: Kind[] = ['email', 'folder', 'paperless', 'nightscout', 'clinvar'];
 /** Kinds whose data always belongs to one profile (email picks it per sender rule, a folder per subfolder). */
 export const PROFILE_KINDS: Kind[] = ['paperless', 'shortcut', 'health_auto_export', 'nightscout'];
+/** Kinds that stay with the person (and the site) they were set up for: another person or site is a new source. */
+export const BOUND_KINDS: Kind[] = ['shortcut', 'health_auto_export', 'nightscout'];
 /** The secret each kind keeps sealed, if any. */
 export const SECRET_OF: Partial<Record<Kind, 'imap_password' | 'paperless_token' | 'nightscout_token'>> = {
 	email: 'imap_password',
@@ -187,7 +189,9 @@ export function sourceBody(f: SourceForm, editing = false, stored?: Record<strin
 			if (!url) return { error: 'fu_err_url' };
 			// The server only takes plain http for a service on the person's own network.
 			if (url.startsWith('http:') && !f.allow_private) return { error: 'fu_err_http' };
-			config.base_url = url;
+			// An edit must preserve even the original spelling of a bound site, including a trailing slash.
+			const address = stored?.base_url ?? stored?.url;
+			config.base_url = editing && f.kind === 'nightscout' && typeof address === 'string' ? address : url;
 			// `url` is an older name of base_url; both at once would be refused by the server.
 			delete config.url;
 			config.allow_private = f.allow_private;

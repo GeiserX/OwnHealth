@@ -126,8 +126,9 @@ pub struct KindSpec {
     pub check: fn(&Map<String, Value>) -> Result<()>,
     /// The FHIR resource type this kind exports as and imports from.
     pub fhir_type: &'static str,
-    /// For a resource type the importer already maps (Observation, Condition): only a resource whose
-    /// `category` has this code under [`RECORD_KIND_SYSTEM`] is this kind; `to_fhir` must write it.
+    /// For a resource type the importer already maps (Observation, Condition), or one that also
+    /// holds other things (EpisodeOfCare): only a resource whose `category` or `type` has this code
+    /// under [`RECORD_KIND_SYSTEM`] is this kind; `to_fhir` must write it.
     pub fhir_marker: Option<&'static str>,
     /// The FHIR resource for one stored version (row columns as JSON).
     pub to_fhir: fn(&Map<String, Value>) -> Value,
@@ -184,16 +185,19 @@ impl KindSpec {
 /// The FHIR category system naming an OwnHealth record kind on an exported resource.
 pub const RECORD_KIND_SYSTEM: &str = "urn:ownhealth:fhir:record-kind";
 
-/// The health log kind a received FHIR resource is: by its marker category first, else by its type
-/// for kinds without a marker.
+/// The health log kind a received FHIR resource is: by its marker (in `category`, or in `type` for
+/// a resource without a category, such as EpisodeOfCare) first, else by its type for kinds without
+/// a marker.
 pub fn kind_for_fhir(resource: &Value) -> Option<&'static KindSpec> {
     let rtype = resource["resourceType"].as_str()?;
     let marked = |code: &str| {
-        resource["category"].as_array().is_some_and(|cats| {
-            cats.iter().any(|c| {
-                c["coding"].as_array().is_some_and(|cs| {
-                    cs.iter()
-                        .any(|x| x["system"] == RECORD_KIND_SYSTEM && x["code"] == code)
+        ["category", "type"].iter().any(|key| {
+            resource[*key].as_array().is_some_and(|cats| {
+                cats.iter().any(|c| {
+                    c["coding"].as_array().is_some_and(|cs| {
+                        cs.iter()
+                            .any(|x| x["system"] == RECORD_KIND_SYSTEM && x["code"] == code)
+                    })
                 })
             })
         })

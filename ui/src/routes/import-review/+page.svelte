@@ -54,7 +54,7 @@
 	import { lookupLinked, openingPage, revealRow } from '#lib/logic/review_link';
 	import FitResult from '#lib/components/pages2/FitResult.svelte';
 	import GarminResult from '#lib/components/pages2/GarminResult.svelte';
-	import { exportSummary } from '#lib/logic/garmin_import';
+	import { exportSummary, mixedGadgetbridge } from '#lib/logic/garmin_import';
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
 	import { day, fileSize, plain } from '#lib/components/pages2/fmt';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
@@ -93,7 +93,7 @@
 	});
 	let showShc = $state(false);
 	let busy = $state(false);
-	let actionError = $state<{ text: string; raw: string } | null>(null);
+	let actionError = $state<{ text: string; raw: string; recovery?: boolean } | null>(null);
 	// "Document withdrawn: …" after a person rejects a whole document.
 	let notice = $state<string | null>(null);
 	let selected = $state<string | null>(null);
@@ -333,7 +333,11 @@
 			await fn();
 		} catch (e) {
 			if (inRow) throw e;
-			actionError = { text: errText(e), raw: errRaw(e) };
+			actionError = {
+				text: errText(e),
+				raw: errRaw(e),
+				recovery: e instanceof ApiError && e.code === 'gadgetbridge_recovery_unverified'
+			};
 		} finally {
 			busy = false;
 			refreshReviewTotal();
@@ -620,7 +624,9 @@
 	<p class="note" role="status">{t('i2_count_unavailable_note')}</p>
 {/if}
 
-{#if actionError}<div class="p2err" role="alert" style="margin-bottom:8px" title={actionError.raw}>{actionError.text}</div>{/if}
+{#if actionError}<div class="p2err" role="alert" style="margin-bottom:8px" title={actionError.raw}>{actionError.text}
+	{#if actionError.recovery}<a href="/documents">{t('i2_docs_link')}</a>{/if}
+</div>{/if}
 {#if notice}<div class="p2ok" role="status" style="margin-bottom:8px;font-size:12px">{notice}</div>{/if}
 {#if linkGone}<p class="note" role="status" data-testid="link-gone">{t('i2_link_gone')}</p>{/if}
 {#if linkError}<div data-testid="link-error"><NotReady error={linkError} onretry={load} /></div>{/if}
@@ -656,6 +662,8 @@
 				<NotReady error={doc.error} onretry={reloadDoc} />
 			{:else if doc.data && docFailed}
 				<div class="empty">{t('i2_doc_failed')}</div>
+			{:else if doc.data && docId && doc.data.id === docId && mixedGadgetbridge(doc.data.flags?.import)}
+				<div class="empty">{t('i2_gadgetbridge_mixed')}</div>
 			{:else if doc.data && docId && doc.data.id === docId && cgm}
 				<div class="empty cgmdoc">
 					<div>{tf('i2_doc_cgm', { vendor: vendorName(cgm.vendor) })}</div>

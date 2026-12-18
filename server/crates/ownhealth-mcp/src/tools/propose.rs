@@ -1614,6 +1614,15 @@ pub async fn accept_proposal(
                 Some(k) if !k.is_empty() => k.iter().filter_map(Value::as_u64).map(|i| i as usize).collect(),
                 _ => (0..rows.len()).collect(),
             };
+            // A row can cite a page the document does not have; such a page is never kept as a source.
+            let pages: Option<i32> = match item.document_id {
+                Some(d) => sqlx::query_scalar("select pages from document where id = $1")
+                    .bind(d)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .flatten(),
+                None => None,
+            };
             let mut created = Vec::new();
             for (i, row) in rows.iter().enumerate() {
                 let Some(obs_v) = row.get("observation").filter(|o| crate::envelope::truthy(o)) else {
@@ -1634,18 +1643,27 @@ pub async fn accept_proposal(
                     .get("bbox")
                     .filter(|b| crate::envelope::truthy(b))
                     .and_then(|b| serde_json::from_value(b.clone()).ok());
+                let page = row
+                    .pointer("/input/page")
+                    .and_then(Value::as_i64)
+                    .and_then(|n| i32::try_from(n).ok());
                 let src = match (bbox, obs.document_id) {
                     (Some(b), Some(doc)) => {
                         let mut s = SrcIn::new("document_region");
                         s.profile_id = Some(profile_id);
                         s.document_id = Some(doc);
-                        s.page_no = row
-                            .pointer("/input/page")
-                            .and_then(Value::as_i64)
-                            .and_then(|n| i32::try_from(n).ok());
+                        s.page_no = page;
                         s.bbox = Some(b);
                         s.actor_kind = "user".into();
                         s.actor_id = Some(user_id);
+                        s
+                    }
+                    // Not grounded, but read from this document: keep the document and the page the
+                    // agent cited, with no box, so the source shows the whole page (ingestion.md).
+                    (None, Some(doc)) => {
+                        let mut s = proposal_src(item, user_id);
+                        s.document_id = Some(doc);
+                        s.page_no = page.filter(|n| pages.is_none_or(|p| p == 0 || *n <= p));
                         s
                     }
                     _ => proposal_src(item, user_id),
