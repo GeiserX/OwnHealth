@@ -1925,6 +1925,68 @@ async fn a_correction_that_removes_a_unit_note_drops_the_method_it_implied() -> 
     Ok(())
 }
 
+/// An `LDL` row stored at 100 `mg/dL (calc)` as 13457-7, calculated, from `source`, taken on `day`.
+async fn noted_ldl(w: &World, source: SrcIn, day: &str) -> anyhow::Result<Uuid> {
+    let row = observation(
+        w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "LDL",
+            "printed_value": "100",
+            "value_num": "100",
+            "printed_unit": "mg/dL (calc)",
+            "unit_ucum": "mg/dL",
+            "loinc": "13457-7",
+            "method": "calculated",
+            "alias_group": "ldl_c",
+            "derivation_version": "0",
+            "effective_at": format!("{day}T12:00:00Z"),
+        }),
+        source,
+    )
+    .await?;
+    Ok(row.id)
+}
+
+/// The code the note chose goes with the note too: a correction that sends only the plain unit gets
+/// the code and method a fresh import of `LDL mg/dL` gets, not the inherited 13457-7. A received code
+/// (a FHIR file) stays, with the method it names.
+#[tokio::test]
+async fn a_unit_only_correction_that_removes_a_note_reads_the_code_again() -> R {
+    use ownhealth_core::observations::get_observation;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let plain = fresh_ldl(&w, "mg/dL").await?;
+    assert_eq!(plain, (Some("2089-1".into()), None));
+
+    let read = noted_ldl(&w, SrcIn::manual(Some(w.user("alex"))), "2024-03-02").await?;
+    let queued = propose_correction(&mcp, read, json!({"unit": "mg/dL"})).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+    assert_eq!(saved.printed_unit.as_deref(), Some("mg/dL"));
+    assert_eq!((saved.loinc, saved.method), plain);
+
+    let source = SrcIn {
+        import_ref: Some("synthetic-fhir:noted-ldl".into()),
+        ..SrcIn::new("fhir_import")
+    };
+    let received = noted_ldl(&w, source, "2024-03-09").await?;
+    let queued = propose_correction(&mcp, received, json!({"unit": "mg/dL"})).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected received row"))?;
+    assert_eq!(
+        (saved.loinc.as_deref(), saved.method.as_deref()),
+        (Some("13457-7"), Some("calculated"))
+    );
+    Ok(())
+}
+
 async fn glucose_with_display_unit(w: &World) -> anyhow::Result<Uuid> {
     let row = observation(
         w,

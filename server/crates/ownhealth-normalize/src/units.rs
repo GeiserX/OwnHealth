@@ -522,9 +522,10 @@ pub fn method_note(printed: &str) -> Option<&'static str> {
 /// A stored row's method as its source's, for a replay or a correction to pass back: None when the
 /// note in the unit the row was read from (`mg/dL (calc)`) names that method. The note gave it, not
 /// the source, so the note is read again, last, from the unit being derived, and a note taken out
-/// takes its method with it.
-pub fn source_method<'a>(stored: Option<&'a str>, printed_unit: Option<&str>) -> Option<&'a str> {
-    stored.filter(|m| printed_unit.and_then(method_note) != Some(*m))
+/// takes its method with it. A `received` row (see [`crate::received`]) keeps its method: its code
+/// came from the source and named the method there.
+pub fn source_method<'a>(stored: Option<&'a str>, printed_unit: Option<&str>, received: bool) -> Option<&'a str> {
+    stored.filter(|m| received || printed_unit.and_then(method_note) != Some(*m))
 }
 
 /// The UCUM code for a unit as printed, or None when we cannot read it.
