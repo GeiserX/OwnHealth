@@ -448,29 +448,31 @@ async fn a_sidecar_reads_the_method_from_a_note_in_the_unit() -> R {
     Ok(())
 }
 
-/// The preview reads a sidecar's unit cell as the import does (issue 383). Text that names no unit we
-/// read is not an empty cell, so an INR printed with it does not match a saved INR in `{INR}`. A cell
-/// with nothing printed still does.
+/// The preview reads a sidecar's unit cell as the import does (issue 383). An INR an older build saved
+/// in `{INR}` from unread unit text (`xyz`) no longer matches that print exactly: the import now reads
+/// no unit there. An INR saved from a cell with nothing printed (`-`) still does.
 #[tokio::test]
 async fn a_sidecar_reads_unread_unit_text_on_an_inr_as_the_import_does() -> R {
     let app = app().await?;
-    let saved = ObservationIn::from_json(json!({
-        "profile_id": app.family.profile("alex"),
-        "source_kind": "self_reported", "printed_name": "INR",
-        "printed_value": "1.1", "value_num": "1.1", "unit_ucum": "{INR}",
-        "loinc": "6301-6", "derivation_version": "test", "alias_group": "inr",
-        "effective_at": "2026-09-14T00:00:00Z",
-    }))?;
-    store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    for (unit, date) in [("-", "2026-09-14"), ("xyz", "2026-09-15")] {
+        let saved = ObservationIn::from_json(json!({
+            "profile_id": app.family.profile("alex"),
+            "source_kind": "self_reported", "printed_name": "INR",
+            "printed_value": "1.1", "value_num": "1.1", "printed_unit": unit, "unit_ucum": "{INR}",
+            "loinc": "6301-6", "derivation_version": "test", "alias_group": "inr",
+            "effective_at": format!("{date}T00:00:00Z"),
+        }))?;
+        store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    }
     let (file, _) = original(&app).await?;
-    let row = |unit: &str| {
+    let row = |unit: &str, date: &str| {
         json!({
             "source": {"sha256": file["sha256"], "page": 1},
             "kind": "observation",
-            "lab": {"alias_group":"inr", "date":"2026-09-14", "name":"INR", "value":"1.1", "unit": unit}
+            "lab": {"alias_group":"inr", "date": date, "name":"INR", "value":"1.1", "unit": unit}
         })
     };
-    let (status, sidecar) = sidecar_upload(&app, &[row("-"), row("xyz")]).await?;
+    let (status, sidecar) = sidecar_upload(&app, &[row("-", "2026-09-14"), row("xyz", "2026-09-15")]).await?;
     assert_eq!(status, StatusCode::OK, "{sidecar}");
     let doc = sidecar["items"][0]["document_id"].as_str().unwrap_or_default();
     let (_, preview) = app.get("alex", &format!("/documents/{doc}/archive")).await?;
