@@ -1869,6 +1869,69 @@ async fn rederive_preserves_the_interpretation_of_annotated_pdf_results() -> R {
     Ok(())
 }
 
+/// core-data-30: a recorded pregnancy is never read to choose a range. With a current pregnancy
+/// covering the draw, a report that prints a pregnancy band still gets the band for her sex, and a
+/// report that prints only a pregnancy band gets no range at all.
+#[tokio::test]
+async fn a_recorded_pregnancy_never_selects_a_pregnancy_range() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let sam = f.profile("sam");
+    log::add(
+        &mut tx,
+        kinds::PREGNANCY_EPISODE,
+        sam,
+        json!({"start_on": "2026-04-01", "start_precision": "day", "estimated_due_on": "2027-01-06",
+               "dating_source": "ultrasound"})
+        .as_object()
+        .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    let sams = || Opt {
+        profile: Some("sam"),
+        ..Default::default()
+    };
+    let banded = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"),
+        sams(),
+    )
+    .await?
+    .observation;
+    assert_eq!(
+        (banded.ref_low, banded.interpretation.as_deref(), banded.ref_applies),
+        (Some(d("12.0")), Some("L"), Some(json!({"sex": "female"})))
+    );
+    let only = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some("Embarazo: 11,0-14,0"),
+        sams(),
+    )
+    .await?
+    .observation;
+    assert_eq!((only.ref_low, only.ref_high), (None, None), "{:?}", only.ref_applies);
+    // The control: that report does print a pregnancy band, which the selector leaves out.
+    let printed = ownhealth_normalize::parse_range("Embarazo: 11,0-14,0", "es", Some("g/dL"))?;
+    assert!(
+        printed.iter().any(|r| r.applies_to["pregnancy"] == json!(true)),
+        "{printed:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn alias_rederivation_keeps_the_exact_collection_instant() -> R {
     use ownhealth_core::observations::EffectivePrecision;

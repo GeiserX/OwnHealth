@@ -409,3 +409,218 @@ async fn sensitive_counts_exclude_an_unreadable_import_even_after_a_manual_edit(
     assert_eq!(ans["withheld"]["sensitive"], 1, "{ans}");
     Ok(())
 }
+
+async fn pregnancies(mcp: &Client) -> anyhow::Result<Vec<Value>> {
+    let listed = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "pregnancy_episode", "lifecycle": "all"}),
+        )
+        .await?
+        .ok();
+    Ok(listed["data"]["records"].as_array().context("records")?.clone())
+}
+
+#[tokio::test]
+async fn an_agent_proposes_a_pregnancy_only_with_read_sensitive_and_never_sees_one_without() -> R {
+    let w = world().await?;
+    // Pseudonymous, so record ids come back as handles.
+    let full = w
+        .connect(
+            &w.token(Tok {
+                identity_mode: "pseudonymous",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+    let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+
+    // A token that cannot read sensitive records can neither list nor propose a pregnancy, and is
+    // told so: an empty list would read as "not pregnant".
+    let refused = narrow
+        .call("list_records", json!({"profile": "alex", "kind": "pregnancy_episode"}))
+        .await?
+        .err();
+    assert_eq!(refused["code"], "scope_missing", "{refused}");
+    let refused = narrow
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "pregnancy_episode", "op": "add",
+                   "fields": {"estimated_due_on": "2026-12-05"}}),
+        )
+        .await?
+        .err();
+    assert_eq!(refused["code"], "scope_missing", "{refused}");
+
+    let bad = full
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "pregnancy_episode", "op": "add",
+                   "fields": {"start_on": "2026-03-17", "start_precision": "month"}}),
+        )
+        .await?
+        .err();
+    assert!(bad.to_string().contains("start_on"), "{bad}");
+
+    let add = proposed(
+        &full,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "pregnancy_episode", "op": "add",
+               "fields": {"start_on": "2026-03-01", "start_precision": "month", "estimated_due_on": "2026-12-05",
+                          "dating_source": "lmp"}}),
+    )
+    .await?;
+    assert!(pregnancies(&full).await?.is_empty(), "nothing shows before review");
+    accept(&w, add).await?;
+    let rows = pregnancies(&full).await?;
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("record_pregnancy_episode_"),
+        "{}",
+        rows[0]
+    );
+    assert_eq!(rows[0]["fields"]["sensitivity"], json!(["reproductive"]));
+    assert_eq!(rows[0]["fields"]["start_precision"], "month");
+
+    // An ultrasound dates it; the correction names only what changes.
+    let fix = proposed(
+        &full,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "pregnancy_episode", "op": "correct",
+               "target": {"id": rows[0]["id"], "version": rows[0]["version"]}, "reason": "dated by ultrasound",
+               "fields": {"start_on": "2026-03-09", "start_precision": "day", "dating_source": "ultrasound"}}),
+    )
+    .await?;
+    accept(&w, fix).await?;
+    let rows = pregnancies(&full).await?;
+    assert_eq!(rows.len(), 2, "the earlier version stays in history");
+    let current = rows.iter().find(|r| r["lifecycle"] == "current").context("current")?;
+    assert_eq!(current["fields"]["start_on"], "2026-03-09");
+    assert_eq!(current["fields"]["estimated_due_on"], "2026-12-05", "kept");
+    assert_eq!(current["fields"]["sensitivity"], json!(["reproductive"]));
+
+    let clear_labels = proposed(
+        &full,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "pregnancy_episode", "op": "correct",
+               "target": {"id": current["id"], "version": current["version"]}, "reason": "keep it private",
+               "fields": {"sensitivity": []}}),
+    )
+    .await?;
+    let mut conn = w.conn().await?;
+    let next: Value = sqlx::query_scalar("select payload->'next_fields' from review_item where id = $1")
+        .bind(clear_labels)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(next["sensitivity"], json!(["reproductive"]), "{next}");
+
+    let refused = narrow
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "pregnancy_episode", "lifecycle": "all"}),
+        )
+        .await?
+        .err();
+    assert_eq!(refused["code"], "scope_missing", "{refused}");
+    assert!(!refused.to_string().contains("2026-03"), "{refused}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pregnancy_correction_preview_keeps_existing_labels_when_sensitivity_is_omitted() -> R {
+    let w = world().await?;
+    let full = w
+        .connect(
+            &w.token(Tok {
+                identity_mode: "pseudonymous",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+
+    let add = proposed(
+        &full,
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "pregnancy_episode",
+            "op": "add",
+            "fields": {
+                "start_on": "2026-03-01",
+                "start_precision": "month",
+                "sensitivity": ["mental_health"]
+            }
+        }),
+    )
+    .await?;
+    accept(&w, add).await?;
+    let rows = pregnancies(&full).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["fields"]["sensitivity"],
+        json!(["mental_health", "reproductive"])
+    );
+
+    // Omitting sensitivity on a correction must keep the existing optional label in the preview
+    // just as approval does.
+    let fix = proposed(
+        &full,
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "pregnancy_episode",
+            "op": "correct",
+            "target": {"id": rows[0]["id"], "version": rows[0]["version"]},
+            "reason": "add a note",
+            "fields": {"note": "updated note"}
+        }),
+    )
+    .await?;
+    let mut conn = w.conn().await?;
+    let next: Value = sqlx::query_scalar("select payload->'next_fields' from review_item where id = $1")
+        .bind(fix)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(
+        next["sensitivity"],
+        json!(["mental_health", "reproductive"]),
+        "preview dropped existing optional sensitivity label: {next}"
+    );
+    drop(conn);
+    accept(&w, fix).await?;
+    let rows = pregnancies(&full).await?;
+    let current = rows.iter().find(|r| r["lifecycle"] == "current").context("current")?;
+    assert_eq!(
+        current["fields"]["sensitivity"],
+        json!(["mental_health", "reproductive"])
+    );
+
+    // An explicit empty list still clears optional labels while keeping forced reproductive.
+    let clear = proposed(
+        &full,
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "pregnancy_episode",
+            "op": "correct",
+            "target": {"id": current["id"], "version": current["version"]},
+            "reason": "clear optional label",
+            "fields": {"sensitivity": []}
+        }),
+    )
+    .await?;
+    let mut conn = w.conn().await?;
+    let next: Value = sqlx::query_scalar("select payload->'next_fields' from review_item where id = $1")
+        .bind(clear)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(next["sensitivity"], json!(["reproductive"]), "{next}");
+    drop(conn);
+    accept(&w, clear).await?;
+    let rows = pregnancies(&full).await?;
+    let current = rows.iter().find(|r| r["lifecycle"] == "current").context("current")?;
+    assert_eq!(current["fields"]["sensitivity"], json!(["reproductive"]));
+    Ok(())
+}
