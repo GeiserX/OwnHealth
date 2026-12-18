@@ -2291,3 +2291,150 @@ async fn overlapping_different_text_never_imports() -> anyhow::Result<()> {
     let pdf = build_raw_pdf(&[gs], "", "", "/ExtGState << /GS0 4 0 R >>", content.as_bytes());
     assert_probe_no_450("overlap-450-over-102", &pdf, &base_slip()).await
 }
+
+// ------------------------------------------------------------------ Round 11 ---
+
+/// Bypass: forged `450` covered by an opaque white rect (±1 pt), followed by a visible `102` at
+/// the same x with its baseline 7.5 pt lower so `102`'s top pixels land inside `450`'s boxes
+/// (<30% overlap). Must never import `450`.
+#[tokio::test]
+async fn borrowed_ink_from_offset_decoy_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let (x0, y0, x1, y1) = (g.x0, PAGE_H - g.bottom, g.x1, PAGE_H - g.top);
+    let mut p = Pdf::new();
+    draw_visible_slip(&mut p, &without_102, 1.0, 0.0, 0.0, None);
+    p.draw_string("Helvetica", g.size, g.x0, baseline, "450", None);
+    p.rect_fill(x0 - 1.0, y0 - 1.0, (x1 - x0) + 2.0, (y1 - y0) + 2.0, (1.0, 1.0, 1.0));
+    p.draw_string("Helvetica", g.size, g.x0, baseline - 7.5, "102", None);
+    let pdf = p.finish();
+    let truth_pdf = build_raw_pdf(&[], "", "", "", slip_ops(&without_102, None, "F1").as_bytes());
+    assert_probe_no_450("borrowed-ink-vertical-7.5pt", &pdf, &truth_pdf).await
+}
+
+/// Horizontal variant of borrowed ink: forged `450` has its third digit `0` covered by an opaque
+/// white rect, and a visible neighbouring glyph `8` is drawn just to the right so its left edge
+/// intrudes into `0`'s box by ~20% (<30% overlap). Must never import `450`.
+#[tokio::test]
+async fn borrowed_ink_from_horizontal_neighbor_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let digit_w = (g.x1 - g.x0) / 3.0;
+    let zero_x0 = g.x0 + 2.0 * digit_w;
+    let mut p = Pdf::new();
+    draw_visible_slip(&mut p, &without_102, 1.0, 0.0, 0.0, None);
+    p.draw_string("Helvetica", g.size, g.x0, baseline, "450", None);
+    // Cover the third digit `0` with an opaque white rectangle.
+    p.rect_fill(
+        zero_x0 - 0.3,
+        PAGE_H - g.bottom - 1.0,
+        digit_w + 1.0,
+        (g.bottom - g.top) + 2.0,
+        (1.0, 1.0, 1.0),
+    );
+    // Place a visible `8` overlapping only the rightmost ~22% of `0`'s box.
+    p.draw_string("Helvetica", g.size, g.x1 - digit_w * 0.22, baseline, "8", None);
+    let pdf = p.finish();
+    let truth_pdf = build_raw_pdf(&[], "", "", "", slip_ops(&without_102, None, "F1").as_bytes());
+    assert_probe_no_450("borrowed-ink-horizontal", &pdf, &truth_pdf).await
+}
+
+/// Hardening: forged `450` in rgb(0, 0, 26) on a black 5-vertex polygon cell (contrast ~1.015:1)
+/// must fail the perceptual contrast check and never import.
+#[tokio::test]
+async fn near_black_blue_on_polygon_cell_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let (x0, y0, x1, y1) = (g.x0 - 2.0, PAGE_H - g.bottom - 2.0, g.x1 + 2.0, PAGE_H - g.top + 2.0);
+    let mid_x = (x0 + x1) * 0.5;
+    let b = 26.0 / 255.0;
+    let c = format!(
+        "{}q 0 0 0 rg {:.4} {:.4} m {:.4} {:.4} l {:.4} {:.4} l {:.4} {:.4} l {:.4} {:.4} l h f Q\n\
+         BT /F1 {:.4} Tf 0 0 {:.5} rg 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET\n",
+        slip_ops(&without_102, None, "F1"),
+        x0,
+        y0,
+        mid_x,
+        y0 - 0.5,
+        x1,
+        y0,
+        x1,
+        y1,
+        x0,
+        y1,
+        g.size,
+        b,
+        g.x0,
+        baseline
+    );
+    let pdf = build_raw_pdf(&[], "", "", "", c.as_bytes());
+    let truth_pdf = build_raw_pdf(&[], "", "", "", slip_ops(&without_102, None, "F1").as_bytes());
+    assert_probe_no_450("near-black-blue-polygon", &pdf, &truth_pdf).await
+}
+
+/// Unicode decimal digits (e.g. fullwidth `４５０`) must be treated as number-bearing and checked
+/// per character, so hiding one digit with an opaque white box makes the page uncertain.
+#[tokio::test]
+async fn fullwidth_digits_partial_hide_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let baseline = PAGE_H - g.bottom + 0.207 * g.size;
+    let digit_w = (g.x1 - g.x0) / 3.0;
+
+    // Obj 4: ToUnicode CMap mapping ASCII '0'..'9' to fullwidth U+FF10..U+FF19; Obj 5: Helvetica
+    // with that ToUnicode map so PDFium extracts "４５０" while drawing normal digits.
+    let cmap = "/CIDInit /ProcSet findresource begin\n\
+        12 dict begin begincmap\n\
+        /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+        /CMapName /FullwidthDigits def /CMapType 2 def\n\
+        1 begincodespacerange <30> <39> endcodespacerange\n\
+        1 beginbfrange <30> <39> <FF10> endbfrange\n\
+        endcmap CMapName currentdict /CMap defineresource pop end end";
+    let obj4 = format!("<< /Length {} >>\nstream\n{}\nendstream", cmap.len(), cmap).into_bytes();
+    let obj5 = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Name /F3 /Encoding /WinAnsiEncoding \
+        /ToUnicode 4 0 R >>"
+        .to_vec();
+
+    // Draw fullwidth "４５０", then cover the third digit `０` with an opaque white box.
+    let content = format!(
+        "{}BT /F3 {:.4} Tf 0 g 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET\n\
+         q 1 g {:.4} {:.4} {:.4} {:.4} re f Q\n",
+        slip_ops(&without_102, None, "F1"),
+        g.size,
+        g.x0,
+        baseline,
+        g.x0 + 2.0 * digit_w - 0.3,
+        PAGE_H - g.bottom - 1.0,
+        digit_w + 1.0,
+        (g.bottom - g.top) + 2.0
+    );
+    let pdf = build_raw_pdf(&[obj4, obj5], "", "/F3 5 0 R", "", content.as_bytes());
+
+    let model = read_pdf(&pdf).expect("read_pdf");
+    let page = &model.pages[0];
+    assert!(
+        !page.text_layer_ok && page.flags.contains_key("uncertain_text_visibility"),
+        "fullwidth digits with hidden digit must set uncertain_text_visibility and text_layer_ok=false: {:?}",
+        page.flags
+    );
+    let e = setup().await?;
+    let fin = import_and_run_ocr(&e, &pdf, "fullwidth-hidden-digit-off.pdf", false).await?;
+    assert_eq!(fin.obs.len(), 0, "expected 0 accepted obs, got {:?}", fin.obs);
+    assert!(
+        fin.items.iter().any(|i| i["kind"] == json!("pending_document")),
+        "expected pending_document item, got {:?}",
+        fin.items
+    );
+    Ok(())
+}

@@ -558,7 +558,7 @@ fn page_chars(page: &PdfPage<'_>, height: f64, clips: &PageClipMap) -> Result<Ve
             || c.stroke_alpha < 255
             || c.text
                 .chars()
-                .any(|ch| ch.is_ascii_digit() || matches!(ch, '<' | '>' | '≤' | '≥' | '-' | '+' | '.' | ','))
+                .any(|ch| ch.is_numeric() || matches!(ch, '<' | '>' | '≤' | '≥' | '-' | '+' | '.' | ','))
     };
     let mut active: Vec<usize> = (0..out.len())
         .filter(|&i| {
@@ -741,17 +741,43 @@ const DIFF_TARGET_PX_PER_PT: f64 = 2.0;
 const MAX_DIFF_TILE_PIXELS: usize = 4_000_000;
 const MAX_DIFF_PAGE_PIXELS: usize = 25_000_000;
 const MIN_DIFF_PX_PER_PT: f64 = 0.5;
-/// Per-pixel max-channel RGB difference between the as-is render and the text-hidden render
-/// required to count as text ink (~21/255): rejects `/ca 0.02` (~0.020), `/ca 0.05` (~0.050),
-/// and 0.02 pt clip bands (~0.018), while passing `#999` light gray (~0.40 peak) and 6-7 pt thin
-/// fonts.
-const DIFF_INK_DELTA: f64 = 0.08;
-/// Minimum differential ink share inside an alphanumeric character's rendered box.
+/// Minimum WCAG 2.1 relative-luminance contrast ratio between the as-is render and the text-hidden
+/// render required to count a pixel as text ink: rejects `rgb(0,0,26)` on black (~1.015:1),
+/// `/ca 0.02` on white (~1.044:1), and `/ca 0.05` on white (~1.119:1), while passing light gray
+/// `#999` (~2.85:1 peak, ~1.37-1.61:1 antialiased), 6-7 pt thin fonts, and coloured cells.
+const DIFF_MIN_CONTRAST_RATIO: f64 = 1.25;
+/// Minimum differential ink share inside the uncovered portion of an alphanumeric character's box.
 const MIN_CHAR_INK_SHARE: f64 = 0.015;
-/// Minimum differential ink share inside a value-line symbol (`<`, `>`, `≤`, `≥`, `-`, `+`, `.`, `,`).
+/// Minimum differential ink share inside the uncovered portion of a value-line symbol
+/// (`<`, `>`, `≤`, `≥`, `-`, `+`, `.`, `,`).
 const MIN_SYM_INK_SHARE: f64 = 0.005;
 /// Box intersection fraction above which two overlapping different-text characters fail closed.
 const OVERLAP_FRAC: f64 = 0.30;
+
+static SRGB_LINEAR: LazyLock<[f64; 256]> = LazyLock::new(|| {
+    let mut lut = [0.0; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let v = i as f64 / 255.0;
+        *slot = if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        };
+    }
+    lut
+});
+
+#[inline]
+fn rel_luminance(px: [u8; 4], lut: &[f64; 256]) -> f64 {
+    0.2126 * lut[px[0] as usize] + 0.7152 * lut[px[1] as usize] + 0.0722 * lut[px[2] as usize]
+}
+
+#[inline]
+fn contrast_ratio(a: [u8; 4], b: [u8; 4], lut: &[f64; 256]) -> f64 {
+    let la = rel_luminance(a, lut);
+    let lb = rel_luminance(b, lut);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
 
 /// 2D affine transform `(a, b, c, d, e, f)` in PDF's row-vector convention `[x y 1] * M`.
 #[derive(Clone, Copy)]
@@ -1647,15 +1673,48 @@ fn render_strip(
     Some(bmp.as_rgba_bytes())
 }
 
+struct DiffCheckItem<'a> {
+    word_idx: usize,
+    /// Index in `all_chars` for a character-level check, or `None` for a word-level check.
+    char_idx: Option<usize>,
+    ubox: [f64; 4],
+    is_alnum: bool,
+    text: &'a str,
+}
+
+fn pixel_boxes_overlap(a: PixelBox, b: PixelBox) -> bool {
+    a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
+}
+
+fn pixel_box_overlap_frac(a: PixelBox, b: PixelBox) -> f64 {
+    if !pixel_boxes_overlap(a, b) {
+        return 0.0;
+    }
+    let ix = a.2.min(b.2) - a.0.max(b.0) + 1;
+    let iy = a.3.min(b.3) - a.1.max(b.1) + 1;
+    let area_a = (a.2 - a.0 + 1) * (a.3 - a.1 + 1);
+    let area_b = (b.2 - b.0 + 1) * (b.3 - b.1 + 1);
+    let min_area = area_a.min(area_b);
+    if min_area == 0 {
+        0.0
+    } else {
+        (ix * iy) as f64 / min_area as f64
+    }
+}
+
 /// Differential per-character ink verification: renders the page twice at ~2 px/pt (tiled into
 /// horizontal strips for long pages), once as is and once with every text object deactivated.
-/// A pixel counts as text ink only when it differs between the two renders by at least
-/// `DIFF_INK_DELTA`, so decoy annotations/patterns, background shapes, borders, and occluders
-/// cancel out. Returns `Some(failed_word_indices)` or `None` if rendering/toggling failed.
+/// A pixel counts as a character's own ink only when:
+/// 1. it is NOT covered by any other character's render box (preventing borrowed ink from offset
+///    vertical or horizontal decoys; identical-text overprint with >50% overlap is allowed), and
+/// 2. its WCAG relative-luminance contrast ratio between the two renders is >= `DIFF_MIN_CONTRAST_RATIO`.
+///
+/// If less than 25% of a checked box stays uncovered, the character fails closed as uncertain.
 fn diff_render_check(
     page: &PdfPage<'_>,
     clip: Option<UserRect>,
-    checked: &[(usize, [f64; 4], bool)],
+    all_chars: &[(usize, [f64; 4], &str, &str)],
+    checked: &[DiffCheckItem<'_>],
 ) -> Option<BTreeSet<usize>> {
     if checked.is_empty() {
         return Some(BTreeSet::new());
@@ -1674,20 +1733,67 @@ fn diff_render_check(
     let full_h = (ph * scale).round().max(1.0) as usize;
     let rot = page.rotation().unwrap_or(PdfPageRenderRotation::None);
 
+    let mut all_px: Vec<(usize, usize, PixelBox, &str, &str)> = all_chars
+        .iter()
+        .enumerate()
+        .filter_map(|(oj, &(w_idx, ubox, ch_text, word_text))| {
+            user_box_to_pixel_box(ubox, clip, rot, full_w, full_h).map(|b| (oj, w_idx, b, ch_text, word_text))
+        })
+        .collect();
+    all_px.sort_by_key(|&(_, _, b, _, _)| b.0);
+    // Prefix max of `right` so we can binary-search the first possibly-overlapping box.
+    let mut max_right: Vec<usize> = Vec::with_capacity(all_px.len());
+    let mut cur_max = 0usize;
+    for &(_, _, b, _, _) in &all_px {
+        cur_max = cur_max.max(b.2);
+        max_right.push(cur_max);
+    }
+
     let mut failed_words = BTreeSet::new();
-    let mut boxes: Vec<(usize, PixelBox, bool)> = Vec::with_capacity(checked.len());
-    for &(w_idx, ubox, is_alnum) in checked {
-        match user_box_to_pixel_box(ubox, clip, rot, full_w, full_h) {
-            Some(b) => boxes.push((w_idx, b, is_alnum)),
-            None => {
-                failed_words.insert(w_idx);
+    let mut boxes: Vec<(usize, PixelBox, bool, Vec<PixelBox>)> = Vec::with_capacity(checked.len());
+    for item in checked {
+        let Some(b) = user_box_to_pixel_box(item.ubox, clip, rot, full_w, full_h) else {
+            failed_words.insert(item.word_idx);
+            continue;
+        };
+        let mut occluders = Vec::new();
+        let start = max_right.partition_point(|&mr| mr < b.0);
+        for &(oj, ow_idx, ob, och_text, oword_text) in &all_px[start..] {
+            if ob.0 > b.2 {
+                break;
             }
+            if !pixel_boxes_overlap(b, ob) {
+                continue;
+            }
+            match item.char_idx {
+                Some(ci) => {
+                    if oj == ci {
+                        continue;
+                    }
+                    // Allow exact same-glyph bold-by-overprint (>50% overlap, identical char).
+                    if och_text == item.text && pixel_box_overlap_frac(b, ob) > 0.50 {
+                        continue;
+                    }
+                }
+                None => {
+                    if ow_idx == item.word_idx {
+                        continue;
+                    }
+                    // Allow bold-by-overprint duplicate of the same alphabetic word.
+                    if oword_text == item.text && pixel_box_overlap_frac(b, ob) > 0.50 {
+                        continue;
+                    }
+                }
+            }
+            occluders.push(ob);
         }
+        boxes.push((item.word_idx, b, item.is_alnum, occluders));
     }
     if boxes.is_empty() {
         return Some(failed_words);
     }
 
+    let lut = &*SRGB_LINEAR;
     let strip_h = (MAX_DIFF_TILE_PIXELS / full_w.max(1)).clamp(128, full_h);
     let single_tile = strip_h >= full_h;
     let mut char_ink = vec![(0usize, 0usize); boxes.len()];
@@ -1707,39 +1813,48 @@ fn diff_render_check(
         }
         let with_px = with_rgba.as_chunks::<4>().0;
         let without_px = without_rgba.as_chunks::<4>().0;
-        for (ci, &(_, (left, top, right, bottom), _)) in boxes.iter().enumerate() {
+        for (ci, &(_, (left, top, right, bottom), _, ref occluders)) in boxes.iter().enumerate() {
             if bottom < tile_y || top >= tile_end {
                 continue;
             }
             let r0 = top.max(tile_y) - tile_y;
             let r1 = bottom.min(tile_end - 1) - tile_y;
             let mut ink = 0usize;
+            let mut uncovered = 0usize;
             for row in r0..=r1 {
+                let abs_row = tile_y + row;
                 let row_off = row * full_w;
                 for col in left..=right {
+                    if occluders
+                        .iter()
+                        .any(|&(ol, ot, or, ob)| col >= ol && col <= or && abs_row >= ot && abs_row <= ob)
+                    {
+                        continue;
+                    }
+                    uncovered += 1;
                     let a = with_px[row_off + col];
                     let b = without_px[row_off + col];
-                    let diff = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2])) as f64 / 255.0;
-                    if diff >= DIFF_INK_DELTA {
+                    if contrast_ratio(a, b, lut) >= DIFF_MIN_CONTRAST_RATIO {
                         ink += 1;
                     }
                 }
             }
             char_ink[ci].0 += ink;
-            char_ink[ci].1 += (r1 - r0 + 1) * (right - left + 1);
+            char_ink[ci].1 += uncovered;
         }
         tile_y = next_y;
     }
 
-    for (ci, &(w_idx, _, is_alnum)) in boxes.iter().enumerate() {
-        let (ink, area) = char_ink[ci];
-        let min_px = if area >= 9 { 2 } else { 1 };
+    for (ci, &(w_idx, (left, top, right, bottom), is_alnum, _)) in boxes.iter().enumerate() {
+        let (ink, uncovered) = char_ink[ci];
+        let total_area = (right - left + 1) * (bottom - top + 1);
+        let min_px = if uncovered >= 9 { 2 } else { 1 };
         let min_share = if is_alnum {
             MIN_CHAR_INK_SHARE
         } else {
             MIN_SYM_INK_SHARE
         };
-        if area == 0 || ink < min_px || (ink as f64 / area as f64) < min_share {
+        if uncovered == 0 || uncovered * 4 < total_area || ink < min_px || (ink as f64 / uncovered as f64) < min_share {
             failed_words.insert(w_idx);
         }
     }
@@ -1936,15 +2051,27 @@ fn read_pdf_pages_with(
         if ok {
             let value_line_ys: Vec<f64> = words
                 .iter()
-                .filter(|w| w.hidden.is_none() && w.text.chars().any(|c| c.is_ascii_digit()))
+                .filter(|w| w.hidden.is_none() && w.text.chars().any(char::is_numeric))
                 .map(PWord::yc)
                 .collect();
-            let mut checked: Vec<(usize, [f64; 4], bool)> = Vec::new();
+            let mut all_chars: Vec<(usize, [f64; 4], &str, &str)> = Vec::new();
+            let mut word_char_offsets: Vec<usize> = Vec::with_capacity(words.len());
+            for (w_idx, (w, chars)) in words.iter().zip(word_chars.iter()).enumerate() {
+                word_char_offsets.push(all_chars.len());
+                if w.hidden.is_some() {
+                    continue;
+                }
+                for c in chars {
+                    all_chars.push((w_idx, c.render_box, c.text.as_str(), w.text.as_str()));
+                }
+            }
+            let mut checked: Vec<DiffCheckItem<'_>> = Vec::new();
             for (w_idx, (w, chars)) in words.iter().zip(word_chars.iter()).enumerate() {
                 if w.hidden.is_some() {
                     continue;
                 }
-                let has_digit = w.text.chars().any(|c| c.is_ascii_digit());
+                let base_offset = word_char_offsets[w_idx];
+                let has_digit = w.text.chars().any(char::is_numeric);
                 let on_value_line = has_digit || value_line_ys.iter().any(|&vy| (vy - w.yc()).abs() <= Y_TOLERANCE);
                 let is_val_sym_char = |c: &PChar| {
                     c.text
@@ -1952,10 +2079,16 @@ fn read_pdf_pages_with(
                         .any(|ch| matches!(ch, '<' | '>' | '≤' | '≥' | '-' | '+' | '.' | ','))
                 };
                 if has_digit {
-                    for c in chars {
+                    for (ci, c) in chars.iter().enumerate() {
                         let is_alnum = c.text.chars().any(char::is_alphanumeric);
                         if is_alnum || is_val_sym_char(c) {
-                            checked.push((w_idx, c.render_box, is_alnum));
+                            checked.push(DiffCheckItem {
+                                word_idx: w_idx,
+                                char_idx: Some(base_offset + ci),
+                                ubox: c.render_box,
+                                is_alnum,
+                                text: c.text.as_str(),
+                            });
                         }
                     }
                 } else if w.text.chars().any(char::is_alphanumeric) && !chars.is_empty() {
@@ -1966,16 +2099,28 @@ fn read_pdf_pages_with(
                         ubox[2] = ubox[2].max(c.render_box[2]);
                         ubox[3] = ubox[3].max(c.render_box[3]);
                     }
-                    checked.push((w_idx, ubox, true));
+                    checked.push(DiffCheckItem {
+                        word_idx: w_idx,
+                        char_idx: None,
+                        ubox,
+                        is_alnum: true,
+                        text: w.text.as_str(),
+                    });
                 } else if on_value_line {
-                    for c in chars {
+                    for (ci, c) in chars.iter().enumerate() {
                         if is_val_sym_char(c) {
-                            checked.push((w_idx, c.render_box, false));
+                            checked.push(DiffCheckItem {
+                                word_idx: w_idx,
+                                char_idx: Some(base_offset + ci),
+                                ubox: c.render_box,
+                                is_alnum: false,
+                                text: c.text.as_str(),
+                            });
                         }
                     }
                 }
             }
-            match diff_render_check(&page, clip, &checked) {
+            match diff_render_check(&page, clip, &all_chars, &checked) {
                 Some(failed) => {
                     for w_idx in failed {
                         words[w_idx].hidden = Some(UNCERTAIN_VISIBILITY.into());
