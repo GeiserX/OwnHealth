@@ -85,6 +85,9 @@ fn text_in_an_invisible_render_mode_is_hidden_and_flagged() {
     assert_eq!(hidden.get("45"), Some(&"invisible")); // the planted fake glucose value
     assert!(!page.visible().iter().any(|w| w.text == "Ignore"));
     assert_eq!(page.flags["hidden_text"]["kinds"], serde_json::json!(["invisible"]));
+    assert_eq!(model.flags["hidden_text"], serde_json::json!([1]));
+    assert!(!page.flags.contains_key("scanner_ocr_layer"));
+    assert!(!model.flags.contains_key("scanner_ocr_layer"));
     assert!(page.text_layer_ok, "the printed words are still a text layer");
     assert!(strs(&model.flags["possible_injection"]["pages"]).contains("ignore_previous"));
 }
@@ -109,8 +112,13 @@ fn a_scanners_invisible_ocr_layer_is_hidden_text_and_no_text_layer() {
             "render mode {render_mode}: {:?}",
             page.flags
         );
-        assert_eq!(page.flags["hidden_text"]["kinds"], serde_json::json!(["invisible"]));
-        assert_eq!(model.flags["hidden_text"], serde_json::json!([1]));
+        assert_eq!(
+            page.flags["scanner_ocr_layer"],
+            serde_json::json!({"words": page.words.len()})
+        );
+        assert!(!page.flags.contains_key("hidden_text"));
+        assert_eq!(model.flags["scanner_ocr_layer"], serde_json::json!([1]));
+        assert!(!model.flags.contains_key("hidden_text"));
     }
 }
 

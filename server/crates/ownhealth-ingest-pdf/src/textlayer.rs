@@ -789,6 +789,20 @@ fn read_pdf_pages_with(
         }
         let table_words: Vec<PWord> = words.iter().filter(|w| w.is_table_word()).cloned().collect();
         let (ok, stats) = usable(&table_words);
+        // A scan with another tool's OCR layer: invisible text over a page image outweighs the
+        // visible text (a stamp or a footer at most). The image is the page's only real reading.
+        let invisible_chars: usize = words
+            .iter()
+            .filter(|w| w.hidden.as_deref() == Some(INVISIBLE))
+            .map(|w| w.text.chars().count())
+            .sum();
+        let visible_chars: usize = table_words.iter().map(|w| w.text.chars().count()).sum();
+        let scan_layer = invisible_chars > visible_chars
+            && page
+                .objects()
+                .iter()
+                .any(|o| o.object_type() == PdfPageObjectType::Image);
+        let ok = ok && !scan_layer;
         let mut flags = Map::new();
         flags.insert("usable".into(), stats);
         if uncertain_visibility {
@@ -797,7 +811,9 @@ fn read_pdf_pages_with(
             flags.insert(UNCERTAIN_VISIBILITY.into(), Value::Bool(true));
         }
         let hidden: Vec<&PWord> = words.iter().filter(|w| w.hidden.is_some()).collect();
-        if !hidden.is_empty() {
+        if scan_layer && hidden.iter().all(|w| w.hidden.as_deref() == Some(INVISIBLE)) {
+            flags.insert("scanner_ocr_layer".into(), json!({"words": hidden.len()}));
+        } else if !hidden.is_empty() {
             let kinds: BTreeSet<&str> = hidden.iter().filter_map(|w| w.hidden.as_deref()).collect();
             flags.insert("hidden_text".into(), json!({"words": hidden.len(), "kinds": kinds}));
         }
@@ -848,6 +864,14 @@ fn read_pdf_pages_with(
         .collect();
     if !hidden_pages.is_empty() {
         doc_flags.insert("hidden_text".into(), json!(hidden_pages));
+    }
+    let scanner_ocr_pages: Vec<i32> = pages
+        .iter()
+        .filter(|p| p.flags.contains_key("scanner_ocr_layer"))
+        .map(|p| p.page_no)
+        .collect();
+    if !scanner_ocr_pages.is_empty() {
+        doc_flags.insert("scanner_ocr_layer".into(), json!(scanner_ocr_pages));
     }
     Ok(PdfModel {
         pages,

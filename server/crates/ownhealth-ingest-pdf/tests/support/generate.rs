@@ -1141,6 +1141,47 @@ pub fn scanned_with_ocr_layer(pdf: &[u8], dpi: f64, render_mode: u8) -> Vec<u8> 
     scan(pdf, dpi, Some(render_mode))
 }
 
+/// A scanned slip with an invisible scanner OCR layer (mode 3) plus a visible e-signature footer
+/// stamp on top, like the verification lines hospital portals add.
+pub fn stamped_scan_with_ocr_layer(pdf: &[u8]) -> Vec<u8> {
+    use pdfium_render::prelude::*;
+    let model = ownhealth_ingest_pdf::textlayer::read_pdf(pdf).expect("a text layer");
+    let pdfium = ownhealth_ingest_pdf::pdfium::pdfium().expect("PDFium");
+    let doc = pdfium.load_pdf_from_byte_slice(pdf, None).expect("a PDF");
+    let page = doc.pages().get(0).expect("page");
+    let bmp = page
+        .render_with_config(&PdfRenderConfig::new().set_target_width(827).set_target_height(1170))
+        .expect("render");
+    let rgb: Vec<u8> = bmp
+        .as_rgba_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let mut out = Pdf::new();
+    out.image_page(Image {
+        width: bmp.width() as u32,
+        height: bmp.height() as u32,
+        rgb,
+    });
+    for w in &model.pages[0].words {
+        let baseline = PAGE_H - w.bottom + 0.207 * w.size;
+        out.draw_string_mode("Helvetica", w.size, w.x0, baseline, &w.text, 3);
+    }
+    for i in 0..3 {
+        out.draw_string(
+            "Helvetica",
+            7.0,
+            40.0,
+            20.0 + 9.0 * i as f64,
+            "Documento firmado electronicamente por el Servicio de Salud verificacion en sede electronica codigo",
+            None,
+        );
+    }
+    out.finish()
+}
+
 fn scan(pdf: &[u8], dpi: f64, ocr_layer: Option<u8>) -> Vec<u8> {
     use pdfium_render::prelude::*;
     let pdfium = ownhealth_ingest_pdf::pdfium::pdfium().expect("PDFium");
