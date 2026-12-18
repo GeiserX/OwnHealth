@@ -280,6 +280,7 @@ async fn a_legacy_receipt_does_not_hide_the_new_pregnancy_projection() -> R {
     let summary = import_pull(&mut tx, &env.blobs, source, doc).await?;
     assert_eq!(summary.new, 1, "the old raw receipt must be projected");
     assert_eq!(summary.duplicate, 0, "{summary:?}");
+    assert_eq!(summary.summary.accepted, 1, "{summary:?}");
     let count: i64 = sqlx::query_scalar("select count(*) from pregnancy_episode where profile_id = $1")
         .bind(fam.profile("alex"))
         .fetch_one(&mut *tx)
