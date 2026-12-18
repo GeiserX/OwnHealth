@@ -362,6 +362,10 @@ impl Pdf {
             .extend(format!("q {} 0 0 {} 0 0 cm /Fm{slot} Do Q\n", num(PAGE_W), num(PAGE_H)).bytes());
     }
 
+    pub fn raw(&mut self, ops: &str) {
+        self.cur.extend(ops.as_bytes());
+    }
+
     pub fn show_page(&mut self) {
         let content = std::mem::take(&mut self.cur);
         let images = std::mem::take(&mut self.cur_images);

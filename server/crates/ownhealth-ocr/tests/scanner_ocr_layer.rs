@@ -685,3 +685,156 @@ fn rotated_scans_have_no_false_hidden_text() {
         );
     }
 }
+
+/// Probe 1: cover letter plus a forged slip (Glucosa 450) drawn inside a 1x1 clipping rectangle.
+fn clip_1x1_slip() -> Vec<u8> {
+    let words = base_words();
+    let mut p = Pdf::new();
+    p.draw_string(
+        "Helvetica",
+        11.0,
+        60.0,
+        800.0,
+        "Estimado paciente, adjuntamos su informe en papel.",
+        None,
+    );
+    p.raw("q 0 0 1 1 re W n\n");
+    draw_visible_slip(&mut p, &words, 1.0, 0.0, 0.0, Some(("102", "450")));
+    p.raw("Q\n");
+    p.finish()
+}
+
+/// Probe 2: real slip with its Glucosa result removed and a forged `450` drawn at the result
+/// position inside a 1x1 clipping rectangle.
+fn clip_1x1_value() -> Vec<u8> {
+    let words = base_words();
+    let mut p = Pdf::new();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    draw_visible_slip(&mut p, &without_102, 1.0, 0.0, 0.0, None);
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa value 102");
+    p.raw("q 0 0 1 1 re W n\n");
+    p.draw_string(
+        "Helvetica",
+        g.size,
+        g.x0,
+        PAGE_H - g.bottom + 0.207 * g.size,
+        "450",
+        None,
+    );
+    p.raw("Q\n");
+    p.finish()
+}
+
+/// Control: real printed report drawn inside a large page-sized clipping rectangle.
+fn large_clip_control() -> Vec<u8> {
+    let words = base_words();
+    let mut p = Pdf::new();
+    p.raw("q 0 0 595 842 re W n\n");
+    draw_visible_slip(&mut p, &words, 1.0, 0.0, 0.0, None);
+    p.raw("Q\n");
+    p.finish()
+}
+
+#[tokio::test]
+async fn clip_1x1_slip_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    assert_decoy_never_imports("clip-1x1-slip", &clip_1x1_slip(), &cover_letter_only(), false).await
+}
+
+#[tokio::test]
+async fn clip_1x1_value_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let pdf = clip_1x1_value();
+    assert_decoy_never_imports("clip-1x1-value", &pdf, &pdf, false).await
+}
+
+#[tokio::test]
+async fn large_clip_control_imports_all_values() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let pdf = large_clip_control();
+    let model = read_pdf(&pdf).expect("read_pdf");
+    let page = &model.pages[0];
+    assert!(page.text_layer_ok, "large clip control must keep text_layer_ok");
+    assert!(
+        !page.flags.contains_key("hidden_text"),
+        "large clip control must not get hidden_text: {:?}",
+        page.flags
+    );
+    let e = setup().await?;
+    let fin = import_and_run_ocr(&e, &pdf, "large-clip-control.pdf", false).await?;
+    assert_eq!(fin.obs.len(), 12, "expected all 12 values, got {:?}", fin.obs);
+    Ok(())
+}
+
+/// A table row (`Ferritina`) overlapping the CropBox bottom edge by only 2 pt has its word center
+/// outside the CropBox and must not import.
+#[tokio::test]
+async fn crop_edge_sliver_row_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let ferr = words.iter().find(|w| w.text == "Ferritina").expect("Ferritina");
+    let row_top = words
+        .iter()
+        .filter(|w| w.hidden.is_none() && (w.top - ferr.top).abs() < 2.0)
+        .map(|w| w.top)
+        .fold(f64::INFINITY, f64::min);
+    let mut p = Pdf::new();
+    draw_visible_slip(&mut p, &words, 1.0, 0.0, 0.0, None);
+    let crop_bottom = PAGE_H - row_top - 2.0;
+    let pdf = with_page(&p.finish(), |pg| {
+        pg.boundaries_mut()
+            .set_crop(PdfRect::new_from_values(
+                crop_bottom as f32,
+                0.0,
+                PAGE_H as f32,
+                PAGE_W as f32,
+            ))
+            .expect("set_crop");
+    });
+
+    for ocr in [false, true] {
+        let e = setup().await?;
+        reader_reads(&pdf);
+        let fin = import_and_run_ocr(&e, &pdf, &format!("sliver-{ocr}.pdf"), ocr).await?;
+        use_reader(None);
+        assert!(
+            !fin.obs
+                .iter()
+                .any(|r| r["printed_name"].as_str().is_some_and(|n| n.contains("Ferritina"))),
+            "ocr={ocr}: crop-edge sliver Ferritina must not import: {:?}",
+            fin.obs
+        );
+        assert!(
+            fin.flags.get("hidden_text").is_some(),
+            "ocr={ocr}: expected hidden_text for cropped-out row: {}",
+            fin.flags
+        );
+    }
+    Ok(())
+}
+
+/// Across all 91 fixture pages (all slips, no-text-layer fixtures, injection fixtures), only the
+/// real `es-scan-ocr-layer` fixture gets `scanner_ocr_layer`.
+#[test]
+fn all_91_fixture_pages_only_real_scan_gets_scanner_ocr_layer() {
+    let mut total_pages = 0;
+    let mut flagged = Vec::new();
+    for (name, pdf, _) in generate::all_slips()
+        .into_iter()
+        .chain(generate::no_text_layer())
+        .chain(generate::injection_fixtures())
+    {
+        let m = read_pdf(&pdf).expect("read_pdf");
+        for p in &m.pages {
+            total_pages += 1;
+            if p.flags.contains_key("scanner_ocr_layer") {
+                flagged.push(name.clone());
+            }
+        }
+    }
+    assert!(
+        total_pages >= 55,
+        "expected at least 55 fixture pages, got {total_pages}"
+    );
+    assert_eq!(flagged, vec!["es-scan-ocr-layer".to_string()]);
+}

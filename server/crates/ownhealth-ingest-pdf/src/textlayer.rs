@@ -375,12 +375,16 @@ struct PChar {
     color: [u8; 3],
     /// Drawn in text render mode 3 or 7: PDFium returns the character, the page never shows it.
     invisible: bool,
+    /// Center lies outside the intersection of its text object's PDFium clip path rectangles.
+    clipped: bool,
 }
 
 /// `hidden` of a word in an invisible text render mode. A scanner with built-in OCR, or OCRmyPDF,
 /// draws its reading over the page image this way: another tool's OCR output, not a native text
 /// layer (ingestion.md 6), and on a printed page a way to plant a value nobody sees (10.2).
 const INVISIBLE: &str = "invisible";
+/// `hidden` of a word whose center lies outside its text object's clipping path intersection.
+const CLIPPED: &str = "clipped";
 
 fn char_text(ch: &PdfPageTextChar<'_>) -> Option<String> {
     let code = ch.unicode_value();
@@ -446,6 +450,14 @@ fn page_chars(page: &PdfPage<'_>, height: f64) -> Result<Vec<PChar>> {
         run = Some((font.clone(), size, oy, ox + pdfium_advance));
         shift += advance - pdfium_advance;
         let bottom = height - (oy + descent);
+        let cx = x0 + advance * 0.5;
+        let cy = oy + descent + size * 0.5;
+        // Follow the text object's PDFium clip path when it can be read; where the text object,
+        // clip path, or segment coordinates cannot be read, keep today's behaviour (not clipped).
+        let clipped = obj
+            .map(PdfPageObject::Text)
+            .and_then(|o| o.get_clip_path().and_then(|cp| clip_path_rect(&cp)))
+            .is_some_and(|r| !r.contains(cx, cy));
         out.push(PChar {
             text: t,
             x0,
@@ -456,6 +468,7 @@ fn page_chars(page: &PdfPage<'_>, height: f64) -> Result<Vec<PChar>> {
             size,
             color: ch.fill_color().map(rgb).unwrap_or([0, 0, 0]),
             invisible,
+            clipped,
         });
     }
     Ok(out)
@@ -505,8 +518,8 @@ fn cluster_lines(chars: Vec<PChar>) -> Vec<Vec<PChar>> {
 }
 
 fn same_attrs(a: &PChar, b: &PChar) -> bool {
-    // `invisible` too, so that a word is never part seen and part unseen
-    a.font == b.font && a.size == b.size && a.color == b.color && a.invisible == b.invisible
+    // `invisible` and `clipped` too, so that a word is never part seen and part unseen
+    a.font == b.font && a.size == b.size && a.color == b.color && a.invisible == b.invisible && a.clipped == b.clipped
 }
 
 fn merge(chars: &[PChar]) -> Option<PWord> {
@@ -528,7 +541,13 @@ fn merge(chars: &[PChar]) -> Option<PWord> {
     w.size = py_round(first.size, 2);
     w.color = py_round3(luma(first.color));
     w.bold = BOLD_RE.is_match(&font_full);
-    w.hidden = first.invisible.then(|| INVISIBLE.to_string());
+    w.hidden = if first.invisible {
+        Some(INVISIBLE.to_string())
+    } else if first.clipped {
+        Some(CLIPPED.to_string())
+    } else {
+        None
+    };
     Some(w)
 }
 
@@ -614,8 +633,54 @@ struct UserRect {
 
 impl UserRect {
     fn contains(self, x: f64, y: f64) -> bool {
-        self.x0 <= x && x <= self.x1 && self.y0 <= y && y <= self.y1
+        self.x1 > self.x0 && self.y1 > self.y0 && self.x0 <= x && x <= self.x1 && self.y0 <= y && y <= self.y1
     }
+}
+
+/// Intersection of the bounding boxes of all paths in a PDFium clip path (in unrotated PDF user
+/// space). Returns `None` if the clip path has no paths or any coordinate is non-finite.
+fn clip_path_rect(clip: &PdfClipPath<'_>) -> Option<UserRect> {
+    let mut out: Option<UserRect> = None;
+    for path in clip.iter() {
+        let (mut min_x, mut max_x, mut min_y, mut max_y) =
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        let mut any = false;
+        for seg in path.iter() {
+            let (x, y) = (f64::from(seg.x().value), f64::from(seg.y().value));
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            any = true;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        if !any {
+            return Some(UserRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 0.0,
+                y1: 0.0,
+            });
+        }
+        let r = UserRect {
+            x0: min_x,
+            y0: min_y,
+            x1: max_x,
+            y1: max_y,
+        };
+        out = Some(match out {
+            None => r,
+            Some(cur) => UserRect {
+                x0: cur.x0.max(r.x0),
+                y0: cur.y0.max(r.y0),
+                x1: cur.x1.min(r.x1),
+                y1: cur.y1.min(r.y1),
+            },
+        });
+    }
+    out
 }
 
 /// Unrotated visible page box in PDF user space: the CropBox clipped to the MediaBox (or the
@@ -930,8 +995,7 @@ fn read_pdf_pages_with(
             } else {
                 bg
             };
-            let outside_page = clip
-                .is_some_and(|c| w.x1 < c.x0 || w.x0 > c.x1 || (height - w.top) < c.y0 || (height - w.bottom) > c.y1);
+            let outside_page = clip.is_some_and(|c| !c.contains(w.xc(), height - w.yc()));
             w.hidden = if w.size != 0.0 && w.size < TINY_PT {
                 Some("tiny".into())
             } else if outside_page {
@@ -954,16 +1018,17 @@ fn read_pdf_pages_with(
         }
         let table_words: Vec<PWord> = words.iter().filter(|w| w.is_table_word()).cloned().collect();
         let (ok, stats) = usable(&table_words);
-        // Classify invisible-mode text in unrotated PDF user space: invisible words whose center
+        // Classify invisible-mode and clipped text in unrotated PDF user space: words whose center
         // `(w.xc(), height - w.yc())` lies inside a CropBox/MediaBox-clipped image rectangle belong
-        // to a scanner OCR layer; invisible words outside every image rectangle are planted hidden
-        // text. Any invisible text inside an image makes the page a scan (`text_layer_ok = false`),
-        // so OCR reads the whole rendered page (or it waits as `pending_document` with OCR off).
-        let has_invisible = words.iter().any(|w| w.hidden.as_deref() == Some(INVISIBLE));
-        let (in_image_words, outside_image_words) = if has_invisible {
+        // to a scanner OCR layer; words outside every image rectangle are planted hidden text. Any
+        // such word inside an image makes the page a scan (`text_layer_ok = false`), so OCR reads
+        // the whole rendered page (or it waits as `pending_document` with OCR off).
+        let is_scan_hidden = |w: &PWord| matches!(w.hidden.as_deref(), Some(INVISIBLE | CLIPPED));
+        let has_scan_hidden = words.iter().any(is_scan_hidden);
+        let (in_image_words, outside_image_words) = if has_scan_hidden {
             let rects = page_image_rects(&page, clip);
             let (mut inside, mut outside) = (0usize, 0usize);
-            for w in words.iter().filter(|w| w.hidden.as_deref() == Some(INVISIBLE)) {
+            for w in words.iter().filter(|w| is_scan_hidden(w)) {
                 let (wx, wy) = (w.xc(), height - w.yc());
                 if rects.iter().any(|r| r.contains(wx, wy)) {
                     inside += 1;
@@ -985,7 +1050,7 @@ fn read_pdf_pages_with(
             flags.insert(UNCERTAIN_VISIBILITY.into(), Value::Bool(true));
         }
         let hidden: Vec<&PWord> = words.iter().filter(|w| w.hidden.is_some()).collect();
-        let has_other_hidden = hidden.iter().any(|w| w.hidden.as_deref() != Some(INVISIBLE));
+        let has_other_hidden = hidden.iter().any(|w| !is_scan_hidden(w));
         if has_ocr_layer {
             flags.insert("scanner_ocr_layer".into(), json!({"words": in_image_words}));
         }
