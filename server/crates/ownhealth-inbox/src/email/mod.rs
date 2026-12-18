@@ -618,7 +618,15 @@ impl LockPlan for RetryLockedPlan {
                 let Some(source_id) = source_id else {
                     continue;
                 };
-                matched.push((item_id, original, household_id, rule_profile_id, source_id, sha, filename));
+                matched.push((
+                    item_id,
+                    original,
+                    household_id,
+                    rule_profile_id,
+                    source_id,
+                    sha,
+                    filename,
+                ));
             }
             if matched.is_empty() {
                 return Ok(None);
