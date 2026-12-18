@@ -1,7 +1,8 @@
 //! Health log records (doses taken or skipped, and the kinds that follow): one collection per kind
 //! under `/profiles/{p}/<path>`, all served by the shared engine in `ownhealth_core::health_log`.
 //!
-//! Reads require `read:records` and write one audit event. Writes require the role action `write`
+//! Reads require `read:records` (and `read:sensitive` for a kind that always carries a label) and
+//! write one audit event. Writes require the role action `write`
 //! and a browser session: tokens are refused here, as for care plans (an agent proposes through MCP
 //! `propose_change`, and a person reviews). A correction is a patch: a field it omits keeps its
 //! value, a field set to `null` is cleared, and the labels carry over unless it names new ones.
@@ -196,6 +197,15 @@ fn check_labels(spec: Spec, labels: Option<&[String]>, perm: &Permission) -> Res
     Ok(())
 }
 
+/// A kind whose every record carries a label (pregnancies) is refused outright to a reader without
+/// `read:sensitive`, so an empty list never reads as "there are none".
+fn check_reader(spec: Spec, perm: &Permission) -> Result<(), ApiError> {
+    if !spec.forced_labels.is_empty() && !perm.may_read_sensitive("read:records") {
+        return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());
+    }
+    Ok(())
+}
+
 fn manual_src(principal: &Principal, profile_id: Uuid) -> SrcRef {
     SrcRef::New(SrcIn {
         profile_id: Some(profile_id),
@@ -282,6 +292,7 @@ async fn list(spec: Spec, rt: Runtime, caller: Caller, p: String, q: Vec<(String
     let history = history_param(&q)?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
+    check_reader(spec, &perm)?;
     let sensitive = perm.may_read_sensitive("read:records");
     let view = if history {
         VersionView::All
@@ -306,6 +317,7 @@ async fn read(spec: Spec, rt: Runtime, caller: Caller, p: String, id: String) ->
     let id = uuid_param(&id)?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
+    check_reader(spec, &perm)?;
     let sensitive = perm.may_read_sensitive("read:records");
     let row = log::get(&mut tx, spec, perm.profile.id, id, sensitive)
         .await?
