@@ -37,6 +37,7 @@
   },
   "members": {
     "[]": {
+      "can_manage": "bool",
       "display_name": "string",
       "enrolled": "bool",
       "invite_pending": "bool",
