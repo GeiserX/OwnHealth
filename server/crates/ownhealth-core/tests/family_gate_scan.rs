@@ -755,7 +755,7 @@ fn sql_ident(raw: &str) -> String {
 }
 
 fn sql_table_parts(raw: &str) -> Vec<String> {
-    let part = Regex::new(r#""(?:""|[^"])+"|[a-zA-Z_]\w*"#).expect("table part pattern");
+    let part = Regex::new(r#""(?:""|[^"])+"|[\p{L}_][\w$]*"#).expect("table part pattern");
     part.find_iter(raw).map(|m| sql_ident(m.as_str())).collect()
 }
 
@@ -820,40 +820,469 @@ fn is_sql_clause_keyword(word: &str) -> bool {
     NOT_ALIAS.contains(&word)
 }
 
-fn relative_aliases(sql: &str) -> BTreeSet<String> {
+/// Top-level `WITH [RECURSIVE] name [(cols)] AS [[NOT] MATERIALIZED] (body)` clauses in a query
+/// block, returning `(is_recursive, vec![(normalized_name, body_start, body_end)])` in declaration
+/// order.
+type CteClause = (bool, Vec<(String, usize, usize)>);
+
+fn cte_clauses(sql: &str) -> Vec<CteClause> {
     let clean = String::from_utf8(strip_sql_noise(sql)).expect("valid utf-8");
+    let bytes = clean.as_bytes();
     let quoted = double_quoted_spans(&clean);
-    let named = Regex::new(
-        r#"(?i)(?:\b(?:from|join|update|into|using)\s+(?:\(\s*)*|,\s*)(?:only\s+(?:\(\s*(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b)\s*\)|(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b))|(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b))(?:\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*))?"#,
-    )
-    .expect("alias pattern");
-    named
-        .captures_iter(&clean)
-        .filter(|c| {
-            c.get(0).is_some_and(|m| {
-                !quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe) && !clean[m.end()..].starts_with('_')
-            })
-        })
-        .map(|c| match c.get(1).map(|m| m.as_str()) {
-            Some(raw) if raw.starts_with('"') => sql_ident(raw),
-            Some(raw) => {
-                let a = raw.to_lowercase();
-                if is_sql_clause_keyword(&a) {
-                    "family_member".to_string()
+    let mut paren_end: BTreeMap<usize, usize> = BTreeMap::new();
+    for (s, e) in sql_paren_spans(sql) {
+        paren_end.insert(s - 1, e);
+    }
+    let skip_ws = |mut i: usize| -> usize {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let match_kw = |pos: usize, kw: &str| -> Option<usize> {
+        let end = pos + kw.len();
+        let slice = clean.get(pos..end)?;
+        if !slice.eq_ignore_ascii_case(kw) {
+            return None;
+        }
+        if clean[..pos].chars().next_back().is_some_and(is_ident_char) {
+            return None;
+        }
+        if clean[end..].chars().next().is_some_and(is_ident_char) {
+            return None;
+        }
+        Some(end)
+    };
+    let read_ident = |pos: usize| -> Option<(String, usize)> {
+        let rest = clean.get(pos..)?;
+        if rest.starts_with('"') {
+            let mut i = pos + 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        return Some((sql_ident(&clean[pos..i]), i));
+                    }
                 } else {
-                    a
+                    i += 1;
                 }
             }
-            None => "family_member".to_string(),
-        })
-        .collect()
+            return None;
+        }
+        let mut chars = rest.char_indices();
+        let (_, first) = chars.next()?;
+        if !(first.is_alphabetic() || first == '_') {
+            return None;
+        }
+        let mut end = pos + first.len_utf8();
+        for (off, ch) in chars {
+            if is_ident_char(ch) {
+                end = pos + off + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        Some((sql_ident(&clean[pos..end]), end))
+    };
+
+    let mut clauses = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(&close) = paren_end.get(&i) {
+            i = close + 1;
+            continue;
+        }
+        let step = clean[i..].chars().next().map_or(1, char::len_utf8);
+        if quoted.iter().any(|&(qs, qe)| i >= qs && i < qe) {
+            i += step;
+            continue;
+        }
+        let Some(after_with) = match_kw(i, "with") else {
+            i += step;
+            continue;
+        };
+        let mut p = skip_ws(after_with);
+        let is_recursive = if let Some(after_rec) = match_kw(p, "recursive") {
+            p = skip_ws(after_rec);
+            true
+        } else {
+            false
+        };
+        let mut defs = Vec::new();
+        while let Some((name, after_name)) = read_ident(p) {
+            p = skip_ws(after_name);
+            if bytes.get(p) == Some(&b'(') {
+                let Some(&close) = paren_end.get(&p) else {
+                    break;
+                };
+                p = skip_ws(close + 1);
+            }
+            let Some(after_as) = match_kw(p, "as") else {
+                break;
+            };
+            p = skip_ws(after_as);
+            if let Some(after_not) = match_kw(p, "not") {
+                p = skip_ws(after_not);
+            }
+            if let Some(after_mat) = match_kw(p, "materialized") {
+                p = skip_ws(after_mat);
+            }
+            if bytes.get(p) != Some(&b'(') {
+                break;
+            }
+            let Some(&close) = paren_end.get(&p) else {
+                break;
+            };
+            defs.push((name, p + 1, close));
+            p = skip_ws(close + 1);
+            if bytes.get(p) == Some(&b',') {
+                p = skip_ws(p + 1);
+            } else {
+                break;
+            }
+        }
+        if !defs.is_empty() {
+            clauses.push((is_recursive, defs));
+        }
+        i = p.max(after_with);
+    }
+    clauses
+}
+
+fn query_block_regex() -> Regex {
+    Regex::new(r"(?i)\bselect\b|(?:^|[;)]|\b(?:union|intersect|except)(?:\s+(?:all|distinct))?\b)\s*table\b")
+        .expect("query block pattern")
+}
+
+/// Whether `parts` (a parsed SQL table reference) resolves to the base `family_member` table or a
+/// relative CTE in `ctes`, checking local CTE bindings before treating an unqualified name as the
+/// base table.
+fn resolves_to_family_member(parts: &[String], ctes: &BTreeMap<String, bool>) -> bool {
+    if parts.len() == 1 {
+        if let Some(&is_rel) = ctes.get(&parts[0]) {
+            return is_rel;
+        }
+        return parts[0] == "family_member";
+    }
+    parts.last().is_some_and(|t| t == "family_member")
+}
+
+fn is_distinct_from(clean: &str, kw_start: usize) -> bool {
+    let before = clean[..kw_start].trim_end();
+    let bytes = before.as_bytes();
+    if bytes.len() < 8 || !bytes[bytes.len() - 8..].eq_ignore_ascii_case(b"distinct") {
+        return false;
+    }
+    before[..bytes.len() - 8]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'))
+}
+
+/// Top-level `;`-separated statement byte spans `(start, end)` in `sql`, ignoring semicolons inside
+/// comments, quotes, or parentheses.
+fn statement_spans(sql: &str) -> Vec<(usize, usize)> {
+    let top = top_level_sql(sql);
+    let quoted = double_quoted_spans(&top);
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    for (i, b) in top.bytes().enumerate() {
+        if b == b';' && !quoted.iter().any(|&(qs, qe)| i >= qs && i < qe) {
+            spans.push((start, i));
+            start = i + 1;
+        }
+    }
+    spans.push((start, sql.len()));
+    spans
+}
+
+/// Top-level `FROM ...` / `USING ...` relation-list byte spans in `clean` (where comments and
+/// single-quoted literals are already masked with spaces), stopping at the next clause keyword or
+/// semicolon at paren depth 0.
+fn from_using_clauses(clean: &str, quoted: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let start_pat = Regex::new(r"(?i)\b(?:from|using)\b").expect("from/using pattern");
+    let stop_pat = Regex::new(
+        r"(?i);|\b(?:where|group|having|window|order|limit|offset|fetch|for|union|intersect|except|set|values|returning|into)\b",
+    )
+    .expect("clause stop pattern");
+    let bytes = clean.as_bytes();
+    let mut depth_at = vec![0usize; bytes.len() + 1];
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        depth_at[i] = depth;
+        if quoted.iter().any(|&(qs, qe)| i >= qs && i < qe) {
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    depth_at[bytes.len()] = depth;
+
+    let mut out = Vec::new();
+    for m in start_pat.find_iter(clean) {
+        if depth_at[m.start()] != 0
+            || quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe)
+            || (m.as_str().eq_ignore_ascii_case("from") && is_distinct_from(clean, m.start()))
+        {
+            continue;
+        }
+        let tail = &clean[m.end()..];
+        let mut end = clean.len();
+        for s in stop_pat.find_iter(tail) {
+            let abs = m.end() + s.start();
+            if depth_at[abs] == 0 && !quoted.iter().any(|&(qs, qe)| abs >= qs && abs < qe) {
+                end = abs;
+                break;
+            }
+        }
+        out.push((m.end(), end));
+    }
+    out
+}
+
+/// Whether `body` reads `family_member` directly or through a relative CTE in `outer`, respecting
+/// any nested `WITH` clauses inside `body` that shadow an outer CTE name.
+fn body_reads_relatives(body: &str, outer: &BTreeMap<String, bool>) -> bool {
+    let is_query = query_block_regex();
+    let inner_ctes = cte_bindings_in(body, outer);
+    let surface = block_surface_sql(body, &is_query);
+    if !relative_aliases_for(&surface, &inner_ctes).is_empty() {
+        return true;
+    }
+    let cte_bodies: BTreeSet<(usize, usize)> = cte_clauses(body)
+        .into_iter()
+        .flat_map(|(_, defs)| defs.into_iter().map(|(_, s, e)| (s, e)))
+        .collect();
+    let mut top_parens: Vec<(usize, usize)> = sql_paren_spans(body);
+    top_parens.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
+    let mut cursor = 0usize;
+    for (ps, pe) in top_parens {
+        if ps < cursor {
+            continue;
+        }
+        if cte_bodies.contains(&(ps, pe)) {
+            cursor = pe;
+            continue;
+        }
+        if is_query_block(&body[ps..pe], &is_query) {
+            if body_reads_relatives(&body[ps..pe], &inner_ctes) {
+                return true;
+            }
+            cursor = pe;
+        }
+    }
+    false
+}
+
+/// CTE bindings in scope within `sql` (`name -> reads_family_member`), starting from `outer`.
+fn cte_bindings_in(sql: &str, outer: &BTreeMap<String, bool>) -> BTreeMap<String, bool> {
+    cte_bindings_for_offset(sql, usize::MAX, outer).0
+}
+
+/// CTE bindings visible at byte offset `rel_at` inside `sql`, plus whether `rel_at` lies inside
+/// one of `sql`'s own CTE bodies. Non-recursive CTEs only expose earlier siblings inside their
+/// bodies; recursive CTEs expose all siblings in the clause; the main query sees all CTEs.
+fn cte_bindings_for_offset(sql: &str, rel_at: usize, outer: &BTreeMap<String, bool>) -> (BTreeMap<String, bool>, bool) {
+    let clauses = cte_clauses(sql);
+    let mut bindings = outer.clone();
+    for (is_recursive, defs) in clauses {
+        if !is_recursive {
+            for (name, s, e) in defs {
+                if s <= rel_at && rel_at <= e {
+                    return (bindings, true);
+                }
+                let is_rel = body_reads_relatives(&sql[s..e], &bindings);
+                bindings.insert(name, is_rel);
+            }
+        } else {
+            for (name, _, _) in &defs {
+                bindings.insert(name.clone(), false);
+            }
+            loop {
+                let mut added = false;
+                for (name, s, e) in &defs {
+                    if bindings.get(name).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if body_reads_relatives(&sql[*s..*e], &bindings) {
+                        bindings.insert(name.clone(), true);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            if defs.iter().any(|&(_, s, e)| s <= rel_at && rel_at <= e) {
+                return (bindings, true);
+            }
+        }
+    }
+    (bindings, false)
+}
+
+/// Aliases bound to `family_member` or any relative CTE in `ctes` within `sql`.
+fn relative_aliases_for(sql: &str, ctes: &BTreeMap<String, bool>) -> BTreeSet<String> {
+    let clean = String::from_utf8(strip_sql_noise(sql)).expect("valid utf-8");
+    let quoted = double_quoted_spans(&clean);
+    let table_pat = r#"(?:only\s+(?:\(\s*((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*))\s*\)|((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)))|((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)))"#;
+    let kw_pat = Regex::new(&format!(
+        r"(?i)\b(?:from|join|update|into|using)\s+(?:\(\s*)*{table_pat}"
+    ))
+    .expect("keyword alias pattern");
+    let table_kw_pat = Regex::new(&format!(
+        r"(?i)(?:^|[;)]|\b(?:union|intersect|except)(?:\s+(?:all|distinct))?\b)\s*table\s+{table_pat}"
+    ))
+    .expect("table query pattern");
+    let comma_pat = Regex::new(&format!(r"(?i),\s*{table_pat}")).expect("comma alias pattern");
+    let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[\p{L}_][\w$]*)"#).expect("next alias pattern");
+    let mut out = BTreeSet::new();
+    let mut record = |c: &regex::Captures<'_>, base: usize| {
+        let m = c.get(0).expect("full match");
+        let abs_start = base + m.start();
+        let abs_end = base + m.end();
+        if quoted.iter().any(|&(qs, qe)| abs_start >= qs && abs_start < qe) || clean[abs_end..].starts_with('_') {
+            return;
+        }
+        let parts = sql_table_parts(
+            c.get(1)
+                .or_else(|| c.get(2))
+                .or_else(|| c.get(3))
+                .expect("table name")
+                .as_str(),
+        );
+        if !resolves_to_family_member(&parts, ctes) {
+            return;
+        }
+        let fallback = parts.last().cloned().unwrap_or_else(|| "family_member".to_string());
+        let alias = match next_alias.captures(&clean[abs_end..]).map(|a| a[1].to_string()) {
+            Some(raw) if raw.starts_with('"') => sql_ident(&raw),
+            Some(raw) => {
+                let a = raw.to_lowercase();
+                if is_sql_clause_keyword(&a) { fallback } else { a }
+            }
+            None => fallback,
+        };
+        out.insert(alias);
+    };
+    for c in kw_pat.captures_iter(&clean) {
+        let m = c.get(0).expect("full match");
+        if m.as_str().get(..4).is_some_and(|s| s.eq_ignore_ascii_case("from")) && is_distinct_from(&clean, m.start()) {
+            continue;
+        }
+        record(&c, 0);
+    }
+    for c in table_kw_pat.captures_iter(&clean) {
+        record(&c, 0);
+    }
+    let bytes = clean.as_bytes();
+    for (cs, ce) in from_using_clauses(&clean, &quoted) {
+        let mut depth = 0usize;
+        let mut depth_in = vec![0usize; ce - cs + 1];
+        for (off, &b) in bytes[cs..ce].iter().enumerate() {
+            depth_in[off] = depth;
+            let abs = cs + off;
+            if quoted.iter().any(|&(qs, qe)| abs >= qs && abs < qe) {
+                continue;
+            }
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        for c in comma_pat.captures_iter(&clean[cs..ce]) {
+            let m = c.get(0).expect("full match");
+            if depth_in[m.start()] == 0 {
+                record(&c, cs);
+            }
+        }
+    }
+    out
+}
+
+fn collect_relative_aliases(sql: &str, outer: &BTreeMap<String, bool>, out: &mut BTreeSet<String>) {
+    let stmts = statement_spans(sql);
+    if stmts.len() > 1 {
+        for (ss, se) in stmts {
+            collect_relative_aliases(&sql[ss..se], outer, out);
+        }
+        return;
+    }
+    let is_query = query_block_regex();
+    let clauses = cte_clauses(sql);
+    let mut bindings = outer.clone();
+    let mut cte_bodies = BTreeSet::new();
+    for (is_recursive, defs) in clauses {
+        if !is_recursive {
+            for (name, s, e) in defs {
+                cte_bodies.insert((s, e));
+                collect_relative_aliases(&sql[s..e], &bindings, out);
+                let is_rel = body_reads_relatives(&sql[s..e], &bindings);
+                bindings.insert(name, is_rel);
+            }
+        } else {
+            for (name, s, e) in &defs {
+                cte_bodies.insert((*s, *e));
+                bindings.insert(name.clone(), false);
+            }
+            loop {
+                let mut added = false;
+                for (name, s, e) in &defs {
+                    if bindings.get(name).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if body_reads_relatives(&sql[*s..*e], &bindings) {
+                        bindings.insert(name.clone(), true);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            for (_, s, e) in defs {
+                collect_relative_aliases(&sql[s..e], &bindings, out);
+            }
+        }
+    }
+    let surface = block_surface_sql(sql, &is_query);
+    out.extend(relative_aliases_for(&surface, &bindings));
+    let mut top_parens: Vec<(usize, usize)> = sql_paren_spans(sql);
+    top_parens.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
+    let mut cursor = 0usize;
+    for (ps, pe) in top_parens {
+        if ps < cursor {
+            continue;
+        }
+        if cte_bodies.contains(&(ps, pe)) {
+            cursor = pe;
+            continue;
+        }
+        if is_query_block(&sql[ps..pe], &is_query) {
+            collect_relative_aliases(&sql[ps..pe], &bindings, out);
+            cursor = pe;
+        }
+    }
+}
+
+fn relative_aliases(sql: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    collect_relative_aliases(sql, &BTreeMap::new(), &mut out);
+    out
 }
 
 /// Whether label filter `fragment` can filter one of `aliases`: its qualifier (`m` in
 /// `m.sensitivity`) names one, it has none, or the qualifier is filled in at run time (`{a}`).
 fn filters_alias(fragment: &str, aliases: &BTreeSet<String>) -> bool {
-    let qualified =
-        Regex::new(r#"(?i)(\{[^{}]*\}|"(?:""|[^"])+"|\b[a-z_]\w*)\s*\.\s*"?sensitivity\b"#).expect("qualifier pattern");
+    let qualified = Regex::new(r#"(?i)(\{[^{}]*\}|"(?:""|[^"])+"|\b[\p{L}_][\w$]*)\s*\.\s*"?sensitivity\b"#)
+        .expect("qualifier pattern");
     let bare = Regex::new(r#"(?i)(?:^|[^.\w}"])\s*"?sensitivity\b"#).expect("bare pattern");
     bare.is_match(fragment)
         || qualified.captures_iter(fragment).any(|c| {
@@ -864,20 +1293,21 @@ fn filters_alias(fragment: &str, aliases: &BTreeSet<String>) -> bool {
 
 /// The relations a query block names, by the alias it reads them under: `from observation o`,
 /// `join family_member as m`, `from observation as "o"`, `from (family_member m join ...)`, or the
-/// relation's own name when it gives none (each is also known by its own name). Does not consume a
-/// following `JOIN` or clause keyword as an optional alias.
-fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
-    let named = Regex::new(
-        r#"(?i)\b(?:from|join)\s+(?:\(\s*)*(?:only\s+(?:\(\s*((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*))\s*\)|((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*)))|((?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"(?:""|[^"])+"|[a-z_]\w*)))"#,
-    )
-    .expect("relation pattern");
-    let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*)"#).expect("alias pattern");
+/// relation's own name when it gives none (each is also known by its own name). Stores the parsed
+/// identifier parts so a quoted dot (`"f.m"`) is distinguished from schema qualification.
+fn relation_aliases(sql: &str) -> BTreeMap<String, Vec<String>> {
+    let table_pat = r#"(?:only\s+(?:\(\s*((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*))\s*\)|((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)))|((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)))"#;
+    let named = Regex::new(&format!(r"(?i)\b(?:from|join)\s+(?:\(\s*)*{table_pat}")).expect("relation pattern");
+    let comma_pat = Regex::new(&format!(r"(?i),\s*{table_pat}")).expect("comma relation pattern");
+    let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[\p{L}_][\w$]*)"#).expect("alias pattern");
     let quoted = double_quoted_spans(sql);
     let mut out = BTreeMap::new();
-    for c in named.captures_iter(sql) {
+    let mut record = |c: &regex::Captures<'_>, base: usize| {
         let m = c.get(0).expect("full match");
-        if quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe) {
-            continue;
+        let abs_start = base + m.start();
+        let abs_end = base + m.end();
+        if quoted.iter().any(|&(qs, qe)| abs_start >= qs && abs_start < qe) {
+            return;
         }
         let parts = sql_table_parts(
             c.get(1)
@@ -886,25 +1316,54 @@ fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
                 .expect("table name")
                 .as_str(),
         );
-        let table = parts.join(".");
         let mut aliased = false;
-        if let Some(raw) = next_alias.captures(&sql[m.end()..]).map(|a| a[1].to_string()) {
+        if let Some(raw) = next_alias.captures(&sql[abs_end..]).map(|a| a[1].to_string()) {
             if raw.starts_with('"') {
-                out.insert(sql_ident(&raw), table.clone());
+                out.insert(sql_ident(&raw), parts.clone());
                 aliased = true;
             } else {
                 let alias = raw.to_lowercase();
                 if !is_sql_clause_keyword(&alias) {
-                    out.insert(alias, table.clone());
+                    out.insert(alias, parts.clone());
                     aliased = true;
                 }
             }
         }
         if !aliased {
             if let Some(short) = parts.last() {
-                out.insert(short.clone(), table.clone());
+                out.insert(short.clone(), parts.clone());
             }
-            out.insert(table.clone(), table);
+            out.insert(parts.join("."), parts);
+        }
+    };
+    for c in named.captures_iter(sql) {
+        let m = c.get(0).expect("full match");
+        if m.as_str().get(..4).is_some_and(|s| s.eq_ignore_ascii_case("from")) && is_distinct_from(sql, m.start()) {
+            continue;
+        }
+        record(&c, 0);
+    }
+    let bytes = sql.as_bytes();
+    for (cs, ce) in from_using_clauses(sql, &quoted) {
+        let mut depth = 0usize;
+        let mut depth_in = vec![0usize; ce - cs + 1];
+        for (off, &b) in bytes[cs..ce].iter().enumerate() {
+            depth_in[off] = depth;
+            let abs = cs + off;
+            if quoted.iter().any(|&(qs, qe)| abs >= qs && abs < qe) {
+                continue;
+            }
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        for c in comma_pat.captures_iter(&sql[cs..ce]) {
+            let m = c.get(0).expect("full match");
+            if depth_in[m.start()] == 0 {
+                record(&c, cs);
+            }
         }
     }
     out
@@ -990,9 +1449,9 @@ fn top_level_sql(sql: &str) -> String {
     String::from_utf8(out).expect("valid utf-8")
 }
 
-/// Whether `sql` contains a `SELECT` keyword at its own top level (outside nested parens).
-fn is_query_block(sql: &str, is_select: &Regex) -> bool {
-    is_select.is_match(&top_level_sql(sql))
+/// Whether `sql` contains a `SELECT` or `TABLE` query at its own top level (outside nested parens).
+fn is_query_block(sql: &str, is_query: &Regex) -> bool {
+    is_query.is_match(top_level_sql(sql).trim())
 }
 
 /// Mask SQL comments, string literals, and only those nested parenthesised groups that are query
@@ -1101,26 +1560,51 @@ fn branch_slice(top: &str, rel_at: usize) -> &str {
 /// query block (`SELECT ...`) and blocks nested inside it, and an inner binding shadows an outer
 /// one. Sibling `UNION`/`INTERSECT`/`EXCEPT` branches and sibling subqueries do not leak aliases.
 fn aliases_at(sql: &str, at: usize) -> BTreeMap<String, String> {
-    let is_select = Regex::new(r"(?i)\bselect\b").expect("select pattern");
+    let is_query = query_block_regex();
     let fam_table = names_family_member();
     let mut blocks = vec![(0usize, sql.len())];
     for (s, e) in sql_paren_spans(sql) {
-        if s <= at && at <= e && is_query_block(&sql[s..e], &is_select) {
+        if s <= at && at <= e && is_query_block(&sql[s..e], &is_query) {
             blocks.push((s, e));
         }
     }
     // Outermost to innermost so inner bindings shadow outer bindings.
     blocks.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
     let mut env = BTreeMap::new();
+    let mut ctes = BTreeMap::new();
     for (s, e) in blocks {
-        let surface = block_surface_sql(&sql[s..e], &is_select);
-        let branch = branch_slice(&surface, at.saturating_sub(s));
-        let explicit = relation_aliases(branch);
-        for (alias, table) in &explicit {
-            env.insert(alias.clone(), table.clone());
+        let block = &sql[s..e];
+        let rel_at = at.saturating_sub(s);
+        let (stmt_s, stmt_e) = statement_spans(block)
+            .into_iter()
+            .find(|&(ss, se)| ss <= rel_at && rel_at <= se)
+            .unwrap_or((0, block.len()));
+        let (block_ctes, in_cte_body) = cte_bindings_for_offset(&block[stmt_s..stmt_e], rel_at - stmt_s, &ctes);
+        ctes = block_ctes;
+        if in_cte_body {
+            continue;
         }
-        if fam_table.is_match(branch) {
-            for alias in relative_aliases(branch) {
+        let surface = block_surface_sql(block, &is_query);
+        let branch = branch_slice(&surface, rel_at);
+        let explicit = relation_aliases(branch);
+        for (alias, parts) in &explicit {
+            let resolved = if parts.len() == 1 {
+                if let Some(&is_rel) = ctes.get(&parts[0]) {
+                    if is_rel {
+                        "family_member".to_string()
+                    } else {
+                        format!("cte:{}", parts[0])
+                    }
+                } else {
+                    parts[0].clone()
+                }
+            } else {
+                parts.join(".")
+            };
+            env.insert(alias.clone(), resolved);
+        }
+        if fam_table.is_match(branch) || ctes.values().any(|&is_rel| is_rel) {
+            for alias in relative_aliases_for(branch, &ctes) {
                 if !explicit.contains_key(&alias) {
                     env.insert(alias, "family_member".to_string());
                 }
@@ -1141,7 +1625,8 @@ fn is_family_member_table(table: &str) -> bool {
 /// whose alias shadows an outer `family_member` alias—is that relation's (#328 review round 15).
 fn filters_relatives(sql: &str) -> bool {
     let label = Regex::new(r"(?i)\bsensitivity\b").expect("label pattern");
-    let qualifier = Regex::new(r#"(?i)(\{[^{}]*\}|"(?:""|[^"])+"|\b[a-z_]\w*)\s*\.\s*"?$"#).expect("qualifier pattern");
+    let qualifier =
+        Regex::new(r#"(?i)(\{[^{}]*\}|"(?:""|[^"])+"|\b[\p{L}_][\w$]*)\s*\.\s*"?$"#).expect("qualifier pattern");
     sensitivity_filter_spans(sql).into_iter().any(|(start, end)| {
         let mut saw_label = false;
         for l in label.find_iter(&sql[start..end]) {
@@ -2609,6 +3094,83 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
              )",
             false,
         ),
+        (
+            "comma-listed quoted \"family_member\" alias m shadows outer observation alias m",
+            "SELECT 1 FROM observation m \
+             WHERE EXISTS (SELECT 1 FROM review_item r, \"family_member\" m WHERE cardinality(m.sensitivity) = 0)",
+            true,
+        ),
+        (
+            "CTE wrapping family_member is flagged when filtered on sensitivity",
+            "WITH fm AS (SELECT * FROM family_member) \
+             SELECT 1 FROM fm m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "CTE wrapping family_member shadows outer observation alias m",
+            "SELECT 1 FROM observation m \
+             WHERE EXISTS ( \
+               WITH fm AS (SELECT * FROM family_member) \
+               SELECT 1 FROM fm m WHERE cardinality(m.sensitivity) = 0 \
+             )",
+            true,
+        ),
+        (
+            "chained CTE wrapping family_member is flagged",
+            "WITH fm AS (SELECT * FROM family_member), fm2 AS (SELECT * FROM fm) \
+             SELECT 1 FROM fm2 m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "comma-listed CTE wrapping family_member shadows outer observation alias m",
+            "WITH fm AS (SELECT * FROM family_member) \
+             SELECT 1 FROM observation m \
+             WHERE EXISTS (SELECT 1 FROM review_item r, fm m WHERE cardinality(m.sensitivity) = 0)",
+            true,
+        ),
+        (
+            "quoted CTE name wrapping family_member is flagged",
+            "WITH \"fm\" AS MATERIALIZED (SELECT * FROM family_member) \
+             SELECT 1 FROM \"fm\" m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "CTE not reading family_member passes when joined beside gated family_member",
+            "WITH obs AS (SELECT * FROM observation) \
+             SELECT m.id FROM family_member m \
+             JOIN family_member_access a ON a.id = m.id \
+             JOIN obs o ON o.profile_id = m.profile_id \
+             WHERE NOT a.sensitive AND cardinality(o.sensitivity) = 0",
+            false,
+        ),
+        (
+            "quoted CTE name with dot wrapping family_member is flagged",
+            "WITH \"f.m\" AS (SELECT * FROM family_member) \
+             SELECT 1 FROM \"f.m\" m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "non-recursive sibling CTE sees outer relative CTE before local shadowing",
+            "WITH fm AS (SELECT * FROM family_member) \
+             SELECT 1 FROM observation m \
+             WHERE EXISTS ( \
+               WITH x AS (SELECT * FROM fm), fm AS (SELECT * FROM observation) \
+               SELECT 1 FROM x m WHERE cardinality(m.sensitivity) = 0 \
+             )",
+            true,
+        ),
+        (
+            "nested CTE shadowing outer relative CTE with observation passes",
+            "WITH fm AS (SELECT * FROM family_member), \
+             obs AS (WITH fm AS (SELECT * FROM observation) SELECT * FROM fm) \
+             SELECT 1 FROM obs o WHERE cardinality(o.sensitivity) = 0",
+            false,
+        ),
+        (
+            "multibyte UTF-8 quoted alias before FROM family_member does not panic and is flagged",
+            "SELECT 1 AS \"é\" FROM family_member m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
     ];
     let mut wrong_scoped = Vec::new();
     for (desc, query, fails) in scoped_cases {
@@ -2746,4 +3308,150 @@ fn the_scan_keeps_dots_inside_quoted_relation_names() {
         let found = migration_label_filters(&[("1.sql".to_string(), view)]);
         assert_eq!(!found.is_empty(), fails, "migration scan: {desc}: {found:#?}");
     }
+}
+
+#[test]
+fn the_scan_handles_cte_scope_table_bodies_subqueries_and_unicode_idents() {
+    let cases = [
+        (
+            "non-ASCII unquoted CTE identifier wrapping family_member is flagged",
+            "WITH fmé AS (SELECT * FROM family_member) \
+             SELECT 1 FROM fmé m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "local non-relative CTE named family_member shadows base table",
+            "WITH family_member AS (SELECT * FROM observation), \
+             obs AS (SELECT * FROM family_member) \
+             SELECT 1 FROM obs o WHERE cardinality(o.sensitivity) = 0",
+            false,
+        ),
+        (
+            "schema-qualified public.family_member still flags despite local family_member CTE",
+            "WITH family_member AS (SELECT * FROM observation), \
+             rel AS (SELECT * FROM public.family_member) \
+             SELECT 1 FROM rel r WHERE cardinality(r.sensitivity) = 0",
+            true,
+        ),
+        (
+            "scalar subquery inside COALESCE in CTE body is flagged",
+            "WITH x AS (SELECT COALESCE((SELECT sensitivity FROM family_member LIMIT 1), '{}') AS sensitivity) \
+             SELECT 1 FROM x WHERE cardinality(x.sensitivity) = 0",
+            true,
+        ),
+        (
+            "TABLE CTE body referencing a relative CTE is flagged",
+            "WITH fm AS (SELECT * FROM family_member), fm2 AS (TABLE fm) \
+             SELECT 1 FROM fm2 m WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "comma in ORDER BY does not classify observation CTE as relative",
+            "WITH fm AS (SELECT * FROM family_member), \
+             obs AS (SELECT o.*, 1 AS fm FROM observation o ORDER BY o.id, fm) \
+             SELECT 1 FROM obs o WHERE cardinality(o.sensitivity) = 0",
+            false,
+        ),
+        (
+            "earlier non-recursive CTE does not see later sibling shadowing observation",
+            "WITH x AS (SELECT * FROM observation o WHERE cardinality(o.sensitivity) = 0), \
+             observation AS (SELECT * FROM family_member) \
+             SELECT * FROM x",
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (desc, query, fails) in cases {
+        let literal = format!("let _ = {:?};\n", query);
+        let rust_failed = !sql_label_filters(&literal).is_empty();
+        if rust_failed != fails {
+            wrong.push(format!("rust SQL scan: {desc} (got {rust_failed}, want {fails})"));
+        }
+        let view = format!("create view v as {query};\n");
+        let found = migration_label_filters(&[("1.sql".to_string(), view)]);
+        let mig_failed = !found.is_empty();
+        if mig_failed != fails {
+            wrong.push(format!(
+                "migration scan: {desc} (got {mig_failed}, want {fails}): {found:#?}"
+            ));
+        }
+    }
+    let shadowed_fragment = r#"
+        fn list() -> String {
+            let filter = "o.sensitivity = '{}'";
+            let _ = filter;
+            "WITH fm AS (SELECT * FROM family_member) \
+             SELECT (WITH fm AS (SELECT * FROM observation) SELECT 1 FROM fm o)"
+                .to_string()
+        }
+    "#;
+    if !sql_label_filters(shadowed_fragment).is_empty() {
+        wrong.push(format!(
+            "fragment alias collection: inner shadowed fm should not bind o: {:#?}",
+            sql_label_filters(shadowed_fragment)
+        ));
+    }
+    let outer_fragment = r#"
+        fn list() -> String {
+            let filter = "o.sensitivity = '{}'";
+            let _ = filter;
+            "WITH fm AS (SELECT * FROM family_member) \
+             SELECT (SELECT 1 FROM fm o)"
+                .to_string()
+        }
+    "#;
+    if sql_label_filters(outer_fragment).is_empty() {
+        wrong.push("fragment alias collection: unshadowed outer fm should bind o".to_string());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_scan_handles_statement_boundaries_is_distinct_from_and_comma_nonrelative_aliases() {
+    let mut wrong = Vec::new();
+    let multi_stmt = "WITH family_member AS (SELECT 1) SELECT count(*) FROM family_member; \
+                      SELECT count(*) FROM family_member m WHERE cardinality(m.sensitivity) = 0;";
+    let rust_multi = format!("let _ = {:?};\n", multi_stmt);
+    if sql_label_filters(&rust_multi).is_empty() {
+        wrong.push("rust SQL scan: CTE shadowing family_member must reset at semicolon".to_string());
+    }
+    let fn_multi = format!("create function check_rel() returns bigint language sql as $$\n  {multi_stmt}\n$$;\n");
+    if migration_label_filters(&[("1.sql".to_string(), fn_multi)]).is_empty() {
+        wrong.push("migration scan: CTE shadowing family_member must reset at semicolon".to_string());
+    }
+
+    let cases = [
+        (
+            "IS DISTINCT FROM does not treat comparison operand as a relative CTE read",
+            "WITH fm AS (SELECT * FROM family_member), \
+             obs AS (SELECT o.* FROM observation o CROSS JOIN (VALUES (1)) AS t(fm) WHERE 0 IS DISTINCT FROM fm) \
+             SELECT 1 FROM obs o WHERE cardinality(o.sensitivity) = 0",
+            false,
+        ),
+        (
+            "comma-listed nonrelative CTE alias shadows outer family_member alias",
+            "WITH obs AS (SELECT * FROM observation) \
+             SELECT 1 FROM family_member m \
+             JOIN family_member_access a ON a.id = m.id \
+             WHERE NOT a.sensitive \
+               AND EXISTS (SELECT 1 FROM review_item r, obs m WHERE cardinality(m.sensitivity) = 0)",
+            false,
+        ),
+    ];
+    for (desc, query, fails) in cases {
+        let literal = format!("let _ = {:?};\n", query);
+        let rust_failed = !sql_label_filters(&literal).is_empty();
+        if rust_failed != fails {
+            wrong.push(format!("rust SQL scan: {desc} (got {rust_failed}, want {fails})"));
+        }
+        let view = format!("create view v as {query};\n");
+        let found = migration_label_filters(&[("1.sql".to_string(), view)]);
+        let mig_failed = !found.is_empty();
+        if mig_failed != fails {
+            wrong.push(format!(
+                "migration scan: {desc} (got {mig_failed}, want {fails}): {found:#?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
