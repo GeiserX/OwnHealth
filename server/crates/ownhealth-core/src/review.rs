@@ -779,10 +779,16 @@ async fn accept_candidate(
     Ok(vec![committed.id])
 }
 
+#[derive(Default)]
+struct AcceptOpts {
+    archive_reexpression: bool,
+    can_touch_cycle: bool,
+}
+
 /// Accept an open item (with optional edits). Returns the ids of the rows it created. A kind whose
 /// accept moves files needs the blob store: [`accept_with`].
 pub async fn accept(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, edits: Option<&Value>) -> Result<Vec<Uuid>> {
-    accept_in(conn, None, item_id, user_id, edits, None, false, false).await
+    accept_in(conn, None, item_id, user_id, edits, None, AcceptOpts::default()).await
 }
 
 /// [`accept`] for the clinical archive PDF approval route, opting into archive re-expression rules
@@ -793,7 +799,19 @@ pub async fn accept_archive_pdf(
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
-    accept_in(conn, None, item_id, user_id, edits, None, true, false).await
+    accept_in(
+        conn,
+        None,
+        item_id,
+        user_id,
+        edits,
+        None,
+        AcceptOpts {
+            archive_reexpression: true,
+            can_touch_cycle: false,
+        },
+    )
+    .await
 }
 
 /// [`accept`] with the blob store, which a `document_identity` accept needs to move the document's
@@ -815,8 +833,10 @@ pub async fn accept_with(
         user_id,
         edits,
         prelocked,
-        false,
-        can_touch_cycle,
+        AcceptOpts {
+            archive_reexpression: false,
+            can_touch_cycle,
+        },
     )
     .await
 }
@@ -931,9 +951,12 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
     prelocked: Option<&DocumentState>,
-    archive_reexpression: bool,
-    can_touch_cycle: bool,
+    opts: AcceptOpts,
 ) -> Result<Vec<Uuid>> {
+    let AcceptOpts {
+        archive_reexpression,
+        can_touch_cycle,
+    } = opts;
     let mut decision = conn.begin().await?;
     let conn = &mut *decision;
     // the household history head comes before the decision's profile, document and item locks, in the
