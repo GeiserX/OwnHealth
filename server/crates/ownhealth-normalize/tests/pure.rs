@@ -1519,7 +1519,15 @@ async fn test_a_received_code_nothing_can_read_waits_in_review() {
 /// An em dash or a longer run of dashes in the unit cell is a placeholder, as `-` and `--` are.
 #[tokio::test]
 async fn test_a_run_of_dashes_is_nothing_printed() {
-    for unit in ["\u{2014}", "---", "\u{2013}\u{2013}"] {
+    for unit in [
+        "\u{2014}",
+        "---",
+        "\u{2013}\u{2013}",
+        "\u{2015}",
+        "\u{2012}",
+        "\u{2010}",
+        "\u{2011}",
+    ] {
         assert!(!units::is_unread(unit), "{unit:?}");
         assert_eq!(
             inr_row(Some(unit), None).await,
@@ -1542,5 +1550,15 @@ async fn test_resolution_judges_an_unread_unit_as_the_derivation_does() {
     ] {
         let r = res("INR", "en", unit, None).await;
         assert_eq!(r.candidates.first().map(|c| c.unit_ok), Some(fits), "{unit:?} {r:?}");
+    }
+}
+
+/// A method note after a per-creatinine unit (`mg/g creat (calc)`) leaves the unit as `mg/g creat`
+/// reads: the suffix goes once the note is gone.
+#[test]
+fn test_a_note_after_a_creatinine_suffix_reads_the_unit() {
+    for printed in ["mg/g creat (calc)", "mg/g creat(calc)", "mg/g de creatinina (calc)"] {
+        assert_eq!(n::units::to_ucum(Some(printed)).as_deref(), Some("mg/g"), "{printed}");
+        assert!(!units::is_unread(printed), "{printed}");
     }
 }

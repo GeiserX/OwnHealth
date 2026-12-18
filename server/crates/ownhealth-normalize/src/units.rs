@@ -206,7 +206,7 @@ re!(
 re!(LOST_EXPONENT, r"^(?:x|\*)?10[1-9]\d?/");
 re!(SUPERSCRIPT_POWER, r"10\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+)");
 re!(PER_AREA, r"/1[.,]73(?:m2|m\^2|sqm|msq)?$");
-re!(CREAT_SUFFIX, r"(?i)\s*(?:de\s+)?(?:creat\w*|crea)\.?\s*$");
+re!(CREAT_SUFFIX, r"(?i)\s*(?:de\s*)?(?:creat\w*|crea)\.?\s*$");
 // A note after the unit that says how the value was obtained, on the folded unit (no whitespace):
 // `mg/dL(calc)`. Only the parenthesised form: parentheses inside a unit (`g/(24.h)`) never end this way.
 re!(
@@ -534,7 +534,15 @@ fn unit_text(printed: &str) -> Option<String> {
     // Some US labs print `mg/dL (calc)` on a calculated value. The note is not part of the unit, and
     // a note alone (`(calc)` on a ratio) is no unit at all. `method_note` reads what it says.
     let s = METHOD_NOTE.replace(&fold_unit(printed), "").into_owned();
-    (!s.is_empty() && s != "." && !s.chars().all(|c| matches!(c, '-' | '\u{2014}'))).then_some(s)
+    // a per-creatinine suffix before the note (`mg/g creat (calc)`) goes once the note is gone
+    let s = if s.contains('/') {
+        CREAT_SUFFIX.replace(&s, "").into_owned()
+    } else {
+        s
+    };
+    // any run of dashes is a placeholder: `-`, `--`, an em dash, a figure dash, a horizontal bar
+    let dash = |c: char| c == '-' || ('\u{2010}'..='\u{2015}').contains(&c);
+    (!s.is_empty() && s != "." && !s.chars().all(dash)).then_some(s)
 }
 
 /// True when a unit cell holds text we cannot read as a unit. `to_ucum` answers None for that and
