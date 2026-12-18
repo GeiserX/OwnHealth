@@ -1579,7 +1579,7 @@ pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
 /// The rule of `document_is_sensitive` as a SQL boolean over `doc` (a bind like `$1` or a column
 /// like `d.id`), for queries that must leave sensitive documents out. The rule lives once, in the
 /// SQL function `oh_document_is_sensitive` (migration 1394, with the health log since 1799 and
-/// cycle records since 1800), because the shared family views use it too: a fact table row, a
+/// cycle records since 1800, plus pregnancy episodes since 1801), because the shared family views use it too: a fact table row, a
 /// cycle entry/interval, or a health log record (with the labels of the course it links), a held
 /// review row (an observation, a record or a relative, or a held change to a sensitive health log
 /// record), a medication label, the document's `unprojected`/`sensitive` flags, or a family source

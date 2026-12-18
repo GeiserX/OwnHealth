@@ -93,3 +93,11 @@ test('files counted past a reason list add to the total and keep their reason', 
 		}
 	}
 });
+
+test('a mixed Gadgetbridge database never shows as imported, even on retry', () => {
+	const job = { kind: 'import.gadgetbridge', state: 'done', result: { accepted: 0, reasons: { several_people: 14 } } };
+	assert.equal(exportNothing(job), true);
+	assert.equal(exportNothing({ ...job, state: 'running' }), false);
+	assert.equal(exportNothing({ ...job, result: null }), false);
+	assert.equal(exportNothing({ ...job, result: { accepted: 0, reasons: { duplicate: 14 } } }), false);
+});

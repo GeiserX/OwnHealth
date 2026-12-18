@@ -74,7 +74,12 @@ const SKIP_RAW: [&str; 21] = [
     "wearable_derived_day",
 ];
 /// These name the person `patient`, not `subject`.
-const PATIENT_FIELD: [&str; 3] = ["AllergyIntolerance", "FamilyMemberHistory", "Immunization"];
+const PATIENT_FIELD: [&str; 4] = [
+    "AllergyIntolerance",
+    "EpisodeOfCare",
+    "FamilyMemberHistory",
+    "Immunization",
+];
 const GENOME_FILES: [(&str, &str); 4] = [
     ("facts_blob", "genome-facts.json"),
     ("vcf_blob", "genome.vcf.gz"),

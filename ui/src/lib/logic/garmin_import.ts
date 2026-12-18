@@ -66,9 +66,17 @@ export function isActivityExportJob(kind: string | undefined): boolean {
 	return kind === 'import.garmin_zip' || kind === 'import.strava_zip' || kind === 'import.fitbit_takeout';
 }
 
+/** A mixed database has no safe profile for its readings. A hidden result gives no reason. */
+export function mixedGadgetbridge(result: unknown): boolean {
+	const summary = result as { accepted?: unknown; reasons?: { several_people?: unknown } } | null;
+	return summary?.accepted === 0 && typeof summary.reasons?.several_people === 'number';
+}
+
 /** A finished import that read no file of readings: its pill says so instead of "Imported". */
 export function exportNothing(job: { kind?: string; state?: string; result?: unknown } | undefined): boolean {
-	if (!job || !isActivityExportJob(job.kind) || job.state !== 'done') return false;
+	if (job?.state !== 'done') return false;
+	if (job.kind === 'import.gadgetbridge') return mixedGadgetbridge(job.result);
+	if (!isActivityExportJob(job.kind)) return false;
 	const summary = exportSummary(job.result);
 	return summary !== null && summary.files_imported === 0;
 }
