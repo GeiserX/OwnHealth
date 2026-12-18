@@ -5,7 +5,7 @@
 //! in `private_records`. Writes need a browser session (`Caller` rejects PATs), the `write` action,
 //! and `read:sensitive` on the caller's own grant (the core checks).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -177,16 +177,23 @@ async fn filter_visible_cycle(
         .filter(|i| ch::record_sources_visible(&i.src_id, links.intervals.get(&i.id).map(Vec::as_slice), &hidden))
         .collect();
 
-    // Withhold `status_reason` on a superseded record when its successor is hidden from `perm`:
-    // a correction stores its free-text reason on the predecessor row.
+    // Mask `superseded` state, `superseded_at`, and `status_reason` on a visible predecessor when
+    // every transitive successor is hidden from `perm` and (for daily entries) no other visible
+    // current entry exists on the same date, so a caller without `read:wearables` cannot infer
+    // that a hidden correction exists without creating duplicate current entries on one day.
     let sup_entries: Vec<Uuid> = entries
         .iter()
-        .filter(|e| e.status == "superseded" && e.status_reason.is_some())
+        .filter(|e| e.status == "superseded")
         .map(|e| e.id)
+        .collect();
+    let sup_dates: Vec<NaiveDate> = entries
+        .iter()
+        .filter(|e| e.status == "superseded")
+        .map(|e| e.entry_date)
         .collect();
     let sup_intervals: Vec<Uuid> = intervals
         .iter()
-        .filter(|i| i.status == "superseded" && i.status_reason.is_some())
+        .filter(|i| i.status == "superseded")
         .map(|i| i.id)
         .collect();
     if !sup_entries.is_empty() || !sup_intervals.is_empty() {
@@ -194,11 +201,29 @@ async fn filter_visible_cycle(
             Vec::new()
         } else {
             sqlx::query_as(
-                "select supersedes, id, src_id from cycle_entry \
-                 where profile_id = $1 and supersedes = any($2)",
+                "with recursive succ(root, id, src_id) as ( \
+                     select supersedes, id, src_id from cycle_entry \
+                      where profile_id = $1 and supersedes = any($2) \
+                     union all \
+                     select s.root, e.id, e.src_id from succ s \
+                       join cycle_entry e on e.supersedes = s.id and e.profile_id = $1 \
+                 ) \
+                 select root, id, src_id from succ",
             )
             .bind(perm.profile.id)
             .bind(&sup_entries)
+            .fetch_all(&mut *conn)
+            .await?
+        };
+        let current_on_dates: Vec<(NaiveDate, Uuid, String)> = if sup_dates.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                "select entry_date, id, src_id from cycle_entry \
+                  where profile_id = $1 and status = 'current' and entry_date = any($2)",
+            )
+            .bind(perm.profile.id)
+            .bind(&sup_dates)
             .fetch_all(&mut *conn)
             .await?
         };
@@ -206,21 +231,34 @@ async fn filter_visible_cycle(
             Vec::new()
         } else {
             sqlx::query_as(
-                "select supersedes, id, src_id from cycle_interval \
-                 where profile_id = $1 and supersedes = any($2)",
+                "with recursive succ(root, id, src_id) as ( \
+                     select supersedes, id, src_id from cycle_interval \
+                      where profile_id = $1 and supersedes = any($2) \
+                     union all \
+                     select s.root, i.id, i.src_id from succ s \
+                       join cycle_interval i on i.supersedes = s.id and i.profile_id = $1 \
+                 ) \
+                 select root, id, src_id from succ",
             )
             .bind(perm.profile.id)
             .bind(&sup_intervals)
             .fetch_all(&mut *conn)
             .await?
         };
-        let succ_entry_ids: Vec<Uuid> = entry_succs.iter().map(|(_, id, _)| *id).collect();
+        let mut check_entry_ids: Vec<Uuid> = entry_succs
+            .iter()
+            .map(|(_, id, _)| *id)
+            .chain(current_on_dates.iter().map(|(_, id, _)| *id))
+            .collect();
+        check_entry_ids.sort_unstable();
+        check_entry_ids.dedup();
         let succ_interval_ids: Vec<Uuid> = interval_succs.iter().map(|(_, id, _)| *id).collect();
         let succ_links =
-            ch::corroborating_sources(&mut *conn, perm.profile.id, &succ_entry_ids, &succ_interval_ids).await?;
+            ch::corroborating_sources(&mut *conn, perm.profile.id, &check_entry_ids, &succ_interval_ids).await?;
         let mut succ_srcs: Vec<String> = entry_succs
             .iter()
             .map(|(_, _, s)| s.clone())
+            .chain(current_on_dates.iter().map(|(_, _, s)| s.clone()))
             .chain(interval_succs.iter().map(|(_, _, s)| s.clone()))
             .chain(succ_links.entries.values().flatten().cloned())
             .chain(succ_links.intervals.values().flatten().cloned())
@@ -228,35 +266,74 @@ async fn filter_visible_cycle(
         succ_srcs.sort();
         succ_srcs.dedup();
         let succ_hidden = ownhealth_mcp::gate::hidden_record_sources(&mut *conn, perm, &succ_srcs).await?;
-        let mut hide_entry_reason: HashSet<Uuid> = HashSet::new();
+        let mut has_entry_succ: HashSet<Uuid> = HashSet::new();
+        let mut visible_entry_succ: HashSet<Uuid> = HashSet::new();
         for (pred, succ_id, src) in &entry_succs {
+            has_entry_succ.insert(*pred);
             let is_hidden = succ_hidden.contains_key(src)
                 || succ_links
                     .entries
                     .get(succ_id)
                     .is_some_and(|l| l.iter().any(|s| succ_hidden.contains_key(s)));
-            if is_hidden {
-                hide_entry_reason.insert(*pred);
+            if !is_hidden {
+                visible_entry_succ.insert(*pred);
             }
         }
+        let mut occupied_dates: HashSet<NaiveDate> = HashSet::new();
+        for (day, cur_id, src) in &current_on_dates {
+            let is_hidden = succ_hidden.contains_key(src)
+                || succ_links
+                    .entries
+                    .get(cur_id)
+                    .is_some_and(|l| l.iter().any(|s| succ_hidden.contains_key(s)));
+            if !is_hidden {
+                occupied_dates.insert(*day);
+            }
+        }
+        // Pick at most the latest maskable superseded entry per date so one day never gets two current entries.
+        let mut winner_by_date: HashMap<NaiveDate, (DateTime<Utc>, Uuid)> = HashMap::new();
+        for e in &entries {
+            if e.status == "superseded"
+                && has_entry_succ.contains(&e.id)
+                && !visible_entry_succ.contains(&e.id)
+                && !occupied_dates.contains(&e.entry_date)
+            {
+                let key = (e.recorded_at, e.id);
+                winner_by_date
+                    .entry(e.entry_date)
+                    .and_modify(|best| {
+                        if key > *best {
+                            *best = key;
+                        }
+                    })
+                    .or_insert(key);
+            }
+        }
+        let mask_entry_ids: HashSet<Uuid> = winner_by_date.values().map(|(_, id)| *id).collect();
         for e in &mut entries {
-            if hide_entry_reason.contains(&e.id) {
+            if mask_entry_ids.contains(&e.id) {
+                e.status = "current".into();
+                e.superseded_at = None;
                 e.status_reason = None;
             }
         }
-        let mut hide_interval_reason: HashSet<Uuid> = HashSet::new();
+        let mut has_interval_succ: HashSet<Uuid> = HashSet::new();
+        let mut visible_interval_succ: HashSet<Uuid> = HashSet::new();
         for (pred, succ_id, src) in &interval_succs {
+            has_interval_succ.insert(*pred);
             let is_hidden = succ_hidden.contains_key(src)
                 || succ_links
                     .intervals
                     .get(succ_id)
                     .is_some_and(|l| l.iter().any(|s| succ_hidden.contains_key(s)));
-            if is_hidden {
-                hide_interval_reason.insert(*pred);
+            if !is_hidden {
+                visible_interval_succ.insert(*pred);
             }
         }
         for i in &mut intervals {
-            if hide_interval_reason.contains(&i.id) {
+            if i.status == "superseded" && has_interval_succ.contains(&i.id) && !visible_interval_succ.contains(&i.id) {
+                i.status = "current".into();
+                i.superseded_at = None;
                 i.status_reason = None;
             }
         }
@@ -416,9 +493,16 @@ async fn history(
     let (mut tx, read_at) = snapshot(&rt).await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
     let (from, to) = ch::history_range(from, to, as_of)?;
-    let all_entries = pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?;
-    let all_intervals = ch::list_intervals(&mut tx, &perm, &CycleListFilter::default()).await?;
-    let (all_entries, all_intervals, links) = filter_visible_cycle(&mut tx, &perm, all_entries, all_intervals).await?;
+    let all_filter = CycleListFilter {
+        lifecycle: LifecycleFilter::All,
+        ..CycleListFilter::default()
+    };
+    let all_entries = pr::list_cycle_entries(&mut tx, &perm, &all_filter).await?;
+    let all_intervals = ch::list_intervals(&mut tx, &perm, &all_filter).await?;
+    let (mut all_entries, mut all_intervals, links) =
+        filter_visible_cycle(&mut tx, &perm, all_entries, all_intervals).await?;
+    all_entries.retain(|e| e.status == "current");
+    all_intervals.retain(|i| i.status == "current");
     let h = ch::build_cycle_history(from, to, as_of, all_entries, all_intervals, links);
     tx.commit().await?;
     // Every record the answer names: the rows in range and those the derived cycles cite, which can
@@ -538,8 +622,17 @@ async fn list_intervals(
     };
     let mut tx = rt.pool.begin().await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
-    let rows = ch::list_intervals(&mut tx, &perm, &filter).await?;
-    let rows = filter_visible_intervals(&mut tx, &perm, rows).await?;
+    let query_filter = CycleListFilter {
+        lifecycle: LifecycleFilter::All,
+        ..filter
+    };
+    let rows = ch::list_intervals(&mut tx, &perm, &query_filter).await?;
+    let mut rows = filter_visible_intervals(&mut tx, &perm, rows).await?;
+    match filter.lifecycle {
+        LifecycleFilter::Current => rows.retain(|r| r.status == "current"),
+        LifecycleFilter::History => rows.retain(|r| r.status != "current"),
+        LifecycleFilter::All => {}
+    }
     audit(
         &mut tx,
         &caller.0,
@@ -916,9 +1009,15 @@ async fn export_csv(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Str
         .into());
     }
     let own_perm = perm.own_only();
-    let entries = pr::list_cycle_entries(&mut tx, &own_perm, &CycleListFilter::default()).await?;
-    let intervals = ch::list_intervals(&mut tx, &own_perm, &CycleListFilter::default()).await?;
-    let (entries, intervals, _) = filter_visible_cycle(&mut tx, &own_perm, entries, intervals).await?;
+    let all_filter = CycleListFilter {
+        lifecycle: LifecycleFilter::All,
+        ..CycleListFilter::default()
+    };
+    let entries = pr::list_cycle_entries(&mut tx, &own_perm, &all_filter).await?;
+    let intervals = ch::list_intervals(&mut tx, &own_perm, &all_filter).await?;
+    let (mut entries, mut intervals, _) = filter_visible_cycle(&mut tx, &own_perm, entries, intervals).await?;
+    entries.retain(|e| e.status == "current");
+    intervals.retain(|i| i.status == "current");
     tx.commit().await?;
     let mut parts = csvi::write_csv_parts(&entries, &intervals)?;
     let mut read = ids(&entries, |e| e.id);
