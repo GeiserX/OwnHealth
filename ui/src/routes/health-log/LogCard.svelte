@@ -7,7 +7,7 @@
 	import { errText, Loader } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
-	import { amount, fieldKey, optionKey, split, when, type FieldUi, type KindUi } from './kinds';
+	import { amount, fieldKey, isDay, optionKey, readableBy, split, when, type FieldUi, type KindUi } from './kinds';
 	import LogForm from './LogForm.svelte';
 
 	let { profile, spec, canWrite }: { profile: ProfileSummary; spec: KindUi; canWrite: boolean } = $props();
@@ -16,9 +16,10 @@
 	const links = new Loader<Record<string, RecordOut[]>>();
 	const groups = $derived(split(rows.data ?? []));
 	const linkFields = $derived(spec.fields.filter((f) => f.type === 'link'));
-	const readable = $derived(profile.scopes.includes('read:records'));
-	const writable = $derived(canWrite && readable);
+	const readable = $derived(readableBy(spec, profile.scopes));
 	const editSensitive = $derived(profile.scopes.includes('read:sensitive') && !profile.break_glass);
+	// Every record of a sensitive kind carries a label, so adding one needs what editing one needs.
+	const writable = $derived(canWrite && readable && (!spec.sensitive || editSensitive));
 	const dateTime = $derived(new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium', timeStyle: 'short' }));
 	const dateOnly = $derived(new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium', timeZone: 'UTC' }));
 	const heading = $derived(t(`hl_${spec.kind}_title`));
@@ -73,7 +74,7 @@
 	}
 
 	function title(row: LogRecord): string {
-		const value = row[spec.titleField];
+		const value = spec.titleField ? row[spec.titleField] : null;
 		return typeof value === 'string' && value ? value : t(`hl_${spec.kind}_untitled`);
 	}
 
@@ -106,7 +107,7 @@
 				{/if}
 				{#if row.sensitivity.length}<span class="chip">{t('i2_sens_chip')}</span>{/if}
 				{#if row.status !== 'current'}<span class="chip">{t('med_st_' + row.status)}</span>{/if}
-				{#if at}<span class="dim when">{dateTime.format(new Date(at))}</span>{/if}
+				{#if at}<span class="dim when">{(isDay(at) ? dateOnly : dateTime).format(new Date(at))}</span>{/if}
 			</div>
 			<dl>
 				{#each details as field (field.name)}
@@ -140,7 +141,7 @@
 	</div>
 	<p class="muted note">{t(`hl_${spec.kind}_note`)}</p>
 	{#if !readable}
-		<p class="muted">{t('err_insufficient_scope')}</p>
+		<p class="muted">{t(spec.sensitive && profile.scopes.includes('read:records') ? 'hl_sensitive_only' : 'err_insufficient_scope')}</p>
 	{:else if rows.error}
 		<NotReady error={rows.error} onretry={load} />
 	{:else if rows.loading && !rows.data}
