@@ -30,6 +30,7 @@ use ownhealth_core::dedup::{record_item, seen_item};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::error::{Error, Result};
 use ownhealth_core::jobs::{JobContext, JobError};
+use ownhealth_core::lock_set::{BlobMode, Gathered, Held, LockPlan, LockSet, RowMode, lock_planned};
 use ownhealth_core::quarantine::{self, QuarantineIn, clean_header};
 use ownhealth_core::review::{ReviewItemIn, create_item};
 use ownhealth_core::secrets::{self, SecretBox, SecretString};
@@ -561,8 +562,83 @@ async fn arrive_unlocked(
     Ok(arrived)
 }
 
-/// A locked original waiting in review: (document, household, profile, source, blob sha, filename).
-type LockedOriginal = (Uuid, Uuid, Option<Uuid>, Option<Uuid>, String, Option<String>);
+/// A locked original waiting in review: (review item, document, household, profile, source, blob
+/// sha, filename).
+type LockedOriginal = (Uuid, Uuid, Uuid, Uuid, Uuid, String, Option<String>);
+
+type RetryPause = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+
+/// Stabilize each open `encrypted_document` review item for a sender rule together with its
+/// original document row, that original's current profile, and its sealed blob copy in the global
+/// review lock order before unlocking and filing. If an original moves between the unlocked read
+/// and the lock acquisition, the second read under the locks names the new profile so
+/// `lock_planned` retries on the current owner.
+struct RetryLockedPlan {
+    sender_rule_id: Uuid,
+    requested_profiles: std::collections::BTreeSet<Uuid>,
+    pause_before_lock: Option<RetryPause>,
+}
+
+impl LockPlan for RetryLockedPlan {
+    type Out = Vec<LockedOriginal>;
+
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, Self::Out> {
+        Box::pin(async move {
+            let exists: bool = sqlx::query_scalar("select exists (select 1 from sender_rule where id = $1)")
+                .bind(self.sender_rule_id)
+                .fetch_one(&mut *conn)
+                .await?;
+            if !exists {
+                return Ok(None);
+            }
+            type WaitingRow = (Uuid, Uuid, Uuid, Option<Uuid>, Option<Uuid>, String, Option<String>);
+            let rows: Vec<WaitingRow> = sqlx::query_as(
+                "select i.id, d.id, d.household_id, d.profile_id, d.source_id, \
+                 encode(d.blob_sha256, 'hex'), d.filename \
+                 from review_item i join document d on d.id = i.document_id \
+                 where i.kind = 'encrypted_document' and i.status = 'open' \
+                 and i.payload->>'sender_rule_id' = $1::text \
+                 order by i.created_at",
+            )
+            .bind(self.sender_rule_id)
+            .fetch_all(&mut *conn)
+            .await?;
+            if held.is_none()
+                && let Some((paused, resume)) = self.pause_before_lock.take()
+            {
+                let _ = paused.send(());
+                let _ = resume.await;
+            }
+            let mut matched = Vec::new();
+            let mut set = LockSet::new();
+            for (item_id, original, household_id, profile_id, source_id, sha, filename) in rows {
+                let (Some(profile_id), Some(source_id)) = (profile_id, source_id) else {
+                    continue;
+                };
+                if held.is_some_and(|h| self.requested_profiles.contains(&profile_id) && !h.has_profile(profile_id)) {
+                    continue;
+                }
+                set.profile(profile_id, RowMode::NoKeyUpdate)
+                    .blob(profile_id, &sha, BlobMode::Shared)
+                    .document(original, RowMode::Share)
+                    .review_item(item_id);
+                matched.push((item_id, original, household_id, profile_id, source_id, sha, filename));
+            }
+            if matched.is_empty() {
+                return Ok(None);
+            }
+            self.requested_profiles = set.profiles().collect();
+            Ok(Some((set, matched)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!(
+            "locked PDFs for sender rule {} could not be locked",
+            self.sender_rule_id
+        ))
+    }
+}
 
 /// Try the passwords of one sender rule again on its locked PDFs still waiting in review
 /// (`encrypted_document`), after a person added a password. Each one that opens now is imported as
@@ -573,20 +649,32 @@ pub async fn retry_locked(
     sb: &SecretBox,
     sender_rule_id: Uuid,
 ) -> Result<Vec<Uuid>> {
-    let waiting: Vec<LockedOriginal> = sqlx::query_as(
-        "select d.id, d.household_id, d.profile_id, d.source_id, encode(d.blob_sha256, 'hex'), d.filename \
-         from review_item i join document d on d.id = i.document_id \
-         where i.kind = 'encrypted_document' and i.status = 'open' and i.payload->>'sender_rule_id' = $1::text \
-         order by i.created_at",
-    )
-    .bind(sender_rule_id)
-    .fetch_all(&mut *conn)
-    .await?;
+    retry_locked_paused(conn, blobs, sb, sender_rule_id, None, None).await
+}
+
+#[doc(hidden)]
+pub async fn retry_locked_paused(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    sb: &SecretBox,
+    sender_rule_id: Uuid,
+    pause_before_lock: Option<RetryPause>,
+    pause_after_lock: Option<RetryPause>,
+) -> Result<Vec<Uuid>> {
+    let mut plan = RetryLockedPlan {
+        sender_rule_id,
+        requested_profiles: std::collections::BTreeSet::new(),
+        pause_before_lock,
+    };
+    let Some((waiting, _held)) = lock_planned(&mut *conn, &mut plan).await? else {
+        return Ok(Vec::new());
+    };
+    if let Some((paused, resume)) = pause_after_lock {
+        let _ = paused.send(());
+        let _ = resume.await;
+    }
     let mut created = Vec::new();
-    for (original, household_id, profile_id, source_id, sha, filename) in waiting {
-        let (Some(profile_id), Some(source_id)) = (profile_id, source_id) else {
-            continue;
-        };
+    for (_item_id, original, household_id, profile_id, source_id, sha, filename) in waiting {
         if has_unlocked_copy(&mut *conn, original).await? {
             continue;
         }
