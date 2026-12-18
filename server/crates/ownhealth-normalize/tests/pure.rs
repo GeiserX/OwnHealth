@@ -1215,3 +1215,95 @@ async fn test_a_method_note_after_the_unit_is_not_part_of_the_unit() {
     let (_, canonical, failed) = row("Glucose", "90", Some("(calc)")).await;
     assert!(canonical.is_none() && failed.iter().any(|r| r == "unit_dimension_mismatch"));
 }
+
+/// A test with no unit of its own (a ratio, an INR, a pH, a specific gravity) takes its canonical unit
+/// when nothing is printed in the unit cell. Text we cannot read is not nothing: it may be a flag, part
+/// of a range or a unit we do not know yet, so the row waits in review like any other test's would.
+#[tokio::test]
+async fn test_unreadable_unit_text_on_a_unitless_test_waits_in_review() {
+    let row =
+        async |name: &'static str, value: &'static str, unit: Option<&'static str>, code: Option<&'static str>| {
+            let x = n::DeriveIn {
+                printed_name: name,
+                printed_unit: unit,
+                unit_ucum: code,
+                value: Some(d(value)),
+                comparator: None,
+                text_code: None,
+                printed_value: Some(value),
+                range: None,
+                printed_flag: None,
+                lang: "en",
+                specimen: None,
+                method: None,
+                provider: None,
+                loinc: None,
+                household_id: None,
+                profile_id: None,
+            };
+            let (derived, _, checks) = n::derive(None, &x).await.unwrap_or_else(|e| panic!("{e}"));
+            let failed: Vec<String> = checks
+                .iter()
+                .filter(|c| !c.ok)
+                .filter_map(|c| c.reason.clone())
+                .collect();
+            (derived.unit_ucum, derived.value_canonical, failed)
+        };
+    for (name, value, canonical) in [
+        ("Cholesterol/HDL ratio", "3.5", "{ratio}"),
+        ("INR", "1.1", "{INR}"),
+        ("Urine specific gravity", "1.015", "{Spec_grav}"),
+        ("Urine pH", "6.0", "[pH]"),
+        ("pH (arterial)", "7.40", "[pH]"),
+    ] {
+        // Nothing printed: no cell, an empty cell, a placeholder dash, a method note alone.
+        for unit in [None, Some(""), Some("-"), Some("--"), Some("."), Some("(calc)")] {
+            assert_eq!(
+                row(name, value, unit, None).await,
+                (Some(canonical.to_string()), Some(d(value)), vec![]),
+                "{name} {unit:?}"
+            );
+        }
+        // Text we cannot read: held, with no canonical value.
+        for unit in ["xyz", "0.8-1.2", "units", "n/a", "calc"] {
+            let (ucum, value_canonical, failed) = row(name, value, Some(unit), None).await;
+            assert!(
+                ucum.is_none() && value_canonical.is_none() && failed.iter().any(|r| r == "unit_dimension_mismatch"),
+                "{name} {unit}: {ucum:?} {value_canonical:?} {failed:?}"
+            );
+        }
+    }
+    // A unit we can read is judged as before.
+    assert_eq!(row("INR", "1.1", Some("INR"), None).await.2, Vec::<String>::new());
+    assert_eq!(
+        row("Cholesterol/HDL ratio", "3.5", Some("ratio"), None).await.2,
+        Vec::<String>::new()
+    );
+    assert_eq!(row("Urine pH", "6.0", Some("pH"), None).await.2, Vec::<String>::new());
+    assert!(
+        row("INR", "1.1", Some("mg/dL"), None)
+            .await
+            .2
+            .iter()
+            .any(|r| r == "unit_dimension_mismatch")
+    );
+    // A received unit code is the unit: display text beside it does not hold the row.
+    assert_eq!(
+        row("Cholesterol/HDL ratio", "3.5", Some("xyz"), Some("{ratio}")).await,
+        (Some("{ratio}".to_string()), Some(d("3.5")), vec![])
+    );
+    for (printed, unread) in [
+        ("xyz", true),
+        ("0.8-1.2", true),
+        ("103/uL", true),
+        ("", false),
+        (" ", false),
+        ("-", false),
+        ("(calc)", false),
+        ("ratio", false),
+        ("mg/dL", false),
+        ("mg/dL (calc)", false),
+    ] {
+        assert_eq!(units::is_unread(printed), unread, "{printed:?}");
+    }
+}

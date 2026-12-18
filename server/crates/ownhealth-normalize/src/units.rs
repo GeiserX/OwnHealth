@@ -519,15 +519,24 @@ pub fn method_note(printed: &str) -> Option<&'static str> {
     METHOD_NOTE.is_match(&fold_unit(printed)).then_some("calculated")
 }
 
-/// The UCUM code for a unit as printed, or None when we cannot read it.
-pub fn to_ucum(printed: Option<&str>) -> Option<String> {
-    let s = fold_unit(printed?);
+/// The text of a unit cell that could name a unit, folded, or None when nothing is printed there:
+/// an empty cell, a placeholder dash, or a method note alone.
+fn unit_text(printed: &str) -> Option<String> {
     // Some US labs print `mg/dL (calc)` on a calculated value. The note is not part of the unit, and
     // a note alone (`(calc)` on a ratio) is no unit at all. `method_note` reads what it says.
-    let s = METHOD_NOTE.replace(&s, "").into_owned();
-    if s.is_empty() || matches!(s.as_str(), "-" | "--" | ".") {
-        return None;
-    }
+    let s = METHOD_NOTE.replace(&fold_unit(printed), "").into_owned();
+    (!s.is_empty() && !matches!(s.as_str(), "-" | "--" | ".")).then_some(s)
+}
+
+/// True when a unit cell holds text we cannot read as a unit. `to_ucum` answers None for that and
+/// for an empty cell alike; a test with no unit of its own must tell the two apart (issue 383).
+pub fn is_unread(printed: &str) -> bool {
+    unit_text(printed).is_some() && to_ucum(Some(printed)).is_none()
+}
+
+/// The UCUM code for a unit as printed, or None when we cannot read it.
+pub fn to_ucum(printed: Option<&str>) -> Option<String> {
+    let s = unit_text(printed?)?;
     if let Some(c) = cased(&s) {
         return Some(c.into());
     }

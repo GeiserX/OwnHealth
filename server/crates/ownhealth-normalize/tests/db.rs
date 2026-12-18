@@ -1867,3 +1867,31 @@ async fn contradictory_aliases_are_unmapped_even_for_a_familiar_name() -> R {
     assert_ne!(tied.alias_group, "total_protein");
     Ok(())
 }
+
+/// Re-derivation reads unreadable unit text as the import does. A row an older build accepted with
+/// its canonical unit loses that reading once, shows in the diff, and then stays as it is.
+#[tokio::test]
+async fn rederive_reads_unreadable_unit_text_on_a_unitless_test_as_the_import_does() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let en = || Opt {
+        lang: Some("en"),
+        ..Opt::default()
+    };
+    // As this build reads it: held, no canonical value. Accepted as it is, replay changes nothing.
+    let held = row_with(&mut tx, &f, "INR", "1.1", Some("xyz"), None, en()).await?;
+    assert!(has(&held, "unit_dimension_mismatch"));
+    assert_eq!(held.observation.value_canonical, None);
+    commit(&mut tx, &held, None).await?;
+    assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 0);
+    // As an older build stored it: the canonical unit and value, taken from text it could not read.
+    let mut old = row_with(&mut tx, &f, "Cholesterol/HDL ratio", "3.5", Some("xyz"), None, en()).await?;
+    old.observation.unit_ucum = Some("{ratio}".into());
+    old.observation.unit_canonical = Some("{ratio}".into());
+    old.observation.value_canonical = Some(Decimal::new(35, 1));
+    commit(&mut tx, &old, None).await?;
+    assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 1);
+    assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 0);
+    Ok(())
+}

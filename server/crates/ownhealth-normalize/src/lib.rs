@@ -572,6 +572,18 @@ async fn derive_measurement(
         Some(code) => units::read_code(code),
         None => non_empty(x.printed_unit).and_then(to_ucum),
     };
+    // Text in the unit cell that we cannot read is not an empty cell. A test with no unit of its own
+    // (a ratio, an INR, a pH) takes its canonical unit only when nothing is printed; unread text may
+    // be a flag, part of a range or a unit we do not know yet, so the row waits in review as any
+    // other test's would. A received unit code is the unit: display text beside it holds nothing.
+    let unread = non_empty(x.unit_ucum).is_none() && non_empty(x.printed_unit).is_some_and(units::is_unread);
+    let effective_unit = |group: &str, code: Option<&tables::LoincCode>| {
+        if unread {
+            None
+        } else {
+            resolve::effective_unit(group, printed_ucum.as_deref(), code)
+        }
+    };
     let mut res = resolve_read(
         conn,
         x.printed_name,
@@ -618,7 +630,7 @@ async fn derive_measurement(
         };
     } else if let Some(code) = code {
         // a structured import brought its own code: keep it, check it like any other
-        let eff = resolve::effective_unit(&code.alias_group, printed_ucum.as_deref(), Some(code));
+        let eff = effective_unit(&code.alias_group, Some(code));
         let fits = resolve::unit_fits(&code.property, eff.as_deref());
         let quantitative = matches!(code.scale.as_str(), "Qn" | "SemiQn");
         res = Resolution {
@@ -663,7 +675,7 @@ async fn derive_measurement(
     } else if checks.is_empty() {
         checks.push(ok("loinc"));
     }
-    let ucum = resolve::effective_unit(&res.alias_group, printed_ucum.as_deref(), c);
+    let ucum = effective_unit(&res.alias_group, c);
     let quantitative = c.is_none_or(|c| matches!(c.scale.as_str(), "Qn" | "SemiQn"));
     if let Some(c) = c
         && quantitative
