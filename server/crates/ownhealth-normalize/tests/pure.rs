@@ -516,7 +516,7 @@ fn test_every_language_has_aliases_for_the_core_panel() {
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();
     assert!(
-        v.starts_with("norm-0.1.1+t") && v.split("+t").nth(1).map(str::len) == Some(8),
+        v.starts_with("norm-0.1.2+t") && v.split("+t").nth(1).map(str::len) == Some(8),
         "{v}"
     );
     // a table edit changes the version, so rederive runs
@@ -1108,4 +1108,100 @@ fn test_printed_units_read_as_before_the_siemens_and_litre_atoms() {
         None,
         "a conductance never converts to a time"
     );
+}
+
+/// Names as some US labs print them: the abbreviation after the full name (`Alanine Aminotransferase
+/// -ALT`), the qualifier without its comma (`Bilirubin Total`), and short forms (`CREAT`, `TOT BILI`,
+/// `EOS`). Each is a second spelling of a test we already know, and the unit still picks between a
+/// percentage and a count.
+#[tokio::test]
+async fn test_us_lab_names_resolve_to_the_tests_they_name() {
+    for (name, unit, group) in [
+        ("Alanine Aminotransferase -ALT", Some("U/L"), "alt"),
+        ("Aspartate Aminotransferase -AST", Some("U/L"), "ast"),
+        ("Alkaline Phosphatase -ALP", Some("U/L"), "alp"),
+        ("Blood Urea Nitrogen -BUN", Some("mg/dL"), "bun"),
+        ("Carbon Dioxide -CO2", Some("mmol/L"), "co2_total"),
+        ("CARBON DIOXIDE", Some("mmol/L"), "co2_total"),
+        ("Bilirubin Total", Some("mg/dL"), "bilirubin_total"),
+        ("TOT BILI", Some("mg/dL"), "bilirubin_total"),
+        ("Protein Total", Some("g/dL"), "total_protein"),
+        ("T PROT", Some("g/dL"), "total_protein"),
+        ("CREAT", Some("mg/dL"), "creatinine"),
+        ("GLUC", Some("mg/dL"), "glucose"),
+        ("Insulin Level", Some("u[IU]/mL"), "insulin"),
+        ("C Reactive Protein, High Sensitivity", Some("mg/L"), "crp_hs"),
+        ("Vit D-25 OH", Some("ng/mL"), "vitamin_d_25oh"),
+        ("Vitamin D, 25 Hydroxy", Some("ng/mL"), "vitamin_d_25oh"),
+        ("CHOL", Some("mg/dL"), "total_cholesterol"),
+        ("HDL CHOL", Some("mg/dL"), "hdl_c"),
+        ("LDL CHOL", Some("mg/dL"), "ldl_c"),
+        ("Non-HDL Cholesterol, Calculated", Some("mg/dL"), "non_hdl_c"),
+        ("TRIG", Some("mg/dL"), "triglycerides"),
+        ("Triglycerides by NMR", Some("mg/dL"), "triglycerides"),
+        ("CHOL/HDL RATIO", None, "chol_hdl_ratio"),
+        ("CHOL/HDL C RATIO", None, "chol_hdl_ratio"),
+        ("RDW CV", Some("%"), "rdw"),
+        ("SP GRAVITY", None, "urine_sg"),
+        ("BASOS", Some("%"), "basophils_pct"),
+        ("EOS", Some("%"), "eosinophils_pct"),
+        ("LYMPHS", Some("%"), "lymphocytes_pct"),
+        ("MONOS", Some("%"), "monocytes_pct"),
+        ("POLYS", Some("%"), "neutrophils_pct"),
+        ("EOS", Some("10*3/uL"), "eosinophils_abs"),
+        ("POLYS", Some("10*3/uL"), "neutrophils_abs"),
+        ("Basophil %", Some("%"), "basophils_pct"),
+        ("Eosinophil %", Some("%"), "eosinophils_pct"),
+        ("Lymphocyte %", Some("%"), "lymphocytes_pct"),
+        ("Monocyte %", Some("%"), "monocytes_pct"),
+        ("Neutrophil %", Some("%"), "neutrophils_pct"),
+        ("BASOPHILS,%", Some("%"), "basophils_pct"),
+        ("EOSINOPHILS,%", Some("%"), "eosinophils_pct"),
+        ("MONOCYTES,%", Some("%"), "monocytes_pct"),
+        ("TOTAL LYMPHOCYTES,%", Some("%"), "lymphocytes_pct"),
+        ("TOTAL NEUTROPHILS,%", Some("%"), "neutrophils_pct"),
+    ] {
+        let r = res(name, "en", unit, None).await;
+        assert!(
+            r.alias_group == group && r.loinc.is_some() && r.reasons.is_empty(),
+            "{name} {unit:?}: {r:?}"
+        );
+    }
+    // A neighbour keeps its own test.
+    for (name, unit, group) in [
+        ("Direct bilirubin", "mg/dL", "bilirubin_direct"),
+        ("Creatine kinase", "U/L", "ck"),
+        ("Creatinine clearance", "mL/min", "creatinine_clearance"),
+        ("Bicarbonate", "mmol/L", "bicarbonate"),
+    ] {
+        let r = res(name, "en", Some(unit), None).await;
+        assert_eq!(r.alias_group, group, "{name}: {r:?}");
+    }
+    // `LDL CHOL` does not say how the value was obtained, so it takes the LOINC code with no method.
+    // A method word printed in the name still decides.
+    for (name, method, loinc) in [
+        ("LDL CHOL", None, "2089-1"),
+        ("LDL CHOL DIRECT", Some("direct"), "18262-6"),
+        ("LDL Chol, Direct", Some("direct"), "18262-6"),
+    ] {
+        let r = res(name, "en", Some("mg/dL"), None).await;
+        assert!(
+            r.alias_group == "ldl_c"
+                && r.method.as_deref() == method
+                && r.loinc.as_deref() == Some(loinc)
+                && r.reasons.is_empty(),
+            "{name}: {r:?}"
+        );
+    }
+    // A blood-gas pressure printed as `Carbon dioxide` is not a total CO2: it waits in review.
+    let r = res("Carbon dioxide", "en", Some("mm[Hg]"), None).await;
+    assert!(r.reasons.iter().any(|x| x == "unit_dimension_mismatch"), "{r:?}");
+    // An English short form also reads on a report in another language.
+    for lang in ["es", "de", "fr"] {
+        let r = res("EOS", lang, Some("%"), None).await;
+        assert!(
+            r.alias_group == "eosinophils_pct" && r.reasons.is_empty(),
+            "{lang}: {r:?}"
+        );
+    }
 }
