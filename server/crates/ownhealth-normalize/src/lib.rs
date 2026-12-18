@@ -48,7 +48,7 @@ pub use store::{
     normalize_row, range_language, received, rederive, register, report_provider, row_received, stored_numeric_range,
 };
 
-pub const NORMALIZER_VERSION: &str = "0.1.6";
+pub const NORMALIZER_VERSION: &str = "0.1.5";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {

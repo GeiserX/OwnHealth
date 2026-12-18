@@ -157,6 +157,7 @@ fn name_spans(line: &[&Word], want: &[String]) -> Vec<(usize, usize)> {
 fn is_label(line: &[&Word], read: &[Printed<'_>], i: usize) -> bool {
     let text = line[i].text.trim();
     text.starts_with(char::is_alphabetic)
+        && !inside_split_note(line, i)
         && matches!(read[i], Printed::Other(_))
         && !matches!(read.get(i + 1), Some(Printed::Unit(u)) if u.starts_with('/'))
         && !(i > 0 && matches!(read.get(i - 1), Some(Printed::Unit(u)) if u.ends_with('/')))
@@ -243,23 +244,31 @@ fn reads_as_proposed(cell_words: &[&Word], hit: &[f64; 4], value: &str, unit: Op
         return Some("comparator");
     }
     let unit = unit.map(str::trim).filter(|u| !u.is_empty())?;
-    match units_shown(&printed.after) {
+    let after = printed.after();
+    match units_shown(&after) {
         // no unit printed: a plain proposal stands, but a method note (`mg/dL (calc)`) needs the page,
         // which shows it only as a note printed alone (`(calc)` on a ratio)
         Some(shown) if shown.is_empty() => (ownhealth_normalize::units::method_note(unit).is_some()
-            && !note_alone(&printed.after).is_some_and(|note| same_unit(note, unit)))
+            && !note_alone(&after).is_some_and(|method| same_unit(("", Some(method)), unit)))
         .then_some("unit"),
-        Some(shown) => (!shown.iter().any(|s| same_unit(s, unit))).then_some("unit"),
+        Some(shown) => (!shown.iter().any(|(u, method)| same_unit((u, *method), unit))).then_some("unit"),
         // the page cannot settle the unit: a person compares
         None => Some("unit"),
     }
 }
 
 /// A printed value as the page shows it: the comparator before it (printed apart or glued) and
-/// every word after it, each read once.
-struct PrintedRow<'a> {
+/// every word after it, with each method note made one word ([`join_notes`]).
+struct PrintedRow {
     comparator: Option<&'static str>,
-    after: Vec<Printed<'a>>,
+    words: Vec<String>,
+}
+
+impl PrintedRow {
+    /// The words after the value, each read once.
+    fn after(&self) -> Vec<Printed<'_>> {
+        self.words.iter().map(|w| classify(w)).collect()
+    }
 }
 
 /// What one word printed after a value is.
@@ -277,7 +286,7 @@ enum Printed<'a> {
 }
 
 /// Read the words of a line from the value at `line[first]` (`n` words long) on.
-fn read_printed<'a>(line: &[&'a Word], first: usize, n: usize) -> PrintedRow<'a> {
+fn read_printed(line: &[&Word], first: usize, n: usize) -> PrintedRow {
     let printed = line[first].text.as_str();
     // a comparator printed apart (`< 0,5`) sits just left of the value
     let apart = first
@@ -288,16 +297,85 @@ fn read_printed<'a>(line: &[&'a Word], first: usize, n: usize) -> PrintedRow<'a>
     // a numeric value may carry a suffix (92H, 92g) in the same word
     let glued = printed.trim().trim_start_matches(|c: char| "<>=≤≥+-~ ".contains(c));
     let suffix = glued.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',');
-    let after = std::iter::once(suffix)
+    let words: Vec<&str> = std::iter::once(suffix)
         .filter(|s| !s.is_empty() && s.len() < glued.len())
         .chain(line.iter().skip(first + n).map(|w| w.text.trim()))
         .filter(|t| !t.is_empty())
-        .map(classify)
         .collect();
     PrintedRow {
         comparator: apart.or_else(|| comparator(printed)),
-        after,
+        words: join_notes(&words),
     }
+}
+
+/// Whether `c` is a character the note reading folds to `bracket` (`(` or `)`): fullwidth, small and
+/// superscript parentheses count, as they do in `units::method_note`.
+fn folds_to(c: char, bracket: &str) -> bool {
+    ownhealth_normalize::units::fold_unit(c.encode_utf8(&mut [0; 4])) == bracket
+}
+
+/// A unit as written, split into the unit and the method its note names: `mg/dL (calc)` is
+/// (`mg/dL`, calculated), `(calc)` alone is (``, calculated), `mg/dL` is (`mg/dL`, none).
+fn split_note(text: &str) -> (&str, Option<&'static str>) {
+    let text = text.trim();
+    let method = ownhealth_normalize::units::method_note(text);
+    let open = method.and_then(|_| text.char_indices().rev().find(|&(_, c)| folds_to(c, "(")));
+    match (method, open) {
+        (Some(method), Some((i, _))) => (text[..i].trim_end(), Some(method)),
+        _ => (text, None),
+    }
+}
+
+/// The words after a value with each method note made one word, so every reader below sees a note
+/// the same way: a note the text layer split (`(`, `calc`, `)`) is joined, and a note glued before a
+/// unit (`(calc)mg/dL`) is cut off it.
+fn join_notes(words: &[&str]) -> Vec<String> {
+    use ownhealth_normalize::units::method_note;
+    let opens = |w: &str| w.chars().next().is_some_and(|c| folds_to(c, "("));
+    let closes = |w: &str| w.chars().any(|c| folds_to(c, ")"));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        if opens(word) && !closes(word) {
+            let close = (i + 1..words.len().min(i + 4)).find(|&j| closes(words[j]));
+            if let Some(j) = close {
+                let joined = words[i..=j].concat();
+                if method_note(&joined).is_some() {
+                    out.push(joined);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        if opens(word)
+            && let Some((k, c)) = word.char_indices().find(|&(_, c)| folds_to(c, ")"))
+        {
+            let (note, rest) = word.split_at(k + c.len_utf8());
+            if !rest.trim().is_empty() && method_note(note).is_some() {
+                out.push(note.to_string());
+                out.push(rest.trim().to_string());
+                i += 1;
+                continue;
+            }
+        }
+        out.push(word.to_string());
+        i += 1;
+    }
+    out
+}
+
+/// Whether `line[i]` is a word inside a method note the text layer split (`calc` in `(`, `calc`,
+/// `)`): it belongs to the value's unit cell, never starts a label.
+fn inside_split_note(line: &[&Word], i: usize) -> bool {
+    let text = |k: usize| line[k].text.trim();
+    (i.saturating_sub(2)..i).any(|a| {
+        (i..line.len().min(a + 4)).any(|b| {
+            let joined: String = (a..=b).map(text).collect();
+            folds_to(joined.chars().next().unwrap_or(' '), "(")
+                && ownhealth_normalize::units::method_note(&joined).is_some()
+        })
+    })
 }
 
 fn classify(text: &str) -> Printed<'_> {
@@ -305,15 +383,7 @@ fn classify(text: &str) -> Printed<'_> {
 
     // a flag stays a flag with a method note glued to it (`L(calc)`, `H(calc)`): the note is no
     // evidence of a unit, so the flag and litre rules read the word without it
-    let bare = ownhealth_normalize::units::method_note(text)
-        .and_then(|_| {
-            // the note's opening parenthesis in any form `method_note` folds to `(`
-            text.char_indices()
-                .rev()
-                .find(|&(_, c)| ownhealth_normalize::units::fold_unit(c.encode_utf8(&mut [0; 4])) == "(")
-                .map(|(i, _)| i)
-        })
-        .map_or(text, |i| text[..i].trim_end());
+    let bare = split_note(text).0;
     if bare == "L" {
         Printed::FlagOrLitre
     } else if looks_like_range(text)
@@ -333,34 +403,49 @@ fn classify(text: &str) -> Printed<'_> {
 
 /// The units the words after a value can show: none, one, or two when an `L` starts a unit that
 /// may also be a low flag before the rest (`L / min`: `L/min` or `/min`). Ranges and flags are
-/// skipped; the first unit ends the search, and so does other text. None when the page cannot settle
+/// skipped, and so is a method note before the unit, which joins it; the first unit ends the
+/// search, and so does other text. None when the page cannot settle
 /// the unit: a bare `L` (a low flag or litre) with no unit after it. A bare `L` never shows litre, so
 /// it never makes a proposal match.
-fn units_shown(after: &[Printed<'_>]) -> Option<Vec<String>> {
+fn units_shown(after: &[Printed<'_>]) -> Option<Vec<Shown>> {
     let mut shown = Vec::new();
     let mut bare_l = false;
+    // a method note printed before the unit (`(calc) mg/dL`) belongs to it, as one after it does
+    let mut lead_note: Option<&'static str> = None;
+    // the unit with its note set aside: glued to it, printed right after it, or printed before it
+    let noted = |after: &[Printed<'_>], unit: String, next: usize, lead: Option<&'static str>| -> Shown {
+        let (unit, glued) = split_note(&unit);
+        (unit.to_string(), glued.or_else(|| note_after(after, next)).or(lead))
+    };
     for (i, word) in after.iter().enumerate() {
         match word {
             Printed::Range | Printed::Flag => {}
+            Printed::Other(note)
+                if shown.is_empty()
+                    && lead_note.is_none()
+                    && ownhealth_normalize::units::method_note(note).is_some() =>
+            {
+                lead_note = ownhealth_normalize::units::method_note(note);
+            }
             Printed::FlagOrLitre => {
                 // a compound joined by a slash is a unit; the loop reads on as if the `L` were a flag.
                 // A note after a bare `L` is no evidence that the `L` is a unit.
                 let (compound, next) = assemble(after, i);
                 if next > i + 1 {
-                    shown.push(with_note(after, compound, next));
+                    shown.push(noted(after, compound, next, lead_note));
                 } else {
                     bare_l = true;
                 }
             }
             Printed::Unit(_) => {
                 let (unit, next) = assemble(after, i);
-                shown.push(with_note(after, unit, next));
+                shown.push(noted(after, unit, next, lead_note));
                 break;
             }
             // other text starts a unit only when a slash joins it to one (`x10^3 / µL`)
             Printed::Other(_) if matches!(after.get(i + 1), Some(Printed::Unit(u)) if u.starts_with('/')) => {
                 let (unit, next) = assemble(after, i);
-                shown.push(with_note(after, unit, next));
+                shown.push(noted(after, unit, next, lead_note));
                 break;
             }
             Printed::Other(_) => break,
@@ -391,39 +476,40 @@ fn assemble(after: &[Printed<'_>], start: usize) -> (String, usize) {
     (unit, next)
 }
 
-/// A unit already read, with the method note printed apart right after it (`mg/dL (calc)`): the
-/// note belongs to the unit. Only a word already read as a unit takes one.
-fn with_note(after: &[Printed<'_>], mut unit: String, next: usize) -> String {
-    if let Some(Printed::Other(note)) = after.get(next)
-        && ownhealth_normalize::units::method_note(note).is_some()
-    {
-        unit.push(' ');
-        unit.push_str(note);
-    }
-    unit
-}
+/// A unit the page shows, and the method its note names when one is printed with it.
+type Shown = (String, Option<&'static str>);
 
-/// A method note printed alone where the unit would be (`(calc)` on a ratio), after any range or
-/// flag: the page shows the note and no unit. A unit printed after the note is a unit shown.
-fn note_alone<'a>(after: &[Printed<'a>]) -> Option<&'a str> {
-    if after.iter().any(|p| matches!(p, Printed::Unit(_))) {
-        return None;
-    }
-    match after.iter().find(|p| !matches!(p, Printed::Range | Printed::Flag))? {
-        Printed::Other(note) if ownhealth_normalize::units::method_note(note).is_some() => Some(note),
+/// The method of a note printed apart right after a unit already read (`mg/dL (calc)`): the note
+/// belongs to the unit. Only a word already read as a unit takes one.
+fn note_after(after: &[Printed<'_>], next: usize) -> Option<&'static str> {
+    match after.get(next) {
+        Some(Printed::Other(note)) => ownhealth_normalize::units::method_note(note),
         _ => None,
     }
 }
 
-/// Two spellings of one unit (`page` as printed, `proposed` as the agent wrote it): the same UCUM
-/// code, or the same letters once folded. A method note in the proposed unit (`mg/dL (calc)`) says
-/// how the value was obtained, so it grounds only where the page prints the same note.
-fn same_unit(page: &str, proposed: &str) -> bool {
-    use ownhealth_normalize::units::method_note;
-    if method_note(proposed).is_some_and(|m| method_note(page) != Some(m)) {
+/// A method note printed alone where the unit would be (`(calc)` on a ratio), after any range or
+/// flag: the page shows the note and no unit. A unit printed after the note is a unit shown.
+fn note_alone(after: &[Printed<'_>]) -> Option<&'static str> {
+    if after.iter().any(|p| matches!(p, Printed::Unit(_))) {
+        return None;
+    }
+    match after.iter().find(|p| !matches!(p, Printed::Range | Printed::Flag))? {
+        Printed::Other(note) => ownhealth_normalize::units::method_note(note),
+        _ => None,
+    }
+}
+
+/// Two spellings of one unit (`page` as shown, with the method of its note set aside, and `proposed`
+/// as the agent wrote it): the same UCUM code, or the same letters once folded, compared without any
+/// note. A method note in the proposed unit (`mg/dL (calc)`) says how the value was obtained, so it
+/// grounds only where the page prints the same note.
+fn same_unit(page: (&str, Option<&str>), proposed: &str) -> bool {
+    let (proposed, method) = split_note(proposed);
+    if method.is_some() && method != page.1 {
         return false;
     }
-    let (a, b) = (page, proposed);
+    let (a, b) = (page.0, proposed);
     let fold_unit = |s: &str| -> String {
         fold(s)
             .replace(['µ', 'μ'], "u")
@@ -586,6 +672,60 @@ mod tests {
             w("mg/dL", 370.0, 150.0, 400.0),
         ];
         assert!(ground_row(&unit_after, "Ratio", "3.5", Some("(calc)"), None).is_none());
+        // and that unit is the one shown: a plain proposal compares against it, and the note before
+        // it belongs to it
+        assert!(ground_row(&unit_after, "Ratio", "3.5", Some("mg/dL"), None).is_some());
+        assert!(ground_row(&unit_after, "Ratio", "3.5", Some("mg/dL (calc)"), None).is_some());
+        assert!(ground_row(&unit_after, "Ratio", "3.5", Some("mL/min"), None).is_none());
+        assert!(ground_row(&unit_after, "Ratio", "3.5", Some("mmol/L (calc)"), None).is_none());
+    }
+
+    /// A page row with these words after `LDL 100`, spaced apart.
+    fn ldl_row(words: &[&str]) -> Vec<Word> {
+        let mut page = vec![w("LDL", 56.0, 150.0, 80.0), w("100", 300.0, 150.0, 315.0)];
+        page.extend(words.iter().enumerate().map(|(i, t)| {
+            let x = 330.0 + 40.0 * i as f64;
+            w(t, x, 150.0, x + 35.0)
+        }));
+        page
+    }
+
+    fn grounds_ldl(words: &[&str], unit: &str) -> bool {
+        ground_row(&ldl_row(words), "LDL", "100", Some(unit), None).is_some()
+    }
+
+    /// A note printed before a unit no reading reads (`(calc) AU/mL`) is set aside: the unit alone is
+    /// compared with a plain proposal, the note with a noted one.
+    #[test]
+    fn a_note_before_an_unread_unit_is_set_aside() {
+        let page = ["(calc)", "AU/mL"];
+        assert!(grounds_ldl(&page, "AU/mL"));
+        assert!(grounds_ldl(&page, "AU/mL (calc)"));
+        assert!(!grounds_ldl(&page, "kAU/mL"));
+    }
+
+    /// A note glued before the unit (`(calc)mg/dL`) is the unit's note, as one glued after it is.
+    #[test]
+    fn a_note_glued_before_the_unit_is_its_note() {
+        let page = ["(calc)mg/dL"];
+        assert!(grounds_ldl(&page, "mg/dL"));
+        assert!(grounds_ldl(&page, "mg/dL (calc)"));
+        assert!(!grounds_ldl(&page, "mmol/L"));
+        assert!(!grounds_ldl(&page, "mmol/L (calc)"));
+    }
+
+    /// A note the text layer split into words (`(`, `calc`, `)`) is joined before the unit check.
+    #[test]
+    fn a_note_split_into_words_is_joined() {
+        for page in [
+            &["mg/dL", "(", "calc", ")"][..],
+            &["mg/dL", "(calc", ")"][..],
+            &["mg/dL", "(", "calc)"][..],
+        ] {
+            assert!(grounds_ldl(page, "mg/dL (calc)"), "{page:?}");
+            assert!(grounds_ldl(page, "mg/dL"), "{page:?}");
+            assert!(!grounds_ldl(page, "mmol/L (calc)"), "{page:?}");
+        }
     }
 
     #[test]
