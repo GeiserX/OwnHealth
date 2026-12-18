@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use ownhealth_auth::challenges;
 use ownhealth_core::testing::TestDb;
-use ownhealth_core::{break_glass, documents, langs, provenance, review, secrets, sources};
+use ownhealth_core::{break_glass, cycle_history, documents, langs, provenance, review, secrets, sources};
 
 /// (table, constraint, the Rust constant that writers check against).
 fn mirrors() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
@@ -33,6 +33,21 @@ fn mirrors() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
             "break_glass_request",
             "break_glass_request_status_check",
             break_glass::STATUSES.to_vec(),
+        ),
+        (
+            "cycle_interval",
+            "cycle_interval_start_precision_check",
+            cycle_history::INTERVAL_PRECISIONS.to_vec(),
+        ),
+        (
+            "cycle_interval",
+            "cycle_interval_end_precision_check",
+            cycle_history::INTERVAL_PRECISIONS.to_vec(),
+        ),
+        (
+            "cycle_interval",
+            "cycle_interval_classification_check",
+            cycle_history::INTERVAL_CLASSIFICATIONS.to_vec(),
         ),
         (
             "notification_outbox",
