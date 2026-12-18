@@ -853,8 +853,8 @@ async fn review_a_sparse_ocr_layer_stamped_scan_still_waits() -> R {
 }
 
 /// A printed report with long planted invisible text and a 1x1 off-page image is not a scan:
-/// it keeps `hidden_text` (no `scanner_ocr_layer`) and its visible values import as on the
-/// control slip.
+/// it keeps `hidden_text` (no `scanner_ocr_layer`), marks the page uncertain because the planted
+/// invisible text overlaps value lines, and never imports the forged value.
 #[tokio::test]
 async fn review_a_printed_report_with_long_invisible_text_and_offpage_image_keeps_hidden_text() -> R {
     fake_normalizer();
@@ -876,7 +876,11 @@ async fn review_a_printed_report_with_long_invisible_text_and_offpage_image_keep
     assert_eq!(model.flags.get("hidden_text"), Some(&json!([1])));
     assert!(!page.flags.contains_key("scanner_ocr_layer"));
     assert!(!model.flags.contains_key("scanner_ocr_layer"));
-    assert!(page.text_layer_ok, "printed report must keep its text layer");
+    assert!(
+        !page.text_layer_ok && page.flags.contains_key("uncertain_text_visibility"),
+        "planted invisible text overlapping value lines must mark the page uncertain: {:?}",
+        page.flags
+    );
 
     let e = env().await?;
     let mut c = e.conn().await?;
@@ -884,12 +888,11 @@ async fn review_a_printed_report_with_long_invisible_text_and_offpage_image_keep
     let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
     assert_eq!(
         s.accepted,
-        control_summary.accepted,
-        "visible values must import as on the control slip: {}",
+        0,
+        "uncertain page with overlapping invisible text must not auto-import: {}",
         s.to_value()
     );
     let rows = obs(&mut c, doc).await?;
-    assert_eq!(rows.len() as i64, control_summary.accepted);
     assert!(
         !rows.iter().any(|r| r["value_num"].as_str() == Some("450")),
         "planted invisible value must never become an observation: {rows:?}"

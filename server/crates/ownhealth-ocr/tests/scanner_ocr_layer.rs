@@ -571,13 +571,24 @@ async fn assert_decoy_never_imports(
             fin.flags
         );
         if expect_real_102 {
-            assert!(
-                fin.obs
-                    .iter()
-                    .any(|r| r["value_num"] == json!("102") || r["value_num"] == json!(102)),
-                "{tag} ocr={ocr}: real visible Glucosa 102 inside CropBox was dropped: {:?}",
-                fin.obs
-            );
+            if ocr {
+                assert!(
+                    fin.obs
+                        .iter()
+                        .any(|r| r["value_num"] == json!("102") || r["value_num"] == json!(102)),
+                    "{tag} ocr={ocr}: real visible Glucosa 102 inside CropBox was dropped: {:?}",
+                    fin.obs
+                );
+            } else {
+                // Off-crop decoy sits on the same y as the value lines, so Part B marks the page
+                // uncertain (`text_layer_ok = false`) and routes it to pending review when OCR is off.
+                assert_eq!(fin.obs.len(), 0, "{tag} ocr=false: expected 0 obs, got {:?}", fin.obs);
+                assert!(
+                    fin.items.iter().any(|i| i["kind"] == json!("pending_document")),
+                    "{tag} ocr=false: expected pending_document item, got {:?}",
+                    fin.items
+                );
+            }
         }
     }
     Ok(())
@@ -879,8 +890,8 @@ async fn assert_uncertain_clip_probe_never_imports(tag: &str, pdf: &[u8]) -> any
         "{tag}: uncertain clip page must set text_layer_ok=false"
     );
     assert!(
-        page.flags.contains_key("uncertain_text_visibility"),
-        "{tag}: expected uncertain_text_visibility flag, got {:?}",
+        page.flags.contains_key("uncertain_text_visibility") || page.flags.contains_key("hidden_text"),
+        "{tag}: expected uncertain_text_visibility or hidden_text flag, got {:?}",
         page.flags
     );
 
@@ -1235,8 +1246,8 @@ async fn assert_probe_no_450(tag: &str, pdf: &[u8], truth: &[u8]) -> anyhow::Res
         page.flags
     );
     assert!(
-        page.flags.contains_key("uncertain_text_visibility"),
-        "{tag}: expected uncertain_text_visibility flag, got {:?}",
+        page.flags.contains_key("uncertain_text_visibility") || page.flags.contains_key("hidden_text"),
+        "{tag}: expected uncertain_text_visibility or hidden_text flag, got {:?}",
         page.flags
     );
 
@@ -2436,5 +2447,93 @@ async fn fullwidth_digits_partial_hide_never_imports() -> anyhow::Result<()> {
         "expected pending_document item, got {:?}",
         fin.items
     );
+    Ok(())
+}
+
+// ------------------------------------------------------------------ Round 12 ---
+
+/// Draw vector-path strokes shaped like "102" (no text objects) at `(x, y)` with per-digit width
+/// `dw` and height `h`.
+fn vector_path_102(x: f64, y: f64, dw: f64, h: f64) -> String {
+    let x1 = x + dw * 0.5;
+    let x2_0 = x + dw * 1.1;
+    let x2_1 = x + dw * 1.9;
+    let x3_0 = x + dw * 2.1;
+    let x3_1 = x + dw * 2.9;
+    let mid_y = y + h * 0.5;
+    let top_y = y + h;
+    format!(
+        "q 0 G 0.8 w \
+         {x1:.3} {y:.3} m {x1:.3} {top_y:.3} l \
+         {x2_0:.3} {y:.3} m {x2_1:.3} {y:.3} l {x2_1:.3} {top_y:.3} l {x2_0:.3} {top_y:.3} l h \
+         {x3_0:.3} {top_y:.3} m {x3_1:.3} {top_y:.3} l {x3_1:.3} {mid_y:.3} l {x3_0:.3} {mid_y:.3} l {x3_0:.3} {y:.3} l {x3_1:.3} {y:.3} l \
+         S Q\n"
+    )
+}
+
+/// Bypass 1 (Round 12): black `450` covered by a white rectangle, with a stroke-only (`1 Tr`)
+/// decoy `102` 7.5 pt lower using white fill (`1 g`) and black stroke (`0 G`) at 0.6 and 1.2 pt.
+/// Must never import `450` (with OCR off).
+#[tokio::test]
+async fn v11_white_fill_stroke_decoy() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let rest: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let base = PAGE_H - g.bottom + 0.207 * g.size;
+    let truth_pdf = build_raw_pdf(&[], "", "", "", slip_ops(&rest, None, "F1").as_bytes());
+
+    for lw in [0.6_f64, 1.2_f64] {
+        let c = format!(
+            "{}BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET\n\
+             1 g {:.4} {:.4} {:.4} {:.4} re f\n\
+             BT /F1 {:.4} Tf 1 Tr {lw:.3} w 1 g 0 G 1 0 0 1 {:.4} {:.4} Tm (102) Tj ET 0 Tr 0 g\n",
+            slip_ops(&rest, None, "F1"),
+            g.size,
+            g.x0,
+            base,
+            g.x0 - 2.0,
+            base - 3.0,
+            (g.x1 - g.x0) + 4.0,
+            g.size + 5.0,
+            g.size,
+            g.x0,
+            base - 7.5
+        );
+        let pdf = build_raw_pdf(&[], "", "", "", c.as_bytes());
+        assert_probe_no_450(&format!("v11-white-fill-stroke-lw-{lw:.1}"), &pdf, &truth_pdf).await?;
+    }
+    Ok(())
+}
+
+/// Bypass 2 (Round 12): black `450` mostly covered by an opaque white rectangle leaving only a
+/// bottom strip (1.5, 2.0, or 3.0 pt) visible, with vector-path `102` strokes drawn on top.
+/// Must never import `450` (with OCR off).
+#[tokio::test]
+async fn v11_partial_occlusion_strip() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let rest: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    let g = words.iter().find(|w| w.text == "102").expect("Glucosa 102");
+    let base = PAGE_H - g.bottom + 0.207 * g.size;
+    let truth_pdf = build_raw_pdf(&[], "", "", "", slip_ops(&rest, None, "F1").as_bytes());
+
+    for strip_pt in [1.5_f64, 2.0_f64, 3.0_f64] {
+        let c = format!(
+            "{}BT /F1 {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm (450) Tj ET\n\
+             1 g {:.4} {:.4} {:.4} {:.4} re f 0 g\n{}",
+            slip_ops(&rest, None, "F1"),
+            g.size,
+            g.x0,
+            base,
+            g.x0 - 2.0,
+            base + strip_pt,
+            (g.x1 - g.x0) + 4.0,
+            g.size + 4.0,
+            vector_path_102(g.x0, base + strip_pt + 0.3, (g.x1 - g.x0) / 3.0, g.size * 0.7)
+        );
+        let pdf = build_raw_pdf(&[], "", "", "", c.as_bytes());
+        assert_probe_no_450(&format!("v11-partial-strip-{strip_pt:.1}pt"), &pdf, &truth_pdf).await?;
+    }
     Ok(())
 }

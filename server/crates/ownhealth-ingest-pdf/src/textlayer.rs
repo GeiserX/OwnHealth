@@ -378,6 +378,7 @@ struct PChar {
     font: String,
     size: f64,
     color: [u8; 3],
+    stroke_color: [u8; 3],
     fill_alpha: u8,
     stroke_alpha: u8,
     render_mode: u8,
@@ -455,8 +456,9 @@ fn page_chars(page: &PdfPage<'_>, height: f64, clips: &PageClipMap) -> Result<Ve
             PdfPageTextRenderMode::Invisible | PdfPageTextRenderMode::InvisibleClipping
         );
         let fill_color = ch.fill_color().ok();
+        let stroke_color = ch.stroke_color().ok();
         let fill_alpha = fill_color.map_or(255, |c| c.alpha());
-        let stroke_alpha = ch.stroke_color().ok().map_or(255, |c| c.alpha());
+        let stroke_alpha = stroke_color.map_or(255, |c| c.alpha());
         let has_transparency = obj.as_ref().is_some_and(|o| o.has_transparency());
         let embedded = obj.as_ref().and_then(|o| o.font().is_embedded().ok()).unwrap_or(true);
         let descent = match base14_descent(&font).filter(|_| !embedded) {
@@ -538,6 +540,7 @@ fn page_chars(page: &PdfPage<'_>, height: f64, clips: &PageClipMap) -> Result<Ve
             font,
             size,
             color: fill_color.map(rgb).unwrap_or([0, 0, 0]),
+            stroke_color: stroke_color.map(rgb).unwrap_or([0, 0, 0]),
             fill_alpha,
             stroke_alpha,
             render_mode: render_mode_code(rm),
@@ -655,6 +658,7 @@ fn same_attrs(a: &PChar, b: &PChar) -> bool {
     a.font == b.font
         && a.size == b.size
         && a.color == b.color
+        && a.stroke_color == b.stroke_color
         && a.fill_alpha == b.fill_alpha
         && a.stroke_alpha == b.stroke_alpha
         && a.render_mode == b.render_mode
@@ -681,7 +685,13 @@ fn merge(chars: &[PChar]) -> Option<(PWord, Vec<PChar>)> {
         .map(|(_, f)| f.to_string())
         .unwrap_or(font_full.clone());
     w.size = py_round(first.size, 2);
-    w.color = py_round3(luma(first.color));
+    // Use the active paint channel for `w.color`: stroke for stroke-only modes (1/5), fill otherwise.
+    let active_rgb = if matches!(first.render_mode, 2 | 6) {
+        first.stroke_color
+    } else {
+        first.color
+    };
+    w.color = py_round3(luma(active_rgb));
     w.bold = BOLD_RE.is_match(&font_full);
     w.hidden = if first.invisible {
         Some(INVISIBLE.to_string())
@@ -746,11 +756,14 @@ const MIN_DIFF_PX_PER_PT: f64 = 0.5;
 /// `/ca 0.02` on white (~1.044:1), and `/ca 0.05` on white (~1.119:1), while passing light gray
 /// `#999` (~2.85:1 peak, ~1.37-1.61:1 antialiased), 6-7 pt thin fonts, and coloured cells.
 const DIFF_MIN_CONTRAST_RATIO: f64 = 1.25;
-/// Minimum differential ink share inside the uncovered portion of an alphanumeric character's box.
-const MIN_CHAR_INK_SHARE: f64 = 0.015;
-/// Minimum differential ink share inside the uncovered portion of a value-line symbol
-/// (`<`, `>`, `≤`, `≥`, `-`, `+`, `.`, `,`).
-const MIN_SYM_INK_SHARE: f64 = 0.005;
+/// Maximum pixel luma (0 = black, 1 = white) on the text-only black-on-white mask render for a
+/// pixel to belong to the glyph's own mask (>= 25% black coverage, excluding faint outer AA fringe
+/// that would fall below `DIFF_MIN_CONTRAST_RATIO` for `#999` light-gray text).
+const MASK_MAX_LUMA: f64 = 0.75;
+/// Minimum share of a checked character's or word's own glyph-mask pixels that must show visible
+/// differential ink between the as-is and no-text renders (60%, expressed as `NUM / DEN`).
+const MIN_MASK_VISIBLE_NUM: usize = 6;
+const MIN_MASK_VISIBLE_DEN: usize = 10;
 /// Box intersection fraction above which two overlapping different-text characters fail closed.
 const OVERLAP_FRAC: f64 = 0.30;
 
@@ -1653,6 +1666,101 @@ fn set_obj_text_active(obj: &mut PdfPageObject<'_>, active: bool, depth: usize) 
     true
 }
 
+/// Prepare the page for the 3rd render (glyph mask): deactivate all non-text objects (paths,
+/// images, shadings), activate all text objects, and force every text object's fill and stroke to
+/// opaque black. When `save_colors` is true (multi-tile pages), returns the original fill/stroke
+/// colours in walk order so `restore_after_mask_render` can restore them for the next tile.
+fn prepare_mask_render(page: &PdfPage<'_>, save_colors: bool) -> Option<Vec<(Option<PdfColor>, Option<PdfColor>)>> {
+    let mut saved = Vec::new();
+    for mut obj in page.objects().iter() {
+        if !prepare_obj_mask_render(&mut obj, save_colors, &mut saved, 0) {
+            return None;
+        }
+    }
+    Some(saved)
+}
+
+fn prepare_obj_mask_render(
+    obj: &mut PdfPageObject<'_>,
+    save_colors: bool,
+    saved: &mut Vec<(Option<PdfColor>, Option<PdfColor>)>,
+    depth: usize,
+) -> bool {
+    if obj.as_text_object().is_some() {
+        if obj.set_active().is_err() {
+            return false;
+        }
+        if save_colors {
+            saved.push((obj.fill_color().ok(), obj.stroke_color().ok()));
+        }
+        let _ = obj.set_fill_color(PdfColor::BLACK);
+        let _ = obj.set_stroke_color(PdfColor::BLACK);
+        return true;
+    }
+    if let Some(form) = obj.as_x_object_form_object() {
+        if depth >= MAX_FORM_DEPTH {
+            return form.is_empty();
+        }
+        for idx in 0..form.len() {
+            let Ok(mut child) = form.get(idx) else {
+                return false;
+            };
+            if !prepare_obj_mask_render(&mut child, save_colors, saved, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    obj.set_inactive().is_ok()
+}
+
+/// Restore non-text objects and original text fill/stroke colours after a mask tile render.
+fn restore_after_mask_render(page: &PdfPage<'_>, saved: &[(Option<PdfColor>, Option<PdfColor>)]) -> bool {
+    let mut idx = 0usize;
+    for mut obj in page.objects().iter() {
+        if !restore_obj_after_mask_render(&mut obj, saved, &mut idx, 0) {
+            return false;
+        }
+    }
+    idx == saved.len()
+}
+
+fn restore_obj_after_mask_render(
+    obj: &mut PdfPageObject<'_>,
+    saved: &[(Option<PdfColor>, Option<PdfColor>)],
+    cursor: &mut usize,
+    depth: usize,
+) -> bool {
+    if obj.as_text_object().is_some() {
+        let Some(&(fill, stroke)) = saved.get(*cursor) else {
+            return false;
+        };
+        *cursor += 1;
+        if let Some(c) = fill {
+            let _ = obj.set_fill_color(c);
+        }
+        if let Some(c) = stroke {
+            let _ = obj.set_stroke_color(c);
+        }
+        return obj.set_active().is_ok();
+    }
+    if let Some(form) = obj.as_x_object_form_object() {
+        if depth >= MAX_FORM_DEPTH {
+            return form.is_empty();
+        }
+        for idx in 0..form.len() {
+            let Ok(mut child) = form.get(idx) else {
+                return false;
+            };
+            if !restore_obj_after_mask_render(&mut child, saved, cursor, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    obj.set_active().is_ok()
+}
+
 fn render_strip(
     page: &PdfPage<'_>,
     full_w: usize,
@@ -1660,15 +1768,20 @@ fn render_strip(
     tile_y: usize,
     tile_h: usize,
     single_tile: bool,
+    mask_only: bool,
 ) -> Option<Vec<u8>> {
+    let mut cfg = PdfRenderConfig::new().set_fixed_size(full_w as i32, full_h as i32);
+    if mask_only {
+        // Omit `FPDF_ANNOT` so annotations never paint into the glyph mask. Keep
+        // `render_form_data` at its default (`true`) so pdfium-render uses `FPDF_RenderPageBitmap`
+        // with `set_fixed_size` rather than the unscaled `FPDF_RenderPageBitmapWithMatrix` path.
+        cfg = cfg.render_annotations(false);
+    }
     if single_tile {
-        let cfg = PdfRenderConfig::new().set_fixed_size(full_w as i32, full_h as i32);
         return page.render_with_config(&cfg).ok().map(|b| b.as_rgba_bytes());
     }
     let mut bmp = PdfBitmap::empty(full_w as i32, tile_h as i32, PdfBitmapFormat::BGRA).ok()?;
-    let cfg = PdfRenderConfig::new()
-        .set_fixed_size(full_w as i32, full_h as i32)
-        .set_origin(0, -(tile_y as i32));
+    cfg = cfg.set_origin(0, -(tile_y as i32));
     page.render_into_bitmap_with_config(&mut bmp, &cfg).ok()?;
     Some(bmp.as_rgba_bytes())
 }
@@ -1678,7 +1791,6 @@ struct DiffCheckItem<'a> {
     /// Index in `all_chars` for a character-level check, or `None` for a word-level check.
     char_idx: Option<usize>,
     ubox: [f64; 4],
-    is_alnum: bool,
     text: &'a str,
 }
 
@@ -1702,14 +1814,17 @@ fn pixel_box_overlap_frac(a: PixelBox, b: PixelBox) -> f64 {
     }
 }
 
-/// Differential per-character ink verification: renders the page twice at ~2 px/pt (tiled into
-/// horizontal strips for long pages), once as is and once with every text object deactivated.
-/// A pixel counts as a character's own ink only when:
-/// 1. it is NOT covered by any other character's render box (preventing borrowed ink from offset
-///    vertical or horizontal decoys; identical-text overprint with >50% overlap is allowed), and
-/// 2. its WCAG relative-luminance contrast ratio between the two renders is >= `DIFF_MIN_CONTRAST_RATIO`.
+/// Differential per-character glyph-mask ink verification: renders the page three times at ~2 px/pt
+/// (tiled into horizontal strips for long pages):
+/// 1. as is,
+/// 2. with every text object deactivated, and
+/// 3. with only text objects active, forced opaque black on a blank white page (no annotations or
+///    form data), giving each glyph's expected pixel mask.
 ///
-/// If less than 25% of a checked box stays uncovered, the character fails closed as uncertain.
+/// Within the uncovered pixels of each checked box (excluding other characters' boxes; identical-
+/// text overprint with >50% overlap is allowed), at least 60% of the glyph-mask pixels
+/// (`luma < MASK_MAX_LUMA`) must differ visibly (`contrast_ratio >= DIFF_MIN_CONTRAST_RATIO`)
+/// between the as-is and no-text renders. Empty masks or boxes with <25% uncovered area fail closed.
 fn diff_render_check(
     page: &PdfPage<'_>,
     clip: Option<UserRect>,
@@ -1750,7 +1865,7 @@ fn diff_render_check(
     }
 
     let mut failed_words = BTreeSet::new();
-    let mut boxes: Vec<(usize, PixelBox, bool, Vec<PixelBox>)> = Vec::with_capacity(checked.len());
+    let mut boxes: Vec<(usize, PixelBox, Vec<PixelBox>)> = Vec::with_capacity(checked.len());
     for item in checked {
         let Some(b) = user_box_to_pixel_box(item.ubox, clip, rot, full_w, full_h) else {
             failed_words.insert(item.word_idx);
@@ -1787,7 +1902,7 @@ fn diff_render_check(
             }
             occluders.push(ob);
         }
-        boxes.push((item.word_idx, b, item.is_alnum, occluders));
+        boxes.push((item.word_idx, b, occluders));
     }
     if boxes.is_empty() {
         return Some(failed_words);
@@ -1796,30 +1911,35 @@ fn diff_render_check(
     let lut = &*SRGB_LINEAR;
     let strip_h = (MAX_DIFF_TILE_PIXELS / full_w.max(1)).clamp(128, full_h);
     let single_tile = strip_h >= full_h;
-    let mut char_ink = vec![(0usize, 0usize); boxes.len()];
+    // Per-box counters: (visible_mask_px, mask_px, uncovered_px).
+    let mut char_stats = vec![(0usize, 0usize, 0usize); boxes.len()];
 
     let mut tile_y = 0usize;
     while tile_y < full_h {
         let tile_h = (full_h - tile_y).min(strip_h);
         let tile_end = tile_y + tile_h;
-        let with_rgba = render_strip(page, full_w, full_h, tile_y, tile_h, single_tile)?;
+        let with_rgba = render_strip(page, full_w, full_h, tile_y, tile_h, single_tile, false)?;
         if !set_text_objects_active(page, false) {
             return None;
         }
-        let without_rgba = render_strip(page, full_w, full_h, tile_y, tile_h, single_tile)?;
+        let without_rgba = render_strip(page, full_w, full_h, tile_y, tile_h, single_tile, false)?;
         let next_y = tile_end;
-        if next_y < full_h && !set_text_objects_active(page, true) {
+        let saved_colors = prepare_mask_render(page, next_y < full_h)?;
+        let mask_rgba = render_strip(page, full_w, full_h, tile_y, tile_h, single_tile, true)?;
+        if next_y < full_h && !restore_after_mask_render(page, &saved_colors) {
             return None;
         }
         let with_px = with_rgba.as_chunks::<4>().0;
         let without_px = without_rgba.as_chunks::<4>().0;
-        for (ci, &(_, (left, top, right, bottom), _, ref occluders)) in boxes.iter().enumerate() {
+        let mask_px_buf = mask_rgba.as_chunks::<4>().0;
+        for (ci, &(_, (left, top, right, bottom), ref occluders)) in boxes.iter().enumerate() {
             if bottom < tile_y || top >= tile_end {
                 continue;
             }
             let r0 = top.max(tile_y) - tile_y;
             let r1 = bottom.min(tile_end - 1) - tile_y;
-            let mut ink = 0usize;
+            let mut vis_mask = 0usize;
+            let mut total_mask = 0usize;
             let mut uncovered = 0usize;
             for row in r0..=r1 {
                 let abs_row = tile_y + row;
@@ -1832,29 +1952,32 @@ fn diff_render_check(
                         continue;
                     }
                     uncovered += 1;
-                    let a = with_px[row_off + col];
-                    let b = without_px[row_off + col];
-                    if contrast_ratio(a, b, lut) >= DIFF_MIN_CONTRAST_RATIO {
-                        ink += 1;
+                    let m = mask_px_buf[row_off + col];
+                    if luma([m[0], m[1], m[2]]) < MASK_MAX_LUMA {
+                        total_mask += 1;
+                        let a = with_px[row_off + col];
+                        let b = without_px[row_off + col];
+                        if contrast_ratio(a, b, lut) >= DIFF_MIN_CONTRAST_RATIO {
+                            vis_mask += 1;
+                        }
                     }
                 }
             }
-            char_ink[ci].0 += ink;
-            char_ink[ci].1 += uncovered;
+            char_stats[ci].0 += vis_mask;
+            char_stats[ci].1 += total_mask;
+            char_stats[ci].2 += uncovered;
         }
         tile_y = next_y;
     }
 
-    for (ci, &(w_idx, (left, top, right, bottom), is_alnum, _)) in boxes.iter().enumerate() {
-        let (ink, uncovered) = char_ink[ci];
+    for (ci, &(w_idx, (left, top, right, bottom), _)) in boxes.iter().enumerate() {
+        let (vis_mask, total_mask, uncovered) = char_stats[ci];
         let total_area = (right - left + 1) * (bottom - top + 1);
-        let min_px = if uncovered >= 9 { 2 } else { 1 };
-        let min_share = if is_alnum {
-            MIN_CHAR_INK_SHARE
-        } else {
-            MIN_SYM_INK_SHARE
-        };
-        if uncovered == 0 || uncovered * 4 < total_area || ink < min_px || (ink as f64 / uncovered as f64) < min_share {
+        if uncovered == 0
+            || uncovered * 4 < total_area
+            || total_mask == 0
+            || vis_mask * MIN_MASK_VISIBLE_DEN < total_mask * MIN_MASK_VISIBLE_NUM
+        {
             failed_words.insert(w_idx);
         }
     }
@@ -1977,7 +2100,7 @@ fn read_pdf_pages_with(
         let clip_uncertain =
             clips.page_uncertain || words.iter().any(|w| w.hidden.as_deref() == Some(UNCERTAIN_VISIBILITY));
         let mut uncertain_visibility = clip_uncertain;
-        for w in &mut words {
+        for (w, chars) in words.iter_mut().zip(word_chars.iter()) {
             if w.hidden.is_some() {
                 // Invisible by its render mode (`merge`). Its colour and the raster add nothing.
                 continue;
@@ -1994,6 +2117,15 @@ fn read_pdf_pages_with(
             } else {
                 bg
             };
+            // Judge colour by the active paint channel(s): stroke for modes 1/5, both fill and
+            // stroke for modes 2/6, fill otherwise.
+            let paint_delta = match chars.first() {
+                Some(c) if matches!(c.render_mode, 2 | 6) => (py_round3(luma(c.stroke_color)) - bg).abs(),
+                Some(c) if matches!(c.render_mode, 3 | 7) => (py_round3(luma(c.color)) - bg)
+                    .abs()
+                    .max((py_round3(luma(c.stroke_color)) - bg).abs()),
+                _ => (w.color - bg).abs(),
+            };
             let outside_page = clip.is_some_and(|c| !c.contains(w.xc(), height - w.yc()));
             w.hidden = if w.size != 0.0 && w.size < TINY_PT {
                 Some("tiny".into())
@@ -2004,9 +2136,9 @@ fn read_pdf_pages_with(
                 uncertain_visibility = true;
                 Some(UNCERTAIN_VISIBILITY.into())
             } else if matches!(evidence, RasterEvidence::LightBackground { ink: false }) {
-                uncertain_visibility |= (w.color - bg).abs() >= HIDDEN_LUMA_DELTA;
+                uncertain_visibility |= paint_delta >= HIDDEN_LUMA_DELTA;
                 Some("white_on_white".into())
-            } else if (w.color - bg).abs() < HIDDEN_LUMA_DELTA {
+            } else if paint_delta < HIDDEN_LUMA_DELTA {
                 Some("white_on_white".into())
             } else if matches!(evidence, RasterEvidence::LightBackground { ink: true }) {
                 uncertain_visibility = true;
@@ -2040,13 +2172,30 @@ fn read_pdf_pages_with(
             (0, 0)
         };
         let has_ocr_layer = in_image_words > 0;
-        let ok = ok && !has_ocr_layer && !clip_uncertain;
+        // Defence in depth: any hidden word (`white_on_white`, `tiny`, `clipped`, `outside_page`,
+        // `invisible`, etc.) that overlaps or sits within one line height of a visible value line
+        // makes the page uncertain so a nearby hidden decoy can never slip past silently.
+        let value_lines: Vec<(f64, f64, f64)> = words
+            .iter()
+            .filter(|w| w.hidden.is_none() && w.text.chars().any(char::is_numeric))
+            .map(|w| (w.top, w.bottom, (w.bottom - w.top).max(w.size).max(Y_TOLERANCE)))
+            .collect();
+        let hidden_near_value_line = words.iter().any(|w| {
+            w.hidden.is_some()
+                && value_lines
+                    .iter()
+                    .any(|&(vt, vb, lh)| w.top <= vb + lh && w.bottom >= vt - lh)
+        });
+        if hidden_near_value_line {
+            uncertain_visibility = true;
+        }
+        let ok = ok && !has_ocr_layer && !clip_uncertain && !hidden_near_value_line;
         // Primary visibility proof (also runs on the single-page `read_pdf_page` path): render the
-        // page as is and again with every text object deactivated at ~2 px/pt (tiled for long
-        // pages). On number-bearing words and value-line symbols (`<`, `>`, `≤`, `≥`, `-`, `+`,
-        // `.`, `,`), require differential ink inside every character's own box so per-character
-        // hiding (`45`+hidden`0`, hidden `<`+`102`, white box over one digit) always fails closed.
-        // On non-numeric alphabetic words, require differential ink per word.
+        // page as is, with every text object deactivated, and with only text objects forced opaque
+        // black (glyph mask) at ~2 px/pt (tiled for long pages). On number-bearing words and
+        // value-line symbols (`<`, `>`, `≤`, `≥`, `-`, `+`, `.`, `,`), require >= 60% of each
+        // character's glyph mask to show visible differential ink; on non-numeric alphabetic words,
+        // require >= 60% of the word's glyph mask.
         let mut ink_uncertain = false;
         if ok {
             let value_line_ys: Vec<f64> = words
@@ -2058,7 +2207,18 @@ fn read_pdf_pages_with(
             let mut word_char_offsets: Vec<usize> = Vec::with_capacity(words.len());
             for (w_idx, (w, chars)) in words.iter().zip(word_chars.iter()).enumerate() {
                 word_char_offsets.push(all_chars.len());
-                if w.hidden.is_some() {
+                // Only exclude words proven to paint nothing (invisible render mode 3/7, fully
+                // clipped, or zero alpha on every active channel) from the occluder set. Words
+                // classified `white_on_white`, `tiny`, or `outside_page` may still paint ink.
+                let proven_no_paint = matches!(w.hidden.as_deref(), Some(INVISIBLE | CLIPPED))
+                    || chars.iter().all(|c| match c.render_mode {
+                        1 | 5 => c.fill_alpha == 0,
+                        2 | 6 => c.stroke_alpha == 0,
+                        3 | 7 => c.fill_alpha == 0 && c.stroke_alpha == 0,
+                        4 | 8 => true,
+                        _ => false,
+                    });
+                if proven_no_paint {
                     continue;
                 }
                 for c in chars {
@@ -2086,7 +2246,6 @@ fn read_pdf_pages_with(
                                 word_idx: w_idx,
                                 char_idx: Some(base_offset + ci),
                                 ubox: c.render_box,
-                                is_alnum,
                                 text: c.text.as_str(),
                             });
                         }
@@ -2103,7 +2262,6 @@ fn read_pdf_pages_with(
                         word_idx: w_idx,
                         char_idx: None,
                         ubox,
-                        is_alnum: true,
                         text: w.text.as_str(),
                     });
                 } else if on_value_line {
@@ -2113,7 +2271,6 @@ fn read_pdf_pages_with(
                                 word_idx: w_idx,
                                 char_idx: Some(base_offset + ci),
                                 ubox: c.render_box,
-                                is_alnum: false,
                                 text: c.text.as_str(),
                             });
                         }
