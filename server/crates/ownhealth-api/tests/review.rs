@@ -4137,7 +4137,7 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
     }
     tx.commit().await?;
 
-    // Sam has Cycle review access (`read:records` + `read:sensitive`), and `read:wearables` ONLY via break-glass.
+    // Sam has Cycle review + labs access, and `read:wearables` ONLY via break-glass.
     sqlx::query(
         "insert into profile_grant (profile_id, user_id, role, categories, granted_by) \
          values ($1, $2, 'caregiver', $3, $4) \
@@ -4145,7 +4145,7 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
     )
     .bind(alex)
     .bind(sam_user)
-    .bind(&["read:records", "read:sensitive"][..])
+    .bind(&["read:records", "read:sensitive", "read:labs"][..])
     .bind(alex_user)
     .execute(&a.rt.pool)
     .await?;
@@ -4193,9 +4193,9 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
     assert_eq!(s, StatusCode::OK, "{full}");
     let full_items = full["items"].as_array().context("full items")?;
     assert_eq!(full_items.len(), 3, "{full}");
-    assert_eq!(full_items[0]["result_ids"], json!([cgm_new.id]));
+    assert_eq!(full_items[0]["result_ids"], json!([cgm_old.id]));
     assert_eq!(full_items[1]["result_ids"], json!([manual_mid.id]));
-    assert_eq!(full_items[2]["result_ids"], json!([cgm_old.id]));
+    assert_eq!(full_items[2]["result_ids"], json!([cgm_new.id]));
 
     let bg_audit_after: i64 = sqlx::query_scalar(
         "select count(*) from audit_event where action = 'break_glass.use' and resource_ids = array[$1::text]",
