@@ -1016,8 +1016,15 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
 /// to a UCUM unit that differs from reading `display` as display text (or when `display` is
 /// unreadable/absent). Returns `None` when `display` alone already resolves to the same unit.
 pub fn carried_ucum_for(source_ucum: Option<&str>, display: Option<&str>) -> Option<String> {
-    let code = source_ucum.filter(|c| !c.trim().is_empty())?;
-    let resolved = crate::units::read_unit(Some(code), crate::units::UnitOrigin::UcumCode)?;
+    let code = source_ucum.map(str::trim).filter(|c| !c.is_empty())?;
+    let Some(resolved) = crate::units::read_unit(Some(code), crate::units::UnitOrigin::UcumCode) else {
+        // An unreadable received code (for example `103/uL` or `Mil/mcL`) beside a readable display
+        // unit (`10³/uL` or `M/uL`) must still be carried across corrections so rederive and later
+        // readers do not silently fall back to the display unit.
+        return crate::units::read_unit(display, crate::units::UnitOrigin::Display)
+            .is_some()
+            .then(|| code.to_string());
+    };
     if crate::units::read_unit(display, crate::units::UnitOrigin::Display).as_deref() == Some(resolved.as_str()) {
         None
     } else {
@@ -2053,6 +2060,25 @@ pub fn judge<'c>(
                     received && edited.ucum.is_none() && crate::units::is_absent_unit(obs.printed_unit.as_deref());
                 basis.reexpressed =
                     edited.archive_reexpression && !edited.display_unit_sent && basis.carried_ucum.is_some();
+                if !edited.bounds
+                    && (obs.ref_low.is_some() || obs.ref_high.is_some())
+                    && let (Some(from_u), Some(to_u)) = (basis.unit.as_deref(), non_lab_unit.as_deref())
+                    && from_u != to_u
+                {
+                    let conv = |v: Option<Decimal>| -> Result<Option<Decimal>> {
+                        match v {
+                            Some(v) => crate::convert(v, from_u, to_u, &obs.alias_group),
+                            None => Ok(None),
+                        }
+                    };
+                    let low = conv(obs.ref_low)?;
+                    let high = conv(obs.ref_high)?;
+                    if (obs.ref_low.is_none() || low.is_some()) && (obs.ref_high.is_none() || high.is_some()) {
+                        obs.ref_low = low;
+                        obs.ref_high = high;
+                        basis.unit = Some(to_u.to_string());
+                    }
+                }
                 obs.ref_basis = Some(basis);
             }
             return Ok(obs);
