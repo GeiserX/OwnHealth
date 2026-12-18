@@ -1472,3 +1472,76 @@ async fn a_held_mail_waiting_two_days_keeps_its_key_and_file_through_the_sweep()
     assert_eq!(fresh.get_bytes(BlobOwner::Pending(qid), &sha)?, raw);
     Ok(())
 }
+
+#[tokio::test]
+async fn retry_locked_skips_original_moved_after_initial_read() -> R {
+    let env = Env::new().await?;
+    let source = env.mailbox(json!({})).await?;
+    let locked = lock(&slip(), "12345678Z")?;
+    let first = env
+        .ingest(&source, &lab_mail("race-move@labnorte.example", locked.clone()))
+        .await?;
+    assert_eq!(first.document_ids.len(), 1, "{first:?}");
+    let original = first.document_ids[0];
+    let alex = env.fam.profile("alex");
+    let lucia = env.fam.profile("lucia");
+    let mut c = env.db.pool.acquire().await?;
+    let rule = email::list_rules(&mut c, source.id).await?[0].id;
+    email::add_pdf_password(&mut c, &env.sb, rule, &SecretString::new("12345678Z"), Some("DNI")).await?;
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(original)
+        .fetch_one(&mut *c)
+        .await?;
+    drop(c);
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let pool = env.db.pool.clone();
+    let blobs = env.ctx.blobs.clone();
+    let sb = SecretBox::from_settings(&env.ctx.settings)?;
+    let retrying = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let opened = email::retry_locked_paused(&mut tx, &blobs, &sb, rule, Some((paused_tx, resume_rx))).await?;
+        tx.commit().await?;
+        anyhow::Ok(opened)
+    });
+
+    paused_rx.await?;
+
+    // Move the original document and its open review item to Lucia, and drop Alex's sealed copy.
+    let mut move_tx = env.db.pool.begin().await?;
+    ownhealth_core::arrive::store_bytes(&mut move_tx, &env.ctx.blobs, BlobOwner::Profile(lucia), locked).await?;
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(lucia)
+        .bind(original)
+        .execute(&mut *move_tx)
+        .await?;
+    sqlx::query("update review_item set profile_id = $1 where document_id = $2")
+        .bind(lucia)
+        .bind(original)
+        .execute(&mut *move_tx)
+        .await?;
+    move_tx.commit().await?;
+
+    let mut drop_tx = env.db.pool.begin().await?;
+    let _ = ownhealth_core::blobs::remove_unheld_upload(&mut drop_tx, &env.ctx.blobs, alex, &sha).await?;
+    drop_tx.commit().await?;
+
+    let _ = resume_tx.send(());
+    let opened = retrying.await??;
+    assert!(
+        opened.is_empty(),
+        "retry_locked filed an unlocked copy after the original moved: {opened:?}"
+    );
+    let derived: i64 = sqlx::query_scalar("select count(*) from document where derived_from = $1")
+        .bind(original)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(derived, 0, "unlocked copy was filed for a moved original");
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(original)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(owner, lucia);
+    Ok(())
+}

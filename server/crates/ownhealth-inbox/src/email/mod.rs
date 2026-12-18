@@ -30,6 +30,7 @@ use ownhealth_core::dedup::{record_item, seen_item};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::error::{Error, Result};
 use ownhealth_core::jobs::{JobContext, JobError};
+use ownhealth_core::lock_set::{BlobMode, Gathered, Held, LockPlan, LockSet, RowMode, lock_planned};
 use ownhealth_core::quarantine::{self, QuarantineIn, clean_header};
 use ownhealth_core::review::{ReviewItemIn, create_item};
 use ownhealth_core::secrets::{self, SecretBox, SecretString};
@@ -561,8 +562,86 @@ async fn arrive_unlocked(
     Ok(arrived)
 }
 
-/// A locked original waiting in review: (document, household, profile, source, blob sha, filename).
-type LockedOriginal = (Uuid, Uuid, Option<Uuid>, Option<Uuid>, String, Option<String>);
+/// A locked original waiting in review: (review item, document, household, profile, source, blob
+/// sha, filename).
+type LockedOriginal = (Uuid, Uuid, Uuid, Uuid, Uuid, String, Option<String>);
+
+type RetryPause = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+
+/// Stabilize the sender rule's profile, each open `encrypted_document` review item for that rule,
+/// its original document row, its sealed blob copy, and its source in the global review lock order
+/// before unlocking and filing. If a concurrent move changed the original's profile, the sender
+/// rule no longer applies and the second read under the locks omits it.
+struct RetryLockedPlan {
+    sender_rule_id: Uuid,
+    pause: Option<RetryPause>,
+}
+
+impl LockPlan for RetryLockedPlan {
+    type Out = Vec<LockedOriginal>;
+
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, Self::Out> {
+        Box::pin(async move {
+            let rule_profile_id: Option<Uuid> = sqlx::query_scalar("select profile_id from sender_rule where id = $1")
+                .bind(self.sender_rule_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+            let Some(rule_profile_id) = rule_profile_id else {
+                return Ok(None);
+            };
+            if held.is_some_and(|h| !h.has_profile(rule_profile_id)) {
+                return Ok(None);
+            }
+            type WaitingRow = (Uuid, Uuid, Uuid, Option<Uuid>, Option<Uuid>, String, Option<String>);
+            let rows: Vec<WaitingRow> = sqlx::query_as(
+                "select i.id, d.id, d.household_id, d.profile_id, d.source_id, \
+                 encode(d.blob_sha256, 'hex'), d.filename \
+                 from review_item i join document d on d.id = i.document_id \
+                 where i.kind = 'encrypted_document' and i.status = 'open' \
+                 and i.payload->>'sender_rule_id' = $1::text \
+                 order by i.created_at",
+            )
+            .bind(self.sender_rule_id)
+            .fetch_all(&mut *conn)
+            .await?;
+            if held.is_none()
+                && let Some((paused, resume)) = self.pause.take()
+            {
+                let _ = paused.send(());
+                let _ = resume.await;
+            }
+            let matched: Vec<LockedOriginal> = rows
+                .into_iter()
+                .filter_map(|(item_id, original, household_id, profile_id, source_id, sha, filename)| {
+                    if profile_id != Some(rule_profile_id) {
+                        return None;
+                    }
+                    let source_id = source_id?;
+                    Some((item_id, original, household_id, rule_profile_id, source_id, sha, filename))
+                })
+                .collect();
+            if matched.is_empty() {
+                return Ok(None);
+            }
+            let mut set = LockSet::new();
+            set.profile(rule_profile_id, RowMode::NoKeyUpdate);
+            for (item_id, original, _, _, source_id, sha, _) in &matched {
+                set.blob(rule_profile_id, sha, BlobMode::Shared)
+                    .document(*original, RowMode::Share)
+                    .source(*source_id, RowMode::Share)
+                    .review_item(*item_id);
+            }
+            Ok(Some((set, matched)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!(
+            "locked PDFs for sender rule {} could not be locked",
+            self.sender_rule_id
+        ))
+    }
+}
 
 /// Try the passwords of one sender rule again on its locked PDFs still waiting in review
 /// (`encrypted_document`), after a person added a password. Each one that opens now is imported as
@@ -573,20 +652,23 @@ pub async fn retry_locked(
     sb: &SecretBox,
     sender_rule_id: Uuid,
 ) -> Result<Vec<Uuid>> {
-    let waiting: Vec<LockedOriginal> = sqlx::query_as(
-        "select d.id, d.household_id, d.profile_id, d.source_id, encode(d.blob_sha256, 'hex'), d.filename \
-         from review_item i join document d on d.id = i.document_id \
-         where i.kind = 'encrypted_document' and i.status = 'open' and i.payload->>'sender_rule_id' = $1::text \
-         order by i.created_at",
-    )
-    .bind(sender_rule_id)
-    .fetch_all(&mut *conn)
-    .await?;
+    retry_locked_paused(conn, blobs, sb, sender_rule_id, None).await
+}
+
+#[doc(hidden)]
+pub async fn retry_locked_paused(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    sb: &SecretBox,
+    sender_rule_id: Uuid,
+    pause: Option<RetryPause>,
+) -> Result<Vec<Uuid>> {
+    let mut plan = RetryLockedPlan { sender_rule_id, pause };
+    let Some((waiting, _held)) = lock_planned(&mut *conn, &mut plan).await? else {
+        return Ok(Vec::new());
+    };
     let mut created = Vec::new();
-    for (original, household_id, profile_id, source_id, sha, filename) in waiting {
-        let (Some(profile_id), Some(source_id)) = (profile_id, source_id) else {
-            continue;
-        };
+    for (_item_id, original, household_id, profile_id, source_id, sha, filename) in waiting {
         if has_unlocked_copy(&mut *conn, original).await? {
             continue;
         }
