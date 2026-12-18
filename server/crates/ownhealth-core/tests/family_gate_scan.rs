@@ -898,10 +898,7 @@ fn cte_definitions(sql: &str) -> Vec<(String, &str)> {
         if let Some(after_rec) = match_kw(p, "recursive") {
             p = skip_ws(after_rec);
         }
-        loop {
-            let Some((name, after_name)) = read_ident(p) else {
-                break;
-            };
+        while let Some((name, after_name)) = read_ident(p) {
             p = skip_ws(after_name);
             if bytes.get(p) == Some(&b'(') {
                 let Some(&close) = paren_end.get(&p) else {
