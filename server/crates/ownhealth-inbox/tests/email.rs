@@ -1519,14 +1519,21 @@ async fn retry_locked_rechecks_original_moved_after_initial_read() -> R {
         .bind(original)
         .execute(&mut *move_tx)
         .await?;
-    sqlx::query(
-        "update review_item set status = 'dismissed', \
-         decision_note = 'document moved to another profile', resolved_at = now() \
-         where document_id = $1 and status = 'open'",
-    )
-    .bind(original)
-    .execute(&mut *move_tx)
-    .await?;
+    let open_items: Vec<Uuid> =
+        sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open' order by id")
+            .bind(original)
+            .fetch_all(&mut *move_tx)
+            .await?;
+    assert_eq!(open_items.len(), 1, "{open_items:?}");
+    for item_id in open_items {
+        ownhealth_core::review::dismiss(
+            &mut move_tx,
+            item_id,
+            env.fam.user("alex"),
+            Some("document moved to another profile"),
+        )
+        .await?;
+    }
     move_tx.commit().await?;
 
     let mut drop_tx = env.db.pool.begin().await?;
@@ -1544,14 +1551,14 @@ async fn retry_locked_rechecks_original_moved_after_initial_read() -> R {
         .fetch_one(&env.db.pool)
         .await?;
     assert_eq!(derived_copies, 0, "no unlocked copy should be filed after a move");
-    let (item_status, decision_note): (String, Option<String>) = sqlx::query_as(
-        "select status, decision_note from review_item where document_id = $1 and kind = 'encrypted_document'",
+    let (item_status, decision_reason): (String, Option<String>) = sqlx::query_as(
+        "select status, decision_reason from review_item where document_id = $1 and kind = 'encrypted_document'",
     )
     .bind(original)
     .fetch_one(&env.db.pool)
     .await?;
     assert_eq!(item_status, "dismissed");
-    assert_eq!(decision_note.as_deref(), Some("document moved to another profile"));
+    assert_eq!(decision_reason.as_deref(), Some("document moved to another profile"));
     Ok(())
 }
 
