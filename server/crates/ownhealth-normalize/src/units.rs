@@ -207,6 +207,12 @@ re!(LOST_EXPONENT, r"^(?:x|\*)?10[1-9]\d?/");
 re!(SUPERSCRIPT_POWER, r"10\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+)");
 re!(PER_AREA, r"/1[.,]73(?:m2|m\^2|sqm|msq)?$");
 re!(CREAT_SUFFIX, r"(?i)\s*(?:de\s+)?(?:creat\w*|crea)\.?\s*$");
+// A note after the unit that says how the value was obtained, on the folded unit (no whitespace):
+// `mg/dL(calc)`. Only the parenthesised form: parentheses inside a unit (`g/(24.h)`) never end this way.
+re!(
+    METHOD_NOTE,
+    r"(?i)\((?:calc\.?|calculated|calculad[oa]|berechnet|calcul[eé])\)$"
+);
 re!(
     TOKEN,
     r"\{[^}]*\}|mm\[Hg\]|[kdcmunpf]?\[[^\]]*\]|\d+\*[-+]?\d+|[A-Za-z%']+|[-+]?\d+|[./()]"
@@ -507,9 +513,27 @@ pub(crate) fn same_scale(a: &str, b: &str) -> bool {
     a == b || matches!((parse_ucum(a), parse_ucum(b)), (Ok(x), Ok(y)) if x.dims == y.dims && x.factor == y.factor)
 }
 
+/// The method a note in the unit column names: `mg/dL (calc)` and `(calc)` say the value was
+/// calculated. The only note we read today is that one.
+pub fn method_note(printed: &str) -> Option<&'static str> {
+    METHOD_NOTE.is_match(&fold_unit(printed)).then_some("calculated")
+}
+
+/// A stored row's method as its source's, for a replay or a correction to pass back: None when the
+/// note in the unit the row was read from (`mg/dL (calc)`) names that method. The note gave it, not
+/// the source, so the note is read again, last, from the unit being derived, and a note taken out
+/// takes its method with it. A `received` row (see [`crate::received`]) keeps its method: its code
+/// came from the source and named the method there.
+pub fn source_method<'a>(stored: Option<&'a str>, printed_unit: Option<&str>, received: bool) -> Option<&'a str> {
+    stored.filter(|m| received || printed_unit.and_then(method_note) != Some(*m))
+}
+
 /// The UCUM code for a unit as printed, or None when we cannot read it.
 pub fn to_ucum(printed: Option<&str>) -> Option<String> {
     let s = fold_unit(printed?);
+    // Some US labs print `mg/dL (calc)` on a calculated value. The note is not part of the unit, and
+    // a note alone (`(calc)` on a ratio) is no unit at all. `method_note` reads what it says.
+    let s = METHOD_NOTE.replace(&s, "").into_owned();
     if s.is_empty() || matches!(s.as_str(), "-" | "--" | ".") {
         return None;
     }

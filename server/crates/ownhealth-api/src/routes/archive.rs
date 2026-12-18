@@ -202,6 +202,16 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
         let specimen = resolve::specimen_code(lab.specimen.as_deref())
             .or_else(|| resolve::specimen_from_name(&ownhealth_normalize::tables::fold(&lab.name)).map(String::from));
         let methods = resolve::group_methods(&lab.alias_group);
+        // A sidecar that copies `mg/dL (calc)` without a method field reads the note as a PDF row
+        // does: after a method word in the name, and only for a group that tells the method apart.
+        if lab.method.is_none() && resolve::method_from_name(&ownhealth_normalize::tables::fold(&lab.name)).is_none() {
+            lab.method = lab
+                .unit
+                .as_deref()
+                .and_then(ownhealth_normalize::units::method_note)
+                .filter(|method| methods.contains(method))
+                .map(String::from);
+        }
         let method = lab.method.as_deref().filter(|method| methods.contains(method));
         let (code, _, _) = resolve::pick_code(
             &lab.alias_group,
