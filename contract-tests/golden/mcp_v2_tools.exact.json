@@ -1733,6 +1733,11 @@
                   "fields": {
                     "type": "object"
                   },
+                  "src": {
+                    "type": "string",
+                    "pattern": "^src_[a-z0-9_]+$",
+                    "maxLength": 128
+                  },
                   "corroborating_sources": {
                     "type": "array",
                     "items": {
@@ -1740,11 +1745,6 @@
                       "pattern": "^src_[a-z0-9_]+$",
                       "maxLength": 128
                     }
-                  },
-                  "src": {
-                    "type": "string",
-                    "pattern": "^src_[a-z0-9_]+$",
-                    "maxLength": 128
                   },
                   "based_on": {
                     "type": "array",
