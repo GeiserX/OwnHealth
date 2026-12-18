@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, FixedOffset, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept};
-use ownhealth_core::access::{Profile, get_profile};
+use ownhealth_core::access::{Permission, Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::fhir::versions::{
@@ -53,6 +53,96 @@ use mapping::Mapped;
 
 /// Normalizer reasons about resolving the printed name; a valid received LOINC code makes them moot.
 const NAME_RESOLUTION: [&str; 2] = ["unmapped", "loinc_unknown"];
+
+pub const RECHECK_UNAVAILABLE: &str = "This item has insufficient saved FHIR content for a new check.";
+
+/// Recheck a held Observation without changing the item, source ledger or accepted facts.
+pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem, permission: &Permission) -> Result<Value> {
+    use ownhealth_core::fhir::versions::observation_tail;
+
+    let unavailable = || Error::Review(RECHECK_UNAVAILABLE.into());
+    if item.kind != "candidate_row" || item.status != "open" {
+        return Err(unavailable());
+    }
+    let profile_id = item.profile_id.ok_or_else(unavailable)?;
+    let document_id = item.document_id.ok_or_else(unavailable)?;
+    if permission.profile.id != profile_id {
+        return Err(unavailable());
+    }
+    let src = &item.payload["src"];
+    if src["kind"] != "fhir_import"
+        || src["profile_id"] != json!(profile_id)
+        || src["document_id"] != json!(document_id)
+    {
+        return Err(unavailable());
+    }
+    let resource = &item.payload["observation"]["fhir"];
+    if resource["resourceType"] != "Observation" {
+        return Err(unavailable());
+    }
+    let reference = src["import_ref"].as_str().ok_or_else(unavailable)?;
+    let tail = observation_tail(reference, src["fhir_bundle_key"].as_str(), resource).ok_or_else(unavailable)?;
+    let Mapped::Observations(rows) = mapping::observation(resource) else {
+        return Err(unavailable());
+    };
+    let base = format!("Observation/{}", resource_id(resource));
+    let suffix = tail.strip_prefix(&base).ok_or_else(unavailable)?;
+    let mut row = rows
+        .into_iter()
+        .find(|row| row.suffix == suffix)
+        .ok_or_else(unavailable)?;
+    // A missing measurement time must not move each time a person checks the item.
+    if row.effective_at.is_none() {
+        row.effective_at = item.payload["observation"]["effective_at"]
+            .as_str()
+            .and_then(|at| ownhealth_core::pyjson::parse_datetime(at).ok());
+    }
+    if row.effective_at.is_none() {
+        return Err(unavailable());
+    }
+    let (_, normalized) =
+        normalize_observation(conn, profile_id, document_id, None, &row, resource, Some(permission)).await?;
+    let mut checks = row.checks.clone();
+    let mapped_names: BTreeSet<_> = checks.iter().map(|check| check.name.clone()).collect();
+    checks.extend(
+        normalized
+            .into_iter()
+            .filter(|check| !mapped_names.contains(&check.name)),
+    );
+    let fresh_names: BTreeSet<_> = checks.iter().map(|check| check.name.clone()).collect();
+    let original: Vec<Check> = serde_json::from_value(item.payload["checks"].clone()).map_err(|_| unavailable())?;
+    checks.extend(original.into_iter().filter(|check| {
+        !matches!(check.name.as_str(), "duplicate" | "conflict") && !fresh_names.contains(&check.name)
+    }));
+    let identity_reason = match item.payload["identity"].as_str() {
+        Some("mismatch") => Some("identity_mismatch"),
+        Some("missing") => Some("identity_missing"),
+        _ => None,
+    };
+    if let Some(reason) = identity_reason
+        && !checks
+            .iter()
+            .any(|check| !check.ok && check.reason.as_deref() == Some(reason))
+    {
+        checks.push(Check::fail("identity", reason));
+    }
+    // Old items can name a revision target without carrying the upstream_version check.
+    if item.payload["supersedes"].as_str().is_some() && !checks.iter().any(|check| check.name == "upstream_version") {
+        checks.push(Check::fail("upstream_version", "conflict"));
+    }
+    // Comparison details can name accepted facts outside the reviewer's read scopes.
+    for check in &mut checks {
+        if matches!(check.name.as_str(), "duplicate" | "conflict") {
+            check.detail = None;
+        }
+    }
+    Ok(json!({
+        "checks": checks,
+        "reasons": ownhealth_core::acceptance::failed_reasons(&checks),
+        "effective_at": row.effective_at,
+        "effective_precision": row.effective_precision,
+    }))
+}
 
 /// Whether `obs` is a tobacco smoking status (LOINC 72166-2) whose stored answer is one of the SNOMED
 /// CT codes in [`normalize::SMOKING`], sent as a SNOMED CT coding of the value of the part of `resource`
@@ -1552,7 +1642,6 @@ impl Run<'_> {
         Ok(true)
     }
 
-    /// Received codes win; lane A fills the derived layer (alias group, canonical unit) when it can.
     async fn normalize(
         &self,
         conn: &mut PgConnection,
@@ -1560,92 +1649,16 @@ impl Run<'_> {
         resource: &Value,
         tail: &str,
     ) -> Result<(ObservationIn, Vec<Check>)> {
-        let when = row.effective_at.unwrap_or_else(|| Utc::now().fixed_offset());
-        let nonempty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
-        let received_loinc = nonempty(&row.loinc);
-        let received_ucum = nonempty(&row.unit_ucum);
-        let received_interp = nonempty(&row.interpretation);
-        let loinc_ok = mapping::loinc_valid(row.loinc.as_deref());
-        let lang = if resource
-            .get("language")
-            .and_then(Value::as_str)
-            .is_some_and(|l| l.starts_with("es"))
-        {
-            "es"
-        } else {
-            "en"
-        };
-        let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
-        let normalized = normalize::normalize_coded_row(
-            &mut *conn,
-            &normalize::RowIn {
-                profile_id: self.profile.id,
-                printed_name: &row.printed_name,
-                printed_value: &row.printed_value,
-                printed_unit,
-                printed_range: row.printed_ref_range.as_deref(),
-                printed_flag: row.interpretation.as_deref(),
-                effective_at: when,
-                effective_precision: row.effective_precision,
-                lang,
-                specimen: None,
-                provider: None,
-                // the received LOINC and UCUM code are truth like the printed text: they drive the
-                // derived layer (alias group, canonical value), not only the columns they land in
-                loinc: received_loinc.as_deref(),
-                method: None,
-                document_id: Some(self.document_id),
-            },
-            received_ucum.as_deref(),
+        normalize_observation(
+            conn,
+            self.profile.id,
+            self.document_id,
+            self.report_keys.get(tail).cloned(),
+            row,
+            resource,
+            None,
         )
-        .await;
-        let normalized = normalized?;
-        let (mut obs, mut checks) = (normalized.observation, normalized.checks);
-        // the fields the importer owns, then the received codes
-        obs.profile_id = self.profile.id;
-        obs.category = row.category.clone();
-        obs.source_kind = "clinical".into();
-        obs.printed_name = row.printed_name.clone();
-        obs.printed_value = row.printed_value.clone();
-        obs.printed_unit = row.printed_unit.clone();
-        obs.printed_ref_range = row.printed_ref_range.clone();
-        obs.value_num = row.value_num;
-        obs.value_cmp = row.value_cmp.clone();
-        obs.value_text = row.value_text.clone();
-        obs.value_code = row.value_code.clone();
-        obs.ref_low = row.ref_low;
-        obs.ref_high = row.ref_high;
-        obs.effective_at = when;
-        obs.document_id = Some(self.document_id);
-        obs.report_key = self.report_keys.get(tail).cloned();
-        obs.sensitivity = mapping::sensitivity(resource);
-        obs.fhir = Some(resource.clone());
-        if received_loinc.is_some() {
-            obs.loinc = received_loinc;
-        }
-        if !loinc_ok {
-            // The mapping check already reports this malformed or missing code.
-            checks.retain(|c| c.reason.as_deref() != Some("loinc_unknown"));
-        }
-        if received_ucum.is_some() {
-            obs.unit_ucum = received_ucum;
-        }
-        if received_interp.is_some() {
-            obs.interpretation = received_interp;
-        }
-        if loinc_ok {
-            // A valid received code can stand alone outside the local cut. It cannot
-            // verify a candidate group suggested by the printed name.
-            checks.retain(|c| {
-                c.ok || c.name == "loinc_identity" || !c.reason.as_deref().is_some_and(|r| NAME_RESOLUTION.contains(&r))
-            });
-        }
-        if coded_smoking_status(&obs, resource, &row.suffix) {
-            // a smoking status coded with an answer the calculators read is a value, not printed text
-            // that failed to read as a result
-            checks.retain(|c| c.ok || !(c.name == "value" && c.reason.as_deref() == Some("implausible")));
-        }
-        Ok((obs, checks))
+        .await
     }
 
     async fn record(
@@ -2828,6 +2841,104 @@ pub(crate) fn accept_fhir_boxed<'c>(
     edits: Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>> {
     Box::pin(accept_fhir_item(conn, item, user_id, edits))
+}
+
+/// Received codes win; normalization fills the derived layer for both import and recheck.
+async fn normalize_observation(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    document_id: Uuid,
+    report_key: Option<String>,
+    row: &mapping::ObsRow,
+    resource: &Value,
+    permission: Option<&Permission>,
+) -> Result<(ObservationIn, Vec<Check>)> {
+    let when = row.effective_at.unwrap_or_else(|| Utc::now().fixed_offset());
+    let nonempty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
+    let received_loinc = nonempty(&row.loinc);
+    let received_ucum = nonempty(&row.unit_ucum);
+    let received_interp = nonempty(&row.interpretation);
+    let loinc_ok = mapping::loinc_valid(row.loinc.as_deref());
+    let lang = if resource
+        .get("language")
+        .and_then(Value::as_str)
+        .is_some_and(|l| l.starts_with("es"))
+    {
+        "es"
+    } else {
+        "en"
+    };
+    let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
+    let input = normalize::RowIn {
+        profile_id,
+        printed_name: &row.printed_name,
+        printed_value: &row.printed_value,
+        printed_unit,
+        printed_range: row.printed_ref_range.as_deref(),
+        printed_flag: row.interpretation.as_deref(),
+        effective_at: when,
+        effective_precision: row.effective_precision,
+        lang,
+        specimen: None,
+        provider: None,
+        // the received LOINC and UCUM code are truth like the printed text: they drive the
+        // derived layer (alias group, canonical value), not only the columns they land in
+        loinc: received_loinc.as_deref(),
+        method: None,
+        document_id: Some(document_id),
+    };
+    let normalized = match permission {
+        Some(permission) => {
+            normalize::normalize_coded_row_for_review(conn, &input, received_ucum.as_deref(), permission).await?
+        }
+        None => normalize::normalize_coded_row(conn, &input, received_ucum.as_deref()).await?,
+    };
+    let (mut obs, mut checks) = (normalized.observation, normalized.checks);
+    // the fields the importer owns, then the received codes
+    obs.profile_id = profile_id;
+    obs.category = row.category.clone();
+    obs.source_kind = "clinical".into();
+    obs.printed_name = row.printed_name.clone();
+    obs.printed_value = row.printed_value.clone();
+    obs.printed_unit = row.printed_unit.clone();
+    obs.printed_ref_range = row.printed_ref_range.clone();
+    obs.value_num = row.value_num;
+    obs.value_cmp = row.value_cmp.clone();
+    obs.value_text = row.value_text.clone();
+    obs.value_code = row.value_code.clone();
+    obs.ref_low = row.ref_low;
+    obs.ref_high = row.ref_high;
+    obs.effective_at = when;
+    obs.document_id = Some(document_id);
+    obs.report_key = report_key;
+    obs.sensitivity = mapping::sensitivity(resource);
+    obs.fhir = Some(resource.clone());
+    if received_loinc.is_some() {
+        obs.loinc = received_loinc;
+    }
+    if !loinc_ok {
+        // The mapping check already reports this malformed or missing code.
+        checks.retain(|c| c.reason.as_deref() != Some("loinc_unknown"));
+    }
+    if received_ucum.is_some() {
+        obs.unit_ucum = received_ucum;
+    }
+    if received_interp.is_some() {
+        obs.interpretation = received_interp;
+    }
+    if loinc_ok {
+        // A valid received code can stand alone outside the local cut. It cannot
+        // verify a candidate group suggested by the printed name.
+        checks.retain(|c| {
+            c.ok || c.name == "loinc_identity" || !c.reason.as_deref().is_some_and(|r| NAME_RESOLUTION.contains(&r))
+        });
+    }
+    if coded_smoking_status(&obs, resource, &row.suffix) {
+        // a smoking status coded with an answer the calculators read is a value, not printed text
+        // that failed to read as a result
+        checks.retain(|c| c.ok || !(c.name == "value" && c.reason.as_deref() == Some("implausible")));
+    }
+    Ok((obs, checks))
 }
 
 #[cfg(test)]

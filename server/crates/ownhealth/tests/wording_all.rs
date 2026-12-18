@@ -29,6 +29,13 @@ const SLUGS: [&str; 4] = ["alex", "sam", "lucia", "carmen"];
 
 /// Every user-facing output we compute. One line per source.
 const SOURCES: &[(&str, Source)] = &[
+    ("fhir_recheck", |_| {
+        Box::pin(async {
+            let mut words = dict_words("i2_recheck_")?;
+            words.push(json!(ownhealth_ingest_structured::fhir::RECHECK_UNAVAILABLE));
+            Ok(words)
+        })
+    }),
     ("status", |s| Box::pin(status(s))),
     ("clinical_archive", |_| Box::pin(async { archive_words() })),
     ("fitbit_takeout", |_| Box::pin(async { fitbit_takeout_words() })),

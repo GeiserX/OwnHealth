@@ -2,6 +2,14 @@
 import type { Table } from './langs.ts';
 
 export const it: Table = {
+	i2_recheck_unavailable: "Il contenuto FHIR salvato non è sufficiente per una nuova verifica.",
+	i2_recheck_button: "Nuova verifica",
+	i2_recheck_results: "Verifiche attuali",
+	i2_recheck_manual: "L’elemento resta aperto. L’approvazione è manuale.",
+	i2_recheck_clear: "Nessuna verifica fallita.",
+	i2_recheck_exact: "Ora esatta",
+	i2_recheck_date: "Solo data",
+	i2_recheck_unspecified: "Ora non specificata",
 	// ---- Health log: pregnancy_episode ----
 	hl_sensitive_only: "Il tuo accesso non include i dati sensibili, e ogni voce qui lo è.",
 	hl_pregnancy_episode_title: "Gravidanze",

@@ -704,7 +704,42 @@ async fn accept_candidate(
         }
         edited.extend(bound.map(String::from));
     }
-    let precision = payload_precision(payload)?;
+    let mut precision = payload_precision(payload)?;
+    // Old FHIR review items predate timing precision. Recover it from the received measurement,
+    // never from `issued`. An explicit reviewer edit still owns the entered time and precision.
+    if payload["src"]["kind"] == "fhir_import"
+        && precision == EffectivePrecision::Unspecified
+        && !edited.contains("effective_at")
+        && let Some(resource) = received.get("fhir").filter(|r| r["resourceType"] == "Observation")
+    {
+        let effective = [
+            resource.get("effectiveDateTime"),
+            resource.get("effectiveInstant"),
+            resource.get("effectivePeriod").and_then(|p| p.get("start")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.is_null() && v.as_str() != Some(""));
+        precision = EffectivePrecision::Unspecified;
+        if let Some(text) = effective.and_then(Value::as_str) {
+            if text.len() == 10 {
+                if let Ok(date) = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                    && chrono::Datelike::year(&date) >= 1
+                    && let Some(at) = date.and_hms_opt(0, 0, 0)
+                {
+                    obs.effective_at = at.and_utc().fixed_offset();
+                    precision = EffectivePrecision::Date;
+                }
+            } else if let Ok(at) = crate::pyjson::parse_datetime(text)
+                && chrono::Datelike::year(&at) >= 1
+            {
+                obs.effective_at = at;
+                if crate::observations::exact_offset_minutes(&at).is_ok() {
+                    precision = EffectivePrecision::Exact;
+                }
+            }
+        }
+    }
     let obs = reconcile_fhir(obs, &edited, precision);
     let mut src_json = payload
         .get("src")
