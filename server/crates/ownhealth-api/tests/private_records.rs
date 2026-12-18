@@ -1870,7 +1870,7 @@ async fn deleting_a_profile_removes_quotes_from_moved_documents() -> R {
     assert_eq!(source["location"]["page"], 1);
     let destination = a.family.profile("sam");
     let mut move_tx = a.rt.pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(
+    ownhealth_ingest_pdf::assign_document_as_system(
         &mut move_tx,
         &a.rt.blobs,
         doc_id,

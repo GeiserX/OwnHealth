@@ -2667,7 +2667,7 @@ async fn withdrawal_waits_for_the_period_lock_before_it_locks_the_file() -> R {
     let pool = a.rt.pool.clone();
     let withdrawal = tokio::spawn(async move {
         let mut tx = pool.begin().await?;
-        ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, doc, "Synthetic").await?;
+        ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut tx, doc, "Synthetic").await?;
         tx.rollback().await?;
         anyhow::Ok(())
     });
@@ -2708,7 +2708,7 @@ async fn cr3_a_withdrawal_holds_the_import_lock_until_it_commits() -> R {
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc: Uuid = done["document_id"].as_str().context("document")?.parse()?;
     let mut withdrawal = a.rt.pool.begin().await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut withdrawal, doc, "Synthetic").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut withdrawal, doc, "Synthetic").await?;
     let mut import = a.rt.pool.begin().await?;
     let free: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!(
@@ -7169,6 +7169,14 @@ async fn cr_retracting_wearables_doc_supporting_cycle_period_requires_cycle_acce
         StatusCode::FORBIDDEN,
         "caller without cycle access must not retract a document that withdraws a cycle period: {body}"
     );
+    assert_eq!(
+        body["detail"]["code"], "insufficient_scope",
+        "retract refusal must carry insufficient_scope code: {body}"
+    );
+    assert_eq!(
+        body["detail"]["message"], "This document cannot be retracted with your current access.",
+        "retract refusal must name retracting: {body}"
+    );
     assert!(
         !body.to_string().contains(&period.id.to_string()),
         "refusal must not leak the affected cycle period id: {body}"
@@ -7407,6 +7415,14 @@ async fn cr_moving_wearables_doc_supporting_cycle_period_requires_cycle_access()
         StatusCode::FORBIDDEN,
         "caller without cycle access must not move a document that withdraws a cycle period: {body}"
     );
+    assert_eq!(
+        body["detail"]["code"], "insufficient_scope",
+        "move refusal must carry insufficient_scope code: {body}"
+    );
+    assert_eq!(
+        body["detail"]["message"], "This document cannot be moved with your current access.",
+        "move refusal must name moving, not retracting: {body}"
+    );
     assert!(
         !body.to_string().contains(&period.id.to_string()),
         "move refusal must not leak the affected cycle period id: {body}"
@@ -7420,5 +7436,119 @@ async fn cr_moving_wearables_doc_supporting_cycle_period_requires_cycle_access()
     .await?;
     assert_eq!(doc_profile, Some(alex));
     assert_eq!(period_status, "current");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_review_accept_moving_wearables_doc_supporting_cycle_period_requires_cycle_access() -> R {
+    use ownhealth_core::access::{Principal, lock_own_permission};
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::cycle_history::{CycleIntervalIn, add_interval};
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let lucia = a.family.profile("lucia");
+
+    let linked_bytes = b"date,glucose\n2026-08-25,109\n";
+    let linked_sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), linked_bytes)?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let linked_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-review-move-backing-period.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(alex),
+                &linked_sha,
+                "text/csv",
+                linked_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let perm = lock_own_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let period = add_interval(
+        &mut tx,
+        &perm,
+        &CycleIntervalIn {
+            profile_id: alex,
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 25).context("start")?,
+            end_on: Some(chrono::NaiveDate::from_ymd_opt(2026, 8, 28).context("end")?),
+            start_precision: Some("day".into()),
+            end_precision: Some("day".into()),
+            classification: Some("recorded".into()),
+            sensitivity: vec![],
+        },
+        &SrcRef::New(SrcIn {
+            document_id: Some(linked_doc.id),
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(a.family.user("alex")))
+        }),
+        "person",
+    )
+    .await?;
+    let review_item_id = create_item(
+        &mut tx,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(alex),
+            document_id: Some(linked_doc.id),
+            kind: "document_identity".into(),
+            payload: json!({"suggested_profile_id": lucia}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    // Grant sam caregiver (import authority) + `read:wearables` on both profiles, WITHOUT Cycle access.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:wearables"]).await?;
+    set_grant(&a, "sam", "lucia", "caregiver", &["read:wearables"]).await?;
+
+    let (s, body) = post_as(&a, "sam", &format!("/review/{review_item_id}/accept"), json!({})).await?;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "caller without cycle access must not move a cycle-supporting document via review accept: {body}"
+    );
+    assert_eq!(
+        body["detail"]["code"], "insufficient_scope",
+        "review accept move refusal must carry insufficient_scope code: {body}"
+    );
+    assert_eq!(
+        body["detail"]["message"], "This document cannot be moved with your current access.",
+        "review accept move refusal must name moving, not retracting: {body}"
+    );
+    assert!(
+        !body.to_string().contains(&period.id.to_string()),
+        "review accept move refusal must not leak the affected cycle period id: {body}"
+    );
+    let (doc_profile, period_status, item_status): (Option<Uuid>, String, String) = sqlx::query_as(
+        "select (select profile_id from document where id = $1), \
+         (select status from cycle_interval where id = $2), \
+         (select status from review_item where id = $3)",
+    )
+    .bind(linked_doc.id)
+    .bind(period.id)
+    .bind(review_item_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(doc_profile, Some(alex));
+    assert_eq!(period_status, "current");
+    assert_eq!(item_status, "open");
     Ok(())
 }

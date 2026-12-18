@@ -446,7 +446,15 @@ async fn bulk_approval_retries_when_the_document_moves_to_another_profile() -> R
     let approve = a.post("alex", "/review/bulk-accept", Some(json!({"document_id": doc})));
     let move_document = async {
         wait_for_review_lock(&a.rt.pool, holder, None).await?;
-        ownhealth_ingest_pdf::assign_document(&mut mover, &a.rt.blobs, doc, lucia, a.family.user("alex"), None).await?;
+        ownhealth_ingest_pdf::assign_document_as_system(
+            &mut mover,
+            &a.rt.blobs,
+            doc,
+            lucia,
+            a.family.user("alex"),
+            None,
+        )
+        .await?;
         mover.commit().await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -2304,7 +2312,7 @@ async fn assignment_retries_after_owner_and_grant_change(pause_initial_grant_che
         .bind(source)
         .fetch_one(&mut *competing)
         .await?;
-    ownhealth_ingest_pdf::assign_document(&mut competing, &a.rt.blobs, doc, middle, actor, None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut competing, &a.rt.blobs, doc, middle, actor, None).await?;
     sqlx::query("delete from profile_grant where profile_id = $1 and user_id = $2")
         .bind(source)
         .bind(actor)
@@ -2381,7 +2389,7 @@ async fn review_lock_order_agent_accept_and_document_move() -> R {
     let approving = a.post("alex", &uri, Some(json!({})));
     let moving = async {
         wait_for_review_lock(&a.rt.pool, mover, None).await?;
-        ownhealth_ingest_pdf::assign_document(&mut moving, &a.rt.blobs, document, destination, actor, None)
+        ownhealth_ingest_pdf::assign_document_as_system(&mut moving, &a.rt.blobs, document, destination, actor, None)
             .await
             .map_err(|e| anyhow::anyhow!("document move failed: {e:?}"))?;
         moving.commit().await?;
@@ -2686,7 +2694,7 @@ async fn accept_while_document_changes(kind: &str, retract: bool) -> R {
                 .await
                 .map_err(|e| anyhow::anyhow!("document retraction failed: {e:?}"))?;
         } else {
-            ownhealth_ingest_pdf::assign_document(
+            ownhealth_ingest_pdf::assign_document_as_system(
                 &mut writer,
                 &a.rt.blobs,
                 document,

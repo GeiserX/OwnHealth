@@ -1310,6 +1310,7 @@ pub(crate) async fn accept_identity(
     locked: Option<&DocumentState>,
     user_id: Uuid,
     edits: Option<&Value>,
+    can_touch_cycle: bool,
 ) -> Result<Vec<Uuid>> {
     let target = identity_destination(item, edits)?
         .ok_or_else(|| Error::Invalid("document_identity item without a profile".into()))?;
@@ -1324,7 +1325,17 @@ pub(crate) async fn accept_identity(
         confirm_birth_date(conn, item, user_id, BirthDates::seen(edits)?).await?;
         return Ok(Vec::new());
     }
-    assign_locked_document(conn, blobs, locked, document_id, target, user_id, Some(item.id), true).await?;
+    assign_locked_document(
+        conn,
+        blobs,
+        locked,
+        document_id,
+        target,
+        user_id,
+        Some(item.id),
+        can_touch_cycle,
+    )
+    .await?;
     Ok(Vec::new())
 }
 
@@ -1346,6 +1357,10 @@ fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
     }
 }
 
+/// System/test-only helper: locks the document and moves it to `profile_id` with full Cycle
+/// authority (`can_touch_cycle = true`). User-facing routes must lock first and call
+/// [`assign_locked_document`] with the caller's `CYCLE_DATA` permission.
+///
 /// Confirm or change a document's profile. Open items of the old reading are dismissed, values
 /// already committed from it are retracted, and the import runs again for the new profile (except
 /// for a family-only SMART Health Card whose shared family observations are rerouted directly).
@@ -1357,7 +1372,7 @@ fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
 /// The files move to the new profile's key in the same transaction, from the owner the locked row
 /// holds, and the removal of the old copies is queued with it
 /// (`ownhealth_core::documents::rekey_document`): every move path re-keys, and the re-import opens them.
-pub async fn assign_document(
+pub async fn assign_document_as_system(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,
@@ -1393,7 +1408,7 @@ pub async fn assign_document(
     }
 }
 
-/// [`assign_document`] for a caller that already locked the move
+/// [`assign_document_as_system`] for a caller that already locked the move
 /// (`review_locks::lock_document_for_change` or `try_lock_document_change` with `profile_id` as the
 /// destination, or a review decision's move): `locked` is what it holds. The move takes no lock of a
 /// lower step after them; a child that became active since is not in them and stays as it is.
@@ -1583,6 +1598,7 @@ pub async fn assign_locked_document(
         "document moved to another profile",
         locked,
         can_touch_cycle,
+        ownhealth_ingest_structured::retract::WithdrawOp::Move,
     )
     .await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")

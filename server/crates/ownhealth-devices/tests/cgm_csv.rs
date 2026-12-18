@@ -339,7 +339,7 @@ async fn retracting_one_of_two_overlapping_exports_keeps_what_the_other_holds() 
         .bind(first)
         .execute(&mut *c)
         .await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, first, "wrong file").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut c, first, "wrong file").await?;
     drop(c);
     // the first file brought 8 readings and leaves with them; the longer one is imported again and
     // brings them back as its own
@@ -1152,7 +1152,7 @@ async fn a_retraction_while_the_export_is_read_again_leaves_none_of_its_readings
     let pool = env.db.pool.clone();
     let retraction = tokio::spawn(async move {
         let mut tx = pool.begin().await?;
-        ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, doc, "test").await?;
+        ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut tx, doc, "test").await?;
         sqlx::query("update document set status = 'retracted', status_reason = 'test' where id = $1")
             .bind(doc)
             .execute(&mut *tx)
@@ -1346,7 +1346,7 @@ async fn a_retraction_after_a_zone_change_reads_the_others_in_their_own_zone() -
         .bind(docs[0])
         .execute(&mut *c)
         .await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, docs[0], "wrong file").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut c, docs[0], "wrong file").await?;
     drop(c);
     jobs::drain(&env.ctx, "core", 5, None).await?;
     // b.csv is read again in Madrid, the zone of its file: it brings back 11:00 to 11:55 local as its
@@ -1395,7 +1395,7 @@ async fn the_first_file_keeps_a_reading_another_file_holds_with_another_value() 
         .bind(longer)
         .execute(&mut *c)
         .await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, longer, "wrong file").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut c, longer, "wrong file").await?;
     drop(c);
     jobs::drain(&env.ctx, "core", 5, None).await?;
     let first: Vec<_> = r.into_iter().filter(|x| x.0 == "clarity-en-mgdl.csv").collect();
@@ -1445,7 +1445,7 @@ async fn retracting_a_cgm_export_queues_no_other_csv_document() -> R {
         .bind(libre)
         .execute(&mut *c)
         .await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, libre, "wrong file").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut c, libre, "wrong file").await?;
     let queued: Vec<String> = sqlx::query_scalar(
         "select payload->>'document_id' from job where kind = 'import.cgm_csv' and payload ? 'document_id' \
          and state = 'queued'",
@@ -1493,7 +1493,7 @@ async fn an_upload_again_while_a_move_holds_the_export_lock_waits_before_the_row
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     anyhow::ensure!(seen, "the upload again never waited for Lucía's export lock");
-    // the move locks the row, as assign_document does, and commits
+    // the move locks the row, as assign_document_as_system does, and commits
     sqlx::query("select id from document where id = $1 for update")
         .bind(doc)
         .execute(&mut *moving)
@@ -1534,7 +1534,7 @@ async fn a_retraction_that_waited_for_a_move_takes_the_new_owners_lock_too() -> 
     let pool = env.db.pool.clone();
     let retraction = tokio::spawn(async move {
         let mut tx = pool.begin().await?;
-        ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, doc, "test").await?;
+        ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut tx, doc, "test").await?;
         sqlx::query("update document set status = 'retracted', status_reason = 'test' where id = $1")
             .bind(doc)
             .execute(&mut *tx)
@@ -1553,7 +1553,7 @@ async fn a_retraction_that_waited_for_a_move_takes_the_new_owners_lock_too() -> 
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     anyhow::ensure!(seen, "the retraction never waited for Lucía's lock");
-    // the move commits as assign_document does: Lucía's readings leave, the export is Alex's, and its
+    // the move commits as assign_document_as_system does: Lucía's readings leave, the export is Alex's, and its
     // import for Alex is queued
     sqlx::query("delete from wearable_sample where document_id = $1")
         .bind(doc)
@@ -1651,7 +1651,7 @@ async fn a_retraction_runs_again_an_export_whose_last_run_again_died() -> R {
         .bind(a_doc)
         .execute(&mut *c)
         .await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, a_doc, "wrong file").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut c, a_doc, "wrong file").await?;
     drop(c);
     jobs::drain(&env.ctx, "core", 5, None).await?;
     let r = owned(&env, "lucia").await?;

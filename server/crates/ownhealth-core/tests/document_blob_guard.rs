@@ -6,7 +6,9 @@
 //! `(profile_id, blob_sha256)`.
 //!
 //! Known limits: this scanner inspects individual Rust string literals and therefore cannot see
-//! SQL assembled across multiple literals or built dynamically via `format!`. In particular,
+//! SQL assembled across multiple literals or built dynamically via `format!`. It also does not
+//! recognize wrapped digest expressions like `$1 = encode(blob_sha256,'hex')`, CTE bodies with
+//! parentheses before `from document`, or `using (blob_sha256)` joins. In particular,
 //! `ownhealth-core/src/blobs.rs:1227` (`holders_query`) intentionally builds a cross-family
 //! `document` blob-holder query so blob unlinking checks whether any document in either family
 //! still holds a file.
@@ -486,9 +488,47 @@ fn document_blob_lookup_aliases(clause: &str, doc_aliases: &HashSet<String>) -> 
     found
 }
 
+/// Split a single query block on top-level set operators (`UNION`, `INTERSECT`, `EXCEPT`) at
+/// paren depth 0 outside SQL single-quoted strings so a family predicate in one branch can never
+/// satisfy an unguarded `blob_sha256` lookup in another branch.
+fn split_set_op_branches(block: &str) -> Vec<String> {
+    const SET_OPS: &[&[u8]] = &[b"union", b"intersect", b"except"];
+    let bytes = block.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => i = skip_sql_string(bytes, i),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if depth == 0 => {
+                if let Some(kw) = SET_OPS.iter().find(|kw| keyword_at(bytes, i, kw)) {
+                    parts.push(block[start..i].trim().to_string());
+                    i += kw.len();
+                    start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(block[start..].trim().to_string());
+    parts
+}
+
 /// Split `norm` into each query block's own top-level SQL (with nested `(select ...)` subqueries
-/// blanked out in the outer block and returned as their own blocks) so a family predicate inside an
-/// unrelated subquery can never satisfy an outer `blob_sha256` lookup.
+/// blanked out in the outer block and returned as their own blocks, and `UNION`/`INTERSECT`/
+/// `EXCEPT` branches split) so a family predicate inside an unrelated subquery or set-op branch
+/// can never satisfy a `blob_sha256` lookup in another block.
 fn query_blocks(norm: &str) -> Vec<String> {
     static SUBQUERY_START_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\(\s*select\b").expect("valid subquery start regex"));
@@ -521,7 +561,7 @@ fn query_blocks(norm: &str) -> Vec<String> {
         outer.push(bytes[i] as char);
         i += 1;
     }
-    blocks.push(outer);
+    blocks.extend(split_set_op_branches(&outer));
     blocks
 }
 
@@ -851,6 +891,18 @@ fn guard_flags_every_unguarded_lookup_form_and_preserves_code_after_cfg_test_hel
         (
             "family predicate parenthesised together with another term",
             "select id from document where blob_sha256 = $1 and (profile_id = $2 and (doc_type is not distinct from 'cycle') = false)",
+        ),
+        (
+            "top-level OR with mixed AND precedence",
+            "select id from document where blob_sha256 = $1 or profile_id = $2 and (doc_type is not distinct from 'cycle') = false",
+        ),
+        (
+            "UNION ALL where only second branch has family predicate",
+            "select id from document where blob_sha256 = $1 union all select id from document where (doc_type is not distinct from 'cycle') = false",
+        ),
+        (
+            "UNION ALL where only first branch has family predicate",
+            "select id from document where (doc_type is not distinct from 'cycle') = false union all select id from document where blob_sha256 = $1",
         ),
         (
             "CTE alias over document",

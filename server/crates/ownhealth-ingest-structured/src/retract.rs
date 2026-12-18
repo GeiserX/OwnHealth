@@ -26,6 +26,13 @@ use uuid::Uuid;
 
 use crate::wearables::{self, STAGED_SAMPLES, StagingAccess};
 
+/// Operation withdrawing a document's facts, used to tailor access-refusal messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WithdrawOp {
+    Retract,
+    Move,
+}
+
 /// A cycle version keeps its original source forever. When that file leaves, a live link can
 /// still support the version. Check linked versions too, in case this was their last live file.
 async fn retract_cycle_rows(
@@ -35,6 +42,7 @@ async fn retract_cycle_rows(
     records: &mut Map<String, Value>,
     state: &DocumentState,
     can_touch_cycle: bool,
+    op: WithdrawOp,
 ) -> Result<()> {
     // A cycle import holds its profile's period lock from its plan to its commit. The withdrawal's plan
     // took that lock before the document row when the file held cycle data (`review_locks`), so a
@@ -95,11 +103,15 @@ async fn retract_cycle_rows(
         .fetch_all(&mut *conn)
         .await?;
         // A caller without Cycle access cannot withdraw a Cycle record or learn its date/id as a
-        // side effect of retracting an ordinary document that is its last live source.
+        // side effect of retracting or moving an ordinary document that is its last live source.
         if !rows.is_empty() && !can_touch_cycle {
+            let message = match op {
+                WithdrawOp::Retract => "This document cannot be retracted with your current access.",
+                WithdrawOp::Move => "This document cannot be moved with your current access.",
+            };
             return Err(ownhealth_core::Error::AccessDenied {
                 code: "insufficient_scope".into(),
-                message: "This document cannot be retracted with your current access.".into(),
+                message: message.into(),
                 allowed: Vec::new(),
             });
         }
@@ -127,10 +139,14 @@ async fn retract_cycle_rows(
     Ok(())
 }
 
+/// System/test-only helper: locks the document and withdraws all its facts with full Cycle
+/// authority (`can_touch_cycle = true`). User-facing routes must lock first and call
+/// [`retract_locked_document_facts`] with the caller's `CYCLE_DATA` permission.
+///
 /// Returns `{"observations": [ids], "records": {table: [ids]}, "wearable_samples": n, "documents": [ids]}`.
 /// `documents` are the child documents the import created (an Apple Health export's ECGs), retracted
 /// with it.
-pub fn retract_document_facts<'c>(
+pub fn retract_document_facts_as_system<'c>(
     conn: &'c mut PgConnection,
     document_id: Uuid,
     reason: &'c str,
@@ -143,8 +159,7 @@ pub fn retract_document_facts<'c>(
         // the documents it brought in with it (a child can sit on another profile once it moved), each
         // profile in its order.
         let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, document_id, None).await?;
-        // Internal helper with no caller permission (used by tests and background jobs).
-        match retract_locked_document_facts(&mut tx, document_id, reason, &locked, true).await {
+        match retract_locked_document_facts(&mut tx, document_id, reason, &locked, true, WithdrawOp::Retract).await {
             Ok(done) => {
                 tx.commit().await?;
                 Ok(done)
@@ -157,7 +172,7 @@ pub fn retract_document_facts<'c>(
     })
 }
 
-/// [`retract_document_facts`] for a caller that already locked the document's change
+/// [`retract_document_facts_as_system`] for a caller that already locked the document's change
 /// (`review_locks::lock_document_for_change` or `lock_document_for_retraction`): `state` is what those
 /// locked. Only children in its tree are retracted, and only its peers are imported again: a child or a
 /// peer that became active after the locks were taken is not locked, and stays as it is.
@@ -170,6 +185,7 @@ pub fn retract_locked_document_facts<'c>(
     reason: &'c str,
     state: &'c DocumentState,
     can_touch_cycle: bool,
+    op: WithdrawOp,
 ) -> BoxFuture<'c, Result<Value>> {
     Box::pin(async move {
         let locked = state.tree.get(&document_id).cloned().unwrap_or_default();
@@ -185,9 +201,18 @@ pub fn retract_locked_document_facts<'c>(
         .fetch_all(&mut *conn)
         .await?;
         for child in &children {
-            retract_locked_document_facts(&mut *conn, *child, reason, state, can_touch_cycle).await?;
+            retract_locked_document_facts(&mut *conn, *child, reason, state, can_touch_cycle, op).await?;
         }
-        retract_cycle_rows(&mut *conn, document_id, reason, &mut records, state, can_touch_cycle).await?;
+        retract_cycle_rows(
+            &mut *conn,
+            document_id,
+            reason,
+            &mut records,
+            state,
+            can_touch_cycle,
+            op,
+        )
+        .await?;
         let mut tables: Vec<&str> = LIFECYCLE_TABLES.to_vec();
         tables.sort_unstable();
         for table in tables {

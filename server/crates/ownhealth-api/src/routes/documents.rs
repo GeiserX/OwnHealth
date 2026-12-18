@@ -1104,6 +1104,7 @@ pub async fn retract_document(
         &why,
         &locked,
         can_touch_cycle,
+        ownhealth_ingest_structured::retract::WithdrawOp::Retract,
     )
     .await?;
     let ids: Vec<Uuid> = linked.iter().map(|(id, _)| *id).collect();

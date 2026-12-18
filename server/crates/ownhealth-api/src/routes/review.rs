@@ -755,9 +755,11 @@ async fn accept(
         // rows read from a document: the same check as a bulk accept of that document
         changeable_document(&mut tx, principal, d, "review", "review on this profile").await?;
     }
+    let mut can_touch_cycle = false;
     if item.kind == "document_identity" {
         if let Some(d) = source_document {
-            changeable_document(&mut tx, principal, d, "import", "import on this profile").await?;
+            let doc = changeable_document(&mut tx, principal, d, "import", "import on this profile").await?;
+            can_touch_cycle = doc.perm.own_has(ownhealth_core::access::CYCLE_DATA);
         }
         if let Some(target) = ownhealth_ingest_pdf::identity_destination(&item, edits.as_ref())? {
             caller
@@ -771,7 +773,7 @@ async fn accept(
     if review::archive_pdf(&item) {
         return Err(Error::Review(ARCHIVE_REVIEW_REQUIRED.into()).into());
     }
-    // a document_identity accept moves the document, its files with it (ingest-pdf assign_document)
+    // a document_identity accept moves the document, its files with it (ingest-pdf assign_locked_document)
     let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
     let mut apply = (*tx).begin().await?;
     let accepted = review::accept_with(
@@ -781,6 +783,7 @@ async fn accept(
         principal.user_id.unwrap_or_default(),
         edits.as_ref(),
         locked_move.as_ref(),
+        can_touch_cycle,
     )
     .await;
     let created = match accepted {
