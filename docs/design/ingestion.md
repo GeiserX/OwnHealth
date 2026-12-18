@@ -145,6 +145,8 @@ A usable text layer meets all of these conditions.
 
 A page above the CID density limit goes to OCR or waits for OCR. On a usable page, rows with isolated undecoded glyphs go to review.
 
+Only words a reader can see count towards these conditions. Text drawn in an invisible render mode (PDF text render mode 3 or 7) is what a scanner with built-in OCR, or OCRmyPDF, lays over the page image. That is another tool's OCR output, not a native text layer. A scan whose only text is such a layer goes to OCR or waits for OCR like any other scan.
+
 | Library | Licence | Use |
 |---|---|---|
 | pdfplumber (pdfminer.six) | MIT | Words with bbox, font name, size and fill colour; table heuristics. Default reader. |
@@ -449,6 +451,7 @@ Lab PDFs, email bodies, Paperless documents, FHIR narratives and agent notes can
 2. **Hidden text detection** per page, stored as page flags and shown in review:
    - fill colour within 5% luminance of the background behind it (white on white);
    - font size under 2 pt;
+   - text render mode 3 or 7 (invisible text, such as the OCR layer a scanner draws over a page image);
    - words outside the CropBox or under an opaque image;
    - text-layer words with no matching OCR word on the rendered image (only when the `ocr` profile runs);
    - text in PDF metadata, XMP, annotations, form fields and embedded files (stored, never extracted as values).

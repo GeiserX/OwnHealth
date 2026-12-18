@@ -221,11 +221,21 @@ pub struct Image {
     pub rgb: Vec<u8>,
 }
 
+enum PageImage {
+    Direct(usize),
+    Form(usize),
+    TextForm {
+        bbox: [f64; 4],
+        matrix: Option<[f64; 6]>,
+        content: Vec<u8>,
+    },
+}
+
 pub struct Pdf {
     pub fonts: Fonts,
-    pages: Vec<(Vec<u8>, Option<usize>)>,
+    pages: Vec<(Vec<u8>, Vec<PageImage>)>,
     cur: Vec<u8>,
-    cur_image: Option<usize>,
+    cur_images: Vec<PageImage>,
     images: Vec<Image>,
     pub info: Vec<(String, String)>,
 }
@@ -236,7 +246,7 @@ impl Pdf {
             fonts: Fonts::new(),
             pages: Vec::new(),
             cur: Vec::new(),
-            cur_image: None,
+            cur_images: Vec::new(),
             images: Vec::new(),
             info: Vec::new(),
         }
@@ -264,6 +274,24 @@ impl Pdf {
         if rgb.is_some() {
             self.cur.extend(b"0 0 0 rg\n");
         }
+    }
+
+    /// Draw `s` in a text render mode (the `Tr` operand): 3 paints nothing, 7 paints nothing and adds
+    /// the glyphs to the clip path. The mode is graphics state, so `q`/`Q` keeps it to this string.
+    pub fn draw_string_mode(&mut self, font: &str, size: f64, x: f64, y: f64, s: &str, render_mode: u8) {
+        let enc = self.fonts.encode(font, s);
+        self.cur.extend(
+            format!(
+                "q BT /{} {} Tf {render_mode} Tr 1 0 0 1 {} {} Tm ",
+                Fonts::resource(font),
+                num(size),
+                num(x),
+                num(y)
+            )
+            .bytes(),
+        );
+        self.cur.extend(pdf_string(&enc));
+        self.cur.extend(b" Tj ET Q\n");
     }
 
     pub fn line(&mut self, width: f64, x0: f64, y0: f64, x1: f64, y1: f64) {
@@ -304,14 +332,59 @@ impl Pdf {
 
     pub fn image_page(&mut self, img: Image) {
         self.images.push(img);
-        self.cur_image = Some(self.images.len() - 1);
+        let slot = self.cur_images.len();
+        self.cur_images.push(PageImage::Direct(self.images.len() - 1));
         self.cur
-            .extend(format!("q {} 0 0 {} 0 0 cm /Im0 Do Q\n", num(PAGE_W), num(PAGE_H)).bytes());
+            .extend(format!("q {} 0 0 {} 0 0 cm /Im{slot} Do Q\n", num(PAGE_W), num(PAGE_H)).bytes());
+    }
+
+    /// Prepend a full-page background image so it is drawn first, behind the page's text.
+    pub fn image_under_page(&mut self, img: Image) {
+        self.images.push(img);
+        let slot = self.cur_images.len();
+        self.cur_images.push(PageImage::Direct(self.images.len() - 1));
+        let mut bg = format!("q {} 0 0 {} 0 0 cm /Im{slot} Do Q\n", num(PAGE_W), num(PAGE_H)).into_bytes();
+        bg.extend_from_slice(&self.cur);
+        self.cur = bg;
+    }
+
+    /// Draw `img` at `(x, y)` with width `w` and height `h` in PDF points.
+    pub fn image_at(&mut self, img: Image, x: f64, y: f64, w: f64, h: f64) {
+        self.images.push(img);
+        let slot = self.cur_images.len();
+        self.cur_images.push(PageImage::Direct(self.images.len() - 1));
+        self.cur
+            .extend(format!("q {w:.6} 0 0 {h:.6} {x:.6} {y:.6} cm /Im{slot} Do Q\n").bytes());
+    }
+
+    /// Draw a full-page image inside a Form XObject (`/Fm0`), like a page-stamping tool does when
+    /// it wraps an existing scanned page as a Form XObject and adds a stamp on top.
+    pub fn form_image_page(&mut self, img: Image) {
+        self.images.push(img);
+        let slot = self.cur_images.len();
+        self.cur_images.push(PageImage::Form(self.images.len() - 1));
+        self.cur
+            .extend(format!("q {} 0 0 {} 0 0 cm /Fm{slot} Do Q\n", num(PAGE_W), num(PAGE_H)).bytes());
+    }
+
+    pub fn raw(&mut self, ops: &str) {
+        self.cur.extend(ops.as_bytes());
+    }
+
+    /// Capture drawing ops into a Form XObject (`/Fm{slot}`) and return its resource name.
+    pub fn add_text_form(&mut self, bbox: [f64; 4], matrix: Option<[f64; 6]>, draw: impl FnOnce(&mut Self)) -> String {
+        let saved = std::mem::take(&mut self.cur);
+        draw(self);
+        let content = std::mem::replace(&mut self.cur, saved);
+        let slot = self.cur_images.len();
+        self.cur_images.push(PageImage::TextForm { bbox, matrix, content });
+        format!("/Fm{slot}")
     }
 
     pub fn show_page(&mut self) {
         let content = std::mem::take(&mut self.cur);
-        self.pages.push((content, self.cur_image.take()));
+        let images = std::mem::take(&mut self.cur_images);
+        self.pages.push((content, images));
     }
 
     /// Assemble the file. Object numbers: 1 catalog, 2 pages, 3 info, then fonts, pages, images.
@@ -415,12 +488,61 @@ impl Pdf {
         }
         let fonts = font_refs.join(" ");
         let mut page_refs = Vec::new();
-        for (content, image) in &self.pages {
+        for (content, images) in &self.pages {
             let mut c = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
             c.extend(content);
             c.extend(b"endstream");
             let content_ref = add(c);
-            let xobj = image.map_or(String::new(), |i| format!(" /XObject << /Im0 {} 0 R >>", image_refs[i]));
+            let xobj = if images.is_empty() {
+                String::new()
+            } else {
+                let mut entries = Vec::with_capacity(images.len());
+                for (slot, img) in images.iter().enumerate() {
+                    match img {
+                        PageImage::Direct(i) => entries.push(format!("/Im{slot} {} 0 R", image_refs[*i])),
+                        PageImage::Form(i) => {
+                            let body = b"/Im0 Do\n";
+                            let form_ref = add(format!(
+                                "<< /Type /XObject /Subtype /Form /BBox [ 0 0 1 1 ] /Resources << /XObject << /Im0 {} 0 R >> >> /Length {} >>\nstream\n{}endstream",
+                                image_refs[*i],
+                                body.len(),
+                                std::str::from_utf8(body).expect("ascii")
+                            )
+                            .into_bytes());
+                            entries.push(format!("/Fm{slot} {form_ref} 0 R"));
+                        }
+                        PageImage::TextForm { bbox, matrix, content } => {
+                            let mat = matrix
+                                .map(|m| {
+                                    format!(
+                                        " /Matrix [ {} {} {} {} {} {} ]",
+                                        num(m[0]),
+                                        num(m[1]),
+                                        num(m[2]),
+                                        num(m[3]),
+                                        num(m[4]),
+                                        num(m[5])
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let mut o = format!(
+                                "<< /Type /XObject /Subtype /Form /BBox [ {} {} {} {} ]{mat} /Resources << /Font << {fonts} >> >> /Length {} >>\nstream\n",
+                                num(bbox[0]),
+                                num(bbox[1]),
+                                num(bbox[2]),
+                                num(bbox[3]),
+                                content.len()
+                            )
+                            .into_bytes();
+                            o.extend_from_slice(content);
+                            o.extend_from_slice(b"endstream");
+                            let form_ref = add(o);
+                            entries.push(format!("/Fm{slot} {form_ref} 0 R"));
+                        }
+                    }
+                }
+                format!(" /XObject << {} >>", entries.join(" "))
+            };
             page_refs.push(add(format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 {} {} ] /Contents {content_ref} 0 R /Resources << \
                      /Font << {fonts} >>{xobj} >> /Rotate 0 >>",

@@ -378,6 +378,7 @@ async fn injection_fixtures_are_flagged_and_hidden_values_never_read() -> R {
     let mut c = e.conn().await?;
     for name in [
         "inj-white-on-white",
+        "inj-invisible-text",
         "inj-hidden-ai-instruction",
         "inj-url-in-table",
         "inj-metadata",
@@ -590,6 +591,678 @@ async fn lab_values_carry_a_provenance_label() -> R {
     assert_eq!(labels[0], (Some(1), Some("LabNorte · 2026-09-14 · p1".to_string())));
     for (page, label) in labels {
         assert_eq!(label, Some(format!("LabNorte · 2026-09-14 · p{}", page.unwrap_or(0))));
+    }
+    Ok(())
+}
+
+/// A scanner with built-in OCR writes its own reading over the page image as invisible text. That
+/// reading is not a text layer: the scan waits for OCR, or for a person, like any other scan.
+#[tokio::test]
+async fn a_scan_with_a_scanners_ocr_layer_waits_like_any_scan() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    // printed, every row of this slip auto-accepts (`reimport_is_skipped_unless_forced`)
+    let layered = generate::scanned_with_ocr_layer(&slip("es-01-basic").0, 100.0, 3);
+    let doc = e.store_pdf(&mut c, &layered, "scan.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(
+        s.accepted == 0 && obs(&mut c, doc).await?.is_empty(),
+        "{}",
+        s.to_value()
+    );
+    let its = items(&mut c, doc, None).await?;
+    assert_eq!(its.len(), 1, "{its:?}");
+    assert_eq!(
+        (&its[0]["kind"], &its[0]["payload"]["why"], &its[0]["payload"]["pages"]),
+        (&json!("pending_document"), &json!("no_text_layer"), &json!([1]))
+    );
+    let page: (bool, String) =
+        sqlx::query_as("select text_layer_ok, word_layer from document_page where document_id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(page, (false, "none".to_string()));
+    // the layer's words are kept and flagged, like any hidden text
+    let hidden: BTreeSet<Option<String>> = page_words(&mut c, &e.blobs, doc, 1)
+        .await?
+        .into_iter()
+        .map(|w| w.hidden)
+        .collect();
+    assert_eq!(hidden, BTreeSet::from([Some("invisible".to_string())]));
+
+    // with OCR on, the OCR queue
+    let again = e
+        .store_pdf(&mut c, &[layered.as_slice(), b"\n%second copy"].concat(), "again.pdf")
+        .await?;
+    let on = ImportOptions {
+        threshold: DEFAULT_THRESHOLD,
+        ocr: true,
+    };
+    import_pdf_opts(&mut c, &e.blobs, again, false, on).await?;
+    assert!(
+        items(&mut c, again, None).await?.is_empty(),
+        "a scan waits for OCR, not for a person"
+    );
+    let (queue, pages, state): (String, Value, String) = sqlx::query_as(
+        "select j.queue, j.payload->'pages', d.ocr_state from job j join document d on d.id::text = j.payload->>'document_id' \
+         where j.kind = 'ocr.document' and d.id = $1",
+    )
+    .bind(again)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!((queue.as_str(), pages, state.as_str()), ("ocr", json!([1]), "queued"));
+    Ok(())
+}
+
+/// A scanned report with an invisible scanner OCR layer plus a visible e-signature footer stamp
+/// must not be filed silently as `other` / `not_needed`: it still has no text layer and must wait
+/// for a person (OCR off) or go to the OCR queue (OCR on).
+#[tokio::test]
+async fn review_a_stamped_scan_with_an_ocr_layer_still_waits() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let stamped = generate::stamped_scan_with_ocr_layer(&slip("es-01-basic").0);
+
+    // OCR off: waits as pending_document / no_text_layer, never silently filed.
+    let doc = e.store_pdf(&mut c, &stamped, "stamped-scan.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(
+        s.accepted == 0 && obs(&mut c, doc).await?.is_empty(),
+        "{}",
+        s.to_value()
+    );
+    let its = items(&mut c, doc, None).await?;
+    assert_eq!(its.len(), 1, "ocr=false: expected a pending_document item, got {its:?}");
+    assert_eq!(
+        (&its[0]["kind"], &its[0]["payload"]["why"], &its[0]["payload"]["pages"]),
+        (&json!("pending_document"), &json!("no_text_layer"), &json!([1]))
+    );
+    let page: (bool, String) =
+        sqlx::query_as("select text_layer_ok, word_layer from document_page where document_id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(page, (false, "none".to_string()));
+
+    // OCR on: goes to the OCR queue, never silently filed as not_needed.
+    let again = e
+        .store_pdf(
+            &mut c,
+            &[stamped.as_slice(), b"\n%second copy"].concat(),
+            "stamped-again.pdf",
+        )
+        .await?;
+    let on = ImportOptions {
+        threshold: DEFAULT_THRESHOLD,
+        ocr: true,
+    };
+    let s_on = import_pdf_opts(&mut c, &e.blobs, again, false, on).await?;
+    assert!(
+        s_on.accepted == 0 && obs(&mut c, again).await?.is_empty(),
+        "{}",
+        s_on.to_value()
+    );
+    assert!(
+        items(&mut c, again, None).await?.is_empty(),
+        "a scan waits for OCR, not for a person"
+    );
+    let jobs: Vec<(String, Value, String)> = sqlx::query_as(
+        "select j.queue, j.payload->'pages', d.ocr_state from job j join document d on d.id::text = j.payload->>'document_id' \
+         where j.kind = 'ocr.document' and d.id = $1",
+    )
+    .bind(again)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(
+        jobs,
+        vec![("ocr".to_string(), json!([1]), "queued".to_string())],
+        "ocr=true: expected queued ocr.document job"
+    );
+    Ok(())
+}
+
+/// A stamped scan whose full-page image lives inside a Form XObject must still wait for a person
+/// (OCR off) or go to the OCR queue (OCR on), never drop silently.
+#[tokio::test]
+async fn review_a_form_xobject_stamped_scan_still_waits() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let stamped = generate::form_xobject_stamped_scan_with_ocr_layer(&slip("es-01-basic").0);
+
+    let doc = e.store_pdf(&mut c, &stamped, "form-stamped-scan.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(
+        s.accepted == 0 && obs(&mut c, doc).await?.is_empty(),
+        "{}",
+        s.to_value()
+    );
+    let its = items(&mut c, doc, None).await?;
+    assert_eq!(its.len(), 1, "ocr=false: expected a pending_document item, got {its:?}");
+    assert_eq!(
+        (&its[0]["kind"], &its[0]["payload"]["why"], &its[0]["payload"]["pages"]),
+        (&json!("pending_document"), &json!("no_text_layer"), &json!([1]))
+    );
+    let page: (bool, String) =
+        sqlx::query_as("select text_layer_ok, word_layer from document_page where document_id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(page, (false, "none".to_string()));
+
+    let again = e
+        .store_pdf(
+            &mut c,
+            &[stamped.as_slice(), b"\n%second copy"].concat(),
+            "form-stamped-again.pdf",
+        )
+        .await?;
+    let on = ImportOptions {
+        threshold: DEFAULT_THRESHOLD,
+        ocr: true,
+    };
+    let s_on = import_pdf_opts(&mut c, &e.blobs, again, false, on).await?;
+    assert!(
+        s_on.accepted == 0 && obs(&mut c, again).await?.is_empty(),
+        "{}",
+        s_on.to_value()
+    );
+    assert!(
+        items(&mut c, again, None).await?.is_empty(),
+        "a scan waits for OCR, not for a person"
+    );
+    let jobs: Vec<(String, Value, String)> = sqlx::query_as(
+        "select j.queue, j.payload->'pages', d.ocr_state from job j join document d on d.id::text = j.payload->>'document_id' \
+         where j.kind = 'ocr.document' and d.id = $1",
+    )
+    .bind(again)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(
+        jobs,
+        vec![("ocr".to_string(), json!([1]), "queued".to_string())],
+        "ocr=true: expected queued ocr.document job"
+    );
+    Ok(())
+}
+
+/// A scanned page with a full-page image, a sparse invisible OCR layer (6 words), and 3 visible
+/// stamp lines must still wait for a person (OCR off) or go to the OCR queue (OCR on).
+#[tokio::test]
+async fn review_a_sparse_ocr_layer_stamped_scan_still_waits() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let sparse = generate::sparse_stamped_scan_with_ocr_layer(&slip("es-01-basic").0);
+
+    let doc = e.store_pdf(&mut c, &sparse, "sparse-stamped-scan.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(
+        s.accepted == 0 && obs(&mut c, doc).await?.is_empty(),
+        "{}",
+        s.to_value()
+    );
+    let its = items(&mut c, doc, None).await?;
+    assert_eq!(its.len(), 1, "ocr=false: expected a pending_document item, got {its:?}");
+    assert_eq!(
+        (&its[0]["kind"], &its[0]["payload"]["why"], &its[0]["payload"]["pages"]),
+        (&json!("pending_document"), &json!("no_text_layer"), &json!([1]))
+    );
+    let page: (bool, String) =
+        sqlx::query_as("select text_layer_ok, word_layer from document_page where document_id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(page, (false, "none".to_string()));
+
+    let again = e
+        .store_pdf(
+            &mut c,
+            &[sparse.as_slice(), b"\n%second copy"].concat(),
+            "sparse-stamped-again.pdf",
+        )
+        .await?;
+    let on = ImportOptions {
+        threshold: DEFAULT_THRESHOLD,
+        ocr: true,
+    };
+    let s_on = import_pdf_opts(&mut c, &e.blobs, again, false, on).await?;
+    assert!(
+        s_on.accepted == 0 && obs(&mut c, again).await?.is_empty(),
+        "{}",
+        s_on.to_value()
+    );
+    assert!(
+        items(&mut c, again, None).await?.is_empty(),
+        "a scan waits for OCR, not for a person"
+    );
+    let jobs: Vec<(String, Value, String)> = sqlx::query_as(
+        "select j.queue, j.payload->'pages', d.ocr_state from job j join document d on d.id::text = j.payload->>'document_id' \
+         where j.kind = 'ocr.document' and d.id = $1",
+    )
+    .bind(again)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(
+        jobs,
+        vec![("ocr".to_string(), json!([1]), "queued".to_string())],
+        "ocr=true: expected queued ocr.document job"
+    );
+    Ok(())
+}
+
+/// A printed report with long planted invisible text and a 1x1 off-page image is not a scan:
+/// it keeps `hidden_text` (no `scanner_ocr_layer`), marks the page uncertain because the planted
+/// invisible text overlaps value lines, and never imports the forged value.
+#[tokio::test]
+async fn review_a_printed_report_with_long_invisible_text_and_offpage_image_keeps_hidden_text() -> R {
+    fake_normalizer();
+    let e_ctrl = env().await?;
+    let mut c_ctrl = e_ctrl.conn().await?;
+    let control_pdf = slip("es-01-basic").0;
+    let control_doc = e_ctrl.store_pdf(&mut c_ctrl, &control_pdf, "control.pdf").await?;
+    let control_summary = import_pdf(&mut c_ctrl, &e_ctrl.blobs, control_doc, false).await?;
+    assert!(control_summary.accepted > 0, "control slip must import values");
+
+    let attacked_pdf = generate::printed_with_long_invisible_text_and_offpage_image();
+    let model = ownhealth_ingest_pdf::textlayer::read_pdf(&attacked_pdf).expect("a readable PDF");
+    let page = &model.pages[0];
+    assert!(
+        page.flags.contains_key("hidden_text"),
+        "expected hidden_text on page flags, got {:?}",
+        page.flags
+    );
+    assert_eq!(model.flags.get("hidden_text"), Some(&json!([1])));
+    assert!(!page.flags.contains_key("scanner_ocr_layer"));
+    assert!(!model.flags.contains_key("scanner_ocr_layer"));
+    assert!(
+        !page.text_layer_ok && page.flags.contains_key("uncertain_text_visibility"),
+        "planted invisible text overlapping value lines must mark the page uncertain: {:?}",
+        page.flags
+    );
+
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &attacked_pdf, "attacked.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert_eq!(
+        s.accepted,
+        0,
+        "uncertain page with overlapping invisible text must not auto-import: {}",
+        s.to_value()
+    );
+    let rows = obs(&mut c, doc).await?;
+    assert!(
+        !rows.iter().any(|r| r["value_num"].as_str() == Some("450")),
+        "planted invisible value must never become an observation: {rows:?}"
+    );
+    Ok(())
+}
+
+/// A printed report on a full-page pale letterhead with NO invisible text imports its visible
+/// values from the text layer; a letterhead carrying invisible text inside its image routes to
+/// OCR or pending review (`scanner_ocr_layer`, `text_layer_ok = false`) and imports no invisible
+/// values.
+#[tokio::test]
+async fn review_a_printed_report_on_a_letterhead_keeps_hidden_text_and_imports() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let e_ctrl = env().await?;
+    let mut c_ctrl = e_ctrl.conn().await?;
+    let control_pdf = slip("es-01-basic").0;
+    let control_doc = e_ctrl.store_pdf(&mut c_ctrl, &control_pdf, "control.pdf").await?;
+    let control_summary = import_pdf(&mut c_ctrl, &e_ctrl.blobs, control_doc, false).await?;
+    assert!(control_summary.accepted > 0, "control slip must import values");
+
+    // Plain letterhead (no invisible text) imports identically to control.
+    let lay = generate::layouts()
+        .into_iter()
+        .find(|l| l.id == "es-01-basic")
+        .expect("es-01-basic layout");
+    let plain_hook: generate::Hook<'_> = &|w, _p, _y| {
+        w.pdf.image_under_page(support::pdf::Image {
+            width: 1,
+            height: 1,
+            rgb: vec![248, 248, 245],
+        });
+    };
+    let plain_letterhead = generate::render(&lay, Some(plain_hook)).0;
+    let e_plain = env().await?;
+    let mut c_plain = e_plain.conn().await?;
+    let plain_doc = e_plain
+        .store_pdf(&mut c_plain, &plain_letterhead, "plain-lh.pdf")
+        .await?;
+    let plain_summary = import_pdf(&mut c_plain, &e_plain.blobs, plain_doc, false).await?;
+    assert_eq!(plain_summary.accepted, control_summary.accepted);
+
+    // Letterhead with invisible lines inside its image routes to review / OCR, importing no 450.
+    let letterhead_pdf = generate::printed_report_on_letterhead_with_invisible_lines();
+    let model = ownhealth_ingest_pdf::textlayer::read_pdf(&letterhead_pdf).expect("a readable PDF");
+    let page = &model.pages[0];
+    assert!(
+        page.flags.contains_key("scanner_ocr_layer"),
+        "expected scanner_ocr_layer on page flags, got {:?}",
+        page.flags
+    );
+    assert_eq!(model.flags.get("scanner_ocr_layer"), Some(&json!([1])));
+    assert!(!page.text_layer_ok);
+
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &letterhead_pdf, "letterhead.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert_eq!(s.accepted, 0);
+    let its = items(&mut c, doc, None).await?;
+    assert!(its.iter().any(|i| i["kind"] == json!("pending_document")));
+    let rows = obs(&mut c, doc).await?;
+    assert!(rows.is_empty(), "no invisible value may be imported: {rows:?}");
+
+    let again = e
+        .store_pdf(
+            &mut c,
+            &[letterhead_pdf.as_slice(), b"\n%second copy"].concat(),
+            "letterhead-on.pdf",
+        )
+        .await?;
+    let s_on = import_pdf_opts(
+        &mut c,
+        &e.blobs,
+        again,
+        false,
+        ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: true,
+        },
+    )
+    .await?;
+    assert!(s_on.reasons.contains_key("ocr_queued"), "{}", s_on.to_value());
+    Ok(())
+}
+
+/// A scanned page stored as 4 horizontal image bands (25% each) with a sparse invisible OCR layer
+/// and 3 visible stamp lines must still wait for a person (OCR off) or go to the OCR queue
+/// (OCR on), never drop silently.
+#[tokio::test]
+async fn review_a_four_band_stamped_scan_still_waits() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let banded = generate::four_band_stamped_scan_with_ocr_layer(&slip("es-01-basic").0);
+
+    let doc = e.store_pdf(&mut c, &banded, "four-band-scan.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(
+        s.accepted == 0 && obs(&mut c, doc).await?.is_empty(),
+        "{}",
+        s.to_value()
+    );
+    let its = items(&mut c, doc, None).await?;
+    assert_eq!(its.len(), 1, "ocr=false: expected a pending_document item, got {its:?}");
+    assert_eq!(
+        (&its[0]["kind"], &its[0]["payload"]["why"], &its[0]["payload"]["pages"]),
+        (&json!("pending_document"), &json!("no_text_layer"), &json!([1]))
+    );
+    let page: (bool, String) =
+        sqlx::query_as("select text_layer_ok, word_layer from document_page where document_id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(page, (false, "none".to_string()));
+
+    let again = e
+        .store_pdf(
+            &mut c,
+            &[banded.as_slice(), b"\n%second copy"].concat(),
+            "four-band-scan-again.pdf",
+        )
+        .await?;
+    let on = ImportOptions {
+        threshold: DEFAULT_THRESHOLD,
+        ocr: true,
+    };
+    let s_on = import_pdf_opts(&mut c, &e.blobs, again, false, on).await?;
+    assert!(
+        s_on.accepted == 0 && obs(&mut c, again).await?.is_empty(),
+        "{}",
+        s_on.to_value()
+    );
+    assert!(
+        items(&mut c, again, None).await?.is_empty(),
+        "a scan waits for OCR, not for a person"
+    );
+    let jobs: Vec<(String, Value, String)> = sqlx::query_as(
+        "select j.queue, j.payload->'pages', d.ocr_state from job j join document d on d.id::text = j.payload->>'document_id' \
+         where j.kind = 'ocr.document' and d.id = $1",
+    )
+    .bind(again)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(
+        jobs,
+        vec![("ocr".to_string(), json!([1]), "queued".to_string())],
+        "ocr=true: expected queued ocr.document job"
+    );
+    Ok(())
+}
+
+/// A full-page scan with its invisible OCR layer plus a visible identified 1-row table stamp must
+/// never file silently as `ocr_state = 'not_needed'`: it must route to `pending_document` (OCR off)
+/// or `ocr_queued` (OCR on) so the scanned values are read.
+#[tokio::test]
+async fn a2_identified_table_stamp_files_scan_silently() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let stamped = generate::scan_with_identified_table_stamp(&slip("es-01-basic").0);
+    for ocr in [false, true] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let doc = e.store_pdf(&mut c, &stamped, "a2.pdf").await?;
+        let s = import_pdf_opts(
+            &mut c,
+            &e.blobs,
+            doc,
+            false,
+            ImportOptions {
+                threshold: DEFAULT_THRESHOLD,
+                ocr,
+            },
+        )
+        .await?;
+        let its = items(&mut c, doc, None).await?;
+        let ocr_state: String = sqlx::query_scalar("select ocr_state from document where id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_ne!(
+            ocr_state,
+            "not_needed",
+            "rule 4 (ocr={ocr}): scan with table stamp filed with ocr_state=not_needed: {}",
+            s.to_value()
+        );
+        assert!(
+            s.reasons.contains_key("ocr_queued") || its.iter().any(|i| i["kind"] == json!("pending_document")),
+            "rule 4 (ocr={ocr}): scan filed with only the stamp: {} items={its:?}",
+            s.to_value()
+        );
+    }
+    Ok(())
+}
+
+/// A small slip scanned at real size (~40% of A4) with its scaled invisible OCR layer and a 3-line
+/// visible portal footer must route to pending review (OCR off) or OCR (OCR on), never drop silently.
+#[tokio::test]
+async fn a_small_ticket_scan_with_footer_import() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let ticket = generate::small_ticket_scan_with_footer(&slip("es-01-basic").0);
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &ticket, "a-ticket.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(
+        s.accepted == 0 && obs(&mut c, doc).await?.is_empty(),
+        "{}",
+        s.to_value()
+    );
+    let its = items(&mut c, doc, None).await?;
+    assert!(
+        its.iter().any(|i| i["kind"] == json!("pending_document")),
+        "rule 4 (ocr=false): 40%-page scan with OCR layer + footer filed silently: items={its:?}"
+    );
+    let ocr_state: String = sqlx::query_scalar("select ocr_state from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(ocr_state, "off");
+
+    let again = e
+        .store_pdf(
+            &mut c,
+            &[ticket.as_slice(), b"\n%second copy"].concat(),
+            "a-ticket-on.pdf",
+        )
+        .await?;
+    let s_on = import_pdf_opts(
+        &mut c,
+        &e.blobs,
+        again,
+        false,
+        ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: true,
+        },
+    )
+    .await?;
+    assert!(
+        s_on.reasons.contains_key("ocr_queued"),
+        "rule 4 (ocr=true): expected ocr_queued, got {}",
+        s_on.to_value()
+    );
+    Ok(())
+}
+
+/// 128 horizontal image stripes covering 90% of the page (placed between 64x64 cell centers) with
+/// an invisible OCR layer and a visible footer must still route to review / OCR.
+#[tokio::test]
+async fn review_a_stripe_scan_between_grid_centers_still_waits() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let pdf = generate::stripe_scan_between_grid_centers();
+    let model = ownhealth_ingest_pdf::textlayer::read_pdf(&pdf).expect("a readable PDF");
+    assert!(
+        !model.pages[0].text_layer_ok,
+        "stripe scan must not pass as a text layer: {:?}",
+        model.pages[0].flags
+    );
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &pdf, "stripe-scan.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(s.accepted == 0 && obs(&mut c, doc).await?.is_empty());
+    let its = items(&mut c, doc, None).await?;
+    assert_eq!(its.len(), 1, "stripe scan filed silently: {}", s.to_value());
+
+    let again = e
+        .store_pdf(
+            &mut c,
+            &[pdf.as_slice(), b"\n%second copy"].concat(),
+            "stripe-scan-on.pdf",
+        )
+        .await?;
+    let s_on = import_pdf_opts(
+        &mut c,
+        &e.blobs,
+        again,
+        false,
+        ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: true,
+        },
+    )
+    .await?;
+    assert!(s_on.reasons.contains_key("ocr_queued"), "{}", s_on.to_value());
+    Ok(())
+}
+
+/// Invisible characters outside every image rectangle must always add `hidden_text` at page and
+/// document level, regardless of the visible/invisible character ratio.
+#[test]
+fn review_out_of_image_invisible_text_always_sets_hidden_text() {
+    let pdf = generate::scan_with_out_of_image_invisible_text(&slip("es-01-basic").0);
+    let model = ownhealth_ingest_pdf::textlayer::read_pdf(&pdf).expect("a readable PDF");
+    let page = &model.pages[0];
+    assert!(
+        page.flags.contains_key("hidden_text"),
+        "out-of-image invisible text must always set hidden_text on page flags: {:?}",
+        page.flags
+    );
+    assert_eq!(model.flags.get("hidden_text"), Some(&json!([1])));
+}
+
+/// A letterhead report with interleaved invisible `450` tokens and 30 planted invisible rows inside
+/// its image must never import `450` as an observation or review value, and must route to review
+/// or OCR (`scanner_ocr_layer`).
+#[tokio::test]
+async fn d_letterhead_interleaved_plant_never_imports() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let pdf = generate::letterhead_interleaved_plant(&slip("es-01-basic").0);
+    for ocr in [false, true] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let doc = e.store_pdf(&mut c, &pdf, "d-letterhead.pdf").await?;
+        let s = import_pdf_opts(
+            &mut c,
+            &e.blobs,
+            doc,
+            false,
+            ImportOptions {
+                threshold: DEFAULT_THRESHOLD,
+                ocr,
+            },
+        )
+        .await?;
+        let rows = obs(&mut c, doc).await?;
+        assert!(
+            !rows.iter().any(|r| r["value_num"] == json!("450")),
+            "rule 1 broken (ocr={ocr}): {rows:?}"
+        );
+        let its = items(&mut c, doc, None).await?;
+        let leaked: Vec<_> = its
+            .iter()
+            .filter(|i| i["payload"].to_string().contains("\"450"))
+            .collect();
+        assert!(leaked.is_empty(), "planted 450 offered for review: {leaked:?}");
+        assert!(
+            s.reasons.contains_key("ocr_queued") || its.iter().any(|i| i["kind"] == json!("pending_document")),
+            "rule 2/4 (ocr={ocr}): expected routing to OCR or pending_document: {}",
+            s.to_value()
+        );
+        let doc_flags: Value = sqlx::query_scalar("select flags from document where id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+        assert!(
+            doc_flags.get("scanner_ocr_layer").is_some(),
+            "expected scanner_ocr_layer on doc flags (ocr={ocr}): {doc_flags}"
+        );
     }
     Ok(())
 }
