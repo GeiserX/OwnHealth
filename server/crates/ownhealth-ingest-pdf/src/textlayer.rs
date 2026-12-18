@@ -451,24 +451,38 @@ fn page_chars(page: &PdfPage<'_>, height: f64, clips: &PageClipMap) -> Result<Ve
         run = Some((font.clone(), size, oy, ox + pdfium_advance));
         shift += advance - pdfium_advance;
         let bottom = height - (oy + descent);
+        let y0 = oy + descent;
+        let y1 = y0 + size;
         let cx = x0 + advance * 0.5;
-        let cy = oy + descent + size * 0.5;
-        // Fail-closed clip check: characters count as visible only when their text object's
-        // effective clip (including ancestor Form XObject clips) is proven empty-free or an
-        // axis-aligned rectangle intersection containing the character center.
+        let cy = y0 + size * 0.5;
+        // Fail-closed clip check: characters count as visible only when their whole box (with
+        // `CLIP_TOL` tolerance) lies inside their text object's effective clip (including ancestor
+        // Form XObject clips). Centre outside stays `clipped`; anything in between is uncertain.
         let (clipped, uncertain) = if clips.page_uncertain {
             (false, true)
         } else {
             let state = obj
                 .as_ref()
                 .and_then(TextObjKey::from_text)
-                .and_then(|k| clips.text_clips.get(&k).copied())
-                .unwrap_or(ClipState::Uncertain);
+                .and_then(|k| clips.text_clips.get(&k));
             match state {
-                ClipState::None => (false, false),
-                ClipState::Rect(r) => (!r.contains(cx, cy), false),
-                ClipState::Empty => (true, false),
-                ClipState::Uncertain => (false, true),
+                Some(ClipState::None) => (false, false),
+                Some(ClipState::Shapes(shapes)) => {
+                    if !shapes.iter().all(|s| s.contains_point(cx, cy)) {
+                        (true, false)
+                    } else {
+                        let bx0 = (x0 + CLIP_TOL).min(cx);
+                        let bx1 = (x0 + advance - CLIP_TOL).max(cx);
+                        let by0 = (y0 + CLIP_TOL).min(cy);
+                        let by1 = (y1 - CLIP_TOL).max(cy);
+                        let all_in = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)]
+                            .into_iter()
+                            .all(|(px, py)| shapes.iter().all(|s| s.contains_point(px, py)));
+                        (false, !all_in)
+                    }
+                }
+                Some(ClipState::Empty) => (true, false),
+                Some(ClipState::Uncertain) | None => (false, true),
             }
         };
         out.push(PChar {
@@ -609,6 +623,15 @@ fn chars_to_words(chars: Vec<PChar>) -> Vec<PWord> {
 const MAX_FORM_DEPTH: usize = 8;
 const MAX_CLIP_SEGMENTS: usize = 10_000;
 const RECT_EPS: f64 = 1e-4;
+const CLIP_TOL: f64 = 0.5;
+const BEZIER_STEPS: usize = 8;
+const INK_RENDER_LONG_SIDE: i32 = 768;
+/// Per-pixel RGB contrast against the word's local background required to count as ink
+/// (~21/255 in any channel): rejects `/ca 0.02` (~0.02) and 0.02 pt clip bands (~0.018) while
+/// passing light gray `#999` (~0.40 peak) and thin 7 pt fonts.
+const INK_CONTRAST_DELTA: f64 = 0.08;
+/// Minimum fraction of pixels in a word's box that must show ink.
+const MIN_INK_SHARE: f64 = 0.02;
 
 /// 2D affine transform `(a, b, c, d, e, f)` in PDF's row-vector convention `[x y 1] * M`.
 #[derive(Clone, Copy)]
@@ -660,16 +683,71 @@ impl UserRect {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+enum ClipShape {
+    Rect(UserRect),
+    /// Single closed subpath containing cubic Bezier curves, flattened to a polygon. Tested under
+    /// both even-odd and nonzero winding rules so self-intersecting curves fail safe.
+    Polygon {
+        bbox: UserRect,
+        verts: Vec<(f64, f64)>,
+    },
+}
+
+impl ClipShape {
+    fn bbox(&self) -> UserRect {
+        match self {
+            Self::Rect(r) => *r,
+            Self::Polygon { bbox, .. } => *bbox,
+        }
+    }
+
+    fn contains_point(&self, x: f64, y: f64) -> bool {
+        match self {
+            Self::Rect(r) => r.contains(x, y),
+            Self::Polygon { bbox, verts } => {
+                if !bbox.contains(x, y) || verts.len() < 3 {
+                    return false;
+                }
+                let mut even_odd = false;
+                let mut winding: i32 = 0;
+                let m = verts.len();
+                for i in 0..m {
+                    let (x0, y0) = verts[i];
+                    let (x1, y1) = verts[(i + 1) % m];
+                    // Even-odd ray cast to +x.
+                    if (y0 > y) != (y1 > y) {
+                        let x_int = x0 + (y - y0) * (x1 - x0) / (y1 - y0);
+                        if x < x_int {
+                            even_odd = !even_odd;
+                        }
+                    }
+                    // Nonzero winding number (Sunday's algorithm).
+                    if y0 <= y {
+                        if y1 > y && (x1 - x0) * (y - y0) - (x - x0) * (y1 - y0) > 0.0 {
+                            winding += 1;
+                        }
+                    } else if y1 <= y && (x1 - x0) * (y - y0) - (x - x0) * (y1 - y0) < 0.0 {
+                        winding -= 1;
+                    }
+                }
+                even_odd && winding != 0
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum ClipState {
     /// No clip path (proven unclipped).
     None,
-    /// Proven intersection of closed, axis-aligned, positive-area rectangles in page user space.
-    Rect(UserRect),
-    /// Proven empty intersection of valid rectangles (hides every character).
+    /// Proven intersection of accepted clip shapes (axis-aligned rects and/or single-subpath
+    /// curved polygons) in unrotated PDF user space.
+    Shapes(Vec<ClipShape>),
+    /// Proven empty intersection of valid shapes (hides every character).
     Empty,
-    /// Visibility cannot be proven (non-rectangular path, multiple subpaths, curves, unreadable
-    /// clip, zero-area rectangle, or segment cap exceeded).
+    /// Visibility cannot be proven (non-rectangular straight polygon, multiple subpaths,
+    /// unreadable clip, zero-area shape, or segment cap exceeded).
     Uncertain,
 }
 
@@ -679,18 +757,35 @@ impl ClipState {
             (Self::Uncertain, _) | (_, Self::Uncertain) => Self::Uncertain,
             (Self::Empty, _) | (_, Self::Empty) => Self::Empty,
             (Self::None, x) | (x, Self::None) => x,
-            (Self::Rect(a), Self::Rect(b)) => {
-                let r = UserRect {
-                    x0: a.x0.max(b.x0),
-                    y0: a.y0.max(b.y0),
-                    x1: a.x1.min(b.x1),
-                    y1: a.y1.min(b.y1),
-                };
-                if r.x1 > r.x0 && r.y1 > r.y0 {
-                    Self::Rect(r)
-                } else {
-                    Self::Empty
+            (Self::Shapes(mut a), Self::Shapes(b)) => {
+                for s in b {
+                    match (&mut a[..], s) {
+                        ([ClipShape::Rect(ra)], ClipShape::Rect(rb)) => {
+                            let r = UserRect {
+                                x0: ra.x0.max(rb.x0),
+                                y0: ra.y0.max(rb.y0),
+                                x1: ra.x1.min(rb.x1),
+                                y1: ra.y1.min(rb.y1),
+                            };
+                            if r.x1 > r.x0 && r.y1 > r.y0 {
+                                *ra = r;
+                            } else {
+                                return Self::Empty;
+                            }
+                        }
+                        (_, shape) => {
+                            let sb = shape.bbox();
+                            if a.iter().any(|existing| {
+                                let eb = existing.bbox();
+                                eb.x0.max(sb.x0) >= eb.x1.min(sb.x1) || eb.y0.max(sb.y0) >= eb.y1.min(sb.y1)
+                            }) {
+                                return Self::Empty;
+                            }
+                            a.push(shape);
+                        }
+                    }
                 }
+                Self::Shapes(a)
             }
         }
     }
@@ -819,11 +914,125 @@ fn path_as_axis_aligned_rect(path: &PdfClipPathSegments<'_>, n: usize) -> Option
     })
 }
 
-/// Read an object's clip path once, enforcing the single-rectangle-per-path rule and the per-page
-/// segment budget (`MAX_CLIP_SEGMENTS`). PDFium returns a non-null `PdfClipPath` with `len() == 0`
-/// for unclipped objects (and for text-only clips, which `collect_page_clips` catches directly via
-/// render modes 4–7). Any unreadable path, non-rectangular shape, or over-budget clip fails closed
-/// to `ClipState::Uncertain`.
+/// Parse a single closed subpath that contains cubic Bezier curves (such as rounded corners from
+/// Chrome or ReportLab), flattening each curve into `BEZIER_STEPS` line segments. Rejects multiple
+/// subpaths, incomplete curve triples, `Unknown` segments, non-finite coordinates, or zero-area
+/// shapes.
+fn path_as_curved_polygon(path: &PdfClipPathSegments<'_>, n: usize) -> Option<ClipShape> {
+    if n < 4 {
+        return None;
+    }
+    let first = path.get(0).ok()?;
+    if first.segment_type() != PdfPathSegmentType::MoveTo || first.is_close() {
+        return None;
+    }
+    let (fx, fy) = first.point();
+    let start = (f64::from(fx.value), f64::from(fy.value));
+    if !start.0.is_finite() || !start.1.is_finite() {
+        return None;
+    }
+    let mut verts = Vec::with_capacity(n * 2);
+    verts.push(start);
+    let mut cur = start;
+    let mut has_curve = false;
+    let mut i = 1usize;
+    while i < n {
+        let seg = path.get(i as PdfPathSegmentIndex).ok()?;
+        match seg.segment_type() {
+            PdfPathSegmentType::LineTo => {
+                if i + 1 < n && seg.is_close() {
+                    return None;
+                }
+                let (px, py) = seg.point();
+                let p = (f64::from(px.value), f64::from(py.value));
+                if !p.0.is_finite() || !p.1.is_finite() {
+                    return None;
+                }
+                verts.push(p);
+                cur = p;
+                i += 1;
+            }
+            PdfPathSegmentType::BezierTo => {
+                if i + 2 >= n || seg.is_close() {
+                    return None;
+                }
+                let s2 = path.get((i + 1) as PdfPathSegmentIndex).ok()?;
+                let s3 = path.get((i + 2) as PdfPathSegmentIndex).ok()?;
+                if s2.segment_type() != PdfPathSegmentType::BezierTo
+                    || s3.segment_type() != PdfPathSegmentType::BezierTo
+                    || s2.is_close()
+                    || (i + 3 < n && s3.is_close())
+                {
+                    return None;
+                }
+                let (p1x, p1y) = seg.point();
+                let (p2x, p2y) = s2.point();
+                let (p3x, p3y) = s3.point();
+                let c1 = (f64::from(p1x.value), f64::from(p1y.value));
+                let c2 = (f64::from(p2x.value), f64::from(p2y.value));
+                let p3 = (f64::from(p3x.value), f64::from(p3y.value));
+                if !c1.0.is_finite()
+                    || !c1.1.is_finite()
+                    || !c2.0.is_finite()
+                    || !c2.1.is_finite()
+                    || !p3.0.is_finite()
+                    || !p3.1.is_finite()
+                {
+                    return None;
+                }
+                has_curve = true;
+                for step in 1..=BEZIER_STEPS {
+                    let t = step as f64 / BEZIER_STEPS as f64;
+                    let mt = 1.0 - t;
+                    let x =
+                        mt * mt * mt * cur.0 + 3.0 * mt * mt * t * c1.0 + 3.0 * mt * t * t * c2.0 + t * t * t * p3.0;
+                    let y =
+                        mt * mt * mt * cur.1 + 3.0 * mt * mt * t * c1.1 + 3.0 * mt * t * t * c2.1 + t * t * t * p3.1;
+                    verts.push((x, y));
+                }
+                cur = p3;
+                i += 3;
+            }
+            PdfPathSegmentType::MoveTo | PdfPathSegmentType::Unknown => return None,
+        }
+    }
+    if !has_curve || verts.len() < 3 {
+        return None;
+    }
+    if let Some(&last) = verts.last()
+        && (last.0 - start.0).abs() <= RECT_EPS
+        && (last.1 - start.1).abs() <= RECT_EPS
+    {
+        verts.pop();
+    }
+    if verts.len() < 3 {
+        return None;
+    }
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(x, y) in &verts {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    (max_x - min_x > RECT_EPS && max_y - min_y > RECT_EPS).then_some(ClipShape::Polygon {
+        bbox: UserRect {
+            x0: min_x,
+            y0: min_y,
+            x1: max_x,
+            y1: max_y,
+        },
+        verts,
+    })
+}
+
+/// Read an object's clip path once, enforcing either a single axis-aligned positive-area rectangle
+/// or a single closed curved subpath per path, plus the per-page segment budget
+/// (`MAX_CLIP_SEGMENTS`). PDFium returns a non-null `PdfClipPath` with `len() == 0` for unclipped
+/// objects (and for text-only clips, which `collect_page_clips` catches directly via render modes
+/// 4–7). Any unreadable path, multi-subpath shape, straight non-rectangle, or over-budget clip
+/// fails closed to `ClipState::Uncertain`.
 fn read_object_clip(obj: &PdfPageObject<'_>, seg_count: &mut usize, page_uncertain: &mut bool) -> ClipState {
     let Some(clip) = obj.get_clip_path() else {
         return ClipState::None;
@@ -843,11 +1052,13 @@ fn read_object_clip(obj: &PdfPageObject<'_>, seg_count: &mut usize, page_uncerta
             *page_uncertain = true;
             return ClipState::Uncertain;
         }
-        let rect = match path_as_axis_aligned_rect(&path, n) {
-            Some(r) => ClipState::Rect(r),
-            None => return ClipState::Uncertain,
+        let shape = path_as_axis_aligned_rect(&path, n)
+            .map(ClipShape::Rect)
+            .or_else(|| path_as_curved_polygon(&path, n));
+        let Some(shape) = shape else {
+            return ClipState::Uncertain;
         };
-        out = out.intersect(rect);
+        out = out.intersect(ClipState::Shapes(vec![shape]));
     }
     out
 }
@@ -862,7 +1073,7 @@ fn page_clip_map(page: &PdfPage<'_>) -> PageClipMap {
     };
     let mut seg_count = 0usize;
     for obj in page.objects().iter() {
-        collect_page_clips(&obj, ClipState::None, &mut seg_count, &mut map, 0);
+        collect_page_clips(&obj, &ClipState::None, &mut seg_count, &mut map, 0);
         if map.page_uncertain {
             break;
         }
@@ -872,7 +1083,7 @@ fn page_clip_map(page: &PdfPage<'_>) -> PageClipMap {
 
 fn collect_page_clips(
     obj: &PdfPageObject<'_>,
-    ancestor_clip: ClipState,
+    ancestor_clip: &ClipState,
     seg_count: &mut usize,
     map: &mut PageClipMap,
     depth: usize,
@@ -896,7 +1107,7 @@ fn collect_page_clips(
         if map.page_uncertain {
             return;
         }
-        let effective = ancestor_clip.intersect(own);
+        let effective = ancestor_clip.clone().intersect(own);
         let Some(key) = TextObjKey::from_text(t) else {
             map.page_uncertain = true;
             return;
@@ -922,10 +1133,10 @@ fn collect_page_clips(
         if map.page_uncertain {
             return;
         }
-        let child_clip = ancestor_clip.intersect(form_clip);
+        let child_clip = ancestor_clip.clone().intersect(form_clip);
         for idx in 0..form.len() {
             match form.get(idx) {
-                Ok(child) => collect_page_clips(&child, child_clip, seg_count, map, depth + 1),
+                Ok(child) => collect_page_clips(&child, &child_clip, seg_count, map, depth + 1),
                 Err(_) => {
                     map.page_uncertain = true;
                     return;
@@ -1157,6 +1368,116 @@ fn raster_evidence(
     RasterEvidence::LightBackground { ink: ink >= 2 }
 }
 
+/// Map a word's unrotated PDF user-space box into rendered bitmap pixel bounds `(left, top, right,
+/// bottom)`, accounting for the page's CropBox/MediaBox and `/Rotate`.
+fn word_pixel_box(
+    word: &PWord,
+    height: f64,
+    clip: Option<UserRect>,
+    rotation: PdfPageRenderRotation,
+    bmp_w: usize,
+    bmp_h: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let c = clip?;
+    if bmp_w == 0 || bmp_h == 0 || c.x1 <= c.x0 || c.y1 <= c.y0 {
+        return None;
+    }
+    let cw = c.x1 - c.x0;
+    let ch = c.y1 - c.y0;
+    let ux0 = word.x0;
+    let ux1 = word.x1;
+    let uy0 = height - word.bottom;
+    let uy1 = height - word.top;
+    let nx0 = (ux0 - c.x0) / cw;
+    let nx1 = (ux1 - c.x0) / cw;
+    let ny0 = (c.y1 - uy1) / ch;
+    let ny1 = (c.y1 - uy0) / ch;
+    let rot_pt = |nx: f64, ny: f64| match rotation {
+        PdfPageRenderRotation::None => (nx, ny),
+        PdfPageRenderRotation::Degrees90 => (1.0 - ny, nx),
+        PdfPageRenderRotation::Degrees180 => (1.0 - nx, 1.0 - ny),
+        PdfPageRenderRotation::Degrees270 => (ny, 1.0 - nx),
+    };
+    let (mut rx_min, mut rx_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut ry_min, mut ry_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (nx, ny) in [(nx0, ny0), (nx1, ny0), (nx0, ny1), (nx1, ny1)] {
+        let (rx, ry) = rot_pt(nx, ny);
+        rx_min = rx_min.min(rx);
+        rx_max = rx_max.max(rx);
+        ry_min = ry_min.min(ry);
+        ry_max = ry_max.max(ry);
+    }
+    if rx_max <= 0.0 || rx_min >= 1.0 || ry_max <= 0.0 || ry_min >= 1.0 {
+        return None;
+    }
+    let left = ((rx_min.clamp(0.0, 1.0) * bmp_w as f64).floor() as usize).min(bmp_w - 1);
+    let right = ((rx_max.clamp(0.0, 1.0) * bmp_w as f64).ceil() as usize)
+        .saturating_sub(1)
+        .clamp(left, bmp_w - 1);
+    let top = ((ry_min.clamp(0.0, 1.0) * bmp_h as f64).floor() as usize).min(bmp_h - 1);
+    let bottom = ((ry_max.clamp(0.0, 1.0) * bmp_h as f64).ceil() as usize)
+        .saturating_sub(1)
+        .clamp(top, bmp_h - 1);
+    Some((left, top, right, bottom))
+}
+
+/// Verify that a rendered word box contains real ink contrasting with its local background.
+/// Local background is the per-channel median of the 1–2 px perimeter ring around the box so
+/// coloured cells and nearby 1 px table borders are handled cleanly.
+fn word_has_ink(pixels: &[[u8; 4]], bmp_w: usize, bmp_h: usize, box_px: (usize, usize, usize, usize)) -> bool {
+    let (left, top, right, bottom) = box_px;
+    if left > right || top > bottom || right >= bmp_w || bottom >= bmp_h {
+        return false;
+    }
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let pad_l = left.saturating_sub(2);
+    let pad_r = (right + 2).min(bmp_w - 1);
+    let pad_t = top.saturating_sub(2);
+    let pad_b = (bottom + 2).min(bmp_h - 1);
+    for row in pad_t..=pad_b {
+        for col in pad_l..=pad_r {
+            if row >= top && row <= bottom && col >= left && col <= right {
+                continue;
+            }
+            let p = pixels[row * bmp_w + col];
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+        }
+    }
+    if rs.is_empty() {
+        for row in top..=bottom {
+            for col in left..=right {
+                let p = pixels[row * bmp_w + col];
+                rs.push(p[0]);
+                gs.push(p[1]);
+                bs.push(p[2]);
+            }
+        }
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    let bg = [rs[mid], gs[mid], bs[mid]];
+
+    let mut ink = 0usize;
+    for row in top..=bottom {
+        for col in left..=right {
+            let p = pixels[row * bmp_w + col];
+            let diff = p[0].abs_diff(bg[0]).max(p[1].abs_diff(bg[1])).max(p[2].abs_diff(bg[2])) as f64 / 255.0;
+            if diff >= INK_CONTRAST_DELTA {
+                ink += 1;
+            }
+        }
+    }
+    let area = (right - left + 1) * (bottom - top + 1);
+    let min_px = if area >= 9 { 2 } else { 1 };
+    ink >= min_px && (ink as f64 / area as f64) >= MIN_INK_SHARE
+}
+
 pub(crate) const UNCERTAIN_VISIBILITY: &str = "uncertain_text_visibility";
 
 const INFO_KEYS: [(PdfDocumentMetadataTagType, &str); 8] = [
@@ -1184,7 +1505,13 @@ pub(crate) fn read_pdf_page(data: &[u8], page_no: i32) -> Result<Option<PageMode
 
 fn read_pdf_pages(data: &[u8], requested: Option<i32>) -> Result<PdfModel> {
     read_pdf_pages_with(data, requested, |page| {
-        let config = PdfRenderConfig::new().set_target_width(768).set_target_height(768);
+        let w = page.width().value as f64;
+        let h = page.height().value as f64;
+        let long = w.max(h).max(1.0);
+        let scale = f64::from(INK_RENDER_LONG_SIDE) / long;
+        let tw = (w * scale).round().max(1.0) as i32;
+        let th = (h * scale).round().max(1.0) as i32;
+        let config = PdfRenderConfig::new().set_target_width(tw).set_target_height(th);
         page.render_with_config(&config).ok().map(|bitmap| {
             (
                 bitmap.as_rgba_bytes(),
@@ -1225,7 +1552,7 @@ fn read_pdf_pages_with(
         let suspicious_background = rects
             .iter()
             .any(|r| r.luma < 0.2 && (r.x1 - r.x0) * (r.bottom - r.top) > 0.75 * width * height);
-        let rendered = if suspicious_background && requested.is_none() {
+        let mut rendered = if suspicious_background && requested.is_none() {
             render(&page)
         } else {
             None
@@ -1300,6 +1627,37 @@ fn read_pdf_pages_with(
         };
         let has_ocr_layer = in_image_words > 0;
         let ok = ok && !has_ocr_layer && !clip_uncertain;
+        // Primary visibility proof: render every page that still has a usable text layer once at
+        // ~768 px on the long side and require real ink inside every alphanumeric word's box.
+        // Covers fill/stroke opacity, soft masks, blend modes, optional content, empty/white
+        // patterns, empty Type 3 glyphs, white-on-white, and opaque occlusion.
+        let mut ink_uncertain = false;
+        if ok && requested.is_none() {
+            if rendered.is_none() {
+                rendered = render(&page);
+            }
+            if let Some((rgba, w_px, h_px)) = rendered.as_ref() {
+                let pixels = rgba.as_chunks::<4>().0;
+                let rot = page.rotation().unwrap_or(PdfPageRenderRotation::None);
+                for w in &mut words {
+                    if w.hidden.is_some() || !w.text.chars().any(char::is_alphanumeric) {
+                        continue;
+                    }
+                    let has_ink = word_pixel_box(w, height, clip, rot, *w_px, *h_px)
+                        .is_some_and(|b| word_has_ink(pixels, *w_px, *h_px, b));
+                    if !has_ink {
+                        w.hidden = Some(UNCERTAIN_VISIBILITY.into());
+                        ink_uncertain = true;
+                    }
+                }
+            } else {
+                ink_uncertain = true;
+            }
+        }
+        if ink_uncertain {
+            uncertain_visibility = true;
+        }
+        let ok = ok && !ink_uncertain;
         let mut flags = Map::new();
         flags.insert("usable".into(), stats);
         if uncertain_visibility {
