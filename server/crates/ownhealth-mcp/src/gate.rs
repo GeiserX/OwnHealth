@@ -638,8 +638,8 @@ pub enum PageRefusal {
 /// page that still holds unextracted content can hold anything, so it needs every category, the
 /// agents genome switch, and a profile that is not a minor: a page an open pending_document item
 /// lists, and any page with no extracted fact at all (queued for OCR, its pending item dismissed,
-/// a document no importer read, or every row rejected). The document-wide sensitivity label is
-/// checked by the caller.
+/// a document no importer read, every row rejected, or only agent rows the page did not ground).
+/// The document-wide sensitivity label is checked by the caller.
 pub async fn page_refusal(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -671,7 +671,8 @@ pub async fn page_refusal(
         }));
     }
     let sources: Vec<(String, bool)> = sqlx::query_as(
-        "select id, (import_ref like 'archive:%' and import_ref not like 'archive:review:%') is true
+        "select id, ((import_ref like 'archive:%' and import_ref not like 'archive:review:%')
+                     or (kind = 'agent_proposal' and bbox is null)) is true
          from src where document_id = $1 and page_no = $2",
     )
     .bind(document_id)
@@ -688,6 +689,7 @@ pub async fn page_refusal(
     .fetch_all(&mut *conn)
     .await?;
     // Sidecar links are evidence for their selected facts. They do not index the rest of the page.
+    // Neither does an accepted agent row the page did not ground: its page is only the agent's claim.
     let unextracted = sources.iter().all(|(_, sidecar)| *sidecar) && queued.is_empty();
     if unextracted || page_pending(&mut *conn, document_id, page_no).await? {
         let missing: Vec<String> = PAGE_ALL_SCOPES
