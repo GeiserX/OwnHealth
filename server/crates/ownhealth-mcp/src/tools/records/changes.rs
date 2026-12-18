@@ -822,7 +822,10 @@ async fn observation_input(
         specimen: old.and_then(|row| row.specimen.as_deref()),
         provider: provider.as_deref(),
         loinc: loinc_code,
-        method: old.and_then(|row| row.method.as_deref()),
+        // a method the old unit's note implied goes with the note
+        method: old.and_then(|row| {
+            ownhealth_normalize::units::source_method(row.method.as_deref(), row.printed_unit.as_deref())
+        }),
         document_id: old.and_then(|row| row.document_id),
     };
     let corrected_value = parsed.filter(|_| value_changed || requested_code.is_some_and(ordinal_code));

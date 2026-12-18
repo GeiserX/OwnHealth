@@ -244,7 +244,11 @@ fn reads_as_proposed(cell_words: &[&Word], hit: &[f64; 4], value: &str, unit: Op
     }
     let unit = unit.map(str::trim).filter(|u| !u.is_empty())?;
     match units_shown(&printed.after) {
-        Some(shown) => (!shown.is_empty() && !shown.iter().any(|s| same_unit(s, unit))).then_some("unit"),
+        // no unit printed: a plain proposal stands, but a method note (`mg/dL (calc)`) needs the page
+        Some(shown) if shown.is_empty() => ownhealth_normalize::units::method_note(unit)
+            .is_some()
+            .then_some("unit"),
+        Some(shown) => (!shown.iter().any(|s| same_unit(s, unit))).then_some("unit"),
         // the page cannot settle the unit: a person compares
         None => Some("unit"),
     }
@@ -467,6 +471,15 @@ mod tests {
             assert!(grounds(&noted, "mg/dL"));
             assert!(!grounds(&noted, "mmol/L (calc)"));
         }
+    }
+
+    /// A page that prints no unit for the value cannot show a method note: a plain proposal keeps the
+    /// missing-unit fallback, a proposed `mg/dL (calc)` does not ground.
+    #[test]
+    fn a_page_with_no_unit_never_grounds_a_method_note() {
+        let page = [w("LDL", 56.0, 150.0, 80.0), w("100", 300.0, 150.0, 315.0)];
+        assert!(ground_row(&page, "LDL", "100", Some("mg/dL"), None).is_some());
+        assert!(ground_row(&page, "LDL", "100", Some("mg/dL (calc)"), None).is_none());
     }
 
     #[test]

@@ -729,11 +729,10 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .or(r.printed_unit.as_deref());
         // A method the unit note implied (`mg/dL (calc)`) is not the source's: passed back as one it
         // would beat an alias saved since. The note is read again, last, as on import.
-        let method = r
-            .method
-            .as_deref()
-            .filter(|m| matches!(*m, "direct" | "calculated"))
-            .filter(|m| printed_unit.and_then(crate::units::method_note) != Some(*m));
+        let method = crate::units::source_method(
+            r.method.as_deref().filter(|m| matches!(*m, "direct" | "calculated")),
+            printed_unit,
+        );
         let (derived, _res, _) = derive(
             Some(&mut *conn),
             &DeriveIn {

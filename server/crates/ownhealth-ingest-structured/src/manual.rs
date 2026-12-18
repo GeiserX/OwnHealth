@@ -370,7 +370,10 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
             printed_flag: None,
             lang: &lang,
             specimen: input.previous.and_then(|row| row.specimen.as_deref()),
-            method: input.previous.and_then(|row| row.method.as_deref()),
+            // a method the old unit's note implied goes with the note
+            method: input
+                .previous
+                .and_then(|row| normalize::units::source_method(row.method.as_deref(), row.printed_unit.as_deref())),
             provider: provider.as_deref(),
             loinc: input.loinc.filter(|l| !l.is_empty()),
             household_id,
