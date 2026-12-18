@@ -330,7 +330,7 @@ pub async fn resource_versions(
         )
     } else if table == "observation" {
         // an observation exports a resource built from the row; the one its source sent is kept as
-        // `source_fhir` (rows stored before migration 1781 export what arrived)
+        // `source_fhir` (rows stored before migration 1804 export what arrived)
         "cross join lateral (select f.id, f.src_id, coalesce(f.source_fhir, f.fhir) as fhir) upstream".to_string()
     } else {
         "cross join lateral (select f.id, f.src_id, f.fhir) upstream".to_string()

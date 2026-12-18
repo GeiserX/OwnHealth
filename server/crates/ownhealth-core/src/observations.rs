@@ -187,6 +187,11 @@ pub struct RefBasis {
     /// trend, rules, or rederive while leaving `source_fhir` untouched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unit_cleared: bool,
+    /// When true, `unit` was received with a UCUM code or resolved to UCUM during normalization,
+    /// so FHIR export emits `system: UCUM` and `code: unit`. When false, `unit` is a display-only
+    /// label and FHIR export emits `unit` without `system` or `code`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unit_is_ucum: bool,
 }
 
 fn laboratory() -> String {
@@ -348,7 +353,7 @@ pub struct Observation {
     #[serde(serialize_with = "row::decimal")]
     pub ref_high: Option<Decimal>,
     pub ref_applies: Option<Value>,
-    /// What the reference range is read with; none on rows stored before migration 1780.
+    /// What the reference range is read with; none on rows stored before migration 1803.
     #[serde(skip_serializing)]
     #[sqlx(default)]
     pub ref_basis: Option<sqlx::types::Json<RefBasis>>,
@@ -385,7 +390,7 @@ pub struct Observation {
     /// row's judgment decides built from the row (`fhir::stored_observation`).
     pub fhir: Value,
     /// The resource exactly as its source sent it, for a row from a structured source written
-    /// since migration 1781; none for a row built from its
+    /// since migration 1804; none for a row built from its
     /// columns. Read it through [`Observation::source_resource`].
     #[serde(skip_serializing)]
     #[sqlx(default)]
@@ -435,13 +440,13 @@ impl Observation {
         EffectivePrecision::parse(&self.effective_precision).unwrap_or(EffectivePrecision::Unspecified)
     }
 
-    /// The stored [`RefBasis`], or none for a row stored before migration 1780.
+    /// The stored [`RefBasis`], or none for a row stored before migration 1803.
     pub fn basis(&self) -> Option<&RefBasis> {
         self.ref_basis.as_ref().map(|b| &b.0)
     }
 
     /// The resource as its source sent it: `source_fhir`, else (a row stored before migration
-    /// 1781, whose `fhir` was stored as received) `fhir`. The source's UCUM code, language and
+    /// 1804, whose `fhir` was stored as received) `fhir`. The source's UCUM code, language and
     /// version identity are read from this, never from the exported resource.
     pub fn source_resource(&self) -> &Value {
         self.source_fhir.as_ref().unwrap_or(&self.fhir)
@@ -618,7 +623,7 @@ pub struct KeptBound {
     pub high: bool,
     pub value: Decimal,
     /// The unit of the basis it was read in (`Some(None)` for unitless bounds); none when the row
-    /// carries no basis (an item queued before migration 1780), so the judge reads it from the
+    /// carries no basis (an item queued before migration 1803), so the judge reads it from the
     /// range its source sent.
     pub unit: Option<Option<String>>,
 }

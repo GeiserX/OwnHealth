@@ -5416,7 +5416,7 @@ enum Via {
     QueueRefused(Value),
     /// these edits are refused (400) on the amended report, then it is accepted as it came
     AmendedRefused(Value),
-    /// committed, then stored as before migration 1780: its basis is cleared
+    /// committed, then stored as before migration 1803: its basis is cleared
     Legacy,
 }
 
@@ -6921,7 +6921,7 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             ],
         },
         FixpointCase {
-            // stored before migration 1780 (no basis), sent with a display unit that is not its UCUM
+            // stored before migration 1803 (no basis), sent with a display unit that is not its UCUM
             // code: rederive reads its unit as every writer does and keeps its flag
             label: "fhir_legacy_display_unit_with_ucum_code",
             sex: "female",
@@ -7492,8 +7492,8 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
         }
     }
     if matches!(tc.via, Via::Legacy) {
-        // the row as a writer before migration 1780 stored it: no basis, and the resource it was
-        // sent with stored as its `fhir` (from 1781 that copy is `source_fhir`). Rows are immutable,
+        // the row as a writer before migration 1803 stored it: no basis, and the resource it was
+        // sent with stored as its `fhir` (from 1804 that copy is `source_fhir`). Rows are immutable,
         // so the test bypasses the trigger to plant it.
         let mut tx = a.rt.pool.begin().await?;
         sqlx::query("set local session_replication_role = replica")
@@ -7699,7 +7699,7 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
             if row.basis().is_none() && !matches!(tc.via, Via::Legacy) {
                 failures.push(format!("{what} seed: no stored basis"));
             }
-            // a row stored before migration 1781 keeps the resource it was stored with until a
+            // a row stored before migration 1804 keeps the resource it was stored with until a
             // writer stores it again
             if !matches!(tc.via, Via::Legacy) {
                 failures.extend(
@@ -10689,6 +10689,7 @@ async fn archive_reexpression_of_pdf_ca_125_to_ku_per_l_keeps_converted_bounds()
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
+            unit_is_ucum: true,
         },
         "alias_group": "ca125",
         "derivation_version": "r9",
@@ -11243,6 +11244,7 @@ async fn archive_reexpression_range_text_correction_keeps_reexpressed_display_an
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
+            unit_is_ucum: true,
         },
         "alias_group": "glucose",
         "loinc": "2345-7",

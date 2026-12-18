@@ -361,6 +361,29 @@ fn safe_resource_type(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+fn panel_members_for_status(active_components: &[(String, Option<String>)], root_status: Option<&str>) -> Vec<Value> {
+    let matching: Vec<Value> = active_components
+        .iter()
+        .filter(|(_, s)| match root_status {
+            Some("current") => s.as_deref().is_none_or(|st| st == "current"),
+            Some(rs) => s.as_deref() == Some(rs),
+            None => true,
+        })
+        .map(|(r, _)| json!({"reference": r}))
+        .collect();
+    if !matching.is_empty() || matches!(root_status, None | Some("current")) {
+        matching
+    } else {
+        // When rederive supersedes only the panel root while its components remain current,
+        // keep the historical root linked to the panel's non-retracted components.
+        active_components
+            .iter()
+            .filter(|(_, s)| s.as_deref().is_none_or(|st| st == "current"))
+            .map(|(r, _)| json!({"reference": r}))
+            .collect()
+    }
+}
+
 fn merge_has_member(obj: &mut Map<String, Value>, members: Vec<Value>) {
     if members.is_empty() {
         return;
@@ -780,7 +803,7 @@ pub async fn export_profile_for<W: Write + Seek>(
             orig_id: Option<String>,
             min_src_id: String,
             shell: Map<String, Value>,
-            root: Option<SplitPanelRoot>,
+            roots: Vec<SplitPanelRoot>,
             component_refs: Vec<(String, Option<String>)>,
         }
         let mut split_panels: BTreeMap<(String, Option<Uuid>), SplitPanel> = BTreeMap::new();
@@ -839,7 +862,7 @@ pub async fn export_profile_for<W: Write + Seek>(
                             orig_id: orig_id.clone(),
                             min_src_id: src_key.clone(),
                             shell,
-                            root: None,
+                            roots: Vec::new(),
                             component_refs: Vec::new(),
                         }
                     });
@@ -926,32 +949,12 @@ pub async fn export_profile_for<W: Write + Seek>(
             if let Some(root_key) = split_panel_root_key
                 && let Some(panel) = split_panels.get_mut(&root_key)
             {
-                let incoming_current = status.as_deref() == Some("current");
-                let existing_current = panel
-                    .root
-                    .as_ref()
-                    .is_some_and(|r| r.status.as_deref() == Some("current"));
-                if existing_current && !incoming_current {
-                    if w.line("fhir/Observation.ndjson", &Value::Object(res))? {
-                        if let Some((s, reference)) = cite_ref {
-                            by_fact.insert((table.clone(), id.clone()), reference.clone());
-                            cites.entry(s).or_default().push(reference);
-                        }
-                        bump(&mut counts, "Observation", 1);
-                    }
-                } else if let Some(prev) = panel.root.replace(SplitPanelRoot {
+                panel.roots.push(SplitPanelRoot {
                     res,
                     status,
                     cite_ref,
                     id: id.clone(),
-                }) && w.line("fhir/Observation.ndjson", &Value::Object(prev.res))?
-                {
-                    if let Some((s, reference)) = prev.cite_ref {
-                        by_fact.insert((table.clone(), prev.id), reference.clone());
-                        cites.entry(s).or_default().push(reference);
-                    }
-                    bump(&mut counts, "Observation", 1);
-                }
+                });
             } else if w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))? {
                 if let Some(comp_key) = split_panel_component_key
                     && let Some(panel) = split_panels.get_mut(&comp_key)
@@ -978,23 +981,17 @@ pub async fn export_profile_for<W: Write + Seek>(
                 .into_iter()
                 .filter(|(_, s)| s.as_deref() != Some("retracted"))
                 .collect();
-            if let Some(mut root) = panel.root {
-                let members: Vec<Value> = active_components
-                    .into_iter()
-                    .filter(|(_, s)| match root.status.as_deref() {
-                        Some("current") => s.as_deref().is_none_or(|st| st == "current"),
-                        Some(rs) => s.as_deref() == Some(rs),
-                        None => true,
-                    })
-                    .map(|(r, _)| json!({"reference": r}))
-                    .collect();
-                merge_has_member(&mut root.res, members);
-                if w.line("fhir/Observation.ndjson", &Value::Object(root.res))? {
-                    if let Some((s, reference)) = root.cite_ref {
-                        by_fact.insert((table.clone(), root.id), reference.clone());
-                        cites.entry(s).or_default().push(reference);
+            if !panel.roots.is_empty() {
+                for mut root in panel.roots {
+                    let members = panel_members_for_status(&active_components, root.status.as_deref());
+                    merge_has_member(&mut root.res, members);
+                    if w.line("fhir/Observation.ndjson", &Value::Object(root.res))? {
+                        if let Some((s, reference)) = root.cite_ref {
+                            by_fact.insert((table.clone(), root.id), reference.clone());
+                            cites.entry(s).or_default().push(reference);
+                        }
+                        bump(&mut counts, "Observation", 1);
                     }
-                    bump(&mut counts, "Observation", 1);
                 }
             } else {
                 let has_current = active_components.iter().any(|(_, s)| s.as_deref() == Some("current"));
@@ -1661,5 +1658,30 @@ mod tests {
             .filter_map(|m| m["reference"].as_str())
             .collect();
         assert_eq!(refs, vec!["Observation/a", "Observation/b", "Observation/c"]);
+    }
+
+    #[test]
+    fn panel_members_for_status_links_both_current_and_historical_roots() {
+        // When both root and component have superseded + current versions, each root gets its own version.
+        let both_versioned = vec![
+            ("Observation/c-old".to_string(), Some("superseded".to_string())),
+            ("Observation/c-new".to_string(), Some("current".to_string())),
+        ];
+        assert_eq!(
+            panel_members_for_status(&both_versioned, Some("superseded")),
+            vec![json!({"reference": "Observation/c-old"})]
+        );
+        assert_eq!(
+            panel_members_for_status(&both_versioned, Some("current")),
+            vec![json!({"reference": "Observation/c-new"})]
+        );
+
+        // When rederive supersedes only the root while the component remains current, the historical
+        // root still links to the panel's current component.
+        let root_only_superseded = vec![("Observation/c-cur".to_string(), Some("current".to_string()))];
+        assert_eq!(
+            panel_members_for_status(&root_only_superseded, Some("superseded")),
+            vec![json!({"reference": "Observation/c-cur"})]
+        );
     }
 }

@@ -3693,7 +3693,7 @@ async fn bounds(
     Ok((flag, low, high, basis.unwrap_or(Value::Null)))
 }
 
-/// A row stored before migration 1781 has no `source_fhir`, and an edit accepted then rewrote its
+/// A row stored before migration 1804 has no `source_fhir`, and an edit accepted then rewrote its
 /// `fhir`: rederive stores as sent the resource its accepted review item holds, never the edited
 /// one, and none when no evidence holds it.
 #[tokio::test]

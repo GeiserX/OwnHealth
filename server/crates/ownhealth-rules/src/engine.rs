@@ -427,7 +427,7 @@ async fn load_points(
     if categories.is_some() {
         where_.push(format!("o.category = any(${next_param})"));
     }
-    // a dump restored from before migration 1780 (the basis) or 1781 (the resource as sent) is read
+    // a dump restored from before migration 1803 (the basis) or 1804 (the resource as sent) is read
     // as no basis and as the resource stored; the columns are named only where they exist, since
     // reading them through the whole row costs more than the status's budget allows
     let (has_basis, has_sent): (bool, bool) = sqlx::query_as(

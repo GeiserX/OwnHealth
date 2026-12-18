@@ -457,7 +457,7 @@ pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<
 }
 
 /// True when a row's stored bounds can judge its value: in order, and on the scale of the value's
-/// unit by the scale rule of [`resolve_stored_range`] (a row stored before migration 1780 has no
+/// unit by the scale rule of [`resolve_stored_range`] (a row stored before migration 1803 has no
 /// basis and is read as before). The value's unit is read as every writer reads it
 /// ([`units::unit_of`] of the code [`value_ucum`] reads, and its display unit).
 /// Received bounds of another scale stay stored, but the trend view and the rules engine neither
@@ -1257,6 +1257,7 @@ mod tests {
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
+            unit_is_ucum: unit.is_some(),
         };
         let (low, high) = (Some(Decimal::from(70)), Some(Decimal::from(100)));
         let mg = basis(Some("mg/dL"));

@@ -414,10 +414,15 @@ async fn normalize_with_previous(
         checks.push(c.clone());
     }
     let range: Option<RefRange> = resolved.range().cloned();
-    let non_blank = |s: Option<&str>| s.map(str::trim).filter(|c| !c.is_empty());
-    let explicit_unit = non_blank(received.and_then(|rc| rc.value_ucum.as_deref()))
-        .or_else(|| non_blank(unit_ucum))
-        .or_else(|| non_blank(prev_source_ucum.as_deref()));
+    let explicit_unit = [
+        received.and_then(|rc| rc.value_ucum.as_deref()),
+        unit_ucum,
+        prev_source_ucum.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|c| !c.is_empty());
     let (derived, _res, dchecks) = derive_measurement(
         Some(&mut *conn),
         &DeriveIn {
@@ -914,7 +919,7 @@ impl ResolvedRange {
 
 /// True when the row's printed range originated from a hand-entry / agent form rather than a
 /// report or structured import. Keyed on provenance (`document_id` and original `source_kind`),
-/// never on the latest correction's author. Only rows stored before migration 1780 are read this
+/// never on the latest correction's author. Only rows stored before migration 1803 are read this
 /// way; every row since stores its [`RefBasis`].
 fn is_manual_range_source(row: &Observation) -> bool {
     row.document_id.is_none() && matches!(row.source_kind.as_str(), "self_reported" | "agent_written")
@@ -1000,6 +1005,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         UnitInput::Ucum(code) => crate::units::read_unit(Some(code), crate::units::UnitOrigin::UcumCode),
         UnitInput::Display(raw) => crate::units::read_unit(Some(raw), crate::units::UnitOrigin::Display),
     });
+    let unit_is_ucum = unit.and_then(UnitInput::as_ucum).is_some();
     RefBasis {
         source,
         unit: canonical,
@@ -1009,6 +1015,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         carried_ucum: None,
         reexpressed: false,
         unit_cleared: false,
+        unit_is_ucum,
     }
 }
 
@@ -1032,7 +1039,7 @@ pub fn carried_ucum_for(source_ucum: Option<&str>, display: Option<&str>) -> Opt
     }
 }
 
-/// The basis of a row stored before migration 1780, as its writers read it: received bounds when
+/// The basis of a row stored before migration 1803, as its writers read it: received bounds when
 /// it or a row it corrects came from a structured import, typed when its range was typed on a
 /// form, else printed; the range printed for the row's unit, read as every writer reads a stored
 /// value's unit (`units::unit_of` of the code its source sent, `source`, and its display unit); the
@@ -2005,6 +2012,144 @@ fn validate_typed_bounds(
     Ok(())
 }
 
+fn validate_kept_bound(
+    obs: &ObservationIn,
+    edited: &Edited,
+    part: Option<ValuePart>,
+    value_unit: Option<&str>,
+    orig_fhir_unit: Option<&str>,
+) -> Result<()> {
+    let Some(kept) = &edited.kept_bound else {
+        return Ok(());
+    };
+    let sent = part.and(obs.fhir.as_ref().map(Received::sent));
+    let part = part.unwrap_or_default();
+    let known_unitless = crate::resolve::effective_unit(&obs.alias_group, None, None).is_some();
+    let unit = match (&kept.unit, sent) {
+        (Some(unit), _) => KeptUnit::Known(unit.clone()),
+        // a row queued before its basis was stored: the unit its source sent the bound with
+        (None, Some(resource)) => {
+            let ranges = sent_ranges(resource, part, obs.loinc.as_deref())?;
+            kept_sent_unit(&ranges, kept, orig_fhir_unit, known_unitless)
+        }
+        // printed or typed bounds of a row with no basis were read in the pre-edit value's unit
+        (None, None) => {
+            if edited.unit {
+                match UnitInput::from_pair(
+                    edited.previous_unit_ucum.as_deref(),
+                    edited.previous_display.as_deref(),
+                )
+                .and_then(UnitInput::resolve)
+                {
+                    Some(prev) => KeptUnit::Known(Some(prev)),
+                    None if known_unitless => KeptUnit::Known(None),
+                    None => KeptUnit::Unknown,
+                }
+            } else {
+                KeptUnit::Known(value_unit.map(str::to_string))
+            }
+        }
+    };
+    match unit {
+        KeptUnit::Known(unit) if crate::units::same_scale(unit.as_deref(), value_unit) => Ok(()),
+        KeptUnit::Known(unit) => Err(Error::Invalid(format!(
+            "The kept reference bound is in {}, not in the value's unit: type both bounds, or clear the other one.",
+            unit.as_deref().unwrap_or("no unit")
+        ))),
+        KeptUnit::Unknown => Err(Error::Invalid(
+            "The unit of the kept reference bound cannot be told: type both bounds, or clear the other one.".into(),
+        )),
+    }
+}
+
+fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edited) -> Result<ObservationIn> {
+    let received = part.is_some();
+    let mut orig_src = ValueSource::committing(&obs, part);
+    orig_src.carried_ucum = None;
+    orig_src.unit_cleared = false;
+    let orig_fhir_unit = value_ucum(orig_src, ReviewedUnit::Stored).filter(|c| crate::units::is_strict_ucum(c));
+    let explicit_code = if edited.unit {
+        edited.ucum.clone()
+    } else {
+        value_ucum(ValueSource::committing(&obs, part), ReviewedUnit::Edit(edited))
+            .filter(|c| crate::units::is_strict_ucum(c))
+    };
+    let non_lab_unit = crate::units::unit_of(explicit_code.as_deref(), obs.printed_unit.as_deref());
+    let orig_fhir_display = original_fhir_value_unit(&obs, part);
+    validate_kept_bound(&obs, edited, part, non_lab_unit.as_deref(), orig_fhir_display.as_deref())?;
+    if edited.bounds {
+        validate_typed_bounds(
+            obs.printed_ref_range.as_deref(),
+            obs.ref_low,
+            obs.ref_high,
+            non_lab_unit.as_deref(),
+        )?;
+    }
+    if edited.unit || edited.bounds {
+        let mut basis = if edited.bounds {
+            let mut b = read_basis(
+                BoundsSource::Typed,
+                UnitInput::from_stored(non_lab_unit.as_deref()),
+                "en",
+            );
+            if let Some(prev) = obs.ref_basis.as_ref() {
+                b.keep_identity = prev.keep_identity;
+                b.carried_ucum.clone_from(&prev.carried_ucum);
+                b.reexpressed = prev.reexpressed;
+                b.unit_cleared = prev.unit_cleared;
+            }
+            b
+        } else {
+            obs.ref_basis.clone().unwrap_or_else(|| {
+                read_basis(
+                    if received {
+                        BoundsSource::Received
+                    } else {
+                        BoundsSource::Printed
+                    },
+                    UnitInput::from_stored(orig_fhir_unit.as_deref().or(non_lab_unit.as_deref())),
+                    "en",
+                )
+            })
+        };
+        if edited.unit {
+            basis.carried_ucum =
+                carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref()).or_else(|| {
+                    received
+                        .then(|| non_lab_unit.clone())
+                        .flatten()
+                        .filter(|u| Some(u.as_str()) != orig_fhir_unit.as_deref())
+                });
+            basis.unit_cleared =
+                received && edited.ucum.is_none() && crate::units::is_absent_unit(obs.printed_unit.as_deref());
+            basis.reexpressed =
+                edited.archive_reexpression && !edited.display_unit_sent && basis.carried_ucum.is_some();
+            if !edited.bounds
+                && (obs.ref_low.is_some() || obs.ref_high.is_some())
+                && let (Some(from_u), Some(to_u)) = (basis.unit.as_deref(), non_lab_unit.as_deref())
+                && from_u != to_u
+            {
+                let conv = |v: Option<Decimal>| -> Result<Option<Decimal>> {
+                    match v {
+                        Some(v) => crate::convert(v, from_u, to_u, &obs.alias_group),
+                        None => Ok(None),
+                    }
+                };
+                let low = conv(obs.ref_low)?;
+                let high = conv(obs.ref_high)?;
+                if (obs.ref_low.is_none() || low.is_some()) && (obs.ref_high.is_none() || high.is_some()) {
+                    obs.ref_low = low;
+                    obs.ref_high = high;
+                    basis.unit = Some(to_u.to_string());
+                    basis.unit_is_ucum = UnitInput::from_stored(Some(to_u)).and_then(UnitInput::as_ucum).is_some();
+                }
+            }
+        }
+        obs.ref_basis = Some(basis);
+    }
+    Ok(obs)
+}
+
 /// The judge every lab writer that commits through core runs a row through (registered with
 /// [`register_judge`]; the demo seeder calls it directly): the row as rederive would store it.
 pub fn judge<'c>(
@@ -2016,88 +2161,7 @@ pub fn judge<'c>(
 ) -> BoxFuture<'c, Result<ObservationIn>> {
     Box::pin(async move {
         if obs.category != "laboratory" {
-            let received = part.is_some();
-            let mut orig_src = ValueSource::committing(&obs, part);
-            orig_src.carried_ucum = None;
-            orig_src.unit_cleared = false;
-            let orig_fhir_unit = value_ucum(orig_src, ReviewedUnit::Stored).filter(|c| crate::units::is_strict_ucum(c));
-            let explicit_code = if edited.unit {
-                edited.ucum.clone()
-            } else {
-                value_ucum(ValueSource::committing(&obs, part), ReviewedUnit::Edit(edited))
-                    .filter(|c| crate::units::is_strict_ucum(c))
-            };
-            let non_lab_unit = crate::units::unit_of(explicit_code.as_deref(), obs.printed_unit.as_deref());
-            if edited.bounds {
-                validate_typed_bounds(
-                    obs.printed_ref_range.as_deref(),
-                    obs.ref_low,
-                    obs.ref_high,
-                    non_lab_unit.as_deref(),
-                )?;
-            }
-            if edited.unit || edited.bounds {
-                let mut basis = if edited.bounds {
-                    let mut b = read_basis(
-                        BoundsSource::Typed,
-                        UnitInput::from_stored(non_lab_unit.as_deref()),
-                        "en",
-                    );
-                    if let Some(prev) = obs.ref_basis.as_ref() {
-                        b.keep_identity = prev.keep_identity;
-                        b.carried_ucum.clone_from(&prev.carried_ucum);
-                        b.reexpressed = prev.reexpressed;
-                        b.unit_cleared = prev.unit_cleared;
-                    }
-                    b
-                } else {
-                    obs.ref_basis.clone().unwrap_or_else(|| {
-                        read_basis(
-                            if received {
-                                BoundsSource::Received
-                            } else {
-                                BoundsSource::Printed
-                            },
-                            UnitInput::from_stored(orig_fhir_unit.as_deref().or(non_lab_unit.as_deref())),
-                            "en",
-                        )
-                    })
-                };
-                if edited.unit {
-                    basis.carried_ucum =
-                        carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref()).or_else(|| {
-                            received
-                                .then(|| non_lab_unit.clone())
-                                .flatten()
-                                .filter(|u| Some(u.as_str()) != orig_fhir_unit.as_deref())
-                        });
-                    basis.unit_cleared =
-                        received && edited.ucum.is_none() && crate::units::is_absent_unit(obs.printed_unit.as_deref());
-                    basis.reexpressed =
-                        edited.archive_reexpression && !edited.display_unit_sent && basis.carried_ucum.is_some();
-                    if !edited.bounds
-                        && (obs.ref_low.is_some() || obs.ref_high.is_some())
-                        && let (Some(from_u), Some(to_u)) = (basis.unit.as_deref(), non_lab_unit.as_deref())
-                        && from_u != to_u
-                    {
-                        let conv = |v: Option<Decimal>| -> Result<Option<Decimal>> {
-                            match v {
-                                Some(v) => crate::convert(v, from_u, to_u, &obs.alias_group),
-                                None => Ok(None),
-                            }
-                        };
-                        let low = conv(obs.ref_low)?;
-                        let high = conv(obs.ref_high)?;
-                        if (obs.ref_low.is_none() || low.is_some()) && (obs.ref_high.is_none() || high.is_some()) {
-                            obs.ref_low = low;
-                            obs.ref_high = high;
-                            basis.unit = Some(to_u.to_string());
-                        }
-                    }
-                }
-                obs.ref_basis = Some(basis);
-            }
-            return Ok(obs);
+            return judge_non_lab(obs, part, edited);
         }
         // a row a FHIR source sent: its codes are received truth, and its value's unit is read on
         // the part of the resource it came from
@@ -2179,52 +2243,10 @@ pub fn judge<'c>(
         let orig_fhir_unit = original_fhir_value_unit(&obs, part);
         // the resource a FHIR source sent the row in, read on the part the row's value came from
         let sent = part.and(obs.fhir.as_ref().map(Received::sent));
-        let part = part.unwrap_or_default();
         // a bound kept beside a typed one is stored and judged in the value's unit with it: it must
         // have been read on the value's scale
-        if let Some(kept) = &edited.kept_bound {
-            let known_unitless = crate::resolve::effective_unit(&obs.alias_group, None, None).is_some();
-            let unit = match (&kept.unit, sent) {
-                (Some(unit), _) => KeptUnit::Known(unit.clone()),
-                // a row queued before its basis was stored: the unit its source sent the bound with
-                (None, Some(resource)) => {
-                    let ranges = sent_ranges(resource, part, obs.loinc.as_deref())?;
-                    kept_sent_unit(&ranges, kept, orig_fhir_unit.as_deref(), known_unitless)
-                }
-                // printed or typed bounds of a row with no basis were read in the pre-edit value's unit
-                (None, None) => {
-                    if edited.unit {
-                        match UnitInput::from_pair(
-                            edited.previous_unit_ucum.as_deref(),
-                            edited.previous_display.as_deref(),
-                        )
-                        .and_then(UnitInput::resolve)
-                        {
-                            Some(prev) => KeptUnit::Known(Some(prev)),
-                            None if known_unitless => KeptUnit::Known(None),
-                            None => KeptUnit::Unknown,
-                        }
-                    } else {
-                        KeptUnit::Known(value_unit.clone())
-                    }
-                }
-            };
-            match unit {
-                KeptUnit::Known(unit) if crate::units::same_scale(unit.as_deref(), value_unit.as_deref()) => {}
-                KeptUnit::Known(unit) => {
-                    return Err(Error::Invalid(format!(
-                        "The kept reference bound is in {}, not in the value's unit: type both bounds, or clear the other one.",
-                        unit.as_deref().unwrap_or("no unit")
-                    )));
-                }
-                KeptUnit::Unknown => {
-                    return Err(Error::Invalid(
-                        "The unit of the kept reference bound cannot be told: type both bounds, or clear the other one."
-                            .into(),
-                    ));
-                }
-            }
-        }
+        validate_kept_bound(&obs, edited, part, value_unit.as_deref(), orig_fhir_unit.as_deref())?;
+        let part = part.unwrap_or_default();
         // the language the range is read in: the one its basis names, else its resource's or report's
         let resource = obs
             .fhir
@@ -2823,7 +2845,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
     Ok(total)
 }
 
-/// The resource a row stored before migration 1781 (no `source_fhir`) was sent as, from its
+/// The resource a row stored before migration 1804 (no `source_fhir`) was sent as, from its
 /// writer's evidence, on the row or else the nearest row it replaces: the observation of the review
 /// item whose accept stored that row, or that row's own `fhir` when a writer committed it unedited
 /// (`auto`, `import`: stored as received), or its `source_fhir`. None for a row that has
@@ -2898,6 +2920,7 @@ mod tests {
             carried_ucum: Some(c.into()),
             reexpressed: false,
             unit_cleared: false,
+            unit_is_ucum: false,
         });
         value_ucum(
             ValueSource::new(true, Some(resource), Some("b/Observation/x"), None).with_carried_ucum(basis.as_ref()),
@@ -3348,6 +3371,7 @@ mod tests {
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
+            unit_is_ucum: true,
         };
         let row = RangeInput {
             printed_ref_range: Some("< 100"),
@@ -3372,5 +3396,75 @@ mod tests {
             ),
             "expected KeptStored(< 110, exclusive), got {outcome:?}"
         );
+    }
+
+    #[test]
+    fn non_lab_partial_bound_edit_rejects_cross_scale_kept_endpoint() {
+        // CR 4980923980: a queued vital-sign result of 90 mg/dL with received bounds 3.9-5.6 mmol/L
+        // edited on ref_low only must reject the retained 5.6 mmol/L endpoint, while accepting
+        // same-scale partial edits and edits that explicitly supply both endpoints.
+        let mut obs: ObservationIn = serde_json::from_value(serde_json::json!({
+            "profile_id": Uuid::nil(),
+            "category": "vital-signs",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "90",
+            "printed_unit": "mg/dL",
+            "printed_ref_range": "1 - 5.6",
+            "value_num": "90",
+            "ref_low": "1",
+            "ref_high": "5.6",
+            "alias_group": "glucose",
+            "derivation_version": "test",
+            "effective_at": "2026-06-01T08:00:00Z",
+        }))
+        .expect("obs");
+        obs.fhir = Some(Received::new(serde_json::json!({
+            "resourceType": "Observation",
+            "status": "final",
+            "valueQuantity": {"value": 90, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+            "referenceRange": [{
+                "low": {"value": 3.9, "unit": "mmol/L", "system": "http://unitsofmeasure.org", "code": "mmol/L"},
+                "high": {"value": 5.6, "unit": "mmol/L", "system": "http://unitsofmeasure.org", "code": "mmol/L"},
+            }],
+        })));
+        let part = Some(ValuePart::of_import_ref(Some("b/Observation/x")));
+        let cross_scale_edit = Edited {
+            bounds: true,
+            kept_bound: Some(ownhealth_core::observations::KeptBound {
+                unit: Some(Some("mmol/L".into())),
+                high: true,
+                value: Decimal::new(56, 1),
+            }),
+            ..Edited::default()
+        };
+        let err = judge_non_lab(obs.clone(), part, &cross_scale_edit)
+            .expect_err("cross-scale retained bound on non-lab row must be rejected");
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "expected Error::Invalid, got {err:?}"
+        );
+
+        let same_scale_edit = Edited {
+            bounds: true,
+            kept_bound: Some(ownhealth_core::observations::KeptBound {
+                unit: Some(Some("mg/dL".into())),
+                high: true,
+                value: Decimal::new(100, 0),
+            }),
+            ..Edited::default()
+        };
+        let mut same_scale_obs = obs.clone();
+        same_scale_obs.printed_ref_range = Some("65 - 100".into());
+        same_scale_obs.ref_low = Some(Decimal::from(65));
+        same_scale_obs.ref_high = Some(Decimal::from(100));
+        assert!(judge_non_lab(same_scale_obs, part, &same_scale_edit).is_ok());
+
+        let both_supplied_edit = Edited {
+            bounds: true,
+            kept_bound: None,
+            ..Edited::default()
+        };
+        assert!(judge_non_lab(obs, part, &both_supplied_edit).is_ok());
     }
 }

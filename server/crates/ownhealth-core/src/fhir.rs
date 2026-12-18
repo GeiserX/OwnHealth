@@ -149,7 +149,7 @@ pub fn observation_with_date(
 }
 
 /// The unit the stored bounds are exported in, as a display unit and a UCUM code. A basis keeps
-/// three cases apart, and so does this match: a row stored before migration 1780 has no basis, and
+/// three cases apart, and so does this match: a row stored before migration 1803 has no basis, and
 /// its bounds were read in the value's unit; a basis with no unit holds unitless bounds, exported
 /// with no unit whatever unit the value has; a basis with a unit holds bounds in that unit. Bounds
 /// in the value's UCUM unit carry its code with the display unit the value shows (the code alone
@@ -165,10 +165,12 @@ fn bounds_unit<'a>(
         None => (display.or(ucum), ucum),
         Some(RefBasis { unit: None, .. }) => (None, None),
         Some(RefBasis { unit: Some(u), .. }) if Some(u.as_str()) == ucum => (display.or(ucum), ucum),
-        Some(RefBasis { unit: Some(u), .. }) => {
-            // UCUM codes are printable ASCII without whitespace; display-only labels such as
-            // `"custom pressure"` or `"células/µL"` keep their label without a UCUM code/system.
-            let code = (!u.is_empty() && u.bytes().all(|b| b.is_ascii_graphic())).then_some(u.as_str());
+        Some(RefBasis {
+            unit: Some(u),
+            unit_is_ucum,
+            ..
+        }) => {
+            let code = (*unit_is_ucum && !u.is_empty()).then_some(u.as_str());
             (Some(u.as_str()), code)
         }
     }
@@ -225,7 +227,7 @@ impl Rebuilt {
 pub struct Received {
     sent: Value,
     /// `sent` is known to be the resource as sent, so the row stores it as `source_fhir`. Only a
-    /// row stored before migration 1781 whose resource as sent could not be recovered reads its
+    /// row stored before migration 1804 whose resource as sent could not be recovered reads its
     /// own stored resource in its place, and never stores it as sent ([`Received::of_row`]).
     #[serde(skip, default = "known")]
     evidence: bool,
@@ -254,7 +256,7 @@ impl Received {
 
     /// A stored row's resource, to store the row again (rederive), continuing the resource the row
     /// is stored with, so a reviewer's earlier edit stays. As sent: its `source_fhir`. A row stored
-    /// before migration 1781 has none, and its `fhir` may hold a reviewer's edit, so it is never
+    /// before migration 1804 has none, and its `fhir` may hold a reviewer's edit, so it is never
     /// taken as sent: `recovered` is the resource as sent when its writer's evidence still holds it
     /// (the accepted review item, or an import that stored it unedited); without it the row's own
     /// resource is read in its place and the new row stores no `source_fhir`.
@@ -1477,6 +1479,7 @@ mod tests {
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
+            unit_is_ucum: true,
         });
         let rr_inactive = Judged::of_new(&inactive_obs, timing).reference_range();
         assert!(
@@ -1596,6 +1599,7 @@ mod tests {
             carried_ucum: Some("mmol/L".into()),
             reexpressed: true,
             unit_cleared: false,
+            unit_is_ucum: true,
         });
         let exported = stored_observation(&obs, "final", timing, ValuePart::Resource);
         assert_eq!(
@@ -1619,15 +1623,24 @@ mod tests {
         );
         assert_eq!(diff_scale["referenceRange"][0]["low"]["system"], json!(UCUM));
 
-        // Display-only basis unit (e.g. `"custom pressure"`) must keep its display label without
-        // emitting a UCUM `code` or `system`.
-        obs.ref_basis.as_mut().expect("basis").unit = Some("custom pressure".into());
-        let display_only = stored_observation(&obs, "final", timing, ValuePart::Resource);
-        assert_eq!(
-            display_only["referenceRange"][0]["low"]["unit"],
-            json!("custom pressure")
-        );
-        assert_eq!(display_only["referenceRange"][0]["low"]["code"], Value::Null);
-        assert_eq!(display_only["referenceRange"][0]["low"]["system"], Value::Null);
+        // Display-only basis unit (e.g. `"custom pressure"` or printable ASCII `"custom-u"`) must
+        // keep its display label without emitting a UCUM `code` or `system`.
+        for label in ["custom pressure", "custom-u"] {
+            let basis = obs.ref_basis.as_mut().expect("basis");
+            basis.unit = Some(label.into());
+            basis.unit_is_ucum = false;
+            let display_only = stored_observation(&obs, "final", timing, ValuePart::Resource);
+            assert_eq!(display_only["referenceRange"][0]["low"]["unit"], json!(label));
+            assert_eq!(
+                display_only["referenceRange"][0]["low"]["code"],
+                Value::Null,
+                "display-only label {label:?} must not emit a UCUM code: {display_only}"
+            );
+            assert_eq!(
+                display_only["referenceRange"][0]["low"]["system"],
+                Value::Null,
+                "display-only label {label:?} must not emit UCUM system: {display_only}"
+            );
+        }
     }
 }
