@@ -572,6 +572,7 @@ struct Candidate {
     /// The record's fields with links as ids (`None` for a retraction).
     fields: Option<Map<String, Value>>,
     labels: Option<Vec<String>>,
+    existing_labels: Vec<String>,
     before: Map<String, Value>,
     sensitive: bool,
     sources: Vec<String>,
@@ -689,10 +690,12 @@ async fn prepare(
         || labels.as_ref().is_some_and(|l| !l.is_empty())
         || !spec.forced_labels.is_empty()
         || change::sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
+    let existing_labels = old.as_ref().map(|(_, row)| log::row_labels(row)).unwrap_or_default();
     Ok(Candidate {
         target: old.map(|(id, _)| id),
         fields: normalized,
         labels,
+        existing_labels,
         before,
         sensitive: is_sensitive,
         sources,
@@ -711,7 +714,10 @@ async fn prepared(
         .then(|| {
             candidate.fields.as_ref().map(|fields| {
                 let mut next = fields.clone();
-                let mut labels = candidate.labels.clone().unwrap_or_default();
+                let mut labels = candidate
+                    .labels
+                    .clone()
+                    .unwrap_or_else(|| candidate.existing_labels.clone());
                 labels.extend(spec.forced_labels.iter().map(|label| (*label).to_string()));
                 labels.sort();
                 labels.dedup();

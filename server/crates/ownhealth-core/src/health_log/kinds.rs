@@ -411,7 +411,16 @@ fn pregnancy_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, Str
     let code = |url: &str| extension_value(r, url, "valueCode").and_then(text);
     let mut out = Map::new();
     let start = text(&r["period"]["start"]).map(|s| received_date(&s));
-    let precision = code(START_PRECISION_URL).or_else(|| start.as_ref().and_then(|(_, p)| p.map(str::to_owned)));
+    let date_precision = start.as_ref().and_then(|(_, p)| p.map(str::to_owned));
+    let precision = match (date_precision, code(START_PRECISION_URL)) {
+        (Some(partial), Some(stated)) if stated != partial => {
+            return Err(format!(
+                "period.start: precision {partial} conflicts with start-precision {stated}"
+            ));
+        }
+        (Some(partial), _) => Some(partial),
+        (None, stated) => stated,
+    };
     put(&mut out, "start_on", start.map(|(day, _)| json!(day)));
     put(&mut out, "start_precision", precision.map(Value::String));
     put(
