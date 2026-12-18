@@ -736,14 +736,26 @@ async fn list_cycle(
         .await?;
     let read_at: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
-    let rows = pr::list_cycle_entries(&mut tx, &perm, &filter).await?;
-    let rows = super::cycle::filter_visible_entries(&mut tx, &perm, rows).await?;
-    let all_current = if filter.lifecycle == LifecycleFilter::Current && filter.from.is_none() && filter.to.is_none() {
-        rows.clone()
-    } else {
-        let current = pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?;
-        super::cycle::filter_visible_entries(&mut tx, &perm, current).await?
+    let all_filter = CycleListFilter {
+        from: None,
+        to: None,
+        lifecycle: LifecycleFilter::All,
     };
+    let all_rows = pr::list_cycle_entries(&mut tx, &perm, &all_filter).await?;
+    let all_visible = super::cycle::filter_visible_entries(&mut tx, &perm, all_rows).await?;
+    let all_current: Vec<_> = all_visible.iter().filter(|r| r.status == "current").cloned().collect();
+    let rows: Vec<_> = all_visible
+        .into_iter()
+        .filter(|r| {
+            filter.from.is_none_or(|d| r.entry_date >= d)
+                && filter.to.is_none_or(|d| r.entry_date <= d)
+                && match filter.lifecycle {
+                    LifecycleFilter::Current => r.status == "current",
+                    LifecycleFilter::History => r.status != "current",
+                    LifecycleFilter::All => true,
+                }
+        })
+        .collect();
     let cycles = pr::derive_cycles(&all_current, as_of);
     let mut ids: Vec<String> = rows
         .iter()

@@ -236,43 +236,80 @@ async fn mask_hidden_successors(
     let perm = call.perm()?.clone();
     let hidden = crate::gate::hidden_record_sources(&mut *call.conn, &perm, &srcs).await?;
 
-    let mut has_entry_succ: HashSet<Uuid> = HashSet::new();
-    let mut visible_entry_succ: HashSet<Uuid> = HashSet::new();
+    fn has_visible_descendant(start: Uuid, children: &HashMap<Uuid, Vec<Uuid>>, visible: &HashSet<Uuid>) -> bool {
+        let mut stack: Vec<Uuid> = children.get(&start).cloned().unwrap_or_default();
+        let mut seen: HashSet<Uuid> = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if visible.contains(&id) {
+                return true;
+            }
+            if let Some(next) = children.get(&id) {
+                stack.extend(next.iter().copied());
+            }
+        }
+        false
+    }
+
+    let mut entry_children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut visible_entries: HashSet<Uuid> = HashSet::new();
+    let mut occupied_dates: HashSet<NaiveDate> = HashSet::new();
     for r in &entries.rows {
         if let Some(pred) = r.supersedes {
-            has_entry_succ.insert(pred);
-            if record_shown(&hidden, &r.src_id, entries.links.get(&r.id).map(Vec::as_slice)) {
-                visible_entry_succ.insert(pred);
+            entry_children.entry(pred).or_default().push(r.id);
+        }
+        if record_shown(&hidden, &r.src_id, entries.links.get(&r.id).map(Vec::as_slice)) {
+            visible_entries.insert(r.id);
+            if r.status == "current" {
+                occupied_dates.insert(r.entry_date);
             }
         }
     }
-    for e in &mut entries.rows {
+    let mut winner_by_date: HashMap<NaiveDate, (DateTime<Utc>, Uuid)> = HashMap::new();
+    for e in &entries.rows {
         if e.status == "superseded"
-            && record_shown(&hidden, &e.src_id, entries.links.get(&e.id).map(Vec::as_slice))
-            && has_entry_succ.contains(&e.id)
-            && !visible_entry_succ.contains(&e.id)
+            && visible_entries.contains(&e.id)
+            && entry_children.contains_key(&e.id)
+            && !has_visible_descendant(e.id, &entry_children, &visible_entries)
+            && !occupied_dates.contains(&e.entry_date)
         {
+            let key = (e.recorded_at, e.id);
+            winner_by_date
+                .entry(e.entry_date)
+                .and_modify(|best| {
+                    if key > *best {
+                        *best = key;
+                    }
+                })
+                .or_insert(key);
+        }
+    }
+    let mask_entry_ids: HashSet<Uuid> = winner_by_date.values().map(|(_, id)| *id).collect();
+    for e in &mut entries.rows {
+        if mask_entry_ids.contains(&e.id) {
             e.status = "current".into();
             e.superseded_at = None;
             e.status_reason = None;
         }
     }
 
-    let mut has_interval_succ: HashSet<Uuid> = HashSet::new();
-    let mut visible_interval_succ: HashSet<Uuid> = HashSet::new();
+    let mut interval_children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut visible_intervals: HashSet<Uuid> = HashSet::new();
     for r in &intervals.rows {
         if let Some(pred) = r.supersedes {
-            has_interval_succ.insert(pred);
-            if record_shown(&hidden, &r.src_id, intervals.links.get(&r.id).map(Vec::as_slice)) {
-                visible_interval_succ.insert(pred);
-            }
+            interval_children.entry(pred).or_default().push(r.id);
+        }
+        if record_shown(&hidden, &r.src_id, intervals.links.get(&r.id).map(Vec::as_slice)) {
+            visible_intervals.insert(r.id);
         }
     }
     for i in &mut intervals.rows {
         if i.status == "superseded"
-            && record_shown(&hidden, &i.src_id, intervals.links.get(&i.id).map(Vec::as_slice))
-            && has_interval_succ.contains(&i.id)
-            && !visible_interval_succ.contains(&i.id)
+            && visible_intervals.contains(&i.id)
+            && interval_children.contains_key(&i.id)
+            && !has_visible_descendant(i.id, &interval_children, &visible_intervals)
         {
             i.status = "current".into();
             i.superseded_at = None;

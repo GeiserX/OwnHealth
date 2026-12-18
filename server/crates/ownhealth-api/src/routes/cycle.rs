@@ -5,7 +5,7 @@
 //! in `private_records`. Writes need a browser session (`Caller` rejects PATs), the `write` action,
 //! and `read:sensitive` on the caller's own grant (the core checks).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -181,12 +181,18 @@ async fn filter_visible_cycle(
         .collect();
 
     // Mask `superseded` state, `superseded_at`, and `status_reason` on a visible predecessor when
-    // every successor is hidden from `perm`, so a caller without `read:wearables` cannot infer
-    // that a hidden correction exists.
+    // every transitive successor is hidden from `perm` and (for daily entries) no other visible
+    // current entry exists on the same date, so a caller without `read:wearables` cannot infer
+    // that a hidden correction exists without creating duplicate current entries on one day.
     let sup_entries: Vec<Uuid> = entries
         .iter()
         .filter(|e| e.status == "superseded")
         .map(|e| e.id)
+        .collect();
+    let sup_dates: Vec<NaiveDate> = entries
+        .iter()
+        .filter(|e| e.status == "superseded")
+        .map(|e| e.entry_date)
         .collect();
     let sup_intervals: Vec<Uuid> = intervals
         .iter()
@@ -198,11 +204,29 @@ async fn filter_visible_cycle(
             Vec::new()
         } else {
             sqlx::query_as(
-                "select supersedes, id, src_id from cycle_entry \
-                 where profile_id = $1 and supersedes = any($2)",
+                "with recursive succ(root, id, src_id) as ( \
+                     select supersedes, id, src_id from cycle_entry \
+                      where profile_id = $1 and supersedes = any($2) \
+                     union all \
+                     select s.root, e.id, e.src_id from succ s \
+                       join cycle_entry e on e.supersedes = s.id and e.profile_id = $1 \
+                 ) \
+                 select root, id, src_id from succ",
             )
             .bind(perm.profile.id)
             .bind(&sup_entries)
+            .fetch_all(&mut *conn)
+            .await?
+        };
+        let current_on_dates: Vec<(NaiveDate, Uuid, String)> = if sup_dates.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                "select entry_date, id, src_id from cycle_entry \
+                  where profile_id = $1 and status = 'current' and entry_date = any($2)",
+            )
+            .bind(perm.profile.id)
+            .bind(&sup_dates)
             .fetch_all(&mut *conn)
             .await?
         };
@@ -210,21 +234,34 @@ async fn filter_visible_cycle(
             Vec::new()
         } else {
             sqlx::query_as(
-                "select supersedes, id, src_id from cycle_interval \
-                 where profile_id = $1 and supersedes = any($2)",
+                "with recursive succ(root, id, src_id) as ( \
+                     select supersedes, id, src_id from cycle_interval \
+                      where profile_id = $1 and supersedes = any($2) \
+                     union all \
+                     select s.root, i.id, i.src_id from succ s \
+                       join cycle_interval i on i.supersedes = s.id and i.profile_id = $1 \
+                 ) \
+                 select root, id, src_id from succ",
             )
             .bind(perm.profile.id)
             .bind(&sup_intervals)
             .fetch_all(&mut *conn)
             .await?
         };
-        let succ_entry_ids: Vec<Uuid> = entry_succs.iter().map(|(_, id, _)| *id).collect();
+        let mut check_entry_ids: Vec<Uuid> = entry_succs
+            .iter()
+            .map(|(_, id, _)| *id)
+            .chain(current_on_dates.iter().map(|(_, id, _)| *id))
+            .collect();
+        check_entry_ids.sort_unstable();
+        check_entry_ids.dedup();
         let succ_interval_ids: Vec<Uuid> = interval_succs.iter().map(|(_, id, _)| *id).collect();
         let succ_links =
-            ch::corroborating_sources(&mut *conn, perm.profile.id, &succ_entry_ids, &succ_interval_ids).await?;
+            ch::corroborating_sources(&mut *conn, perm.profile.id, &check_entry_ids, &succ_interval_ids).await?;
         let mut succ_srcs: Vec<String> = entry_succs
             .iter()
             .map(|(_, _, s)| s.clone())
+            .chain(current_on_dates.iter().map(|(_, _, s)| s.clone()))
             .chain(interval_succs.iter().map(|(_, _, s)| s.clone()))
             .chain(succ_links.entries.values().flatten().cloned())
             .chain(succ_links.intervals.values().flatten().cloned())
@@ -245,8 +282,39 @@ async fn filter_visible_cycle(
                 visible_entry_succ.insert(*pred);
             }
         }
+        let mut occupied_dates: HashSet<NaiveDate> = HashSet::new();
+        for (day, cur_id, src) in &current_on_dates {
+            let is_hidden = succ_hidden.contains_key(src)
+                || succ_links
+                    .entries
+                    .get(cur_id)
+                    .is_some_and(|l| l.iter().any(|s| succ_hidden.contains_key(s)));
+            if !is_hidden {
+                occupied_dates.insert(*day);
+            }
+        }
+        // Pick at most the latest maskable superseded entry per date so one day never gets two current entries.
+        let mut winner_by_date: HashMap<NaiveDate, (DateTime<Utc>, Uuid)> = HashMap::new();
+        for e in &entries {
+            if e.status == "superseded"
+                && has_entry_succ.contains(&e.id)
+                && !visible_entry_succ.contains(&e.id)
+                && !occupied_dates.contains(&e.entry_date)
+            {
+                let key = (e.recorded_at, e.id);
+                winner_by_date
+                    .entry(e.entry_date)
+                    .and_modify(|best| {
+                        if key > *best {
+                            *best = key;
+                        }
+                    })
+                    .or_insert(key);
+            }
+        }
+        let mask_entry_ids: HashSet<Uuid> = winner_by_date.values().map(|(_, id)| *id).collect();
         for e in &mut entries {
-            if e.status == "superseded" && has_entry_succ.contains(&e.id) && !visible_entry_succ.contains(&e.id) {
+            if mask_entry_ids.contains(&e.id) {
                 e.status = "current".into();
                 e.superseded_at = None;
                 e.status_reason = None;
