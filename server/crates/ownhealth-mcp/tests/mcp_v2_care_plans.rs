@@ -1510,11 +1510,12 @@ async fn links_retracted_or_recorded_after_as_of_are_omitted() -> R {
             page1_done.to_rfc3339(),
         ))
         .await?;
-        let moved_at: DateTime<chrono::Utc> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select recorded_at from {table} where id = $1")))
-                .bind(linked)
-                .fetch_one(&mut *conn)
-                .await?;
+        let moved_at: DateTime<chrono::Utc> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select recorded_at from {table} where id = $1"
+        )))
+        .bind(linked)
+        .fetch_one(&mut *conn)
+        .await?;
         while sqlx::query_scalar::<_, DateTime<chrono::Utc>>("select now()")
             .fetch_one(&mut *conn)
             .await?
