@@ -1,0 +1,1 @@
+- **Device connections keep their original person and site.** To change either, switch off the old connection and add a new one. Replacing an app registration stays on the server you chose, even if you switch servers while it saves. OwnHealth skips all readings in a Gadgetbridge export that names several people.

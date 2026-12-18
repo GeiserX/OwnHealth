@@ -12,7 +12,9 @@ In OwnHealth, open **Import & review** on the profile the data belongs to, tap *
 
 The file becomes a document of that profile and owns the readings it brought. Retracting the document removes them.
 
-Each export holds everything Gadgetbridge has, so upload a new one whenever you like. The newest upload owns every reading it holds: retracting an older export keeps what a newer one still has. Retracting the newest gives the readings it shared back to the older exports you kept: they are imported again by themselves.
+Each export holds everything Gadgetbridge has, so upload a new one whenever you like. The newest upload owns every reading it holds: retracting an older export keeps what a newer one still has. When you retract the newest export, OwnHealth reimports the older exports you kept. Only a file that passes the check for multiple users can restore readings it contains.
+
+If an older export predates that check, OwnHealth warns you before removing the newer one. Keep or upload a separate export for this person covering the dates you want to preserve. If you continue, a mixed file restores nothing, even when its original import succeeded. Retrying the import cannot recover those readings.
 
 ## What is imported
 
@@ -26,6 +28,8 @@ Each export holds everything Gadgetbridge has, so upload a new one whenever you 
 | Weight (Mi Scale and other scales) | weight |
 
 Gadgetbridge writes 0 or 255 where a device measured nothing; OwnHealth drops those and other values outside a plausible range, without a count. Readings dated before 2000 or more than a day ahead (a band whose clock was never set writes 1970) are skipped, and the import summary counts them as `bad_time`. Sleep stages, stress, HRV and vendor scores are not imported yet. The import summary lists them by table.
+
+If a database names more than one person across any of its sample tables, including tables for metrics OwnHealth does not import, OwnHealth skips all readings and counts them under `several_people`. Even a reading with no user ID could belong to someone else. Upload a separate export for each person. This also applies when people use different devices.
 
 The readings appear on the profile's **Wearables** page.
 

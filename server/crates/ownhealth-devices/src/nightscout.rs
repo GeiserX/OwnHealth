@@ -25,7 +25,7 @@ use chrono::{DateTime, Duration, Utc};
 use ownhealth_core::jobs::{JobContext, JobError};
 use ownhealth_core::net::{self, Egress, Fetched};
 use ownhealth_core::secrets::{SecretBox, SecretString, read_secret};
-use ownhealth_core::sources::{RunOutcome, Source};
+use ownhealth_core::sources::{self, RunOutcome, Source};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -310,6 +310,7 @@ pub async fn poll_nightscout(ctx: JobContext, source: Source) -> Result<RunOutco
         .max()
         .unwrap_or(since_ms);
     let mut tx = ctx.pool.begin().await?;
+    sources::lock_personal_feed(&mut tx, &source).await?;
     let wsid = store::device_source(
         &mut tx,
         profile_id,
@@ -333,6 +334,9 @@ pub async fn poll_nightscout(ctx: JobContext, source: Source) -> Result<RunOutco
         })
         .collect();
     let w = store::write(&mut tx, profile_id, None, samples, Conflict::Keep).await?;
+    // Commit the cursor with the readings under the same lock. A later finish_run must never
+    // overwrite the cursor of a poll that started after this commit.
+    sources::save_cursor(&mut tx, source.id, &json!({ "date_ms": newest })).await?;
     tx.commit().await?;
     let n = |x: i64| i32::try_from(x).unwrap_or(i32::MAX);
     let mut skipped = std::collections::BTreeMap::new();
@@ -341,7 +345,6 @@ pub async fn poll_nightscout(ctx: JobContext, source: Source) -> Result<RunOutco
         seen: n(w.seen),
         new: n(w.new),
         duplicate: n(w.duplicate()),
-        cursor: Some(json!({ "date_ms": newest })),
         skipped,
         ..RunOutcome::default()
     })

@@ -372,6 +372,47 @@ async fn review_lock_order_source_delete_and_profile_delete() -> Result<()> {
     Ok(())
 }
 
+/// A personal feed's delivery (a phone's Shortcut, a Nightscout poll) locks its profile before its
+/// source row, as profile deletion does, and then files under the profile: `arrive` takes it `FOR
+/// SHARE`, and every row it writes locks it by foreign key. A delivery that waited for a deletion finds
+/// its inbox gone, instead of the two waiting on each other (40P01).
+#[tokio::test]
+async fn review_lock_order_personal_feed_delivery_and_profile_delete() -> Result<()> {
+    let f = Fixture::new().await?;
+    let mut conn = f.db.pool.acquire().await?;
+    let source = create_source(
+        &mut conn,
+        &NewSource {
+            profile_id: Some(f.profile()),
+            ..NewSource::new(f.family.household_id, "shortcut", "iPhone de Alex")
+        },
+    )
+    .await?;
+    let snapshot = ownhealth_core::sources::get_source(&mut conn, source)
+        .await?
+        .context("the new source")?;
+    drop(conn);
+    let (tx, pid) = f.deleting().await?;
+    let deliver = async {
+        let (mut feed, _) = transaction(&f.db.pool).await?;
+        ownhealth_core::sources::lock_personal_feed(&mut feed, &snapshot).await?;
+        let alive = lock_set::lock_profile(&mut feed, f.profile(), lock_set::RowMode::Share).await?;
+        feed.commit().await?;
+        anyhow::Ok(alive)
+    };
+    let (delivered, deleted) = tokio::join!(deliver, delete_after_wait(&f, tx, pid));
+    deleted.with_context(|| format!("the delivery returned {delivered:?}"))?;
+    let refusal = delivered.expect_err("a delivery went on after its profile was deleted");
+    assert!(
+        matches!(
+            refusal.downcast_ref::<ownhealth_core::Error>(),
+            Some(ownhealth_core::Error::Lifecycle(m)) if m == ownhealth_core::sources::STALE_DELIVERY
+        ),
+        "{refusal:?}"
+    );
+    Ok(())
+}
+
 /// A source's locks keep its profile alive without holding off the profile's ordinary writers. A
 /// disconnect holds them through the vendor's revocation request.
 #[tokio::test]
