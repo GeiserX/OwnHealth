@@ -1033,3 +1033,96 @@ async fn a_sidecar_link_does_not_open_unextracted_page_text() -> R {
     assert!(!dumps(&result.raw).contains("Synthetic private page text"));
     Ok(())
 }
+
+/// Whether accepting one agent row read from an unextracted page opens that page to a reader that
+/// holds only `read:labs` (mcp.md 5.7). The page also prints a line no fact was read from: a reader
+/// sees it exactly when the page opens.
+async fn page_opens_after_accepting(grounded: bool) -> anyhow::Result<bool> {
+    let w = world().await?;
+    let doc = scanned_page(&w).await?;
+    ocr_words(
+        &w,
+        doc,
+        &[
+            ("Glucosa", [56.0, 150.0, 100.0, 160.0]),
+            ("92", [300.0, 150.0, 312.0, 160.0]),
+            ("mg/dL", [330.0, 150.0, 360.0, 160.0]),
+            ("Ferritina", [56.0, 166.0, 100.0, 176.0]),
+            ("45", [300.0, 166.0, 312.0, 176.0]),
+            ("Synthetic private page text", [56.0, 300.0, 300.0, 310.0]),
+        ],
+    )
+    .await?;
+    // no item lists the page any more and no fact was read from it: it is unextracted
+    sqlx::query("update review_item set status = 'dismissed' where document_id = $1")
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    // get_document_page needs write:propose (mcp.md 6.2), and a scan with no type needs read:records
+    // (`documents::scope_for`). It lacks vitals, genome and sensitive, so an unextracted page is withheld.
+    let reader = w
+        .connect_real(
+            &w.tok_scopes(scopes(&[
+                "read:labs",
+                "read:records",
+                "read:documents_text",
+                "write:propose",
+            ]))
+            .await?,
+        )
+        .await?;
+    let probe = json!({"doc_id": doc.to_string(), "page": 1, "include": ["words"]});
+    let r = reader.call_tool("get_document_page", probe.clone()).await?;
+    assert_eq!(r.sc["code"], "page_withheld", "{}", r.raw);
+
+    w.set_switch("alex", true).await?;
+    let extractor = w.connect_real(&w.token(extraction_token()).await?).await?;
+    let row = if grounded {
+        json!({"name": "Glucosa", "value": 92, "unit": "mg/dL", "date": "2026-11-03", "page": 1})
+    } else {
+        // the page prints 45: not found on the word layer, so no box
+        json!({"name": "Ferritina", "value": 54, "unit": "ng/mL", "date": "2026-11-03", "page": 1})
+    };
+    let r = extractor
+        .call(
+            "propose",
+            json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": doc.to_string(), "rows": [row]}}),
+        )
+        .await?;
+    assert!(!r.is_error, "{}", r.raw);
+    assert_eq!(r.sc["data"]["rows"][0]["grounded"], grounded, "{}", r.raw);
+    let it = review_item(&w, r.sc["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+    let mut conn = w.conn().await?;
+    ownhealth_core::review::accept(
+        &mut conn,
+        Uuid::parse_str(it["id"].as_str().unwrap_or_default())?,
+        w.user("alex"),
+        None,
+    )
+    .await?;
+
+    let r = reader.call_tool("get_document_page", probe).await?;
+    let opened = r.sc["code"] != "page_withheld";
+    assert_eq!(
+        opened,
+        dumps(&r.raw).contains("Synthetic private page text"),
+        "{}",
+        r.raw
+    );
+    Ok(opened)
+}
+
+#[tokio::test]
+async fn an_accepted_grounded_agent_row_opens_its_unextracted_page_to_a_reader_of_its_category() -> R {
+    assert!(page_opens_after_accepting(true).await?);
+    Ok(())
+}
+
+/// The page an ungrounded row cites is only the agent's claim: the word layer did not find the value
+/// there. Accepting the row keeps that page on its source for the panel, but it is no evidence that
+/// the page was extracted, so the page stays withheld from a reader of one category.
+#[tokio::test]
+async fn an_accepted_ungrounded_agent_row_keeps_its_unextracted_page_withheld() -> R {
+    assert!(!page_opens_after_accepting(false).await?);
+    Ok(())
+}
