@@ -50,6 +50,8 @@ phosphate	Phosphat	Phosphore	Fòsfor	Fosforo	Fósforo
 magnesium	Magnesium	Magnésium	Magnesi	Magnesio	Magnésio
 total_protein	Gesamteiweiß	Protéines totales	Proteïnes totals	Proteine totali	Proteínas totais
 albumin	Albumin	Albumine	Albúmina	Albumina	Albumina
+globulin	Globuline	Globulines	Globulines	Globuline	Globulinas
+albumin_globulin_ratio	Albumin-Globulin-Quotient	Rapport albumine/globulines	Quocient albúmina/globulines	Rapporto albumina/globuline	Razão albumina/globulinas
 egfr	Geschätzte glomeruläre Filtrationsrate (eGFR)	Débit de filtration glomérulaire estimé (DFGe)	Filtrat glomerular estimat	Velocità di filtrazione glomerulare stimata (eGFR)	Taxa de filtração glomerular estimada (TFGe)
 creatinine_clearance	Kreatinin-Clearance	Clairance de la créatinine	Aclariment de creatinina	Clearance della creatinina	Depuração da creatinina
 osmolality	Osmolalität	Osmolalité	Osmolalitat	Osmolalità	Osmolalidade
