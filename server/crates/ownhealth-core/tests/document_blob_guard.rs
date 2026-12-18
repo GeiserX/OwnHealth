@@ -500,7 +500,8 @@ fn split_set_op_branches(block: &str) -> Vec<String> {
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
-            b'\'' => i = skip_sql_string(bytes, i),
+            b'\'' => i = skip_sql_quoted(bytes, i, b'\''),
+            b'"' => i = skip_sql_quoted(bytes, i, b'"'),
             b'(' => {
                 depth += 1;
                 i += 1;
@@ -594,12 +595,12 @@ fn strip_outer_parens(mut s: &str) -> &str {
     }
 }
 
-/// Advance past a SQL single-quoted string literal (`'...'`, with `''` escapes).
-fn skip_sql_string(bytes: &[u8], mut i: usize) -> usize {
+/// Advance past a SQL quoted token (`'...'` with `''` escapes, or `"..."` with `""` escapes).
+fn skip_sql_quoted(bytes: &[u8], mut i: usize, quote: u8) -> usize {
     i += 1;
     while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+        if bytes[i] == quote {
+            if i + 1 < bytes.len() && bytes[i + 1] == quote {
                 i += 2;
             } else {
                 return i + 1;
@@ -639,7 +640,8 @@ fn strip_trailing_clauses(where_clause: &str) -> &str {
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
-            b'\'' => i = skip_sql_string(bytes, i),
+            b'\'' => i = skip_sql_quoted(bytes, i, b'\''),
+            b'"' => i = skip_sql_quoted(bytes, i, b'"'),
             b'(' => {
                 depth += 1;
                 i += 1;
@@ -668,7 +670,8 @@ fn top_level_and_conjuncts(expr: &str) -> Option<Vec<&str>> {
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
-            b'\'' => i = skip_sql_string(bytes, i),
+            b'\'' => i = skip_sql_quoted(bytes, i, b'\''),
+            b'"' => i = skip_sql_quoted(bytes, i, b'"'),
             b'(' => {
                 depth += 1;
                 i += 1;
@@ -903,6 +906,14 @@ fn guard_flags_every_unguarded_lookup_form_and_preserves_code_after_cfg_test_hel
         (
             "UNION ALL where only first branch has family predicate",
             "select id from document where (doc_type is not distinct from 'cycle') = false union all select id from document where blob_sha256 = $1",
+        ),
+        (
+            "double-quoted union identifier as table alias",
+            r#"select "union".id from document as "union" where "union".blob_sha256 = $1"#,
+        ),
+        (
+            "double-quoted identifier with doubled-quote escape",
+            r#"select "a""union""b".id from document as "a""union""b" where "a""union""b".blob_sha256 = $1"#,
         ),
         (
             "CTE alias over document",
