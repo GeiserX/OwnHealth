@@ -415,6 +415,122 @@ async fn invite(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Body
     ))
 }
 
+#[derive(Debug, Deserialize)]
+struct RenameMemberIn {
+    display_name: String,
+}
+
+/// Verify the caller may manage an invited member and that `target_id` is an active, unenrolled
+/// member of the same household.
+async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, target_id: Uuid) -> R<()> {
+    let household_id = p.household_id.ok_or_else(ApiError::unauthenticated)?;
+    let perms = accessible_profiles(&mut *tx, p).await?;
+    let managed: Vec<String> = perms
+        .iter()
+        .filter(|x| household::can_manage(x))
+        .map(|x| x.profile.id.to_string())
+        .collect();
+    let allowed = perms.iter().any(|x| x.role == "owner")
+        || (!managed.is_empty()
+            && sqlx::query_scalar::<_, bool>(
+                "select exists (select 1 from auth_challenge where user_id = $1 and purpose = 'invite' \
+                 and data->>'claim_profile_id' = any($2))",
+            )
+            .bind(target_id)
+            .bind(&managed)
+            .fetch_one(&mut *tx)
+            .await?);
+    if !allowed {
+        return Err(detail(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only an owner can manage an invited member.",
+        ));
+    }
+    let row: Option<(i64, bool, bool, bool)> = sqlx::query_as(
+        "select (select count(*) from passkey k where k.user_id = u.id), \
+         u.oidc_subject is not null, u.password_hash is not null, \
+         exists (select 1 from profile p where p.user_id = u.id) \
+         from app_user u where u.id = $1 and u.household_id = $2 and u.disabled_at is null",
+    )
+    .bind(target_id)
+    .bind(household_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((passkeys, oidc, password, has_profile)) = row else {
+        return Err(detail(StatusCode::NOT_FOUND, "not_found", "Member not found."));
+    };
+    if passkeys > 0 || oidc || password || has_profile {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "member_enrolled",
+            "An enrolled member cannot be renamed or removed here.",
+        ));
+    }
+    Ok(())
+}
+
+/// Rename an invited household member who has not enrolled yet (pending or expired invite).
+async fn rename_member(
+    State(rt): State<Runtime>,
+    SessionCaller(p): SessionCaller,
+    Path(id): Path<String>,
+    Body(body): Body<RenameMemberIn>,
+) -> R {
+    let target_id = Uuid::parse_str(&id)
+        .map_err(|_| detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid_id", "Invalid member id."))?;
+    let name = body.display_name.trim();
+    Check::body().len("display_name", Some(name), 1, 80).done()?;
+    let mut tx = rt.pool.begin().await?;
+    check_unenrolled_invitee(&mut tx, &p, target_id).await?;
+    sqlx::query("update app_user set display_name = $1 where id = $2")
+        .bind(name)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    audit(
+        &mut tx,
+        &p,
+        Audit {
+            resource_type: Some("user"),
+            resource_ids: Some(vec![target_id.to_string()]),
+            ..Audit::new("member_rename", "PUT /api/household/members/{id}", None)
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    ok(json!({"user_id": target_id, "display_name": name}))
+}
+
+/// Remove an invited household member who has not enrolled yet (pending or expired invite),
+/// revoking any open invite codes, grants, and break-glass contacts tied to them.
+async fn remove_member(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Path(id): Path<String>) -> R {
+    let target_id = Uuid::parse_str(&id)
+        .map_err(|_| detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid_id", "Invalid member id."))?;
+    let mut tx = rt.pool.begin().await?;
+    check_unenrolled_invitee(&mut tx, &p, target_id).await?;
+    for sql in [
+        "delete from profile_grant where user_id = $1",
+        "delete from auth_challenge where user_id = $1",
+        "delete from break_glass_contact where contact_user_id = $1",
+        "update app_user set disabled_at = now(), display_name = 'Removed invitee' where id = $1",
+    ] {
+        sqlx::query(sql).bind(target_id).execute(&mut *tx).await?;
+    }
+    audit(
+        &mut tx,
+        &p,
+        Audit {
+            resource_type: Some("user"),
+            resource_ids: Some(vec![target_id.to_string()]),
+            ..Audit::new("member_remove", "DELETE /api/household/members/{id}", None)
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    ok(json!({"user_id": target_id, "removed": true}))
+}
+
 // --------------------------------------------------------------------- grants ----
 
 #[derive(Debug, Deserialize)]
@@ -1185,6 +1301,7 @@ pub fn router() -> Router<Runtime> {
         .route("/household/settings", put(put_settings))
         .route("/household/profiles", post(add_relative))
         .route("/household/invites", post(invite))
+        .route("/household/members/{id}", put(rename_member).delete(remove_member))
         .route("/grants", put(put_grant).delete(delete_grant))
         .route("/profiles/{p}/locks", put(put_locks))
         .route("/profiles/{p}/sensitive", put(put_sensitive))

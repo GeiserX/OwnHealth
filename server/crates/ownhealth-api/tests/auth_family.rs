@@ -615,3 +615,105 @@ async fn only_an_owner_invites_a_member() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn unenrolled_invitee_can_be_renamed_and_removed() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+
+    // Invite a member with a mistaken name, then let the invite expire.
+    let inv = alex
+        .post(
+            "/api/household/invites",
+            &json!({"display_name": "Pasted Mistake", "locale": "en"}),
+        )
+        .await?;
+    assert_eq!(inv.status, StatusCode::CREATED);
+    let uid = inv.json["user_id"].as_str().unwrap().to_string();
+    let uid_uuid = Uuid::parse_str(&uid)?;
+    sqlx::query("update auth_challenge set expires_at = now() - interval '1 day' where user_id = $1")
+        .bind(uid_uuid)
+        .execute(env.pool())
+        .await?;
+
+    // Confirm the expired invitee is listed with enrolled=false, invite_pending=false.
+    let members = alex.get("/api/household").await?.json["members"].clone();
+    let found = members
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["user_id"] == uid)
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        (&found["display_name"], &found["enrolled"], &found["invite_pending"]),
+        (&json!("Pasted Mistake"), &json!(false), &json!(false))
+    );
+
+    // A non-owner (viewer-only member) cannot rename or remove an invitee.
+    let viewer_id: Uuid = sqlx::query_scalar(
+        "insert into app_user (household_id, display_name, locale) \
+         select household_id, 'Viewer Guest', 'en' from app_user where id = $1 returning id",
+    )
+    .bind(env.user("alex"))
+    .fetch_one(env.pool())
+    .await?;
+    sqlx::query(
+        "insert into profile_grant (user_id, profile_id, role, categories) values ($1, $2, 'viewer', array['labs'])",
+    )
+    .bind(viewer_id)
+    .bind(env.profile("alex"))
+    .execute(env.pool())
+    .await?;
+    let mut viewer = env.as_user(viewer_id).await?;
+    let r = viewer
+        .put(
+            &format!("/api/household/members/{uid}"),
+            &json!({"display_name": "Should Fail"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = viewer.delete(&format!("/api/household/members/{uid}")).await?;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // An enrolled member cannot be renamed or removed through these routes.
+    let sam_id = env.user("sam");
+    let r = alex
+        .put(
+            &format!("/api/household/members/{sam_id}"),
+            &json!({"display_name": "Not Allowed"}),
+        )
+        .await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "member_enrolled"));
+    let r = alex.delete(&format!("/api/household/members/{sam_id}")).await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "member_enrolled"));
+
+    // Owner renames the expired invitee.
+    let r = alex
+        .put(
+            &format!("/api/household/members/{uid}"),
+            &json!({"display_name": "Elena Ruiz"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["display_name"], "Elena Ruiz");
+    let members = alex.get("/api/household").await?.json["members"].clone();
+    let renamed = members
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["user_id"] == uid)
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(renamed["display_name"], "Elena Ruiz");
+
+    // Owner removes the expired invitee; they disappear from GET /api/household.
+    let r = alex.delete(&format!("/api/household/members/{uid}")).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["removed"], true);
+    let members = alex.get("/api/household").await?.json["members"].clone();
+    let gone = members.as_array().into_iter().flatten().find(|m| m["user_id"] == uid);
+    assert!(gone.is_none(), "removed invitee still listed: {gone:?}");
+
+    Ok(())
+}

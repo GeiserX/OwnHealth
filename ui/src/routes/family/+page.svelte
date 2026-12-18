@@ -5,7 +5,7 @@
 	// v0.3. Break-glass (v1.0): the owner of the profile on screen names emergency contacts and decides
 	// their requests; a person someone named asks from the card above the profiles.
 	import '#lib/components/pages2/pages2.css';
-	import { addRelative, getHousehold, getMe, inviteMember, putGrant, type RelativeIn } from '#lib/api';
+	import { addRelative, getHousehold, getMe, inviteMember, putGrant, removeMember, renameMember, type RelativeIn } from '#lib/api';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import type { Household, ProfileSummary, Role, Scope } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
@@ -132,6 +132,29 @@
 	// The person whose "give access back" waits for the second click.
 	let backing = $state('');
 	let gaveBack = $state('');
+	// Unenrolled invitee inline rename / remove state.
+	let renaming = $state<{ id: string; name: string } | null>(null);
+	let removing = $state<string | null>(null);
+	function saveMemberName(e: SubmitEvent) {
+		e.preventDefault();
+		if (!renaming) return;
+		const { id, name } = renaming;
+		const trimmed = name.trim();
+		if (!trimmed) return;
+		act('member', async () => {
+			await renameMember(id, trimmed);
+			renaming = null;
+			load();
+		});
+	}
+	function confirmRemoveMember(id: string) {
+		act('member', async () => {
+			await removeMember(id);
+			removing = null;
+			if (renaming?.id === id) renaming = null;
+			load();
+		});
+	}
 	const memberName = (id: string) => hh.data?.members.find((m) => m.user_id === id)?.display_name ?? t('xfer_someone');
 	function backWhat(f: FormerAccess): string {
 		const s = backSummary(f.categories);
@@ -324,8 +347,30 @@
 					<tbody>
 						{#if hh.data}
 							{#each hh.data.members as m (m.user_id)}
-								<tr class:pending={m.invite_pending}>
-									<td>{matrixRowLabel(m, hh.data.members, cols, t('h1_you'))}{#if m.invite_pending}<span class="dim">{' · ' + t('h1_invite_pending')}</span>{/if}</td>
+								<tr class:pending={!m.enrolled}>
+									<td>
+										{#if renaming?.id === m.user_id}
+											<form class="p2row" style="gap:4px;align-items:center" use:appForm onsubmit={saveMemberName}>
+												<input type="text" required maxlength="80" autocomplete="off" aria-label={t('fm_member_rename')} bind:value={renaming.name} style="min-width:120px;max-width:180px" />
+												<button class="btn sm pri" type="submit" disabled={busy || !renaming.name.trim()}>{t('save')}</button>
+												<button class="btn sm" type="button" onclick={() => (renaming = null)}>{t('cancel')}</button>
+											</form>
+										{:else}
+											{matrixRowLabel(m, hh.data.members, cols, t('h1_you'))}{#if m.invite_pending}<span class="dim">{' · ' + t('h1_invite_pending')}</span>{:else if m.enrolled === false}<span class="dim">{' · ' + t('h1_invite_expired')}</span>{/if}
+											{#if m.enrolled === false && canInvite}
+												<div class="p2row" style="gap:4px;margin-top:4px">
+													{#if removing === m.user_id}
+														<span class="dim" style="font-size:11px">{tf('fm_member_remove_confirm', { name: m.display_name })}</span>
+														<button class="btn sm danger" type="button" disabled={busy} onclick={() => confirmRemoveMember(m.user_id)}>{t('fm_member_remove')}</button>
+														<button class="btn sm" type="button" onclick={() => (removing = null)}>{t('cancel')}</button>
+													{:else}
+														<button class="btn sm" type="button" disabled={busy} onclick={() => { removing = null; renaming = { id: m.user_id, name: m.display_name }; }}>{t('fm_member_rename')}</button>
+														<button class="btn sm" type="button" disabled={busy} onclick={() => { renaming = null; removing = m.user_id; }}>{t('fm_member_remove')}</button>
+													{/if}
+												</div>
+											{/if}
+										{/if}
+									</td>
 									{#each cols as c (c.slug)}
 										{@const r = roleCell(hh.data.grants, m, c.slug, manages(c.slug))}
 										<td>{#if r === '?'}<span class="dim" title={t('h1_grant_unknown')}>?</span>{:else if r}{t('r_' + r).toLowerCase()}{:else}<span class="dim">—</span>{/if}</td>
@@ -341,6 +386,7 @@
 					</tbody>
 				</table>
 				</div>
+				{#if error?.where === 'member'}<div class="p2err" role="alert" style="margin-top:6px" title={error.raw}>{error.text}</div>{/if}
 				{#if hasUnknown}<div class="note" style="margin-top:6px">{t('h1_grant_q')}</div>{/if}
 				{#if hh.error}
 					<div class="note" style="margin-top:6px">{t('h1_grants_me')}</div>
