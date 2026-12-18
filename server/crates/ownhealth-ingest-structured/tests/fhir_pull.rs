@@ -260,6 +260,12 @@ async fn a_legacy_receipt_does_not_hide_the_new_pregnancy_projection() -> R {
     let source = smart_source(&mut tx, &fam, "alex").await?;
     let bytes = searchset("legacy-pregnancy", vec![pregnancy()]);
     let doc = store_pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+    // A legacy connector had already imported this bundle, so its receipt survived in the document's
+    // ledger. Keep that state while replaying the new projection path.
+    sqlx::query("update document set flags = flags || jsonb_build_object('import', true) where id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
     let resource = pregnancy();
     ownhealth_core::dedup::record_pulled(
         &mut tx,
