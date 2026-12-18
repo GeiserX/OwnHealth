@@ -195,10 +195,6 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
             ext.pending_pages.push(page.page_no);
             continue;
         }
-        let has_ocr_layer = page.flags.contains_key("scanner_ocr_layer");
-        if has_ocr_layer {
-            ext.pending_pages.push(page.page_no);
-        }
         let mut spec = ext.template.as_ref().map_or(&*GENERIC, |t| &t.spec);
         let mut result = extract_page(page, spec);
         let mut needs_review = result.needs_review;
@@ -235,7 +231,7 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
                 });
             }
         }
-        if (!has_rows || needs_review) && !has_ocr_layer {
+        if !has_rows || needs_review {
             ext.no_table_pages.push(page.page_no);
             recovered_spanish_lab |= page_is_spanish_lab;
         }

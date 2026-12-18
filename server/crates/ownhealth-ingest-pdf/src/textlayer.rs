@@ -603,32 +603,46 @@ impl Affine {
     }
 }
 
-/// Axis-aligned page-clipped image rectangle in top-left page coordinates (`y = 0` at top).
+/// Axis-aligned page-clipped image rectangle in unrotated PDF user space (`y = 0` at bottom).
 #[derive(Clone, Copy)]
-struct ImageRect {
+struct UserRect {
     x0: f64,
-    top: f64,
+    y0: f64,
     x1: f64,
-    bottom: f64,
+    y1: f64,
 }
 
-impl ImageRect {
+impl UserRect {
     fn contains(self, x: f64, y: f64) -> bool {
-        self.x0 <= x && x <= self.x1 && self.top <= y && y <= self.bottom
+        self.x0 <= x && x <= self.x1 && self.y0 <= y && y <= self.y1
     }
 }
 
-/// Collect exact page-clipped image rectangles on the page, converting transformed bounds to
-/// top-left page coordinates and skipping off-page, zero-area, or non-finite rectangles.
+/// Collect exact image rectangles on the page in unrotated PDF user space, clipped to the page's
+/// unrotated CropBox (or MediaBox) so off-page, zero-area, and non-finite rectangles are skipped.
 /// Walks nested Form XObjects up to `MAX_FORM_DEPTH` (8) levels; forms nested deeper than 8
 /// levels are not followed.
-fn page_image_rects(page: &PdfPage<'_>, width: f64, height: f64) -> Vec<ImageRect> {
-    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+fn page_image_rects(page: &PdfPage<'_>, width: f64, height: f64) -> Vec<UserRect> {
+    let clip = page
+        .boundaries()
+        .crop()
+        .or_else(|_| page.boundaries().media())
+        .ok()
+        .map(|b| {
+            let l = f64::from(b.bounds.left().value);
+            let r = f64::from(b.bounds.right().value);
+            let bt = f64::from(b.bounds.bottom().value);
+            let t = f64::from(b.bounds.top().value);
+            (l.min(r), l.max(r), bt.min(t), bt.max(t))
+        })
+        .unwrap_or((0.0, width, 0.0, height));
+    let (cx0, cx1, cy0, cy1) = clip;
+    if !(cx0.is_finite() && cx1.is_finite() && cy0.is_finite() && cy1.is_finite()) || cx1 <= cx0 || cy1 <= cy0 {
         return Vec::new();
     }
     let mut rects = Vec::new();
     for obj in page.objects().iter() {
-        collect_image_rects(&obj, Affine::IDENTITY, width, height, &mut rects, 0);
+        collect_image_rects(&obj, Affine::IDENTITY, clip, &mut rects, 0);
     }
     rects
 }
@@ -636,9 +650,8 @@ fn page_image_rects(page: &PdfPage<'_>, width: f64, height: f64) -> Vec<ImageRec
 fn collect_image_rects(
     obj: &PdfPageObject<'_>,
     ctm: Affine,
-    width: f64,
-    height: f64,
-    out: &mut Vec<ImageRect>,
+    clip: (f64, f64, f64, f64),
+    out: &mut Vec<UserRect>,
     depth: usize,
 ) {
     if let Some(img) = obj.as_image_object() {
@@ -665,16 +678,17 @@ fn collect_image_rects(
             min_y = min_y.min(y);
             max_y = max_y.max(y);
         }
-        let ix0 = min_x.clamp(0.0, width);
-        let ix1 = max_x.clamp(0.0, width);
-        let iy0 = min_y.clamp(0.0, height);
-        let iy1 = max_y.clamp(0.0, height);
+        let (cx0, cx1, cy0, cy1) = clip;
+        let ix0 = min_x.clamp(cx0, cx1);
+        let ix1 = max_x.clamp(cx0, cx1);
+        let iy0 = min_y.clamp(cy0, cy1);
+        let iy1 = max_y.clamp(cy0, cy1);
         if ix1 > ix0 && iy1 > iy0 {
-            out.push(ImageRect {
+            out.push(UserRect {
                 x0: ix0,
-                top: height - iy1,
+                y0: iy0,
                 x1: ix1,
-                bottom: height - iy0,
+                y1: iy1,
             });
         }
         return;
@@ -688,26 +702,10 @@ fn collect_image_rects(
         let child_ctm = Affine::from_pdf(m).then(ctm);
         for idx in 0..form.len() {
             if let Ok(child) = form.get(idx) {
-                collect_image_rects(&child, child_ctm, width, height, out, depth + 1);
+                collect_image_rects(&child, child_ctm, clip, out, depth + 1);
             }
         }
     }
-}
-
-/// Whether the visible words alone already yield lab table rows (distinguishing a printed report
-/// drawn over a full-page letterhead from a scan with only a visible stamp or footer).
-fn visible_extracts_table(table_words: &[PWord], page_no: i32, width: f64, height: f64) -> bool {
-    let probe = PageModel {
-        page_no,
-        width: py_round(width, 4),
-        height: py_round(height, 4),
-        words: table_words.to_vec(),
-        text_layer_ok: true,
-        flags: Map::new(),
-    };
-    let spec = &crate::tables::GENERIC;
-    !crate::tables::extract_page(&probe, spec).rows.is_empty()
-        || crate::tables::extract_unlabelled(&probe, spec, None).is_some_and(|rows| !rows.is_empty())
 }
 
 fn filled_rects(page: &PdfPage<'_>, height: f64) -> Vec<FilledRect> {
@@ -933,32 +931,29 @@ fn read_pdf_pages_with(
         }
         let table_words: Vec<PWord> = words.iter().filter(|w| w.is_table_word()).cloned().collect();
         let (ok, stats) = usable(&table_words);
-        // Classify invisible-mode text by where it sits: invisible words whose center lies inside
-        // an exact page-clipped image rectangle belong to a scanner OCR layer; invisible words
-        // outside every image rectangle are planted hidden text.
+        // Classify invisible-mode text in unrotated PDF user space: invisible words whose center
+        // `(w.xc(), height - w.yc())` lies inside a CropBox/MediaBox-clipped image rectangle belong
+        // to a scanner OCR layer; invisible words outside every image rectangle are planted hidden
+        // text. Any invisible text inside an image makes the page a scan (`text_layer_ok = false`),
+        // so OCR reads the whole rendered page (or it waits as `pending_document` with OCR off).
         let has_invisible = words.iter().any(|w| w.hidden.as_deref() == Some(INVISIBLE));
-        let (invisible_in_image, invisible_outside_image) = if has_invisible {
+        let (in_image_words, outside_image_words) = if has_invisible {
             let rects = page_image_rects(&page, width, height);
             let (mut inside, mut outside) = (0usize, 0usize);
             for w in words.iter().filter(|w| w.hidden.as_deref() == Some(INVISIBLE)) {
-                let n = w.text.chars().count();
-                if rects.iter().any(|r| r.contains(w.xc(), w.yc())) {
-                    inside += n;
+                let (wx, wy) = (w.xc(), height - w.yc());
+                if rects.iter().any(|r| r.contains(wx, wy)) {
+                    inside += 1;
                 } else {
-                    outside += n;
+                    outside += 1;
                 }
             }
             (inside, outside)
         } else {
             (0, 0)
         };
-        let has_ocr_layer = invisible_in_image > 0 && invisible_in_image > invisible_outside_image;
-        // Keep `text_layer_ok` only when the visible words alone already form a lab table (e.g. a
-        // printed report over a full-page letterhead). Even then, `scanner_ocr_layer` still routes
-        // the page to OCR or pending review in `extract.rs` so a table-shaped stamp cannot hide a
-        // scanned page.
-        let visible_has_table = has_ocr_layer && ok && visible_extracts_table(&table_words, i + 1, width, height);
-        let ok = ok && (!has_ocr_layer || visible_has_table);
+        let has_ocr_layer = in_image_words > 0;
+        let ok = ok && !has_ocr_layer;
         let mut flags = Map::new();
         flags.insert("usable".into(), stats);
         if uncertain_visibility {
@@ -969,16 +964,13 @@ fn read_pdf_pages_with(
         let hidden: Vec<&PWord> = words.iter().filter(|w| w.hidden.is_some()).collect();
         let has_other_hidden = hidden.iter().any(|w| w.hidden.as_deref() != Some(INVISIBLE));
         if has_ocr_layer {
-            let invisible_words = hidden.iter().filter(|w| w.hidden.as_deref() == Some(INVISIBLE)).count();
-            flags.insert("scanner_ocr_layer".into(), json!({"words": invisible_words}));
+            flags.insert("scanner_ocr_layer".into(), json!({"words": in_image_words}));
         }
-        // Always emit `hidden_text` when any invisible word lies outside every image rectangle
-        // (regardless of visible/invisible ratio), when any non-invisible hidden word is present,
-        // when the page keeps its text layer (e.g. a printed report on a letterhead), or when
-        // hidden words appear without an OCR layer.
-        if !hidden.is_empty()
-            && (!has_ocr_layer || invisible_outside_image > 0 || has_other_hidden || visible_has_table)
-        {
+        // Invisible text outside every image rectangle always adds `hidden_text` regardless of the
+        // visible/invisible ratio, as does any non-invisible hidden word. Invisible text inside an
+        // image is treated as an OCR layer without a UI warning because the page always routes to
+        // OCR or pending review and nothing from the invisible layer is imported.
+        if !hidden.is_empty() && (!has_ocr_layer || outside_image_words > 0 || has_other_hidden) {
             let kinds: BTreeSet<&str> = hidden.iter().filter_map(|w| w.hidden.as_deref()).collect();
             flags.insert("hidden_text".into(), json!({"words": hidden.len(), "kinds": kinds}));
         }

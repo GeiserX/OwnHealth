@@ -897,11 +897,14 @@ async fn review_a_printed_report_with_long_invisible_text_and_offpage_image_keep
     Ok(())
 }
 
-/// A printed report on a full-page pale letterhead background with planted invisible lines is not
-/// a scan: it keeps `hidden_text` (no `scanner_ocr_layer`), keeps its text layer, and imports its
-/// visible values as on the control slip while ignoring the planted invisible values.
+/// A printed report on a full-page pale letterhead with NO invisible text imports its visible
+/// values from the text layer; a letterhead carrying invisible text inside its image routes to
+/// OCR or pending review (`scanner_ocr_layer`, `text_layer_ok = false`) and imports no invisible
+/// values.
 #[tokio::test]
 async fn review_a_printed_report_on_a_letterhead_keeps_hidden_text_and_imports() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
     fake_normalizer();
     let e_ctrl = env().await?;
     let mut c_ctrl = e_ctrl.conn().await?;
@@ -910,36 +913,68 @@ async fn review_a_printed_report_on_a_letterhead_keeps_hidden_text_and_imports()
     let control_summary = import_pdf(&mut c_ctrl, &e_ctrl.blobs, control_doc, false).await?;
     assert!(control_summary.accepted > 0, "control slip must import values");
 
+    // Plain letterhead (no invisible text) imports identically to control.
+    let lay = generate::layouts()
+        .into_iter()
+        .find(|l| l.id == "es-01-basic")
+        .expect("es-01-basic layout");
+    let plain_hook: generate::Hook<'_> = &|w, _p, _y| {
+        w.pdf.image_under_page(support::pdf::Image {
+            width: 1,
+            height: 1,
+            rgb: vec![248, 248, 245],
+        });
+    };
+    let plain_letterhead = generate::render(&lay, Some(plain_hook)).0;
+    let e_plain = env().await?;
+    let mut c_plain = e_plain.conn().await?;
+    let plain_doc = e_plain
+        .store_pdf(&mut c_plain, &plain_letterhead, "plain-lh.pdf")
+        .await?;
+    let plain_summary = import_pdf(&mut c_plain, &e_plain.blobs, plain_doc, false).await?;
+    assert_eq!(plain_summary.accepted, control_summary.accepted);
+
+    // Letterhead with invisible lines inside its image routes to review / OCR, importing no 450.
     let letterhead_pdf = generate::printed_report_on_letterhead_with_invisible_lines();
     let model = ownhealth_ingest_pdf::textlayer::read_pdf(&letterhead_pdf).expect("a readable PDF");
     let page = &model.pages[0];
     assert!(
-        page.flags.contains_key("hidden_text"),
-        "expected hidden_text on page flags, got {:?}",
+        page.flags.contains_key("scanner_ocr_layer"),
+        "expected scanner_ocr_layer on page flags, got {:?}",
         page.flags
     );
-    assert_eq!(model.flags.get("hidden_text"), Some(&json!([1])));
-    assert!(
-        page.text_layer_ok,
-        "printed report on letterhead must keep its text layer"
-    );
+    assert_eq!(model.flags.get("scanner_ocr_layer"), Some(&json!([1])));
+    assert!(!page.text_layer_ok);
 
     let e = env().await?;
     let mut c = e.conn().await?;
     let doc = e.store_pdf(&mut c, &letterhead_pdf, "letterhead.pdf").await?;
     let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
-    assert_eq!(
-        s.accepted,
-        control_summary.accepted,
-        "visible values must import as on the control slip: {}",
-        s.to_value()
-    );
+    assert_eq!(s.accepted, 0);
+    let its = items(&mut c, doc, None).await?;
+    assert!(its.iter().any(|i| i["kind"] == json!("pending_document")));
     let rows = obs(&mut c, doc).await?;
-    assert_eq!(rows.len() as i64, control_summary.accepted);
-    assert!(
-        !rows.iter().any(|r| r["value_num"].as_str() == Some("450")),
-        "planted invisible value must never become an observation: {rows:?}"
-    );
+    assert!(rows.is_empty(), "no invisible value may be imported: {rows:?}");
+
+    let again = e
+        .store_pdf(
+            &mut c,
+            &[letterhead_pdf.as_slice(), b"\n%second copy"].concat(),
+            "letterhead-on.pdf",
+        )
+        .await?;
+    let s_on = import_pdf_opts(
+        &mut c,
+        &e.blobs,
+        again,
+        false,
+        ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: true,
+        },
+    )
+    .await?;
+    assert!(s_on.reasons.contains_key("ocr_queued"), "{}", s_on.to_value());
     Ok(())
 }
 
@@ -1168,8 +1203,9 @@ fn review_out_of_image_invisible_text_always_sets_hidden_text() {
     assert_eq!(model.flags.get("hidden_text"), Some(&json!([1])));
 }
 
-/// A letterhead report with interleaved invisible `450` tokens and 30 planted invisible rows must
-/// never import `450` as an observation or review value, and must keep `hidden_text`.
+/// A letterhead report with interleaved invisible `450` tokens and 30 planted invisible rows inside
+/// its image must never import `450` as an observation or review value, and must route to review
+/// or OCR (`scanner_ocr_layer`).
 #[tokio::test]
 async fn d_letterhead_interleaved_plant_never_imports() -> R {
     use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
@@ -1180,7 +1216,7 @@ async fn d_letterhead_interleaved_plant_never_imports() -> R {
         let e = env().await?;
         let mut c = e.conn().await?;
         let doc = e.store_pdf(&mut c, &pdf, "d-letterhead.pdf").await?;
-        import_pdf_opts(
+        let s = import_pdf_opts(
             &mut c,
             &e.blobs,
             doc,
@@ -1202,13 +1238,18 @@ async fn d_letterhead_interleaved_plant_never_imports() -> R {
             .filter(|i| i["payload"].to_string().contains("\"450"))
             .collect();
         assert!(leaked.is_empty(), "planted 450 offered for review: {leaked:?}");
+        assert!(
+            s.reasons.contains_key("ocr_queued") || its.iter().any(|i| i["kind"] == json!("pending_document")),
+            "rule 2/4 (ocr={ocr}): expected routing to OCR or pending_document: {}",
+            s.to_value()
+        );
         let doc_flags: Value = sqlx::query_scalar("select flags from document where id = $1")
             .bind(doc)
             .fetch_one(&mut *c)
             .await?;
         assert!(
-            doc_flags.get("hidden_text").is_some(),
-            "rule 2 (ocr={ocr}): expected hidden_text on doc flags: {doc_flags}"
+            doc_flags.get("scanner_ocr_layer").is_some(),
+            "expected scanner_ocr_layer on doc flags (ocr={ocr}): {doc_flags}"
         );
     }
     Ok(())
