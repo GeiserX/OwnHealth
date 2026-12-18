@@ -2010,23 +2010,15 @@ pub fn judge<'c>(
     Box::pin(async move {
         if obs.category != "laboratory" {
             let received = part.is_some();
-            let sent = obs.fhir.as_ref().map(Received::sent);
-            let orig_fhir_unit = received
-                .then(|| {
-                    sent.and_then(|res| sent_ucum(res, part.unwrap_or_default(), obs.loinc.as_deref()))
-                        .filter(|c| crate::units::is_strict_ucum(c))
-                        .map(|c| crate::units::received_code(&c))
-                })
-                .flatten();
+            let mut orig_src = ValueSource::committing(&obs, part);
+            orig_src.carried_ucum = None;
+            orig_src.unit_cleared = false;
+            let orig_fhir_unit = value_ucum(orig_src, ReviewedUnit::Stored).filter(|c| crate::units::is_strict_ucum(c));
             let explicit_code = if edited.unit {
                 edited.ucum.clone()
-            } else if obs.ref_basis.as_ref().is_some_and(|b| b.unit_cleared) {
-                None
             } else {
-                obs.ref_basis
-                    .as_ref()
-                    .and_then(|b| b.carried_ucum.clone())
-                    .or_else(|| orig_fhir_unit.clone())
+                value_ucum(ValueSource::committing(&obs, part), ReviewedUnit::Edit(edited))
+                    .filter(|c| crate::units::is_strict_ucum(c))
             };
             let non_lab_unit = crate::units::unit_of(explicit_code.as_deref(), obs.printed_unit.as_deref());
             if edited.bounds {
