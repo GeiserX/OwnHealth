@@ -678,6 +678,87 @@ pub async fn corroborating_sources(
     Ok(out)
 }
 
+/// Primary and live corroborating source IDs for a batch of cycle entries and/or intervals on one
+/// profile, plus the deduplicated list of all source IDs to pass through the caller's source gate.
+#[derive(Debug, Default)]
+pub struct CycleRecordSources {
+    pub entry_primary: HashMap<Uuid, String>,
+    pub interval_primary: HashMap<Uuid, String>,
+    pub links: Corroboration,
+    pub all_sources: Vec<String>,
+}
+
+/// Shared cycle read visibility rule: a cycle record is visible iff its primary source and every
+/// live corroborating source link are absent from `hidden`.
+pub fn record_sources_visible<V, S: std::hash::BuildHasher>(
+    primary_src: &str,
+    links: Option<&[String]>,
+    hidden: &HashMap<String, V, S>,
+) -> bool {
+    !hidden.contains_key(primary_src) && links.is_none_or(|srcs| srcs.iter().all(|s| !hidden.contains_key(s)))
+}
+
+impl CycleRecordSources {
+    /// Load primary `src_id`s and live `cycle_source_link` rows for `entry_ids` and `interval_ids`
+    /// on `profile_id`, and collect the deduplicated source IDs to gate.
+    pub async fn load(
+        conn: &mut PgConnection,
+        profile_id: Uuid,
+        entry_ids: &[Uuid],
+        interval_ids: &[Uuid],
+    ) -> Result<Self> {
+        let mut out = Self::default();
+        if entry_ids.is_empty() && interval_ids.is_empty() {
+            return Ok(out);
+        }
+        if !entry_ids.is_empty() {
+            let rows: Vec<(Uuid, String)> =
+                sqlx::query_as("select id, src_id from cycle_entry where profile_id = $1 and id = any($2)")
+                    .bind(profile_id)
+                    .bind(entry_ids)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            out.entry_primary = rows.into_iter().collect();
+        }
+        if !interval_ids.is_empty() {
+            let rows: Vec<(Uuid, String)> =
+                sqlx::query_as("select id, src_id from cycle_interval where profile_id = $1 and id = any($2)")
+                    .bind(profile_id)
+                    .bind(interval_ids)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            out.interval_primary = rows.into_iter().collect();
+        }
+        out.links = corroborating_sources(&mut *conn, profile_id, entry_ids, interval_ids).await?;
+        let mut srcs: Vec<String> = out
+            .entry_primary
+            .values()
+            .chain(out.interval_primary.values())
+            .chain(out.links.entries.values().flatten())
+            .chain(out.links.intervals.values().flatten())
+            .cloned()
+            .collect();
+        srcs.sort_unstable();
+        srcs.dedup();
+        out.all_sources = srcs;
+        Ok(out)
+    }
+
+    pub fn is_entry_visible<V, S: std::hash::BuildHasher>(&self, id: Uuid, hidden: &HashMap<String, V, S>) -> bool {
+        let Some(src) = self.entry_primary.get(&id) else {
+            return false;
+        };
+        record_sources_visible(src, self.links.entries.get(&id).map(Vec::as_slice), hidden)
+    }
+
+    pub fn is_interval_visible<V, S: std::hash::BuildHasher>(&self, id: Uuid, hidden: &HashMap<String, V, S>) -> bool {
+        let Some(src) = self.interval_primary.get(&id) else {
+            return false;
+        };
+        record_sources_visible(src, self.links.intervals.get(&id).map(Vec::as_slice), hidden)
+    }
+}
+
 // ============================================================ History view ====
 
 /// The cycle between two consecutive stored period starts.

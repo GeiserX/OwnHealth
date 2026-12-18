@@ -3731,6 +3731,496 @@ async fn mcp_change_result_filter_fails_closed_without_perm_or_record_kind() -> 
 }
 
 #[tokio::test]
+async fn cycle_373_review_list_batches_accepted_cycle_results_and_shares_visibility_rule() -> R {
+    use anyhow::Context;
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::cycle_history::{CycleIntervalIn, add_interval};
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+    use ownhealth_core::private_records::{CycleEntryIn, add_cycle_entry};
+    use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let alex_user = a.family.user("alex");
+
+    let cgm_bytes = b"date,glucose\n2026-09-01,105\n";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), cgm_bytes)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let cgm_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-373-batch.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(alex),
+                &sha,
+                "text/csv",
+                cgm_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    let cgm_src = ensure_src(
+        &mut tx,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(cgm_doc.id),
+            ..SrcIn::manual(Some(alex_user))
+        }),
+        Some(alex),
+    )
+    .await?;
+    let manual_src = ensure_src(
+        &mut tx,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(alex_user))
+        }),
+        Some(alex),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let perm = effective_permission(&mut tx, &Principal::session(alex_user, a.family.household_id), alex).await?;
+    let vis_e1 = add_cycle_entry(
+        &mut tx,
+        &perm,
+        &CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 9, 1).context("d1")?,
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &SrcRef::Id(manual_src.clone()),
+        "person",
+    )
+    .await?;
+    let hid_e2 = add_cycle_entry(
+        &mut tx,
+        &perm,
+        &CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 9, 2).context("d2")?,
+            flow: Some("heavy".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &SrcRef::Id(cgm_src.clone()),
+        "person",
+    )
+    .await?;
+    let vis_i1 = add_interval(
+        &mut tx,
+        &perm,
+        &CycleIntervalIn {
+            profile_id: alex,
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 9, 1).context("s1")?,
+            end_on: Some(chrono::NaiveDate::from_ymd_opt(2026, 9, 3).context("e1")?),
+            start_precision: Some("day".into()),
+            end_precision: Some("day".into()),
+            classification: Some("recorded".into()),
+            sensitivity: vec![],
+        },
+        &SrcRef::Id(manual_src),
+        "person",
+    )
+    .await?;
+    let hid_i2 = add_interval(
+        &mut tx,
+        &perm,
+        &CycleIntervalIn {
+            profile_id: alex,
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 9, 10).context("s2")?,
+            end_on: Some(chrono::NaiveDate::from_ymd_opt(2026, 9, 13).context("e2")?),
+            start_precision: Some("day".into()),
+            end_precision: Some("day".into()),
+            classification: Some("recorded".into()),
+            sensitivity: vec![],
+        },
+        &SrcRef::Id(cgm_src),
+        "person",
+    )
+    .await?;
+
+    let mut accepted_items = Vec::new();
+    for (record_kind, result_id) in [
+        ("cycle_entry", vis_e1.id),
+        ("cycle_entry", hid_e2.id),
+        ("cycle_interval", vis_i1.id),
+        ("cycle_interval", hid_i2.id),
+    ] {
+        let payload = serde_json::to_value(ownhealth_core::review::McpChange {
+            draft: ownhealth_core::review::ChangeDraft {
+                record_kind: record_kind.into(),
+                op: ownhealth_core::review::ChangeOp::Add,
+                target: None,
+                reason: None,
+                fields: None,
+                based_on: Vec::new(),
+            },
+            category: "read:records".into(),
+            sensitive: true,
+            manage: false,
+            checks: Vec::new(),
+            previous_fields: serde_json::Map::new(),
+            next_fields: None,
+            required_documents: Vec::new(),
+            replaces_note: None,
+        })?;
+        let item_id = create_item(
+            &mut tx,
+            &ReviewItemIn {
+                household_id: Some(a.family.household_id),
+                profile_id: Some(alex),
+                kind: ownhealth_core::review::MCP_CHANGE_KIND.into(),
+                payload,
+                ..ReviewItemIn::default()
+            },
+        )
+        .await?;
+        sqlx::query(
+            "update review_item set status = 'accepted', decided_by = $1, decided_at = now(), result_ids = $2 where id = $3",
+        )
+        .bind(alex_user)
+        .bind(vec![result_id])
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await?;
+        accepted_items.push((item_id, result_id));
+    }
+    tx.commit().await?;
+
+    // Grant sam Cycle read access (`read:records` + `read:sensitive`), WITHOUT `read:wearables`.
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories, granted_by) \
+         values ($1, $2, 'caregiver', $3, $4) \
+         on conflict (profile_id, user_id) do update set role = excluded.role, categories = excluded.categories",
+    )
+    .bind(alex)
+    .bind(a.family.user("sam"))
+    .bind(&["read:records", "read:sensitive"][..])
+    .bind(alex_user)
+    .execute(&a.rt.pool)
+    .await?;
+
+    // Sam sees only the visible cycle entry and interval result_ids; CGM-backed ones are omitted.
+    let (s, sam_list) = a.get("sam", "/review?status=accepted&limit=50").await?;
+    assert_eq!(s, StatusCode::OK, "{sam_list}");
+    let sam_items = sam_list["items"].as_array().context("sam items")?;
+    let sam_by_id: std::collections::HashMap<String, Value> = sam_items
+        .iter()
+        .filter_map(|v| Some((v["id"].as_str()?.to_string(), v.clone())))
+        .collect();
+    assert_eq!(
+        sam_by_id[&accepted_items[0].0.to_string()]["result_ids"],
+        json!([vis_e1.id])
+    );
+    assert_eq!(sam_by_id[&accepted_items[1].0.to_string()]["result_ids"], json!([]));
+    assert_eq!(
+        sam_by_id[&accepted_items[2].0.to_string()]["result_ids"],
+        json!([vis_i1.id])
+    );
+    assert_eq!(sam_by_id[&accepted_items[3].0.to_string()]["result_ids"], json!([]));
+
+    // Alex sees all four result_ids.
+    let (s, alex_list) = a.get("alex", "/review?status=accepted&limit=50").await?;
+    assert_eq!(s, StatusCode::OK, "{alex_list}");
+    let alex_items = alex_list["items"].as_array().context("alex items")?;
+    let alex_by_id: std::collections::HashMap<String, Value> = alex_items
+        .iter()
+        .filter_map(|v| Some((v["id"].as_str()?.to_string(), v.clone())))
+        .collect();
+    for (item_id, result_id) in &accepted_items {
+        assert_eq!(alex_by_id[&item_id.to_string()]["result_ids"], json!([result_id]));
+    }
+
+    // Verify #373 architectural invariants:
+    // (1) All three cycle visibility callers share `ownhealth_core::cycle_history`'s visibility helper.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .context("crates dir")?;
+    let change_src = std::fs::read_to_string(root.join("ownhealth-mcp/src/tools/change.rs"))?;
+    let cycle_src = std::fs::read_to_string(root.join("ownhealth-api/src/routes/cycle.rs"))?;
+    let review_src = std::fs::read_to_string(root.join("ownhealth-api/src/routes/review.rs"))?;
+    assert!(
+        change_src.contains("CycleRecordSources::load"),
+        "visible_cycle_result_ids must use shared ownhealth_core::cycle_history::CycleRecordSources::load"
+    );
+    assert!(
+        cycle_src.contains("record_sources_visible") && cycle_src.contains("CycleRecordSources::load"),
+        "routes/cycle.rs must use shared ownhealth_core::cycle_history visibility helpers"
+    );
+    // (2) Review list batches accepted cycle result_ids in one pass per (profile, kind) via CycleResultBatch.
+    assert!(
+        review_src.contains("CycleResultBatch::read"),
+        "routes/review.rs list must batch accepted cycle result_ids via CycleResultBatch::read"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break_glass() -> R {
+    use anyhow::Context;
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+    use ownhealth_core::private_records::{CycleEntryIn, add_cycle_entry};
+    use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let alex_user = a.family.user("alex");
+    let sam_user = a.family.user("sam");
+
+    let cgm_bytes = b"date,glucose\n2026-09-05,108\n";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), cgm_bytes)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let cgm_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-373-offpage.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(alex),
+                &sha,
+                "text/csv",
+                cgm_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    let cgm_src = ensure_src(
+        &mut tx,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            label: Some("cgm-373-offpage".into()),
+            ..SrcIn::manual(Some(alex_user))
+        }),
+        Some(alex),
+    )
+    .await?;
+    let cgm_obs = lane_i::obs(alex, "108", json!({"document_id": cgm_doc.id}));
+    ownhealth_core::observations::commit_observation(
+        &mut tx,
+        &cgm_obs,
+        &SrcRef::Id(cgm_src.clone()),
+        ownhealth_core::observations::CommitOptions::new("person"),
+    )
+    .await?;
+    let manual_src = ensure_src(
+        &mut tx,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(alex_user))
+        }),
+        Some(alex),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let perm = effective_permission(&mut tx, &Principal::session(alex_user, a.family.household_id), alex).await?;
+    let cgm_old = add_cycle_entry(
+        &mut tx,
+        &perm,
+        &CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 9, 5).context("d1")?,
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &SrcRef::Id(cgm_src.clone()),
+        "person",
+    )
+    .await?;
+    let manual_mid = add_cycle_entry(
+        &mut tx,
+        &perm,
+        &CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 9, 6).context("d2")?,
+            flow: Some("medium".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &SrcRef::Id(manual_src),
+        "person",
+    )
+    .await?;
+    let cgm_new = add_cycle_entry(
+        &mut tx,
+        &perm,
+        &CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 9, 7).context("d3")?,
+            flow: Some("heavy".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &SrcRef::Id(cgm_src),
+        "person",
+    )
+    .await?;
+
+    let mut item_ids = Vec::new();
+    for (mins_ago, result_id) in [(3_i32, cgm_old.id), (2_i32, manual_mid.id), (1_i32, cgm_new.id)] {
+        let payload = serde_json::to_value(ownhealth_core::review::McpChange {
+            draft: ownhealth_core::review::ChangeDraft {
+                record_kind: "cycle_entry".into(),
+                op: ownhealth_core::review::ChangeOp::Add,
+                target: None,
+                reason: None,
+                fields: None,
+                based_on: Vec::new(),
+            },
+            category: "read:records".into(),
+            sensitive: true,
+            manage: false,
+            checks: Vec::new(),
+            previous_fields: serde_json::Map::new(),
+            next_fields: None,
+            required_documents: Vec::new(),
+            replaces_note: None,
+        })?;
+        let item_id = create_item(
+            &mut tx,
+            &ReviewItemIn {
+                household_id: Some(a.family.household_id),
+                profile_id: Some(alex),
+                kind: ownhealth_core::review::MCP_CHANGE_KIND.into(),
+                payload,
+                ..ReviewItemIn::default()
+            },
+        )
+        .await?;
+        sqlx::query(
+            "update review_item \
+             set status = 'accepted', decided_by = $1, decided_at = now(), \
+                 created_at = now() - ($4::int * interval '1 minute'), result_ids = $2 \
+             where id = $3",
+        )
+        .bind(alex_user)
+        .bind(vec![result_id])
+        .bind(item_id)
+        .bind(mins_ago)
+        .execute(&mut *tx)
+        .await?;
+        item_ids.push(item_id);
+    }
+    tx.commit().await?;
+
+    // Sam has Cycle review + labs access, and `read:wearables` ONLY via break-glass.
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories, granted_by) \
+         values ($1, $2, 'caregiver', $3, $4) \
+         on conflict (profile_id, user_id) do update set role = excluded.role, categories = excluded.categories",
+    )
+    .bind(alex)
+    .bind(sam_user)
+    .bind(&["read:records", "read:sensitive", "read:labs"][..])
+    .bind(alex_user)
+    .execute(&a.rt.pool)
+    .await?;
+    let bg_id: Uuid = sqlx::query_scalar(
+        "insert into break_glass_request \
+         (profile_id, contact_user_id, categories, reason, requested_at, activates_at, owner_feed_at, activated_at, expires_at, status) \
+         values ($1, $2, array['read:wearables'], 'Emergency review', now() - interval '2 minutes', \
+                 now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', \
+                 now() + interval '1 day', 'active') \
+         returning id",
+    )
+    .bind(alex)
+    .bind(sam_user)
+    .fetch_one(&a.rt.pool)
+    .await?;
+
+    // Page returns only the middle manual item; cgm_new (skipped by offset) and cgm_old (past limit) are off-page.
+    let (s, page) = a.get("sam", "/review?status=accepted&offset=1&limit=1").await?;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().context("page items")?;
+    assert_eq!(items.len(), 1, "{page}");
+    assert_eq!(items[0]["id"], item_ids[1].to_string());
+    assert_eq!(items[0]["result_ids"], json!([manual_mid.id]));
+
+    let bg_audit: i64 = sqlx::query_scalar(
+        "select count(*) from audit_event where action = 'break_glass.use' and resource_ids = array[$1::text]",
+    )
+    .bind(bg_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let bg_notice: i64 = sqlx::query_scalar(
+        "select count(*) from notification_outbox where kind = 'break_glass.use' and request_id = $1",
+    )
+    .bind(bg_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(bg_audit, 0, "off-page CGM items must not record break_glass.use audit");
+    assert_eq!(
+        bg_notice, 0,
+        "off-page CGM items must not record break_glass.use notice"
+    );
+
+    // Positive control: returning all 3 items includes the CGM-backed result_ids and records break_glass.use.
+    let (s, full) = a.get("sam", "/review?status=accepted&limit=3").await?;
+    assert_eq!(s, StatusCode::OK, "{full}");
+    let full_items = full["items"].as_array().context("full items")?;
+    assert_eq!(full_items.len(), 3, "{full}");
+    assert_eq!(full_items[0]["result_ids"], json!([cgm_old.id]));
+    assert_eq!(full_items[1]["result_ids"], json!([manual_mid.id]));
+    assert_eq!(full_items[2]["result_ids"], json!([cgm_new.id]));
+
+    let bg_audit_after: i64 = sqlx::query_scalar(
+        "select count(*) from audit_event where action = 'break_glass.use' and resource_ids = array[$1::text]",
+    )
+    .bind(bg_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let bg_notice_after: i64 = sqlx::query_scalar(
+        "select count(*) from notification_outbox where kind = 'break_glass.use' and request_id = $1",
+    )
+    .bind(bg_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        bg_audit_after, 1,
+        "returned CGM items must record break_glass.use audit"
+    );
+    assert_eq!(
+        bg_notice_after, 1,
+        "returned CGM items must record break_glass.use notice"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rederive_diff_items_include_observation_and_document_detail() -> R {
     let a = app().await?;
     let profile_id = a.family.profile("alex");
@@ -3821,15 +4311,25 @@ async fn rederive_diff_items_include_observation_and_document_detail() -> R {
     assert_eq!(row["document_id"], doc_id.to_string(), "{row}");
     assert_eq!(row["document_name"], "synthetic_panel_alpha.pdf", "{row}");
     assert_eq!(row["effective_at"], "2025-02-10T09:00:00Z", "{row}");
-    assert_eq!(row["changed"]["alias_group"], json!(["unmapped:colesterol_ldl_sintetico", "ldl_c"]), "{row}");
+    assert_eq!(
+        row["changed"]["alias_group"],
+        json!(["unmapped:colesterol_ldl_sintetico", "ldl_c"]),
+        "{row}"
+    );
     assert_eq!(row["changed"]["loinc"], json!([null, "13457-7"]), "{row}");
 
     // GET /review/{id} must return the same enriched detail
     let item_id = items[0]["id"].as_str().expect("item id");
     let (s, single) = a.get("alex", &format!("/review/{item_id}")).await?;
     assert_eq!(s, StatusCode::OK, "{single}");
-    assert_eq!(single["payload"]["rows"][0]["printed_name"], "Colesterol LDL sintético", "{single}");
-    assert_eq!(single["payload"]["rows"][0]["document_name"], "synthetic_panel_alpha.pdf", "{single}");
+    assert_eq!(
+        single["payload"]["rows"][0]["printed_name"], "Colesterol LDL sintético",
+        "{single}"
+    );
+    assert_eq!(
+        single["payload"]["rows"][0]["document_name"], "synthetic_panel_alpha.pdf",
+        "{single}"
+    );
 
     Ok(())
 }
