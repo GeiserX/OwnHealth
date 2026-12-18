@@ -1616,7 +1616,9 @@ async fn move_waits_for_retry_locked_held_locks() -> R {
     let sb = SecretBox::from_settings(&env.ctx.settings)?;
     let retrying = tokio::spawn(async move {
         let mut tx = pool.begin().await?;
-        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *tx).await?;
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await?;
         let _ = pid_tx.send(pid);
         let opened = email::retry_locked_paused(&mut tx, &blobs, &sb, rule, None, Some((paused_tx, resume_rx))).await?;
         tx.commit().await?;

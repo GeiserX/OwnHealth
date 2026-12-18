@@ -622,15 +622,7 @@ impl LockPlan for RetryLockedPlan {
                     .blob(profile_id, &sha, BlobMode::Shared)
                     .document(original, RowMode::Share)
                     .review_item(item_id);
-                matched.push((
-                    item_id,
-                    original,
-                    household_id,
-                    profile_id,
-                    source_id,
-                    sha,
-                    filename,
-                ));
+                matched.push((item_id, original, household_id, profile_id, source_id, sha, filename));
             }
             if matched.is_empty() {
                 return Ok(None);
