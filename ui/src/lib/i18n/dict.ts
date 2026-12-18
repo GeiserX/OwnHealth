@@ -3,6 +3,14 @@
 
 export const dict = {
 	en: {
+		i2_recheck_unavailable: "This item has insufficient saved FHIR content for a new check.",
+		i2_recheck_button: "New check",
+		i2_recheck_results: "Current checks",
+		i2_recheck_manual: "The item stays open. Approval is manual.",
+		i2_recheck_clear: "No failed checks.",
+		i2_recheck_exact: "Exact time",
+		i2_recheck_date: "Date only",
+		i2_recheck_unspecified: "Time not specified",
 		// ---- Health log: pregnancy_episode ----
 		hl_sensitive_only: "Your access does not include sensitive records, and every entry here is one.",
 		hl_pregnancy_episode_title: "Pregnancies",
@@ -3327,6 +3335,14 @@ export const dict = {
 		fu_mon_token_d: "A token an uptime monitor (Uptime Kuma or similar) uses to read whether this inbox works. It reads nothing else.",
 	},
 	es: {
+		i2_recheck_unavailable: "El contenido FHIR guardado no es suficiente para comprobar este elemento de nuevo.",
+		i2_recheck_button: "Nueva comprobación",
+		i2_recheck_results: "Comprobaciones actuales",
+		i2_recheck_manual: "El elemento sigue abierto. La aprobación es manual.",
+		i2_recheck_clear: "Ninguna comprobación fallida.",
+		i2_recheck_exact: "Hora exacta",
+		i2_recheck_date: "Solo fecha",
+		i2_recheck_unspecified: "Hora no especificada",
 		// ---- Health log: pregnancy_episode ----
 		hl_sensitive_only: "Tu acceso no incluye registros sensibles, y todo lo de aquí lo es.",
 		hl_pregnancy_episode_title: "Embarazos",

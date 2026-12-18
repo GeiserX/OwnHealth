@@ -1276,3 +1276,11 @@ export interface BrandsFound {
 	directory: BrandDirectory | null;
 	results: BrandHit[];
 }
+
+/** Current checks are a preview. The original review item stays open. */
+export interface ReviewRecheck {
+	checks: Check[];
+	reasons: string[];
+	effective_at: IsoDateTime | null;
+	effective_precision: 'exact' | 'date' | 'unspecified';
+}

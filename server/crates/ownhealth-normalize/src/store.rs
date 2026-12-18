@@ -58,22 +58,23 @@ pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, false, None).await
+    normalize_with_previous(conn, row, None, None, false, None, false).await
 }
 
 /// Normalize a row from a structured source that sent a UCUM code: the code is the unit, read by
 /// `units::read_code`, so a printed spelling never changes what a valid code means.
+/// FHIR callers use this entry point even when the resource has no UCUM code.
 pub async fn normalize_coded_row(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
     unit_ucum: Option<&str>,
 ) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, false, unit_ucum).await
+    normalize_with_previous(conn, row, None, None, false, unit_ucum, true).await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, true, None).await
+    normalize_with_previous(conn, row, None, None, true, None, false).await
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -110,7 +111,7 @@ pub async fn normalize_correction(
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
-    normalize_with_previous(conn, row, Some(previous), corrected_value, false, None).await
+    normalize_with_previous(conn, row, Some(previous), corrected_value, false, None, false).await
 }
 
 async fn normalize_with_previous(
@@ -120,6 +121,7 @@ async fn normalize_with_previous(
     corrected_value: Option<ParsedValue>,
     pdf: bool,
     unit_ucum: Option<&str>,
+    structured: bool,
 ) -> Result<Normalized> {
     let prof = profile(&mut *conn, row.profile_id).await?;
     let unchanged_value = previous.filter(|old| corrected_value.is_none() && old.printed_value == row.printed_value);
@@ -279,7 +281,7 @@ async fn normalize_with_previous(
             .then(|| row.printed_value.trim().to_string())
             .filter(|s| crate::text::is_meaningful_text(s))
     };
-    checks.extend(duplicates(&mut *conn, row, &derived, &pv).await?);
+    checks.extend(duplicates(&mut *conn, row, &derived, &pv, structured).await?);
     let ref_applies = range
         .as_ref()
         .map(|r| r.applies_to.clone())
@@ -376,9 +378,11 @@ async fn duplicates(
     row: &RowIn<'_>,
     derived: &Derived,
     pv: &ParsedValue,
+    structured: bool,
 ) -> Result<Vec<Check>> {
     let (profile_id, effective_at, document_id) = (row.profile_id, row.effective_at, row.document_id);
-    // When both sides state their timing, exact times match by instant, or by the same wall-clock
+    // Two FHIR exact times match only by instant. Other sources keep the same wall-clock
+    // compatibility below for PDFs. Exact times match by instant, or by the same wall-clock
     // time when at least one side is stored at +00:00 (a PDF prints its time without a zone and is
     // stored there); two times with real, different zones never match by wall clock. Any other
     // pair matches by calendar day. A legacy row ('unspecified', on either side) has no zone, so no
@@ -391,7 +395,8 @@ async fn duplicates(
          and superseded_at is null and case \
            when effective_precision = 'unspecified' or $4 = 'unspecified' then effective_at between $5 and $6 \
            when effective_precision = 'exact' and $4 = 'exact' then effective_at = $3 \
-             or ((effective_offset_minutes = 0 or $9 = 0) \
+             or ((not $10 or not exists (select 1 from src where src.id = observation.src_id and src.kind = 'fhir_import')) \
+               and (effective_offset_minutes = 0 or $9 = 0) \
                and (effective_at at time zone 'UTC') + effective_offset_minutes * interval '1 minute' = $7) \
            else effective_date = $8 end \
          order by effective_at, id",
@@ -405,6 +410,7 @@ async fn duplicates(
     .bind(effective_at.naive_local())
     .bind(effective_at.date_naive())
     .bind(effective_at.offset().local_minus_utc() / 60)
+    .bind(structured)
     .fetch_all(conn)
     .await?;
     if rows.is_empty() {

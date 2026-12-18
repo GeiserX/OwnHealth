@@ -1374,3 +1374,146 @@ async fn an_empty_pull_labelled_sensitive_is_a_sensitive_document() -> R {
     );
     Ok(())
 }
+
+/// The reported longitudinal pressure readings are separate measurements, not revisions.
+#[tokio::test]
+async fn blood_pressure_pulls_keep_distinct_times_and_replay_nothing() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let start = chrono::DateTime::parse_from_rfc3339("2026-02-01T09:00:00Z")?;
+    let mut resources = vec![];
+    for (index, (first, second, seconds)) in [
+        (77, 83, 3 * 3600 + 50 * 60),
+        (77, 79, 16 * 3600 + 46 * 60),
+        (89, 78, 4 * 60),
+        (81, 86, 23 * 3600 + 52 * 60),
+        (92, 100, 53),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (side, value, delta) in [(0, first, 0), (1, second, seconds)] {
+            let mut pressure = bp("1");
+            pressure["id"] = json!(format!("pressure-{index}-{side}"));
+            pressure["effectiveDateTime"] = json!(
+                (start + chrono::Duration::days(index as i64 * 3) + chrono::Duration::seconds(delta)).to_rfc3339()
+            );
+            for component in pressure["component"].as_array_mut().expect("pressure components") {
+                component["valueQuantity"]["unit"] = json!("mmHg");
+                component["valueQuantity"]["code"] = json!("mm[Hg]");
+                component["valueQuantity"]["system"] = json!("http://unitsofmeasure.org");
+            }
+            pressure["component"][1]["valueQuantity"]["value"] = json!(value);
+            resources.push(pressure);
+        }
+    }
+    let bytes = searchset("pressures", resources.clone());
+    let (_, first) = pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+    assert_eq!(
+        (first.new, first.summary.accepted, first.summary.queued),
+        (10, 20, 0),
+        "{first:?}"
+    );
+    let (_, replay) = pull(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        source,
+        &searchset("again", resources.clone()),
+    )
+    .await?;
+    assert_eq!(
+        (replay.new, replay.summary.accepted, replay.summary.queued),
+        (0, 0, 0),
+        "{replay:?}"
+    );
+    let stored: Vec<(String, Option<String>, String)> = sqlx::query_as(
+        "select o.effective_precision, s.import_ref, s.kind from observation o join src s on s.id = o.src_id where o.profile_id = $1"
+    ).bind(fam.profile("alex")).fetch_all(&mut *tx).await?;
+    assert_eq!(stored.len(), 20);
+    assert!(stored.iter().all(|(precision, reference, kind)| {
+        precision == "exact"
+            && kind == "fhir_import"
+            && reference
+                .as_ref()
+                .is_some_and(|reference| reference.contains("#component"))
+    }));
+    // A changed value under the same ID stays a revision, even if its time also changes.
+    let mut changed = resources[0].clone();
+    changed["meta"]["versionId"] = json!("2");
+    changed["effectiveDateTime"] = json!("2026-02-01T10:00:00Z");
+    changed["component"][1]["valueQuantity"]["value"] = json!(84);
+    let (_, revision) = pull(&mut tx, &env.blobs, &fam, source, &searchset("changed", vec![changed])).await?;
+    assert_eq!(revision.summary.queued, 2, "{revision:?}");
+    let held = open_items(&mut tx, fam.profile("alex")).await?;
+    assert!(held.iter().all(|item| item.reasons.contains(&"conflict".into())));
+    for item in held {
+        let checked = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, &item).await?;
+        assert!(
+            checked["reasons"]
+                .as_array()
+                .expect("reasons")
+                .contains(&json!("conflict")),
+            "{checked}"
+        );
+        assert_eq!(checked["effective_precision"], "exact");
+        review::accept(&mut tx, item.id, fam.user("alex"), None).await?;
+    }
+    let current: i64 =
+        sqlx::query_scalar("select count(*) from observation where profile_id = $1 and superseded_at is null")
+            .bind(fam.profile("alex"))
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(current, 20);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rechecking_a_pressure_panel_uses_the_selected_component() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let mut pressure = bp("1");
+    for component in pressure["component"].as_array_mut().expect("components") {
+        component["valueQuantity"]["unit"] = json!("mmHg");
+        component["valueQuantity"]["code"] = json!("mm[Hg]");
+        component["valueQuantity"]["system"] = json!("http://unitsofmeasure.org");
+    }
+    pressure["component"][1]["valueQuantity"]["value"] = json!(1);
+    let (_, summary) = pull(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        source,
+        &searchset("bad-pressure", vec![pressure]),
+    )
+    .await?;
+    assert_eq!(
+        (summary.summary.accepted, summary.summary.queued),
+        (1, 1),
+        "{summary:?}"
+    );
+    let held = open_items(&mut tx, fam.profile("alex")).await?;
+    assert_eq!(held.len(), 1);
+    assert!(
+        held[0].payload["src"]["import_ref"]
+            .as_str()
+            .expect("reference")
+            .ends_with("#component1")
+    );
+    let before = serde_json::to_value(&held[0])?;
+    let checked = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, &held[0]).await?;
+    assert!(
+        checked["reasons"]
+            .as_array()
+            .expect("reasons")
+            .contains(&json!("implausible")),
+        "{checked}"
+    );
+    let after = review::get_item(&mut tx, held[0].id).await?.expect("item");
+    assert_eq!(before, serde_json::to_value(after)?);
+    Ok(())
+}

@@ -665,6 +665,17 @@ fn obs_row(
         .unwrap_or_else(|| "unnamed".into());
     let loinc = loinc_of(code);
     let mut checks = val.checks;
+    // The shipped LOINC cut has no diastolic group. Use the same broad pressure limits as
+    // the Garmin importer until this code has a terminology mapping. These are input checks,
+    // not reference ranges; values outside them need a person's review.
+    if loinc.as_deref() == Some("8462-4")
+        && val.unit_ucum.as_deref() == Some("mm[Hg]")
+        && val
+            .value_num
+            .is_some_and(|value| value < Decimal::from(15) || value > Decimal::from(300))
+    {
+        checks.push(Check::fail("plausibility", "implausible"));
+    }
     if !loinc_valid(loinc.as_deref()) {
         checks.push(Check {
             detail: Some(loinc.clone().unwrap_or_else(|| "no LOINC coding".into())),
@@ -2525,6 +2536,34 @@ mod tests {
                 archive_screen(&with(json!([{"system": family::SENSITIVITY_TAG, "code": "genetic"}]))),
                 Some(Mapped::Unmapped(_))
             ));
+        }
+    }
+
+    #[test]
+    fn diastolic_pressures_outside_the_existing_device_limits_need_review() {
+        for (value, implausible) in [
+            (1, true),
+            (14, true),
+            (15, false),
+            (83, false),
+            (300, false),
+            (301, true),
+        ] {
+            let resource = json!({"resourceType": "Observation", "status": "final",
+                "code": {"coding": [{"system": LOINC, "code": "8462-4"}]},
+                "effectiveDateTime": "2026-02-01T09:00:00Z",
+                "valueQuantity": {"value": value, "code": "mm[Hg]", "system": UCUM}});
+            let Mapped::Observations(rows) = observation(&resource) else {
+                panic!("pressure row");
+            };
+            assert_eq!(
+                rows[0]
+                    .checks
+                    .iter()
+                    .any(|check| check.reason.as_deref() == Some("implausible")),
+                implausible,
+                "{value}"
+            );
         }
     }
 }

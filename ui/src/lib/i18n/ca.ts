@@ -2,6 +2,14 @@
 import type { Table } from './langs.ts';
 
 export const ca: Table = {
+	i2_recheck_unavailable: "El contingut FHIR desat no és suficient per tornar a comprovar aquest element.",
+	i2_recheck_button: "Nova comprovació",
+	i2_recheck_results: "Comprovacions actuals",
+	i2_recheck_manual: "L’element continua obert. L’aprovació és manual.",
+	i2_recheck_clear: "Cap comprovació fallida.",
+	i2_recheck_exact: "Hora exacta",
+	i2_recheck_date: "Només data",
+	i2_recheck_unspecified: "Hora no especificada",
 	// ---- Health log: pregnancy_episode ----
 	hl_sensitive_only: "El teu accés no inclou registres sensibles, i tot el que hi ha aquí ho és.",
 	hl_pregnancy_episode_title: "Embarassos",
