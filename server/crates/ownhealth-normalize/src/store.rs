@@ -1883,13 +1883,15 @@ fn strip_thousands_commas(text: &str) -> Option<String> {
     use regex::Regex;
     use std::sync::LazyLock;
 
-    static NUM_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9][0-9.,]*").expect("static regex"));
-    static THOUSANDS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[1-9]\d{0,2}(?:,\d{3})+$").expect("static regex"));
+    static NUM_TOKEN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[0-9][0-9.,]*").ok());
+    static THOUSANDS: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[1-9]\d{0,2}(?:,\d{3})+$").ok());
+    let (Some(num_token), Some(thousands)) = (NUM_TOKEN.as_ref(), THOUSANDS.as_ref()) else {
+        return None;
+    };
 
     let bytes = text.as_bytes();
     let mut has_thousands = false;
-    for m in NUM_TOKEN.find_iter(text) {
+    for m in num_token.find_iter(text) {
         let tok = m.as_str();
         if !tok.contains(',') {
             continue;
@@ -1899,7 +1901,7 @@ fn strip_thousands_commas(text: &str) -> Option<String> {
             || (m.start() > 0 && matches!(bytes[m.start() - 1], b'_' | b'.' | b','));
         let next_bad = m.end() < bytes.len()
             && (bytes[m.end()].is_ascii_alphanumeric() || matches!(bytes[m.end()], b'_' | b'.' | b','));
-        if prev_bad || next_bad || !THOUSANDS.is_match(tok) {
+        if prev_bad || next_bad || !thousands.is_match(tok) {
             return None;
         }
         has_thousands = true;
@@ -1908,7 +1910,7 @@ fn strip_thousands_commas(text: &str) -> Option<String> {
         return None;
     }
     Some(
-        NUM_TOKEN
+        num_token
             .replace_all(text, |caps: &regex::Captures<'_>| {
                 let tok = &caps[0];
                 if tok.contains(',') {

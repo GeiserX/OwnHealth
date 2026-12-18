@@ -991,13 +991,11 @@ async fn split_panel_merges_and_dedups_existing_has_member() -> R {
         .iter()
         .filter_map(|m| m["reference"].as_str())
         .collect();
-    assert!(
-        refs.contains(&"Observation/standalone-obs-1"),
-        "existing standalone hasMember must be preserved: {root}"
-    );
-    assert!(
-        refs.contains(&format!("Observation/{}", ids[1]).as_str()),
-        "split component must be merged into hasMember: {root}"
+    let comp_ref = format!("Observation/{}", ids[1]);
+    assert_eq!(
+        refs,
+        vec!["Observation/standalone-obs-1", comp_ref.as_str()],
+        "existing duplicate hasMember must be deduped in order and merged with split component: {root}"
     );
     Ok(())
 }

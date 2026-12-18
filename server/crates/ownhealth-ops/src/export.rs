@@ -360,23 +360,24 @@ fn merge_has_member(obj: &mut Map<String, Value>, members: Vec<Value>) {
     if members.is_empty() {
         return;
     }
-    let mut existing = match obj.get("hasMember") {
+    let existing = match obj.get("hasMember") {
         Some(Value::Array(a)) => a.clone(),
         _ => Vec::new(),
     };
-    for m in members {
+    let mut merged: Vec<Value> = Vec::with_capacity(existing.len() + members.len());
+    for m in existing.into_iter().chain(members) {
         let m_ref = m.get("reference").and_then(Value::as_str);
-        let dup = existing
+        let dup = merged
             .iter()
             .any(|e| match (e.get("reference").and_then(Value::as_str), m_ref) {
                 (Some(a), Some(b)) => a == b,
                 _ => e == &m,
             });
         if !dup {
-            existing.push(m);
+            merged.push(m);
         }
     }
-    obj.insert("hasMember".into(), Value::Array(existing));
+    obj.insert("hasMember".into(), Value::Array(merged));
 }
 
 /// Fixed UUID v5 namespace for valueless split-panel wrapper Observations.
@@ -1621,5 +1622,33 @@ mod tests {
             location(id, Some(1), Some(&[56.0, 600.45, 1.0, 2.5])),
             format!("{{\"document_id\": \"{id}\", \"page\": 1, \"bbox\": [56.0, 600.45, 1.0, 2.5]}}")
         );
+    }
+
+    #[test]
+    fn merge_has_member_dedups_existing_and_incoming_in_order() {
+        let mut obj = Map::new();
+        obj.insert(
+            "hasMember".into(),
+            json!([
+                {"reference": "Observation/a"},
+                {"reference": "Observation/b"},
+                {"reference": "Observation/a"},
+            ]),
+        );
+        merge_has_member(
+            &mut obj,
+            vec![
+                json!({"reference": "Observation/b"}),
+                json!({"reference": "Observation/c"}),
+                json!({"reference": "Observation/c"}),
+            ],
+        );
+        let refs: Vec<&str> = obj["hasMember"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["reference"].as_str())
+            .collect();
+        assert_eq!(refs, vec!["Observation/a", "Observation/b", "Observation/c"]);
     }
 }
