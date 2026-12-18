@@ -165,7 +165,7 @@ fn bounds_unit<'a>(
         None => (display.or(ucum), ucum),
         Some(RefBasis { unit: None, .. }) => (None, None),
         Some(RefBasis { unit: Some(u), .. }) if Some(u.as_str()) == ucum => (display.or(ucum), ucum),
-        Some(RefBasis { unit: Some(u), .. }) => (Some(u.as_str()), None),
+        Some(RefBasis { unit: Some(u), .. }) => (Some(u.as_str()), Some(u.as_str())),
     }
 }
 
@@ -389,11 +389,21 @@ impl<'a> Judged<'a> {
         }
     }
 
+    /// Effective display unit for this row's value and same-scale range endpoints: `carried_ucum`
+    /// only when an archive approval explicitly re-expressed the row while keeping `printed_unit`
+    /// as evidence, else `printed_unit`.
+    fn display_unit(&self) -> Option<&'a str> {
+        self.basis
+            .filter(|b| b.reexpressed)
+            .and_then(|b| b.carried_ucum.as_deref())
+            .or(self.printed_unit)
+    }
+
     /// `referenceRange`: the stored bounds, each endpoint in the unit of its basis ([`bounds_unit`]),
     /// the selected range's age/sex applicability (`ref_applies`), and the printed text; none when
     /// the row stores neither.
     fn reference_range(&self) -> Value {
-        let (unit, code) = bounds_unit(self.basis, self.printed_unit, self.unit_ucum);
+        let (unit, code) = bounds_unit(self.basis, self.display_unit(), self.unit_ucum);
         // an endpoint is written only with its value: a unit alone states no bound
         let endpoint = |v: Option<&Decimal>| match v {
             Some(_) => drop_none(vec![
@@ -499,11 +509,7 @@ impl<'a> Judged<'a> {
     /// an archive approval explicitly re-expressed the row while keeping the paper's `printed_unit`
     /// as evidence), and the UCUM code when the row stores one.
     fn quantity_unit(&self) -> [(&'static str, Value); 3] {
-        let display = self
-            .basis
-            .filter(|b| b.reexpressed)
-            .and_then(|b| b.carried_ucum.as_deref())
-            .or(self.printed_unit);
+        let display = self.display_unit();
         [
             ("unit", s(display)),
             (
@@ -1465,6 +1471,7 @@ mod tests {
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
+            unit_cleared: false,
         });
         let rr_inactive = Judged::of_new(&inactive_obs, timing).reference_range();
         assert!(
@@ -1562,5 +1569,49 @@ mod tests {
         let stored_unit = stored_observation(&unit_edited, "final", timing, ValuePart::Resource);
         assert_eq!(stored_unit["valueQuantity"]["system"], json!(UCUM));
         assert_eq!(stored_unit["valueQuantity"]["code"], json!("mg/dL"));
+    }
+
+    #[test]
+    fn reexpressed_archive_fhir_bounds_use_effective_display_unit() {
+        // CR 4964162880: an archive re-expressed glucose row (printed mg/dL, re-expressed to mmol/L)
+        // must label same-scale FHIR referenceRange endpoints with mmol/L (never mg/dL beside code mmol/L),
+        // while keeping the basis unit when bounds are on a different scale.
+        let (mut obs, timing) = sample_judged_obs();
+        obs.printed_unit = Some("mg/dL".into());
+        obs.unit_ucum = Some("mmol/L".into());
+        obs.value_num = Some(rust_decimal::Decimal::new(51, 1));
+        obs.ref_low = Some(rust_decimal::Decimal::new(39, 1));
+        obs.ref_high = Some(rust_decimal::Decimal::new(56, 1));
+        obs.ref_basis = Some(RefBasis {
+            source: crate::observations::BoundsSource::Printed,
+            unit: Some("mmol/L".into()),
+            lang: "en".into(),
+            inactive: false,
+            keep_identity: false,
+            carried_ucum: Some("mmol/L".into()),
+            reexpressed: true,
+            unit_cleared: false,
+        });
+        let exported = Value::Object(Judged::of_new(&obs, timing).apply(Map::new()));
+        assert_eq!(
+            exported["referenceRange"][0]["low"]["unit"],
+            json!("mmol/L"),
+            "same-scale re-expressed bounds must use effective display unit mmol/L: {exported}"
+        );
+        assert_eq!(exported["referenceRange"][0]["low"]["code"], json!("mmol/L"));
+        assert_eq!(exported["referenceRange"][0]["high"]["unit"], json!("mmol/L"));
+        assert_eq!(exported["valueQuantity"]["unit"], json!("mmol/L"));
+
+        // Different-scale basis (mg/dL or mS/cm bounds next to mmol/L value) keeps the basis unit
+        // AND emits its UCUM code so re-import reads it strictly (e.g. mS/cm stays millisiemens/cm).
+        obs.ref_basis.as_mut().expect("basis").unit = Some("mS/cm".into());
+        let diff_scale = Value::Object(Judged::of_new(&obs, timing).apply(Map::new()));
+        assert_eq!(diff_scale["referenceRange"][0]["low"]["unit"], json!("mS/cm"));
+        assert_eq!(
+            diff_scale["referenceRange"][0]["low"]["code"],
+            json!("mS/cm"),
+            "cross-scale basis must emit UCUM code alongside unit: {diff_scale}"
+        );
+        assert_eq!(diff_scale["referenceRange"][0]["low"]["system"], json!(UCUM));
     }
 }

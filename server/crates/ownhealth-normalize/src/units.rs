@@ -429,6 +429,11 @@ fn atom(tok: &str, code: &str, coded: bool) -> Result<(BigRational, Dims), UnitE
     Err(UnitError(format!("unknown unit {} in {}", py_repr(tok), py_repr(code))))
 }
 
+/// True when `code` parses as strict UCUM (never via display synonyms).
+pub fn is_strict_ucum(code: &str) -> bool {
+    parse_ucum(code).is_ok()
+}
+
 /// Parse a UCUM code from our subset. Annotations count as 1.
 pub fn parse_ucum(code: &str) -> Result<Unit, UnitError> {
     parse(code, true)
@@ -585,12 +590,12 @@ pub enum UnitInput<'a> {
 }
 
 impl<'a> UnitInput<'a> {
-    /// Build a [`UnitInput`] from an optional authoritative UCUM code and an optional display unit.
-    /// Uses [`UnitInput::Ucum`] when `ucum` parses as valid UCUM, else [`UnitInput::Display`].
+    /// Build a [`UnitInput`] from an optional explicit UCUM code and an optional display unit.
+    /// When an explicit code is present (non-blank/non-placeholder), it is NEVER replaced by the
+    /// display unit — even if unreadable (`103/uL`, `Mil/mcL`) — so `DeriveIn.unit_ucum` reads it
+    /// strictly via [`read_code`]. Only when no explicit code is present is `display` used.
     pub fn from_pair(ucum: Option<&'a str>, display: Option<&'a str>) -> Option<Self> {
-        if let Some(u) = ucum.map(str::trim).filter(|s| !is_absent_unit(Some(s)))
-            && read_unit(Some(u), UnitOrigin::UcumCode).is_some()
-        {
+        if let Some(u) = ucum.map(str::trim).filter(|s| !is_absent_unit(Some(s))) {
             return Some(Self::Ucum(u));
         }
         display

@@ -46,14 +46,14 @@ pub mod units;
 pub use store::{
     AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
     ValueSource, add_alias, age_at, carried_ucum_for, derive_canonical_fields, explicit_ucum, has_fhir_bounds, judge,
-    known_sex, normalize_coded_row, normalize_correction, normalize_correction_edited, normalize_pdf_row,
-    normalize_received_row, normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text, range_language,
-    read_basis, rederive, register, register_sent_ranges, report_provider, resolve_stored_range, resource_language,
-    stored_basis, stored_value_ucum, value_ucum,
+    known_sex, normalize_correction, normalize_correction_edited, normalize_pdf_row, normalize_received_row,
+    normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text, range_language, read_basis, rederive,
+    register, register_sent_ranges, report_provider, resolve_stored_range, resource_language, stored_basis,
+    stored_value_ucum, value_ucum,
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.2";
+pub const NORMALIZER_VERSION: &str = "0.1.3";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -1256,6 +1256,7 @@ mod tests {
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
+            unit_cleared: false,
         };
         let (low, high) = (Some(Decimal::from(70)), Some(Decimal::from(100)));
         let mg = basis(Some("mg/dL"));

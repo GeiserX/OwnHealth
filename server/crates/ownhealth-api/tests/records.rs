@@ -10688,6 +10688,7 @@ async fn archive_reexpression_of_pdf_ca_125_to_ku_per_l_keeps_converted_bounds()
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
+            unit_cleared: false,
         },
         "alias_group": "ca125",
         "derivation_version": "r9",
@@ -11241,6 +11242,7 @@ async fn archive_reexpression_range_text_correction_keeps_reexpressed_display_an
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
+            unit_cleared: false,
         },
         "alias_group": "glucose",
         "loinc": "2345-7",
@@ -11442,5 +11444,424 @@ async fn fhir_display_only_unit_edit_through_accept_path_keeps_trend_bounds() ->
         "trend flag must be N (5.1 in 3.9..5.6 mmol/L): {trend}"
     );
     assert_eq!(pt["status"], json!("ok"), "trend status must be ok: {trend}");
+    Ok(())
+}
+
+/// CR 4964162955: clearing both `printed_unit` and `unit_ucum` on a received FHIR row sets
+/// `basis.unit_cleared = true` so `explicit_ucum` returns `None`, `source_fhir` stays untouched,
+/// nothing is judged against the old bounds, and `rederive` makes 0 changes.
+#[tokio::test]
+async fn clearing_unit_on_fhir_row_stays_cleared_through_rederive_and_does_not_judge_old_bounds() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+
+    let bundle = json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [
+            {
+                "resource": {
+                    "resourceType": "Patient",
+                    "id": "alex-rivera",
+                    "name": [{"text": "Alex Rivera"}],
+                    "birthDate": "2008-12-07"
+                }
+            },
+            {
+                "resource": {
+                    "resourceType": "Observation",
+                    "id": "fhir-clear-unit-cr",
+                    "status": "final",
+                    "category": [{"coding": [{"code": "laboratory"}]}],
+                    "code": {"text": "Unmapped Glucose Clear Unit"},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": AT18,
+                    "valueQuantity": {
+                        "value": 150,
+                        "unit": "mg/dL",
+                        "system": "http://unitsofmeasure.org",
+                        "code": "mg/dL"
+                    },
+                    "referenceRange": [{
+                        "low": {"value": 70, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                        "high": {"value": 100, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"}
+                    }]
+                }
+            }
+        ]
+    });
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+    let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+    {
+        let mut conn = a.rt.pool.acquire().await?;
+        let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("profile"))?;
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "r10-cr-clear-unit", "FHIR")
+            .await?;
+        tx.commit().await?;
+    }
+    let item_id: Uuid = sqlx::query_scalar(
+        "select id from review_item where profile_id = $1 and status = 'open' order by created_at desc limit 1",
+    )
+    .bind(pid)
+    .fetch_one(&a.rt.pool)
+    .await?;
+
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item_id}/accept"),
+        json!({"edits": {"printed_unit": null, "unit_ucum": null, "loinc": "2345-7"}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "clear unit accept: {out}");
+
+    let row = fixpoint_row(&a, pid, "Unmapped Glucose Clear Unit").await?;
+    assert_eq!(row.printed_unit, None);
+    assert_eq!(row.unit_ucum, None);
+    assert_eq!(
+        row.basis().map(|b| b.unit_cleared),
+        Some(true),
+        "clearing unit on FHIR row must set basis.unit_cleared = true: {:?}",
+        row.basis()
+    );
+    assert_eq!(
+        row.interpretation, None,
+        "cleared-unit row must not be judged against old mg/dL bounds"
+    );
+    assert_eq!(
+        row.source_resource()["valueQuantity"]["code"],
+        json!("mg/dL"),
+        "source_fhir must stay untouched"
+    );
+    {
+        let mut conn = a.rt.pool.acquire().await?;
+        assert_eq!(
+            ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?,
+            0,
+            "rederive must not revive the cleared FHIR unit"
+        );
+    }
+    Ok(())
+}
+
+/// CR 4964162870: a reviewer's unit correction on a non-lab FHIR observation (`70000 g` -> `70 kg`)
+/// records `carried_ucum` on `ref_basis` so `value_ucum` and the trend view read the corrected
+/// unit instead of the original `g` code from `source_fhir`.
+#[tokio::test]
+async fn non_lab_fhir_unit_correction_records_carried_ucum_for_trend_bounds() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+
+    let bundle = json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [
+            {
+                "resource": {
+                    "resourceType": "Patient",
+                    "id": "alex-rivera",
+                    "name": [{"text": "Alex Rivera"}],
+                    "birthDate": "2008-12-07"
+                }
+            },
+            {
+                "resource": {
+                    "resourceType": "Observation",
+                    "id": "fhir-weight-g-to-kg",
+                    "status": "final",
+                    "category": [{"coding": [{"code": "vital-signs"}]}],
+                    "code": {"text": "Unmapped Weight Vital"},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": AT18,
+                    "valueQuantity": {
+                        "value": 70000,
+                        "unit": "g",
+                        "system": "http://unitsofmeasure.org",
+                        "code": "g"
+                    },
+                    "referenceRange": [{
+                        "low": {"value": 60000, "unit": "g", "system": "http://unitsofmeasure.org", "code": "g"},
+                        "high": {"value": 80000, "unit": "g", "system": "http://unitsofmeasure.org", "code": "g"}
+                    }]
+                }
+            }
+        ]
+    });
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+    let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+    {
+        let mut conn = a.rt.pool.acquire().await?;
+        let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("profile"))?;
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "r10-cr-nonlab-unit", "FHIR")
+            .await?;
+        tx.commit().await?;
+    }
+    let item_id: Uuid = sqlx::query_scalar(
+        "select id from review_item where profile_id = $1 and status = 'open' order by created_at desc limit 1",
+    )
+    .bind(pid)
+    .fetch_one(&a.rt.pool)
+    .await?;
+
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item_id}/accept"),
+        json!({"edits": {"value_num": "70", "printed_unit": "kg", "unit_ucum": "kg", "loinc": "29463-7", "alias_group": "body_weight"}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "non-lab unit edit accept: {out}");
+
+    let row = fixpoint_row(&a, pid, "Unmapped Weight Vital").await?;
+    assert_eq!(
+        row.basis().and_then(|b| b.carried_ucum.as_deref()),
+        Some("kg"),
+        "non-lab FHIR unit correction must record carried_ucum kg: {:?}",
+        row.basis()
+    );
+    let stored_ucum = ownhealth_normalize::value_ucum(
+        ownhealth_normalize::ValueSource::stored(true, &row, None),
+        ownhealth_normalize::ReviewedUnit::Stored,
+    );
+    assert_eq!(stored_ucum.as_deref(), Some("kg"));
+    let (s, trend) = get(
+        &a,
+        "alex",
+        "/profiles/alex/trend?code=body_weight&units=as_reported&window=all",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "weight trend: {trend}");
+    let pt = trend["points"]
+        .as_array()
+        .and_then(|pts| pts.first())
+        .expect("weight trend point");
+    assert_eq!(
+        pt["ref_low"],
+        json!(60.0),
+        "weight trend ref_low must be 60 kg: {trend}"
+    );
+    assert_eq!(
+        pt["ref_high"],
+        json!(80.0),
+        "weight trend ref_high must be 80 kg: {trend}"
+    );
+    Ok(())
+}
+
+/// CR 4964162945: vital-sign range text with an `mmHg` suffix is validated against the
+/// authoritative UCUM code `mm[Hg]` (reviewer edit or strict-UCUM received code), not an
+/// unreadable display string like `"custom pressure"`.
+#[tokio::test]
+async fn vital_sign_range_text_with_mmhg_tail_validates_against_authoritative_ucum_code() -> R {
+    use ownhealth_core::fhir::{Received, ValuePart};
+    use ownhealth_core::observations::{Edited, EffectiveTiming, ObservationIn, judged};
+
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let at = chrono::DateTime::parse_from_rfc3339(AT18)?;
+    let timing = EffectiveTiming::exact(at);
+    let mut conn = a.rt.pool.acquire().await?;
+
+    let mut obs = ObservationIn::from_json(json!({
+        "profile_id": pid,
+        "category": "vital-signs",
+        "source_kind": "clinical",
+        "printed_name": "Systolic BP",
+        "printed_value": "118",
+        "value_num": "118",
+        "printed_unit": "custom pressure",
+        "printed_ref_range": "100 - 130 mmHg",
+        "ref_low": "100",
+        "ref_high": "130",
+        "alias_group": "bp_systolic",
+        "derivation_version": "r10",
+        "effective_at": AT18,
+    }))?;
+    obs.fhir = Some(Received::new(json!({
+        "resourceType": "Observation",
+        "valueQuantity": {
+            "value": 118,
+            "unit": "custom pressure",
+            "system": "http://unitsofmeasure.org",
+            "code": "mm[Hg]"
+        }
+    })));
+    let edited = Edited {
+        bounds: true,
+        ..Edited::default()
+    };
+    let ok = judged(
+        &mut conn,
+        obs.clone(),
+        timing,
+        Some(ValuePart::of_import_ref(None)),
+        &edited,
+    )
+    .await;
+    assert!(
+        ok.is_ok(),
+        "vital-sign 100 - 130 mmHg must validate against strict-UCUM received code mm[Hg]: {ok:?}"
+    );
+
+    // Non-strict-UCUM code ("custom") must still be refused when display is unreadable.
+    obs.fhir = Some(Received::new(json!({
+        "resourceType": "Observation",
+        "valueQuantity": {
+            "value": 118,
+            "unit": "custom pressure",
+            "system": "http://unitsofmeasure.org",
+            "code": "custom"
+        }
+    })));
+    let bad = judged(&mut conn, obs, timing, Some(ValuePart::of_import_ref(None)), &edited).await;
+    assert!(
+        bad.is_err(),
+        "vital-sign 100 - 130 mmHg must be rejected when received code fails strict parse_ucum"
+    );
+    Ok(())
+}
+
+/// Round 11 Major A: an unreadable received FHIR code beside a readable display unit
+/// (`103/uL` + `10³/uL`, and `Mil/mcL` + `M/uL`) must NEVER fall back to the display unit on
+/// review accept, rederive, or manual correction: `value_canonical` stays `None` (no silent
+/// conversion) and `rederive` makes 0 diffs.
+#[tokio::test]
+async fn unreadable_received_code_beside_readable_display_never_silently_converts() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+
+    for (tag, id, loinc, name, value, code, display, forbidden_ucum) in [
+        (
+            "r11-ma-wbc",
+            "obs-103-ul",
+            "6690-2",
+            "WBC Unreadable Code",
+            7.5,
+            "103/uL",
+            "10³/uL",
+            "10*3/uL",
+        ),
+        (
+            "r11-ma-rbc",
+            "obs-mil-mcl",
+            "789-8",
+            "RBC Unreadable Code",
+            4.8,
+            "Mil/mcL",
+            "M/uL",
+            "10*6/uL",
+        ),
+    ] {
+        let bundle = json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [
+                {
+                    "resource": {
+                        "resourceType": "Patient",
+                        "id": "alex-rivera",
+                        "name": [{"text": "Alex Rivera"}],
+                        "birthDate": "2008-12-07"
+                    }
+                },
+                {
+                    "resource": {
+                        "resourceType": "Observation",
+                        "id": id,
+                        "status": "final",
+                        "category": [{"coding": [{"code": "laboratory"}]}],
+                        "code": {"coding": [{"system": "http://loinc.org", "code": loinc}], "text": name},
+                        "subject": {"reference": "Patient/alex-rivera"},
+                        "effectiveDateTime": AT18,
+                        "valueQuantity": {
+                            "value": value,
+                            "unit": display,
+                            "system": "http://unitsofmeasure.org",
+                            "code": code
+                        }
+                    }
+                }
+            ]
+        });
+        let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+        let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+        {
+            let mut conn = a.rt.pool.acquire().await?;
+            let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("profile"))?;
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, tag, "FHIR").await?;
+            tx.commit().await?;
+        }
+        let item_id: Uuid = sqlx::query_scalar(
+            "select id from review_item where profile_id = $1 and status = 'open' order by created_at desc limit 1",
+        )
+        .bind(pid)
+        .fetch_one(&a.rt.pool)
+        .await?;
+
+        // 1. Review accept unedited: must NOT silently convert display unit into forbidden_ucum.
+        let (s, out) = post(&a, "alex", &format!("/review/{item_id}/accept"), json!({})).await?;
+        assert_eq!(s, StatusCode::OK, "accept {tag}: {out}");
+        let accepted = fixpoint_row(&a, pid, name).await?;
+        assert_ne!(
+            accepted.unit_ucum.as_deref(),
+            Some(forbidden_ucum),
+            "{tag}: review accept must not replace unreadable code {code} with display {display}"
+        );
+        assert_eq!(
+            accepted.value_canonical, None,
+            "{tag}: review accept must not silently convert unreadable code {code}"
+        );
+
+        // 2. Rederive: must produce 0 diffs and keep value_canonical == None.
+        {
+            let mut conn = a.rt.pool.acquire().await?;
+            assert_eq!(
+                ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?,
+                0,
+                "{tag}: rederive must produce 0 diffs for unreadable code {code}"
+            );
+        }
+
+        // 3. Manual correction keeping printed unit unchanged: must NOT silently convert display.
+        let manual_name = format!("{name} Note");
+        let (s, out) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": manual_name,
+                "value": value.to_string(),
+                "unit": display,
+                "effective_at": AT18,
+                "corrects": accepted.id,
+                "reason": "note-only manual edit"
+            }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "manual edit {tag}: {out}");
+        let after_manual = fixpoint_row(&a, pid, &manual_name).await?;
+        assert_ne!(
+            after_manual.unit_ucum.as_deref(),
+            Some(forbidden_ucum),
+            "{tag}: manual correction must not replace unreadable code {code} with display {display}"
+        );
+        assert_eq!(
+            after_manual.value_canonical, None,
+            "{tag}: manual correction must not silently convert unreadable code {code}"
+        );
+    }
     Ok(())
 }

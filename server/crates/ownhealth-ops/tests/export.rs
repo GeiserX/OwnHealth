@@ -914,6 +914,83 @@ async fn split_panel_has_member_excludes_retracted_component() -> R {
     Ok(())
 }
 
+/// CR 4964162999: split panel components must merge into an existing `hasMember` array (preserving
+/// links to standalone Observations) and deduplicate references instead of replacing `hasMember`.
+#[tokio::test]
+async fn split_panel_merges_and_dedups_existing_has_member() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (panel merge hasMember)").await?;
+    let pid = family.profile("alex");
+
+    let qty = |v: f64| {
+        json!({
+            "value": v,
+            "unit": "mg/dL",
+            "system": "http://unitsofmeasure.org",
+            "code": "mg/dL",
+        })
+    };
+    let panel = json!({
+        "resourceType": "Observation",
+        "id": "panel-with-existing-hm",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+        "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+        "hasMember": [
+            {"reference": "Observation/standalone-obs-1"},
+            {"reference": "Observation/standalone-obs-1"}
+        ],
+        "valueQuantity": qty(120.0),
+        "component": [{
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]},
+            "valueQuantity": qty(80.0),
+        }],
+    });
+    let mut ids = Vec::new();
+    for (import_ref, loinc, value) in [
+        ("merge-hm/Observation/panel-with-existing-hm", "2345-7", "120"),
+        ("merge-hm/Observation/panel-with-existing-hm#component0", "2339-0", "80"),
+    ] {
+        let mut row = obs(pid, value, "2026-11-06")?;
+        row.loinc = Some(loinc.into());
+        row.fhir = Some(ownhealth_core::fhir::Received::new(panel.clone()));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some(import_ref.into()),
+            ..SrcIn::new("fhir_import")
+        };
+        let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+        ids.push(committed.id.to_string());
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    let root = exported
+        .iter()
+        .find(|r| r["id"].as_str() == Some(ids[0].as_str()))
+        .expect("root observation exported");
+    let refs: Vec<&str> = root["hasMember"]
+        .as_array()
+        .expect("hasMember array")
+        .iter()
+        .filter_map(|m| m["reference"].as_str())
+        .collect();
+    assert!(
+        refs.contains(&"Observation/standalone-obs-1"),
+        "existing standalone hasMember must be preserved: {root}"
+    );
+    assert!(
+        refs.contains(&format!("Observation/{}", ids[1]).as_str()),
+        "split component must be merged into hasMember: {root}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
     let db = TestDb::new().await?;

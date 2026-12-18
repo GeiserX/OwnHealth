@@ -129,16 +129,6 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
     normalize_with_previous(conn, row, None, None, None, false, false, None).await
 }
 
-/// Normalize a row from a structured source that sent a UCUM code: the code is the unit, read by
-/// `units::read_code`, so a printed spelling never changes what a valid code means.
-pub async fn normalize_coded_row(
-    conn: &mut PgConnection,
-    row: &RowIn<'_>,
-    unit_ucum: Option<&str>,
-) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, false, false, unit_ucum).await
-}
-
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
     normalize_with_previous(conn, row, None, None, None, true, false, None).await
@@ -334,6 +324,7 @@ async fn normalize_with_previous(
     });
     let keep_prev_identity = prev_basis.as_ref().is_some_and(|b| b.keep_identity) && !identity_changed;
     let prev_reexpressed = prev_basis.as_ref().is_some_and(|b| b.reexpressed);
+    let prev_unit_cleared = prev_basis.as_ref().is_some_and(|b| b.unit_cleared);
     let kept_with_basis = match (kept_range, prev_basis) {
         (Some(old), Some(b)) => Some((old, b)),
         _ => None,
@@ -388,6 +379,8 @@ async fn normalize_with_previous(
     if received.is_none() {
         basis.carried_ucum = carried_ucum_for(prev_source_ucum.as_deref(), row.printed_unit);
         basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
+        basis.unit_cleared =
+            prev_unit_cleared && basis.carried_ucum.is_none() && crate::units::is_absent_unit(row.printed_unit);
     }
     if identity_changed {
         basis.keep_identity = false;
@@ -1015,6 +1008,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         keep_identity: false,
         carried_ucum: None,
         reexpressed: false,
+        unit_cleared: false,
     }
 }
 
@@ -1224,6 +1218,7 @@ pub struct ValueSource<'a> {
     part: ValuePart,
     loinc: Option<&'a str>,
     carried_ucum: Option<&'a str>,
+    unit_cleared: bool,
 }
 
 impl<'a> ValueSource<'a> {
@@ -1240,13 +1235,16 @@ impl<'a> ValueSource<'a> {
             part: ValuePart::of_import_ref(import_ref),
             loinc,
             carried_ucum: None,
+            unit_cleared: false,
         }
     }
 
-    /// Attach the authoritative UCUM code carried on [`RefBasis::carried_ucum`], used when a row's
-    /// provenance is no longer `fhir_import` (e.g. after a correction that kept `printed_unit`).
+    /// Attach the authoritative UCUM code carried on [`RefBasis::carried_ucum`] (and whether the
+    /// reviewer explicitly cleared the unit via [`RefBasis::unit_cleared`]), used when a row's
+    /// provenance is no longer `fhir_import` or its unit was cleared on a FHIR row.
     pub fn with_carried_ucum(mut self, basis: Option<&'a RefBasis>) -> Self {
         self.carried_ucum = basis.and_then(|b| b.carried_ucum.as_deref());
+        self.unit_cleared = basis.is_some_and(|b| b.unit_cleared);
         self
     }
 
@@ -1270,6 +1268,7 @@ impl<'a> ValueSource<'a> {
             part: received.unwrap_or_default(),
             loinc: obs.loinc.as_deref(),
             carried_ucum: obs.ref_basis.as_ref().and_then(|b| b.carried_ucum.as_deref()),
+            unit_cleared: obs.ref_basis.as_ref().is_some_and(|b| b.unit_cleared),
         }
     }
 }
@@ -1287,13 +1286,16 @@ pub enum ReviewedUnit<'a> {
 
 /// The single source of truth for an observation's explicit UCUM code: returns ONLY a
 /// reviewer-entered code (`edited.ucum` when `edited.unit`), `basis.carried_ucum`, or the received
-/// FHIR `valueQuantity.code` on the row's own part of the resource. Never reads or infers from
-/// derived `unit_ucum`.
+/// FHIR `valueQuantity.code` on the row's own part of the resource (unless `basis.unit_cleared`
+/// marks an explicit unit removal). Never reads or infers from derived `unit_ucum`.
 pub fn explicit_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option<String> {
     if let ReviewedUnit::Edit(edited) = reviewed
         && edited.unit
     {
         return edited.ucum.clone();
+    }
+    if source.unit_cleared {
+        return None;
     }
     source.carried_ucum.map(str::to_string).or_else(|| {
         source
@@ -1424,6 +1426,7 @@ fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(Re
     moved.keep_identity = row.basis.keep_identity;
     moved.carried_ucum.clone_from(&row.basis.carried_ucum);
     moved.reexpressed = row.basis.reexpressed;
+    moved.unit_cleared = row.basis.unit_cleared;
     Ok(Some((moved, again_pick.cloned())))
 }
 
@@ -1727,6 +1730,12 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
     if derived.loinc.is_none() && x.loinc.is_some() {
         return Ok(None);
     }
+    if x.received
+        && derived.unit_ucum.is_none()
+        && let Some(UnitInput::Ucum(code)) = x.unit
+    {
+        derived.unit_ucum = Some(code.to_string());
+    }
     derived.interpretation = stored_flag(derived.interpretation.take(), resolved.basis(), x.printed_flag);
     Ok(Some(derived))
 }
@@ -1859,20 +1868,31 @@ pub fn derive_canonical_fields(obs: &mut ObservationIn, value_unit: Option<Strin
 }
 
 /// Strip thousands-separator commas (a comma followed by exactly 3 digits, starting with `[1-9]`,
-/// e.g. `1,200` -> `1200`) from a typed range string, returning `Some` only when every
-/// comma-containing number in the range is a valid thousands-grouped integer (never mixing
-/// decimal-comma like `0,350` with thousands-comma like `4,940` in the same range).
+/// e.g. `1,200` -> `1200` or `1,200,000` -> `1200000`) from a typed range string, returning `Some`
+/// only when every comma-containing numeric token is a standalone valid thousands-grouped integer
+/// (never matching after `.`/`,`/word chars like `1.2,000` and never mixing decimal-comma like
+/// `0,350` with thousands-comma like `4,940` in the same range).
 fn strip_thousands_commas(text: &str) -> Option<String> {
     use regex::Regex;
     use std::sync::LazyLock;
 
-    static COMMA_NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d+(?:,\d+)+)\b").expect("static regex"));
+    static NUM_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9][0-9.,]*").expect("static regex"));
     static THOUSANDS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[1-9]\d{0,2}(?:,\d{3})+$").expect("static regex"));
 
+    let bytes = text.as_bytes();
     let mut has_thousands = false;
-    for caps in COMMA_NUM.captures_iter(text) {
-        if !THOUSANDS.is_match(&caps[1]) {
+    for m in NUM_TOKEN.find_iter(text) {
+        let tok = m.as_str();
+        if !tok.contains(',') {
+            continue;
+        }
+        // Reject tokens immediately preceded or followed by a word char, `.` or `,`.
+        let prev_bad = m.start() > 0 && bytes[m.start() - 1].is_ascii_alphanumeric()
+            || (m.start() > 0 && matches!(bytes[m.start() - 1], b'_' | b'.' | b','));
+        let next_bad = m.end() < bytes.len()
+            && (bytes[m.end()].is_ascii_alphanumeric() || matches!(bytes[m.end()], b'_' | b'.' | b','));
+        if prev_bad || next_bad || !THOUSANDS.is_match(tok) {
             return None;
         }
         has_thousands = true;
@@ -1881,17 +1901,27 @@ fn strip_thousands_commas(text: &str) -> Option<String> {
         return None;
     }
     Some(
-        COMMA_NUM
-            .replace_all(text, |caps: &regex::Captures<'_>| caps[1].replace(',', ""))
+        NUM_TOKEN
+            .replace_all(text, |caps: &regex::Captures<'_>| {
+                let tok = &caps[0];
+                if tok.contains(',') {
+                    tok.replace(',', "")
+                } else {
+                    tok.to_string()
+                }
+            })
             .into_owned(),
     )
 }
 
-/// Extract the numeric/comparator core of a typed reference-range string, stripping a trailing
-/// display unit token (e.g. `"100 - 130 mmHg"` -> `"100 - 130"`) ONLY when that tail reads as
-/// `Display` on the same scale as `value_unit`.
+/// Extract the numeric/comparator core of a typed reference-range string, trying both numeric
+/// grammars on the full text first (`parse_manual_range` and thousands-grouped integers like
+/// `1,200,000 - 2,200,000`), and stripping a trailing display unit token (e.g. `"100 - 130 mmHg"`
+/// -> `"100 - 130"`) ONLY when that tail reads as `Display` on the same scale as `value_unit`.
 fn typed_bounds_core<'a>(text: &'a str, value_unit: Option<&str>) -> Option<&'a str> {
-    if crate::text::parse_manual_range(text).is_some() {
+    if crate::text::parse_manual_range(text).is_some()
+        || strip_thousands_commas(text).is_some_and(|t| crate::text::parse_manual_range(&t).is_some())
+    {
         return Some(text);
     }
     let trimmed = text.trim();
@@ -1972,17 +2002,58 @@ pub fn judge<'c>(
 ) -> BoxFuture<'c, Result<ObservationIn>> {
     Box::pin(async move {
         if obs.category != "laboratory" {
+            let received = part.is_some();
+            let sent = obs.fhir.as_ref().map(Received::sent);
+            let orig_fhir_unit = received
+                .then(|| {
+                    sent.and_then(|res| sent_ucum(res, part.unwrap_or_default(), obs.loinc.as_deref()))
+                        .filter(|c| crate::units::is_strict_ucum(c))
+                        .map(|c| crate::units::received_code(&c))
+                })
+                .flatten();
+            let explicit_code = if edited.unit {
+                edited.ucum.clone()
+            } else if obs.ref_basis.as_ref().is_some_and(|b| b.unit_cleared) {
+                None
+            } else {
+                obs.ref_basis
+                    .as_ref()
+                    .and_then(|b| b.carried_ucum.clone())
+                    .or_else(|| orig_fhir_unit.clone())
+            };
+            let non_lab_unit = crate::units::unit_of(explicit_code.as_deref(), obs.printed_unit.as_deref());
             if edited.bounds {
-                let non_lab_unit = crate::units::unit_of(
-                    obs.ref_basis.as_ref().and_then(|b| b.carried_ucum.as_deref()),
-                    obs.printed_unit.as_deref(),
-                );
                 validate_typed_bounds(
                     obs.printed_ref_range.as_deref(),
                     obs.ref_low,
                     obs.ref_high,
                     non_lab_unit.as_deref(),
                 )?;
+            }
+            if edited.unit {
+                let mut basis = obs.ref_basis.clone().unwrap_or_else(|| {
+                    read_basis(
+                        if received {
+                            BoundsSource::Received
+                        } else {
+                            BoundsSource::Printed
+                        },
+                        UnitInput::from_stored(orig_fhir_unit.as_deref().or(non_lab_unit.as_deref())),
+                        "en",
+                    )
+                });
+                basis.carried_ucum =
+                    carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref()).or_else(|| {
+                        received
+                            .then(|| non_lab_unit.clone())
+                            .flatten()
+                            .filter(|u| Some(u.as_str()) != orig_fhir_unit.as_deref())
+                    });
+                basis.unit_cleared =
+                    received && edited.ucum.is_none() && crate::units::is_absent_unit(obs.printed_unit.as_deref());
+                basis.reexpressed =
+                    edited.archive_reexpression && !edited.display_unit_sent && basis.carried_ucum.is_some();
+                obs.ref_basis = Some(basis);
             }
             return Ok(obs);
         }
@@ -2259,6 +2330,7 @@ pub fn judge<'c>(
                     b.keep_identity = basis.keep_identity;
                     b.carried_ucum = basis.carried_ucum;
                     b.reexpressed = basis.reexpressed;
+                    b.unit_cleared = basis.unit_cleared;
                     b
                 }
                 None => {
@@ -2319,6 +2391,11 @@ pub fn judge<'c>(
         } else {
             obs.ref_basis.as_ref().is_some_and(|b| b.reexpressed) && basis.carried_ucum.is_some()
         };
+        basis.unit_cleared = if edited.unit {
+            received && edited.ucum.is_none() && crate::units::is_absent_unit(obs.printed_unit.as_deref())
+        } else {
+            obs.ref_basis.as_ref().is_some_and(|b| b.unit_cleared)
+        };
         if edited.bounds {
             // a range typed beside the bounds must say what the bounds say
             validate_typed_bounds(
@@ -2371,7 +2448,13 @@ pub fn judge<'c>(
             if pin_identity && let Some(b) = obs.ref_basis.as_mut() {
                 b.keep_identity = true;
             }
-            derive_canonical_fields(&mut obs, value_unit)?;
+            let canonical_unit_input =
+                UnitInput::from_pair(source.as_deref(), obs.printed_unit.as_deref()).and_then(UnitInput::as_ucum);
+            let keep_unreadable = received && !edited.unit && canonical_unit_input.is_none();
+            derive_canonical_fields(&mut obs, canonical_unit_input)?;
+            if keep_unreadable {
+                obs.unit_ucum = source.clone();
+            }
             obs.interpretation = if let Some(resolved) = &resolved {
                 let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
                     value: obs.value_num,
@@ -2547,8 +2630,8 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let derived = if basis.keep_identity {
             // Reviewer-chosen analyte identity (e.g. archive approval or proposal accept): keep
             // `loinc` and `alias_group` intact and recompute canonical value + interpretation.
-            let value_unit = crate::units::unit_of(source.as_deref(), r.printed_unit.as_deref());
-            let unit_ucum = crate::units::read_unit(value_unit.as_deref(), crate::units::UnitOrigin::UcumCode);
+            let unit_ucum =
+                UnitInput::from_pair(source.as_deref(), r.printed_unit.as_deref()).and_then(UnitInput::as_ucum);
             let canonical = crate::canonical_unit(&r.alias_group).filter(|unit| !unit.is_empty());
             let value_canonical = match (r.value_num, unit_ucum.as_deref(), canonical.as_deref()) {
                 (Some(value), Some(from), Some(to)) => crate::convert(value, from, to, &r.alias_group)?,
@@ -2769,6 +2852,7 @@ mod tests {
             keep_identity: false,
             carried_ucum: Some(c.into()),
             reexpressed: false,
+            unit_cleared: false,
         });
         value_ucum(
             ValueSource::new(true, Some(resource), Some("b/Observation/x"), None).with_carried_ucum(basis.as_ref()),
@@ -3157,6 +3241,52 @@ mod tests {
                     if r.low == Some(Decimal::from(50)) && r.high == Some(Decimal::from(80))
             ),
             "expected KeptStored(50..80), got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn validate_typed_bounds_rejects_malformed_decimal_and_comma_mix() {
+        // CR 4964162904: `1.2,000 - 2.2,000` must never strip `,000` to `1.2 - 2.2`.
+        let candidates = parse_typed_bounds_candidates("1.2,000 - 2.2,000", Some("mg/dL"));
+        assert!(
+            candidates.is_empty(),
+            "malformed 1.2,000 - 2.2,000 must produce no candidates: {candidates:?}"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("1.2,000 - 2.2,000"),
+                Some(Decimal::new(12, 1)),
+                Some(Decimal::new(22, 1)),
+                Some("mg/dL"),
+            )
+            .is_err(),
+            "malformed 1.2,000 - 2.2,000 must be rejected"
+        );
+    }
+
+    #[test]
+    fn validate_typed_bounds_accepts_multi_comma_thousands_without_unit_suffix() {
+        // CR 4964162923: `1,200,000 - 2,200,000` without a unit suffix must be accepted,
+        // while a mismatched unit suffix is still rejected.
+        assert!(
+            validate_typed_bounds(
+                Some("1,200,000 - 2,200,000"),
+                Some(Decimal::from(1_200_000)),
+                Some(Decimal::from(2_200_000)),
+                Some("/uL"),
+            )
+            .is_ok(),
+            "1,200,000 - 2,200,000 without unit suffix must be accepted"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("1,200,000 - 2,200,000 mmol/L"),
+                Some(Decimal::from(1_200_000)),
+                Some(Decimal::from(2_200_000)),
+                Some("mg/dL"),
+            )
+            .is_err(),
+            "mismatched unit suffix on multi-comma thousands must still be rejected"
         );
     }
 }

@@ -182,6 +182,11 @@ pub struct RefBasis {
     /// only when this flag is set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reexpressed: bool,
+    /// When true, a reviewer explicitly cleared both `printed_unit` and `unit_ucum` on a received
+    /// FHIR row, so `explicit_ucum` returns `None` instead of reviving the sent FHIR code on
+    /// trend, rules, or rederive while leaving `source_fhir` untouched.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unit_cleared: bool,
 }
 
 fn laboratory() -> String {

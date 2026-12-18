@@ -338,6 +338,29 @@ fn safe_resource_type(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+fn merge_has_member(obj: &mut Map<String, Value>, members: Vec<Value>) {
+    if members.is_empty() {
+        return;
+    }
+    let mut existing = match obj.get("hasMember") {
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    for m in members {
+        let m_ref = m.get("reference").and_then(Value::as_str);
+        let dup = existing
+            .iter()
+            .any(|e| match (e.get("reference").and_then(Value::as_str), m_ref) {
+                (Some(a), Some(b)) => a == b,
+                _ => e == &m,
+            });
+        if !dup {
+            existing.push(m);
+        }
+    }
+    obj.insert("hasMember".into(), Value::Array(existing));
+}
+
 /// Fixed UUID v5 namespace for valueless split-panel wrapper Observations.
 const PANEL_WRAPPER_NAMESPACE: Uuid = Uuid::from_bytes([
     0x7a, 0x3e, 0x8b, 0x1c, 0x4d, 0x92, 0x4f, 0x6a, 0x81, 0x2b, 0x5c, 0x9e, 0x3f, 0x0a, 0x6d, 0x41,
@@ -349,6 +372,27 @@ const PANEL_WRAPPER_NAMESPACE: Uuid = Uuid::from_bytes([
 fn panel_wrapper_id(src_id: &str, orig_id: &str) -> String {
     let name = format!("{src_id}:{orig_id}");
     Uuid::new_v5(&PANEL_WRAPPER_NAMESPACE, name.as_bytes()).to_string()
+}
+
+#[cfg(test)]
+mod panel_wrapper_id_tests {
+    use super::*;
+
+    #[test]
+    fn panel_wrapper_id_is_deterministic_namespaced_uuid_v5() {
+        let a = panel_wrapper_id("src_1", "bp-panel");
+        let b = panel_wrapper_id("src_1", "bp-panel");
+        assert_eq!(a, b, "wrapper id must be deterministic");
+        let parsed = Uuid::parse_str(&a).expect("valid UUID");
+        assert_eq!(parsed.get_version_num(), 5, "wrapper id must be RFC 4122 UUID v5");
+        assert_eq!(
+            a,
+            Uuid::new_v5(&PANEL_WRAPPER_NAMESPACE, b"src_1:bp-panel").to_string(),
+            "wrapper id must use Uuid::new_v5 with PANEL_WRAPPER_NAMESPACE"
+        );
+        assert_ne!(a, panel_wrapper_id("src_2", "bp-panel"));
+        assert_ne!(a, panel_wrapper_id("src_1", "other-panel"));
+    }
 }
 
 /// Write the full export of one profile into `out` and return the manifest. `out` is written to,
@@ -724,9 +768,7 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                     })
                     .map(|(r, _)| json!({"reference": r}))
                     .collect();
-                if !members.is_empty() {
-                    root.insert("hasMember".into(), Value::Array(members));
-                }
+                merge_has_member(&mut root, members);
                 w.line("fhir/Observation.ndjson", &Value::Object(root))?;
                 bump(&mut counts, "Observation", 1);
             } else {
@@ -748,7 +790,7 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                         ids.push(json!({"system": "urn:ownhealth:fhir-id", "value": orig_id}));
                         panel.shell.insert("identifier".into(), Value::Array(ids));
                     }
-                    panel.shell.insert("hasMember".into(), Value::Array(members));
+                    merge_has_member(&mut panel.shell, members);
                     w.line("fhir/Observation.ndjson", &Value::Object(panel.shell))?;
                     bump(&mut counts, "Observation", 1);
                 }
