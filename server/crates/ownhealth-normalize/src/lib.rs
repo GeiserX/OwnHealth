@@ -48,7 +48,7 @@ pub use store::{
     normalize_row, range_language, rederive, register, report_provider, stored_numeric_range,
 };
 
-pub const NORMALIZER_VERSION: &str = "0.1.3";
+pub const NORMALIZER_VERSION: &str = "0.1.4";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -357,18 +357,13 @@ async fn resolve_read(
     q: &ResolveQuery<'_>,
     ucum: Option<String>,
 ) -> Result<Resolution> {
-    // A note in the unit column (`mg/dL (calc)`) names the method only when nothing else does: a
-    // method the source sent, or a method word in the name (`LDL direct`), is never overruled.
-    let method = q.method.filter(|m| !m.is_empty()).or_else(|| {
-        non_empty(q.unit)
-            .and_then(units::method_note)
-            .filter(|_| resolve::method_from_name(&tables::fold(printed_name)).is_none())
-    });
     let query = resolve::Query {
         lang: q.lang,
         unit_ucum: ucum.as_deref(),
         specimen: q.specimen,
-        method,
+        method: q.method,
+        // A note in the unit column (`mg/dL (calc)`) names the method only when nothing else does.
+        unit_method: non_empty(q.unit).and_then(units::method_note),
         household_id: q.household_id,
         profile_id: q.profile_id,
         text_result: q.text_result,

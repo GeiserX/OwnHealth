@@ -516,7 +516,7 @@ fn test_every_language_has_aliases_for_the_core_panel() {
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();
     assert!(
-        v.starts_with("norm-0.1.3+t") && v.split("+t").nth(1).map(str::len) == Some(8),
+        v.starts_with("norm-0.1.4+t") && v.split("+t").nth(1).map(str::len) == Some(8),
         "{v}"
     );
     // a table edit changes the version, so rederive runs
@@ -1170,7 +1170,7 @@ async fn test_a_method_note_after_the_unit_is_not_part_of_the_unit() {
             "{name} {unit:?}"
         );
     }
-    // A name that names a method keeps it: the note in the unit column never overrules the name.
+    // A name that names a method keeps it: the note in the unit column is the last choice.
     for name in ["LDL cholesterol (direct)", "LDL cholesterol (calculated)", "LDL direct"] {
         assert_eq!(
             row(name, "100", Some("mg/dL (calc)")).await,
@@ -1178,8 +1178,9 @@ async fn test_a_method_note_after_the_unit_is_not_part_of_the_unit() {
             "{name}"
         );
     }
-    // When neither the name nor its alias names a method, the note does. A German `LDL` is the
-    // method-agnostic code on its own and the calculated one with the note.
+    // When nothing before it names a method the group tells apart (the source, the alias, the
+    // name), the note does. A German `LDL` is the method-agnostic code on its own and the
+    // calculated one with the note.
     for (unit, loinc, method) in [
         ("mg/dL", "2089-1", None),
         ("mg/dL (berechnet)", "13457-7", Some("calculated")),
@@ -1214,6 +1215,34 @@ async fn test_a_method_note_after_the_unit_is_not_part_of_the_unit() {
     // A note alone is no unit: a test that needs one still waits in review.
     let (_, canonical, failed) = row("Glucose", "90", Some("(calc)")).await;
     assert!(canonical.is_none() && failed.iter().any(|r| r == "unit_dimension_mismatch"));
+}
+
+/// The note in the unit column is the last choice for the method, after the source's method, the
+/// alias's own method and a method word in the name. A method the source sends that the group does
+/// not tell apart is skipped, and the note still applies.
+#[tokio::test]
+async fn test_a_method_note_comes_after_every_other_method() {
+    let q = ResolveQuery {
+        lang: "de",
+        unit: Some("mg/dL (calc)"),
+        method: Some("enzymatic"),
+        ..Default::default()
+    };
+    let r = n::resolve_analyte(None, "LDL", &q)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (r.loinc.as_deref(), r.method.as_deref()),
+        (Some("13457-7"), Some("calculated")),
+        "{r:?}"
+    );
+    // Globulin tells calculated apart too: the note files it under the calculated code.
+    let r = res("Globulin", "en", Some("g/dL (calc)"), None).await;
+    assert_eq!(
+        (r.alias_group.as_str(), r.loinc.as_deref(), r.reasons.len()),
+        ("globulin", Some("10834-0"), 0),
+        "{r:?}"
+    );
 }
 
 /// Some US labs print globulin and the albumin/globulin ratio on every metabolic panel. They are

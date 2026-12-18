@@ -1166,6 +1166,32 @@ async fn test_household_alias_resolves_only_in_its_household() -> R {
     Ok(())
 }
 
+/// A household alias saved to a direct-LDL code keeps its method when the unit carries a `(calc)`
+/// note: the alias covers every row with that name, and the note is the last choice.
+#[tokio::test]
+async fn a_household_alias_method_beats_a_note_in_the_unit() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    add_alias(
+        &mut tx,
+        &alias(f.household_id, "Coles LDL casa", "ldl_c", Some("18262-6")),
+    )
+    .await?;
+    let q = ResolveQuery {
+        lang: "es",
+        unit: Some("mg/dL (calc)"),
+        household_id: Some(f.household_id),
+        ..Default::default()
+    };
+    let r = resolve_analyte(Some(&mut *tx), "Coles LDL casa", &q).await?;
+    assert_eq!(
+        (r.alias_group.as_str(), r.loinc.as_deref(), r.method.as_deref()),
+        ("ldl_c", Some("18262-6"), Some("direct"))
+    );
+    Ok(())
+}
+
 /// core-data-10: an alias saved for a unit or a specimen applies only to rows on that unit and
 /// specimen, whatever order the aliases were saved in.
 #[tokio::test]
