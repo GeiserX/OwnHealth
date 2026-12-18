@@ -223,7 +223,7 @@ struct RederiveObsRow {
     effective_at: DateTime<Utc>,
     document_id: Option<Uuid>,
     doc_filename: Option<String>,
-    sensitivity: Vec<String>,
+    is_sensitive: bool,
 }
 
 /// Attach observation and document context to a `rederive_diff` payload so the review UI can show
@@ -258,15 +258,17 @@ async fn enrich_rederive_diff(
     }
     ids.sort_unstable();
     ids.dedup();
+    let may_read_sensitive = perm.may_read_sensitive("read:labs");
     let fetched: Vec<RederiveObsRow> = sqlx::query_as(
         "select o.id, o.printed_name, o.alias_group, o.loinc, o.effective_at, \
-                o.document_id, d.filename as doc_filename, o.sensitivity \
+                o.document_id, d.filename as doc_filename, o.sensitivity <> '{}' as is_sensitive \
          from observation o \
          left join document d on d.id = o.document_id and d.profile_id = o.profile_id \
-         where o.profile_id = $1 and o.id = any($2)",
+         where o.profile_id = $1 and o.id = any($2) and ($3 or o.sensitivity = '{}')",
     )
     .bind(profile_id)
     .bind(&ids)
+    .bind(may_read_sensitive)
     .fetch_all(&mut *conn)
     .await?;
     let by_id: HashMap<Uuid, RederiveObsRow> = fetched.into_iter().map(|r| (r.id, r)).collect();
@@ -287,11 +289,8 @@ async fn enrich_rederive_diff(
         let Some(obs) = obs else {
             continue;
         };
-        if !obs.sensitivity.is_empty() && !perm.may_read_sensitive("read:labs") {
-            continue;
-        }
         read_labs = true;
-        if !obs.sensitivity.is_empty() {
+        if obs.is_sensitive {
             read_sensitive = true;
         }
         obj.entry("printed_name".to_string())
