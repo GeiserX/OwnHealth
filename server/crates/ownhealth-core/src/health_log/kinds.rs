@@ -611,4 +611,37 @@ mod tests {
         let err = pregnancy_from_fhir(&resource).expect_err("a month is not an end day");
         assert!(err.contains("full day"), "{err}");
     }
+
+    #[test]
+    fn a_pregnancy_rejects_a_start_precision_that_conflicts_with_partial_fhir_start() {
+        let with = |start: &str, precision: &str| {
+            json!({
+                "resourceType": "EpisodeOfCare",
+                "status": "active",
+                "type": [{"coding": [{"system": RECORD_KIND_SYSTEM, "code": "pregnancy_episode"}]}],
+                "period": {"start": start},
+                "extension": [{"url": START_PRECISION_URL, "valueCode": precision}]
+            })
+        };
+        for (start, precision) in [
+            ("2026", "month"),
+            ("2026", "day"),
+            ("2026-03", "day"),
+            ("2026-01", "year"),
+        ] {
+            let err = pregnancy_from_fhir(&with(start, precision))
+                .expect_err("a partial start date must not accept a conflicting precision");
+            assert!(err.contains("conflicts"), "{start} / {precision}: {err}");
+        }
+        for (start, precision, expected_day) in [
+            ("2026", "year", "2026-01-01"),
+            ("2026-03", "month", "2026-03-01"),
+            ("2026-03-01", "month", "2026-03-01"),
+            ("2026-03-09", "day", "2026-03-09"),
+        ] {
+            let fields = pregnancy_from_fhir(&with(start, precision)).expect("matching precision");
+            assert_eq!(fields["start_on"], expected_day);
+            assert_eq!(fields["start_precision"], precision);
+        }
+    }
 }

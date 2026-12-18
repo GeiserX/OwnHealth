@@ -526,3 +526,101 @@ async fn an_agent_proposes_a_pregnancy_only_with_read_sensitive_and_never_sees_o
     assert!(!refused.to_string().contains("2026-03"), "{refused}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_pregnancy_correction_preview_keeps_existing_labels_when_sensitivity_is_omitted() -> R {
+    let w = world().await?;
+    let full = w
+        .connect(
+            &w.token(Tok {
+                identity_mode: "pseudonymous",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+
+    let add = proposed(
+        &full,
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "pregnancy_episode",
+            "op": "add",
+            "fields": {
+                "start_on": "2026-03-01",
+                "start_precision": "month",
+                "sensitivity": ["mental_health"]
+            }
+        }),
+    )
+    .await?;
+    accept(&w, add).await?;
+    let rows = pregnancies(&full).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["fields"]["sensitivity"],
+        json!(["mental_health", "reproductive"])
+    );
+
+    // Omitting sensitivity on a correction must keep the existing optional label in the preview
+    // just as approval does.
+    let fix = proposed(
+        &full,
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "pregnancy_episode",
+            "op": "correct",
+            "target": {"id": rows[0]["id"], "version": rows[0]["version"]},
+            "reason": "add a note",
+            "fields": {"note": "updated note"}
+        }),
+    )
+    .await?;
+    let mut conn = w.conn().await?;
+    let next: Value = sqlx::query_scalar("select payload->'next_fields' from review_item where id = $1")
+        .bind(fix)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(
+        next["sensitivity"],
+        json!(["mental_health", "reproductive"]),
+        "preview dropped existing optional sensitivity label: {next}"
+    );
+    drop(conn);
+    accept(&w, fix).await?;
+    let rows = pregnancies(&full).await?;
+    let current = rows.iter().find(|r| r["lifecycle"] == "current").context("current")?;
+    assert_eq!(
+        current["fields"]["sensitivity"],
+        json!(["mental_health", "reproductive"])
+    );
+
+    // An explicit empty list still clears optional labels while keeping forced reproductive.
+    let clear = proposed(
+        &full,
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "pregnancy_episode",
+            "op": "correct",
+            "target": {"id": current["id"], "version": current["version"]},
+            "reason": "clear optional label",
+            "fields": {"sensitivity": []}
+        }),
+    )
+    .await?;
+    let mut conn = w.conn().await?;
+    let next: Value = sqlx::query_scalar("select payload->'next_fields' from review_item where id = $1")
+        .bind(clear)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(next["sensitivity"], json!(["reproductive"]), "{next}");
+    drop(conn);
+    accept(&w, clear).await?;
+    let rows = pregnancies(&full).await?;
+    let current = rows.iter().find(|r| r["lifecycle"] == "current").context("current")?;
+    assert_eq!(current["fields"]["sensitivity"], json!(["reproductive"]));
+    Ok(())
+}
