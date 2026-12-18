@@ -134,6 +134,40 @@ const SOURCES: &[(&str, Source)] = &[
             Ok(words)
         })
     }),
+    ("cycle", |_| {
+        Box::pin(async {
+            let mut words = dict_words("cy_")?;
+            // The refusals Cycle sends back as errors (`err_cycle_*`) are cycle wording too.
+            words.extend(dict_words("err_cycle_")?);
+            // So are the period form's refusals the server writes itself (a 401-day period, a
+            // precision its date does not fit): the form shows them as they come.
+            for (start, end, start_precision, end_precision) in [
+                ("2026-01-01", Some("2027-02-05"), None, None),
+                ("2026-01-02", None, Some("month"), None),
+                ("2026-01-02", None, Some("year"), None),
+                ("2026-01-01", None, None, Some("day")),
+                ("2026-01-01", Some("2026-01-30"), None, Some("month")),
+                ("2026-01-01", Some("2026-12-30"), None, Some("year")),
+                ("2026-01-05", Some("2026-01-01"), None, None),
+            ] {
+                let input: ownhealth_core::cycle_history::CycleIntervalIn = serde_json::from_value(json!({
+                    "profile_id": uuid::Uuid::nil(), "start_on": start, "end_on": end,
+                    "start_precision": start_precision, "end_precision": end_precision,
+                }))?;
+                let refusal = ownhealth_core::cycle_history::validate_interval(&input)
+                    .err()
+                    .ok_or_else(|| anyhow::anyhow!("{start}..{end:?} is a valid period"))?;
+                words.push(json!(refusal.to_string()));
+            }
+            for tool in [
+                &ownhealth_mcp::tools::cycle::LIST_SPEC,
+                &ownhealth_mcp::tools::cycle::HISTORY_SPEC,
+            ] {
+                words.push(json!({"title": tool.title, "description": tool.description}));
+            }
+            Ok(words)
+        })
+    }),
     ("notes_and_directives", |_| {
         Box::pin(async {
             let mut words = dict_words("notes_")?;

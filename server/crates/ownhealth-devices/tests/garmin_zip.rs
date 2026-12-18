@@ -391,7 +391,7 @@ async fn retracting_an_older_export_keeps_the_days_a_newer_export_also_holds() -
     let new_doc: Uuid = newer["document_id"].as_str().expect("document").parse()?;
 
     let mut tx = env.db.pool.begin().await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, old_doc, "test").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut tx, old_doc, "test").await?;
     sqlx::query("update document set status = 'retracted' where id = $1")
         .bind(old_doc)
         .execute(&mut *tx)
@@ -464,7 +464,7 @@ async fn a_finished_export_closes_a_day_first_imported_while_open() -> R {
 
     // retracting the export that finished the day imports the earlier export again: its total comes back
     let mut tx = env.db.pool.begin().await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, new_doc, "test").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut tx, new_doc, "test").await?;
     sqlx::query("update document set status = 'retracted' where id = $1")
         .bind(new_doc)
         .execute(&mut *tx)
@@ -676,7 +676,7 @@ async fn a_later_export_corrects_a_day_an_earlier_one_held_unfinished() -> R {
     );
     // retracting the newest export brings back the full export's day, the newest left
     let mut tx = env.db.pool.begin().await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, moved, "test").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut tx, moved, "test").await?;
     sqlx::query("update document set status = 'retracted' where id = $1")
         .bind(moved)
         .execute(&mut *tx)

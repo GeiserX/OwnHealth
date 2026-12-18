@@ -9,6 +9,28 @@ use ownhealth_contract_tests::{
 };
 use serde_json::{Value, json};
 
+fn v2_tools(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .filter(|tool| {
+            matches!(
+                tool["name"].as_str(),
+                Some(
+                    "get_cycle_history"
+                        | "get_family_history"
+                        | "get_timeline"
+                        | "get_wearables"
+                        | "list_cycle_entries"
+                        | "list_profiles"
+                        | "list_records"
+                        | "propose_change"
+                )
+            )
+        })
+        .cloned()
+        .collect()
+}
+
 fn names(tools: &[Value]) -> Vec<String> {
     tools
         .iter()
@@ -223,6 +245,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             "begin_import",
             "cancel_import",
             "check_drug",
+            "get_cycle_history",
             "get_document_page",
             "get_family_history",
             "get_genome_findings",
@@ -234,6 +257,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             "get_trend",
             "get_wearables",
             "list_care_directives",
+            "list_cycle_entries",
             "list_documents",
             "list_genome_comparisons",
             "list_notes",
@@ -271,22 +295,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             assert!(!blob.contains(w), "{} mentions {w}", t["name"]);
         }
     }
-    let v2: Vec<_> = tools
-        .into_iter()
-        .filter(|tool| {
-            matches!(
-                tool["name"].as_str(),
-                Some(
-                    "get_family_history"
-                        | "get_timeline"
-                        | "get_wearables"
-                        | "list_profiles"
-                        | "list_records"
-                        | "propose_change"
-                )
-            )
-        })
-        .collect();
+    let v2 = v2_tools(&tools);
     assert_exact("mcp_v2_tools", &json!(v2))?;
     Ok(())
 }
@@ -306,24 +315,37 @@ async fn shipped_tool_descriptors_are_identical_on_both_protocols() -> anyhow::R
     let expected = names(&shipped);
 
     let mut encoded = Vec::new();
+    let mut encoded_v2 = Vec::new();
+    let mut first_tools = None;
+    let mut first_v2 = None;
     for mcp in [&legacy, &modern] {
-        let tools: Vec<_> = mcp
-            .list_tools()
-            .await?
-            .into_iter()
+        let all_tools = mcp.list_tools().await?;
+        let tools: Vec<_> = all_tools
+            .iter()
             .filter(|tool| {
                 tool["name"]
                     .as_str()
                     .is_some_and(|name| expected.iter().any(|v| v == name))
             })
+            .cloned()
             .collect();
-        // Record the shipped subset once. Both protocols must still return identical bytes.
-        if encoded.is_empty() {
-            assert_exact("mcp_tools_list_all_scopes", &json!(tools))?;
+        let v2 = v2_tools(&all_tools);
+        if first_tools.is_none() {
+            first_tools = Some(json!(tools));
+            first_v2 = Some(json!(v2));
         }
         encoded.push(serde_json::to_vec(&tools)?);
+        encoded_v2.push(serde_json::to_vec(&v2)?);
     }
     assert_eq!(encoded[0], encoded[1]);
+    assert_eq!(encoded_v2[0], encoded_v2[1]);
+    // Both protocols match; check or record the shipped and v2 goldens once.
+    if let Some(tools) = first_tools {
+        assert_exact("mcp_tools_list_all_scopes", &tools)?;
+    }
+    if let Some(v2) = first_v2 {
+        assert_exact("mcp_v2_tools", &v2)?;
+    }
     Ok(())
 }
 

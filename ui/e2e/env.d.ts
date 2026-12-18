@@ -20,7 +20,7 @@ declare module 'node:os' {
 declare module 'node:url' {
 	export function fileURLToPath(url: URL): string;
 }
-// The GEDCOM and Apple Health checks hand the file picker a file they make in memory.
+// The GEDCOM, cycle and Apple Health checks create files in memory, including a legacy single-byte CSV.
 declare module 'node:buffer' {
 	export const Buffer: {
 		alloc(size: number, fill: number): Uint8Array;

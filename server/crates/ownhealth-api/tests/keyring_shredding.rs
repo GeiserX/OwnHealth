@@ -77,7 +77,7 @@ async fn through_the_inbox(env: &Env, profile: Uuid, text: &str) -> anyhow::Resu
     drop(c);
     assert_eq!(env.rt.blobs.put_bytes(BlobOwner::Pending(id), &bytes)?, sha);
     let mut tx = env.pool().begin().await?;
-    ownhealth_ingest_pdf::assign_document(&mut tx, &env.rt.blobs, id, profile, env.user("sam"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.rt.blobs, id, profile, env.user("sam"), None).await?;
     tx.commit().await?;
     Ok(Doc { id, sha, bytes })
 }

@@ -12,6 +12,7 @@ pub mod calculators;
 pub mod care_plans;
 pub mod connectors;
 pub mod core;
+pub mod cycle;
 pub mod devices;
 pub mod documents;
 pub mod drug_check;
@@ -58,6 +59,7 @@ pub fn all() -> Router<Runtime> {
         .merge(care_plans::router())
         .merge(connectors::router())
         .merge(core::router())
+        .merge(cycle::router())
         .merge(devices::router())
         .merge(documents::router())
         .merge(drug_check::router())
