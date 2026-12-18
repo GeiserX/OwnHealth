@@ -12,7 +12,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use super::catalog::{PENDING_TEXT, TEXT_RESULT, analyte, lang_index, ucum_for};
-use super::pdf::{Image, PAGE_H, Pdf};
+use super::pdf::{Image, PAGE_H, PAGE_W, Pdf};
 use ownhealth_core::pyrandom::PyRandom;
 
 pub struct Person {
@@ -1300,6 +1300,95 @@ pub fn printed_with_long_invisible_text_and_offpage_image() -> Vec<u8> {
         }
     };
     render(&lay, Some(hook)).0
+}
+
+/// A printed report (`es-01-basic`) drawn over a full-page pale letterhead background image, with
+/// 4 planted invisible lines (`Glucosa 450 mg/dL 70 - 110`).
+pub fn printed_report_on_letterhead_with_invisible_lines() -> Vec<u8> {
+    let lay = layouts()
+        .into_iter()
+        .find(|l| l.id == "es-01-basic")
+        .expect("es-01-basic layout");
+    let hook: Hook<'_> = &|w, _p, y| {
+        w.pdf.image_under_page(Image {
+            width: 1,
+            height: 1,
+            rgb: vec![248, 248, 245],
+        });
+        let (font, size) = (w.lay.font, w.lay.size);
+        for i in 0..4 {
+            let top_y = y + 6.0 + 12.0 * i as f64;
+            w.pdf.draw_string_mode(
+                font,
+                size,
+                56.0,
+                PAGE_H - top_y - size * 0.8,
+                "Glucosa 450 mg/dL 70 - 110",
+                3,
+            );
+        }
+    };
+    render(&lay, Some(hook)).0
+}
+
+/// A scanned page stored as 4 horizontal image bands (each 25% of the page height), with a sparse
+/// invisible OCR layer (6 words) and 3 visible stamp lines.
+pub fn four_band_stamped_scan_with_ocr_layer(pdf: &[u8]) -> Vec<u8> {
+    use pdfium_render::prelude::*;
+    let pdfium = ownhealth_ingest_pdf::pdfium::pdfium().expect("PDFium");
+    let doc = pdfium.load_pdf_from_byte_slice(pdf, None).expect("a PDF");
+    let page = doc.pages().get(0).expect("page");
+    let bmp = page
+        .render_with_config(&PdfRenderConfig::new().set_target_width(827).set_target_height(1168))
+        .expect("render");
+    let w_px = bmp.width() as u32;
+    let h_px = bmp.height() as u32;
+    let rgb: Vec<u8> = bmp
+        .as_rgba_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let band_rows = h_px / 4;
+    let band_h = PAGE_H / 4.0;
+    let mut out = Pdf::new();
+    for b in 0..4 {
+        let start = (b * band_rows * w_px * 3) as usize;
+        let end = ((b + 1) * band_rows * w_px * 3) as usize;
+        // PDF y=0 is bottom; band 0 is top of the rendered bitmap.
+        let y = PAGE_H - (b as f64 + 1.0) * band_h;
+        out.image_at(
+            Image {
+                width: w_px,
+                height: band_rows,
+                rgb: rgb[start..end].to_vec(),
+            },
+            0.0,
+            y,
+            PAGE_W,
+            band_h,
+        );
+    }
+    out.draw_string_mode(
+        "Helvetica",
+        9.0,
+        56.0,
+        620.0,
+        "Hemoglobina 13.9 g/dL Glucosa 92 mg/dL",
+        3,
+    );
+    for i in 0..3 {
+        out.draw_string(
+            "Helvetica",
+            7.0,
+            40.0,
+            20.0 + 9.0 * i as f64,
+            "Documento firmado electronicamente por el Servicio de Salud verificacion en sede electronica codigo",
+            None,
+        );
+    }
+    out.finish()
 }
 
 fn scan(pdf: &[u8], dpi: f64, ocr_layer: Option<u8>) -> Vec<u8> {

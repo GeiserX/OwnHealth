@@ -566,8 +566,10 @@ fn chars_to_words(chars: Vec<PChar>) -> Vec<PWord> {
     words
 }
 
-/// Fraction of the visible page area a single image must cover for the page to count as a scan.
-const SCAN_IMAGE_MIN_COVERAGE: f64 = 0.5;
+/// Grid resolution for computing the union of page-clipped image areas (64x64 = 4096 cells).
+const SCAN_GRID: usize = 64;
+/// Half of the grid cells (50% of the visible page area) must be covered for a page to count as a scan.
+const SCAN_MIN_CELLS: u32 = (SCAN_GRID * SCAN_GRID / 2) as u32;
 const MAX_FORM_DEPTH: usize = 8;
 
 /// 2D affine transform `(a, b, c, d, e, f)` in PDF's row-vector convention `[x y 1] * M`.
@@ -605,30 +607,39 @@ impl Affine {
     }
 }
 
-/// Whether the page has an image covering at least `SCAN_IMAGE_MIN_COVERAGE` of the visible page
-/// area, following nested Form XObjects up to `MAX_FORM_DEPTH` and clipping bounds to the page.
+/// Whether the union of images on the page covers at least half of the visible page area,
+/// clipping transformed bounds to `[0, width] x [0, height]` so off-page and zero-area images
+/// contribute nothing. Walks nested Form XObjects up to `MAX_FORM_DEPTH` (8) levels; forms nested
+/// deeper than 8 levels are not followed.
 fn has_scan_image(page: &PdfPage<'_>, width: f64, height: f64) -> bool {
-    let page_area = width * height;
-    if page_area <= 0.0 {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return false;
     }
-    let min_area = SCAN_IMAGE_MIN_COVERAGE * page_area;
-    page.objects()
-        .iter()
-        .any(|obj| object_has_scan_image(&obj, Affine::IDENTITY, width, height, min_area, 0))
+    let mut grid = [0u64; SCAN_GRID];
+    for obj in page.objects().iter() {
+        mark_scan_images(&obj, Affine::IDENTITY, width, height, &mut grid, 0);
+        if covered_cells(&grid) >= SCAN_MIN_CELLS {
+            return true;
+        }
+    }
+    false
 }
 
-fn object_has_scan_image(
+fn covered_cells(grid: &[u64; SCAN_GRID]) -> u32 {
+    grid.iter().map(|row| row.count_ones()).sum()
+}
+
+fn mark_scan_images(
     obj: &PdfPageObject<'_>,
     ctm: Affine,
     width: f64,
     height: f64,
-    min_area: f64,
+    grid: &mut [u64; SCAN_GRID],
     depth: usize,
-) -> bool {
+) {
     if let Some(img) = obj.as_image_object() {
         let Ok(b) = img.bounds() else {
-            return false;
+            return;
         };
         let (l, r, bt, t) = (
             f64::from(b.left().value),
@@ -642,6 +653,9 @@ fn object_has_scan_image(
             .into_iter()
             .map(|(x, y)| ctm.apply(x, y))
         {
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
             min_x = min_x.min(x);
             max_x = max_x.max(x);
             min_y = min_y.min(y);
@@ -651,24 +665,59 @@ fn object_has_scan_image(
         let ix1 = max_x.clamp(0.0, width);
         let iy0 = min_y.clamp(0.0, height);
         let iy1 = max_y.clamp(0.0, height);
-        return (ix1 - ix0) * (iy1 - iy0) >= min_area;
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return;
+        }
+        let n = SCAN_GRID as f64;
+        let x0 = ((ix0 / width) * n - 0.5).ceil().max(0.0) as isize;
+        let x1 = ((ix1 / width) * n - 0.5).floor().min(n - 1.0) as isize;
+        let y0 = ((iy0 / height) * n - 0.5).ceil().max(0.0) as isize;
+        let y1 = ((iy1 / height) * n - 0.5).floor().min(n - 1.0) as isize;
+        if x0 <= x1 && y0 <= y1 {
+            let bits = (x1 - x0 + 1) as u32;
+            let mask = if bits >= 64 {
+                u64::MAX
+            } else {
+                ((1u64 << bits) - 1) << (x0 as u32)
+            };
+            for row in &mut grid[(y0 as usize)..=(y1 as usize)] {
+                *row |= mask;
+            }
+        }
+        return;
     }
     if depth < MAX_FORM_DEPTH
         && let Some(form) = obj.as_x_object_form_object()
     {
         let Ok(m) = form.matrix() else {
-            return false;
+            return;
         };
         let child_ctm = Affine::from_pdf(m).then(ctm);
         for idx in 0..form.len() {
-            if let Ok(child) = form.get(idx)
-                && object_has_scan_image(&child, child_ctm, width, height, min_area, depth + 1)
-            {
-                return true;
+            if let Ok(child) = form.get(idx) {
+                mark_scan_images(&child, child_ctm, width, height, grid, depth + 1);
+                if covered_cells(grid) >= SCAN_MIN_CELLS {
+                    return;
+                }
             }
         }
     }
-    false
+}
+
+/// Whether the visible words alone already yield lab table rows (distinguishing a printed report
+/// drawn over a full-page letterhead from a scan with only a visible stamp or footer).
+fn visible_extracts_table(table_words: &[PWord], page_no: i32, width: f64, height: f64) -> bool {
+    let probe = PageModel {
+        page_no,
+        width: py_round(width, 4),
+        height: py_round(height, 4),
+        words: table_words.to_vec(),
+        text_layer_ok: true,
+        flags: Map::new(),
+    };
+    let spec = &crate::tables::GENERIC;
+    !crate::tables::extract_page(&probe, spec).rows.is_empty()
+        || crate::tables::extract_unlabelled(&probe, spec, None).is_some_and(|rows| !rows.is_empty())
 }
 
 fn filled_rects(page: &PdfPage<'_>, height: f64) -> Vec<FilledRect> {
@@ -894,11 +943,19 @@ fn read_pdf_pages_with(
         }
         let table_words: Vec<PWord> = words.iter().filter(|w| w.is_table_word()).cloned().collect();
         let (ok, stats) = usable(&table_words);
-        // A scan with another tool's OCR layer: an image covers most of the page and the page has
-        // invisible-mode text. Any short visible text on top (an e-signature stamp or footer) is
-        // not a usable text layer; the image is the page's real reading.
-        let has_invisible = words.iter().any(|w| w.hidden.as_deref() == Some(INVISIBLE));
-        let scan_layer = has_invisible && has_scan_image(&page, width, height);
+        // A scan with another tool's OCR layer: images cover at least half of the page, the page
+        // has invisible-mode text, and the visible text alone does not already form a lab table
+        // (so a printed report drawn over a full-page letterhead stays a text layer).
+        let invisible_chars: usize = words
+            .iter()
+            .filter(|w| w.hidden.as_deref() == Some(INVISIBLE))
+            .map(|w| w.text.chars().count())
+            .sum();
+        let visible_chars: usize = table_words.iter().map(|w| w.text.chars().count()).sum();
+        let has_invisible = invisible_chars > 0;
+        let scan_layer = has_invisible
+            && has_scan_image(&page, width, height)
+            && !(ok && visible_extracts_table(&table_words, i + 1, width, height));
         let ok = ok && !scan_layer;
         let mut flags = Map::new();
         flags.insert("usable".into(), stats);
@@ -910,6 +967,13 @@ fn read_pdf_pages_with(
         let hidden: Vec<&PWord> = words.iter().filter(|w| w.hidden.is_some()).collect();
         if scan_layer && hidden.iter().all(|w| w.hidden.as_deref() == Some(INVISIBLE)) {
             flags.insert("scanner_ocr_layer".into(), json!({"words": hidden.len()}));
+            // When visible text is at least as long as the invisible text (e.g. a non-table
+            // report on a letterhead), keep `hidden_text` alongside `scanner_ocr_layer` so the
+            // user still sees a warning.
+            if visible_chars >= invisible_chars {
+                let kinds: BTreeSet<&str> = hidden.iter().filter_map(|w| w.hidden.as_deref()).collect();
+                flags.insert("hidden_text".into(), json!({"words": hidden.len(), "kinds": kinds}));
+            }
         } else if !hidden.is_empty() {
             let kinds: BTreeSet<&str> = hidden.iter().filter_map(|w| w.hidden.as_deref()).collect();
             flags.insert("hidden_text".into(), json!({"words": hidden.len(), "kinds": kinds}));
