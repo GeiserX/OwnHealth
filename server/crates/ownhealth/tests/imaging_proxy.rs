@@ -1013,7 +1013,10 @@ async fn reading_in_the_viewer_keeps_the_session_alive() -> R {
         StatusCode::OK
     );
     let after = w.last_seen("alex").await?;
-    assert!(after > before, "expected viewer refresh: before={before}, after={after}");
+    assert!(
+        after > before,
+        "expected viewer refresh: before={before}, after={after}"
+    );
 
     // A refused request is no activity: a link that authorizes nothing any more, or a request the
     // proxy refuses, leaves the session to go idle.
