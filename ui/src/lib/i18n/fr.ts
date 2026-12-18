@@ -1922,7 +1922,7 @@ export const fr: Table = {
 	i2_garmin_nothing_new: "Rien de nouveau : les {n} mesures étaient déjà là",
 	i2_garmin_nothing_new_one: "Rien de nouveau : {n} mesure déjà là",
 	i2_garmin_nothing: "Rien d'importé",
-	i2_gadgetbridge_mixed: "Ce fichier Gadgetbridge contient les mesures de plusieurs personnes. Aucune mesure n’a été ajoutée. Importez un fichier distinct pour chaque personne.",
+	i2_gadgetbridge_mixed: "Ce fichier Gadgetbridge contient plusieurs identifiants utilisateur, rendant l’attribution des mesures ambiguë. Aucune mesure n’a été ajoutée. Importez un export mono-utilisateur pour chaque personne.",
 	i2_gadgetbridge_recovery: "Un ancien export Gadgetbridge ne pourra pas restaurer les mesures s’il contient les données de plusieurs personnes. Je comprends que le retrait de ce fichier peut entraîner la perte définitive de mesures.",
 	i2_garmin_reason_limit: "Dépasse la limite d'import en taille ou en mesures",
 	i2_garmin_reason_unsupported: "Type de fichier non pris en charge",

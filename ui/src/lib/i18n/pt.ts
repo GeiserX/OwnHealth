@@ -1922,7 +1922,7 @@ export const pt: Table = {
 	i2_garmin_nothing_new: "Nada de novo: as {n} medições já existiam",
 	i2_garmin_nothing_new_one: "Nada de novo: a medição já existia",
 	i2_garmin_nothing: "Nada importado",
-	i2_gadgetbridge_mixed: "Este ficheiro do Gadgetbridge contém leituras de várias pessoas. Não foi adicionada nenhuma leitura. Carrega uma exportação separada para cada pessoa.",
+	i2_gadgetbridge_mixed: "Este ficheiro do Gadgetbridge contém vários IDs de utilizador, tornando ambígua a titularidade das leituras. Não foi adicionada nenhuma leitura. Carrega uma exportação de utilizador único para cada pessoa.",
 	i2_gadgetbridge_recovery: "Uma exportação anterior do Gadgetbridge não poderá restaurar as leituras se contiver dados de várias pessoas. Compreendo que ao retirar este ficheiro posso perder leituras de forma permanente.",
 	i2_garmin_reason_limit: "Excede o limite de tamanho ou de medições da importação",
 	i2_garmin_reason_unsupported: "Tipo de ficheiro não suportado",

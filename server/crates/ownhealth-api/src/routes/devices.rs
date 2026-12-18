@@ -43,7 +43,13 @@ async fn health_auto_export(
     // One connection for the run and the import: a push never waits on the pool for a second one while
     // it holds the first, so pushes that fill the pool cannot stall each other.
     let mut conn = rt.pool.acquire().await?;
-    let run = begin_run(&mut conn, source.id, "push", None).await?;
+    let run = match begin_run(&mut conn, source.id, "push", None).await {
+        Ok(run) => run,
+        Err(Error::Db(sqlx::Error::Database(db))) if db.code().as_deref() == Some("23503") => {
+            return Err(Error::Lifecycle(ownhealth_core::sources::STALE_DELIVERY.into()).into());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let result = async {
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
         let o = hae::import_push(&mut tx, &rt.blobs, &source, &body).await?;

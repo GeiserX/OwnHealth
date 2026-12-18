@@ -875,9 +875,7 @@ async fn a_shortcut_push_whose_inbox_changed_while_it_was_sent_files_nothing() -
             send.close_channel();
             anyhow::Ok(())
         };
-        let (pushed, changed) = tokio::join!(a.send(req), change_it);
-        changed?;
-        let (s, v) = pushed?;
+        let ((s, v), ()) = tokio::try_join!(a.send(req), change_it)?;
         assert_eq!(
             (s, v["detail"]["message"].as_str()),
             (StatusCode::CONFLICT, Some(sources::STALE_DELIVERY)),
@@ -955,9 +953,7 @@ async fn a_shortcut_waiting_for_a_file_does_not_block_disabling_its_source() -> 
         gate.commit().await?;
         anyhow::Ok(())
     };
-    let (pushed, disabled) = tokio::join!(a.send(req), disable);
-    disabled?;
-    let (status, value) = pushed?;
+    let ((status, value), ()) = tokio::try_join!(a.send(req), disable)?;
     assert_eq!(status, StatusCode::CONFLICT, "{value}");
     assert_eq!(value["detail"]["message"], sources::STALE_DELIVERY);
     assert_eq!(a.count("select count(*) from document").await?, 0);
@@ -1009,9 +1005,7 @@ async fn a_paused_shortcut_stays_rejected_after_disable_and_reenable() -> R {
         gate.commit().await?;
         anyhow::Ok(())
     };
-    let (pushed, toggled) = tokio::join!(a.send(req), toggle);
-    toggled?;
-    let (status, value) = pushed?;
+    let ((status, value), ()) = tokio::try_join!(a.send(req), toggle)?;
     assert_eq!(status, StatusCode::CONFLICT, "{value}");
     assert_eq!(value["detail"]["message"], sources::STALE_DELIVERY);
     assert_eq!(a.count("select count(*) from document").await?, 0);

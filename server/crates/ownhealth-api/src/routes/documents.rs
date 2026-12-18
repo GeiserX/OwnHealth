@@ -790,13 +790,15 @@ async fn assign(
     let mut e = Errors::new();
     let profile = body_str(&mut e, &body, "profile");
     e.done()?;
+    let confirmed = body.get("accept_unverified_recovery") == Some(&Value::Bool(true));
     let mut tx = rt.pool.begin().await?;
-    let result = reassign_document(
+    let result = reassign_with_recovery_check(
         &mut tx,
         &rt.blobs,
         principal,
         document_id,
         profile.as_deref().unwrap_or_default(),
+        confirmed,
     )
     .await?;
     tx.commit().await?;
@@ -812,6 +814,39 @@ async fn document_owner_changed(conn: &mut PgConnection, document_id: Uuid, expe
     Ok(owner != Some(expected))
 }
 
+/// Older Gadgetbridge imports could accept mixed files. A retained export whose single-person check
+/// has not passed (or whose replay already reported `several_people`) cannot guarantee it will
+/// restore readings removed from the profile by retraction or reassignment.
+async fn check_gadgetbridge_recovery(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    mime: Option<&str>,
+    accept_unverified_recovery: bool,
+) -> R<()> {
+    if accept_unverified_recovery || mime != ownhealth_core::documents::stored_mime("gadgetbridge_db") {
+        return Ok(());
+    }
+    let unverified: bool = sqlx::query_scalar(
+        "select exists (select 1 from document o join document d on d.profile_id = o.profile_id
+         where d.id = $1 and o.id <> d.id and o.mime = d.mime and o.status = 'active'
+         and ((o.flags ? 'gadgetbridge'
+               and o.flags #> '{gadgetbridge,user_check_passed}' is distinct from 'true'::jsonb)
+              or coalesce(o.flags #> '{import,reasons}' ? 'several_people', false)))",
+    )
+    .bind(document_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if unverified {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "gadgetbridge_recovery_unverified",
+            "An older Gadgetbridge export may contain several people's readings. It cannot restore them if it does. Check your single-person backup before withdrawing this export.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Move a document with import authority on both profiles and keep the blob rekey and job in the
 /// caller's transaction.
 pub async fn reassign_document(
@@ -820,6 +855,17 @@ pub async fn reassign_document(
     principal: &Principal,
     document_id: Uuid,
     profile: &str,
+) -> R<Value> {
+    reassign_with_recovery_check(conn, blobs, principal, document_id, profile, false).await
+}
+
+async fn reassign_with_recovery_check(
+    conn: &mut PgConnection,
+    blobs: &ownhealth_core::blobs::BlobStore,
+    principal: &Principal,
+    document_id: Uuid,
+    profile: &str,
+    accept_unverified_recovery: bool,
 ) -> R<Value> {
     use ownhealth_core::review_locks::{
         document_change_needs_profile_write, document_change_profiles, try_lock_document_change,
@@ -957,6 +1003,9 @@ pub async fn reassign_document(
         let mut doc = visible_document(&mut sp, principal, document_id, None, false).await?;
         doc.perm = source_perm;
         doc.may_change("import", "import on this profile")?;
+        if target_perm.profile.id != source_id {
+            check_gadgetbridge_recovery(&mut sp, document_id, doc.str("mime"), accept_unverified_recovery).await?;
+        }
         let can_touch_cycle = doc.perm.own_has(ownhealth_core::access::CYCLE_DATA);
         sp.commit().await?;
         break (target_perm, locked, can_touch_cycle);
@@ -1093,32 +1142,7 @@ async fn retract_with_recovery_check(
     if doc.str("status") == Some("retracted") {
         return Err(ApiError::new(StatusCode::CONFLICT, "conflict", "The document is already retracted.").into());
     }
-    // Older Gadgetbridge imports could accept mixed files. A retained export's old
-    // summary alone cannot guarantee it will restore readings after retraction.
-    // Check the same locked peers the replay will use, before removing any samples.
-    if !accept_unverified_recovery
-        && !locked.peers.is_empty()
-        && doc.str("mime") == ownhealth_core::documents::stored_mime("gadgetbridge_db")
-    {
-        let peers: Vec<_> = locked.peers.iter().copied().collect();
-        let unverified: bool = sqlx::query_scalar(
-            "select exists (select 1 from document o join document d on d.profile_id = o.profile_id
-             where d.id = $1 and o.id = any($2) and o.mime = d.mime
-             and o.status = 'active' and o.flags ? 'gadgetbridge'
-             and o.flags #> '{gadgetbridge,user_check_passed}' is distinct from 'true'::jsonb)",
-        )
-        .bind(document_id)
-        .bind(&peers)
-        .fetch_one(&mut *conn)
-        .await?;
-        if unverified {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "gadgetbridge_recovery_unverified",
-                "An older Gadgetbridge export may contain several people's readings. It cannot restore them if it does. Check your single-person backup before withdrawing this export.",
-            ).into());
-        }
-    }
+    check_gadgetbridge_recovery(&mut *conn, document_id, doc.str("mime"), accept_unverified_recovery).await?;
     // A study whose report this is goes with it (slice 43): the person retracts a scan that is not
     // theirs through its report. Its row and its pixels in Orthanc stay; the viewer and the timeline
     // leave it out. Uploading the report again brings the study back with the status it had

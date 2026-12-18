@@ -325,7 +325,13 @@ async fn shortcut_push(rt: &Runtime, source: &Source, req: Request) -> R<(RunOut
     // the files land before the transaction that names them commits: when it does not, their hold
     // removes them (`store`); the hold commits before that transaction opens ([`hold`])
     let filed = async {
-        let mut read = read_spools(rt, profile_id, &form).await?;
+        let mut read = match read_spools(rt, profile_id, &form).await {
+            Ok(read) => read,
+            Err(Fail::Api(ref e)) if e.code == "profile_deleted" => {
+                return Err(Error::Lifecycle(ownhealth_core::sources::STALE_DELIVERY.into()).into());
+            }
+            Err(err) => return Err(err),
+        };
         for _ in 0..HOLD_TRIES {
             let held = hold(rt, source.household_id, profile_id, &read).await?;
             let mut tx = rt.pool.begin().await?;
@@ -377,7 +383,13 @@ async fn shortcut(State(rt): State<Runtime>, SourceCaller(source): SourceCaller,
     }
     let run_id = {
         let mut conn = rt.pool.acquire().await?;
-        begin_run(&mut conn, source.id, "push", None).await?
+        match begin_run(&mut conn, source.id, "push", None).await {
+            Ok(run_id) => run_id,
+            Err(Error::Db(sqlx::Error::Database(db))) if db.code().as_deref() == Some("23503") => {
+                return Err(Error::Lifecycle(ownhealth_core::sources::STALE_DELIVERY.into()).into());
+            }
+            Err(err) => return Err(err.into()),
+        }
     };
     let result = shortcut_push(&rt, &source, req).await;
     let mut conn = rt.pool.acquire().await?;
