@@ -4025,7 +4025,7 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
         &mut tx,
         &cgm_obs,
         &SrcRef::Id(cgm_src.clone()),
-        ownhealth_core::observations::CommitOptions::default(),
+        ownhealth_core::observations::CommitOptions::new("person"),
     )
     .await?;
     let manual_src = ensure_src(
