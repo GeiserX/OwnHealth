@@ -164,25 +164,10 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
         None => Vec::new(),
     };
     let is_owner = perms.iter().any(|x| x.role == "owner");
-    let mut managed_invitees = std::collections::HashSet::new();
-    if !is_owner && !managed.is_empty() {
-        let managed_strs: Vec<String> = managed.iter().map(Uuid::to_string).collect();
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "select distinct u.id from app_user u \
-             where u.household_id = $1 and u.disabled_at is null \
-             and (exists (select 1 from auth_challenge c where c.user_id = u.id and c.purpose = 'invite' \
-                    and c.data->>'claim_profile_id' = any($2)) \
-                  or exists (select 1 from audit_event e where e.action = 'invite' \
-                    and e.resource_type = 'user' and u.id::text = any(e.resource_ids) \
-                    and e.profile_id = any($3)))",
-        )
-        .bind(p.household_id)
-        .bind(&managed_strs)
-        .bind(&managed)
-        .fetch_all(&mut *tx)
-        .await?;
-        managed_invitees.extend(ids);
-    }
+    let managed_invitees = match (is_owner, p.household_id) {
+        (false, Some(hid)) => household::managed_claim_invitees(&mut tx, hid, &managed).await?,
+        _ => std::collections::HashSet::new(),
+    };
     let blocked_remove: std::collections::HashSet<Uuid> = sqlx::query_scalar(
         "select distinct u.id from app_user u \
          where u.household_id = $1 and u.disabled_at is null \
@@ -470,20 +455,8 @@ async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, ta
         .filter(|x| household::can_manage(x))
         .map(|x| x.profile.id)
         .collect();
-    let managed_strs: Vec<String> = managed_ids.iter().map(Uuid::to_string).collect();
     let allowed = perms.iter().any(|x| x.role == "owner")
-        || (!managed_ids.is_empty()
-            && sqlx::query_scalar::<_, bool>(
-                "select exists (select 1 from auth_challenge where user_id = $1 and purpose = 'invite' \
-                  and data->>'claim_profile_id' = any($2)) \
-                 or exists (select 1 from audit_event where action = 'invite' and resource_type = 'user' \
-                  and $1::text = any(resource_ids) and profile_id = any($3))",
-            )
-            .bind(target_id)
-            .bind(&managed_strs)
-            .bind(&managed_ids)
-            .fetch_one(&mut *tx)
-            .await?);
+        || household::is_managed_claim_invitee(&mut *tx, target_id, &managed_ids).await?;
     if !allowed {
         return Err(detail(
             StatusCode::FORBIDDEN,

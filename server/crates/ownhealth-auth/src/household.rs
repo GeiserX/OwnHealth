@@ -325,6 +325,55 @@ pub async fn claim_invite_allowed(conn: &mut PgConnection, profile_id: Uuid, inv
     Ok(ok.unwrap_or(false))
 }
 
+/// Unenrolled invitee user ids in `household_id` invited to claim a profile in `managed`,
+/// checking both active/expired `auth_challenge` rows and the immutable `invite` audit event
+/// so guardians keep management authority after challenge cleanup.
+pub async fn managed_claim_invitees(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    managed: &[Uuid],
+) -> Result<std::collections::HashSet<Uuid>> {
+    if managed.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let managed_strs: Vec<String> = managed.iter().map(Uuid::to_string).collect();
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct u.id from app_user u \
+         where u.household_id = $1 and u.disabled_at is null \
+         and (exists (select 1 from auth_challenge c where c.user_id = u.id and c.purpose = 'invite' \
+                and c.data->>'claim_profile_id' = any($2)) \
+              or exists (select 1 from audit_event e where e.action = 'invite' \
+                and e.resource_type = 'user' and u.id::text = any(e.resource_ids) \
+                and e.profile_id = any($3)))",
+    )
+    .bind(household_id)
+    .bind(&managed_strs)
+    .bind(managed)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Whether `target_id` was invited to claim any profile in `managed` (via `auth_challenge` or the
+/// immutable `invite` audit event).
+pub async fn is_managed_claim_invitee(conn: &mut PgConnection, target_id: Uuid, managed: &[Uuid]) -> Result<bool> {
+    if managed.is_empty() {
+        return Ok(false);
+    }
+    let managed_strs: Vec<String> = managed.iter().map(Uuid::to_string).collect();
+    Ok(sqlx::query_scalar::<_, bool>(
+        "select exists (select 1 from auth_challenge where user_id = $1 and purpose = 'invite' \
+          and data->>'claim_profile_id' = any($2)) \
+         or exists (select 1 from audit_event where action = 'invite' and resource_type = 'user' \
+          and $1::text = any(resource_ids) and profile_id = any($3))",
+    )
+    .bind(target_id)
+    .bind(&managed_strs)
+    .bind(managed)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 /// A child's profile whose person has reached the household's age of majority on `on`: she takes it
 /// over when she claims it. A relative with no birth date, or who is not the household's child (an
 /// elderly parent), is not.
