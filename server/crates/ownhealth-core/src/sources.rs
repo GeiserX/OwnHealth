@@ -52,7 +52,7 @@ pub const TOKEN_PREFIX: &str = "oh_ing_";
 
 const COLS: &str = "id, household_id, profile_id, kind, label, config, secret_id, token_prefix, enabled, poll_seconds, \
     cursor, last_run_at, last_success_at, last_error_at, last_error, consecutive_failures, \
-    created_by, created_at, oauth_grant_id";
+    created_by, created_at, oauth_grant_id, delivery_generation";
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct Source {
@@ -77,6 +77,9 @@ pub struct Source {
     /// The grant in effect when this source snapshot was loaded.
     #[serde(skip_serializing)]
     pub oauth_grant_id: Option<Uuid>,
+    /// A disable invalidates earlier snapshots without rotating the push token.
+    #[serde(skip_serializing)]
+    pub delivery_generation: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -244,6 +247,7 @@ pub async fn check_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> 
     let current = query_source(conn, snapshot.id, false).await?;
     if !current.is_some_and(|s| {
         s.enabled
+            && s.delivery_generation == snapshot.delivery_generation
             && s.kind == snapshot.kind
             && PERSONAL_FEED_KINDS.contains(&s.kind.as_str())
             && same_feed(&s, snapshot.profile_id, &snapshot.config)

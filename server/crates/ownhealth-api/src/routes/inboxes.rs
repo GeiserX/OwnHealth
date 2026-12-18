@@ -981,6 +981,7 @@ mod tests {
             created_by: None,
             created_at: Utc.timestamp_opt(1_762_600_000, 0).single().unwrap_or_default(),
             oauth_grant_id: None,
+            delivery_generation: 0,
         };
         let held = HashMap::new();
         assert_eq!(
