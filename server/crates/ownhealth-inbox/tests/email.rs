@@ -1510,7 +1510,8 @@ async fn retry_locked_rechecks_original_moved_after_initial_read() -> R {
 
     paused_rx.await?;
 
-    // Move the original document and its open review item to Lucia, and drop Alex's sealed copy.
+    // Model the production move (`assign_locked_document`): copy the sealed blob to Lucia,
+    // reassign the document, dismiss its open review items, and drop Alex's unheld sealed copy.
     let mut move_tx = env.db.pool.begin().await?;
     ownhealth_core::arrive::store_bytes(&mut move_tx, &env.ctx.blobs, BlobOwner::Profile(lucia), locked).await?;
     sqlx::query("update document set profile_id = $1 where id = $2")
@@ -1518,11 +1519,14 @@ async fn retry_locked_rechecks_original_moved_after_initial_read() -> R {
         .bind(original)
         .execute(&mut *move_tx)
         .await?;
-    sqlx::query("update review_item set profile_id = $1 where document_id = $2")
-        .bind(lucia)
-        .bind(original)
-        .execute(&mut *move_tx)
-        .await?;
+    sqlx::query(
+        "update review_item set status = 'dismissed', \
+         decision_note = 'document moved to another profile', resolved_at = now() \
+         where document_id = $1 and status = 'open'",
+    )
+    .bind(original)
+    .execute(&mut *move_tx)
+    .await?;
     move_tx.commit().await?;
 
     let mut drop_tx = env.db.pool.begin().await?;
@@ -1531,23 +1535,23 @@ async fn retry_locked_rechecks_original_moved_after_initial_read() -> R {
 
     let _ = resume_tx.send(());
     let opened = retrying.await??;
-    assert_eq!(
-        opened.len(),
-        1,
-        "retry_locked should retry on the new owner without failing: {opened:?}"
+    assert!(
+        opened.is_empty(),
+        "retry_locked should skip an original whose move dismissed its open item: {opened:?}"
     );
-    let alex_copies: i64 =
-        sqlx::query_scalar("select count(*) from document where derived_from = $1 and profile_id = $2")
-            .bind(original)
-            .bind(alex)
-            .fetch_one(&env.db.pool)
-            .await?;
-    assert_eq!(alex_copies, 0, "unlocked copy was filed on the old profile");
-    let unlocked_owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
-        .bind(opened[0])
+    let derived_copies: i64 = sqlx::query_scalar("select count(*) from document where derived_from = $1")
+        .bind(original)
         .fetch_one(&env.db.pool)
         .await?;
-    assert_eq!(unlocked_owner, lucia);
+    assert_eq!(derived_copies, 0, "no unlocked copy should be filed after a move");
+    let (item_status, decision_note): (String, Option<String>) = sqlx::query_as(
+        "select status, decision_note from review_item where document_id = $1 and kind = 'encrypted_document'",
+    )
+    .bind(original)
+    .fetch_one(&env.db.pool)
+    .await?;
+    assert_eq!(item_status, "dismissed");
+    assert_eq!(decision_note.as_deref(), Some("document moved to another profile"));
     Ok(())
 }
 
