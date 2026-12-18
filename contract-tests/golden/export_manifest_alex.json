@@ -27,6 +27,7 @@
     "ownhealth/note": "int",
     "ownhealth/note_quote": "int",
     "ownhealth/note_source": "int",
+    "ownhealth/pregnancy_episode": "int",
     "ownhealth/prevention_answer": "int",
     "ownhealth/prevention_decision": "int",
     "ownhealth/review_item": "int",

@@ -3,7 +3,7 @@
 //! `ownhealth_core::health_log::KindSpec`.
 //!
 //! Reads go through `list_records` with `kind: "<kind>"`: `read:records`, `read:sensitive` for
-//! labelled rows, source visibility through `visible_record_rows`, and a link only as a token-bound
+//! labelled rows (and for any read of a kind whose every record carries a label), source visibility through `visible_record_rows`, and a link only as a token-bound
 //! handle when the linked record is visible. A link to a record MCP has no view of is never shown.
 //!
 //! Writes go through `propose_change` into review, always. A correction is a patch (omitted fields
@@ -274,6 +274,12 @@ pub async fn list(call: &mut Call<'_>, spec: Spec) -> ToolResult<Answer> {
         .transpose()
         .map_err(|_| v2::bad_cursor())?;
     let perm = call.perm()?.clone();
+    let include_sensitive = perm.may_read_sensitive("read:records");
+    // Every record of a kind like this carries a label: without read:sensitive the token is told
+    // so, instead of getting an empty list that reads as "there are none".
+    if !spec.forced_labels.is_empty() && !include_sensitive {
+        return Err(v2::scope_missing().into());
+    }
     let sql = format!(
         "select {row} as data, coalesce(t.effective_at, t.recorded_at) as when_at,
          case when t.superseded_at > $2 then 'current' else t.status end as lifecycle, s.kind as src_kind
@@ -566,6 +572,7 @@ struct Candidate {
     /// The record's fields with links as ids (`None` for a retraction).
     fields: Option<Map<String, Value>>,
     labels: Option<Vec<String>>,
+    existing_labels: Vec<String>,
     before: Map<String, Value>,
     sensitive: bool,
     sources: Vec<String>,
@@ -683,10 +690,12 @@ async fn prepare(
         || labels.as_ref().is_some_and(|l| !l.is_empty())
         || !spec.forced_labels.is_empty()
         || change::sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
+    let existing_labels = old.as_ref().map(|(_, row)| log::row_labels(row)).unwrap_or_default();
     Ok(Candidate {
         target: old.map(|(id, _)| id),
         fields: normalized,
         labels,
+        existing_labels,
         before,
         sensitive: is_sensitive,
         sources,
@@ -701,6 +710,22 @@ async fn prepared(
     draft: ChangeDraft,
 ) -> ToolResult<PreparedChange> {
     let candidate = prepare(conn, ctx, spec, &draft).await?;
+    let next_fields = (!spec.forced_labels.is_empty())
+        .then(|| {
+            candidate.fields.as_ref().map(|fields| {
+                let mut next = fields.clone();
+                let mut labels = candidate
+                    .labels
+                    .clone()
+                    .unwrap_or_else(|| candidate.existing_labels.clone());
+                labels.extend(spec.forced_labels.iter().map(|label| (*label).to_string()));
+                labels.sort();
+                labels.dedup();
+                next.insert("sensitivity".into(), json!(labels));
+                next
+            })
+        })
+        .flatten();
     Ok(PreparedChange {
         document: None,
         payload: McpChange {
@@ -710,7 +735,7 @@ async fn prepared(
             manage: false,
             checks: Vec::new(),
             previous_fields: candidate.before,
-            next_fields: None,
+            next_fields,
             required_documents: Vec::new(),
             replaces_note: None,
         },
@@ -797,6 +822,7 @@ macro_rules! domain {
 }
 
 domain!(DOSE_EVENT, kinds::DOSE_EVENT);
+domain!(PREGNANCY_EPISODE, kinds::PREGNANCY_EPISODE);
 
 /// Every health log change domain, for `propose_change`.
-pub static DOMAINS: &[&ChangeDomain] = &[&DOSE_EVENT];
+pub static DOMAINS: &[&ChangeDomain] = &[&DOSE_EVENT, &PREGNANCY_EPISODE];

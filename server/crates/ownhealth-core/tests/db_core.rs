@@ -286,6 +286,77 @@ async fn migrations_are_idempotent_and_refuse_newer_or_edited_schemas() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn migration_1801_updates_the_rule_after_1800_was_applied() -> R {
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::provenance::create_src;
+    use sha2::{Digest, Sha256};
+
+    let db = TestDb::empty().await?;
+    let all = migrate::embedded()?;
+    let before: Vec<_> = all.iter().filter(|m| m.version <= 1800).cloned().collect();
+    migrate::migrate(&db.pool, &before).await?;
+
+    let mut c = db.pool.acquire().await?;
+    let checksum: String = sqlx::query_scalar("select checksum from schema_migrations where version = 1800")
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(checksum, before.last().expect("1800 is shipped").checksum);
+
+    let f = family(&mut c).await?;
+    let profile = f.profile("alex");
+    let sha = "ab".repeat(32);
+    let document = create_document(
+        &mut c,
+        &NewDocument::upload(f.household_id, Some(profile), &sha, "application/fhir+json", 10),
+    )
+    .await?
+    .id;
+    let source = create_src(
+        &mut c,
+        &SrcIn {
+            profile_id: Some(profile),
+            document_id: Some(document),
+            import_ref: Some("EpisodeOfCare/preg-1".into()),
+            ..SrcIn::new("fhir_import")
+        },
+    )
+    .await?;
+    sqlx::query(
+        "insert into pregnancy_episode (profile_id, estimated_due_on, src_id, sensitivity) \
+         values ($1, '2026-12-05', $2, '{reproductive}')",
+    )
+    .bind(profile)
+    .bind(&source)
+    .execute(&mut *c)
+    .await?;
+    let before_sensitive: bool = sqlx::query_scalar("select oh_document_is_sensitive($1)")
+        .bind(document)
+        .fetch_one(&mut *c)
+        .await?;
+    assert!(!before_sensitive, "1800 has no pregnancy branch yet");
+    drop(c);
+
+    // This is the checksum failure caused by editing 1799 in cdbb1c5e.
+    let mut edited = all.clone();
+    let old = edited.iter_mut().find(|m| m.version == 1799).expect("1799");
+    old.sql.push_str("\n-- edited after release\n");
+    old.checksum = hex::encode(Sha256::digest(old.sql.as_bytes()));
+    let error = migrate::migrate(&db.pool, &edited)
+        .await
+        .expect_err("edited 1799 must be rejected");
+    assert!(error.to_string().contains("forward-only"), "{error}");
+
+    assert!(migrate::migrate(&db.pool, &all).await?.contains(&1801));
+    let mut c = db.pool.acquire().await?;
+    let after_sensitive: bool = sqlx::query_scalar("select oh_document_is_sensitive($1)")
+        .bind(document)
+        .fetch_one(&mut *c)
+        .await?;
+    assert!(after_sensitive, "1801 must cover pregnancy episodes");
+    Ok(())
+}
+
 // ------------------------------------------------------------ observations ----
 
 #[tokio::test]

@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::pyjson::row_to_json;
 
-pub const LIFECYCLE_TABLES: [&str; 15] = [
+pub const LIFECYCLE_TABLES: [&str; 16] = [
     "observation",
     "condition",
     "medication_statement",
@@ -30,6 +30,7 @@ pub const LIFECYCLE_TABLES: [&str; 15] = [
     "cycle_entry",
     "cycle_interval",
     "dose_event",
+    "pregnancy_episode",
 ];
 
 /// The table name, once checked against `LIFECYCLE_TABLES` (it goes into SQL text).
