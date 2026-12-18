@@ -1029,6 +1029,55 @@ async fn a_paused_shortcut_stays_rejected_after_disable_and_reenable() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_shortcut_push_refuses_a_deleted_profile_even_without_a_cached_key() -> R {
+    let a = app().await?;
+    let lucia = a.family.profile("lucia");
+    let (source, token) = push_source(&a, "shortcut", Some("lucia")).await?;
+    let pdf = report("LN-SC-DELETED-PROFILE");
+    let body = multipart(&[], &[("file", "Report.pdf", &pdf)]);
+    let (head, tail) = body.split_at(body.len() / 2);
+    let (send, rx) = futures::channel::mpsc::unbounded::<Result<Vec<u8>, std::io::Error>>();
+    send.unbounded_send(Ok(head.to_vec()))?;
+    let req = Request::post("/ingest/shortcut")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from_stream(rx))?;
+
+    let delete_profile = async {
+        let started = Instant::now();
+        loop {
+            let runs: i64 = sqlx::query_scalar("select count(*) from source_run where source_id = $1")
+                .bind(source.id)
+                .fetch_one(&a.rt.pool)
+                .await?;
+            if runs > 0 {
+                break;
+            }
+            anyhow::ensure!(
+                started.elapsed() < Duration::from_secs(15),
+                "the push never began its run"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut tx = a.rt.pool.begin().await?;
+        ownhealth_auth::household::delete_profile(&mut tx, lucia).await?;
+        tx.commit().await?;
+        a.rt.blobs.forget_profile(lucia)?;
+        send.unbounded_send(Ok(tail.to_vec()))?;
+        send.close_channel();
+        anyhow::Ok(())
+    };
+    let ((status, value), ()) = tokio::try_join!(a.send(req), delete_profile)?;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["detail"]["message"], sources::STALE_DELIVERY);
+    assert_eq!(a.count("select count(*) from document").await?, 0);
+    Ok(())
+}
+
 // --------------------------------------------- dedup across the inboxes ----
 
 fn b64(data: &[u8]) -> String {
