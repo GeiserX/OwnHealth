@@ -18,12 +18,13 @@ use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::connector_oauth::SourceHttp;
 use ownhealth_core::demo::Family;
 use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::health_log::RECORD_KIND_SYSTEM;
+use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::net::Egress;
 use ownhealth_core::records::list_records;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::sources::{NewSource, create_source};
-use ownhealth_ingest_structured::fhir::pull_key;
-use ownhealth_ingest_structured::fhir::{PullSummary, import_fhir, import_pull};
+use ownhealth_ingest_structured::fhir::{PullSummary, import_fhir, import_pull, mark_imported, pull_key};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -59,7 +60,7 @@ fn care_plan() -> Value {
 fn pregnancy() -> Value {
     json!({"resourceType": "EpisodeOfCare", "id": "preg-1", "meta": {"versionId": "1"},
            "status": "active",
-           "type": [{"coding": [{"system": "urn:ownhealth:fhir:record-kind", "code": "pregnancy_episode"}]}],
+           "type": [{"coding": [{"system": RECORD_KIND_SYSTEM, "code": "pregnancy_episode"}]}],
            "period": {"start": "2026-03"},
            "patient": {"reference": "Patient/alex-rivera"}})
 }
@@ -252,71 +253,119 @@ async fn a_pull_that_comes_again_adds_nothing_after_a_person_dismissed_its_items
     Ok(())
 }
 
-#[tokio::test]
-async fn a_legacy_receipt_does_not_hide_the_new_pregnancy_projection() -> R {
+/// Older importers stored these resources in one summary and wrote a raw receipt for each.
+async fn replay_pregnancies(imported: bool, resources: Vec<Value>) -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
     let source = smart_source(&mut tx, &fam, "alex").await?;
-    let bytes = searchset("legacy-pregnancy", vec![pregnancy()]);
+    let bytes = searchset("legacy-pregnancy", resources.clone());
     let doc = store_pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
-    // A legacy connector had already imported this bundle, so its receipt survived in the document's
-    // ledger. Keep that state while replaying the new projection path.
-    sqlx::query("update document set flags = flags || jsonb_build_object('import', true) where id = $1")
+    if imported {
+        let mut legacy = ImportSummary::new(doc.to_string());
+        legacy.queued = 1;
+        mark_imported(&mut tx, doc, &legacy, Some("matched")).await?;
+    }
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
         .bind(doc)
-        .execute(&mut *tx)
-        .await?;
-    let resource = pregnancy();
-    ownhealth_core::dedup::record_pulled(
-        &mut tx,
-        source,
-        &pull_key(&resource),
-        "00".repeat(32).as_str(),
-        doc,
-        fam.profile("alex"),
-    )
-    .await?;
-
-    let summary = import_pull(&mut tx, &env.blobs, source, doc).await?;
-    assert_eq!(summary.new, 1, "the old raw receipt must be projected");
-    assert_eq!(summary.duplicate, 0, "{summary:?}");
-    assert_eq!(summary.summary.accepted, 1, "{summary:?}");
-    let count: i64 = sqlx::query_scalar("select count(*) from pregnancy_episode where profile_id = $1")
-        .bind(fam.profile("alex"))
         .fetch_one(&mut *tx)
         .await?;
-    assert_eq!(count, 1);
+    for resource in &resources {
+        ownhealth_core::dedup::record_pulled(&mut tx, source, &pull_key(resource), &sha, doc, profile).await?;
+    }
+
+    let n = resources.len() as i64;
+    let first = import_pull(&mut tx, &env.blobs, source, doc).await?;
+    assert_eq!((first.new, first.duplicate), (n, 0), "{first:?}");
+    assert_eq!((first.summary.accepted, first.summary.queued), (n, 0), "{first:?}");
+
+    // The receipt follows the resource across envelopes. Neither replay may insert another row.
+    for page in ["legacy-pregnancy", "next-poll"] {
+        let (_, again) = pull(&mut tx, &env.blobs, &fam, source, &searchset(page, resources.clone())).await?;
+        assert_eq!((again.new, again.duplicate), (0, n), "{again:?}");
+        assert_eq!((again.summary.accepted, again.summary.queued), (0, 0), "{again:?}");
+    }
+    let ids: Vec<String> =
+        sqlx::query_scalar("select fhir->>'id' from pregnancy_episode where profile_id = $1 order by fhir->>'id'")
+            .bind(profile)
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut expected: Vec<_> = resources
+        .iter()
+        .map(|r| r["id"].as_str().expect("episode id"))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
     Ok(())
 }
 
 #[tokio::test]
+async fn a_legacy_receipt_does_not_hide_the_new_pregnancy_projection() -> R {
+    replay_pregnancies(true, vec![pregnancy()]).await
+}
+
+#[tokio::test]
 async fn a_pregnancy_without_import_flag_is_projected() -> R {
+    replay_pregnancies(false, vec![pregnancy()]).await
+}
+
+#[tokio::test]
+async fn two_legacy_episodes_in_one_document_each_project_once() -> R {
+    let mut earlier = pregnancy();
+    earlier["id"] = json!("preg-2");
+    earlier["period"] = json!({"start": "2023", "end": "2023-09-11"});
+    earlier["status"] = json!("finished");
+    replay_pregnancies(true, vec![pregnancy(), earlier]).await
+}
+
+#[tokio::test]
+async fn a_changed_pregnancy_version_is_reviewed_once_even_after_dismissal() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let (_, first) = pull(&mut tx, &env.blobs, &fam, source, &searchset("v1", vec![pregnancy()])).await?;
+    assert_eq!(first.summary.accepted, 1, "{first:?}");
+    let mut changed = pregnancy();
+    changed["meta"]["versionId"] = json!("2");
+    changed["period"]["start"] = json!("2026-03-12");
+    let (_, next) = pull(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        source,
+        &searchset("v2", vec![changed.clone()]),
+    )
+    .await?;
+    assert_eq!((next.new, next.summary.queued), (1, 1), "{next:?}");
+    let items = open_items(&mut tx, profile).await?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].payload["record_kind"], "pregnancy_episode");
+    review::dismiss(&mut tx, items[0].id, fam.user("alex"), Some("seen")).await?;
+    let (_, again) = pull(&mut tx, &env.blobs, &fam, source, &searchset("again", vec![changed])).await?;
+    assert_eq!((again.new, again.duplicate), (0, 1), "{again:?}");
+    assert!(open_items(&mut tx, profile).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_episode_with_an_unrecognized_coding_system_is_only_stored_for_review() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
     let source = smart_source(&mut tx, &fam, "alex").await?;
-    let bytes = searchset("pending-pregnancy", vec![pregnancy()]);
-    let doc = store_pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
-    let resource = pregnancy();
-    ownhealth_core::dedup::record_pulled(
-        &mut tx,
-        source,
-        &pull_key(&resource),
-        "00".repeat(32).as_str(),
-        doc,
-        fam.profile("alex"),
-    )
-    .await?;
-
-    let summary = import_pull(&mut tx, &env.blobs, source, doc).await?;
-    assert_eq!(summary.new, 1, "a pending pull must be projected");
-    assert_eq!(summary.duplicate, 0, "{summary:?}");
-    assert_eq!(summary.summary.accepted, 1, "{summary:?}");
-    let count: i64 = sqlx::query_scalar("select count(*) from pregnancy_episode where profile_id = $1")
-        .bind(fam.profile("alex"))
-        .fetch_one(&mut *tx)
-        .await?;
-    assert_eq!(count, 1, "{summary:?}");
+    let mut episode = pregnancy();
+    episode["type"][0]["coding"][0]["system"] = json!("urn:ownhealth:record-kind");
+    let (_, got) = pull(&mut tx, &env.blobs, &fam, source, &searchset("unknown", vec![episode])).await?;
+    assert_eq!(
+        (got.new, got.summary.accepted, got.summary.queued),
+        (1, 0, 1),
+        "{got:?}"
+    );
+    let items = open_items(&mut tx, fam.profile("alex")).await?;
+    assert_eq!(kinds(&items), [pair("fhir_unmapped_summary", "EpisodeOfCare")]);
     Ok(())
 }
 
