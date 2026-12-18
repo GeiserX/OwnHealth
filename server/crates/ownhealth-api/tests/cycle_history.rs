@@ -2066,20 +2066,30 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
             Some(TRACKER.as_bytes()),
             "{categories:?}: ordinary wearables document stays in ZIP export"
         );
-        let cycle_entries = members
+        let cycle_entry_ids: std::collections::HashSet<String> = members
             .get("ownhealth/cycle_entry.ndjson")
             .map(|body| String::from_utf8_lossy(body).into_owned())
-            .unwrap_or_default();
-        if opens {
-            assert!(
-                cycle_entries.contains(&old_id.to_string()),
-                "{categories:?}: authorized ZIP export must include predecessor {old_id} in ownhealth/cycle_entry.ndjson"
-            );
-            assert!(
-                cycle_entries.contains(&successor),
-                "{categories:?}: authorized ZIP export must include correction {successor} in ownhealth/cycle_entry.ndjson"
-            );
-        }
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).context("cycle_entry.ndjson row")?;
+                row.get("id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .context("cycle_entry.ndjson row id")
+            })
+            .collect::<anyhow::Result<_>>()?;
+        assert_eq!(
+            cycle_entry_ids.contains(&old_id.to_string()),
+            opens,
+            "{categories:?}: ownhealth/cycle_entry.ndjson row id for predecessor {old_id}: {cycle_entry_ids:?}"
+        );
+        assert_eq!(
+            cycle_entry_ids.contains(&successor),
+            opens,
+            "{categories:?}: ownhealth/cycle_entry.ndjson row id for correction {successor}: {cycle_entry_ids:?}"
+        );
         let zip: String = members
             .into_iter()
             .map(|(name, body)| format!("{name}\n{}\n", String::from_utf8_lossy(&body)))
