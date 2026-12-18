@@ -163,6 +163,26 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
         Some(uid) => household::former_access(&mut tx, &perms, uid).await?,
         None => Vec::new(),
     };
+    let is_owner = perms.iter().any(|x| x.role == "owner");
+    let mut managed_invitees = std::collections::HashSet::new();
+    if !is_owner && !managed.is_empty() {
+        let managed_strs: Vec<String> = managed.iter().map(Uuid::to_string).collect();
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "select distinct u.id from app_user u \
+             where u.household_id = $1 and u.disabled_at is null \
+             and (exists (select 1 from auth_challenge c where c.user_id = u.id and c.purpose = 'invite' \
+                    and c.data->>'claim_profile_id' = any($2)) \
+                  or exists (select 1 from audit_event e where e.action = 'invite' \
+                    and e.resource_type = 'user' and u.id::text = any(e.resource_ids) \
+                    and e.profile_id = any($3)))",
+        )
+        .bind(p.household_id)
+        .bind(&managed_strs)
+        .bind(&managed)
+        .fetch_all(&mut *tx)
+        .await?;
+        managed_invitees.extend(ids);
+    }
     tx.commit().await?;
     let profiles: Vec<Value> = summaries(&perms, &p, aom)
         .into_iter()
@@ -187,15 +207,18 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
     let members: Vec<Value> = members
         .into_iter()
         .map(|m| {
+            let enrolled = m.passkeys > 0 || m.oidc || m.password;
+            let can_manage = !enrolled && m.own_profile.is_none() && (is_owner || managed_invitees.contains(&m.id));
             json!({
                 "user_id": m.id,
                 "display_name": m.display_name,
                 "locale": m.locale,
                 "logins": {"passkeys": m.passkeys, "oidc": m.oidc, "password": m.password},
-                "enrolled": m.passkeys > 0 || m.oidc || m.password,
+                "enrolled": enrolled,
                 "invite_pending": m.invite_pending,
                 "own_profile": m.own_profile,
                 "is_me": Some(m.id) == p.user_id,
+                "can_manage": can_manage,
             })
         })
         .collect();
@@ -420,24 +443,30 @@ struct RenameMemberIn {
     display_name: String,
 }
 
-/// Verify the caller may manage an invited member and that `target_id` is an active, unenrolled
-/// member of the same household.
-async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, target_id: Uuid) -> R<()> {
+/// Verify the caller may manage an invited member, lock the target's `app_user` row `FOR UPDATE`
+/// (serializing with invite redemption and concurrent grant/break-glass writes), and verify the
+/// target is an active, unenrolled member of the same household. Returns the caller's managed
+/// profile ids.
+async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, target_id: Uuid) -> R<Vec<Uuid>> {
     let household_id = p.household_id.ok_or_else(ApiError::unauthenticated)?;
     let perms = accessible_profiles(&mut *tx, p).await?;
-    let managed: Vec<String> = perms
+    let managed_ids: Vec<Uuid> = perms
         .iter()
         .filter(|x| household::can_manage(x))
-        .map(|x| x.profile.id.to_string())
+        .map(|x| x.profile.id)
         .collect();
+    let managed_strs: Vec<String> = managed_ids.iter().map(Uuid::to_string).collect();
     let allowed = perms.iter().any(|x| x.role == "owner")
-        || (!managed.is_empty()
+        || (!managed_ids.is_empty()
             && sqlx::query_scalar::<_, bool>(
                 "select exists (select 1 from auth_challenge where user_id = $1 and purpose = 'invite' \
-                 and data->>'claim_profile_id' = any($2))",
+                  and data->>'claim_profile_id' = any($2)) \
+                 or exists (select 1 from audit_event where action = 'invite' and resource_type = 'user' \
+                  and $1::text = any(resource_ids) and profile_id = any($3))",
             )
             .bind(target_id)
-            .bind(&managed)
+            .bind(&managed_strs)
+            .bind(&managed_ids)
             .fetch_one(&mut *tx)
             .await?);
     if !allowed {
@@ -451,7 +480,8 @@ async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, ta
         "select (select count(*) from passkey k where k.user_id = u.id), \
          u.oidc_subject is not null, u.password_hash is not null, \
          exists (select 1 from profile p where p.user_id = u.id) \
-         from app_user u where u.id = $1 and u.household_id = $2 and u.disabled_at is null",
+         from app_user u where u.id = $1 and u.household_id = $2 and u.disabled_at is null \
+         for update",
     )
     .bind(target_id)
     .bind(household_id)
@@ -467,7 +497,7 @@ async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, ta
             "An enrolled member cannot be renamed or removed here.",
         ));
     }
-    Ok(())
+    Ok(managed_ids)
 }
 
 /// Rename an invited household member who has not enrolled yet (pending or expired invite).
@@ -508,7 +538,25 @@ async fn remove_member(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
     let target_id = Uuid::parse_str(&id)
         .map_err(|_| detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid_id", "Invalid member id."))?;
     let mut tx = rt.pool.begin().await?;
-    check_unenrolled_invitee(&mut tx, &p, target_id).await?;
+    let managed_ids = check_unenrolled_invitee(&mut tx, &p, target_id).await?;
+    let affected_profiles: Vec<Uuid> = sqlx::query_scalar(
+        "select profile_id from profile_grant where user_id = $1 \
+         union \
+         select profile_id from break_glass_contact where contact_user_id = $1",
+    )
+    .bind(target_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if affected_profiles.iter().any(|pid| !managed_ids.contains(pid)) {
+        return Err(detail(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This invited member has access or emergency-contact entries on a profile you do not manage.",
+        ));
+    }
+    if !affected_profiles.is_empty() {
+        step_up(&mut tx, &p).await?;
+    }
     for sql in [
         "delete from profile_grant where user_id = $1",
         "delete from auth_challenge where user_id = $1",
@@ -569,12 +617,13 @@ fn datetime_field(c: &mut Check, field: &str, value: Option<&str>) -> Option<Dat
 }
 
 async fn target_user(conn: &mut PgConnection, p: &Principal, user_id: Uuid) -> R<()> {
-    let hit: Option<i32> =
-        sqlx::query_scalar("select 1 from app_user where id = $1 and household_id = $2 and disabled_at is null")
-            .bind(user_id)
-            .bind(p.household_id)
-            .fetch_optional(conn)
-            .await?;
+    let hit: Option<i32> = sqlx::query_scalar(
+        "select 1 from app_user where id = $1 and household_id = $2 and disabled_at is null for share",
+    )
+    .bind(user_id)
+    .bind(p.household_id)
+    .fetch_optional(conn)
+    .await?;
     if hit.is_none() {
         return Err(detail(
             StatusCode::NOT_FOUND,

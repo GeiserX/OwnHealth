@@ -258,17 +258,24 @@ async fn set_contact(
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("manage_grants")).await?;
     sessions::require_step_up(&mut tx, &caller.0, sessions::STEP_UP_SECONDS).await?;
-    // a login of this household, open, and not someone who already owns the profile
-    let fits: bool = sqlx::query_scalar(
-        "select exists (select 1 from app_user u where u.id = $1 and u.household_id = $2 and u.disabled_at is null \
-         and not exists (select 1 from profile_grant g where g.user_id = u.id and g.profile_id = $3 \
-         and g.role = 'owner'))",
+    // a login of this household, open (locked FOR SHARE against concurrent invitee removal),
+    // and not someone who already owns the profile
+    let open: Option<i32> = sqlx::query_scalar(
+        "select 1 from app_user where id = $1 and household_id = $2 and disabled_at is null for share",
     )
     .bind(contact)
     .bind(perm.profile.household_id)
-    .bind(perm.profile.id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let is_owner: bool = open.is_some()
+        && sqlx::query_scalar(
+            "select exists (select 1 from profile_grant where user_id = $1 and profile_id = $2 and role = 'owner')",
+        )
+        .bind(contact)
+        .bind(perm.profile.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let fits = open.is_some() && !is_owner;
     if !fits {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,

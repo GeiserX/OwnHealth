@@ -285,6 +285,14 @@ pub async fn redeem_invite(conn: &mut PgConnection, code: &str) -> AuthResult<Uu
     let user_id = ch
         .user_id
         .ok_or_else(|| invite_invalid("This invite link expired or was already used."))?;
+    // Serialize enrollment with concurrent invitee rename/removal on the same app_user row.
+    let active: Option<bool> = sqlx::query_scalar("select disabled_at is null from app_user where id = $1 for update")
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if active != Some(true) {
+        return Err(invite_invalid("This invite link expired or was already used."));
+    }
     if let Some(claim) = ch.text("claim_profile_id") {
         let parse = |s: Option<&str>| s.and_then(|v| Uuid::parse_str(v).ok());
         let (Some(claim), Some(inviter)) = (parse(Some(claim)), parse(ch.text("invited_by"))) else {

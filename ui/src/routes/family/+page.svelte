@@ -357,7 +357,7 @@
 											</form>
 										{:else}
 											{matrixRowLabel(m, hh.data.members, cols, t('h1_you'))}{#if m.invite_pending}<span class="dim">{' · ' + t('h1_invite_pending')}</span>{:else if m.enrolled === false}<span class="dim">{' · ' + t('h1_invite_expired')}</span>{/if}
-											{#if m.enrolled === false && canInvite}
+											{#if m.enrolled === false && m.can_manage}
 												<div class="p2row" style="gap:4px;margin-top:4px">
 													{#if removing === m.user_id}
 														<span class="dim" style="font-size:11px">{tf('fm_member_remove_confirm', { name: m.display_name })}</span>
