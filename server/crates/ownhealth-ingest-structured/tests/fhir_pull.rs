@@ -59,7 +59,7 @@ fn care_plan() -> Value {
 fn pregnancy() -> Value {
     json!({"resourceType": "EpisodeOfCare", "id": "preg-1", "meta": {"versionId": "1"},
            "status": "active",
-           "type": [{"coding": [{"system": "urn:ownhealth:record-kind", "code": "pregnancy_episode"}]}],
+           "type": [{"coding": [{"system": "urn:ownhealth:fhir:record-kind", "code": "pregnancy_episode"}]}],
            "period": {"start": "2026-03"},
            "patient": {"reference": "Patient/alex-rivera"}})
 }
@@ -286,6 +286,37 @@ async fn a_legacy_receipt_does_not_hide_the_new_pregnancy_projection() -> R {
         .fetch_one(&mut *tx)
         .await?;
     assert_eq!(count, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pregnancy_without_import_flag_is_projected() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let bytes = searchset("pending-pregnancy", vec![pregnancy()]);
+    let doc = store_pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+    let resource = pregnancy();
+    ownhealth_core::dedup::record_pulled(
+        &mut tx,
+        source,
+        &pull_key(&resource),
+        "00".repeat(32).as_str(),
+        doc,
+        fam.profile("alex"),
+    )
+    .await?;
+
+    let summary = import_pull(&mut tx, &env.blobs, source, doc).await?;
+    assert_eq!(summary.new, 1, "a pending pull must be projected");
+    assert_eq!(summary.duplicate, 0, "{summary:?}");
+    assert_eq!(summary.summary.accepted, 1, "{summary:?}");
+    let count: i64 = sqlx::query_scalar("select count(*) from pregnancy_episode where profile_id = $1")
+        .bind(fam.profile("alex"))
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(count, 1, "{summary:?}");
     Ok(())
 }
 
