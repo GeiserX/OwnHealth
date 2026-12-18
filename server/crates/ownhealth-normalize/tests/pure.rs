@@ -1198,7 +1198,7 @@ async fn test_a_method_note_after_the_unit_is_not_part_of_the_unit() {
         (direct.loinc.as_deref(), direct.method.as_deref()),
         (Some("18262-6"), Some("direct"))
     );
-    // Re-derivation passes the stored method back in: it reads the row as the import did.
+    // A source that sends the calculated method with the note gets the calculated code.
     let noted = ResolveQuery {
         lang: "de",
         unit: Some("mg/dL (calc)"),

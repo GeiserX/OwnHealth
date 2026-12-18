@@ -369,11 +369,26 @@ fn assemble(after: &[Printed<'_>], start: usize) -> (String, usize) {
         unit.push_str(&part.1);
         next += 1;
     }
+    // a method note printed apart after the unit (`mg/dL (calc)`) belongs to it
+    if let Some(Printed::Other(note)) = after.get(next)
+        && ownhealth_normalize::units::method_note(note).is_some()
+    {
+        unit.push(' ');
+        unit.push_str(note);
+        next += 1;
+    }
     (unit, next)
 }
 
-/// Two spellings of one unit: the same UCUM code, or the same letters once folded.
-fn same_unit(a: &str, b: &str) -> bool {
+/// Two spellings of one unit (`page` as printed, `proposed` as the agent wrote it): the same UCUM
+/// code, or the same letters once folded. A method note in the proposed unit (`mg/dL (calc)`) says
+/// how the value was obtained, so it grounds only where the page prints the same note.
+fn same_unit(page: &str, proposed: &str) -> bool {
+    use ownhealth_normalize::units::method_note;
+    if method_note(proposed).is_some_and(|m| method_note(page) != Some(m)) {
+        return false;
+    }
+    let (a, b) = (page, proposed);
     let fold_unit = |s: &str| -> String {
         fold(s)
             .replace(['µ', 'μ'], "u")
@@ -429,6 +444,29 @@ mod tests {
             w("Leucocitos", 56.0, 166.0, 110.0),
             w("5,8", 300.0, 166.0, 315.0),
         ]
+    }
+
+    /// A method note says how a value was obtained: a proposed `mg/dL (calc)` grounds only where the
+    /// page prints the note, apart or glued. A page's note adds nothing a plain proposal claims.
+    #[test]
+    fn a_method_note_in_the_proposed_unit_must_be_on_the_page() {
+        let line = |unit: &[&str]| {
+            let mut words = vec![w("LDL", 56.0, 150.0, 80.0), w("100", 300.0, 150.0, 315.0)];
+            words.extend(unit.iter().enumerate().map(|(i, u)| {
+                let x = 330.0 + 40.0 * i as f64;
+                w(u, x, 150.0, x + 35.0)
+            }));
+            words
+        };
+        let grounds = |page: &[Word], unit: &str| ground_row(page, "LDL", "100", Some(unit), None).is_some();
+        let plain = line(&["mg/dL"]);
+        assert!(grounds(&plain, "mg/dL"));
+        assert!(!grounds(&plain, "mg/dL (calc)"));
+        for noted in [line(&["mg/dL", "(calc)"]), line(&["mg/dL(calc)"])] {
+            assert!(grounds(&noted, "mg/dL (calc)"));
+            assert!(grounds(&noted, "mg/dL"));
+            assert!(!grounds(&noted, "mmol/L (calc)"));
+        }
     }
 
     #[test]

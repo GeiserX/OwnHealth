@@ -1192,6 +1192,55 @@ async fn a_household_alias_method_beats_a_note_in_the_unit() -> R {
     Ok(())
 }
 
+/// A method the unit note implied is not the source's method. Re-derivation reads the note again as
+/// the last choice, so a household alias saved later governs stored rows as it governs a new import.
+#[tokio::test]
+async fn rederive_reads_a_noted_method_after_an_alias_saved_since() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let alex = f.profile("alex");
+    let old = commit_row(&mut tx, &f, "LDL", "97", "mg/dL (calc)", "< 130").await?;
+    let code_and_method =
+        "select loinc, method from observation where status = 'current' and (id = $1 or supersedes = $1)";
+    let stored = observation(&mut tx, code_and_method, old.id).await?;
+    assert_eq!(
+        (
+            stored.try_get::<Option<String>, _>("loinc")?,
+            stored.try_get::<Option<String>, _>("method")?
+        ),
+        (Some("13457-7".into()), Some("calculated".into()))
+    );
+    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
+    add_alias(&mut tx, &alias(f.household_id, "LDL", "ldl_c", Some("18262-6"))).await?;
+    let fresh = resolve_analyte(
+        Some(&mut *tx),
+        "LDL",
+        &ResolveQuery {
+            lang: "es",
+            unit: Some("mg/dL (calc)"),
+            household_id: Some(f.household_id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        (fresh.loinc.as_deref(), fresh.method.as_deref()),
+        (Some("18262-6"), Some("direct"))
+    );
+    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 1);
+    let replayed = observation(&mut tx, code_and_method, old.id).await?;
+    assert_eq!(
+        (
+            replayed.try_get::<Option<String>, _>("loinc")?,
+            replayed.try_get::<Option<String>, _>("method")?
+        ),
+        (Some("18262-6".into()), Some("direct".into()))
+    );
+    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
+    Ok(())
+}
+
 /// core-data-10: an alias saved for a unit or a specimen applies only to rows on that unit and
 /// specimen, whatever order the aliases were saved in.
 #[tokio::test]
