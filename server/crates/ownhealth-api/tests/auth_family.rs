@@ -810,7 +810,7 @@ async fn invitee_management_preserves_guardian_auth_and_protects_grants() -> R {
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
 
     // If alex grants claim_uuid access to alex's own profile, guardian cannot remove claim_uuid
-    // because guardian does not manage alex's profile.
+    // because guardian does not manage alex's profile, and GET /api/household reports can_remove=false.
     sqlx::query(
         "insert into profile_grant (profile_id, user_id, role, categories, granted_by) \
          values ($1, $2, 'viewer', array['read:labs'], $3)",
@@ -820,6 +820,16 @@ async fn invitee_management_preserves_guardian_auth_and_protects_grants() -> R {
     .bind(env.user("alex"))
     .execute(env.pool())
     .await?;
+    let members = guardian.get("/api/household").await?.json["members"].clone();
+    let claim_m = members
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["user_id"] == claim_uid)
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(claim_m["can_manage"], true);
+    assert_eq!(claim_m["can_remove"], false);
     let r = guardian.delete(&format!("/api/household/members/{claim_uid}")).await?;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
 

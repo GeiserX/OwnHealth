@@ -357,15 +357,15 @@
 											</form>
 										{:else}
 											{matrixRowLabel(m, hh.data.members, cols, t('h1_you'))}{#if m.invite_pending}<span class="dim">{' · ' + t('h1_invite_pending')}</span>{:else if m.enrolled === false}<span class="dim">{' · ' + t('h1_invite_expired')}</span>{/if}
-											{#if m.enrolled === false && m.can_manage}
+											{#if m.enrolled === false && (m.can_manage || m.can_remove)}
 												<div class="p2row" style="gap:4px;margin-top:4px">
-													{#if removing === m.user_id}
+													{#if removing === m.user_id && m.can_remove}
 														<span class="dim" style="font-size:11px">{tf('fm_member_remove_confirm', { name: m.display_name })}</span>
 														<button class="btn sm danger" type="button" disabled={busy} onclick={() => confirmRemoveMember(m.user_id)}>{t('fm_member_remove')}</button>
 														<button class="btn sm" type="button" onclick={() => (removing = null)}>{t('cancel')}</button>
 													{:else}
-														<button class="btn sm" type="button" disabled={busy} onclick={() => { removing = null; renaming = { id: m.user_id, name: m.display_name }; }}>{t('fm_member_rename')}</button>
-														<button class="btn sm" type="button" disabled={busy} onclick={() => { renaming = null; removing = m.user_id; }}>{t('fm_member_remove')}</button>
+														{#if m.can_manage}<button class="btn sm" type="button" disabled={busy} onclick={() => { removing = null; renaming = { id: m.user_id, name: m.display_name }; }}>{t('fm_member_rename')}</button>{/if}
+														{#if m.can_remove}<button class="btn sm" type="button" disabled={busy} onclick={() => { renaming = null; removing = m.user_id; }}>{t('fm_member_remove')}</button>{/if}
 													{/if}
 												</div>
 											{/if}

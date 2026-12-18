@@ -183,6 +183,19 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
         .await?;
         managed_invitees.extend(ids);
     }
+    let blocked_remove: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+        "select distinct u.id from app_user u \
+         where u.household_id = $1 and u.disabled_at is null \
+         and (exists (select 1 from profile_grant g where g.user_id = u.id and not (g.profile_id = any($2))) \
+              or exists (select 1 from break_glass_contact c where c.contact_user_id = u.id \
+                and not (c.profile_id = any($2))))",
+    )
+    .bind(p.household_id)
+    .bind(&managed)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
     tx.commit().await?;
     let profiles: Vec<Value> = summaries(&perms, &p, aom)
         .into_iter()
@@ -209,6 +222,7 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
         .map(|m| {
             let enrolled = m.passkeys > 0 || m.oidc || m.password;
             let can_manage = !enrolled && m.own_profile.is_none() && (is_owner || managed_invitees.contains(&m.id));
+            let can_remove = can_manage && !blocked_remove.contains(&m.id);
             json!({
                 "user_id": m.id,
                 "display_name": m.display_name,
@@ -219,6 +233,7 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
                 "own_profile": m.own_profile,
                 "is_me": Some(m.id) == p.user_id,
                 "can_manage": can_manage,
+                "can_remove": can_remove,
             })
         })
         .collect();

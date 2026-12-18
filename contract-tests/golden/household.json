@@ -38,6 +38,7 @@
   "members": {
     "[]": {
       "can_manage": "bool",
+      "can_remove": "bool",
       "display_name": "string",
       "enrolled": "bool",
       "invite_pending": "bool",

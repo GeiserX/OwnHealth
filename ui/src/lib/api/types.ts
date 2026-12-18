@@ -655,6 +655,7 @@ export interface Household {
 		own_profile?: string | null; // slug of the profile this login claimed
 		is_me?: boolean;
 		can_manage?: boolean;
+		can_remove?: boolean;
 	}[];
 	// profiles carry, beyond ProfileSummary: claimed, locks, genome_sensitive_agents, and the birth date of
 	// the profiles the caller manages (null on the others)
