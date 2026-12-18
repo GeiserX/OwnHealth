@@ -53,7 +53,7 @@ pub use store::{
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.0";
+pub const NORMALIZER_VERSION: &str = "0.1.4";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -551,17 +551,17 @@ pub async fn resolve_analyte(
     printed_name: &str,
     q: &ResolveQuery<'_>,
 ) -> Result<Resolution> {
-    let unit = non_empty(q.unit).map(UnitInput::Display);
-    resolve_analyte_with_unit(conn, printed_name, unit, q).await
+    let ucum = units::read_unit(non_empty(q.unit), units::UnitOrigin::DisplayUcum);
+    resolve_read(conn, printed_name, q, ucum).await
 }
 
-async fn resolve_analyte_with_unit(
+/// `resolve_analyte` with the unit already read: a received code is read by `units::read_code`.
+async fn resolve_read(
     conn: Option<&mut PgConnection>,
     printed_name: &str,
-    unit: Option<UnitInput<'_>>,
     q: &ResolveQuery<'_>,
+    ucum: Option<String>,
 ) -> Result<Resolution> {
-    let ucum = unit.and_then(UnitInput::as_ucum);
     let query = resolve::Query {
         lang: q.lang,
         unit_ucum: ucum.as_deref(),
@@ -728,7 +728,10 @@ pub fn apply_derived_identity(
 /// The truth and parsed layers `derive` reads.
 pub struct DeriveIn<'a> {
     pub printed_name: &'a str,
-    pub unit: Option<UnitInput<'a>>,
+    pub printed_unit: Option<&'a str>,
+    /// A UCUM code a structured source sent. When present it is the unit, read by
+    /// `units::read_code`: a valid code keeps its meaning and no printed spelling rereads it.
+    pub unit_ucum: Option<&'a str>,
     pub value: Option<Decimal>,
     pub comparator: Option<&'a str>,
     pub text_code: Option<&'a str>,
@@ -763,11 +766,14 @@ async fn derive_measurement(
     use text::py_repr;
     let mut checks: Vec<Check> = Vec::new();
     let text_result = x.value.is_none() && x.text_code.is_some();
-    let raw_unit = x.unit.map(UnitInput::raw);
-    let mut res = resolve_analyte_with_unit(
+    let raw_unit = non_empty(x.unit_ucum).or(non_empty(x.printed_unit));
+    let printed_ucum = match non_empty(x.unit_ucum) {
+        Some(code) => units::read_code(code),
+        None => units::read_unit(non_empty(x.printed_unit), units::UnitOrigin::DisplayUcum),
+    };
+    let mut res = resolve_read(
         conn,
         x.printed_name,
-        x.unit,
         &ResolveQuery {
             lang: x.lang,
             unit: raw_unit,
@@ -779,12 +785,12 @@ async fn derive_measurement(
             text_result,
             lookup: false,
         },
+        printed_ucum.clone(),
     )
     .await?;
     let codes = tables::loinc_codes();
     let given = non_empty(x.loinc);
     let code = given.and_then(|l| codes.get(l));
-    let printed_ucum = x.unit.and_then(UnitInput::as_ucum);
     if let (Some(l), None) = (given, code) {
         // A structured source can supply a valid code with no local mapping. A candidate
         // group suggested by the name needs a separate identity check even in that case.
@@ -1250,6 +1256,7 @@ mod tests {
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
+            unit_cleared: false,
         };
         let (low, high) = (Some(Decimal::from(70)), Some(Decimal::from(100)));
         let mg = basis(Some("mg/dL"));

@@ -501,7 +501,7 @@ async fn load_points(
                 import_ref.as_deref(),
                 loinc.as_deref(),
             )
-            .with_carried_ucum(basis.as_deref().and_then(|b| b.carried_ucum.as_deref())),
+            .with_carried_ucum(basis.as_deref()),
             ownhealth_normalize::ReviewedUnit::Stored,
         );
         let value_num: Option<Decimal> = r.try_get("value_num")?;

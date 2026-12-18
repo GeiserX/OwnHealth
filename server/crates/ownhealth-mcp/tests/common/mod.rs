@@ -1393,7 +1393,8 @@ impl Services for Fakes {
                 Some(conn),
                 &ownhealth_normalize::DeriveIn {
                     printed_name: &row.printed_name,
-                    unit: row.printed_unit.as_deref().map(ownhealth_normalize::UnitInput::Display),
+                    printed_unit: row.printed_unit.as_deref(),
+                    unit_ucum: None,
                     value: Some(value),
                     comparator: None,
                     text_code: None,

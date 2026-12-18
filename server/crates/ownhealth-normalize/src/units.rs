@@ -429,6 +429,11 @@ fn atom(tok: &str, code: &str, coded: bool) -> Result<(BigRational, Dims), UnitE
     Err(UnitError(format!("unknown unit {} in {}", py_repr(tok), py_repr(code))))
 }
 
+/// True when `code` parses as strict UCUM (never via display synonyms).
+pub fn is_strict_ucum(code: &str) -> bool {
+    parse_ucum(code).is_ok()
+}
+
 /// Parse a UCUM code from our subset. Annotations count as 1.
 pub fn parse_ucum(code: &str) -> Result<Unit, UnitError> {
     parse(code, true)
@@ -511,13 +516,11 @@ pub fn is_absent_unit(printed: Option<&str>) -> bool {
     })
 }
 
-/// Parse a unit string as a valid UCUM code first (preserving exact UCUM spellings like `m/uL`
-/// for metres per microlitre), falling back to display-unit synonyms (`to_ucum`) only when it is
-/// not already valid UCUM.
+/// Parse a unit string via [`read_code`] (strict UCUM first, preserving exact UCUM spellings like
+/// `m/uL` and normalizing lowercase `l` to `L`, falling back to display synonyms only when the
+/// parser rejects it).
 fn parsed_unit(s: &str) -> Option<Unit> {
-    parse_ucum(s)
-        .ok()
-        .or_else(|| to_ucum(Some(s)).and_then(|u| parse_ucum(&u).ok()))
+    read_code(s).and_then(|u| parse_ucum(&u).ok())
 }
 
 /// The scale rule for reference ranges: true when a value in `value_unit` reads on the scale of a
@@ -568,13 +571,7 @@ pub fn read_unit(raw: Option<&str>, origin: UnitOrigin) -> Option<String> {
         return None;
     }
     match origin {
-        UnitOrigin::UcumCode => {
-            if parse_ucum(s).is_ok() {
-                Some(s.to_string())
-            } else {
-                to_ucum(Some(s)).filter(|c| parse_ucum(c).is_ok())
-            }
-        }
+        UnitOrigin::UcumCode => read_code(s).filter(|c| parse_ucum(c).is_ok()),
         UnitOrigin::DisplayUcum => to_ucum(Some(s)).filter(|c| parse_ucum(c).is_ok()),
         UnitOrigin::Display => Some(to_ucum(Some(s)).unwrap_or_else(|| s.to_string())),
     }
@@ -593,12 +590,12 @@ pub enum UnitInput<'a> {
 }
 
 impl<'a> UnitInput<'a> {
-    /// Build a [`UnitInput`] from an optional authoritative UCUM code and an optional display unit.
-    /// Uses [`UnitInput::Ucum`] when `ucum` parses as valid UCUM, else [`UnitInput::Display`].
+    /// Build a [`UnitInput`] from an optional explicit UCUM code and an optional display unit.
+    /// When an explicit code is present (non-blank/non-placeholder), it is NEVER replaced by the
+    /// display unit — even if unreadable (`103/uL`, `Mil/mcL`) — so `DeriveIn.unit_ucum` reads it
+    /// strictly via [`read_code`]. Only when no explicit code is present is `display` used.
     pub fn from_pair(ucum: Option<&'a str>, display: Option<&'a str>) -> Option<Self> {
-        if let Some(u) = ucum.map(str::trim).filter(|s| !is_absent_unit(Some(s)))
-            && read_unit(Some(u), UnitOrigin::UcumCode).is_some()
-        {
+        if let Some(u) = ucum.map(str::trim).filter(|s| !is_absent_unit(Some(s))) {
             return Some(Self::Ucum(u));
         }
         display
