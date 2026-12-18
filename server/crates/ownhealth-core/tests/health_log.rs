@@ -520,6 +520,153 @@ fn each_kind_locks_its_own_table_with_a_fixed_statement() {
     }
 }
 
+// ------------------------------------------------------ pregnancy_episode --
+
+#[tokio::test]
+async fn two_pregnancies_and_an_uncertain_start_keep_their_history_and_their_label() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let sam = f.profile("sam");
+    let src = manual(&f, sam);
+    let opts = WriteOptions::new("person", true);
+    let spec = kinds::PREGNANCY_EPISODE;
+
+    // An earlier pregnancy known only by its year, and the current one by its month.
+    let earlier = log::add(
+        &mut c,
+        spec,
+        sam,
+        &obj(
+            json!({"start_on": "2024-01-01", "start_precision": "year", "ended_on": "2024-03-02",
+                    "outcome": "miscarriage", "dating_source": "clinician"}),
+        ),
+        &[],
+        &src,
+        &opts,
+    )
+    .await?;
+    let first = log::add(
+        &mut c,
+        spec,
+        sam,
+        &obj(
+            json!({"start_on": "2026-03-01", "start_precision": "month", "estimated_due_on": "2026-12-05",
+                    "dating_source": "lmp"}),
+        ),
+        &[],
+        &src,
+        &opts,
+    )
+    .await?;
+    let rows = log::list(&mut c, spec, sam, None, true, VersionView::Current).await?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["id"], json!(first.id), "newest start first");
+    assert_eq!(rows[1]["id"], json!(earlier.id));
+    for row in &rows {
+        assert_eq!(row["sensitivity"], json!(["reproductive"]), "the writer named no label");
+    }
+    assert_eq!(rows[1]["start_precision"], "year");
+    assert_eq!(rows[1]["outcome"], "miscarriage");
+
+    // Strict visibility: a reader without read:sensitive sees no pregnancy at all.
+    assert!(
+        log::list(&mut c, spec, sam, None, false, VersionView::All)
+            .await?
+            .is_empty()
+    );
+    assert!(log::get(&mut c, spec, sam, first.id, false).await?.is_none());
+
+    let before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *c)
+        .await?;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    // An ultrasound dates it to the day. The correction cannot drop the label, even asked to.
+    let dated = log::correct(
+        &mut c,
+        spec,
+        sam,
+        first.id,
+        &obj(
+            json!({"start_on": "2026-03-09", "start_precision": "day", "estimated_due_on": "2026-12-14",
+                    "dating_source": "ultrasound"}),
+        ),
+        Some(&[]),
+        &src,
+        &opts,
+        "dated by ultrasound",
+    )
+    .await?;
+    let row = log::get(&mut c, spec, sam, dated.id, true).await?.expect("new version");
+    assert_eq!(row["sensitivity"], json!(["reproductive"]));
+    assert_eq!(row["start_on"], "2026-03-09");
+    assert_eq!(row["supersedes"], json!(first.id));
+
+    // The day it ends, with its outcome, is a patch: the dates stay.
+    let refused = log::correct(
+        &mut c,
+        spec,
+        sam,
+        dated.id,
+        &obj(json!({"outcome": "live_birth"})),
+        None,
+        &src,
+        &opts,
+        "",
+    )
+    .await
+    .expect_err("an outcome needs the day it ended");
+    assert!(refused.to_string().starts_with("ended_on:"), "{refused}");
+    let ended = log::correct(
+        &mut c,
+        spec,
+        sam,
+        dated.id,
+        &obj(json!({"ended_on": "2026-12-10", "outcome": "live_birth"})),
+        None,
+        &src,
+        &opts,
+        "",
+    )
+    .await?;
+    let row = log::get(&mut c, spec, sam, ended.id, true).await?.expect("ended");
+    assert_eq!(row["estimated_due_on"], "2026-12-14", "kept from the dated version");
+    assert_eq!(row["dating_source"], "ultrasound");
+
+    // Read as it stood before the ultrasound: the month-precision version was current then.
+    let then = log::list(&mut c, spec, sam, Some(before), true, VersionView::Current).await?;
+    let open = then.iter().find(|r| r["id"] == json!(first.id)).expect("first version");
+    assert_eq!(open["status"], "current");
+    assert_eq!(open["start_precision"], "month");
+    assert_eq!(open["ended_on"], Value::Null);
+    assert_eq!(then.len(), 2);
+    assert_eq!(log::history(&mut c, spec, sam, ended.id, true).await?.len(), 3);
+
+    log::retract(&mut c, spec, sam, earlier.id, "entered on the wrong profile").await?;
+    assert_eq!(
+        log::list(&mut c, spec, sam, None, true, VersionView::Current)
+            .await?
+            .len(),
+        1
+    );
+    assert_eq!(
+        log::list(&mut c, spec, sam, None, true, VersionView::All).await?.len(),
+        4
+    );
+
+    // The table itself refuses a pregnancy without the reproductive label.
+    let unlabelled = sqlx::query(
+        "insert into pregnancy_episode (profile_id, estimated_due_on, src_id, sensitivity) \
+         select profile_id, estimated_due_on, src_id, '{}' from pregnancy_episode where id = $1",
+    )
+    .bind(ended.id)
+    .execute(&mut *c)
+    .await;
+    assert!(unlabelled.is_err(), "a pregnancy row always carries the label");
+    Ok(())
+}
+
 /// A file a dose was read from is sensitive once the course the dose links carries a label, even
 /// when the dose itself has none: the one SQL rule (`oh_document_is_sensitive`) reads the health
 /// log, so the shared family views and document access agree.

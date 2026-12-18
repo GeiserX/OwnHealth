@@ -137,6 +137,7 @@ test('a caregiver logs a dose without seeing or sending a private course', async
 		kind: 'medication', name: courseName, med_status: 'active', sensitivity: ['mental_health']
 	});
 	await create(owner, profile + '/dose-events', { course_id: course.id, dose_state: 'taken', occurred_at: '2026-09-05T08:00:00Z' });
+	await create(owner, profile + '/pregnancy-episodes', { estimated_due_on: '2027-02-14', note: 'Synthetic private note' });
 	const slug = profile.split('/').at(-1)!;
 	const headers = { Origin: baseURL! };
 	const invite = await owner.request.post('/api/household/invites', {
@@ -160,6 +161,12 @@ test('a caregiver logs a dose without seeing or sending a private course', async
 		await page.goto('/health-log?lang=en');
 		const card = page.getByRole('region', { name: 'Doses', exact: true });
 		await expect(card.getByText('No doses logged yet.')).toBeVisible();
+		// Pregnancies are always sensitive: the card says the access does not cover them, never "none".
+		const pregnancies = page.getByRole('region', { name: 'Pregnancies', exact: true });
+		await expect(pregnancies.getByText('Your access does not include sensitive records', { exact: false })).toBeVisible();
+		await expect(pregnancies.getByRole('button', { name: 'Log a pregnancy' })).toHaveCount(0);
+		await expect(pregnancies.getByText('No pregnancies logged yet.')).toHaveCount(0);
+		expect(await page.content()).not.toContain('Synthetic private note');
 		await card.getByRole('button', { name: 'Log a dose' }).click();
 		const dialog = page.getByRole('dialog');
 		const picker = dialog.getByRole('combobox', { name: 'Medicine from your list' });
@@ -180,6 +187,47 @@ test('a caregiver logs a dose without seeing or sending a private course', async
 	} finally {
 		await context.close();
 	}
+});
+
+test('desktop: log a pregnancy known by its month, then its end, with the label it always carries', async ({ page, profile }) => {
+	await page.goto('/health-log?lang=en');
+	const card = page.getByRole('region', { name: 'Pregnancies', exact: true });
+	const dialog = page.getByRole('dialog');
+	const entries = card.getByRole('article', { name: 'Pregnancy', exact: true });
+	await expect(card.getByText('No pregnancies logged yet.')).toBeVisible();
+
+	await card.getByRole('button', { name: 'Log a pregnancy' }).click();
+	await dialog.getByLabel('Started on').fill('2026-03-17');
+	await dialog.getByRole('combobox', { name: 'How exact the start date is' }).selectOption('month');
+	await dialog.getByLabel('Estimated due date').fill('2026-12-05');
+	await dialog.getByRole('combobox', { name: 'Dates based on' }).selectOption('lmp');
+	// Only the month is known: the start is that month's first day, and the server names the field.
+	await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+	await expect(dialog.getByRole('alert')).toHaveText('Missing or invalid value for “Started on”.');
+	await dialog.getByLabel('Started on').fill('2026-03-01');
+	await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+	await expect(dialog).toBeHidden();
+	await expect(entries).toHaveCount(1);
+	await expect(entries.getByText('Month only', { exact: true })).toBeVisible();
+	await expect(entries.getByText('sensitive', { exact: true })).toBeVisible();
+
+	await entries.getByRole('button', { name: 'Correct' }).click();
+	await dialog.getByLabel('Ended on').fill('2026-11-30');
+	await dialog.getByRole('combobox', { name: 'Outcome' }).selectOption('live_birth');
+	await dialog.getByLabel('Reason for the change').fill('Born');
+	const sent = page.waitForRequest((r) => r.url().endsWith('/correct') && r.method() === 'POST');
+	await dialog.getByRole('button', { name: 'Save as new version' }).click();
+	expect((await sent).postDataJSON()).toEqual({ ended_on: '2026-11-30', outcome: 'live_birth', correction_reason: 'Born' });
+	await expect(dialog).toBeHidden();
+	await expect(entries.filter({ visible: true }).getByText('Live birth', { exact: true })).toBeVisible();
+
+	const items = (await (await page.request.get(profile + '/pregnancy-episodes?history=true')).json()).items;
+	expect(items).toHaveLength(2);
+	expect(items.find((r: { status: string }) => r.status === 'current')).toMatchObject({
+		start_on: '2026-03-01', start_precision: 'month', estimated_due_on: '2026-12-05', ended_on: '2026-11-30',
+		outcome: 'live_birth', dating_source: 'lmp', sensitivity: ['reproductive']
+	});
+	await assertDarkAndFits(page);
 });
 
 test('dose picker distinguishes versions, rejects a clock gap and shows a small amount', async ({ page, profile }) => {
