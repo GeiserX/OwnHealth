@@ -970,6 +970,35 @@ fn resolves_to_family_member(parts: &[String], ctes: &BTreeMap<String, bool>) ->
     parts.last().is_some_and(|t| t == "family_member")
 }
 
+fn is_distinct_from(clean: &str, kw_start: usize) -> bool {
+    let before = clean[..kw_start].trim_end();
+    let bytes = before.as_bytes();
+    if bytes.len() < 8 || !bytes[bytes.len() - 8..].eq_ignore_ascii_case(b"distinct") {
+        return false;
+    }
+    before[..bytes.len() - 8]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'))
+}
+
+/// Top-level `;`-separated statement byte spans `(start, end)` in `sql`, ignoring semicolons inside
+/// comments, quotes, or parentheses.
+fn statement_spans(sql: &str) -> Vec<(usize, usize)> {
+    let top = top_level_sql(sql);
+    let quoted = double_quoted_spans(&top);
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    for (i, b) in top.bytes().enumerate() {
+        if b == b';' && !quoted.iter().any(|&(qs, qe)| i >= qs && i < qe) {
+            spans.push((start, i));
+            start = i + 1;
+        }
+    }
+    spans.push((start, sql.len()));
+    spans
+}
+
 /// Top-level `FROM ...` / `USING ...` relation-list byte spans in `clean` (where comments and
 /// single-quoted literals are already masked with spaces), stopping at the next clause keyword or
 /// semicolon at paren depth 0.
@@ -997,7 +1026,10 @@ fn from_using_clauses(clean: &str, quoted: &[(usize, usize)]) -> Vec<(usize, usi
 
     let mut out = Vec::new();
     for m in start_pat.find_iter(clean) {
-        if depth_at[m.start()] != 0 || quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe) {
+        if depth_at[m.start()] != 0
+            || quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe)
+            || (m.as_str().eq_ignore_ascii_case("from") && is_distinct_from(clean, m.start()))
+        {
             continue;
         }
         let tail = &clean[m.end()..];
@@ -1139,10 +1171,15 @@ fn relative_aliases_for(sql: &str, ctes: &BTreeMap<String, bool>) -> BTreeSet<St
         };
         out.insert(alias);
     };
-    for pat in [&kw_pat, &table_kw_pat] {
-        for c in pat.captures_iter(&clean) {
-            record(&c, 0);
+    for c in kw_pat.captures_iter(&clean) {
+        let m = c.get(0).expect("full match");
+        if m.as_str().get(..4).is_some_and(|s| s.eq_ignore_ascii_case("from")) && is_distinct_from(&clean, m.start()) {
+            continue;
         }
+        record(&c, 0);
+    }
+    for c in table_kw_pat.captures_iter(&clean) {
+        record(&c, 0);
     }
     let bytes = clean.as_bytes();
     for (cs, ce) in from_using_clauses(&clean, &quoted) {
@@ -1171,6 +1208,13 @@ fn relative_aliases_for(sql: &str, ctes: &BTreeMap<String, bool>) -> BTreeSet<St
 }
 
 fn collect_relative_aliases(sql: &str, outer: &BTreeMap<String, bool>, out: &mut BTreeSet<String>) {
+    let stmts = statement_spans(sql);
+    if stmts.len() > 1 {
+        for (ss, se) in stmts {
+            collect_relative_aliases(&sql[ss..se], outer, out);
+        }
+        return;
+    }
     let is_query = query_block_regex();
     let clauses = cte_clauses(sql);
     let mut bindings = outer.clone();
@@ -1252,17 +1296,18 @@ fn filters_alias(fragment: &str, aliases: &BTreeSet<String>) -> bool {
 /// relation's own name when it gives none (each is also known by its own name). Stores the parsed
 /// identifier parts so a quoted dot (`"f.m"`) is distinguished from schema qualification.
 fn relation_aliases(sql: &str) -> BTreeMap<String, Vec<String>> {
-    let named = Regex::new(
-        r#"(?i)\b(?:from|join)\s+(?:\(\s*)*(?:only\s+(?:\(\s*((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*))\s*\)|((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)))|((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)))"#,
-    )
-    .expect("relation pattern");
+    let table_pat = r#"(?:only\s+(?:\(\s*((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*))\s*\)|((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)))|((?:(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)\s*\.\s*)?(?:"(?:""|[^"])+"|[\p{L}_][\w$]*)))"#;
+    let named = Regex::new(&format!(r"(?i)\b(?:from|join)\s+(?:\(\s*)*{table_pat}")).expect("relation pattern");
+    let comma_pat = Regex::new(&format!(r"(?i),\s*{table_pat}")).expect("comma relation pattern");
     let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[\p{L}_][\w$]*)"#).expect("alias pattern");
     let quoted = double_quoted_spans(sql);
     let mut out = BTreeMap::new();
-    for c in named.captures_iter(sql) {
+    let mut record = |c: &regex::Captures<'_>, base: usize| {
         let m = c.get(0).expect("full match");
-        if quoted.iter().any(|&(qs, qe)| m.start() >= qs && m.start() < qe) {
-            continue;
+        let abs_start = base + m.start();
+        let abs_end = base + m.end();
+        if quoted.iter().any(|&(qs, qe)| abs_start >= qs && abs_start < qe) {
+            return;
         }
         let parts = sql_table_parts(
             c.get(1)
@@ -1272,7 +1317,7 @@ fn relation_aliases(sql: &str) -> BTreeMap<String, Vec<String>> {
                 .as_str(),
         );
         let mut aliased = false;
-        if let Some(raw) = next_alias.captures(&sql[m.end()..]).map(|a| a[1].to_string()) {
+        if let Some(raw) = next_alias.captures(&sql[abs_end..]).map(|a| a[1].to_string()) {
             if raw.starts_with('"') {
                 out.insert(sql_ident(&raw), parts.clone());
                 aliased = true;
@@ -1289,6 +1334,36 @@ fn relation_aliases(sql: &str) -> BTreeMap<String, Vec<String>> {
                 out.insert(short.clone(), parts.clone());
             }
             out.insert(parts.join("."), parts);
+        }
+    };
+    for c in named.captures_iter(sql) {
+        let m = c.get(0).expect("full match");
+        if m.as_str().get(..4).is_some_and(|s| s.eq_ignore_ascii_case("from")) && is_distinct_from(sql, m.start()) {
+            continue;
+        }
+        record(&c, 0);
+    }
+    let bytes = sql.as_bytes();
+    for (cs, ce) in from_using_clauses(sql, &quoted) {
+        let mut depth = 0usize;
+        let mut depth_in = vec![0usize; ce - cs + 1];
+        for (off, &b) in bytes[cs..ce].iter().enumerate() {
+            depth_in[off] = depth;
+            let abs = cs + off;
+            if quoted.iter().any(|&(qs, qe)| abs >= qs && abs < qe) {
+                continue;
+            }
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        for c in comma_pat.captures_iter(&sql[cs..ce]) {
+            let m = c.get(0).expect("full match");
+            if depth_in[m.start()] == 0 {
+                record(&c, cs);
+            }
         }
     }
     out
@@ -1498,13 +1573,19 @@ fn aliases_at(sql: &str, at: usize) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mut ctes = BTreeMap::new();
     for (s, e) in blocks {
-        let (block_ctes, in_cte_body) = cte_bindings_for_offset(&sql[s..e], at.saturating_sub(s), &ctes);
+        let block = &sql[s..e];
+        let rel_at = at.saturating_sub(s);
+        let (stmt_s, stmt_e) = statement_spans(block)
+            .into_iter()
+            .find(|&(ss, se)| ss <= rel_at && rel_at <= se)
+            .unwrap_or((0, block.len()));
+        let (block_ctes, in_cte_body) = cte_bindings_for_offset(&block[stmt_s..stmt_e], rel_at - stmt_s, &ctes);
         ctes = block_ctes;
         if in_cte_body {
             continue;
         }
-        let surface = block_surface_sql(&sql[s..e], &is_query);
-        let branch = branch_slice(&surface, at.saturating_sub(s));
+        let surface = block_surface_sql(block, &is_query);
+        let branch = branch_slice(&surface, rel_at);
         let explicit = relation_aliases(branch);
         for (alias, parts) in &explicit {
             let resolved = if parts.len() == 1 {
@@ -3321,6 +3402,56 @@ fn the_scan_handles_cte_scope_table_bodies_subqueries_and_unicode_idents() {
     "#;
     if sql_label_filters(outer_fragment).is_empty() {
         wrong.push("fragment alias collection: unshadowed outer fm should bind o".to_string());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_scan_handles_statement_boundaries_is_distinct_from_and_comma_nonrelative_aliases() {
+    let mut wrong = Vec::new();
+    let multi_stmt = "WITH family_member AS (SELECT 1) SELECT count(*) FROM family_member; \
+                      SELECT count(*) FROM family_member m WHERE cardinality(m.sensitivity) = 0;";
+    let rust_multi = format!("let _ = {:?};\n", multi_stmt);
+    if sql_label_filters(&rust_multi).is_empty() {
+        wrong.push("rust SQL scan: CTE shadowing family_member must reset at semicolon".to_string());
+    }
+    let fn_multi = format!("create function check_rel() returns bigint language sql as $$\n  {multi_stmt}\n$$;\n");
+    if migration_label_filters(&[("1.sql".to_string(), fn_multi)]).is_empty() {
+        wrong.push("migration scan: CTE shadowing family_member must reset at semicolon".to_string());
+    }
+
+    let cases = [
+        (
+            "IS DISTINCT FROM does not treat comparison operand as a relative CTE read",
+            "WITH fm AS (SELECT * FROM family_member), \
+             obs AS (SELECT o.* FROM observation o CROSS JOIN (VALUES (1)) AS t(fm) WHERE 0 IS DISTINCT FROM fm) \
+             SELECT 1 FROM obs o WHERE cardinality(o.sensitivity) = 0",
+            false,
+        ),
+        (
+            "comma-listed nonrelative CTE alias shadows outer family_member alias",
+            "WITH obs AS (SELECT * FROM observation) \
+             SELECT 1 FROM family_member m \
+             JOIN family_member_access a ON a.id = m.id \
+             WHERE NOT a.sensitive \
+               AND EXISTS (SELECT 1 FROM review_item r, obs m WHERE cardinality(m.sensitivity) = 0)",
+            false,
+        ),
+    ];
+    for (desc, query, fails) in cases {
+        let literal = format!("let _ = {:?};\n", query);
+        let rust_failed = !sql_label_filters(&literal).is_empty();
+        if rust_failed != fails {
+            wrong.push(format!("rust SQL scan: {desc} (got {rust_failed}, want {fails})"));
+        }
+        let view = format!("create view v as {query};\n");
+        let found = migration_label_filters(&[("1.sql".to_string(), view)]);
+        let mig_failed = !found.is_empty();
+        if mig_failed != fails {
+            wrong.push(format!(
+                "migration scan: {desc} (got {mig_failed}, want {fails}): {found:#?}"
+            ));
+        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
