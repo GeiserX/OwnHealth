@@ -1,0 +1,1 @@
+- **Schema version guard.** The app refuses to start when `schema_migrations` holds versions newer than the binary (including when `OWNHEALTH_RUN_MIGRATIONS=0`), and `/readyz` returns `503` `schema_newer` while a newer schema is present.

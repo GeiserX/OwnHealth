@@ -2009,7 +2009,7 @@ async fn signed_card_matches_manual_visit_after_retraction(legacy: bool) -> R {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_core::records::{RecordIn, list_records, supersede_record};
     use ownhealth_core::review;
-    use ownhealth_ingest_structured::retract::retract_document_facts;
+    use ownhealth_ingest_structured::retract::retract_document_facts_as_system;
     use sqlx::Connection as _;
 
     let env = Env::new().await?;
@@ -2079,7 +2079,7 @@ async fn signed_card_matches_manual_visit_after_retraction(legacy: bool) -> R {
         .bind(first.document_id)
         .execute(&mut *tx)
         .await?;
-    retract_document_facts(&mut tx, first.document_id, "document retracted").await?;
+    retract_document_facts_as_system(&mut tx, first.document_id, "document retracted").await?;
     assert!(!has_fhir_bundle_flags(&mut tx, first.document_id).await?);
     let current = list_records(&mut tx, "visit", profile.id, None, true).await?;
     assert_eq!(current.len(), 1);

@@ -1001,6 +1001,7 @@ pub async fn resolve_pages<'a>(
              join document d on d.blob_sha256 = decode(k.sha, 'hex')
              join document_page p on p.document_id = d.id and p.page_no = k.page
              where d.profile_id = $1 and d.status = 'active' and d.identity_match is distinct from 'mismatch'
+               and (d.doc_type is not distinct from 'cycle') = false
              order by d.id, p.page_no",
         )
         .bind(profile)

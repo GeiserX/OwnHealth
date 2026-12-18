@@ -446,7 +446,15 @@ async fn bulk_approval_retries_when_the_document_moves_to_another_profile() -> R
     let approve = a.post("alex", "/review/bulk-accept", Some(json!({"document_id": doc})));
     let move_document = async {
         wait_for_review_lock(&a.rt.pool, holder, None).await?;
-        ownhealth_ingest_pdf::assign_document(&mut mover, &a.rt.blobs, doc, lucia, a.family.user("alex"), None).await?;
+        ownhealth_ingest_pdf::assign_document_as_system(
+            &mut mover,
+            &a.rt.blobs,
+            doc,
+            lucia,
+            a.family.user("alex"),
+            None,
+        )
+        .await?;
         mover.commit().await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -2304,7 +2312,7 @@ async fn assignment_retries_after_owner_and_grant_change(pause_initial_grant_che
         .bind(source)
         .fetch_one(&mut *competing)
         .await?;
-    ownhealth_ingest_pdf::assign_document(&mut competing, &a.rt.blobs, doc, middle, actor, None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut competing, &a.rt.blobs, doc, middle, actor, None).await?;
     sqlx::query("delete from profile_grant where profile_id = $1 and user_id = $2")
         .bind(source)
         .bind(actor)
@@ -2381,7 +2389,7 @@ async fn review_lock_order_agent_accept_and_document_move() -> R {
     let approving = a.post("alex", &uri, Some(json!({})));
     let moving = async {
         wait_for_review_lock(&a.rt.pool, mover, None).await?;
-        ownhealth_ingest_pdf::assign_document(&mut moving, &a.rt.blobs, document, destination, actor, None)
+        ownhealth_ingest_pdf::assign_document_as_system(&mut moving, &a.rt.blobs, document, destination, actor, None)
             .await
             .map_err(|e| anyhow::anyhow!("document move failed: {e:?}"))?;
         moving.commit().await?;
@@ -2686,7 +2694,7 @@ async fn accept_while_document_changes(kind: &str, retract: bool) -> R {
                 .await
                 .map_err(|e| anyhow::anyhow!("document retraction failed: {e:?}"))?;
         } else {
-            ownhealth_ingest_pdf::assign_document(
+            ownhealth_ingest_pdf::assign_document_as_system(
                 &mut writer,
                 &a.rt.blobs,
                 document,
@@ -3643,5 +3651,81 @@ async fn accepting_once_the_profile_carries_the_export_date_confirms_nothing() -
     let kinds = ["import.apple_health".to_string()];
     ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
     assert!(samples_of(&a, "alex").await? > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_change_result_filter_fails_closed_without_perm_or_record_kind() -> R {
+    use chrono::Utc;
+    use ownhealth_api::routes::review::{mcp_change_result_filter, render_review_item_for_test};
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::review::ReviewItem;
+    use uuid::Uuid;
+
+    let a = app().await?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let alex = a.family.profile("alex");
+    let perm = effective_permission(
+        &mut conn,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+
+    let make_item = |payload: Value, result_id: Uuid| ReviewItem {
+        id: Uuid::new_v4(),
+        household_id: None,
+        profile_id: Some(alex),
+        kind: ownhealth_core::review::MCP_CHANGE_KIND.into(),
+        reasons: Vec::new(),
+        document_id: None,
+        candidate_row_id: None,
+        observation_id: None,
+        ref_table: None,
+        ref_id: None,
+        payload,
+        row_conf: None,
+        proposed_by_token: None,
+        context_documents: None,
+        context_src_ids: None,
+        status: "accepted".into(),
+        decided_by: None,
+        decided_at: None,
+        decision_reason: None,
+        result_ids: Some(vec![result_id]),
+        created_at: Utc::now(),
+    };
+
+    let result_id = Uuid::new_v4();
+    let with_kind = make_item(json!({"draft": {"record_kind": "condition"}}), result_id);
+    assert!(mcp_change_result_filter(&[], &with_kind).is_none());
+    assert_eq!(
+        mcp_change_result_filter(std::slice::from_ref(&perm), &with_kind).map(|(_, kind)| kind),
+        Some("condition")
+    );
+
+    let without_kind = make_item(json!({"draft": {}}), result_id);
+    assert!(mcp_change_result_filter(std::slice::from_ref(&perm), &without_kind).is_none());
+
+    let no_perm_out = render_review_item_for_test(&mut conn, &[], &with_kind)
+        .await?
+        .expect("accepted item renders");
+    assert_eq!(
+        no_perm_out["result_ids"],
+        json!([]),
+        "accepted mcp_change with no matching permission must fail closed to []: {no_perm_out}"
+    );
+    let no_kind_out = render_review_item_for_test(&mut conn, std::slice::from_ref(&perm), &without_kind)
+        .await?
+        .expect("accepted item without record_kind renders");
+    assert_eq!(
+        no_kind_out["result_ids"],
+        json!([]),
+        "accepted mcp_change without record_kind must fail closed to []: {no_kind_out}"
+    );
+    let ok_out = render_review_item_for_test(&mut conn, std::slice::from_ref(&perm), &with_kind)
+        .await?
+        .expect("accepted item with permission and record_kind renders");
+    assert_eq!(ok_out["result_ids"], json!([result_id]), "{ok_out}");
     Ok(())
 }
