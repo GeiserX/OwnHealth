@@ -102,6 +102,24 @@ pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) 
     Ok(printed_language(doc_lang.as_deref(), "en").locale)
 }
 
+/// Whether a stored row's code came from its source: a structured import, or a FHIR file a person
+/// accepted. Replay and corrections keep such a code, and the method it names, as received.
+pub fn received(accepted_by: &str, src_kind: Option<&str>) -> bool {
+    accepted_by == "import" || src_kind == Some("fhir_import")
+}
+
+/// [`received`] for a stored row, reading the kind of its source.
+pub async fn row_received(conn: &mut PgConnection, row: &Observation) -> Result<bool> {
+    if received(&row.accepted_by, None) {
+        return Ok(true);
+    }
+    let kind: Option<String> = sqlx::query_scalar("select kind from src where id = $1")
+        .bind(&row.src_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(received(&row.accepted_by, kind.as_deref()))
+}
+
 /// Normalize edited measurement fields using the stored parse for any unchanged value or range.
 /// A validated value or ordinal-code edit can supply a fresh parse.
 pub async fn normalize_correction(
@@ -710,7 +728,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let range = judging_range(r, parsed, lang, r.printed_unit.as_deref())?;
         // a structured source's LOINC and UCUM code are truth: keep them, whoever accepted the row
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
-        let received = r.accepted_by == "import" || fhir_import;
+        let received = received(&r.accepted_by, row.src_kind.as_deref());
         // A supplied code outside the cut is still evidence. Never replace it by guessing
         // from the name when an unrelated alias triggers re-derivation.
         let keep_code = r
@@ -727,7 +745,13 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .as_deref()
             .filter(|u| !u.is_empty())
             .or(r.printed_unit.as_deref());
-        let method = r.method.as_deref().filter(|m| matches!(*m, "direct" | "calculated"));
+        // A method the unit note implied (`mg/dL (calc)`) is not the source's: passed back as one it
+        // would beat an alias saved since. The note is read again, last, as on import.
+        let method = crate::units::source_method(
+            r.method.as_deref().filter(|m| matches!(*m, "direct" | "calculated")),
+            printed_unit,
+            received,
+        );
         let (derived, _res, _) = derive(
             Some(&mut *conn),
             &DeriveIn {
