@@ -6,7 +6,7 @@ create function oh_source_disabled() returns trigger language plpgsql as $$
 begin
     new.delivery_generation := old.delivery_generation + 1;
     return new;
-end
+end;
 $$;
 
 create trigger source_disabled before update of enabled on source

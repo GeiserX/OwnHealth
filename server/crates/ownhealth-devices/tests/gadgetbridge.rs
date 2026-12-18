@@ -200,6 +200,7 @@ async fn a_gadgetbridge_database_imports_its_device_tables() -> R {
             .bind(sam)
             .fetch_one(&env.db.pool)
             .await?;
+    assert_eq!(flags["gadgetbridge"]["user_check_passed"], true);
     // sleep stages are listed, not guessed; an empty table is not listed
     assert_eq!(
         flags["gadgetbridge"]["not_imported"],

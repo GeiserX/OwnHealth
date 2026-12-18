@@ -18,8 +18,8 @@
 //! | `_RESPIRATORY_RATE_SAMPLE` | ms | `RESPIRATORY_RATE` or `RATE` -> resp_rate |
 //! | `_WEIGHT_SAMPLE` (Mi Scale, generic scales) | ms | `WEIGHT_KG` -> weight |
 //!
-//! Activity and scale tables name the Gadgetbridge user of each row (`USER_ID`). A database whose rows
-//! name more than one user (a shared scale) imports no readings, including rows without a user.
+//! Any sample table, including one without a supported metric, may name a user (`USER_ID`). Rows that
+//! name more than one user make the whole export ambiguous, including rows without a user.
 //! The summary counts them as `several_people` because the file cannot identify this profile.
 //!
 //! Gadgetbridge writes 0 or 255 where a device measured nothing; values outside a plausible range are
@@ -28,8 +28,8 @@
 //!
 //! Exports are cumulative, so the newest export owns every sample it holds (`Conflict::Adopt`):
 //! deleting an older export leaves what a newer one still holds, and deleting the newest queues the
-//! profile's other active exports for import again (`retract::retract_document_facts`), so what they
-//! hold comes back.
+//! profile's other active exports for import again (`retract::retract_document_facts`). Only
+//! exports that pass the user check can restore readings.
 //!
 //! Most Gadgetbridge tables store instants without the phone's UTC offset: their samples are stored with
 //! no offset, and their daily totals fall on UTC days, not local ones (in Madrid, steps between
@@ -237,9 +237,16 @@ pub fn read_db(path: &Path) -> Result<Read> {
             .map(|(_, cs)| cs.iter().copied().filter(|(c, ..)| has(c)).collect())
             .unwrap_or_default();
         if picked.is_empty() || !has("TIMESTAMP") || !has("DEVICE_ID") {
-            let n: i64 = db
-                .query_row(&format!("select count(*) from {}", quote(table)), [], |r| r.get(0))
+            // An unsupported metric still tells us whose file this is. The extremes cover
+            // every distinct non-null integer ID without buffering another table of samples.
+            let user = if has("USER_ID") { "USER_ID" } else { "NULL" };
+            let sql = format!("select count(*), min({user}), max({user}) from {}", quote(table));
+            let (n, lo, hi): (i64, Option<i64>, Option<i64>) = db
+                .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .map_err(sql_err)?;
+            for user in [lo, hi].into_iter().flatten() {
+                out.several_people |= *first_user.get_or_insert(user) != user;
+            }
             if n > 0 {
                 out.not_imported.insert(table.clone(), n);
             }
@@ -347,6 +354,12 @@ pub async fn import_gadgetbridge(
         let mut summary = ImportSummary::new(document_id.to_string());
         summary.skipped = read.samples.len() as i64;
         summary.reasons.insert("several_people".into(), summary.skipped);
+        // A pre-upgrade peer can still carry its old recovery flag when replayed.
+        // Leave the rejection summary, but never offer this file for recovery again.
+        sqlx::query("update document set flags = flags - 'gadgetbridge' where id = $1 and flags ? 'gadgetbridge'")
+            .bind(document_id)
+            .execute(&mut *conn)
+            .await?;
         mark_imported(conn, document_id, &summary, None).await?;
         return Ok(summary);
     }
@@ -413,6 +426,7 @@ pub async fn import_gadgetbridge(
         }
     }
     let details = json!({
+        "user_check_passed": true,
         "samples": w.new,
         "duplicates": w.duplicate(),
         "devices": read.devices.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),

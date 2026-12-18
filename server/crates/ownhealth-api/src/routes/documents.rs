@@ -1053,7 +1053,15 @@ async fn retract(
     let reason = body_str(&mut e, &body, "reason");
     e.done()?;
     let mut tx = rt.pool.begin().await?;
-    let result = retract_document(&mut tx, &principal, document_id, reason.as_deref().unwrap_or_default()).await?;
+    let confirmed = body.get("accept_unverified_recovery") == Some(&Value::Bool(true));
+    let result = retract_with_recovery_check(
+        &mut tx,
+        &principal,
+        document_id,
+        reason.as_deref().unwrap_or_default(),
+        confirmed,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(result))
 }
@@ -1065,6 +1073,16 @@ pub async fn retract_document(
     document_id: Uuid,
     reason: &str,
 ) -> R<Value> {
+    retract_with_recovery_check(conn, principal, document_id, reason, false).await
+}
+
+async fn retract_with_recovery_check(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    document_id: Uuid,
+    reason: &str,
+    accept_unverified_recovery: bool,
+) -> R<Value> {
     // As in assign: lock the profile first, then the export key and document row.
     // Read the owner under those locks so a concurrent move is authorized on its new profile.
     let locked = ownhealth_core::review_locks::lock_document_for_retraction(&mut *conn, document_id).await?;
@@ -1074,6 +1092,32 @@ pub async fn retract_document(
         .map_err(|error| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad_input", error.to_string()))?;
     if doc.str("status") == Some("retracted") {
         return Err(ApiError::new(StatusCode::CONFLICT, "conflict", "The document is already retracted.").into());
+    }
+    // Older Gadgetbridge imports could accept mixed files. A retained export's old
+    // summary alone cannot guarantee it will restore readings after retraction.
+    // Check the same locked peers the replay will use, before removing any samples.
+    if !accept_unverified_recovery
+        && !locked.peers.is_empty()
+        && doc.str("mime") == ownhealth_core::documents::stored_mime("gadgetbridge_db")
+    {
+        let peers: Vec<_> = locked.peers.iter().copied().collect();
+        let unverified: bool = sqlx::query_scalar(
+            "select exists (select 1 from document o join document d on d.profile_id = o.profile_id
+             where d.id = $1 and o.id = any($2) and o.mime = d.mime
+             and o.status = 'active' and o.flags ? 'gadgetbridge'
+             and o.flags #> '{gadgetbridge,user_check_passed}' is distinct from 'true'::jsonb)",
+        )
+        .bind(document_id)
+        .bind(&peers)
+        .fetch_one(&mut *conn)
+        .await?;
+        if unverified {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "gadgetbridge_recovery_unverified",
+                "An older Gadgetbridge export may contain several people's readings. It cannot restore them if it does. Check your single-person backup before withdrawing this export.",
+            ).into());
+        }
     }
     // A study whose report this is goes with it (slice 43): the person retracts a scan that is not
     // theirs through its report. Its row and its pixels in Orthanc stay; the viewer and the timeline

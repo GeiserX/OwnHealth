@@ -93,7 +93,7 @@
 	});
 	let showShc = $state(false);
 	let busy = $state(false);
-	let actionError = $state<{ text: string; raw: string } | null>(null);
+	let actionError = $state<{ text: string; raw: string; recovery?: boolean } | null>(null);
 	// "Document withdrawn: …" after a person rejects a whole document.
 	let notice = $state<string | null>(null);
 	let selected = $state<string | null>(null);
@@ -333,7 +333,11 @@
 			await fn();
 		} catch (e) {
 			if (inRow) throw e;
-			actionError = { text: errText(e), raw: errRaw(e) };
+			actionError = {
+				text: errText(e),
+				raw: errRaw(e),
+				recovery: e instanceof ApiError && e.code === 'gadgetbridge_recovery_unverified'
+			};
 		} finally {
 			busy = false;
 			refreshReviewTotal();
@@ -620,7 +624,9 @@
 	<p class="note" role="status">{t('i2_count_unavailable_note')}</p>
 {/if}
 
-{#if actionError}<div class="p2err" role="alert" style="margin-bottom:8px" title={actionError.raw}>{actionError.text}</div>{/if}
+{#if actionError}<div class="p2err" role="alert" style="margin-bottom:8px" title={actionError.raw}>{actionError.text}
+	{#if actionError.recovery}<a href="/documents">{t('i2_docs_link')}</a>{/if}
+</div>{/if}
 {#if notice}<div class="p2ok" role="status" style="margin-bottom:8px;font-size:12px">{notice}</div>{/if}
 {#if linkGone}<p class="note" role="status" data-testid="link-gone">{t('i2_link_gone')}</p>{/if}
 {#if linkError}<div data-testid="link-error"><NotReady error={linkError} onretry={load} /></div>{/if}
