@@ -516,7 +516,7 @@ fn test_every_language_has_aliases_for_the_core_panel() {
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();
     assert!(
-        v.starts_with("norm-0.1.4+t") && v.split("+t").nth(1).map(str::len) == Some(8),
+        v.starts_with("norm-0.1.5+t") && v.split("+t").nth(1).map(str::len) == Some(8),
         "{v}"
     );
     // a table edit changes the version, so rederive runs
@@ -1466,5 +1466,81 @@ async fn test_unreadable_unit_text_on_a_unitless_test_waits_in_review() {
         ("mg/dL (calc)", false),
     ] {
         assert_eq!(units::is_unread(printed), unread, "{printed:?}");
+    }
+}
+
+/// An INR of 1.1 with this unit cell and received code -> (unit_ucum, value_canonical, failed checks).
+async fn inr_row(unit: Option<&str>, code: Option<&str>) -> (Option<String>, Option<Decimal>, Vec<String>) {
+    let x = n::DeriveIn {
+        printed_name: "INR",
+        printed_unit: unit,
+        unit_ucum: code,
+        value: Some(d("1.1")),
+        comparator: None,
+        text_code: None,
+        printed_value: Some("1.1"),
+        range: None,
+        printed_flag: None,
+        lang: "en",
+        specimen: None,
+        method: None,
+        provider: None,
+        loinc: None,
+        household_id: None,
+        profile_id: None,
+    };
+    let (derived, _, checks) = n::derive(None, &x).await.unwrap_or_else(|e| panic!("{e}"));
+    let failed = checks
+        .iter()
+        .filter(|c| !c.ok)
+        .filter_map(|c| c.reason.clone())
+        .collect();
+    (derived.unit_ucum, derived.value_canonical, failed)
+}
+
+/// Issue 383 through a received code: a code we can read is the unit, one nothing can read holds the
+/// row as unread printed text does.
+#[tokio::test]
+async fn test_a_received_code_nothing_can_read_waits_in_review() {
+    assert_eq!(
+        inr_row(None, Some("{INR}")).await,
+        (Some("{INR}".to_string()), Some(d("1.1")), vec![])
+    );
+    for code in ["0.8-1.2", "xyz!"] {
+        assert_eq!(units::read_code(code), None, "{code}");
+        let (ucum, value_canonical, failed) = inr_row(Some("xyz"), Some(code)).await;
+        assert!(
+            ucum.is_none() && value_canonical.is_none() && failed.iter().any(|r| r == "unit_dimension_mismatch"),
+            "{code}: {ucum:?} {value_canonical:?} {failed:?}"
+        );
+    }
+}
+
+/// An em dash or a longer run of dashes in the unit cell is a placeholder, as `-` and `--` are.
+#[tokio::test]
+async fn test_a_run_of_dashes_is_nothing_printed() {
+    for unit in ["\u{2014}", "---", "\u{2013}\u{2013}"] {
+        assert!(!units::is_unread(unit), "{unit:?}");
+        assert_eq!(
+            inr_row(Some(unit), None).await,
+            (Some("{INR}".to_string()), Some(d("1.1")), vec![]),
+            "{unit:?}"
+        );
+    }
+}
+
+/// Name resolution scores the unit as the derivation judges it: unread text in the unit cell of a
+/// test with no unit of its own does not fit, while nothing printed and a unit we read do.
+#[tokio::test]
+async fn test_resolution_judges_an_unread_unit_as_the_derivation_does() {
+    for (unit, fits) in [
+        (None, true),
+        (Some("(calc)"), true),
+        (Some("INR"), true),
+        (Some("xyz"), false),
+        (Some("0.8-1.2"), false),
+    ] {
+        let r = res("INR", "en", unit, None).await;
+        assert_eq!(r.candidates.first().map(|c| c.unit_ok), Some(fits), "{unit:?} {r:?}");
     }
 }

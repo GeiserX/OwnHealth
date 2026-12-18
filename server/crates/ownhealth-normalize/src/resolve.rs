@@ -397,9 +397,12 @@ pub fn twin(group: &str, specimen: Option<&str>, dims: Option<Dims>, text_result
     group
 }
 
-/// The unit as the code reads it: unitless groups need none, CA 125 reads U as [arb'U].
-pub fn effective_unit(group: &str, unit_ucum: Option<&str>, code: Option<&LoincCode>) -> Option<String> {
+/// The unit as the code reads it: unitless groups need none, CA 125 reads U as [arb'U]. `unread`
+/// says the unit cell holds text we cannot read (`units::read_unit_cell`): that is not an empty cell,
+/// so a unitless group does not take its canonical unit from it (issue 383).
+pub fn effective_unit(group: &str, unit_ucum: Option<&str>, unread: bool, code: Option<&LoincCode>) -> Option<String> {
     match unit_ucum {
+        None if unread => None,
         None => t::groups()
             .get(group)
             .filter(|g| UNITLESS_CANONICAL.contains(&g.canonical.as_str()))
@@ -412,6 +415,7 @@ pub fn effective_unit(group: &str, unit_ucum: Option<&str>, code: Option<&LoincC
 pub fn pick_code(
     group: &str,
     unit_ucum: Option<&str>,
+    unread: bool,
     specimen: Option<&str>,
     method: Option<&str>,
     text_result: bool,
@@ -424,7 +428,10 @@ pub fn pick_code(
             // Negativo, trazas: the presence code, never the quantitative one
             matches!(c.scale.as_str(), "Ord" | "Nom")
         } else if matches!(c.scale.as_str(), "Qn" | "SemiQn") {
-            unit_fits(&c.property, effective_unit(group, unit_ucum, Some(c)).as_deref())
+            unit_fits(
+                &c.property,
+                effective_unit(group, unit_ucum, unread, Some(c)).as_deref(),
+            )
         } else {
             unit_ucum.is_none()
         };
@@ -460,6 +467,8 @@ pub fn round3(x: f64) -> f64 {
 pub struct Query<'a> {
     pub lang: &'a str,
     pub unit_ucum: Option<&'a str>,
+    /// The unit cell holds text we cannot read: see `effective_unit`.
+    pub unit_unread: bool,
     pub specimen: Option<&'a str>,
     pub method: Option<&'a str>,
     /// The method a note in the unit column names (`mg/dL (calc)`): the last choice, after the
@@ -500,7 +509,7 @@ pub async fn resolve(
                 .into_iter()
                 .flatten()
                 .find(|x| !x.is_empty() && valid.contains(x));
-            let (code, unit_ok, spec_ok) = pick_code(&group, q.unit_ucum, spec, m, q.text_result);
+            let (code, unit_ok, spec_ok) = pick_code(&group, q.unit_ucum, q.unit_unread, spec, m, q.text_result);
             let mut conf = name_conf
                 * (if a.lang == q.lang || a.lang.is_empty() {
                     1.0

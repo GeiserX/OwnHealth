@@ -48,7 +48,7 @@ pub use store::{
     normalize_row, range_language, received, rederive, register, report_provider, row_received, stored_numeric_range,
 };
 
-pub const NORMALIZER_VERSION: &str = "0.1.4";
+pub const NORMALIZER_VERSION: &str = "0.1.5";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -346,20 +346,22 @@ pub async fn resolve_analyte(
     printed_name: &str,
     q: &ResolveQuery<'_>,
 ) -> Result<Resolution> {
-    let ucum = non_empty(q.unit).and_then(to_ucum);
-    resolve_read(conn, printed_name, q, ucum).await
+    let (ucum, unread) = units::read_unit_cell(None, q.unit);
+    resolve_read(conn, printed_name, q, ucum, unread).await
 }
 
-/// `resolve_analyte` with the unit already read: a received code is read by `units::read_code`.
+/// `resolve_analyte` with the unit cell already read by `units::read_unit_cell`.
 async fn resolve_read(
     conn: Option<&mut PgConnection>,
     printed_name: &str,
     q: &ResolveQuery<'_>,
     ucum: Option<String>,
+    unread: bool,
 ) -> Result<Resolution> {
     let query = resolve::Query {
         lang: q.lang,
         unit_ucum: ucum.as_deref(),
+        unit_unread: unread,
         specimen: q.specimen,
         method: q.method,
         // A note in the unit column (`mg/dL (calc)`) names the method only when nothing else does.
@@ -563,21 +565,13 @@ async fn derive_measurement(
     use text::py_repr;
     let mut checks: Vec<Check> = Vec::new();
     let text_result = x.value.is_none() && x.text_code.is_some();
-    let printed_ucum = match non_empty(x.unit_ucum) {
-        Some(code) => units::read_code(code),
-        None => non_empty(x.printed_unit).and_then(to_ucum),
-    };
     // Text in the unit cell that we cannot read is not an empty cell. A test with no unit of its own
     // (a ratio, an INR, a pH) takes its canonical unit only when nothing is printed; unread text may
     // be a flag, part of a range or a unit we do not know yet, so the row waits in review as any
-    // other test's would. A received unit code is the unit: display text beside it holds nothing.
-    let unread = non_empty(x.unit_ucum).is_none() && non_empty(x.printed_unit).is_some_and(units::is_unread);
+    // other test's would.
+    let (printed_ucum, unread) = units::read_unit_cell(x.unit_ucum, x.printed_unit);
     let effective_unit = |group: &str, code: Option<&tables::LoincCode>| {
-        if unread {
-            None
-        } else {
-            resolve::effective_unit(group, printed_ucum.as_deref(), code)
-        }
+        resolve::effective_unit(group, printed_ucum.as_deref(), unread, code)
     };
     let mut res = resolve_read(
         conn,
@@ -594,6 +588,7 @@ async fn derive_measurement(
             lookup: false,
         },
         printed_ucum.clone(),
+        unread,
     )
     .await?;
     let codes = tables::loinc_codes();

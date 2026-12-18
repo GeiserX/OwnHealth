@@ -534,13 +534,28 @@ fn unit_text(printed: &str) -> Option<String> {
     // Some US labs print `mg/dL (calc)` on a calculated value. The note is not part of the unit, and
     // a note alone (`(calc)` on a ratio) is no unit at all. `method_note` reads what it says.
     let s = METHOD_NOTE.replace(&fold_unit(printed), "").into_owned();
-    (!s.is_empty() && !matches!(s.as_str(), "-" | "--" | ".")).then_some(s)
+    (!s.is_empty() && s != "." && !s.chars().all(|c| matches!(c, '-' | '\u{2014}'))).then_some(s)
 }
 
 /// True when a unit cell holds text we cannot read as a unit. `to_ucum` answers None for that and
 /// for an empty cell alike; a test with no unit of its own must tell the two apart (issue 383).
 pub fn is_unread(printed: &str) -> bool {
     unit_text(printed).is_some() && to_ucum(Some(printed)).is_none()
+}
+
+/// A unit cell as every reader of a measurement takes it: the UCUM code, and whether the cell holds
+/// something we cannot read. A received code is the unit and display text beside it holds nothing; a
+/// received code nothing can read is unread, as printed text is.
+pub fn read_unit_cell(code: Option<&str>, printed: Option<&str>) -> (Option<String>, bool) {
+    match (code.filter(|c| !c.is_empty()), printed.filter(|p| !p.is_empty())) {
+        (Some(code), _) => {
+            let ucum = read_code(code);
+            let unread = ucum.is_none();
+            (ucum, unread)
+        }
+        (None, Some(printed)) => (to_ucum(Some(printed)), is_unread(printed)),
+        (None, None) => (None, false),
+    }
 }
 
 /// The UCUM code for a unit as printed, or None when we cannot read it.
