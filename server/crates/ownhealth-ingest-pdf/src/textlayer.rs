@@ -618,28 +618,55 @@ impl UserRect {
     }
 }
 
-/// Collect exact image rectangles on the page in unrotated PDF user space, clipped to the page's
-/// unrotated CropBox (or MediaBox) so off-page, zero-area, and non-finite rectangles are skipped.
-/// Walks nested Form XObjects up to `MAX_FORM_DEPTH` (8) levels; forms nested deeper than 8
-/// levels are not followed.
-fn page_image_rects(page: &PdfPage<'_>, width: f64, height: f64) -> Vec<UserRect> {
-    let clip = page
-        .boundaries()
-        .crop()
-        .or_else(|_| page.boundaries().media())
-        .ok()
-        .map(|b| {
-            let l = f64::from(b.bounds.left().value);
-            let r = f64::from(b.bounds.right().value);
-            let bt = f64::from(b.bounds.bottom().value);
-            let t = f64::from(b.bounds.top().value);
-            (l.min(r), l.max(r), bt.min(t), bt.max(t))
-        })
-        .unwrap_or((0.0, width, 0.0, height));
-    let (cx0, cx1, cy0, cy1) = clip;
-    if !(cx0.is_finite() && cx1.is_finite() && cy0.is_finite() && cy1.is_finite()) || cx1 <= cx0 || cy1 <= cy0 {
+/// Unrotated visible page box in PDF user space: the CropBox clipped to the MediaBox (or the
+/// MediaBox when no CropBox is set), falling back to `(0, 0, width, height)`.
+fn page_clip_rect(page: &PdfPage<'_>, width: f64, height: f64) -> Option<UserRect> {
+    let to_rect = |b: PdfPageBoundaryBox| {
+        let l = f64::from(b.bounds.left().value);
+        let r = f64::from(b.bounds.right().value);
+        let bt = f64::from(b.bounds.bottom().value);
+        let t = f64::from(b.bounds.top().value);
+        UserRect {
+            x0: l.min(r),
+            y0: bt.min(t),
+            x1: l.max(r),
+            y1: bt.max(t),
+        }
+    };
+    let crop = page.boundaries().crop().ok().map(to_rect);
+    let media = page.boundaries().media().ok().map(to_rect);
+    let rect = match (crop, media) {
+        (Some(c), Some(m)) => UserRect {
+            x0: c.x0.max(m.x0),
+            y0: c.y0.max(m.y0),
+            x1: c.x1.min(m.x1),
+            y1: c.y1.min(m.y1),
+        },
+        (Some(c), None) => c,
+        (None, Some(m)) => m,
+        (None, None) => UserRect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: width,
+            y1: height,
+        },
+    };
+    (rect.x0.is_finite()
+        && rect.x1.is_finite()
+        && rect.y0.is_finite()
+        && rect.y1.is_finite()
+        && rect.x1 > rect.x0
+        && rect.y1 > rect.y0)
+        .then_some(rect)
+}
+
+/// Collect exact image rectangles on the page in unrotated PDF user space, clipped to `clip` so
+/// off-page, zero-area, and non-finite rectangles are skipped. Walks nested Form XObjects up to
+/// `MAX_FORM_DEPTH` (8) levels; forms nested deeper than 8 levels are not followed.
+fn page_image_rects(page: &PdfPage<'_>, clip: Option<UserRect>) -> Vec<UserRect> {
+    let Some(clip) = clip else {
         return Vec::new();
-    }
+    };
     let mut rects = Vec::new();
     for obj in page.objects().iter() {
         collect_image_rects(&obj, Affine::IDENTITY, clip, &mut rects, 0);
@@ -647,13 +674,7 @@ fn page_image_rects(page: &PdfPage<'_>, width: f64, height: f64) -> Vec<UserRect
     rects
 }
 
-fn collect_image_rects(
-    obj: &PdfPageObject<'_>,
-    ctm: Affine,
-    clip: (f64, f64, f64, f64),
-    out: &mut Vec<UserRect>,
-    depth: usize,
-) {
+fn collect_image_rects(obj: &PdfPageObject<'_>, ctm: Affine, clip: UserRect, out: &mut Vec<UserRect>, depth: usize) {
     if let Some(img) = obj.as_image_object() {
         let Ok(b) = img.bounds() else {
             return;
@@ -678,11 +699,10 @@ fn collect_image_rects(
             min_y = min_y.min(y);
             max_y = max_y.max(y);
         }
-        let (cx0, cx1, cy0, cy1) = clip;
-        let ix0 = min_x.clamp(cx0, cx1);
-        let ix1 = max_x.clamp(cx0, cx1);
-        let iy0 = min_y.clamp(cy0, cy1);
-        let iy1 = max_y.clamp(cy0, cy1);
+        let ix0 = min_x.clamp(clip.x0, clip.x1);
+        let ix1 = max_x.clamp(clip.x0, clip.x1);
+        let iy0 = min_y.clamp(clip.y0, clip.y1);
+        let iy1 = max_y.clamp(clip.y0, clip.y1);
         if ix1 > ix0 && iy1 > iy0 {
             out.push(UserRect {
                 x0: ix0,
@@ -890,6 +910,7 @@ fn read_pdf_pages_with(
         } else {
             None
         };
+        let clip = page_clip_rect(&page, width, height);
         let mut words = chars_to_words(page_chars(&page, height)?);
         let mut uncertain_visibility = false;
         for w in &mut words {
@@ -909,9 +930,11 @@ fn read_pdf_pages_with(
             } else {
                 bg
             };
+            let outside_page = clip
+                .is_some_and(|c| w.x1 < c.x0 || w.x0 > c.x1 || (height - w.top) < c.y0 || (height - w.bottom) > c.y1);
             w.hidden = if w.size != 0.0 && w.size < TINY_PT {
                 Some("tiny".into())
-            } else if w.x1 < 0.0 || w.x0 > width || w.bottom < 0.0 || w.top > height {
+            } else if outside_page {
                 Some("outside_page".into())
             } else if evidence == RasterEvidence::Inconclusive && suspicious_background && bg < 0.2 {
                 // The fill estimate needs corroboration from the raster.
@@ -938,7 +961,7 @@ fn read_pdf_pages_with(
         // so OCR reads the whole rendered page (or it waits as `pending_document` with OCR off).
         let has_invisible = words.iter().any(|w| w.hidden.as_deref() == Some(INVISIBLE));
         let (in_image_words, outside_image_words) = if has_invisible {
-            let rects = page_image_rects(&page, width, height);
+            let rects = page_image_rects(&page, clip);
             let (mut inside, mut outside) = (0usize, 0usize);
             for w in words.iter().filter(|w| w.hidden.as_deref() == Some(INVISIBLE)) {
                 let (wx, wy) = (w.xc(), height - w.yc());

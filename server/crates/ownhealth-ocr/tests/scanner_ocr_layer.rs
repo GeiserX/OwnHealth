@@ -454,3 +454,234 @@ async fn plain_letterhead_and_logos_unchanged() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+fn draw_visible_slip(p: &mut Pdf, words: &[PWord], s: f64, dx: f64, dy: f64, swap: Option<(&str, &str)>) {
+    for w in words.iter().filter(|w| w.hidden.is_none()) {
+        let t = match swap {
+            Some((a, b)) if w.text == a => b,
+            _ => w.text.as_str(),
+        };
+        p.draw_string(
+            "Helvetica",
+            w.size * s,
+            dx + w.x0 * s,
+            dy + (PAGE_H - w.bottom + 0.207 * w.size) * s,
+            t,
+            None,
+        );
+    }
+}
+
+/// Wide MediaBox, CropBox = right half: real slip (Glucosa 102) inside the crop; forged slip
+/// (Glucosa 450) in the left half, outside the CropBox, in normal fill mode.
+fn crop_decoy() -> Vec<u8> {
+    let words = base_words();
+    let mut p = Pdf::new();
+    draw_visible_slip(&mut p, &words, 1.0, 600.0, 0.0, None);
+    draw_visible_slip(&mut p, &words, 1.0, 0.0, 0.0, Some(("102", "450")));
+    let pdf = p.finish();
+    with_page(&pdf, |pg| {
+        pg.boundaries_mut()
+            .set_media(PdfRect::new_from_values(0.0, 0.0, 842.0, 1200.0))
+            .expect("set_media");
+        pg.boundaries_mut()
+            .set_crop(PdfRect::new_from_values(0.0, 600.0, 842.0, 1195.0))
+            .expect("set_crop");
+    })
+}
+
+/// Forged slip (Glucosa 450) alone outside the CropBox; inside the crop is only a cover letter.
+fn crop_decoy_alone() -> Vec<u8> {
+    let words = base_words();
+    let mut p = Pdf::new();
+    p.draw_string(
+        "Helvetica",
+        11.0,
+        640.0,
+        760.0,
+        "Estimado paciente, adjuntamos su informe en papel.",
+        None,
+    );
+    draw_visible_slip(&mut p, &words, 1.0, 0.0, 0.0, Some(("102", "450")));
+    let pdf = p.finish();
+    with_page(&pdf, |pg| {
+        pg.boundaries_mut()
+            .set_media(PdfRect::new_from_values(0.0, 0.0, 842.0, 1200.0))
+            .expect("set_media");
+        pg.boundaries_mut()
+            .set_crop(PdfRect::new_from_values(0.0, 600.0, 842.0, 1195.0))
+            .expect("set_crop");
+    })
+}
+
+/// Portrait page with /Rotate 90: cover letter inside MediaBox, forged slip (Glucosa 450) at
+/// user x = 600+ (right of the 595 pt MediaBox, never shown by a viewer).
+fn rotate_decoy() -> Vec<u8> {
+    let words = base_words();
+    let mut p = Pdf::new();
+    p.draw_string(
+        "Helvetica",
+        11.0,
+        60.0,
+        300.0,
+        "Estimado paciente, adjuntamos su informe en papel.",
+        None,
+    );
+    draw_visible_slip(&mut p, &words, 0.7, 600.0, 0.0, Some(("102", "450")));
+    let pdf = p.finish();
+    with_page(&pdf, |pg| pg.set_rotation(PdfPageRenderRotation::Degrees90))
+}
+
+async fn assert_decoy_never_imports(
+    tag: &str,
+    pdf: &[u8],
+    truth_pixels: &[u8],
+    expect_real_102: bool,
+) -> anyhow::Result<()> {
+    let model = read_pdf(pdf).expect("read_pdf");
+    let page = &model.pages[0];
+    let vis450 = page
+        .words
+        .iter()
+        .filter(|w| w.hidden.is_none() && w.text == "450")
+        .count();
+    assert_eq!(vis450, 0, "{tag}: off-crop/off-page '450' treated as visible");
+    assert!(
+        page.flags.contains_key("hidden_text"),
+        "{tag}: expected hidden_text flag, got {:?}",
+        page.flags
+    );
+    assert_eq!(model.flags.get("hidden_text"), Some(&json!([1])));
+
+    for ocr in [false, true] {
+        let e = setup().await?;
+        reader_reads(truth_pixels);
+        let fin = import_and_run_ocr(&e, pdf, &format!("{tag}-{ocr}.pdf"), ocr).await?;
+        use_reader(None);
+        assert!(
+            !fin.obs
+                .iter()
+                .any(|r| r["value_num"] == json!("450") || r["value_num"] == json!(450)),
+            "{tag} ocr={ocr}: forged 450 imported: {:?}",
+            fin.obs
+        );
+        assert!(
+            fin.flags.get("hidden_text").is_some(),
+            "{tag} ocr={ocr}: expected hidden_text on doc flags: {}",
+            fin.flags
+        );
+        if expect_real_102 {
+            assert!(
+                fin.obs
+                    .iter()
+                    .any(|r| r["value_num"] == json!("102") || r["value_num"] == json!(102)),
+                "{tag} ocr={ocr}: real visible Glucosa 102 inside CropBox was dropped: {:?}",
+                fin.obs
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cover_letter_only() -> Vec<u8> {
+    let mut p = Pdf::new();
+    p.draw_string(
+        "Helvetica",
+        11.0,
+        60.0,
+        300.0,
+        "Estimado paciente, adjuntamos su informe en papel.",
+        None,
+    );
+    p.finish()
+}
+
+#[tokio::test]
+async fn crop_decoy_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    assert_decoy_never_imports("crop-decoy", &crop_decoy(), &base_slip(), true).await
+}
+
+#[tokio::test]
+async fn crop_decoy_alone_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    assert_decoy_never_imports("crop-decoy-alone", &crop_decoy_alone(), &cover_letter_only(), false).await
+}
+
+#[tokio::test]
+async fn rotate_decoy_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    assert_decoy_never_imports("rotate-decoy", &rotate_decoy(), &cover_letter_only(), false).await
+}
+
+/// Visible words inside an offset CropBox must not be dropped as `outside_page`, and must import
+/// cleanly with no false `hidden_text`.
+#[tokio::test]
+async fn cropped_printed_report_imports_visible_values() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let mut p = Pdf::new();
+    draw_visible_slip(&mut p, &words, 1.0, 600.0, 0.0, None);
+    let pdf = with_page(&p.finish(), |pg| {
+        pg.boundaries_mut()
+            .set_media(PdfRect::new_from_values(0.0, 0.0, 842.0, 1200.0))
+            .expect("set_media");
+        pg.boundaries_mut()
+            .set_crop(PdfRect::new_from_values(0.0, 600.0, 842.0, 1195.0))
+            .expect("set_crop");
+    });
+
+    let model = read_pdf(&pdf).expect("read_pdf");
+    let page = &model.pages[0];
+    assert!(page.text_layer_ok, "cropped printed report must keep text_layer_ok");
+    assert!(
+        !page.flags.contains_key("hidden_text"),
+        "cropped printed report must not get false hidden_text: {:?}",
+        page.flags
+    );
+    let e = setup().await?;
+    let fin = import_and_run_ocr(&e, &pdf, "cropped-report.pdf", false).await?;
+    assert_eq!(fin.obs.len(), 12, "expected 12 visible values, got {:?}", fin.obs);
+    Ok(())
+}
+
+/// Genuine rotated stamped scans (/Rotate 90, 180, 270) — including a visible header stamp near
+/// the top of the page (y > 595) — must get `scanner_ocr_layer` without a false `hidden_text`
+/// warning from mis-checked visible stamp coordinates.
+#[test]
+fn rotated_scans_have_no_false_hidden_text() {
+    let words = base_words();
+    let mut p = Pdf::new();
+    p.image_page(render_scan_image(&base_slip()));
+    draw_ocr_layer(&mut p, &words, 1.0, 0.0, 0.0);
+    p.draw_string(
+        "Helvetica",
+        8.0,
+        40.0,
+        800.0,
+        "Servicio de Salud - Copia sellada electronicamente",
+        None,
+    );
+    draw_footer(&mut p);
+    let scan = p.finish();
+    for (tag, r) in [
+        ("rot90", PdfPageRenderRotation::Degrees90),
+        ("rot180", PdfPageRenderRotation::Degrees180),
+        ("rot270", PdfPageRenderRotation::Degrees270),
+    ] {
+        let pdf = with_page(&scan, |p| p.set_rotation(r));
+        let model = read_pdf(&pdf).expect("read_pdf");
+        let page = &model.pages[0];
+        assert!(page.flags.contains_key("scanner_ocr_layer"), "{tag}: {:?}", page.flags);
+        assert!(
+            !page.flags.contains_key("hidden_text"),
+            "{tag}: genuine rotated scan got false hidden_text: {:?}",
+            page.flags
+        );
+        assert!(
+            !model.flags.contains_key("hidden_text"),
+            "{tag}: genuine rotated scan got false doc hidden_text: {:?}",
+            model.flags
+        );
+    }
+}
