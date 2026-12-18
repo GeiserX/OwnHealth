@@ -494,37 +494,111 @@ fn query_blocks(norm: &str) -> Vec<String> {
     blocks
 }
 
-fn has_where_family_predicate_for_alias(block: &str, lookup_alias: Option<&str>) -> bool {
-    static WHERE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bwhere\b").expect("valid where regex"));
+/// Strip one pair of matching outer parentheses when they wrap the entire expression.
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        let bytes = s.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+            return s;
+        }
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 && idx + 1 < bytes.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if wraps_all && depth == 0 {
+            s = &s[1..bytes.len() - 1];
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Split `expr` at top-level (paren depth 0) `or` keywords.
+fn split_top_level_or(expr: &str) -> Vec<&str> {
+    let s = strip_outer_parens(expr);
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'o' if depth == 0
+                && i + 2 <= bytes.len()
+                && bytes[i + 1] == b'r'
+                && (i == 0 || !is_ident_byte(bytes[i - 1]))
+                && (i + 2 == bytes.len() || !is_ident_byte(bytes[i + 2])) =>
+            {
+                parts.push(s[start..i].trim());
+                i += 2;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+fn branch_guards_alias(branch: &str, lookup_alias: Option<&str>, doc_aliases: &HashSet<String>) -> bool {
     static FAMILY_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:(\b[a-z_][a-z0-9_]*)\.)?doc_type\s+is\s+not\s+distinct\s+from\s+'cycle'")
             .expect("valid family regex")
     });
-    static OR_BEFORE_FAMILY_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\bor\s*\(*\s*(?:[a-z_][a-z0-9_]*\.)?doc_type\s+is\s+not\s+distinct\s+from\s+'cycle'")
-            .expect("valid or-before family regex")
-    });
-    static OR_AFTER_FAMILY_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?:[a-z_][a-z0-9_]*\.)?doc_type\s+is\s+not\s+distinct\s+from\s+'cycle'\s*\)*\s*(?:=\s*(?:true|false|\$\d+))?\s*\)*\s*\bor\b",
-        )
-        .expect("valid or-after family regex")
-    });
 
-    let Some(where_match) = WHERE_RE.find(block) else {
-        return false;
-    };
-    let where_clause = &block[where_match.start()..];
-    if OR_BEFORE_FAMILY_RE.is_match(where_clause) || OR_AFTER_FAMILY_RE.is_match(where_clause) {
-        return false;
+    let parts = split_top_level_or(branch);
+    if parts.len() > 1 {
+        let any_part_has_blob = parts
+            .iter()
+            .any(|p| !document_blob_lookup_aliases(p, doc_aliases).is_empty());
+        return parts.iter().all(|p| {
+            let part_has_blob = !document_blob_lookup_aliases(p, doc_aliases).is_empty();
+            if any_part_has_blob && !part_has_blob {
+                true
+            } else {
+                branch_guards_alias(p, lookup_alias, doc_aliases)
+            }
+        });
     }
-    FAMILY_RE.captures_iter(where_clause).any(|cap| {
+    FAMILY_RE.captures_iter(parts[0]).any(|cap| {
         let doc_alias = cap.get(1).map(|m| m.as_str());
         match (lookup_alias, doc_alias) {
             (Some(a), Some(b)) => a == b,
             _ => true,
         }
     })
+}
+
+fn has_where_family_predicate_for_alias(
+    block: &str,
+    lookup_alias: Option<&str>,
+    doc_aliases: &HashSet<String>,
+) -> bool {
+    static WHERE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bwhere\b").expect("valid where regex"));
+
+    let Some(where_match) = WHERE_RE.find(block) else {
+        return false;
+    };
+    let where_clause = block[where_match.end()..].trim();
+    branch_guards_alias(where_clause, lookup_alias, doc_aliases)
 }
 
 fn is_unguarded_document_blob_lookup(sql: &str) -> bool {
@@ -549,11 +623,11 @@ fn is_unguarded_document_blob_lookup(sql: &str) -> bool {
         let lookup_slice = WHERE_OR_ON_RE.find(&block).map(|m| &block[m.start()..]).unwrap_or("");
         let lookup_aliases = document_blob_lookup_aliases(lookup_slice, &doc_aliases);
 
-        if in_conflict && !has_where_family_predicate_for_alias(&block, None) {
+        if in_conflict && !has_where_family_predicate_for_alias(&block, None, &doc_aliases) {
             return true;
         }
         for alias in lookup_aliases {
-            if !has_where_family_predicate_for_alias(&block, alias.as_deref()) {
+            if !has_where_family_predicate_for_alias(&block, alias.as_deref(), &doc_aliases) {
                 return true;
             }
         }
@@ -686,6 +760,10 @@ fn guard_flags_every_unguarded_lookup_form_and_preserves_code_after_cfg_test_hel
             "select id from document where (doc_type is not distinct from 'cycle') = false or blob_sha256 = $1",
         ),
         (
+            "OR branch without family filter while another OR branch has it",
+            "SELECT id FROM document WHERE blob_sha256 = $1 OR (profile_id = $2 AND (doc_type IS NOT DISTINCT FROM 'cycle') = false)",
+        ),
+        (
             "CTE alias over document",
             "with docs as (select id, blob_sha256 from document) select d.id from docs d where d.blob_sha256 = $1",
         ),
@@ -725,6 +803,10 @@ fn guard_flags_every_unguarded_lookup_form_and_preserves_code_after_cfg_test_hel
         (
             "non-document table alias in JOIN",
             "select i.id from source_item i join document d on d.id = i.document_id where i.blob_sha256 = $1",
+        ),
+        (
+            "family predicate ANDed with digest inside the same OR branch",
+            "select id from document where (blob_sha256 = $1 and (doc_type is not distinct from 'cycle') = false) or profile_id = $2",
         ),
     ];
     for (label, sql) in good_forms {
