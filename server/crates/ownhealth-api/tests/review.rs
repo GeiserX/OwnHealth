@@ -4014,10 +4014,18 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
         &mut tx,
         &SrcRef::New(SrcIn {
             profile_id: Some(alex),
-            document_id: Some(cgm_doc.id),
+            label: Some("cgm-373-offpage".into()),
             ..SrcIn::manual(Some(alex_user))
         }),
         Some(alex),
+    )
+    .await?;
+    let cgm_obs = lane_i::obs(alex, "108", json!({"document_id": cgm_doc.id}));
+    ownhealth_core::observations::commit_observation(
+        &mut tx,
+        &cgm_obs,
+        &SrcRef::Id(cgm_src.clone()),
+        ownhealth_core::observations::CommitOptions::default(),
     )
     .await?;
     let manual_src = ensure_src(
@@ -4144,7 +4152,7 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
     let bg_id: Uuid = sqlx::query_scalar(
         "insert into break_glass_request \
          (profile_id, contact_user_id, categories, reason, requested_at, activates_at, owner_feed_at, activated_at, expires_at, status) \
-         values ($1, $2, array['read:wearables', 'read:sensitive'], 'Emergency review', now() - interval '2 minutes', \
+         values ($1, $2, array['read:wearables'], 'Emergency review', now() - interval '2 minutes', \
                  now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', \
                  now() + interval '1 day', 'active') \
          returning id",
