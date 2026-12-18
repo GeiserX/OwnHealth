@@ -764,11 +764,17 @@ pub async fn export_profile_for<W: Write + Seek>(
         let mut rows = sqlx::query_as::<_, FhirRow>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
+        struct SplitPanelRoot {
+            res: Map<String, Value>,
+            status: Option<String>,
+            cite_ref: Option<(String, String)>,
+            id: String,
+        }
         struct SplitPanel {
             orig_id: Option<String>,
             min_src_id: String,
             shell: Map<String, Value>,
-            root: Option<(Map<String, Value>, Option<String>, Option<(String, String)>, String)>,
+            root: Option<SplitPanelRoot>,
             component_refs: Vec<(String, Option<String>)>,
         }
         let mut split_panels: BTreeMap<(String, Option<Uuid>), SplitPanel> = BTreeMap::new();
@@ -917,7 +923,7 @@ pub async fn export_profile_for<W: Write + Seek>(
                 let existing_current = panel
                     .root
                     .as_ref()
-                    .is_some_and(|(_, s, _, _)| s.as_deref() == Some("current"));
+                    .is_some_and(|r| r.status.as_deref() == Some("current"));
                 if existing_current && !incoming_current {
                     if w.line("fhir/Observation.ndjson", &Value::Object(res))? {
                         if let Some((s, reference)) = cite_ref {
@@ -926,12 +932,15 @@ pub async fn export_profile_for<W: Write + Seek>(
                         }
                         bump(&mut counts, "Observation", 1);
                     }
-                } else if let Some((prev_root, _, prev_cite, prev_id)) =
-                    panel.root.replace((res, status, cite_ref, id.clone()))
-                    && w.line("fhir/Observation.ndjson", &Value::Object(prev_root))?
+                } else if let Some(prev) = panel.root.replace(SplitPanelRoot {
+                    res,
+                    status,
+                    cite_ref,
+                    id: id.clone(),
+                }) && w.line("fhir/Observation.ndjson", &Value::Object(prev.res))?
                 {
-                    if let Some((s, reference)) = prev_cite {
-                        by_fact.insert((table.clone(), prev_id), reference.clone());
+                    if let Some((s, reference)) = prev.cite_ref {
+                        by_fact.insert((table.clone(), prev.id), reference.clone());
                         cites.entry(s).or_default().push(reference);
                     }
                     bump(&mut counts, "Observation", 1);
@@ -957,20 +966,20 @@ pub async fn export_profile_for<W: Write + Seek>(
                 .into_iter()
                 .filter(|(_, s)| s.as_deref() != Some("retracted"))
                 .collect();
-            if let Some((mut root, root_status, root_cite, root_id)) = panel.root {
+            if let Some(mut root) = panel.root {
                 let members: Vec<Value> = active_components
                     .into_iter()
-                    .filter(|(_, s)| match root_status.as_deref() {
+                    .filter(|(_, s)| match root.status.as_deref() {
                         Some("current") => s.as_deref().is_none_or(|st| st == "current"),
                         Some(rs) => s.as_deref() == Some(rs),
                         None => true,
                     })
                     .map(|(r, _)| json!({"reference": r}))
                     .collect();
-                merge_has_member(&mut root, members);
-                if w.line("fhir/Observation.ndjson", &Value::Object(root))? {
-                    if let Some((s, reference)) = root_cite {
-                        by_fact.insert((table.clone(), root_id), reference.clone());
+                merge_has_member(&mut root.res, members);
+                if w.line("fhir/Observation.ndjson", &Value::Object(root.res))? {
+                    if let Some((s, reference)) = root.cite_ref {
+                        by_fact.insert((table.clone(), root.id), reference.clone());
                         cites.entry(s).or_default().push(reference);
                     }
                     bump(&mut counts, "Observation", 1);
