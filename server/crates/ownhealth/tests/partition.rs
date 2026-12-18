@@ -20,7 +20,7 @@ use ownhealth_core::testing::TestDb;
 use ownhealth_devices::store::{self, Conflict, Sample, Written};
 use ownhealth_ingest_structured::apple_health::import_apple_health;
 use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
-use ownhealth_ingest_structured::retract::retract_document_facts;
+use ownhealth_ingest_structured::retract::retract_document_facts_as_system;
 use ownhealth_ingest_structured::wearables;
 use ownhealth_ops::partition::{self, Options, add_months, cutoff_for, month_name, month_start};
 use serde_json::{Value, json};
@@ -497,7 +497,7 @@ async fn a_retract_by_document_id_uses_the_index() -> R {
     assert!(plan.contains("wearable_sample_hist_document_id_idx"), "{plan}");
 
     let mut tx = pool.begin().await?;
-    let out = retract_document_facts(&mut tx, doc, "wrong file").await?;
+    let out = retract_document_facts_as_system(&mut tx, doc, "wrong file").await?;
     tx.commit().await?;
     assert_eq!(out["wearable_samples"], 200, "{out}");
     let left: i64 = sqlx::query_scalar("select count(*) from wearable_sample where document_id = $1")
@@ -853,14 +853,14 @@ async fn a_sample_set_aside_stays_out_when_its_document_moved_or_was_retracted_m
     assert_eq!(p["held_aside"], 3, "{p}");
 
     let mut tx = app.begin().await?;
-    let retraction = retract_document_facts(&mut tx, retracted, "wrong file").await?;
+    let retraction = retract_document_facts_as_system(&mut tx, retracted, "wrong file").await?;
     sqlx::query("update document set status = 'retracted', status_reason = 'wrong file' where id = $1")
         .bind(retracted)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
     let mut tx = pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(&mut tx, &d.blobs, moved, other, Uuid::new_v4(), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &d.blobs, moved, other, Uuid::new_v4(), None).await?;
     tx.commit().await?;
 
     let r = partition::run(pool, &opts(now)).await?;
@@ -1205,7 +1205,7 @@ async fn retraction_refuses_when_the_app_role_cannot_delete_staged_samples() -> 
     let before = rollups(pool).await?;
     let app = role.connect(&d.db).await?;
     let mut tx = app.begin().await?;
-    let outcome = retract_document_facts(&mut tx, doc, "wrong file").await;
+    let outcome = retract_document_facts_as_system(&mut tx, doc, "wrong file").await;
     if outcome.is_ok() {
         tx.commit().await?;
     } else {
@@ -1426,7 +1426,7 @@ async fn an_oversized_future_group_leaves_the_table_unchanged() -> R {
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!((files[0].0, files[0].3), (Some(doc), 50001), "{files:?}");
     let mut tx = pool.begin().await?;
-    let out = retract_document_facts(&mut tx, doc, "the watch clock was wrong").await?;
+    let out = retract_document_facts_as_system(&mut tx, doc, "the watch clock was wrong").await?;
     tx.commit().await?;
     assert_eq!(out["wearable_samples"], 50001, "{out}");
     let r = partition::run(pool, &opts(now)).await?;

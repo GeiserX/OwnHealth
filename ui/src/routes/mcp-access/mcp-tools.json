@@ -39,6 +39,15 @@
     "all": []
   },
   {
+    "name": "get_cycle_history",
+    "any": [
+      "read:records"
+    ],
+    "all": [
+      "read:sensitive"
+    ]
+  },
+  {
     "name": "get_document_page",
     "any": [
       "write:propose"
@@ -129,6 +138,15 @@
       "read:records"
     ],
     "all": []
+  },
+  {
+    "name": "list_cycle_entries",
+    "any": [
+      "read:records"
+    ],
+    "all": [
+      "read:sensitive"
+    ]
   },
   {
     "name": "list_documents",

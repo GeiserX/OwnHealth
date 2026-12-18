@@ -362,20 +362,32 @@ async fn healthz() -> Json<serde_json::Value> {
 }
 
 async fn readyz(State(rt): State<Runtime>) -> Response {
-    let pending = async {
+    let check = async {
         let mut conn = rt.pool.acquire().await?;
         sqlx::query("select 1").execute(&mut *conn).await?;
-        migrate::pending(&mut conn, &migrate::embedded()?).await
+        let migrations = migrate::embedded()?;
+        let unknown = migrate::unknown(&mut conn, &migrations).await?;
+        if !unknown.is_empty() {
+            return Ok::<_, Error>((unknown, Vec::new()));
+        }
+        let pending = migrate::pending(&mut conn, &migrations).await?;
+        Ok((Vec::new(), pending))
     };
     // A full pool or an unreachable database answers 503 within seconds, not after the pool's
     // 30 s acquire timeout (the container healthcheck gives up after 5 s).
-    let pending = tokio::time::timeout(std::time::Duration::from_secs(3), pending).await;
-    match pending {
+    let check = tokio::time::timeout(std::time::Duration::from_secs(3), check).await;
+    match check {
         // The exception class name Python reported.
         Err(_) | Ok(Err(_)) => {
             ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "db_unavailable", "OperationalError").into_response()
         }
-        Ok(Ok(todo)) if !todo.is_empty() => ApiError::new(
+        Ok(Ok((unknown, _))) if !unknown.is_empty() => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "schema_newer",
+            format!("unknown migrations: {unknown:?}"),
+        )
+        .into_response(),
+        Ok(Ok((_, todo))) if !todo.is_empty() => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "migrations_pending",
             format!("pending: {todo:?}"),
@@ -411,6 +423,8 @@ pub async fn start(rt: &Runtime) -> Result<Background, Error> {
         if !applied.is_empty() {
             tracing::info!(?applied, "applied migrations");
         }
+    } else {
+        migrate::check_schema_known(&rt.pool).await?;
     }
     check_profile_keys(rt).await?;
     // Reading still works with a keyring the app cannot write, so the start goes on; /readyz fails

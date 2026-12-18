@@ -1138,7 +1138,8 @@ pub const BLOB_COLUMNS: &[BlobColumns] = &[
          or quarantine_id in (select id from quarantine_item where released_document_ids \
             && array(select id from document where profile_id = $1)) \
          or (document_id is null and profile_id is null \
-            and blob_sha256 in (select blob_sha256 from document where profile_id = $1) \
+            and blob_sha256 in (select blob_sha256 from document where profile_id = $1 \
+               and (doc_type is not distinct from 'cycle') = false) \
             and source_id in (select s.id from source s join profile p on p.household_id = s.household_id \
             where p.id = $1 and s.profile_id is null)) \
          or (source_id in (select s.id from source s join profile p on p.household_id = s.household_id \

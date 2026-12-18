@@ -52,6 +52,8 @@ phosphate	mg/dL	mmol/L	mg/dL	0.3	20	Phosphate	Fósforo
 magnesium	mg/dL	mmol/L	mg/dL	0.3	10	Magnesium	Magnesio
 total_protein	g/dL	g/L	g/dL	2	15	Total protein	Proteínas totales
 albumin	g/dL	g/L	g/dL	0.5	7	Albumin	Albúmina
+globulin	g/dL	g/L	g/dL	0.5	14.5	Globulin	Globulinas
+albumin_globulin_ratio	{ratio}	{ratio}	{ratio}	0.03	14	Albumin/globulin ratio	Cociente albúmina/globulinas
 egfr	mL/min/{1.73_m2}	mL/min/{1.73_m2}	mL/min/{1.73_m2}	1	200	eGFR	Filtrado glomerular estimado
 creatinine_clearance	mL/min	mL/min	mL/min	1	300	Creatinine clearance	Aclaramiento de creatinina
 osmolality	mosm/kg	mosm/kg	mosm/kg	180	450	Osmolality	Osmolalidad

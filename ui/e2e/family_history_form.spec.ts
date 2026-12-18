@@ -314,28 +314,37 @@ test('a relative with multiple parent links can add a second link and clear a ch
 	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toBeVisible();
 	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveValue('');
 	await targetSel.selectOption({ label: 'Sibling · MultiLinkChild' });
-	const afterSecondLink = page.waitForResponse(
-		(r) => r.request().method() === 'GET' && /\/api\/profiles\/alex\/family$/.test(r.url()) && r.ok()
-	);
-	await form.getByRole('button', { name: c.save, exact: true }).click();
-	await expect(form).toHaveCount(0);
-	await afterSecondLink;
+	// A save reads the links before it writes the new one. Hold the reload after that
+	// write so a fast click cannot reopen the drawer with the old links.
+	const parent = page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkParent/ }).first();
+	let releaseReload!: () => void;
+	const reloadGate = new Promise<void>((resolve) => { releaseReload = resolve; });
+	await page.route('**/api/profiles/alex/family/edges', async (write) => {
+		await page.route('**/api/profiles/alex/family', async (reload) => {
+			await reloadGate;
+			await reload.continue();
+		}, { times: 1 });
+		await write.continue();
+	}, { times: 1 });
+	try {
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		await expect(form).toHaveCount(0);
+		await expect(parent).toBeDisabled();
+	} finally {
+		releaseReload();
+	}
 
 	// Reopen MultiLinkParent: both links are listed; pick the MultiLinkChild link and clear it.
-	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkParent/ }).first().click();
+	await parent.click();
 	const linkPicker = form.getByRole('combobox', { name: 'Parent link', exact: true });
 	await expect(linkPicker).toBeVisible();
 	await linkPicker.selectOption({ label: '→ Sibling · MultiLinkChild' });
 	await targetSel.selectOption('');
-	const afterClearSecond = page.waitForResponse(
-		(r) => r.request().method() === 'GET' && /\/api\/profiles\/alex\/family$/.test(r.url()) && r.ok()
-	);
 	await form.getByRole('button', { name: c.save, exact: true }).click();
 	await expect(form).toHaveCount(0);
-	await afterClearSecond;
 
 	// Reopen MultiLinkParent: back to the single-link view, with the first link (Alex) still intact.
-	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkParent/ }).first().click();
+	await parent.click();
 	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveCount(0);
 	await expect(targetSel).toHaveValue('__self__');
 
