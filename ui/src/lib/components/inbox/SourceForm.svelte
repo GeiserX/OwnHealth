@@ -13,7 +13,7 @@
 	import { t } from '#lib/i18n/index.svelte';
 	import { offAttrs } from '#lib/logic/features';
 	import { isOn } from '#lib/state/app.svelte';
-	import { ADDABLE, POLL_KINDS, PROFILE_KINDS, RECIPE, RECIPES_URL, SECRET_OF, TLS_MODES, emptyForm, formOf, manageable, portForTls, sourceBody, type SourceForm, type TlsMode } from '#lib/logic/inbox';
+	import { ADDABLE, BOUND_KINDS, POLL_KINDS, PROFILE_KINDS, RECIPE, RECIPES_URL, SECRET_OF, TLS_MODES, emptyForm, formOf, manageable, portForTls, sourceBody, type SourceForm, type TlsMode } from '#lib/logic/inbox';
 
 	let {
 		profiles,
@@ -60,6 +60,8 @@
 	}
 	const secretKey = $derived(SECRET_OF[f.kind]);
 	const profileRequired = $derived(PROFILE_KINDS.includes(f.kind));
+	// a phone's pushes and a Nightscout site stay with their person and address (the server refuses a move)
+	const bound = $derived(editing && BOUND_KINDS.includes(f.kind));
 	// a watched folder on an install with no inbox folder: said before the form is filled, and a new one
 	// is not added (the server refuses it too); an existing one still saves, so it can be renamed or turned off
 	const folderOff = $derived(f.kind === 'folder' && !isOn('inbox_folder'));
@@ -85,7 +87,7 @@
 		<label>{t('fu_f_label')}<input autocomplete="off" class="p2in" bind:value={f.label} required maxlength="80" placeholder={t('fu_ph_' + f.kind)} /></label>
 		<label
 			>{t('fu_f_profile')}
-			<select class="p2in" bind:value={f.profile_id} required={profileRequired}>
+			<select class="p2in" bind:value={f.profile_id} required={profileRequired} disabled={bound} aria-describedby={bound ? 'sf-bound' : undefined}>
 				{#if !profileRequired}<option value="">{t(f.kind === 'folder' ? 'fu_f_profile_folder' : 'fu_f_profile_rule')}</option>{:else}<option value="" disabled>{t('fu_f_profile_pick')}</option>{/if}
 				{#each choices as p (p.id)}<option value={p.id}>{p.display_name}</option>{/each}
 				<!-- A source already pointing at a profile the person does not manage keeps showing it. -->
@@ -93,6 +95,7 @@
 			</select>
 		</label>
 	</div>
+	{#if bound}<div class="note" id="sf-bound">{t('fu_f_bound')}</div>{/if}
 
 	{#if f.kind === 'email'}
 		<div class="two">
@@ -127,11 +130,11 @@
 		<!-- in words, as SourceCard shows it: the folder's env var name means nothing to most readers -->
 		<div class="note">{[t('fu_inbox_dir'), f.path.replace(/^\/+|\/+$/g, ''), f.profile_id ? '' : t('fu_f_profile')].filter(Boolean).join(' › ')} · {t('fu_f_path_d')}</div>
 	{:else if f.kind === 'paperless' || f.kind === 'nightscout'}
-		<label>{t('fu_f_url')}<input autocomplete="off" class="p2in mono" type="url" bind:value={f.url} required placeholder={f.kind === 'paperless' ? 'https://paperless.rivera.example' : 'https://ns.rivera.example'} /></label>
+		<label>{t('fu_f_url')}<input autocomplete="off" class="p2in mono" type="url" bind:value={f.url} required readonly={bound} aria-describedby={bound ? 'sf-bound' : undefined} placeholder={f.kind === 'paperless' ? 'https://paperless.rivera.example' : 'https://ns.rivera.example'} /></label>
 		{#if f.kind === 'paperless'}
 			<label>{t('fu_f_tag')}<input autocomplete="off" class="p2in mono" bind:value={f.tag} placeholder="health" style="max-width:200px" /></label>
 		{/if}
-		<label class="ck"><input type="checkbox" bind:checked={f.allow_private} /> {t('fu_f_lan')}</label>
+		<label class="ck"><input type="checkbox" bind:checked={f.allow_private} disabled={bound} /> {t('fu_f_lan')}</label>
 		<div class="note">{t('fu_f_lan_d')}</div>
 	{/if}
 

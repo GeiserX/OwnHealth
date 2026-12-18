@@ -78,9 +78,10 @@ fn secret_purpose(kind: &str) -> Option<&'static str> {
     }
 }
 
-/// Kinds whose items always belong to one profile: they cannot work without `profile_id`.
+/// Kinds whose items always belong to one profile: they cannot work without `profile_id`, and they stay
+/// bound to it (`sources::PERSONAL_FEED_KINDS`).
 fn needs_profile(kind: &str) -> bool {
-    matches!(kind, "shortcut" | "health_auto_export" | "nightscout")
+    sources::PERSONAL_FEED_KINDS.contains(&kind)
 }
 
 /// The poll interval a new source of this kind gets when the body names none; None for push kinds.
@@ -143,14 +144,8 @@ fn destination(kind: &str, config: &Value) -> Vec<Value> {
     match kind {
         "email" => ["host", "port", "tls", "ca_file", "username"].map(field).to_vec(),
         "paperless" | "nightscout" => {
-            let url = config
-                .get("base_url")
-                .filter(|v| !v.is_null())
-                .or_else(|| config.get("url"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let private = config.get("allow_private").and_then(Value::as_bool).unwrap_or(false);
-            vec![url, Value::Bool(private)]
+            let (url, private) = sources::site_address(config);
+            vec![url.clone(), Value::Bool(private)]
         }
         _ => Vec::new(),
     }
@@ -461,6 +456,9 @@ async fn patch(State(rt): State<Runtime>, Caller(p): Caller, Path(id): Path<Stri
     let mut tx = rt.pool.begin().await?;
     let s = managed_source(&mut tx, &p, &id).await?;
     let label = b.label.as_deref().map(check_label).transpose()?;
+    // A personal feed keeps its person and site whatever else the change carries: say so before asking
+    // for a password that could not move it anyway (`update_source` checks again under its lock).
+    sources::check_feed_binding(&s, b.profile_id, b.config.as_ref())?;
     if let Some(c) = &b.config {
         check_config(&s.kind, c)?;
         plain_http(&s.kind, c)?;
@@ -983,6 +981,7 @@ mod tests {
             created_by: None,
             created_at: Utc.timestamp_opt(1_762_600_000, 0).single().unwrap_or_default(),
             oauth_grant_id: None,
+            delivery_generation: 0,
         };
         let held = HashMap::new();
         assert_eq!(

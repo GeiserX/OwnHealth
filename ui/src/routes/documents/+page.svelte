@@ -72,18 +72,32 @@
 	const canText = $derived(prof?.scopes.includes('read:documents_text') ?? false);
 	const rows = $derived(docs.data ?? []);
 	const byYear = $derived(documentYears(rows, t('i2_undated')));
+	let recoveryWarning = $state<string | null>(null);
+	let recoveryAccepted = $state(false);
+	function toggleRetraction(id: string) {
+		retracting = retracting === id ? null : id;
+		reason = '';
+		actionError = null;
+		recoveryWarning = null;
+		recoveryAccepted = false;
+	}
 	let retractBusy = $state(false);
 	async function retract(id: string) {
-		if (retractBusy) return;
+		if (retractBusy || (recoveryWarning === id && !recoveryAccepted)) return;
 		retractBusy = true;
 		actionError = null;
 		try {
-			await retractDocument(id, reason.trim());
+			await retractDocument(id, reason.trim(), recoveryWarning === id && recoveryAccepted);
 			retracting = null;
 			reason = '';
 			load();
 		} catch (e) {
-			actionError = errText(e);
+			if (e instanceof ApiError && e.code === 'gadgetbridge_recovery_unverified') {
+				recoveryWarning = id;
+				recoveryAccepted = false;
+			} else {
+				actionError = errText(e);
+			}
 		} finally {
 			retractBusy = false;
 		}
@@ -167,7 +181,7 @@
 										<a class="btn sm" href="/import-review?doc={d.id}">{t('arc_review')}</a>
 									{/if}
 								{/if}
-								{#if canWrite && d.status !== 'retracted'}<button class="btn sm no" onclick={() => { retracting = retracting === d.id ? null : d.id; reason = ''; actionError = null; }} aria-expanded={retracting === d.id}>{t('i2_retract')}</button>{/if}
+								{#if canWrite && d.status !== 'retracted'}<button class="btn sm no" disabled={retractBusy} onclick={() => toggleRetraction(d.id)} aria-expanded={retracting === d.id}>{t('i2_retract')}</button>{/if}
 							</td>
 						</tr>
 						{#if d.status === 'active' && showingFacts === d.id}
@@ -178,9 +192,14 @@
 								<td colspan="7">
 									<form use:appForm class="p2row" onsubmit={(e) => { e.preventDefault(); retract(d.id); }} use:focusOnOpen={{ oncancel: () => (retracting = null) }}>
 										<span class="muted" style="font-size:12px">{t('i2_retract_d')}</span>
+										{#if recoveryWarning === d.id}
+											<div role="alert" class="p2err">
+												<label><input type="checkbox" required bind:checked={recoveryAccepted} /> {t('i2_gadgetbridge_recovery')}</label>
+											</div>
+										{/if}
 										<input autocomplete="off" class="p2in" style="flex:1;min-width:140px" bind:value={reason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
 										<button class="btn sm" type="button" onclick={() => (retracting = null)}>{t('i2_cancel')}</button>
-										<button class="btn sm no" type="submit" disabled={retractBusy}>{t('i2_retract')}</button>
+										<button class="btn sm no" type="submit" disabled={retractBusy || (recoveryWarning === d.id && !recoveryAccepted)}>{t('i2_retract')}</button>
 									</form>
 									{#if actionError}<div class="p2err" role="alert">{actionError}</div>{/if}
 								</td>

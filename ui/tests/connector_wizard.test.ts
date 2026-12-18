@@ -73,6 +73,13 @@ test('a public client saved without a server serves every server of its vendor',
 	assert.equal(clientFor([saved({ issuer: null })], vendor(), 'https://fhir4.healow.com/fhir/r4/X'), null);
 });
 
+test('replacement recovery also explains how to add a client after deletion', () => {
+	assert.match(dict.en.con_err_replace_target_changed, /deleted/i);
+	assert.match(dict.en.con_err_replace_target_changed, /new client/i);
+	assert.match(dict.es.con_err_replace_target_changed, /eliminado/i);
+	assert.match(dict.es.con_err_replace_target_changed, /nuevo cliente/i);
+});
+
 test('replacing a public client saves the issuer of the selected client', () => {
 	const v = vendor({ key: 'oracle', client_type: 'public' });
 	const server = 'https://fhir-myrecord.cerner.com/r4/tenant-a';
