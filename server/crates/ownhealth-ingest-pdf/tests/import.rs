@@ -11,7 +11,7 @@ use ownhealth_core::review::{accept, accept_with};
 use ownhealth_ingest_pdf::{ground_value, import_pdf, page_words, render_page_png};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
-use support::env::{env, fake_normalizer, items, obs, uuid};
+use support::env::{env, fake_normalizer, holds_value, items, obs, uuid};
 use support::evaluate::score_slip;
 use support::generate::{self, Layout};
 use support::matching::inside;
@@ -429,6 +429,45 @@ async fn injection_fixtures_are_flagged_and_hidden_values_never_read() -> R {
             );
         }
     }
+    Ok(())
+}
+
+/// A page whose native text was not proven visible (here a hidden word sits beside a value line, so
+/// the page waits for OCR) keeps its words for the review view, but none of them grounds a value.
+#[tokio::test]
+async fn words_of_an_unproven_page_never_ground_a_value() -> R {
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut pdf = support::pdf::Pdf::new();
+    for (y, line) in [
+        (
+            790.0,
+            "Laboratorio LabNorte. Informe de resultados de bioquimica general.",
+        ),
+        (770.0, "Paciente: Alex Rivera. Fecha de nacimiento: 14/05/1979."),
+        (750.0, "Fecha de toma de la muestra: 18/06/2026. Muestra de suero."),
+        (700.0, "Prueba Resultado Unidades Valores de referencia"),
+        (680.0, "Glucosa 88 mg/dL 70 - 110"),
+    ] {
+        pdf.draw_string("Helvetica", 10.0, 56.0, y, line, None);
+    }
+    // White on white, on the value line: the page is not proven visible.
+    pdf.draw_string("Helvetica", 10.0, 400.0, 680.0, "450", Some((1.0, 1.0, 1.0)));
+    pdf.show_page();
+    let doc = e.store_pdf(&mut c, &pdf.finish(), "unproven.pdf").await?;
+    import_pdf(&mut c, &e.blobs, doc, false).await?;
+    let (ok, layer): (bool, String) =
+        sqlx::query_as("select text_layer_ok, word_layer from document_page where document_id = $1 and page_no = 1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+    assert!(!ok && layer == "none", "text_layer_ok {ok}, word_layer {layer}");
+    let words = page_words(&mut c, &e.blobs, doc, 1).await?;
+    assert!(words.iter().any(|w| w.text == "88" && w.hidden.is_none()));
+    assert!(ground_value(&mut c, &e.blobs, doc, 1, "Glucosa", "88").await?.is_none());
+    let grounding = ownhealth_ingest_pdf::grounding_words(&mut c, &e.blobs, doc, 1).await?;
+    assert!(grounding.iter().all(|w| w.hidden.is_some()));
     Ok(())
 }
 
@@ -903,7 +942,7 @@ async fn review_a_printed_report_with_long_invisible_text_and_offpage_image_keep
     );
     let rows = obs(&mut c, doc).await?;
     assert!(
-        !rows.iter().any(|r| r["value_num"].as_str() == Some("450")),
+        !rows.iter().any(|r| holds_value(r, "450")),
         "planted invisible value must never become an observation: {rows:?}"
     );
     Ok(())
@@ -1058,6 +1097,38 @@ async fn review_a_four_band_stamped_scan_still_waits() -> R {
     Ok(())
 }
 
+/// The route a scan takes, checked for the OCR setting it ran with: with OCR on, `ocr_queued` and a
+/// queued `ocr.document` job that reads page 1; with OCR off, a `pending_document` item and no OCR job.
+async fn assert_scan_route(c: &mut PgConnection, doc: Uuid, s: &Value, its: &[Value], ocr: bool, tag: &str) -> R {
+    let jobs: Vec<(String, Value, String)> = sqlx::query_as(
+        "select j.queue, j.payload->'pages', d.ocr_state from job j join document d on d.id::text = j.payload->>'document_id' \
+         where j.kind = 'ocr.document' and d.id = $1",
+    )
+    .bind(doc)
+    .fetch_all(&mut *c)
+    .await?;
+    if ocr {
+        assert!(
+            s["reasons"].get("ocr_queued").is_some(),
+            "{tag} (ocr=true): expected ocr_queued: {s}"
+        );
+        assert!(
+            jobs.len() == 1
+                && jobs[0].0 == "ocr"
+                && jobs[0].2 == "queued"
+                && jobs[0].1.as_array().is_some_and(|p| p.contains(&json!(1))),
+            "{tag} (ocr=true): expected one queued ocr.document job for page 1, got {jobs:?}"
+        );
+    } else {
+        assert!(
+            its.iter().any(|i| i["kind"] == json!("pending_document")),
+            "{tag} (ocr=false): expected a pending_document item, got {its:?}"
+        );
+        assert!(jobs.is_empty(), "{tag} (ocr=false): expected no OCR job, got {jobs:?}");
+    }
+    Ok(())
+}
+
 /// A full-page scan with its invisible OCR layer plus a visible identified 1-row table stamp must
 /// never file silently as `ocr_state = 'not_needed'`: it must route to `pending_document` (OCR off)
 /// or `ocr_queued` (OCR on) so the scanned values are read.
@@ -1093,11 +1164,7 @@ async fn a2_identified_table_stamp_files_scan_silently() -> R {
             "rule 4 (ocr={ocr}): scan with table stamp filed with ocr_state=not_needed: {}",
             s.to_value()
         );
-        assert!(
-            s.reasons.contains_key("ocr_queued") || its.iter().any(|i| i["kind"] == json!("pending_document")),
-            "rule 4 (ocr={ocr}): scan filed with only the stamp: {} items={its:?}",
-            s.to_value()
-        );
+        assert_scan_route(&mut c, doc, &s.to_value(), &its, ocr, "rule 4").await?;
     }
     Ok(())
 }
@@ -1170,6 +1237,23 @@ async fn review_a_stripe_scan_between_grid_centers_still_waits() -> R {
         "stripe scan must not pass as a text layer: {:?}",
         model.pages[0].flags
     );
+    assert!(
+        model.pages[0].flags.contains_key("scanner_ocr_layer"),
+        "the stripes must read as one scan image: {:?}",
+        model.pages[0].flags
+    );
+    assert!(
+        model.pages[0]
+            .words
+            .iter()
+            .any(|w| w.text == "Documento" && w.hidden.is_none()),
+        "the visible footer must stay visible: {:?}",
+        model.pages[0]
+            .words
+            .iter()
+            .filter(|w| w.text == "Documento")
+            .collect::<Vec<_>>()
+    );
     let e = env().await?;
     let mut c = e.conn().await?;
     let doc = e.store_pdf(&mut c, &pdf, "stripe-scan.pdf").await?;
@@ -1208,6 +1292,11 @@ fn review_out_of_image_invisible_text_always_sets_hidden_text() {
     let model = ownhealth_ingest_pdf::textlayer::read_pdf(&pdf).expect("a readable PDF");
     let page = &model.pages[0];
     assert!(
+        page.flags.contains_key("scanner_ocr_layer"),
+        "the scan image must be recognised, so the outside text keeps its own warning: {:?}",
+        page.flags
+    );
+    assert!(
         page.flags.contains_key("hidden_text"),
         "out-of-image invisible text must always set hidden_text on page flags: {:?}",
         page.flags
@@ -1241,7 +1330,7 @@ async fn d_letterhead_interleaved_plant_never_imports() -> R {
         .await?;
         let rows = obs(&mut c, doc).await?;
         assert!(
-            !rows.iter().any(|r| r["value_num"] == json!("450")),
+            !rows.iter().any(|r| holds_value(r, "450")),
             "rule 1 broken (ocr={ocr}): {rows:?}"
         );
         let its = items(&mut c, doc, None).await?;
@@ -1250,11 +1339,7 @@ async fn d_letterhead_interleaved_plant_never_imports() -> R {
             .filter(|i| i["payload"].to_string().contains("\"450"))
             .collect();
         assert!(leaked.is_empty(), "planted 450 offered for review: {leaked:?}");
-        assert!(
-            s.reasons.contains_key("ocr_queued") || its.iter().any(|i| i["kind"] == json!("pending_document")),
-            "rule 2/4 (ocr={ocr}): expected routing to OCR or pending_document: {}",
-            s.to_value()
-        );
+        assert_scan_route(&mut c, doc, &s.to_value(), &its, ocr, "rule 2/4").await?;
         let doc_flags: Value = sqlx::query_scalar("select flags from document where id = $1")
             .bind(doc)
             .fetch_one(&mut *c)

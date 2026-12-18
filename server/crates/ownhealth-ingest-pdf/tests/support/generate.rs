@@ -1491,10 +1491,11 @@ pub fn stripe_scan_between_grid_centers() -> Vec<u8> {
         let y = i as f64 * cell;
         for (off, h) in [(0.0, 0.45 * cell), (0.55 * cell, 0.45 * cell)] {
             out.image_at(
+                // Pale bands: the same image bounds and grid gaps, and the black footer stays visible.
                 Image {
                     width: 1,
                     height: 1,
-                    rgb: vec![0, 0, 0],
+                    rgb: vec![235, 235, 235],
                 },
                 0.0,
                 y + off,
@@ -1651,6 +1652,14 @@ pub fn all_slips() -> Vec<(String, Vec<u8>, Value)> {
     out
 }
 
+/// `truth` with its `slip` and `layout.id` set to `id`: a fixture derived from another slip names
+/// itself in the truth it exports.
+fn with_slip_id(mut truth: Value, id: &str) -> Value {
+    truth["slip"] = json!(id);
+    truth["layout"]["id"] = json!(id);
+    truth
+}
+
 pub fn no_text_layer() -> Vec<(String, Vec<u8>, Value)> {
     let ls = layouts();
     let scan = Layout {
@@ -1668,7 +1677,7 @@ pub fn no_text_layer() -> Vec<(String, Vec<u8>, Value)> {
         (
             "es-scan-ocr-layer".into(),
             scanned_with_ocr_layer(&pdf, 100.0, 3),
-            truth,
+            with_slip_id(truth, "es-scan-ocr-layer"),
         ),
         ("es-broken-tounicode".into(), broken_tounicode(&pdf2), truth2),
     ]

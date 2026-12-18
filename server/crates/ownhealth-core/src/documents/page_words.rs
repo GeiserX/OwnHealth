@@ -7,7 +7,9 @@ use crate::Result;
 use crate::blobs::{BlobOwner, BlobStore};
 
 /// One word of a page's stored text layer. bbox is `[x0, top, x1, bottom]` in PDF points, origin
-/// top-left. `hidden` is white_on_white | tiny | outside_page | invisible: never read as a value.
+/// top-left. `hidden` marks a word not proven visible: white_on_white | tiny | outside_page |
+/// invisible | clipped is hidden text, never read as a value; uncertain_text_visibility is a word
+/// whose visibility was not established, which may help find rows but grounds nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Word {
     pub text: String,

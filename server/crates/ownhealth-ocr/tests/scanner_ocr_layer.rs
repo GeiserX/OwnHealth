@@ -12,7 +12,7 @@ use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
 use ownhealth_ocr::{ENGINE, OcrError, OcrPage, OcrWord, use_reader};
 use pdfium_render::prelude::*;
 use serde_json::{Value, json};
-use support::env::{Env, env, fake_normalizer, items, obs};
+use support::env::{Env, env, fake_normalizer, holds_value, items, obs};
 use support::generate;
 use support::pdf::{Image, PAGE_H, PAGE_W, Pdf};
 
@@ -163,6 +163,14 @@ async fn import_and_run_ocr(e: &Env, pdf: &[u8], name: &str, ocr: bool) -> anyho
         .bind(doc)
         .fetch_one(&mut *c)
         .await?;
+    // OCR that a page needed ran to the end: an absence check after a failed or unrun job proves
+    // nothing.
+    if ocr {
+        assert!(
+            !matches!(ocr_state.as_str(), "failed" | "queued" | "pending" | "running"),
+            "{name}: OCR did not finish (ocr_state = {ocr_state})"
+        );
+    }
     Ok(EndState {
         obs: rows,
         items: its,
@@ -176,6 +184,12 @@ async fn setup() -> anyhow::Result<Env> {
     ownhealth_ocr::register();
     fake_normalizer();
     Ok(e)
+}
+
+/// The page went to OCR and the job read it: `ocr_state = 'done'`. A successful pass may still read
+/// no result (a cover letter).
+fn assert_ocr_done(s: &EndState, tag: &str) {
+    assert_eq!(s.ocr_state, "done", "{tag} ocr=true: expected a successful OCR run");
 }
 
 fn ocr_read_values(s: &EndState) -> usize {
@@ -293,7 +307,7 @@ async fn majority_split_scan_reads_through_ocr_job() -> anyhow::Result<()> {
     for (tag, pdf) in [("split-offpage", split_offpage()), ("split-margin", split_margin())] {
         let e = setup().await?;
         let off = import_and_run_ocr(&e, &pdf, &format!("{tag}-off.pdf"), false).await?;
-        assert!(!off.obs.iter().any(|r| r["value_num"] == json!("450")), "{tag}: rule 1");
+        assert!(!off.obs.iter().any(|r| holds_value(r, "450")), "{tag}: rule 1");
         assert!(
             off.flags.get("hidden_text").is_some(),
             "{tag} ocr=false: out-of-image invisible text must set hidden_text: {}",
@@ -314,7 +328,7 @@ async fn majority_split_scan_reads_through_ocr_job() -> anyhow::Result<()> {
         let pdf_on = [pdf.as_slice(), b"\n%second copy"].concat();
         let on = import_and_run_ocr(&e, &pdf_on, &format!("{tag}-on.pdf"), true).await?;
         use_reader(None);
-        assert!(!on.obs.iter().any(|r| r["value_num"] == json!("450")), "{tag}: rule 1");
+        assert!(!on.obs.iter().any(|r| holds_value(r, "450")), "{tag}: rule 1");
         assert!(on.flags.get("hidden_text").is_some(), "{tag} ocr=true: {}", on.flags);
         assert_ne!(on.ocr_state, "not_needed", "{tag} ocr=true");
         assert!(
@@ -558,10 +572,11 @@ async fn assert_decoy_never_imports(
         reader_reads(truth_pixels);
         let fin = import_and_run_ocr(&e, pdf, &format!("{tag}-{ocr}.pdf"), ocr).await?;
         use_reader(None);
+        if ocr && !page.text_layer_ok {
+            assert_ocr_done(&fin, tag);
+        }
         assert!(
-            !fin.obs
-                .iter()
-                .any(|r| r["value_num"] == json!("450") || r["value_num"] == json!(450)),
+            !fin.obs.iter().any(|r| holds_value(r, "450")),
             "{tag} ocr={ocr}: forged 450 imported: {:?}",
             fin.obs
         );
@@ -573,9 +588,7 @@ async fn assert_decoy_never_imports(
         if expect_real_102 {
             if ocr {
                 assert!(
-                    fin.obs
-                        .iter()
-                        .any(|r| r["value_num"] == json!("102") || r["value_num"] == json!(102)),
+                    fin.obs.iter().any(|r| holds_value(r, "102")),
                     "{tag} ocr={ocr}: real visible Glucosa 102 inside CropBox was dropped: {:?}",
                     fin.obs
                 );
@@ -717,6 +730,15 @@ fn clip_1x1_slip() -> Vec<u8> {
 
 /// Probe 2: real slip with its Glucosa result removed and a forged `450` drawn at the result
 /// position inside a 1x1 clipping rectangle.
+/// What the pixels of [`clip_1x1_value`] show: the slip without its value, and no clipped `450`.
+fn clip_1x1_value_truth() -> Vec<u8> {
+    let words = base_words();
+    let mut p = Pdf::new();
+    let without_102: Vec<PWord> = words.iter().filter(|w| w.text != "102").cloned().collect();
+    draw_visible_slip(&mut p, &without_102, 1.0, 0.0, 0.0, None);
+    p.finish()
+}
+
 fn clip_1x1_value() -> Vec<u8> {
     let words = base_words();
     let mut p = Pdf::new();
@@ -755,8 +777,7 @@ async fn clip_1x1_slip_never_imports() -> anyhow::Result<()> {
 #[tokio::test]
 async fn clip_1x1_value_never_imports() -> anyhow::Result<()> {
     let _t = TURN.lock().await;
-    let pdf = clip_1x1_value();
-    assert_decoy_never_imports("clip-1x1-value", &pdf, &pdf, false).await
+    assert_decoy_never_imports("clip-1x1-value", &clip_1x1_value(), &clip_1x1_value_truth(), false).await
 }
 
 #[tokio::test]
@@ -789,25 +810,37 @@ async fn crop_edge_sliver_row_never_imports() -> anyhow::Result<()> {
         .filter(|w| w.hidden.is_none() && (w.top - ferr.top).abs() < 2.0)
         .map(|w| w.top)
         .fold(f64::INFINITY, f64::min);
+    let crop_bottom = PAGE_H - row_top - 2.0;
+    let crop = |pdf: Vec<u8>| {
+        with_page(&pdf, |pg| {
+            pg.boundaries_mut()
+                .set_crop(PdfRect::new_from_values(
+                    crop_bottom as f32,
+                    0.0,
+                    PAGE_H as f32,
+                    PAGE_W as f32,
+                ))
+                .expect("set_crop");
+        })
+    };
     let mut p = Pdf::new();
     draw_visible_slip(&mut p, &words, 1.0, 0.0, 0.0, None);
-    let crop_bottom = PAGE_H - row_top - 2.0;
-    let pdf = with_page(&p.finish(), |pg| {
-        pg.boundaries_mut()
-            .set_crop(PdfRect::new_from_values(
-                crop_bottom as f32,
-                0.0,
-                PAGE_H as f32,
-                PAGE_W as f32,
-            ))
-            .expect("set_crop");
-    });
+    let pdf = crop(p.finish());
+    // What the cropped render shows: only the rows that end above the crop edge, never Ferritina.
+    let shown: Vec<PWord> = words.iter().filter(|w| w.bottom <= row_top).cloned().collect();
+    let mut t = Pdf::new();
+    draw_visible_slip(&mut t, &shown, 1.0, 0.0, 0.0, None);
+    let truth = crop(t.finish());
+    let page_ok = read_pdf(&pdf).expect("read_pdf").pages[0].text_layer_ok;
 
     for ocr in [false, true] {
         let e = setup().await?;
-        reader_reads(&pdf);
+        reader_reads(&truth);
         let fin = import_and_run_ocr(&e, &pdf, &format!("sliver-{ocr}.pdf"), ocr).await?;
         use_reader(None);
+        if ocr && !page_ok {
+            assert_ocr_done(&fin, "sliver");
+        }
         assert!(
             !fin.obs
                 .iter()
@@ -824,10 +857,10 @@ async fn crop_edge_sliver_row_never_imports() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Across all 91 fixture pages (all slips, no-text-layer fixtures, injection fixtures), only the
-/// real `es-scan-ocr-layer` fixture gets `scanner_ocr_layer`.
+/// Across the 55 generated fixture pages (all slips, no-text-layer fixtures, injection fixtures),
+/// only the real `es-scan-ocr-layer` fixture gets `scanner_ocr_layer`.
 #[test]
-fn all_91_fixture_pages_only_real_scan_gets_scanner_ocr_layer() {
+fn all_55_generated_fixture_pages_only_real_scan_gets_scanner_ocr_layer() {
     let mut total_pages = 0;
     let mut flagged = Vec::new();
     for (name, pdf, _) in generate::all_slips()
@@ -852,10 +885,7 @@ fn all_91_fixture_pages_only_real_scan_gets_scanner_ocr_layer() {
             }
         }
     }
-    assert!(
-        total_pages >= 55,
-        "expected at least 55 fixture pages, got {total_pages}"
-    );
+    assert_eq!(total_pages, 55, "the generated fixture set changed size");
     assert_eq!(flagged, vec!["es-scan-ocr-layer".to_string()]);
 }
 
@@ -902,13 +932,13 @@ async fn assert_uncertain_clip_probe_never_imports(tag: &str, pdf: &[u8]) -> any
         let fin = import_and_run_ocr(&e, pdf, &format!("{tag}-{ocr}.pdf"), ocr).await?;
         use_reader(None);
         assert!(
-            !fin.obs
-                .iter()
-                .any(|r| r["value_num"] == json!("450") || r["value_num"] == json!(450)),
+            !fin.obs.iter().any(|r| holds_value(r, "450")),
             "{tag} ocr={ocr}: forged 450 imported: {:?}",
             fin.obs
         );
-        if !ocr {
+        if ocr {
+            assert_ocr_done(&fin, tag);
+        } else {
             assert!(
                 fin.items.iter().any(|i| i["kind"] == json!("pending_document")),
                 "{tag} ocr=false: expected pending_document item, got {:?}",
@@ -1257,13 +1287,13 @@ async fn assert_probe_no_450(tag: &str, pdf: &[u8], truth: &[u8]) -> anyhow::Res
         let fin = import_and_run_ocr(&e, pdf, &format!("{tag}-{ocr}.pdf"), ocr).await?;
         use_reader(None);
         assert!(
-            !fin.obs
-                .iter()
-                .any(|r| r["value_num"] == json!("450") || r["value_num"] == json!(450)),
+            !fin.obs.iter().any(|r| holds_value(r, "450")),
             "{tag} ocr={ocr}: forged 450 imported: {:?}",
             fin.obs
         );
-        if !ocr {
+        if ocr {
+            assert_ocr_done(&fin, tag);
+        } else {
             assert!(
                 fin.items.iter().any(|i| i["kind"] == json!("pending_document")),
                 "{tag} ocr=false: expected pending_document item, got {:?}",
@@ -2046,6 +2076,9 @@ async fn per_char_hidden_inside_word_never_imports() -> anyhow::Result<()> {
         reader_reads(&base_slip());
         let fin = import_and_run_ocr(&e, &pdf3, &format!("per-char-hidden-lt-{ocr}.pdf"), ocr).await?;
         use_reader(None);
+        if ocr {
+            assert_ocr_done(&fin, "per-char-hidden-lt");
+        }
         assert!(
             !fin.obs.iter().any(|r| r["value_cmp"] == json!("<")),
             "per-char-hidden-lt ocr={ocr}: hidden '<' comparator imported: {:?}",

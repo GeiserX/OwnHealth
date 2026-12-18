@@ -238,3 +238,42 @@ fn a_password_locked_pdf_is_a_permanent_refusal() {
         other => panic!("expected the password refusal, got {other:?}"),
     }
 }
+
+/// A page shorter than the 128-row strip floor of the visibility render (64 pt at 2 px/pt) is read
+/// without a panic, and its printed value stays visible.
+#[test]
+fn a_page_shorter_than_one_render_strip_is_read() {
+    use support::pdf::{PAGE_H, num};
+    let mut pdf = Pdf::new();
+    // At least `MIN_CHARS` readable characters, so the page is usable and its value words go
+    // through the visibility render.
+    for (y, line) in [
+        (
+            30.0,
+            "Informe de laboratorio del hospital Rio Claro para la paciente Alex Rivera con fecha de toma",
+        ),
+        (
+            20.0,
+            "Hemograma completo y bioquimica general con los valores de referencia del laboratorio",
+        ),
+        (10.0, "Glucosa 88 mg/dL 70 - 110 Colesterol 180 mg/dL 120 - 200"),
+    ] {
+        pdf.draw_string("Helvetica", 7.0, 20.0, y, line, None);
+    }
+    pdf.show_page();
+    let full = format!("/MediaBox [ 0 0 {} {} ]", num(support::pdf::PAGE_W), num(PAGE_H));
+    let short = format!("/MediaBox [ 0 0 {} 40", num(support::pdf::PAGE_W));
+    let short = format!("{short:<width$}]", width = full.len() - 1);
+    // Same length, so the cross-reference offsets stay right.
+    let mut bytes = pdf.finish();
+    let at = bytes
+        .windows(full.len())
+        .position(|w| w == full.as_bytes())
+        .expect("the page's MediaBox");
+    bytes[at..at + full.len()].copy_from_slice(short.as_bytes());
+    let model = read(&bytes);
+    let page = &model.pages[0];
+    assert!(page.height < 64.0, "page height {}", page.height);
+    assert!(page.text_layer_ok, "flags {:?}", page.flags);
+    assert!(page.visible().iter().any(|w| w.text == "88"));
+}

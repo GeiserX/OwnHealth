@@ -72,8 +72,13 @@ static INJECTION_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(
 
 const VOWELS: &str = "aeiouyáéíóúàèìòùâêîôûäöüæœ";
 
-/// One word of a page. `color` is the fill luminance, 0 (black) .. 1 (white); `hidden` is
-/// white_on_white | tiny | outside_page | invisible (never read as a value).
+/// One word of a page. `color` is the fill luminance, 0 (black) .. 1 (white). `hidden` marks a word
+/// that is not proven visible:
+/// - white_on_white | tiny | outside_page | invisible | clipped: hidden text, never a table word and
+///   never read as a value;
+/// - uncertain_text_visibility: visibility not established. Such a word may still help find a
+///   table's rows (`is_table_word`), but it grounds nothing, and its page's
+///   `uncertain_text_visibility` flag sends every row on the page to review.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PWord {
     pub text: String,
@@ -766,6 +771,14 @@ const MIN_MASK_VISIBLE_NUM: usize = 6;
 const MIN_MASK_VISIBLE_DEN: usize = 10;
 /// Box intersection fraction above which two overlapping different-text characters fail closed.
 const OVERLAP_FRAC: f64 = 0.30;
+/// Work budgets of the visibility proof, so densely stacked text on one page cannot make it
+/// quadratic. Past a budget the proof gives no verdict: the page goes to OCR or review.
+/// Word pairs compared by the word-level overlap pass.
+const MAX_WORD_OVERLAP_PAIRS: usize = 1_000_000;
+/// Occluder boxes kept across all checked boxes of the differential render check.
+const MAX_DIFF_OCCLUDERS: usize = 200_000;
+/// Pixel-by-occluder tests the differential render check may make (box area times occluder count).
+const MAX_DIFF_OCCLUDER_TESTS: usize = 200_000_000;
 
 static SRGB_LINEAR: LazyLock<[f64; 256]> = LazyLock::new(|| {
     let mut lut = [0.0; 256];
@@ -1690,12 +1703,15 @@ fn prepare_obj_mask_render(
         if obj.set_active().is_err() {
             return false;
         }
+        // A colour that cannot be saved, changed or later restored would leave a changed page for
+        // the next strip's renders: fail closed (no verdict) instead.
         if save_colors {
-            saved.push((obj.fill_color().ok(), obj.stroke_color().ok()));
+            let (Ok(fill), Ok(stroke)) = (obj.fill_color(), obj.stroke_color()) else {
+                return false;
+            };
+            saved.push((Some(fill), Some(stroke)));
         }
-        let _ = obj.set_fill_color(PdfColor::BLACK);
-        let _ = obj.set_stroke_color(PdfColor::BLACK);
-        return true;
+        return obj.set_fill_color(PdfColor::BLACK).is_ok() && obj.set_stroke_color(PdfColor::BLACK).is_ok();
     }
     if let Some(form) = obj.as_x_object_form_object() {
         if depth >= MAX_FORM_DEPTH {
@@ -1736,11 +1752,15 @@ fn restore_obj_after_mask_render(
             return false;
         };
         *cursor += 1;
-        if let Some(c) = fill {
-            let _ = obj.set_fill_color(c);
+        if let Some(c) = fill
+            && obj.set_fill_color(c).is_err()
+        {
+            return false;
         }
-        if let Some(c) = stroke {
-            let _ = obj.set_stroke_color(c);
+        if let Some(c) = stroke
+            && obj.set_stroke_color(c).is_err()
+        {
+            return false;
         }
         return obj.set_active().is_ok();
     }
@@ -1866,6 +1886,7 @@ fn diff_render_check(
 
     let mut failed_words = BTreeSet::new();
     let mut boxes: Vec<(usize, PixelBox, Vec<PixelBox>)> = Vec::with_capacity(checked.len());
+    let (mut occluder_count, mut occluder_tests) = (0usize, 0usize);
     for item in checked {
         let Some(b) = user_box_to_pixel_box(item.ubox, clip, rot, full_w, full_h) else {
             failed_words.insert(item.word_idx);
@@ -1901,6 +1922,15 @@ fn diff_render_check(
                 }
             }
             occluders.push(ob);
+            occluder_count += 1;
+            if occluder_count > MAX_DIFF_OCCLUDERS {
+                return None;
+            }
+        }
+        let area = (b.2 - b.0 + 1) * (b.3 - b.1 + 1);
+        occluder_tests = occluder_tests.saturating_add(area.saturating_mul(occluders.len()));
+        if occluder_tests > MAX_DIFF_OCCLUDER_TESTS {
+            return None;
         }
         boxes.push((item.word_idx, b, occluders));
     }
@@ -1909,7 +1939,9 @@ fn diff_render_check(
     }
 
     let lut = &*SRGB_LINEAR;
-    let strip_h = (MAX_DIFF_TILE_PIXELS / full_w.max(1)).clamp(128, full_h);
+    // At least 128 rows per strip, but never more than the page has (`clamp` panics when
+    // `full_h < 128`).
+    let strip_h = (MAX_DIFF_TILE_PIXELS / full_w.max(1)).max(128).min(full_h);
     let single_tile = strip_h >= full_h;
     // Per-box counters: (visible_mask_px, mask_px, uncovered_px).
     let mut char_stats = vec![(0usize, 0usize, 0usize); boxes.len()];
@@ -2069,8 +2101,10 @@ fn read_pdf_pages_with(
             .filter(|&i| words[i].hidden.is_none() && words[i].text.chars().any(char::is_alphanumeric))
             .collect();
         vis_words.sort_by(|&a, &b| words[a].x0.total_cmp(&words[b].x0));
-        let mut word_overlap_uncertain = Vec::new();
-        for idx_i in 0..vis_words.len() {
+        let mut word_overlap_uncertain = vec![false; words.len()];
+        let mut overlap_pairs = 0usize;
+        let mut overlap_budget_spent = false;
+        'overlap: for idx_i in 0..vis_words.len() {
             let a = vis_words[idx_i];
             let wa = &words[a];
             let area_a = (wa.x1 - wa.x0) * (wa.bottom - wa.top);
@@ -2078,6 +2112,11 @@ fn read_pdf_pages_with(
                 let wb = &words[b];
                 if wb.x0 >= wa.x1 {
                     break;
+                }
+                overlap_pairs += 1;
+                if overlap_pairs > MAX_WORD_OVERLAP_PAIRS {
+                    overlap_budget_spent = true;
+                    break 'overlap;
                 }
                 if wa.text == wb.text {
                     continue;
@@ -2088,17 +2127,20 @@ fn read_pdf_pages_with(
                     let area_b = (wb.x1 - wb.x0) * (wb.bottom - wb.top);
                     let min_area = area_a.min(area_b);
                     if min_area > 0.0 && (ix * iy) / min_area > OVERLAP_FRAC {
-                        word_overlap_uncertain.push(a);
-                        word_overlap_uncertain.push(b);
+                        word_overlap_uncertain[a] = true;
+                        word_overlap_uncertain[b] = true;
                     }
                 }
             }
         }
-        for idx in word_overlap_uncertain {
-            words[idx].hidden = Some(UNCERTAIN_VISIBILITY.into());
+        for (w, overlaps) in words.iter_mut().zip(word_overlap_uncertain) {
+            if overlaps {
+                w.hidden = Some(UNCERTAIN_VISIBILITY.into());
+            }
         }
-        let clip_uncertain =
-            clips.page_uncertain || words.iter().any(|w| w.hidden.as_deref() == Some(UNCERTAIN_VISIBILITY));
+        let clip_uncertain = clips.page_uncertain
+            || overlap_budget_spent
+            || words.iter().any(|w| w.hidden.as_deref() == Some(UNCERTAIN_VISIBILITY));
         let mut uncertain_visibility = clip_uncertain;
         for (w, chars) in words.iter_mut().zip(word_chars.iter()) {
             if w.hidden.is_some() {
@@ -2189,6 +2231,10 @@ fn read_pdf_pages_with(
         if hidden_near_value_line {
             uncertain_visibility = true;
         }
+        // A word whose colour the raster could not confirm is already marked uncertain: it grounds
+        // nothing, and the page's `uncertain_text_visibility` flag sends every row on it to review
+        // with an unmatched identity. Such pages stay on the native lane (a shaded table header
+        // must still be read), so only the clip, overlap and value-line checks gate the page here.
         let ok = ok && !has_ocr_layer && !clip_uncertain && !hidden_near_value_line;
         // Primary visibility proof (also runs on the single-page `read_pdf_page` path): render the
         // page as is, with every text object deactivated, and with only text objects forced opaque
