@@ -629,7 +629,10 @@ async fn unenrolled_invitee_can_be_renamed_and_removed() -> R {
         )
         .await?;
     assert_eq!(inv.status, StatusCode::CREATED);
-    let uid = inv.json["user_id"].as_str().unwrap().to_string();
+    let uid = inv.json["user_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing user_id"))?
+        .to_string();
     let uid_uuid = Uuid::parse_str(&uid)?;
     sqlx::query("update auth_challenge set expires_at = now() - interval '1 day' where user_id = $1")
         .bind(uid_uuid)
