@@ -1212,7 +1212,13 @@ async fn rederive_reads_a_noted_method_after_an_alias_saved_since() -> R {
         (Some("13457-7".into()), Some("calculated".into()))
     );
     assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
-    add_alias(&mut tx, &alias(f.household_id, "LDL", "ldl_c", Some("18262-6"))).await?;
+    // No language on the alias: re-derivation reads a row with no document in English, so an alias
+    // saved for one language would lose to the curated `LDL` row of the other.
+    let saved = AliasIn {
+        lang: None,
+        ..alias(f.household_id, "LDL", "ldl_c", Some("18262-6"))
+    };
+    add_alias(&mut tx, &saved).await?;
     let fresh = resolve_analyte(
         Some(&mut *tx),
         "LDL",
