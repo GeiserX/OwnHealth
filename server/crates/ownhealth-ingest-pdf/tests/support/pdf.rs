@@ -224,6 +224,11 @@ pub struct Image {
 enum PageImage {
     Direct(usize),
     Form(usize),
+    TextForm {
+        bbox: [f64; 4],
+        matrix: Option<[f64; 6]>,
+        content: Vec<u8>,
+    },
 }
 
 pub struct Pdf {
@@ -366,6 +371,16 @@ impl Pdf {
         self.cur.extend(ops.as_bytes());
     }
 
+    /// Capture drawing ops into a Form XObject (`/Fm{slot}`) and return its resource name.
+    pub fn add_text_form(&mut self, bbox: [f64; 4], matrix: Option<[f64; 6]>, draw: impl FnOnce(&mut Self)) -> String {
+        let saved = std::mem::take(&mut self.cur);
+        draw(self);
+        let content = std::mem::replace(&mut self.cur, saved);
+        let slot = self.cur_images.len();
+        self.cur_images.push(PageImage::TextForm { bbox, matrix, content });
+        format!("/Fm{slot}")
+    }
+
     pub fn show_page(&mut self) {
         let content = std::mem::take(&mut self.cur);
         let images = std::mem::take(&mut self.cur_images);
@@ -494,6 +509,34 @@ impl Pdf {
                                 std::str::from_utf8(body).expect("ascii")
                             )
                             .into_bytes());
+                            entries.push(format!("/Fm{slot} {form_ref} 0 R"));
+                        }
+                        PageImage::TextForm { bbox, matrix, content } => {
+                            let mat = matrix
+                                .map(|m| {
+                                    format!(
+                                        " /Matrix [ {} {} {} {} {} {} ]",
+                                        num(m[0]),
+                                        num(m[1]),
+                                        num(m[2]),
+                                        num(m[3]),
+                                        num(m[4]),
+                                        num(m[5])
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let mut o = format!(
+                                "<< /Type /XObject /Subtype /Form /BBox [ {} {} {} {} ]{mat} /Resources << /Font << {fonts} >> >> /Length {} >>\nstream\n",
+                                num(bbox[0]),
+                                num(bbox[1]),
+                                num(bbox[2]),
+                                num(bbox[3]),
+                                content.len()
+                            )
+                            .into_bytes();
+                            o.extend_from_slice(content);
+                            o.extend_from_slice(b"endstream");
+                            let form_ref = add(o);
                             entries.push(format!("/Fm{slot} {form_ref} 0 R"));
                         }
                     }

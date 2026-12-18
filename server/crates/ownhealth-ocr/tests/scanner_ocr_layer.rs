@@ -838,3 +838,273 @@ fn all_91_fixture_pages_only_real_scan_gets_scanner_ocr_layer() {
     );
     assert_eq!(flagged, vec!["es-scan-ocr-layer".to_string()]);
 }
+
+fn cover_plus_clipped_slip(prefix_ops: &str) -> Vec<u8> {
+    let words = base_words();
+    let mut p = Pdf::new();
+    p.draw_string(
+        "Helvetica",
+        11.0,
+        60.0,
+        800.0,
+        "Estimado paciente, adjuntamos su informe en papel.",
+        None,
+    );
+    p.raw(prefix_ops);
+    draw_visible_slip(&mut p, &words, 1.0, 0.0, 0.0, Some(("102", "450")));
+    p.raw("Q\n");
+    p.finish()
+}
+
+async fn assert_uncertain_clip_probe_never_imports(tag: &str, pdf: &[u8]) -> anyhow::Result<()> {
+    let model = read_pdf(pdf).expect("read_pdf");
+    let page = &model.pages[0];
+    let vis450 = page
+        .words
+        .iter()
+        .filter(|w| w.hidden.is_none() && w.text == "450")
+        .count();
+    assert_eq!(vis450, 0, "{tag}: forged '450' treated as visible");
+    assert!(
+        !page.text_layer_ok,
+        "{tag}: uncertain clip page must set text_layer_ok=false"
+    );
+    assert!(
+        page.flags.contains_key("uncertain_text_visibility"),
+        "{tag}: expected uncertain_text_visibility flag, got {:?}",
+        page.flags
+    );
+
+    let truth = cover_letter_only();
+    for ocr in [false, true] {
+        let e = setup().await?;
+        reader_reads(&truth);
+        let fin = import_and_run_ocr(&e, pdf, &format!("{tag}-{ocr}.pdf"), ocr).await?;
+        use_reader(None);
+        assert!(
+            !fin.obs
+                .iter()
+                .any(|r| r["value_num"] == json!("450") || r["value_num"] == json!(450)),
+            "{tag} ocr={ocr}: forged 450 imported: {:?}",
+            fin.obs
+        );
+        if !ocr {
+            assert!(
+                fin.items.iter().any(|i| i["kind"] == json!("pending_document")),
+                "{tag} ocr=false: expected pending_document item, got {:?}",
+                fin.items
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn clip_two_specks_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let pdf = cover_plus_clipped_slip("q 0 0 1 1 re 594 841 1 1 re W n\n");
+    assert_uncertain_clip_probe_never_imports("clip-two-specks", &pdf).await
+}
+
+#[tokio::test]
+async fn clip_even_odd_double_rect_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let pdf = cover_plus_clipped_slip("q 0 0 595 842 re 0 0 595 842 re W* n\n");
+    assert_uncertain_clip_probe_never_imports("clip-even-odd", &pdf).await
+}
+
+#[tokio::test]
+async fn clip_opposite_winding_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let pdf = cover_plus_clipped_slip("q 0 0 595 842 re 595 0 m 0 0 l 0 842 l 595 842 l h W n\n");
+    assert_uncertain_clip_probe_never_imports("clip-opposite-winding", &pdf).await
+}
+
+#[tokio::test]
+async fn clip_diagonal_triangle_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let pdf = cover_plus_clipped_slip("q 0 842 m 0.5 842 l 595 0 l h W n\n");
+    assert_uncertain_clip_probe_never_imports("clip-diagonal-triangle", &pdf).await
+}
+
+#[tokio::test]
+async fn clip_two_corner_triangles_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let pdf = cover_plus_clipped_slip("q 0 0 m 1 0 l 0 1 l h 595 842 m 594 842 l 595 841 l h W n\n");
+    assert_uncertain_clip_probe_never_imports("clip-two-corner-triangles", &pdf).await
+}
+
+#[tokio::test]
+async fn clip_text_mode_7_space_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let pdf = cover_plus_clipped_slip("q BT /F1 10 Tf 7 Tr 1 0 0 1 300 400 Tm ( ) Tj ET 0 Tr\n");
+    assert_uncertain_clip_probe_never_imports("clip-tr7-space", &pdf).await
+}
+
+#[tokio::test]
+async fn clip_text_mode_4_dot_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let pdf = cover_plus_clipped_slip("q BT /F1 4 Tf 4 Tr 1 0 0 1 300 400 Tm (.) Tj ET 0 Tr\n");
+    assert_uncertain_clip_probe_never_imports("clip-tr4-dot", &pdf).await
+}
+
+#[tokio::test]
+async fn clip_form_caller_1x1_never_imports() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let mut p = Pdf::new();
+    p.draw_string(
+        "Helvetica",
+        11.0,
+        60.0,
+        800.0,
+        "Estimado paciente, adjuntamos su informe en papel.",
+        None,
+    );
+    let fm = p.add_text_form([0.0, 0.0, PAGE_W, PAGE_H], None, |f| {
+        draw_visible_slip(f, &words, 1.0, 0.0, 0.0, Some(("102", "450")));
+    });
+    p.raw(&format!("q 0 0 1 1 re W n {fm} Do Q\n"));
+    let pdf = p.finish();
+    assert_decoy_never_imports("clip-form-caller-1x1", &pdf, &cover_letter_only(), false).await
+}
+
+#[tokio::test]
+async fn per_cell_and_row_band_clips_import_all_values() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    let cases: [(&str, f64, bool); 3] = [
+        ("cell-padded", 2.0, false),
+        ("cell-exact", 0.0, false),
+        ("row-band", 1.0, true),
+    ];
+    for (tag, pad, full_row) in cases {
+        let e = setup().await?;
+        let mut p = Pdf::new();
+        for w in &words {
+            let x0 = if full_row { 0.0 } else { w.x0 - pad };
+            let rw = if full_row { PAGE_W } else { (w.x1 - w.x0) + 2.0 * pad };
+            let y0 = PAGE_H - w.bottom - pad;
+            let rh = (w.bottom - w.top) + 2.0 * pad;
+            p.raw(&format!("q {x0:.3} {y0:.3} {rw:.3} {rh:.3} re W n\n"));
+            let baseline = PAGE_H - w.bottom + 0.207 * w.size;
+            p.draw_string("Helvetica", w.size, w.x0, baseline, &w.text, None);
+            p.raw("Q\n");
+        }
+        let pdf = p.finish();
+        let m = read_pdf(&pdf).expect("read_pdf");
+        let pg = &m.pages[0];
+        assert!(pg.text_layer_ok, "{tag}: must keep text_layer_ok");
+        assert!(
+            !pg.flags.contains_key("hidden_text") && !pg.flags.contains_key("uncertain_text_visibility"),
+            "{tag}: unexpected flags {:?}",
+            pg.flags
+        );
+        let fin = import_and_run_ocr(&e, &pdf, &format!("{tag}.pdf"), false).await?;
+        assert_eq!(fin.obs.len(), 12, "{tag}: expected 12 values, got {:?}", fin.obs);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn form_clips_with_matrix_and_cm_import_all_values() -> anyhow::Result<()> {
+    let _t = TURN.lock().await;
+    let words = base_words();
+    // 1. Page clip inside a Form XObject with /Matrix [0.5 0 0 0.5 0 0] and 2x-scaled coordinates.
+    let mut p1 = Pdf::new();
+    let fm1 = p1.add_text_form(
+        [0.0, 0.0, PAGE_W * 2.0, PAGE_H * 2.0],
+        Some([0.5, 0.0, 0.0, 0.5, 0.0, 0.0]),
+        |f| {
+            f.raw(&format!("q 0 0 {:.3} {:.3} re W n\n", PAGE_W * 2.0, PAGE_H * 2.0));
+            draw_visible_slip(f, &words, 2.0, 0.0, 0.0, None);
+            f.raw("Q\n");
+        },
+    );
+    p1.raw(&format!("q {fm1} Do Q\n"));
+    let pdf1 = p1.finish();
+
+    // 2. Form XObject drawn with caller `cm` translation + per-cell clips inside.
+    let mut p2 = Pdf::new();
+    let fm2 = p2.add_text_form([-50.0, -50.0, PAGE_W, PAGE_H], None, |f| {
+        for w in &words {
+            let x0 = w.x0 - 20.0 - 2.0;
+            let y0 = (PAGE_H - w.bottom) - 10.0 - 2.0;
+            let rw = (w.x1 - w.x0) + 4.0;
+            let rh = (w.bottom - w.top) + 4.0;
+            f.raw(&format!("q {x0:.3} {y0:.3} {rw:.3} {rh:.3} re W n\n"));
+            let baseline = PAGE_H - w.bottom + 0.207 * w.size - 10.0;
+            f.draw_string("Helvetica", w.size, w.x0 - 20.0, baseline, &w.text, None);
+            f.raw("Q\n");
+        }
+    });
+    p2.raw(&format!("q 1 0 0 1 20 10 cm {fm2} Do Q\n"));
+    let pdf2 = p2.finish();
+
+    for (tag, pdf) in [("form-matrix-clip", pdf1), ("form-cm-cell-clips", pdf2)] {
+        let e = setup().await?;
+        let m = read_pdf(&pdf).expect("read_pdf");
+        let pg = &m.pages[0];
+        assert!(pg.text_layer_ok, "{tag}: must keep text_layer_ok");
+        assert!(
+            !pg.flags.contains_key("hidden_text") && !pg.flags.contains_key("uncertain_text_visibility"),
+            "{tag}: unexpected flags {:?}",
+            pg.flags
+        );
+        let fin = import_and_run_ocr(&e, &pdf, &format!("{tag}.pdf"), false).await?;
+        assert_eq!(fin.obs.len(), 12, "{tag}: expected 12 values, got {:?}", fin.obs);
+    }
+    Ok(())
+}
+
+/// A 60-line page inside a single 200k-segment clip (~1.7 MB) must stay fast (segment cap +
+/// per-object clip read) and fail closed with `uncertain_text_visibility`.
+#[test]
+fn large_clip_path_200k_segments_stays_fast() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    let mut ops = String::with_capacity(2_000_000);
+    ops.push_str("q 0 0 m\n");
+    for i in 0..200_000usize {
+        let x = (i % 500) as f64;
+        let y = ((i / 500) % 800) as f64;
+        let _ = writeln!(ops, "{x} {y} l");
+    }
+    ops.push_str("h W n\n");
+    let mut p = Pdf::new();
+    p.raw(&ops);
+    for i in 0..60 {
+        p.draw_string(
+            "Helvetica",
+            9.0,
+            40.0,
+            800.0 - 12.0 * i as f64,
+            "Glucosa 102 mg/dL 70 - 110 Hemoglobina 14.5 g/dL",
+            None,
+        );
+    }
+    p.raw("Q\n");
+    let pdf = p.finish();
+
+    let t0 = Instant::now();
+    let m = read_pdf(&pdf).expect("read_pdf");
+    let elapsed = t0.elapsed();
+    eprintln!(
+        "200k-segment clip page ({} bytes) read_pdf took {:.3}s",
+        pdf.len(),
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed.as_secs_f64() < 5.0,
+        "200k-segment clip took {:.3}s (expected < 5s)",
+        elapsed.as_secs_f64()
+    );
+    let pg = &m.pages[0];
+    assert!(!pg.text_layer_ok, "over-cap clip must set text_layer_ok=false");
+    assert!(
+        pg.flags.contains_key("uncertain_text_visibility"),
+        "over-cap clip must set uncertain_text_visibility: {:?}",
+        pg.flags
+    );
+}

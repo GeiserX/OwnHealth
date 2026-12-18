@@ -9,7 +9,7 @@
 //! font descent up by one font size, as pdfminer drew it; the standard 14 fonts use the Adobe AFM
 //! descents pdfminer used. Pure functions over PDF bytes; nothing here touches the database.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use ownhealth_core::Result;
@@ -375,8 +375,10 @@ struct PChar {
     color: [u8; 3],
     /// Drawn in text render mode 3 or 7: PDFium returns the character, the page never shows it.
     invisible: bool,
-    /// Center lies outside the intersection of its text object's PDFium clip path rectangles.
+    /// Center lies outside the proven intersection of its text object's axis-aligned clip rects.
     clipped: bool,
+    /// Clip or text-clip state could not be proven visible (fail-closed -> `uncertain_text_visibility`).
+    uncertain: bool,
 }
 
 /// `hidden` of a word in an invisible text render mode. A scanner with built-in OCR, or OCRmyPDF,
@@ -396,7 +398,7 @@ fn char_text(ch: &PdfPageTextChar<'_>) -> Option<String> {
     Some(c.to_string())
 }
 
-fn page_chars(page: &PdfPage<'_>, height: f64) -> Result<Vec<PChar>> {
+fn page_chars(page: &PdfPage<'_>, height: f64, clips: &PageClipMap) -> Result<Vec<PChar>> {
     let text = page.text().map_err(pdf_error)?;
     let mut out = Vec::new();
     // PDFium places the characters of a run with its own widths for the standard fonts; pdfminer
@@ -416,9 +418,8 @@ fn page_chars(page: &PdfPage<'_>, height: f64) -> Result<Vec<PChar>> {
         };
         let (ox, oy) = (ox.value as f64, oy.value as f64);
         let obj = ch.text_object().ok();
-        // Mode 3 paints nothing. Mode 7 only adds the glyphs to the clip path: paint drawn through
-        // that clip could show them, but the clip is not followed here, so they count as unseen
-        // (flagged, never read) instead of being trusted.
+        // Mode 3 paints nothing. Mode 7 only adds the glyphs to the clip path; any render mode
+        // 4–7 on the page also sets `clips.page_uncertain` during the page object walk.
         let invisible = obj.as_ref().is_some_and(|o| {
             matches!(
                 o.render_mode(),
@@ -452,12 +453,24 @@ fn page_chars(page: &PdfPage<'_>, height: f64) -> Result<Vec<PChar>> {
         let bottom = height - (oy + descent);
         let cx = x0 + advance * 0.5;
         let cy = oy + descent + size * 0.5;
-        // Follow the text object's PDFium clip path when it can be read; where the text object,
-        // clip path, or segment coordinates cannot be read, keep today's behaviour (not clipped).
-        let clipped = obj
-            .map(PdfPageObject::Text)
-            .and_then(|o| o.get_clip_path().and_then(|cp| clip_path_rect(&cp)))
-            .is_some_and(|r| !r.contains(cx, cy));
+        // Fail-closed clip check: characters count as visible only when their text object's
+        // effective clip (including ancestor Form XObject clips) is proven empty-free or an
+        // axis-aligned rectangle intersection containing the character center.
+        let (clipped, uncertain) = if clips.page_uncertain {
+            (false, true)
+        } else {
+            let state = obj
+                .as_ref()
+                .and_then(TextObjKey::from_text)
+                .and_then(|k| clips.text_clips.get(&k).copied())
+                .unwrap_or(ClipState::Uncertain);
+            match state {
+                ClipState::None => (false, false),
+                ClipState::Rect(r) => (!r.contains(cx, cy), false),
+                ClipState::Empty => (true, false),
+                ClipState::Uncertain => (false, true),
+            }
+        };
         out.push(PChar {
             text: t,
             x0,
@@ -469,6 +482,7 @@ fn page_chars(page: &PdfPage<'_>, height: f64) -> Result<Vec<PChar>> {
             color: ch.fill_color().map(rgb).unwrap_or([0, 0, 0]),
             invisible,
             clipped,
+            uncertain,
         });
     }
     Ok(out)
@@ -518,8 +532,13 @@ fn cluster_lines(chars: Vec<PChar>) -> Vec<Vec<PChar>> {
 }
 
 fn same_attrs(a: &PChar, b: &PChar) -> bool {
-    // `invisible` and `clipped` too, so that a word is never part seen and part unseen
-    a.font == b.font && a.size == b.size && a.color == b.color && a.invisible == b.invisible && a.clipped == b.clipped
+    // `invisible`, `clipped`, and `uncertain` too, so a word is never part seen and part unseen
+    a.font == b.font
+        && a.size == b.size
+        && a.color == b.color
+        && a.invisible == b.invisible
+        && a.clipped == b.clipped
+        && a.uncertain == b.uncertain
 }
 
 fn merge(chars: &[PChar]) -> Option<PWord> {
@@ -545,6 +564,8 @@ fn merge(chars: &[PChar]) -> Option<PWord> {
         Some(INVISIBLE.to_string())
     } else if first.clipped {
         Some(CLIPPED.to_string())
+    } else if first.uncertain {
+        Some(UNCERTAIN_VISIBILITY.to_string())
     } else {
         None
     };
@@ -586,6 +607,8 @@ fn chars_to_words(chars: Vec<PChar>) -> Vec<PWord> {
 }
 
 const MAX_FORM_DEPTH: usize = 8;
+const MAX_CLIP_SEGMENTS: usize = 10_000;
+const RECT_EPS: f64 = 1e-4;
 
 /// 2D affine transform `(a, b, c, d, e, f)` in PDF's row-vector convention `[x y 1] * M`.
 #[derive(Clone, Copy)]
@@ -622,8 +645,8 @@ impl Affine {
     }
 }
 
-/// Axis-aligned page-clipped image rectangle in unrotated PDF user space (`y = 0` at bottom).
-#[derive(Clone, Copy)]
+/// Axis-aligned page-clipped rectangle in unrotated PDF user space (`y = 0` at bottom).
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct UserRect {
     x0: f64,
     y0: f64,
@@ -637,50 +660,282 @@ impl UserRect {
     }
 }
 
-/// Intersection of the bounding boxes of all paths in a PDFium clip path (in unrotated PDF user
-/// space). Returns `None` if the clip path has no paths or any coordinate is non-finite.
-fn clip_path_rect(clip: &PdfClipPath<'_>) -> Option<UserRect> {
-    let mut out: Option<UserRect> = None;
-    for path in clip.iter() {
-        let (mut min_x, mut max_x, mut min_y, mut max_y) =
-            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-        let mut any = false;
-        for seg in path.iter() {
-            let (x, y) = (f64::from(seg.x().value), f64::from(seg.y().value));
-            if !x.is_finite() || !y.is_finite() {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClipState {
+    /// No clip path (proven unclipped).
+    None,
+    /// Proven intersection of closed, axis-aligned, positive-area rectangles in page user space.
+    Rect(UserRect),
+    /// Proven empty intersection of valid rectangles (hides every character).
+    Empty,
+    /// Visibility cannot be proven (non-rectangular path, multiple subpaths, curves, unreadable
+    /// clip, zero-area rectangle, or segment cap exceeded).
+    Uncertain,
+}
+
+impl ClipState {
+    fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Uncertain, _) | (_, Self::Uncertain) => Self::Uncertain,
+            (Self::Empty, _) | (_, Self::Empty) => Self::Empty,
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::Rect(a), Self::Rect(b)) => {
+                let r = UserRect {
+                    x0: a.x0.max(b.x0),
+                    y0: a.y0.max(b.y0),
+                    x1: a.x1.min(b.x1),
+                    y1: a.y1.min(b.y1),
+                };
+                if r.x1 > r.x0 && r.y1 > r.y0 {
+                    Self::Rect(r)
+                } else {
+                    Self::Empty
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TextObjKey {
+    bounds: [u32; 4],
+    matrix: [u32; 6],
+    font_size: u32,
+    render_mode: u8,
+}
+
+fn f32_key(v: f32) -> Option<u32> {
+    v.is_finite()
+        .then(|| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() })
+}
+
+impl TextObjKey {
+    fn from_text(t: &PdfPageTextObject<'_>) -> Option<Self> {
+        let b = t.bounds().ok()?;
+        let m = t.matrix().ok()?;
+        let rm = match t.render_mode() {
+            PdfPageTextRenderMode::Unknown => 0,
+            PdfPageTextRenderMode::FilledUnstroked => 1,
+            PdfPageTextRenderMode::StrokedUnfilled => 2,
+            PdfPageTextRenderMode::FilledThenStroked => 3,
+            PdfPageTextRenderMode::Invisible => 4,
+            PdfPageTextRenderMode::FilledUnstrokedClipping => 5,
+            PdfPageTextRenderMode::StrokedUnfilledClipping => 6,
+            PdfPageTextRenderMode::FilledThenStrokedClipping => 7,
+            PdfPageTextRenderMode::InvisibleClipping => 8,
+        };
+        Some(Self {
+            bounds: [
+                f32_key(b.left().value)?,
+                f32_key(b.bottom().value)?,
+                f32_key(b.right().value)?,
+                f32_key(b.top().value)?,
+            ],
+            matrix: [
+                f32_key(m.a())?,
+                f32_key(m.b())?,
+                f32_key(m.c())?,
+                f32_key(m.d())?,
+                f32_key(m.e())?,
+                f32_key(m.f())?,
+            ],
+            font_size: f32_key(t.scaled_font_size().value)?,
+            render_mode: rm,
+        })
+    }
+}
+
+struct PageClipMap {
+    page_uncertain: bool,
+    text_clips: HashMap<TextObjKey, ClipState>,
+}
+
+/// Returns `Some(rect)` only when `path` is a single closed, axis-aligned rectangle with positive
+/// area (4 or 5 segments: `MoveTo` followed by 3 or 4 `LineTo`s forming 4 distinct alternating
+/// horizontal/vertical edges). Any other shape (multiple subpaths, curves, triangles, rotated or
+/// zero-area rects, non-finite coordinates) returns `None` so callers fail closed.
+fn path_as_axis_aligned_rect(path: &PdfClipPathSegments<'_>, n: usize) -> Option<UserRect> {
+    if !(4..=5).contains(&n) {
+        return None;
+    }
+    let mut pts = [(0.0f64, 0.0f64); 5];
+    for (i, slot) in pts.iter_mut().take(n).enumerate() {
+        let seg = path.get(i as PdfPathSegmentIndex).ok()?;
+        let st = seg.segment_type();
+        if i == 0 {
+            if st != PdfPathSegmentType::MoveTo || seg.is_close() {
                 return None;
             }
-            any = true;
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
+        } else {
+            if st != PdfPathSegmentType::LineTo {
+                return None;
+            }
+            if i + 1 < n && seg.is_close() {
+                return None;
+            }
         }
-        if !any {
-            return Some(UserRect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 0.0,
-                y1: 0.0,
-            });
+        let (px, py) = seg.point();
+        let (x, y) = (f64::from(px.value), f64::from(py.value));
+        if !x.is_finite() || !y.is_finite() {
+            return None;
         }
-        let r = UserRect {
-            x0: min_x,
-            y0: min_y,
-            x1: max_x,
-            y1: max_y,
+        *slot = (x, y);
+    }
+    if n == 5 && ((pts[4].0 - pts[0].0).abs() > RECT_EPS || (pts[4].1 - pts[0].1).abs() > RECT_EPS) {
+        return None;
+    }
+    let v = &pts[..4];
+    let mut prev_horiz: Option<bool> = None;
+    for i in 0..4 {
+        let (x0, y0) = v[i];
+        let (x1, y1) = v[(i + 1) % 4];
+        let dx = (x1 - x0).abs();
+        let dy = (y1 - y0).abs();
+        let horiz = if dy <= RECT_EPS && dx > RECT_EPS {
+            true
+        } else if dx <= RECT_EPS && dy > RECT_EPS {
+            false
+        } else {
+            return None;
         };
-        out = Some(match out {
-            None => r,
-            Some(cur) => UserRect {
-                x0: cur.x0.max(r.x0),
-                y0: cur.y0.max(r.y0),
-                x1: cur.x1.min(r.x1),
-                y1: cur.y1.min(r.y1),
-            },
-        });
+        if prev_horiz == Some(horiz) {
+            return None;
+        }
+        prev_horiz = Some(horiz);
+    }
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(x, y) in v {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    (max_x - min_x > RECT_EPS && max_y - min_y > RECT_EPS).then_some(UserRect {
+        x0: min_x,
+        y0: min_y,
+        x1: max_x,
+        y1: max_y,
+    })
+}
+
+/// Read an object's clip path once, enforcing the single-rectangle-per-path rule and the per-page
+/// segment budget (`MAX_CLIP_SEGMENTS`). PDFium returns a non-null `PdfClipPath` with `len() == 0`
+/// for unclipped objects (and for text-only clips, which `collect_page_clips` catches directly via
+/// render modes 4–7). Any unreadable path, non-rectangular shape, or over-budget clip fails closed
+/// to `ClipState::Uncertain`.
+fn read_object_clip(obj: &PdfPageObject<'_>, seg_count: &mut usize, page_uncertain: &mut bool) -> ClipState {
+    let Some(clip) = obj.get_clip_path() else {
+        return ClipState::None;
+    };
+    let path_count = clip.len();
+    if path_count == 0 {
+        return ClipState::None;
+    }
+    let mut out = ClipState::None;
+    for path_idx in 0..path_count {
+        let Ok(path) = clip.get(path_idx) else {
+            return ClipState::Uncertain;
+        };
+        let n = path.len() as usize;
+        *seg_count = seg_count.saturating_add(n);
+        if *seg_count > MAX_CLIP_SEGMENTS {
+            *page_uncertain = true;
+            return ClipState::Uncertain;
+        }
+        let rect = match path_as_axis_aligned_rect(&path, n) {
+            Some(r) => ClipState::Rect(r),
+            None => return ClipState::Uncertain,
+        };
+        out = out.intersect(rect);
     }
     out
+}
+
+/// Walk `page.objects()` recursively (up to `MAX_FORM_DEPTH`), reading each Form XObject's and
+/// text object's clip path once. Any text object with render mode 4–7 (even whitespace only), any
+/// unreadable form/text object, or exceeding `MAX_CLIP_SEGMENTS` marks the whole page uncertain.
+fn page_clip_map(page: &PdfPage<'_>) -> PageClipMap {
+    let mut map = PageClipMap {
+        page_uncertain: false,
+        text_clips: HashMap::new(),
+    };
+    let mut seg_count = 0usize;
+    for obj in page.objects().iter() {
+        collect_page_clips(&obj, ClipState::None, &mut seg_count, &mut map, 0);
+        if map.page_uncertain {
+            break;
+        }
+    }
+    map
+}
+
+fn collect_page_clips(
+    obj: &PdfPageObject<'_>,
+    ancestor_clip: ClipState,
+    seg_count: &mut usize,
+    map: &mut PageClipMap,
+    depth: usize,
+) {
+    if map.page_uncertain {
+        return;
+    }
+    if let Some(t) = obj.as_text_object() {
+        if matches!(
+            t.render_mode(),
+            PdfPageTextRenderMode::FilledUnstrokedClipping
+                | PdfPageTextRenderMode::StrokedUnfilledClipping
+                | PdfPageTextRenderMode::FilledThenStrokedClipping
+                | PdfPageTextRenderMode::InvisibleClipping
+                | PdfPageTextRenderMode::Unknown
+        ) {
+            map.page_uncertain = true;
+            return;
+        }
+        let own = read_object_clip(obj, seg_count, &mut map.page_uncertain);
+        if map.page_uncertain {
+            return;
+        }
+        let effective = ancestor_clip.intersect(own);
+        let Some(key) = TextObjKey::from_text(t) else {
+            map.page_uncertain = true;
+            return;
+        };
+        map.text_clips
+            .entry(key)
+            .and_modify(|cur| {
+                if *cur != effective {
+                    *cur = ClipState::Uncertain;
+                }
+            })
+            .or_insert(effective);
+        return;
+    }
+    if let Some(form) = obj.as_x_object_form_object() {
+        if depth >= MAX_FORM_DEPTH {
+            if !form.is_empty() {
+                map.page_uncertain = true;
+            }
+            return;
+        }
+        let form_clip = read_object_clip(obj, seg_count, &mut map.page_uncertain);
+        if map.page_uncertain {
+            return;
+        }
+        let child_clip = ancestor_clip.intersect(form_clip);
+        for idx in 0..form.len() {
+            match form.get(idx) {
+                Ok(child) => collect_page_clips(&child, child_clip, seg_count, map, depth + 1),
+                Err(_) => {
+                    map.page_uncertain = true;
+                    return;
+                }
+            }
+            if map.page_uncertain {
+                return;
+            }
+        }
+    }
 }
 
 /// Unrotated visible page box in PDF user space: the CropBox clipped to the MediaBox (or the
@@ -976,8 +1231,11 @@ fn read_pdf_pages_with(
             None
         };
         let clip = page_clip_rect(&page, width, height);
-        let mut words = chars_to_words(page_chars(&page, height)?);
-        let mut uncertain_visibility = false;
+        let clips = page_clip_map(&page);
+        let mut words = chars_to_words(page_chars(&page, height, &clips)?);
+        let clip_uncertain =
+            clips.page_uncertain || words.iter().any(|w| w.hidden.as_deref() == Some(UNCERTAIN_VISIBILITY));
+        let mut uncertain_visibility = clip_uncertain;
         for w in &mut words {
             if w.hidden.is_some() {
                 // Invisible by its render mode (`merge`). Its colour and the raster add nothing.
@@ -1041,7 +1299,7 @@ fn read_pdf_pages_with(
             (0, 0)
         };
         let has_ocr_layer = in_image_words > 0;
-        let ok = ok && !has_ocr_layer;
+        let ok = ok && !has_ocr_layer && !clip_uncertain;
         let mut flags = Map::new();
         flags.insert("usable".into(), stats);
         if uncertain_visibility {
