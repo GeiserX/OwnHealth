@@ -414,10 +414,10 @@ async fn normalize_with_previous(
         checks.push(c.clone());
     }
     let range: Option<RefRange> = resolved.range().cloned();
-    let explicit_unit = received
-        .and_then(|rc| rc.value_ucum.as_deref().map(str::trim).filter(|c| !c.is_empty()))
-        .or(unit_ucum)
-        .or(prev_source_ucum.as_deref());
+    let non_blank = |s: Option<&str>| s.map(str::trim).filter(|c| !c.is_empty());
+    let explicit_unit = non_blank(received.and_then(|rc| rc.value_ucum.as_deref()))
+        .or_else(|| non_blank(unit_ucum))
+        .or_else(|| non_blank(prev_source_ucum.as_deref()));
     let (derived, _res, dchecks) = derive_measurement(
         Some(&mut *conn),
         &DeriveIn {
