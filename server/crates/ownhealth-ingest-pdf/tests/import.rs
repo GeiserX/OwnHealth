@@ -919,8 +919,6 @@ async fn review_a_printed_report_on_a_letterhead_keeps_hidden_text_and_imports()
         page.flags
     );
     assert_eq!(model.flags.get("hidden_text"), Some(&json!([1])));
-    assert!(!page.flags.contains_key("scanner_ocr_layer"));
-    assert!(!model.flags.contains_key("scanner_ocr_layer"));
     assert!(
         page.text_layer_ok,
         "printed report on letterhead must keep its text layer"
@@ -1010,6 +1008,209 @@ async fn review_a_four_band_stamped_scan_still_waits() -> R {
         vec![("ocr".to_string(), json!([1]), "queued".to_string())],
         "ocr=true: expected queued ocr.document job"
     );
+    Ok(())
+}
+
+/// A full-page scan with its invisible OCR layer plus a visible identified 1-row table stamp must
+/// never file silently as `ocr_state = 'not_needed'`: it must route to `pending_document` (OCR off)
+/// or `ocr_queued` (OCR on) so the scanned values are read.
+#[tokio::test]
+async fn a2_identified_table_stamp_files_scan_silently() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let stamped = generate::scan_with_identified_table_stamp(&slip("es-01-basic").0);
+    for ocr in [false, true] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let doc = e.store_pdf(&mut c, &stamped, "a2.pdf").await?;
+        let s = import_pdf_opts(
+            &mut c,
+            &e.blobs,
+            doc,
+            false,
+            ImportOptions {
+                threshold: DEFAULT_THRESHOLD,
+                ocr,
+            },
+        )
+        .await?;
+        let its = items(&mut c, doc, None).await?;
+        let ocr_state: String = sqlx::query_scalar("select ocr_state from document where id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_ne!(
+            ocr_state,
+            "not_needed",
+            "rule 4 (ocr={ocr}): scan with table stamp filed with ocr_state=not_needed: {}",
+            s.to_value()
+        );
+        assert!(
+            s.reasons.contains_key("ocr_queued") || its.iter().any(|i| i["kind"] == json!("pending_document")),
+            "rule 4 (ocr={ocr}): scan filed with only the stamp: {} items={its:?}",
+            s.to_value()
+        );
+    }
+    Ok(())
+}
+
+/// A small slip scanned at real size (~40% of A4) with its scaled invisible OCR layer and a 3-line
+/// visible portal footer must route to pending review (OCR off) or OCR (OCR on), never drop silently.
+#[tokio::test]
+async fn a_small_ticket_scan_with_footer_import() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let ticket = generate::small_ticket_scan_with_footer(&slip("es-01-basic").0);
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &ticket, "a-ticket.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(
+        s.accepted == 0 && obs(&mut c, doc).await?.is_empty(),
+        "{}",
+        s.to_value()
+    );
+    let its = items(&mut c, doc, None).await?;
+    assert!(
+        its.iter().any(|i| i["kind"] == json!("pending_document")),
+        "rule 4 (ocr=false): 40%-page scan with OCR layer + footer filed silently: items={its:?}"
+    );
+    let ocr_state: String = sqlx::query_scalar("select ocr_state from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(ocr_state, "off");
+
+    let again = e
+        .store_pdf(
+            &mut c,
+            &[ticket.as_slice(), b"\n%second copy"].concat(),
+            "a-ticket-on.pdf",
+        )
+        .await?;
+    let s_on = import_pdf_opts(
+        &mut c,
+        &e.blobs,
+        again,
+        false,
+        ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: true,
+        },
+    )
+    .await?;
+    assert!(
+        s_on.reasons.contains_key("ocr_queued"),
+        "rule 4 (ocr=true): expected ocr_queued, got {}",
+        s_on.to_value()
+    );
+    Ok(())
+}
+
+/// 128 horizontal image stripes covering 90% of the page (placed between 64x64 cell centers) with
+/// an invisible OCR layer and a visible footer must still route to review / OCR.
+#[tokio::test]
+async fn review_a_stripe_scan_between_grid_centers_still_waits() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let pdf = generate::stripe_scan_between_grid_centers();
+    let model = ownhealth_ingest_pdf::textlayer::read_pdf(&pdf).expect("a readable PDF");
+    assert!(
+        !model.pages[0].text_layer_ok,
+        "stripe scan must not pass as a text layer: {:?}",
+        model.pages[0].flags
+    );
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &pdf, "stripe-scan.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(s.accepted == 0 && obs(&mut c, doc).await?.is_empty());
+    let its = items(&mut c, doc, None).await?;
+    assert_eq!(its.len(), 1, "stripe scan filed silently: {}", s.to_value());
+
+    let again = e
+        .store_pdf(
+            &mut c,
+            &[pdf.as_slice(), b"\n%second copy"].concat(),
+            "stripe-scan-on.pdf",
+        )
+        .await?;
+    let s_on = import_pdf_opts(
+        &mut c,
+        &e.blobs,
+        again,
+        false,
+        ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: true,
+        },
+    )
+    .await?;
+    assert!(s_on.reasons.contains_key("ocr_queued"), "{}", s_on.to_value());
+    Ok(())
+}
+
+/// Invisible characters outside every image rectangle must always add `hidden_text` at page and
+/// document level, regardless of the visible/invisible character ratio.
+#[test]
+fn review_out_of_image_invisible_text_always_sets_hidden_text() {
+    let pdf = generate::scan_with_out_of_image_invisible_text(&slip("es-01-basic").0);
+    let model = ownhealth_ingest_pdf::textlayer::read_pdf(&pdf).expect("a readable PDF");
+    let page = &model.pages[0];
+    assert!(
+        page.flags.contains_key("hidden_text"),
+        "out-of-image invisible text must always set hidden_text on page flags: {:?}",
+        page.flags
+    );
+    assert_eq!(model.flags.get("hidden_text"), Some(&json!([1])));
+}
+
+/// A letterhead report with interleaved invisible `450` tokens and 30 planted invisible rows must
+/// never import `450` as an observation or review value, and must keep `hidden_text`.
+#[tokio::test]
+async fn d_letterhead_interleaved_plant_never_imports() -> R {
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
+    fake_normalizer();
+    let pdf = generate::letterhead_interleaved_plant(&slip("es-01-basic").0);
+    for ocr in [false, true] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let doc = e.store_pdf(&mut c, &pdf, "d-letterhead.pdf").await?;
+        import_pdf_opts(
+            &mut c,
+            &e.blobs,
+            doc,
+            false,
+            ImportOptions {
+                threshold: DEFAULT_THRESHOLD,
+                ocr,
+            },
+        )
+        .await?;
+        let rows = obs(&mut c, doc).await?;
+        assert!(
+            !rows.iter().any(|r| r["value_num"] == json!("450")),
+            "rule 1 broken (ocr={ocr}): {rows:?}"
+        );
+        let its = items(&mut c, doc, None).await?;
+        let leaked: Vec<_> = its
+            .iter()
+            .filter(|i| i["payload"].to_string().contains("\"450"))
+            .collect();
+        assert!(leaked.is_empty(), "planted 450 offered for review: {leaked:?}");
+        let doc_flags: Value = sqlx::query_scalar("select flags from document where id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+        assert!(
+            doc_flags.get("hidden_text").is_some(),
+            "rule 2 (ocr={ocr}): expected hidden_text on doc flags: {doc_flags}"
+        );
+    }
     Ok(())
 }
 

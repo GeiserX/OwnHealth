@@ -566,10 +566,6 @@ fn chars_to_words(chars: Vec<PChar>) -> Vec<PWord> {
     words
 }
 
-/// Grid resolution for computing the union of page-clipped image areas (64x64 = 4096 cells).
-const SCAN_GRID: usize = 64;
-/// Half of the grid cells (50% of the visible page area) must be covered for a page to count as a scan.
-const SCAN_MIN_CELLS: u32 = (SCAN_GRID * SCAN_GRID / 2) as u32;
 const MAX_FORM_DEPTH: usize = 8;
 
 /// 2D affine transform `(a, b, c, d, e, f)` in PDF's row-vector convention `[x y 1] * M`.
@@ -607,34 +603,42 @@ impl Affine {
     }
 }
 
-/// Whether the union of images on the page covers at least half of the visible page area,
-/// clipping transformed bounds to `[0, width] x [0, height]` so off-page and zero-area images
-/// contribute nothing. Walks nested Form XObjects up to `MAX_FORM_DEPTH` (8) levels; forms nested
-/// deeper than 8 levels are not followed.
-fn has_scan_image(page: &PdfPage<'_>, width: f64, height: f64) -> bool {
+/// Axis-aligned page-clipped image rectangle in top-left page coordinates (`y = 0` at top).
+#[derive(Clone, Copy)]
+struct ImageRect {
+    x0: f64,
+    top: f64,
+    x1: f64,
+    bottom: f64,
+}
+
+impl ImageRect {
+    fn contains(self, x: f64, y: f64) -> bool {
+        self.x0 <= x && x <= self.x1 && self.top <= y && y <= self.bottom
+    }
+}
+
+/// Collect exact page-clipped image rectangles on the page, converting transformed bounds to
+/// top-left page coordinates and skipping off-page, zero-area, or non-finite rectangles.
+/// Walks nested Form XObjects up to `MAX_FORM_DEPTH` (8) levels; forms nested deeper than 8
+/// levels are not followed.
+fn page_image_rects(page: &PdfPage<'_>, width: f64, height: f64) -> Vec<ImageRect> {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-        return false;
+        return Vec::new();
     }
-    let mut grid = [0u64; SCAN_GRID];
+    let mut rects = Vec::new();
     for obj in page.objects().iter() {
-        mark_scan_images(&obj, Affine::IDENTITY, width, height, &mut grid, 0);
-        if covered_cells(&grid) >= SCAN_MIN_CELLS {
-            return true;
-        }
+        collect_image_rects(&obj, Affine::IDENTITY, width, height, &mut rects, 0);
     }
-    false
+    rects
 }
 
-fn covered_cells(grid: &[u64; SCAN_GRID]) -> u32 {
-    grid.iter().map(|row| row.count_ones()).sum()
-}
-
-fn mark_scan_images(
+fn collect_image_rects(
     obj: &PdfPageObject<'_>,
     ctm: Affine,
     width: f64,
     height: f64,
-    grid: &mut [u64; SCAN_GRID],
+    out: &mut Vec<ImageRect>,
     depth: usize,
 ) {
     if let Some(img) = obj.as_image_object() {
@@ -665,24 +669,13 @@ fn mark_scan_images(
         let ix1 = max_x.clamp(0.0, width);
         let iy0 = min_y.clamp(0.0, height);
         let iy1 = max_y.clamp(0.0, height);
-        if ix1 <= ix0 || iy1 <= iy0 {
-            return;
-        }
-        let n = SCAN_GRID as f64;
-        let x0 = ((ix0 / width) * n - 0.5).ceil().max(0.0) as isize;
-        let x1 = ((ix1 / width) * n - 0.5).floor().min(n - 1.0) as isize;
-        let y0 = ((iy0 / height) * n - 0.5).ceil().max(0.0) as isize;
-        let y1 = ((iy1 / height) * n - 0.5).floor().min(n - 1.0) as isize;
-        if x0 <= x1 && y0 <= y1 {
-            let bits = (x1 - x0 + 1) as u32;
-            let mask = if bits >= 64 {
-                u64::MAX
-            } else {
-                ((1u64 << bits) - 1) << (x0 as u32)
-            };
-            for row in &mut grid[(y0 as usize)..=(y1 as usize)] {
-                *row |= mask;
-            }
+        if ix1 > ix0 && iy1 > iy0 {
+            out.push(ImageRect {
+                x0: ix0,
+                top: height - iy1,
+                x1: ix1,
+                bottom: height - iy0,
+            });
         }
         return;
     }
@@ -695,10 +688,7 @@ fn mark_scan_images(
         let child_ctm = Affine::from_pdf(m).then(ctm);
         for idx in 0..form.len() {
             if let Ok(child) = form.get(idx) {
-                mark_scan_images(&child, child_ctm, width, height, grid, depth + 1);
-                if covered_cells(grid) >= SCAN_MIN_CELLS {
-                    return;
-                }
+                collect_image_rects(&child, child_ctm, width, height, out, depth + 1);
             }
         }
     }
@@ -943,20 +933,32 @@ fn read_pdf_pages_with(
         }
         let table_words: Vec<PWord> = words.iter().filter(|w| w.is_table_word()).cloned().collect();
         let (ok, stats) = usable(&table_words);
-        // A scan with another tool's OCR layer: images cover at least half of the page, the page
-        // has invisible-mode text, and the visible text alone does not already form a lab table
-        // (so a printed report drawn over a full-page letterhead stays a text layer).
-        let invisible_chars: usize = words
-            .iter()
-            .filter(|w| w.hidden.as_deref() == Some(INVISIBLE))
-            .map(|w| w.text.chars().count())
-            .sum();
-        let visible_chars: usize = table_words.iter().map(|w| w.text.chars().count()).sum();
-        let has_invisible = invisible_chars > 0;
-        let scan_layer = has_invisible
-            && has_scan_image(&page, width, height)
-            && !(ok && visible_extracts_table(&table_words, i + 1, width, height));
-        let ok = ok && !scan_layer;
+        // Classify invisible-mode text by where it sits: invisible words whose center lies inside
+        // an exact page-clipped image rectangle belong to a scanner OCR layer; invisible words
+        // outside every image rectangle are planted hidden text.
+        let has_invisible = words.iter().any(|w| w.hidden.as_deref() == Some(INVISIBLE));
+        let (invisible_in_image, invisible_outside_image) = if has_invisible {
+            let rects = page_image_rects(&page, width, height);
+            let (mut inside, mut outside) = (0usize, 0usize);
+            for w in words.iter().filter(|w| w.hidden.as_deref() == Some(INVISIBLE)) {
+                let n = w.text.chars().count();
+                if rects.iter().any(|r| r.contains(w.xc(), w.yc())) {
+                    inside += n;
+                } else {
+                    outside += n;
+                }
+            }
+            (inside, outside)
+        } else {
+            (0, 0)
+        };
+        let has_ocr_layer = invisible_in_image > 0 && invisible_in_image > invisible_outside_image;
+        // Keep `text_layer_ok` only when the visible words alone already form a lab table (e.g. a
+        // printed report over a full-page letterhead). Even then, `scanner_ocr_layer` still routes
+        // the page to OCR or pending review in `extract.rs` so a table-shaped stamp cannot hide a
+        // scanned page.
+        let visible_has_table = has_ocr_layer && ok && visible_extracts_table(&table_words, i + 1, width, height);
+        let ok = ok && (!has_ocr_layer || visible_has_table);
         let mut flags = Map::new();
         flags.insert("usable".into(), stats);
         if uncertain_visibility {
@@ -965,16 +967,18 @@ fn read_pdf_pages_with(
             flags.insert(UNCERTAIN_VISIBILITY.into(), Value::Bool(true));
         }
         let hidden: Vec<&PWord> = words.iter().filter(|w| w.hidden.is_some()).collect();
-        if scan_layer && hidden.iter().all(|w| w.hidden.as_deref() == Some(INVISIBLE)) {
-            flags.insert("scanner_ocr_layer".into(), json!({"words": hidden.len()}));
-            // When visible text is at least as long as the invisible text (e.g. a non-table
-            // report on a letterhead), keep `hidden_text` alongside `scanner_ocr_layer` so the
-            // user still sees a warning.
-            if visible_chars >= invisible_chars {
-                let kinds: BTreeSet<&str> = hidden.iter().filter_map(|w| w.hidden.as_deref()).collect();
-                flags.insert("hidden_text".into(), json!({"words": hidden.len(), "kinds": kinds}));
-            }
-        } else if !hidden.is_empty() {
+        let has_other_hidden = hidden.iter().any(|w| w.hidden.as_deref() != Some(INVISIBLE));
+        if has_ocr_layer {
+            let invisible_words = hidden.iter().filter(|w| w.hidden.as_deref() == Some(INVISIBLE)).count();
+            flags.insert("scanner_ocr_layer".into(), json!({"words": invisible_words}));
+        }
+        // Always emit `hidden_text` when any invisible word lies outside every image rectangle
+        // (regardless of visible/invisible ratio), when any non-invisible hidden word is present,
+        // when the page keeps its text layer (e.g. a printed report on a letterhead), or when
+        // hidden words appear without an OCR layer.
+        if !hidden.is_empty()
+            && (!has_ocr_layer || invisible_outside_image > 0 || has_other_hidden || visible_has_table)
+        {
             let kinds: BTreeSet<&str> = hidden.iter().filter_map(|w| w.hidden.as_deref()).collect();
             flags.insert("hidden_text".into(), json!({"words": hidden.len(), "kinds": kinds}));
         }

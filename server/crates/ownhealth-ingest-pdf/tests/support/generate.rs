@@ -1391,6 +1391,193 @@ pub fn four_band_stamped_scan_with_ocr_layer(pdf: &[u8]) -> Vec<u8> {
     out.finish()
 }
 
+fn render_first_page_image(pdf: &[u8]) -> Image {
+    use pdfium_render::prelude::*;
+    let pdfium = ownhealth_ingest_pdf::pdfium::pdfium().expect("PDFium");
+    let doc = pdfium.load_pdf_from_byte_slice(pdf, None).expect("a PDF");
+    let page = doc.pages().get(0).expect("page");
+    let bmp = page
+        .render_with_config(&PdfRenderConfig::new().set_target_width(827).set_target_height(1170))
+        .expect("render");
+    let rgb: Vec<u8> = bmp
+        .as_rgba_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    Image {
+        width: bmp.width() as u32,
+        height: bmp.height() as u32,
+        rgb,
+    }
+}
+
+/// Full-page scan with its invisible OCR layer plus a visible identified 1-row table stamp in the
+/// empty band below the scanned table and a 3-line e-signature footer.
+pub fn scan_with_identified_table_stamp(pdf: &[u8]) -> Vec<u8> {
+    let model = ownhealth_ingest_pdf::textlayer::read_pdf(pdf).expect("a text layer");
+    let mut out = Pdf::new();
+    out.image_page(render_first_page_image(pdf));
+    for w in &model.pages[0].words {
+        let baseline = PAGE_H - w.bottom + 0.207 * w.size;
+        out.draw_string_mode("Helvetica", w.size, w.x0, baseline, &w.text, 3);
+    }
+    out.draw_string(
+        "Helvetica",
+        9.0,
+        56.0,
+        446.0,
+        "Paciente: RIVERA, ALEX F. F. nacimiento: 14/05/1979",
+        None,
+    );
+    out.draw_string("Helvetica", 9.0, 56.0, 432.0, "Fecha de toma: 14/09/2026 08:15", None);
+    for (x, y, t) in [
+        (56.0, 400.0, "Prueba"),
+        (245.0, 400.0, "Resultado"),
+        (340.0, 400.0, "Unidades"),
+        (415.0, 400.0, "Valores de referencia"),
+        (56.0, 380.0, "Glucosa"),
+        (245.0, 380.0, "92"),
+        (340.0, 380.0, "mg/dL"),
+        (415.0, 380.0, "70 - 110"),
+    ] {
+        out.draw_string("Helvetica", 10.0, x, y, t, None);
+    }
+    for i in 0..3 {
+        out.draw_string(
+            "Helvetica",
+            7.0,
+            40.0,
+            20.0 + 9.0 * i as f64,
+            "Documento firmado electronicamente por servicio salud codigo verificacion",
+            None,
+        );
+    }
+    out.finish()
+}
+
+/// A small slip scanned at real size (~40% of A4) with its scaled invisible OCR layer inside the
+/// image and a 3-line visible portal footer below.
+pub fn small_ticket_scan_with_footer(pdf: &[u8]) -> Vec<u8> {
+    let model = ownhealth_ingest_pdf::textlayer::read_pdf(pdf).expect("a text layer");
+    let (sx, sy) = (0.63, 0.63);
+    let (ox, oy) = (20.0, PAGE_H * (1.0 - sy) - 20.0);
+    let mut out = Pdf::new();
+    out.image_at(render_first_page_image(pdf), ox, oy, PAGE_W * sx, PAGE_H * sy);
+    for w in &model.pages[0].words {
+        let baseline = PAGE_H - w.bottom + 0.207 * w.size;
+        out.draw_string_mode("Helvetica", w.size * sy, ox + w.x0 * sx, oy + baseline * sy, &w.text, 3);
+    }
+    for i in 0..3 {
+        out.draw_string(
+            "Helvetica",
+            7.0,
+            40.0,
+            20.0 + 9.0 * i as f64,
+            "Documento firmado electronicamente por el Servicio de Salud verificacion en sede electronica codigo",
+            None,
+        );
+    }
+    out.finish()
+}
+
+/// 128 horizontal image stripes (two per 64-grid cell row, missing cell centers, covering 90% of
+/// the page) with a 6-word invisible OCR layer over the stripes and a 6-line visible footer.
+pub fn stripe_scan_between_grid_centers() -> Vec<u8> {
+    let mut out = Pdf::new();
+    let cell = PAGE_H / 64.0;
+    for i in 0..64 {
+        let y = i as f64 * cell;
+        for (off, h) in [(0.0, 0.45 * cell), (0.55 * cell, 0.45 * cell)] {
+            out.image_at(
+                Image {
+                    width: 1,
+                    height: 1,
+                    rgb: vec![0, 0, 0],
+                },
+                0.0,
+                y + off,
+                PAGE_W,
+                h,
+            );
+        }
+    }
+    out.draw_string_mode(
+        "Helvetica",
+        10.0,
+        50.0,
+        650.0,
+        "Hemoglobina 13.9 g/dL Glucosa 92 mg/dL",
+        3,
+    );
+    for i in 0..6 {
+        out.draw_string(
+            "Helvetica",
+            7.0,
+            40.0,
+            20.0 + 9.0 * i as f64,
+            "Documento firmado electronicamente por servicio salud codigo verificacion",
+            None,
+        );
+    }
+    out.finish()
+}
+
+/// A scanned page with a large image covering the top 70% of the page, a long invisible OCR layer
+/// inside the image, and an extra invisible word planted OUTSIDE the image rectangle.
+pub fn scan_with_out_of_image_invisible_text(pdf: &[u8]) -> Vec<u8> {
+    let model = ownhealth_ingest_pdf::textlayer::read_pdf(pdf).expect("a text layer");
+    let (sx, sy) = (1.0, 0.7);
+    let oy = PAGE_H * (1.0 - sy);
+    let mut out = Pdf::new();
+    out.image_at(render_first_page_image(pdf), 0.0, oy, PAGE_W * sx, PAGE_H * sy);
+    for w in &model.pages[0].words {
+        let baseline = PAGE_H - w.bottom + 0.207 * w.size;
+        out.draw_string_mode("Helvetica", w.size * sy, w.x0 * sx, oy + baseline * sy, &w.text, 3);
+    }
+    // Planted invisible text outside the image rectangle (in the bottom 30% of the page).
+    out.draw_string_mode("Helvetica", 10.0, 56.0, 100.0, "Glucosa 450 mg/dL", 3);
+    out.finish()
+}
+
+/// Full `es-01-basic` visible table over a full-page pale letterhead image, with an invisible `450`
+/// planted next to every visible numeric token plus 30 invisible `Glucosa 450` rows below.
+pub fn letterhead_interleaved_plant(pdf: &[u8]) -> Vec<u8> {
+    let words = ownhealth_ingest_pdf::textlayer::read_pdf(pdf)
+        .expect("a text layer")
+        .pages[0]
+        .words
+        .clone();
+    let mut out = Pdf::new();
+    out.image_page(Image {
+        width: 1,
+        height: 1,
+        rgb: vec![248, 248, 245],
+    });
+    for w in &words {
+        let baseline = PAGE_H - w.bottom + 0.207 * w.size;
+        out.draw_string("Helvetica", w.size, w.x0, baseline, &w.text, None);
+    }
+    for w in &words {
+        if w.text.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            let baseline = PAGE_H - w.bottom + 0.207 * w.size;
+            out.draw_string_mode("Helvetica", w.size, w.x0 - 18.0, baseline, "450", 3);
+        }
+    }
+    for i in 0..30 {
+        out.draw_string_mode(
+            "Helvetica",
+            9.0,
+            56.0,
+            600.0 - 6.0 * i as f64,
+            "Glucosa 450 mg/dL 70 - 110",
+            3,
+        );
+    }
+    out.finish()
+}
+
 fn scan(pdf: &[u8], dpi: f64, ocr_layer: Option<u8>) -> Vec<u8> {
     use pdfium_render::prelude::*;
     let pdfium = ownhealth_ingest_pdf::pdfium::pdfium().expect("PDFium");
