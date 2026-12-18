@@ -1,8 +1,9 @@
 //! Source-scan guard: every non-test query that looks up a `document` row by `blob_sha256` must
 //! go through the cycle-family helpers in `ownhealth_core::documents` (`find_by_blob`,
-//! `find_ids_by_blob_any_profile`) or explicitly filter on `(doc_type is not distinct from 'cycle')`
-//! in its `WHERE` clause (joined with `AND`, never `OR`) so cycle CSV originals and ordinary
-//! documents never collide on `(profile_id, blob_sha256)`.
+//! `find_ids_by_blob_any_profile`) or explicitly include `(doc_type is not distinct from 'cycle')`
+//! as a standalone top-level `AND` conjunct in its `WHERE` clause (never inside an `OR` or grouped
+//! with other predicates) so cycle CSV originals and ordinary documents never collide on
+//! `(profile_id, blob_sha256)`.
 //!
 //! Known limits: this scanner inspects individual Rust string literals and therefore cannot see
 //! SQL assembled across multiple literals or built dynamically via `format!`. In particular,
@@ -130,6 +131,10 @@ fn production_source(src: &str) -> String {
                 } else {
                     i += 1;
                 }
+            } else if let Some(r_pos) = raw_string_r_pos(bytes, i)
+                && let Some(end) = skip_raw_string(bytes, r_pos)
+            {
+                i = end;
             } else if bytes[i] == b'"' {
                 i += 1;
                 while i < len {
@@ -164,6 +169,40 @@ fn production_source(src: &str) -> String {
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn raw_string_r_pos(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes[i] == b'r' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+        Some(i)
+    } else if matches!(bytes[i], b'b' | b'c')
+        && i + 1 < bytes.len()
+        && bytes[i + 1] == b'r'
+        && (i == 0 || !is_ident_byte(bytes[i - 1]))
+    {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+fn skip_raw_string(bytes: &[u8], r_pos: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut j = r_pos + 1;
+    while j < len && bytes[j] == b'#' {
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'"' {
+        return None;
+    }
+    let hashes = j - (r_pos + 1);
+    let mut i = j + 1;
+    while i < len {
+        if bytes[i] == b'"' && i + 1 + hashes <= len && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#') {
+            return Some(i + 1 + hashes);
+        }
+        i += 1;
+    }
+    Some(len)
 }
 
 /// Extract Rust string literals (normal `"..."` and raw `r"..."` / `r#"..."#`, including `b`/`c`
@@ -255,18 +294,7 @@ fn string_literals(src: &str) -> Vec<(usize, String)> {
             continue;
         }
         // Raw string literals: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`, `cr#"..."#`.
-        let raw_r_pos = if bytes[i] == b'r' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
-            Some(i)
-        } else if matches!(bytes[i], b'b' | b'c')
-            && i + 1 < len
-            && bytes[i + 1] == b'r'
-            && (i == 0 || !is_ident_byte(bytes[i - 1]))
-        {
-            Some(i + 1)
-        } else {
-            None
-        };
-        if let Some(r_pos) = raw_r_pos {
+        if let Some(r_pos) = raw_string_r_pos(bytes, i) {
             let mut j = r_pos + 1;
             while j < len && bytes[j] == b'#' {
                 j += 1;
@@ -277,7 +305,10 @@ fn string_literals(src: &str) -> Vec<(usize, String)> {
                 i = j + 1;
                 let mut buf = String::new();
                 while i < len {
-                    if bytes[i] == b'"' && i + hashes < len && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#') {
+                    if bytes[i] == b'"'
+                        && i + 1 + hashes <= len
+                        && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                    {
                         i += 1 + hashes;
                         break;
                     }
@@ -523,16 +554,52 @@ fn strip_outer_parens(mut s: &str) -> &str {
     }
 }
 
-/// Split `expr` at top-level (paren depth 0) `or` keywords.
-fn split_top_level_or(expr: &str) -> Vec<&str> {
-    let s = strip_outer_parens(expr);
-    let bytes = s.as_bytes();
-    let mut parts = Vec::new();
+/// Advance past a SQL single-quoted string literal (`'...'`, with `''` escapes).
+fn skip_sql_string(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn keyword_at(bytes: &[u8], i: usize, kw: &[u8]) -> bool {
+    let end = i + kw.len();
+    end <= bytes.len()
+        && &bytes[i..end] == kw
+        && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        && (end == bytes.len() || !is_ident_byte(bytes[end]))
+}
+
+/// Trim trailing SQL clauses (`ORDER BY`, `GROUP BY`, `LIMIT`, `FOR UPDATE`, `RETURNING`, etc.)
+/// after the `WHERE` predicate at paren depth 0 outside SQL string literals.
+fn strip_trailing_clauses(where_clause: &str) -> &str {
+    const TRAILING: &[&[u8]] = &[
+        b"order",
+        b"group",
+        b"having",
+        b"limit",
+        b"offset",
+        b"for",
+        b"union",
+        b"intersect",
+        b"except",
+        b"returning",
+    ];
+    let bytes = where_clause.as_bytes();
     let mut depth = 0usize;
-    let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
+            b'\'' => i = skip_sql_string(bytes, i),
             b'(' => {
                 depth += 1;
                 i += 1;
@@ -541,64 +608,74 @@ fn split_top_level_or(expr: &str) -> Vec<&str> {
                 depth = depth.saturating_sub(1);
                 i += 1;
             }
-            b'o' if depth == 0
-                && i + 2 <= bytes.len()
-                && bytes[i + 1] == b'r'
-                && (i == 0 || !is_ident_byte(bytes[i - 1]))
-                && (i + 2 == bytes.len() || !is_ident_byte(bytes[i + 2])) =>
-            {
-                parts.push(s[start..i].trim());
-                i += 2;
+            b';' if depth == 0 => return where_clause[..i].trim(),
+            _ if depth == 0 && TRAILING.iter().any(|kw| keyword_at(bytes, i, kw)) => {
+                return where_clause[..i].trim();
+            }
+            _ => i += 1,
+        }
+    }
+    where_clause.trim()
+}
+
+/// Split a `WHERE` predicate into its top-level `AND` conjuncts (paren depth 0, outside SQL string
+/// literals). Returns `None` if any top-level `OR` is present, treating the lookup as unguarded.
+fn top_level_and_conjuncts(expr: &str) -> Option<Vec<&str>> {
+    let bytes = expr.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => i = skip_sql_string(bytes, i),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if depth == 0 && keyword_at(bytes, i, b"or") => return None,
+            _ if depth == 0 && keyword_at(bytes, i, b"and") => {
+                parts.push(expr[start..i].trim());
+                i += 3;
                 start = i;
             }
             _ => i += 1,
         }
     }
-    parts.push(s[start..].trim());
-    parts
+    parts.push(expr[start..].trim());
+    Some(parts)
 }
 
-fn branch_guards_alias(branch: &str, lookup_alias: Option<&str>, doc_aliases: &HashSet<String>) -> bool {
-    static FAMILY_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:(\b[a-z_][a-z0-9_]*)\.)?doc_type\s+is\s+not\s+distinct\s+from\s+'cycle'")
-            .expect("valid family regex")
-    });
-
-    let parts = split_top_level_or(branch);
-    if parts.len() > 1 {
-        let any_part_has_blob = parts
-            .iter()
-            .any(|p| !document_blob_lookup_aliases(p, doc_aliases).is_empty());
-        return parts.iter().all(|p| {
-            let part_has_blob = !document_blob_lookup_aliases(p, doc_aliases).is_empty();
-            if any_part_has_blob && !part_has_blob {
-                true
-            } else {
-                branch_guards_alias(p, lookup_alias, doc_aliases)
-            }
-        });
-    }
-    FAMILY_RE.captures_iter(parts[0]).any(|cap| {
-        let doc_alias = cap.get(1).map(|m| m.as_str());
-        match (lookup_alias, doc_alias) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        }
-    })
-}
-
-fn has_where_family_predicate_for_alias(
-    block: &str,
-    lookup_alias: Option<&str>,
-    doc_aliases: &HashSet<String>,
-) -> bool {
+fn has_where_family_predicate_for_alias(block: &str, lookup_alias: Option<&str>) -> bool {
     static WHERE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bwhere\b").expect("valid where regex"));
+    static FAMILY_CONJUNCT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^\(?\s*(?:([a-z_][a-z0-9_]*)\.)?doc_type\s+is\s+not\s+distinct\s+from\s+'cycle'\s*\)?(?:\s*=\s*(?:true|false|\$\d+))?$",
+        )
+        .expect("valid family conjunct regex")
+    });
 
     let Some(where_match) = WHERE_RE.find(block) else {
         return false;
     };
-    let where_clause = block[where_match.end()..].trim();
-    branch_guards_alias(where_clause, lookup_alias, doc_aliases)
+    let where_predicate = strip_trailing_clauses(&block[where_match.end()..]);
+    let Some(conjuncts) = top_level_and_conjuncts(where_predicate) else {
+        return false;
+    };
+    conjuncts.into_iter().any(|conjunct| {
+        let bare = strip_outer_parens(conjunct);
+        FAMILY_CONJUNCT_RE.captures(bare).is_some_and(|cap| {
+            let doc_alias = cap.get(1).map(|m| m.as_str());
+            match (lookup_alias, doc_alias) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+        })
+    })
 }
 
 fn is_unguarded_document_blob_lookup(sql: &str) -> bool {
@@ -623,11 +700,11 @@ fn is_unguarded_document_blob_lookup(sql: &str) -> bool {
         let lookup_slice = WHERE_OR_ON_RE.find(&block).map(|m| &block[m.start()..]).unwrap_or("");
         let lookup_aliases = document_blob_lookup_aliases(lookup_slice, &doc_aliases);
 
-        if in_conflict && !has_where_family_predicate_for_alias(&block, None, &doc_aliases) {
+        if in_conflict && !has_where_family_predicate_for_alias(&block, None) {
             return true;
         }
         for alias in lookup_aliases {
-            if !has_where_family_predicate_for_alias(&block, alias.as_deref(), &doc_aliases) {
+            if !has_where_family_predicate_for_alias(&block, alias.as_deref()) {
                 return true;
             }
         }
@@ -764,6 +841,18 @@ fn guard_flags_every_unguarded_lookup_form_and_preserves_code_after_cfg_test_hel
             "SELECT id FROM document WHERE blob_sha256 = $1 OR (profile_id = $2 AND (doc_type IS NOT DISTINCT FROM 'cycle') = false)",
         ),
         (
+            "nested OR inside AND conjunct",
+            "SELECT id FROM document WHERE blob_sha256 = $1 AND (profile_id = $2 OR (doc_type IS NOT DISTINCT FROM 'cycle') = false)",
+        ),
+        (
+            "top-level OR even when family predicate is ANDed in one branch",
+            "select id from document where (blob_sha256 = $1 and (doc_type is not distinct from 'cycle') = false) or profile_id = $2",
+        ),
+        (
+            "family predicate parenthesised together with another term",
+            "select id from document where blob_sha256 = $1 and (profile_id = $2 and (doc_type is not distinct from 'cycle') = false)",
+        ),
+        (
             "CTE alias over document",
             "with docs as (select id, blob_sha256 from document) select d.id from docs d where d.blob_sha256 = $1",
         ),
@@ -797,16 +886,20 @@ fn guard_flags_every_unguarded_lookup_form_and_preserves_code_after_cfg_test_hel
             "select id from document where profile_id = $1 and blob_sha256 = $2 and (doc_type is not distinct from 'cycle') = false",
         ),
         (
+            "guarded with trailing ORDER BY",
+            "select d.id from document d where d.blob_sha256 = $1 and (d.doc_type is not distinct from 'cycle') = false order by d.id",
+        ),
+        (
+            "find_by_blob helper query",
+            "select id, status from document where coalesce(profile_id, household_id) = coalesce($1, $2) and blob_sha256 = $3 and (doc_type is not distinct from 'cycle') = $4",
+        ),
+        (
             "guarded JOIN ON with WHERE family predicate",
             "select d.id from unnest($1::bytea[]) k(sha) join document d on d.blob_sha256 = k.sha where (d.doc_type is not distinct from 'cycle') = false",
         ),
         (
             "non-document table alias in JOIN",
             "select i.id from source_item i join document d on d.id = i.document_id where i.blob_sha256 = $1",
-        ),
-        (
-            "family predicate ANDed with digest inside the same OR branch",
-            "select id from document where (blob_sha256 = $1 and (doc_type is not distinct from 'cycle') = false) or profile_id = $2",
         ),
     ];
     for (label, sql) in good_forms {
@@ -832,8 +925,9 @@ fn quotes<'a>(s: &'a str) -> bool {
     );
 
     // `production_source` must blank ONLY `#[cfg(test)] mod tests { ... }`, preserving line numbers
-    // and continuing to scan production items placed AFTER the test module.
-    let sample = r#"
+    // and continuing to scan production items placed AFTER the test module even when `mod tests`
+    // contains raw strings with quotes and unbalanced braces.
+    let sample = r####"
 fn before() {}
 
 #[cfg(test)]
@@ -845,6 +939,7 @@ fn production_after_helper() {
 
 #[cfg(test)]
 mod tests {
+    const S: &str = r#"{"x":"{"}"#;
     fn ignored() {
         let _q = "select id from document where blob_sha256 = $1";
     }
@@ -853,7 +948,7 @@ mod tests {
 fn production_after_mod_tests() {
     let _q = "select id from document where blob_sha256 = $2";
 }
-"#;
+"####;
     let prod = production_source(sample);
     assert!(
         prod.contains("production_after_helper"),
@@ -871,7 +966,7 @@ fn production_after_mod_tests() {
     assert!(
         post_test_lits
             .iter()
-            .any(|(line, s)| *line == 19 && s.contains("blob_sha256 = $2") && is_unguarded_document_blob_lookup(s)),
+            .any(|(line, s)| *line == 20 && s.contains("blob_sha256 = $2") && is_unguarded_document_blob_lookup(s)),
         "production lookup after mod tests must keep its exact line number and be flagged: {post_test_lits:?}"
     );
 }

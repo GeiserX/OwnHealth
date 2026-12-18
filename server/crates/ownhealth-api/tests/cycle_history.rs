@@ -2066,6 +2066,20 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
             Some(TRACKER.as_bytes()),
             "{categories:?}: ordinary wearables document stays in ZIP export"
         );
+        let cycle_entries = members
+            .get("ownhealth/cycle_entry.ndjson")
+            .map(|body| String::from_utf8_lossy(body).into_owned())
+            .unwrap_or_default();
+        if opens {
+            assert!(
+                cycle_entries.contains(&old_id.to_string()),
+                "{categories:?}: authorized ZIP export must include predecessor {old_id} in ownhealth/cycle_entry.ndjson"
+            );
+            assert!(
+                cycle_entries.contains(&successor),
+                "{categories:?}: authorized ZIP export must include correction {successor} in ownhealth/cycle_entry.ndjson"
+            );
+        }
         let zip: String = members
             .into_iter()
             .map(|(name, body)| format!("{name}\n{}\n", String::from_utf8_lossy(&body)))
