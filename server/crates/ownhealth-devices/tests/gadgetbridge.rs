@@ -330,7 +330,7 @@ async fn removing_an_older_cumulative_export_keeps_what_the_newer_one_holds() ->
     .await?;
     assert_eq!(docs.len(), 2);
     let mut c = env.db.pool.acquire().await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, docs[0], "tidy up").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut c, docs[0], "tidy up").await?;
     let left = env
         .count("select count(*) from wearable_sample where profile_id = $1", sam)
         .await?;
@@ -367,7 +367,7 @@ async fn removing_the_newest_export_gives_the_older_one_its_samples_back() -> R 
         .bind(docs[1])
         .execute(&mut *c)
         .await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, docs[1], "wrong export").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut c, docs[1], "wrong export").await?;
     drop(c);
     jobs::drain(&env.ctx, "core", 5, None).await?;
     let left = env
@@ -410,7 +410,7 @@ async fn an_export_deleted_before_its_queued_import_again_stays_deleted() -> R {
             .bind(d)
             .execute(&mut *c)
             .await?;
-        ownhealth_ingest_structured::retract::retract_document_facts(&mut c, d, "tidy up").await?;
+        ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut c, d, "tidy up").await?;
     }
     drop(c);
     jobs::drain(&env.ctx, "core", 5, None).await?;

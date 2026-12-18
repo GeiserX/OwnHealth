@@ -661,7 +661,7 @@ async fn a_scan_moved_to_another_profile_is_read_again_for_it() -> anyhow::Resul
 
     let sam = e.fam.profile("sam");
     // the move re-seals the files under Sam's key
-    ownhealth_ingest_pdf::assign_document(&mut c, &e.blobs, doc, sam, e.fam.user("alex"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut c, &e.blobs, doc, sam, e.fam.user("alex"), None).await?;
     // the forced import.pdf the move queued, with the `ocr` profile on
     let s = import_pdf_opts(
         &mut c,
@@ -721,7 +721,7 @@ async fn a_photo_moved_to_another_profile_is_read_again_for_it() -> anyhow::Resu
 
     let to = e.fam.profile(if person == "sam" { "alex" } else { "sam" });
     // the move re-seals the files under the new profile's key
-    ownhealth_ingest_pdf::assign_document(&mut c, &e.blobs, doc, to, e.fam.user("alex"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut c, &e.blobs, doc, to, e.fam.user("alex"), None).await?;
     let s = import_pdf_opts(
         &mut c,
         &e.blobs,
@@ -836,7 +836,7 @@ async fn a_scan_moved_while_ocr_reads_it_keeps_its_word_layers_for_the_new_profi
             handle
                 .block_on(async {
                     let mut tx = pool.begin().await?;
-                    ownhealth_ingest_pdf::assign_document(&mut tx, &app, doc, sam, user, None).await?;
+                    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &app, doc, sam, user, None).await?;
                     tx.commit().await?;
                     anyhow::Ok(())
                 })
@@ -939,7 +939,7 @@ async fn moved_and_dropped_while_ocr_reads(from: Option<&str>) -> anyhow::Result
             handle
                 .block_on(async {
                     let mut tx = pool.begin().await?;
-                    ownhealth_ingest_pdf::assign_document(&mut tx, &app, doc, sam, user, None).await?;
+                    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &app, doc, sam, user, None).await?;
                     tx.commit().await?;
                     let kinds = [DROP_MOVED_JOB.to_string()];
                     let job = ownhealth_core::jobs::run_one(&jobs, "core", Some(&kinds))

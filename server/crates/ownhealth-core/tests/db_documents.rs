@@ -672,7 +672,7 @@ async fn released_legacy_mail_holds_the_upload_for_its_documents_profile() -> R 
     a_legacy_mail_upload_keeps_only_its_released_profile_copy(true).await
 }
 
-/// Lock a document for a move as `assign_document` does, and return the locks and the owner it had: the
+/// Lock a document for a move as `assign_document_as_system` does, and return the locks and the owner it had: the
 /// owner a move passes to `rekey_document`, `None` for a document that was never filed.
 async fn lock_for_move(
     tx: &mut sqlx::PgConnection,
@@ -790,7 +790,7 @@ async fn a_moved_document_keeps_its_legacy_inbox_file(link: LegacyLink) -> R {
     .execute(&mut *c)
     .await?;
 
-    // the move, as assign_document runs it
+    // the move, as assign_document_as_system runs it
     let mut tx = c.begin().await?;
     let (locked, from) = lock_for_move(&mut tx, document, sam).await?;
     sqlx::query("update document set profile_id = $1 where id = $2")

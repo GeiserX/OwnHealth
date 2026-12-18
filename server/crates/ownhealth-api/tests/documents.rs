@@ -833,7 +833,8 @@ async fn a_move_reads_the_owner_under_the_document_lock() -> R {
     let before = sealed_of(&a, alex)?;
     // the first move holds the document row while the second request arrives
     let mut first = a.rt.pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(&mut first, &a.rt.blobs, doc, lucia, a.fam.user("alex"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut first, &a.rt.blobs, doc, lucia, a.fam.user("alex"), None)
+        .await?;
     let path = format!("/documents/{doc}/assign");
     let (second, committed) = tokio::join!(post(&a, "alex", &path, json!({"profile": "alex"})), async {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -866,7 +867,7 @@ async fn owner_of(a: &App, doc: Uuid) -> anyhow::Result<Option<Uuid>> {
 async fn on_lucia(a: &App) -> anyhow::Result<Uuid> {
     let doc = imported(a).await?;
     let mut tx = a.rt.pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(
+    ownhealth_ingest_pdf::assign_document_as_system(
         &mut tx,
         &a.rt.blobs,
         doc,
@@ -891,7 +892,8 @@ async fn a_second_move_is_checked_against_the_owner_the_first_move_left() -> R {
     let (alex, sam) = (a.fam.profile("alex"), a.fam.profile("sam"));
     // Alex's move holds the document row while Sam's request arrives
     let mut first = a.rt.pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(&mut first, &a.rt.blobs, doc, alex, a.fam.user("alex"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut first, &a.rt.blobs, doc, alex, a.fam.user("alex"), None)
+        .await?;
     let path = format!("/documents/{doc}/assign");
     let (second, committed) = tokio::join!(post(&a, "sam", &path, json!({"profile": "sam"})), async {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -936,7 +938,8 @@ async fn an_accept_racing_a_move_is_checked_against_the_owner_the_move_left() ->
     drop(c);
     // Alex's move holds the document row while Sam's request arrives
     let mut first = a.rt.pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(&mut first, &a.rt.blobs, doc, alex, a.fam.user("alex"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut first, &a.rt.blobs, doc, alex, a.fam.user("alex"), None)
+        .await?;
     let path = format!("/review/{item}/accept");
     let (second, committed) = tokio::join!(post(&a, "sam", &path, json!({})), async {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -1004,7 +1007,7 @@ async fn a_document_with_no_profile_is_sealed_under_its_own_key_and_re_keyed_on_
     assert_eq!(count(live).await?, 1);
     let alex = a.fam.profile("alex");
     let mut tx = a.rt.pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(&mut tx, &a.rt.blobs, doc, alex, a.fam.user("alex"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &a.rt.blobs, doc, alex, a.fam.user("alex"), None).await?;
     tx.commit().await?;
     assert_eq!(count(live).await?, 0, "the item key outlived the assignment");
     let queued: Vec<Value> =
@@ -1133,7 +1136,8 @@ async fn a_move_back_keeps_the_copies_the_first_move_queued_for_removal() -> R {
     assert_eq!(r.status, StatusCode::OK, "{}", r.json());
     // the move back finds Alex's copies still there, and has not committed when the removal runs
     let mut back = a.rt.pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(&mut back, &a.rt.blobs, doc, alex, a.fam.user("alex"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut back, &a.rt.blobs, doc, alex, a.fam.user("alex"), None)
+        .await?;
     let (dropped, committed) = tokio::join!(drop_moved(&a), async {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         back.commit().await
@@ -1177,7 +1181,7 @@ async fn a_move_back_to_no_profile_before_the_item_folder_goes_loses_no_file() -
     assert_eq!(a.rt.blobs.put_bytes(BlobOwner::Pending(doc), &pdf)?, sha);
     let alex = a.fam.profile("alex");
     let mut tx = a.rt.pool.begin().await?;
-    ownhealth_ingest_pdf::assign_document(&mut tx, &a.rt.blobs, doc, alex, a.fam.user("alex"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &a.rt.blobs, doc, alex, a.fam.user("alex"), None).await?;
     tx.commit().await?;
     // back to no profile, as a move would run it, while the item folder's removal waits
     let mut tx = a.rt.pool.begin().await?;

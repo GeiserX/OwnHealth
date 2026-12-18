@@ -416,4 +416,4 @@ Restore with the OwnHealth version that made the backup (`app_version` in the ma
 
 ## Upgrades
 
-The steps for every upgrade, and what each release needs on top of them, are in [UPGRADING.md](../UPGRADING.md).
+The steps for every upgrade, and what each release needs on top of them, are in [UPGRADING.md](../UPGRADING.md). While `admin` applies newer migrations, an older `app` answers `503` `schema_newer` on `/readyz`, and rolling back to an older image refuses to start against the newer schema.

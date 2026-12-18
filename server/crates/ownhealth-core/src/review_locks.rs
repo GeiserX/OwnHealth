@@ -24,13 +24,14 @@ use crate::{Error, Result};
 pub const MAX_REASSIGN_RETRIES: usize = MAX_LOCK_ATTEMPTS;
 pub const SOURCE_CHANGED: &str = "the review item's source changed repeatedly during the decision";
 
-/// The documents profile `$1` holds for the files of digests `$2` (lower-case hex), as an upload and an
-/// export import read them: the predicates match `document_profile_blob` (owner, digest), so the read
-/// is one index lookup per file, never a pass over every document of the profile. Public for the plan
-/// test in `ownhealth/tests/review_lock_order.rs`.
+/// The ordinary-family documents profile `$1` holds for the files of digests `$2` (lower-case hex),
+/// as an upload and an export import read them: the predicates match `document_profile_blob`
+/// (owner, digest, cycle family), so the read is one index lookup per file, never a pass over every
+/// document of the profile. Public for the plan test in `ownhealth/tests/review_lock_order.rs`.
 #[doc(hidden)]
 pub const DOCUMENTS_FOR_FILES: &str = "select id from document where coalesce(profile_id, household_id) = $1 \
     and profile_id = $1 and blob_sha256 = any(array(select decode(sha, 'hex') from unnest($2::text[]) sha)) \
+    and (doc_type is not distinct from 'cycle') = false \
     order by id";
 
 /// Profile deletion must fence off every decision before following its foreign keys.
@@ -107,6 +108,9 @@ struct ExportDocument {
     mime: String,
     shc: bool,
     genomics: bool,
+    /// A cycle CSV original, or a file whose sources back cycle records: its change takes the profile's
+    /// period lock (`cycle_history::lock_profile_periods`) before the document row.
+    cycle: bool,
     sha: String,
 }
 
@@ -120,6 +124,10 @@ async fn export_documents(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Vec<E
         "select id, profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
          when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end as export_kind,
          mime, flags ? 'shc' as shc, coalesce(doc_type = 'genomics', false) as genomics,
+         coalesce(doc_type = 'cycle', false) or exists (select 1 from src s where s.document_id = document.id \
+           and (exists (select 1 from cycle_entry e where e.src_id = s.id) \
+             or exists (select 1 from cycle_interval i where i.src_id = s.id) \
+             or exists (select 1 from cycle_source_link l where l.src_id = s.id))) as cycle,
          encode(blob_sha256, 'hex') as sha from document where id = any($1) order by id",
     )
     .bind(ids)
@@ -152,6 +160,9 @@ impl ExportDocument {
             set.profile(owner, owner_mode(self.needs_profile_write()));
             if let Some(kind) = &self.export_kind {
                 set.export(owner, kind);
+            }
+            if self.cycle {
+                set.export(owner, crate::cycle_history::PERIOD_LOCK_KIND);
             }
         }
         set.document(id, RowMode::Update);
@@ -190,6 +201,12 @@ impl DocumentState {
     /// move or a retraction dismisses. An item filed after the locks waits for the document row.
     pub fn dismissals(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.set.review_items()
+    }
+
+    /// Whether the plan took `profile`'s cycle period lock (`cycle_history::lock_profile_periods`) with
+    /// the document: it did when a document of the tree held cycle data as the locks were taken.
+    pub fn holds_cycle_periods(&self, profile: Uuid) -> bool {
+        self.set.has_export(profile, crate::cycle_history::PERIOD_LOCK_KIND)
     }
 
     /// Whether these are the locks of a change of `document` with `destination`: the document is the
@@ -1698,12 +1715,15 @@ impl LockPlan for UploadDuplicate<'_> {
         _: Option<&'a Held>,
     ) -> Gathered<'a, (Option<Uuid>, LockSet)> {
         Box::pin(async move {
-            let existing: Option<Uuid> =
-                sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = $2")
-                    .bind(self.profile)
-                    .bind(self.digest)
-                    .fetch_optional(conn)
-                    .await?;
+            let existing: Option<Uuid> = crate::documents::find_by_blob(
+                conn,
+                None,
+                Some(self.profile),
+                self.digest,
+                crate::documents::DocumentFamily::Ordinary,
+            )
+            .await?
+            .map(|d| d.id);
             let mut set = LockSet::new();
             set.blob(self.profile, self.sha, BlobMode::Exclusive);
             if let Some(id) = existing {

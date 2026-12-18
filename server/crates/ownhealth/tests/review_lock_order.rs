@@ -615,7 +615,7 @@ async fn review_lock_order_document_move_and_approval_of_the_same_bytes() -> Res
         .await?;
     let moving = async {
         let mut tx = f.db.pool.begin().await?;
-        let moved = ownhealth_ingest_pdf::assign_document(
+        let moved = ownhealth_ingest_pdf::assign_document_as_system(
             &mut tx,
             &f.jobs.blobs,
             document,
@@ -812,7 +812,7 @@ async fn review_lock_order_document_move_waits_for_an_upload_of_the_same_bytes()
     let _ = ownhealth_core::review_locks::lock_upload_profiles(&mut uploading, f.profile(), &[&sha]).await?;
     let moving = async {
         let mut tx = f.db.pool.begin().await?;
-        let moved = ownhealth_ingest_pdf::assign_document(
+        let moved = ownhealth_ingest_pdf::assign_document_as_system(
             &mut tx,
             &f.jobs.blobs,
             document,
@@ -1090,6 +1090,14 @@ async fn review_lock_order_file_plans_find_their_documents_by_the_digest_index()
     assert!(
         conditions.iter().any(|condition| condition.contains("blob_sha256")),
         "document_profile_blob is not sought by digest: {conditions:?} in {plan:#}"
+    );
+    let indexdef: String = sqlx::query_scalar("select pg_get_indexdef('document_profile_blob'::regclass)")
+        .fetch_one(&f.db.pool)
+        .await?;
+    assert_eq!(
+        indexdef,
+        "CREATE UNIQUE INDEX document_profile_blob ON public.document USING btree (COALESCE(profile_id, household_id), blob_sha256, ((NOT (doc_type IS DISTINCT FROM 'cycle'::text))))",
+        "document_profile_blob must match the exact cycle-family index definition"
     );
     Ok(())
 }
@@ -1379,7 +1387,7 @@ async fn review_lock_order_document_move_takes_the_page_image_lock_before_the_ro
     let _ = ownhealth_core::review_locks::lock_upload_profiles(&mut uploading, f.profile(), &[&png]).await?;
     let moving = async {
         let mut tx = f.db.pool.begin().await?;
-        ownhealth_ingest_pdf::assign_document(
+        ownhealth_ingest_pdf::assign_document_as_system(
             &mut tx,
             &f.jobs.blobs,
             document,
@@ -1539,7 +1547,7 @@ async fn review_lock_order_a_change_reads_its_children_one_level_per_scan() -> R
 /// A path that already holds a document and then asks for a profile, which ranks before it, would wait
 /// in a cycle with a path that holds the profile and waits for the document. A debug build refuses that
 /// second set at once. Here a child becomes active on another profile after a move locked its export,
-/// and the move's plan runs a second time, as `assign_document` did after the routes had locked it.
+/// and the move's plan runs a second time, as `assign_document_as_system` did after the routes had locked it.
 #[tokio::test]
 #[cfg_attr(not(debug_assertions), ignore = "the lock order check runs in debug builds")]
 async fn review_lock_order_a_second_plan_after_a_document_lock_refuses_a_lower_lock() -> Result<()> {
@@ -1629,6 +1637,7 @@ async fn review_lock_order_a_locked_move_takes_no_lock_for_a_child_that_came_lat
             f.profile(),
             f.family.user("sam"),
             None,
+            true,
         ),
     )
     .await

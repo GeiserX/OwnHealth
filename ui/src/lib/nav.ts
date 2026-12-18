@@ -56,6 +56,13 @@ export const NAV: NavItem[] = [
 		mockup: 'care-plans',
 		icon: '<path d="M6 3h9l3 3v15H6z"/><path d="M9 9h6M9 13h6M9 17h3"/><path d="m14 17 4-4"/>'
 	},
+	// Cycle history: logged days and stored periods, private (read:records + read:sensitive); not a mockup screen.
+	{
+		path: '/cycle',
+		key: 'cy_nav',
+		mockup: 'timeline',
+		icon: '<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16"/>'
+	},
 	// 0.4.0: screenings, vaccines and lab gaps (not one of the ten mockup screens; mockup #due)
 	{
 		path: '/due',
