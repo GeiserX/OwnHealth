@@ -465,7 +465,8 @@ enum Held {
 ///   in on a later pull once that one is gone. An Observation is keyed row by row, so each component
 ///   of a panel follows that rule on its own. A medicine named only by `medicationReference` is
 ///   keyed with the Medication it points at, so a pull that first brings that Medication imports it
-///   once.
+///   once. A mapped pregnancy uses a separate projection receipt so a pre-upgrade receipt
+///   for the raw EpisodeOfCare does not suppress it.
 /// - Resources of a type with no table become one `fhir_unmapped_summary` item per type, with their
 ///   count, the bundle as its document and a sample of their refs, in place of one item each. Their
 ///   ledger rows are written after that item. A mapped type that does not project (an Observation
@@ -1309,7 +1310,7 @@ impl Run<'_> {
         // A pull asks the source's ledger first: a resource it sent before, in this version, in a
         // pull that still holds it, is not imported again, whatever a person did with it since. One
         // this run already grouped (twice in the bundle) waits for its summary's ledger row.
-        let key = self.ledger_key(e);
+        let key = self.ledger_key(e, m.as_ref());
         let m = match m {
             Some(Mapped::Observations(rows)) => return self.pull_rows(conn, e, rows, &key, source_id, &sha).await,
             other => other,
@@ -1318,12 +1319,7 @@ impl Run<'_> {
             .pull
             .as_ref()
             .is_some_and(|p| p.unmapped.get(rtype).is_some_and(|g| g.keys.contains(&key)));
-        let pulled_before = ownhealth_core::dedup::pulled_before(&mut *conn, source_id, &key, self.profile.id).await?;
-        let pregnancy_projection =
-            matches!(m.as_ref(), Some(Mapped::Log { spec, .. }) if spec.kind == "pregnancy_episode");
-        let already_projected =
-            pregnancy_projection && self.pregnancy_projection_recorded(&mut *conn, source_id, &key).await?;
-        if grouped || pulled_before && (!pregnancy_projection || already_projected) {
+        if grouped || ownhealth_core::dedup::pulled_before(&mut *conn, source_id, &key, self.profile.id).await? {
             self.tally.duplicate += 1;
             self.skipped("duplicate");
             return Ok(());
@@ -1345,32 +1341,6 @@ impl Run<'_> {
             Held::Elsewhere => self.tally.duplicate += 1,
         }
         Ok(())
-    }
-
-    /// A receipt written by an older connector importer can point at an active bundle without
-    /// having projected an EpisodeOfCare. Such a receipt must not hide the pregnancy projection
-    /// added later. A receipt written by this importer has either a pregnancy row or its review
-    /// item on the same document, including a dismissed decision that should remain a duplicate.
-    async fn pregnancy_projection_recorded(&self, conn: &mut PgConnection, source_id: Uuid, key: &str) -> Result<bool> {
-        Ok(sqlx::query_scalar(
-            "select exists (\
-                 select 1 from source_item i\
-                 join src s on s.document_id = i.document_id\
-                 join pregnancy_episode p on p.src_id = s.id and p.profile_id = i.profile_id\
-                 where i.source_id = $1 and i.external_id = $2 and i.profile_id = $3\
-             ) or exists (\
-                 select 1 from source_item i\
-                 join review_item r on r.document_id = i.document_id and r.profile_id = i.profile_id\
-                 where i.source_id = $1 and i.external_id = $2 and i.profile_id = $3\
-                   and r.payload->>'projection' = 'health_log'\
-                   and r.payload->>'record_kind' = 'pregnancy_episode'\
-             )",
-        )
-        .bind(source_id)
-        .bind(key)
-        .bind(self.profile.id)
-        .fetch_one(conn)
-        .await?)
     }
 
     /// A pull's Observation, row by row: each row (the value, or a panel's component) has its own
@@ -1421,9 +1391,15 @@ impl Run<'_> {
     /// `medicationReference` maps from the Medication it points at, so its key carries that
     /// Medication's [`content_sha`], or `+unresolved` when the bundle does not hold it: a later pull
     /// that brings the Medication imports the request once, and an unchanged one stays a duplicate.
-    fn ledger_key(&self, e: &Entry) -> String {
+    fn ledger_key(&self, e: &Entry, mapped: Option<&Mapped>) -> String {
         let r = &e.resource;
         let key = pull_key(r);
+        // Older importers kept EpisodeOfCare under the raw key without projecting it. Give
+        // each mapped episode version its own receipt, written only after insertion or review
+        // routing. A sibling in the same bundle cannot satisfy it, and a dismissal still sticks.
+        if matches!(mapped, Some(Mapped::Log { spec, .. }) if spec.kind == "pregnancy_episode") {
+            return format!("{key}#projection");
+        }
         if !by_reference(r) {
             return key;
         }
