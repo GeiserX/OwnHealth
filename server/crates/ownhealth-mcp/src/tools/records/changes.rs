@@ -720,6 +720,19 @@ async fn observation_input(
     // propose_change normalizes supplied codes before queuing. An inherited code belongs to
     // the imported row and must not turn an unrelated correction into a code change.
     let loinc = text("loinc");
+    // A method the old unit's note implied goes with the note, and so does the inherited code the
+    // note chose (`13457-7` for `LDL mg/dL (calc)`): both are read again from the corrected fields.
+    // A received code and its method stay, and so does a code outside the tables.
+    let received = match old {
+        Some(row) => ownhealth_normalize::row_received(&mut *conn, row).await?,
+        None => false,
+    };
+    let method = old.and_then(|row| {
+        ownhealth_normalize::units::source_method(row.method.as_deref(), row.printed_unit.as_deref(), received)
+    });
+    let note_chose_code = old.is_some_and(|row| row.method.is_some()) && method.is_none() && !edited("loinc");
+    let loinc =
+        loinc.filter(|code| !(note_chose_code && ownhealth_normalize::tables::loinc_codes().contains_key(code.trim())));
     // the code lookups read it trimmed: an import may have stored the code with padding
     let loinc_code = loinc.map(str::trim);
     if let Some(key) = ["range", "flag", "note"].into_iter().find(|key| {
@@ -829,7 +842,7 @@ async fn observation_input(
         specimen: old.and_then(|row| row.specimen.as_deref()),
         provider: provider.as_deref(),
         loinc: loinc_code,
-        method: old.and_then(|row| row.method.as_deref()),
+        method,
         document_id: old.and_then(|row| row.document_id),
     };
     let corrected_value = parsed.filter(|_| value_changed || requested_code.is_some_and(ordinal_code));

@@ -47,13 +47,13 @@ pub use store::{
     AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
     ValueSource, add_alias, age_at, carried_ucum_for, derive_canonical_fields, explicit_ucum, has_fhir_bounds, judge,
     known_sex, normalize_correction, normalize_correction_edited, normalize_pdf_row, normalize_received_row,
-    normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text, range_language, read_basis, rederive,
-    register, register_sent_ranges, report_provider, resolve_stored_range, resource_language, stored_basis,
-    stored_value_ucum, value_ucum,
+    normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text, range_language, read_basis, received,
+    rederive, register, register_sent_ranges, report_provider, resolve_stored_range, resource_language, row_received,
+    stored_basis, stored_value_ucum, value_ucum,
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.4";
+pub const NORMALIZER_VERSION: &str = "0.1.5";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -567,6 +567,8 @@ async fn resolve_read(
         unit_ucum: ucum.as_deref(),
         specimen: q.specimen,
         method: q.method,
+        // A note in the unit column (`mg/dL (calc)`) names the method only when nothing else does.
+        unit_method: non_empty(q.unit).and_then(units::method_note),
         household_id: q.household_id,
         profile_id: q.profile_id,
         text_result: q.text_result,

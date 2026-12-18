@@ -770,3 +770,57 @@ async fn structured_correction_surfaces_failed_range_check_without_rejecting() -
     assert_eq!(saved.ref_applies, Some(serde_json::json!({"sex": "male"})));
     Ok(())
 }
+
+/// A FHIR file's code names the method, not the `(calc)` note beside it: a value-only hand
+/// correction keeps 13457-7 and calculated even when a household alias names direct LDL.
+#[tokio::test]
+async fn a_value_correction_keeps_the_method_a_received_code_names() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let original = seeded_row(
+        &mut tx,
+        &fam,
+        serde_json::json!({
+            "printed_name": "LDL", "printed_value": "100", "value_num": "100", "printed_unit": "mg/dL (calc)",
+            "unit_ucum": "mg/dL", "loinc": "13457-7", "method": "calculated", "alias_group": "ldl_c"
+        }),
+    )
+    .await?;
+    let alias = ownhealth_normalize::AliasIn {
+        household_id: fam.household_id,
+        alias: "LDL",
+        alias_group: "ldl_c",
+        loinc: Some("18262-6"),
+        ..Default::default()
+    };
+    ownhealth_normalize::add_alias(&mut tx, &alias).await?;
+    let committed = add_manual_observation(
+        &mut tx,
+        &ManualObservation {
+            profile_id: fam.profile("alex"),
+            user_id: fam.user("alex"),
+            name: "LDL",
+            value: "101",
+            unit: Some("mg/dL (calc)"),
+            effective_at: march_first()?,
+            note: None,
+            category: None,
+            loinc: None,
+            value_code: None,
+            corrects: Some(original),
+            reason: Some("Synthetic correction"),
+        },
+    )
+    .await?;
+    let (loinc, method): (Option<String>, Option<String>) =
+        sqlx::query_as("select loinc, method from observation where id = $1")
+            .bind(committed.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(
+        (loinc.as_deref(), method.as_deref()),
+        (Some("13457-7"), Some("calculated"))
+    );
+    Ok(())
+}

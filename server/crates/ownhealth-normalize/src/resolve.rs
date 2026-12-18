@@ -478,6 +478,9 @@ pub struct Query<'a> {
     pub unit_ucum: Option<&'a str>,
     pub specimen: Option<&'a str>,
     pub method: Option<&'a str>,
+    /// The method a note in the unit column names (`mg/dL (calc)`): the last choice, after the
+    /// source's method, the alias's own method and a method word in the name.
+    pub unit_method: Option<&'a str>,
     pub household_id: Option<Uuid>,
     /// Adds the aliases saved for this profile only.
     pub profile_id: Option<Uuid>,
@@ -509,7 +512,7 @@ pub async fn resolve(
         for a in &rows {
             let group = twin(&a.alias_group, spec, dims, q.text_result);
             let valid = group_methods(&group);
-            let m = [q.method, Some(a.method.as_str()), named_method]
+            let m = [q.method, Some(a.method.as_str()), named_method, q.unit_method]
                 .into_iter()
                 .flatten()
                 .find(|x| !x.is_empty() && valid.contains(x));

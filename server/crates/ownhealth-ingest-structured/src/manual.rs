@@ -386,6 +386,10 @@ pub async fn prepare_manual_observation(
         Some(normalize::UnitInput::Display(text)) => (Some(text), None),
         None => (None, None),
     };
+    let received = match input.previous {
+        Some(row) => normalize::row_received(&mut *conn, row).await?,
+        None => false,
+    };
     let (derived, _res, derive_checks) = normalize::derive(
         Some(&mut *conn),
         &normalize::DeriveIn {
@@ -400,7 +404,10 @@ pub async fn prepare_manual_observation(
             printed_flag: None,
             lang: &lang,
             specimen: input.previous.and_then(|row| row.specimen.as_deref()),
-            method: input.previous.and_then(|row| row.method.as_deref()),
+            // a method the old unit's note implied goes with the note; a received code's method stays
+            method: input.previous.and_then(|row| {
+                normalize::units::source_method(row.method.as_deref(), row.printed_unit.as_deref(), received)
+            }),
             provider: provider.as_deref(),
             loinc: input.loinc.filter(|l| !l.is_empty()),
             household_id,

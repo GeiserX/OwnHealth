@@ -176,6 +176,24 @@ pub async fn has_fhir_bounds(conn: &mut PgConnection, obs_id: Uuid) -> Result<bo
     .await?)
 }
 
+/// Whether a stored row's code came from its source: a structured import, or a FHIR file a person
+/// accepted. Replay and corrections keep such a code, and the method it names, as received.
+pub fn received(accepted_by: &str, src_kind: Option<&str>) -> bool {
+    accepted_by == "import" || src_kind == Some("fhir_import")
+}
+
+/// [`received`] for a stored row, reading the kind of its source.
+pub async fn row_received(conn: &mut PgConnection, row: &Observation) -> Result<bool> {
+    if received(&row.accepted_by, None) {
+        return Ok(true);
+    }
+    let kind: Option<String> = sqlx::query_scalar("select kind from src where id = $1")
+        .bind(&row.src_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(received(&row.accepted_by, kind.as_deref()))
+}
+
 /// Normalize edited measurement fields using the stored parse for any unchanged value or range.
 /// A validated value or ordinal-code edit can supply a fresh parse.
 pub async fn normalize_correction(
@@ -1718,12 +1736,18 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
     let keep_code = x
         .loinc
         .filter(|l| x.received || !tables::loinc_codes().contains_key(*l));
-    let method = x.method.filter(|m| matches!(*m, "direct" | "calculated"));
     let (printed_unit, unit_ucum) = match x.unit {
         Some(UnitInput::Ucum(code)) => (None, Some(code)),
         Some(UnitInput::Display(text)) => (Some(text), None),
         None => (None, None),
     };
+    // A method the unit note implied (`mg/dL (calc)`) is not the source's: passed back as one it
+    // would beat an alias saved since. The note is read again, last, as on import.
+    let method = crate::units::source_method(
+        x.method.filter(|m| matches!(*m, "direct" | "calculated")),
+        printed_unit.or(unit_ucum),
+        x.received,
+    );
     let (mut derived, _res, _) = derive(
         Some(&mut *conn),
         &DeriveIn {
@@ -2697,7 +2721,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         // rederive stores the row's own timing again, so it judges on that timing's date
         let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
         let resolved = resolve_stored_range(&RangeInput::stored(r, &basis, source.as_deref()), &ctx)?;
-        let received = r.accepted_by == "import" || fhir_import;
+        let received = received(&r.accepted_by, row.src_kind.as_deref());
         let derived = if basis.keep_identity {
             // Reviewer-chosen analyte identity (e.g. archive approval or proposal accept): keep
             // `loinc` and `alias_group` intact and recompute canonical value + interpretation.
