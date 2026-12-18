@@ -1,6 +1,6 @@
--- Keep the document-sensitivity function aligned with every registered health-log kind.
--- Migration 1799 is already applied on existing installations, so this update lives in a new
--- migration and preserves its checksum.
+-- Extend `oh_document_is_sensitive` (1394, 1799) to also read `cycle_entry` (1320),
+-- `cycle_interval` (1520), and `cycle_source_link` (1520) rows backed by the document, preserving
+-- the cycle-sensitivity rule alongside the shared family views and health-log rule.
 create or replace function oh_document_is_sensitive(doc uuid) returns boolean language sql stable as $$
   select
     exists (select 1 from observation o left join src s on s.id = o.src_id
@@ -25,6 +25,8 @@ create or replace function oh_document_is_sensitive(doc uuid) returns boolean la
     or exists (select 1 from procedure f join src s on s.id = f.src_id where s.document_id = doc and cardinality(f.sensitivity) > 0)
     or exists (select 1 from encounter f join src s on s.id = f.src_id where s.document_id = doc and cardinality(f.sensitivity) > 0)
     or exists (select 1 from note f join src s on s.id = f.src_id where s.document_id = doc and cardinality(f.sensitivity) > 0)
+    or exists (select 1 from cycle_entry f join src s on s.id = f.src_id where s.document_id = doc and cardinality(f.sensitivity) > 0)
+    or exists (select 1 from cycle_interval f join src s on s.id = f.src_id where s.document_id = doc and cardinality(f.sensitivity) > 0)
+    or exists (select 1 from cycle_source_link l join src s on s.id = l.src_id where s.document_id = doc)
     or exists (select 1 from dose_event f join src s on s.id = f.src_id where s.document_id = doc and oh_dose_event_is_sensitive(f))
-    or exists (select 1 from pregnancy_episode f join src s on s.id = f.src_id where s.document_id = doc and cardinality(f.sensitivity) > 0)
 $$;

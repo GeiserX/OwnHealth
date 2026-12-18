@@ -145,7 +145,7 @@ async fn a_later_export_restores_overlapping_readings_after_retraction() -> R {
     let old_doc: Uuid = old["document_id"].as_str().expect("old document").parse()?;
     let new_doc: Uuid = new["document_id"].as_str().expect("new document").parse()?;
     let mut tx = env.db.pool.begin().await?;
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, old_doc, "test").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut tx, old_doc, "test").await?;
     sqlx::query("update document set status = 'retracted' where id = $1")
         .bind(old_doc)
         .execute(&mut *tx)

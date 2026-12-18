@@ -59,7 +59,12 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/calendar-feeds",
     "/profiles/{p}/cgm/summary",
     "/profiles/{p}/cycle",
+    "/profiles/{p}/cycle/export",
+    "/profiles/{p}/cycle/history",
+    "/profiles/{p}/cycle/intervals",
+    "/profiles/{p}/cycle/intervals/{interval_id}",
     "/profiles/{p}/cycle/{entry_id}",
+    "/profiles/{p}/cycle/{entry_id}/versions",
     "/profiles/{p}/dashboard",
     "/profiles/{p}/directives",
     "/profiles/{p}/directives/{directive_id}",
@@ -308,6 +313,15 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
         .await?;
     assert_eq!(cycle.status, 201, "{:?}", cycle.json);
     let entry_id = cycle.json["id"].as_str().expect("cycle entry id").to_string();
+    let period = b
+        .alex
+        .post(
+            "/api/profiles/alex/cycle/intervals",
+            &json!({"start_on": "2026-10-01", "end_on": "2026-10-05"}),
+        )
+        .await?;
+    assert_eq!(period.status, 201, "{:?}", period.json);
+    let interval_id = period.json["id"].as_str().expect("period id").to_string();
 
     // Read an existing series so the emergency grant changes the response on both wearable routes.
     let mut upload = json!({"filename": "steps.csv", "csv": concat!(
@@ -383,6 +397,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{note_id}", &note_id)
             .replace("{directive_id}", &directive_id)
             .replace("{entry_id}", &entry_id)
+            .replace("{interval_id}", &interval_id)
             .replace(
                 "{log_id}",
                 if route.starts_with("/profiles/{p}/pregnancy-episodes/") {
@@ -400,6 +415,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             "/genome/carrier-couple" => "?a=alex&b=sam",
             "/profiles/{p}/cgm/summary" => "?end=2026-11-23",
             "/profiles/{p}/cycle" => "?as_of=2026-11-23",
+            "/profiles/{p}/cycle/history" => "?as_of=2026-11-23",
             "/profiles/{p}/documents" => "?q=sampleword",
             "/profiles/{p}/drug-check" => "?drug=atorvastatin",
             "/profiles/{p}/genome/variant" => "?rsid=rs4244285",

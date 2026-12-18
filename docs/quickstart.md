@@ -39,7 +39,7 @@ docker compose ps -a                     # app and db: healthy; admin: exited (0
 curl -s http://localhost:8080/readyz     # {"status":"ready"}
 ```
 
-When the app cannot keep the profile keys, for example because another user owns the `keyring/ownhealth` folder or others may write it, `/readyz` answers 503 `keyring_unusable` and `docker compose ps` shows the app as unhealthy. `docker compose logs app` names the folder and the cause. Run the `chown` command above again, then `docker compose restart app`. Until then, the app still shows your records, and uploads fail with a message that the administrator must act.
+When the app cannot keep the profile keys, for example because another user owns the `keyring/ownhealth` folder or others may write it, `/readyz` answers 503 `keyring_unusable` and `docker compose ps` shows the app as unhealthy. `docker compose logs app` names the folder and the cause. Run the `chown` command above again, then `docker compose restart app`. Until then, the app still shows your records, and uploads fail with a message that the administrator must act. When the database has migrations newer than the app binary, `/readyz` answers 503 `schema_newer` and the older app refuses to start.
 
 `admin` is a one-shot container: it runs the migrations as the database owner `ownhealth`, gives the app its own role `ownhealth_app`, and exits. The app connects as `ownhealth_app`, which can add to the audit log but not change or delete it.
 

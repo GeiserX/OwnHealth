@@ -156,21 +156,23 @@ pub async fn forget_pulled_by(conn: &mut PgConnection, source_id: Uuid, document
 
 // --------------------------------------------------- level 1: file hash ----
 
-/// The document holding these bytes for this profile (or the household, when unassigned).
+/// The ordinary (non-cycle) document holding these bytes for this profile (or the household, when unassigned).
 pub async fn existing_document(
     conn: &mut PgConnection,
     household_id: Uuid,
     profile_id: Option<Uuid>,
     sha256: &str,
 ) -> Result<Option<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "select id from document where coalesce(profile_id, household_id) = coalesce($1, $2) and blob_sha256 = $3",
+    let sha = sha256_hex_to_bytes(sha256)?;
+    Ok(crate::documents::find_by_blob(
+        conn,
+        Some(household_id),
+        profile_id,
+        &sha,
+        crate::documents::DocumentFamily::Ordinary,
     )
-    .bind(profile_id)
-    .bind(household_id)
-    .bind(sha256_hex_to_bytes(sha256)?)
-    .fetch_optional(conn)
-    .await?)
+    .await?
+    .map(|d| d.id))
 }
 
 // --------------------------------------------- level 2: fingerprints ----

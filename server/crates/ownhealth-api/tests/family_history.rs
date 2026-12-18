@@ -2496,7 +2496,8 @@ async fn document_retraction_never_waits_on_or_withdraws_a_shared_relative() -> 
     let pool = a.db.pool.clone();
     let retraction = tokio::spawn(async move {
         let mut tx = pool.begin().await?;
-        ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, doc, "synthetic withdrawal").await?;
+        ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut tx, doc, "synthetic withdrawal")
+            .await?;
         tx.commit().await?;
         Ok::<_, anyhow::Error>(())
     });

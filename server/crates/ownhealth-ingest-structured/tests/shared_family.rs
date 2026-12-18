@@ -33,7 +33,7 @@ use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::testing::OpensEverySource;
 use ownhealth_ingest_structured::fhir::import_fhir;
-use ownhealth_ingest_structured::retract::{lock_export_of, retract_document_facts};
+use ownhealth_ingest_structured::retract::{lock_export_of, retract_document_facts_as_system};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -369,7 +369,7 @@ async fn versions_wait_for_review_and_keep_their_first_rank() -> R {
     assert_eq!(the_shared(&mut tx, alex).await?.death_date.as_deref(), Some("1952"));
 
     // M6: retracting the first upload of version 1 keeps its rank
-    retract_document_facts(&mut tx, d1, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, d1, "synthetic withdrawal").await?;
     assert_eq!(the_shared(&mut tx, alex).await?.death_date.as_deref(), Some("1952"));
     assert_eq!(
         death_at(&mut tx, ancestor, shared::At::Current).await?.as_deref(),
@@ -396,7 +396,7 @@ async fn versions_wait_for_review_and_keep_their_first_rank() -> R {
     edit.notes = current.notes.clone();
     ancestors::correct(&mut tx, &current, &edit, user).await?;
     assert_eq!(the_shared(&mut tx, alex).await?.death_date.as_deref(), Some("1949"));
-    retract_document_facts(&mut tx, d3, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, d3, "synthetic withdrawal").await?;
     assert_eq!(the_shared(&mut tx, alex).await?.death_date.as_deref(), Some("1949"));
     Ok(())
 }
@@ -603,7 +603,7 @@ async fn a_choice_follows_the_copy_of_a_standalone_file() -> R {
         matches!(routed.as_slice(), [intake::Routed::Published { created: false, .. }]),
         "{routed:?}"
     );
-    retract_document_facts(&mut tx, original, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, original, "synthetic withdrawal").await?;
     assert_eq!(the_shared(&mut tx, alex).await?.death_date.as_deref(), Some("1952"));
     Ok(())
 }
@@ -1004,7 +1004,7 @@ async fn a_conflict_takes_only_a_value_its_current_preview_offered() -> R {
         docs.push(doc);
     }
     // the file that decided leaves: 1951, 1950 and 1948 disagree and nobody chose between them
-    retract_document_facts(&mut tx, docs[2], "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, docs[2], "synthetic withdrawal").await?;
     // the item on Alex's profile, which keeps showing the relative while Lucía's files leave below
     let id: Uuid = sqlx::query_scalar(
         "select id from review_item where kind = 'family_conflict' and status = 'open' and profile_id = $1",
@@ -1026,12 +1026,12 @@ async fn a_conflict_takes_only_a_value_its_current_preview_offered() -> R {
 
     // a file event after the preview: one of Lucía's files leaves; 1951 and 1950 still disagree, so
     // the item stays open and refuses an approval made against the old values
-    retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, docs[1], "synthetic withdrawal").await?;
     let stale = try_accept(&mut tx, id, user, choose(offered.clone())).await?;
     assert!(matches!(stale, Some(Error::Lifecycle(_))), "{stale:?}");
 
     // her other file leaves too: only 1951 is left, the files no longer disagree and the item closes
-    retract_document_facts(&mut tx, docs[0], "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, docs[0], "synthetic withdrawal").await?;
     let (status, reason): (String, Option<String>) =
         sqlx::query_as("select status, decision_reason from review_item where id = $1")
             .bind(id)
@@ -1066,7 +1066,7 @@ async fn a_conflict_asks_on_every_profile_that_shows_the_relative() -> R {
         approve(&mut tx, &item, user, json!({"choices": {"death": "take"}})).await?;
         docs.push(doc);
     }
-    retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, docs[1], "synthetic withdrawal").await?;
     let asked: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "select id, profile_id from review_item where kind = 'family_conflict' and status = 'open'
           order by profile_id",
@@ -1150,7 +1150,7 @@ async fn a_correction_that_settles_a_conflict_closes_its_item() -> R {
             docs.push(doc);
         }
         // the file that decided leaves: death and notes disagree and nobody chose
-        retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
+        retract_document_facts_as_system(&mut tx, docs[1], "synthetic withdrawal").await?;
         let id: Uuid = sqlx::query_scalar(
             "select id from review_item where kind = 'family_conflict' and status = 'open' and profile_id = $1",
         )
@@ -1458,7 +1458,7 @@ async fn a_conflict_item_closes_when_its_profile_stops_showing_the_relative() ->
         approve(&mut tx, &item, user, json!({"choices": {"death": "take"}})).await?;
         docs.push(doc);
     }
-    retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, docs[1], "synthetic withdrawal").await?;
     let item_on = async |tx: &mut PgConnection, profile: Uuid| -> anyhow::Result<ReviewItem> {
         let id: Uuid = sqlx::query_scalar(
             "select id from review_item where kind = 'family_conflict' and status = 'open' and profile_id = $1",
@@ -1796,7 +1796,7 @@ async fn a_dormant_relative_takes_no_change_from_a_non_editor() -> R {
     let (sam, alex) = (fam.profile("sam"), fam.user("alex"));
     let (first, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam"), &[TOMAS]).await?;
     let ancestor = the_shared(&mut tx, sam).await?.ancestor_id.expect("shared");
-    retract_document_facts(&mut tx, first, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, first, "synthetic withdrawal").await?;
     assert!(shared_rows(&mut tx, sam).await?.is_empty(), "nobody holds the relative");
     assert!(!ancestors::can_edit(&mut tx, ancestor, alex).await?);
 
@@ -1860,7 +1860,7 @@ async fn a_note_drops_a_relative_whose_last_file_left() -> R {
     .await?;
     assert_eq!(written.note.relative_ids, [relative]);
 
-    retract_document_facts(&mut tx, doc, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, doc, "synthetic withdrawal").await?;
     let read = get_note(&mut tx, &perm, &OpensEverySource, written.note.id, false)
         .await?
         .expect("the note");
@@ -1974,7 +1974,7 @@ async fn a_list_never_pairs_a_link_it_chose_with_facts_read_after_its_file_left(
     disarm(POINT, alex);
     // between the statement that chose the links and the resolver, Alex's file leaves
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    retract_document_facts(&mut tx, secret, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, secret, "synthetic withdrawal").await?;
     tx.commit().await?;
     point.resume.notify_one();
     let shown = read.await??;
@@ -2127,7 +2127,7 @@ async fn a_link_that_comes_back_sensitive_mid_read_stays_hidden() -> R {
     let endpoint = the_shared(&mut c, alex).await?.id;
     let captured = shared::capture(&mut c, fam.household_id).await?;
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    retract_document_facts(&mut tx, first, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, first, "synthetic withdrawal").await?;
     tx.commit().await?;
     // the same relative again, in a file another entry makes sensitive: it waits for review
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
@@ -2437,7 +2437,7 @@ async fn a_relative_names_its_patient_only_by_exact_reference_even_after_a_move(
     shared::lock_history(&mut tx, fam.household_id).await?;
     let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, Some(lucia)).await?;
     intake::close(&mut tx, doc, "moved").await?;
-    retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
+    retract_document_facts_as_system(&mut tx, doc, "document moved to another profile").await?;
     sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
         .bind(lucia)
         .bind(doc)
@@ -2497,7 +2497,7 @@ async fn a_composition_subject_the_file_does_not_hold_vouches_for_no_relative_af
         shared::lock_history(&mut tx, fam.household_id).await?;
         let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, Some(lucia)).await?;
         intake::close(&mut tx, doc, "moved").await?;
-        retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
+        retract_document_facts_as_system(&mut tx, doc, "document moved to another profile").await?;
         sqlx::query(
             "update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2",
         )
@@ -2685,7 +2685,7 @@ async fn a_relative_of_another_patient_never_takes_the_files_identity() -> R {
     shared::lock_history(&mut tx, fam.household_id).await?;
     let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, Some(lucia)).await?;
     intake::close(&mut tx, doc, "moved").await?;
-    retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
+    retract_document_facts_as_system(&mut tx, doc, "document moved to another profile").await?;
     sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
         .bind(lucia)
         .bind(doc)
@@ -2948,11 +2948,11 @@ async fn a_moved_fhir_file_routes_its_relatives_on_the_new_profile() -> R {
     let lucia = fam.profile("lucia");
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
-    // the move as `assign_document` makes it, then the re-import its job runs
+    // the move as `assign_document_as_system` makes it, then the re-import its job runs
     shared::lock_history(&mut tx, fam.household_id).await?;
     let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, Some(lucia)).await?;
     intake::close(&mut tx, doc, "moved").await?;
-    retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
+    retract_document_facts_as_system(&mut tx, doc, "document moved to another profile").await?;
     sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
         .bind(lucia)
         .bind(doc)
@@ -3013,7 +3013,7 @@ async fn a_corrected_relative_nobody_holds_comes_back_with_its_corrections() -> 
         &[(resolve::Unit::Notes, resolve::Op::Set(json!(note)))],
     )
     .await?;
-    retract_document_facts(&mut tx, first, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, first, "synthetic withdrawal").await?;
     assert!(shared_rows(&mut tx, sam).await?.is_empty(), "nobody holds the relative");
 
     let (doc, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam"), &[TOMAS]).await?;
@@ -3076,8 +3076,8 @@ async fn an_adoption_takes_the_restoration_its_preview_offers() -> R {
         &[(resolve::Unit::Notes, resolve::Op::Set(json!(note)))],
     )
     .await?;
-    retract_document_facts(&mut tx, tagged, "synthetic withdrawal").await?;
-    retract_document_facts(&mut tx, first, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, tagged, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, first, "synthetic withdrawal").await?;
     assert!(shared_rows(&mut tx, sam).await?.is_empty(), "nobody holds the relative");
 
     // the same version again, with a local relative of Sam's that it suggests adopting
@@ -3145,7 +3145,7 @@ async fn a_manual_link_wakes_a_dormant_file_endpoint() -> R {
         ..SrcIn::new("manual")
     });
     family::add_edge(&mut tx, &edge, &manual_src, "person", None).await?;
-    retract_document_facts(&mut tx, linked, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, linked, "synthetic withdrawal").await?;
     assert!(
         shared_rows(&mut tx, lucia).await?.is_empty(),
         "Lucía's endpoint is dormant"
@@ -3192,7 +3192,7 @@ async fn a_manual_link_on_a_dormant_endpoint_does_not_show_in_the_gap_before_it(
     tx.commit().await?;
     let shown = shared::capture(&mut c, fam.household_id).await?;
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    retract_document_facts(&mut tx, linked, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, linked, "synthetic withdrawal").await?;
     tx.commit().await?;
     let gap = shared::capture(&mut c, fam.household_id).await?;
     assert!(
@@ -3258,7 +3258,7 @@ async fn a_value_kept_from_a_sensitive_file_stays_sensitive() -> R {
         "the kept note shows to its owner"
     );
 
-    retract_document_facts(&mut tx, sensitive, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, sensitive, "synthetic withdrawal").await?;
     assert_eq!(
         shared::endpoint_access(&mut tx, endpoint.id).await?,
         (true, true),
@@ -3370,7 +3370,7 @@ async fn move_by_person(conn: &mut PgConnection, env: &Env, fam: &Family, doc: U
     shared::lock_history(conn, fam.household_id).await?;
     let locked = ownhealth_core::review_locks::lock_document_for_change(&mut *conn, doc, Some(to)).await?;
     intake::close(conn, doc, "moved").await?;
-    retract_document_facts(conn, doc, "document moved to another profile").await?;
+    retract_document_facts_as_system(conn, doc, "document moved to another profile").await?;
     sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
         .bind(to)
         .bind(doc)
@@ -3785,7 +3785,7 @@ async fn a_notes_relative_link_shows_again_after_a_manual_relink() -> R {
     let (private, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[]).await?;
     family::change_documents(&mut tx, endpoint, &[private], &[], true).await?;
 
-    retract_document_facts(&mut tx, linked, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, linked, "synthetic withdrawal").await?;
     let read = get_note(&mut tx, &perm, &OpensEverySource, written.note.id, false)
         .await?
         .expect("the note");
@@ -3941,7 +3941,7 @@ async fn a_publications_source_names_its_own_endpoint_once() -> R {
     let file_endpoint = the_shared(&mut tx, lucia).await?.id;
     let src: String = sqlx::query_scalar(published).bind(linked).fetch_one(&mut *tx).await?;
     let mut step = sqlx::Connection::begin(&mut *tx).await?;
-    retract_document_facts(&mut step, linked, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut step, linked, "synthetic withdrawal").await?;
     step.commit().await?;
     let manual = SrcRef::New(SrcIn {
         profile_id: Some(lucia),
@@ -4018,14 +4018,14 @@ async fn a_moved_card_preserves_failed_import_checks() -> R {
         item_on_sam.payload
     );
 
-    // Move the SMART Health Card to Lucía through the production `assign_document` path
+    // Move the SMART Health Card to Lucía through the production `assign_document_as_system` path
     // (no binding yet, but matching normalized facts for the tagged ancestor).
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
         .bind(doc)
         .execute(&mut *tx)
         .await?;
-    ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, fam.user("alex"), None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc, lucia, fam.user("alex"), None).await?;
     tx.commit().await?;
     assert!(
         shared_rows(&mut c, lucia).await?.is_empty(),
@@ -4188,7 +4188,7 @@ async fn normal_preview_digest_is_rejected_when_accept_switches_to_blind_restora
         &[(resolve::Unit::Notes, resolve::Op::Set(json!("authored note")))],
     )
     .await?;
-    retract_document_facts(&mut tx, first, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, first, "synthetic withdrawal").await?;
     assert!(shared_rows(&mut tx, alex).await?.is_empty());
 
     // Alex re-uploads the same version -> normal comparison preview while Lucía still holds Tomás.
@@ -4338,13 +4338,13 @@ async fn moving_pending_card_to_bound_profile_asks_again() -> R {
         "positive control: Alex must hold the stream binding before the move"
     );
 
-    // Move Lucía's pending SMART Health Card to Alex through the production `assign_document` path.
+    // Move Lucía's pending SMART Health Card to Alex through the production `assign_document_as_system` path.
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
         .bind(lucia_doc)
         .execute(&mut *tx)
         .await?;
-    ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, lucia_doc, alex, user, None).await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, lucia_doc, alex, user, None).await?;
     tx.commit().await?;
 
     let old_status: String = sqlx::query_scalar("select status from review_item where id = $1")
@@ -4807,7 +4807,7 @@ async fn restriction_only_correction_on_file_sensitive_relative_survives_file_re
     // Retract Alex's sensitive file: Lucía's manual link stays alive and must remain hidden from
     // readers without sensitive access.
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    retract_document_facts(&mut tx, doc_sens, "synthetic withdrawal").await?;
+    retract_document_facts_as_system(&mut tx, doc_sens, "synthetic withdrawal").await?;
     tx.commit().await?;
 
     assert_eq!(
@@ -4848,7 +4848,8 @@ async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     let refused_pub =
-        ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_published_mixed, lucia, user, None).await;
+        ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc_published_mixed, lucia, user, None)
+            .await;
     tx.commit().await?;
     assert!(
         matches!(&refused_pub, Err(Error::Review(m)) if m == SHC_REFUSAL),
@@ -4884,7 +4885,8 @@ async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_
     );
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let refused = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_mixed, lucia, user, None).await;
+    let refused =
+        ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc_mixed, lucia, user, None).await;
     tx.commit().await?;
     assert!(
         matches!(&refused, Err(Error::Review(m)) if m == SHC_REFUSAL),
@@ -4954,7 +4956,7 @@ async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     let refused_text =
-        ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_text_shc, lucia, user, None).await;
+        ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc_text_shc, lucia, user, None).await;
     tx.commit().await?;
     assert!(
         matches!(&refused_text, Err(Error::Review(m)) if m == SHC_REFUSAL),
@@ -4995,7 +4997,8 @@ async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     let moved_job =
-        ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_family_only, lucia, user, None).await?;
+        ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc_family_only, lucia, user, None)
+            .await?;
     tx.commit().await?;
     assert_eq!(moved_job, None, "family-only SHC move must not queue import.pdf");
 
@@ -5056,7 +5059,7 @@ async fn a_family_only_shc_moves_back_and_forth_without_queuing_import_pdf() -> 
 
     // Move A (sam) -> B (lucia).
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let job_ab = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await?;
+    let job_ab = ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc, lucia, user, None).await?;
     tx.commit().await?;
     assert_eq!(job_ab, None, "family-only SHC move A->B must not queue import.pdf");
 
@@ -5087,7 +5090,7 @@ async fn a_family_only_shc_moves_back_and_forth_without_queuing_import_pdf() -> 
 
     // Move B (lucia) -> A (sam) must succeed.
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let job_ba = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, sam, user, None).await?;
+    let job_ba = ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc, sam, user, None).await?;
     tx.commit().await?;
     assert_eq!(job_ba, None, "family-only SHC move B->A must not queue import.pdf");
     let owner_back: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
@@ -5132,7 +5135,7 @@ async fn a_photo_with_upload_and_shc_channels_still_queues_import_pdf_on_move() 
     tx.commit().await?;
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let job = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await?;
+    let job = ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc, lucia, user, None).await?;
     tx.commit().await?;
     assert!(
         job.is_some(),
@@ -5180,7 +5183,7 @@ async fn a_text_plain_shc_with_flags_shc_and_clinical_record_refuses_to_move() -
     tx.commit().await?;
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let refused = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await;
+    let refused = ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc, lucia, user, None).await;
     tx.commit().await?;
     assert!(
         matches!(refused, Err(Error::Review(_))),
@@ -5232,7 +5235,7 @@ async fn an_shc_with_only_an_open_non_family_review_item_refuses_to_move() -> R 
     tx.commit().await?;
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let refused = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await;
+    let refused = ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc, lucia, user, None).await;
     tx.commit().await?;
     assert!(
         matches!(refused, Err(Error::Review(_))),
@@ -5295,7 +5298,7 @@ async fn a_mixed_channel_photo_with_open_pending_document_moves_and_queues_impor
     tx.commit().await?;
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let job = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await?;
+    let job = ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc, lucia, user, None).await?;
     tx.commit().await?;
     assert!(
         job.is_some(),
@@ -5344,7 +5347,7 @@ async fn moving_a_retracted_shc_keeps_it_retracted_without_reopening_placement()
         .bind(doc)
         .execute(&mut *tx)
         .await?;
-    retract_document_facts(&mut tx, doc, "synthetic retraction").await?;
+    retract_document_facts_as_system(&mut tx, doc, "synthetic retraction").await?;
     sqlx::query("update document set status = 'retracted' where id = $1")
         .bind(doc)
         .execute(&mut *tx)
@@ -5352,7 +5355,7 @@ async fn moving_a_retracted_shc_keeps_it_retracted_without_reopening_placement()
     tx.commit().await?;
 
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let moved = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await?;
+    let moved = ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc, lucia, user, None).await?;
     tx.commit().await?;
     assert_eq!(moved, None, "retracted SHC move must not queue import.pdf");
 

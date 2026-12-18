@@ -334,9 +334,12 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         .filter(|s| !s.is_empty())
         .unwrap_or_default();
     let hash = ownhealth_core::blobs::sha256_hex_to_bytes(sha).map_err(|_| missing_apple_health_blob(&job.payload))?;
-    let mut needs_staging = saved_apple_health_import(&ctx.pool, household, profile_id, &hash)
-        .await?
-        .is_none();
+    let mut needs_staging = {
+        let mut conn = ctx.pool.acquire().await?;
+        saved_apple_health_import(&mut conn, household, profile_id, &hash)
+            .await?
+            .is_none()
+    };
     loop {
         // Parse the ZIP before taking the profile lock so the lock covers only database writes.
         let parsed = if needs_staging {
@@ -362,7 +365,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         if let Some(done) = lock_apple_health_job(&mut tx, &job).await? {
             return Ok(Some(done));
         }
-        let saved = saved_apple_health_import(&mut *tx, household, profile_id, &hash).await?;
+        let saved = saved_apple_health_import(&mut tx, household, profile_id, &hash).await?;
         let result = match (saved, parsed) {
             (Some(done), _) => {
                 // A fresh job records an arrival even when the document is already imported.
@@ -403,20 +406,32 @@ fn missing_apple_health_blob(payload: &Value) -> JobError {
     ))
 }
 
-async fn saved_apple_health_import<'c>(
-    executor: impl sqlx::PgExecutor<'c>,
+async fn saved_apple_health_import(
+    conn: &mut PgConnection,
     household: Uuid,
     profile: Uuid,
     hash: &[u8],
 ) -> Result<Option<Value>, JobError> {
+    let Some(doc) = ownhealth_core::documents::find_by_blob(
+        conn,
+        Some(household),
+        Some(profile),
+        hash,
+        ownhealth_core::documents::DocumentFamily::Ordinary,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if doc.status != "active" {
+        return Ok(None);
+    }
     Ok(sqlx::query_scalar(
         "select flags->'import' from document
-         where household_id = $1 and profile_id = $2 and blob_sha256 = $3
-           and status = 'active' and flags->'import'->>'document_id' is not null",
+         where id = $1 and household_id = $2 and flags->'import'->>'document_id' is not null",
     )
+    .bind(doc.id)
     .bind(household)
-    .bind(profile)
-    .bind(hash)
-    .fetch_optional(executor)
+    .fetch_optional(conn)
     .await?)
 }

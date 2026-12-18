@@ -23,15 +23,17 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, Utc};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
-use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
+use ownhealth_core::cycle_reach::ReviewBatch;
 use ownhealth_core::family::intake;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
-    opens_document, opens_review_documents, shows_household_items, visible,
+    opens_document_in, opens_review_documents, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -77,16 +79,47 @@ const OUT_KEYS: [&str; 17] = [
     "created_at",
 ];
 
-fn item_out(item: &ReviewItem) -> R<Value> {
-    let full = serde_json::to_value(item).map_err(Error::from)?;
+/// The item as the caller sees it. The ids its agent read are the ones the cycle reach keeps
+/// ([`ownhealth_core::cycle_reach::review_item`]): `ReviewItem` never serializes them itself.
+/// None: the item names cycle data the caller does not read, and shows as if it did not exist.
+/// `batch` holds the cycle ids of the items of a list page; an item it was not read for is looked up.
+async fn item_out(
+    conn: &mut PgConnection,
+    perms: &[Permission],
+    item: &ReviewItem,
+    batch: &ReviewBatch,
+) -> R<Option<Value>> {
+    let reads = item
+        .profile_id
+        .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
+        .is_some_and(ownhealth_core::cycle_reach::reads);
+    let Some(context) = batch.review_item(conn, reads, item).await? else {
+        return Ok(None);
+    };
+    let mut full = serde_json::to_value(item).map_err(Error::from)?;
+    if let Some(obj) = full.as_object_mut() {
+        obj.insert("context_src_ids".into(), json!(context.src_ids));
+        obj.insert("context_documents".into(), json!(context.documents));
+    }
     let mut out = Map::new();
     for k in OUT_KEYS {
         out.insert(k.into(), full.get(k).cloned().unwrap_or(Value::Null));
     }
-    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
-        && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
-    {
-        payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
+        if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
+            payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+        }
+        if item.status == "accepted"
+            && let Some(ids) = item.result_ids.as_deref()
+        {
+            let visible_ids = match mcp_change_result_filter(perms, item) {
+                Some((perm, record_kind)) => {
+                    ownhealth_mcp::tools::change::visible_cycle_result_ids(conn, perm, record_kind, ids).await?
+                }
+                None => Vec::new(),
+            };
+            out.insert("result_ids".into(), json!(visible_ids));
+        }
     }
     if let Some(src) = out
         .get_mut("payload")
@@ -108,7 +141,7 @@ fn item_out(item: &ReviewItem) -> R<Value> {
     if let Some(docs) = full.get("context_documents").filter(|v| !v.is_null()) {
         out.insert("context_documents".into(), docs.clone());
     }
-    Ok(Value::Object(out))
+    Ok(Some(Value::Object(out)))
 }
 
 /// The caller's permission on the profile document `doc` is on now and the scope it needs, when the
@@ -328,6 +361,10 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     let kind = param(&q, "kind").filter(|k| !k.is_empty());
 
     let mut tx = rt.pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let read_at: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perms = accessible_profiles(&mut tx, principal).await?;
     let pids: Vec<Uuid> = perms
         .iter()
@@ -344,9 +381,14 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         Some(d) => document_reader(&mut tx, &perms, d).await?.is_some(),
         None => true,
     };
-    // A page holds only items the caller sees: the query is read in batches, `offset` skips visible
-    // items only, and reading stops once the page is full or the query has no more rows.
-    let mut shown: Vec<ReviewItem> = Vec::new();
+    // A page holds only items the caller sees: the query is read in batches inside one snapshot,
+    // `offset` skips visible items only, and reading stops once the page is full or the query has
+    // no more rows. Each item passes its visibility checks (`visible`, `opens_document_in`, and
+    // `cycle.review_item`) before `offset` is counted, so skipped rows never run `item_out`'s
+    // result-id filter, hidden items never consume page slots, and the audit names the exact items
+    // returned.
+    let mut shown_ids: Vec<String> = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
     let mut skipped = 0;
     let kinds = [
         (ownhealth_imaging::import::REVIEW_KIND, imaging_profiles.as_slice()),
@@ -363,57 +405,68 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         },
         &kinds,
     );
-    while filter_readable && (shown.len() as i64) < limit {
+    while filter_readable && (out.len() as i64) < limit {
         let batch = scan.next(&mut tx).await?;
         if batch.is_empty() {
             break;
         }
+        let cycle = ReviewBatch::read(&mut tx, &batch).await?;
         for i in batch {
-            if (shown.len() as i64) >= limit {
+            if (out.len() as i64) >= limit {
                 break;
             }
             let show = match i.profile_id {
                 None => household_item_shows(&i, shows_household_items(counted.iter().copied())),
                 Some(pid) => match by_profile.get(&pid) {
-                    Some(p) => visible(&i, p) && opens_document(&mut tx, &i, p).await?,
+                    Some(p) => visible(&i, p) && opens_document_in(&mut tx, &i, p, &cycle).await?,
                     None => false,
                 },
             };
             if !show {
                 continue;
             }
+            let reads = i
+                .profile_id
+                .and_then(|pid| by_profile.get(&pid).copied())
+                .is_some_and(ownhealth_core::cycle_reach::reads);
+            if cycle.review_item(&mut tx, reads, &i).await?.is_none() {
+                continue;
+            }
             if skipped < offset {
                 skipped += 1;
                 continue;
             }
+            // `-> dict`: pydantic's JSON mode writes the datetimes with `Z` (GET /review/{id} did not)
+            let Some(mut v) = item_out(&mut tx, &perms, &i, &cycle).await? else {
+                continue;
+            };
             if let Some(p) = i.profile_id.and_then(|pid| by_profile.get(&pid))
                 && !visible(&i, &p.own_only())
             {
                 p.read_scopes();
             }
-            shown.push(i);
+            pydantic_datetimes(&mut v, &["decided_at", "created_at"]);
+            hide_unread_document(&mut tx, &perms, &i, &mut v).await?;
+            shown_ids.push(i.id.to_string());
+            out.push(v);
         }
     }
     let household = principal.household_id.unwrap_or_default();
     // per kind for the Import & review cards, which would otherwise count only this page
     let open_by_kind = count_shown_by_kind(&mut tx, household, &counted).await?;
     let open: i64 = open_by_kind.values().sum();
+    tx.commit().await?;
+    // The audit chain links entries in a READ COMMITTED transaction, stamped with the start of the
+    // snapshot read, before any byte of the answer is sent.
     let mut audit = review_audit(principal, "read");
     if let [profile_id] = pids.as_slice() {
         audit.profile_id = Some(*profile_id);
     }
-    audit.resource_ids = Some(shown.iter().map(|item| item.id.to_string()).collect());
-    audit.rows_out = i32::try_from(shown.len()).ok();
-    write_audit(&mut tx, &audit).await?;
-    // `-> dict`: pydantic's JSON mode writes the datetimes with `Z` (GET /review/{id} did not)
-    let mut out = Vec::with_capacity(shown.len());
-    for i in &shown {
-        let mut v = item_out(i)?;
-        pydantic_datetimes(&mut v, &["decided_at", "created_at"]);
-        hide_unread_document(&mut tx, &perms, i, &mut v).await?;
-        out.push(v);
-    }
-    tx.commit().await?;
+    audit.resource_ids = Some(shown_ids);
+    audit.rows_out = i32::try_from(out.len()).ok();
+    let mut audit_tx = rt.pool.begin().await?;
+    write_audit_at(&mut audit_tx, &audit, Some(read_at)).await?;
+    audit_tx.commit().await?;
     // no count of the items left out: it would tell the caller that hidden items exist
     Ok(Json(json!({
         "items": out,
@@ -443,9 +496,11 @@ async fn get_one(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<
         result => result?,
     };
     audit(&mut tx, &caller.0, &item, "read").await?;
-    let mut out = item_out(&item)?;
+    let perms = accessible_profiles(&mut tx, &caller.0).await?;
+    let mut out = item_out(&mut tx, &perms, &item, &ReviewBatch::default())
+        .await?
+        .ok_or_else(no_item)?;
     if item.document_id.is_some() {
-        let perms = accessible_profiles(&mut tx, &caller.0).await?;
         hide_unread_document(&mut tx, &perms, &item, &mut out).await?;
     }
     tx.commit().await?;
@@ -700,9 +755,11 @@ async fn accept(
         // rows read from a document: the same check as a bulk accept of that document
         changeable_document(&mut tx, principal, d, "review", "review on this profile").await?;
     }
+    let mut can_touch_cycle = false;
     if item.kind == "document_identity" {
         if let Some(d) = source_document {
-            changeable_document(&mut tx, principal, d, "import", "import on this profile").await?;
+            let doc = changeable_document(&mut tx, principal, d, "import", "import on this profile").await?;
+            can_touch_cycle = doc.perm.own_has(ownhealth_core::access::CYCLE_DATA);
         }
         if let Some(target) = ownhealth_ingest_pdf::identity_destination(&item, edits.as_ref())? {
             caller
@@ -716,7 +773,7 @@ async fn accept(
     if review::archive_pdf(&item) {
         return Err(Error::Review(ARCHIVE_REVIEW_REQUIRED.into()).into());
     }
-    // a document_identity accept moves the document, its files with it (ingest-pdf assign_document)
+    // a document_identity accept moves the document, its files with it (ingest-pdf assign_locked_document)
     let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
     let mut apply = (*tx).begin().await?;
     let accepted = review::accept_with(
@@ -726,6 +783,7 @@ async fn accept(
         principal.user_id.unwrap_or_default(),
         edits.as_ref(),
         locked_move.as_ref(),
+        can_touch_cycle,
     )
     .await;
     let created = match accepted {
@@ -953,14 +1011,19 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     let document_id = document_id.unwrap_or_default();
 
     let mut tx = rt.pool.begin().await?;
+    let no_doc = || Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such document."));
     let profile_id = review_locks::lock_assigned_document(&mut tx, document_id)
         .await?
-        .ok_or_else(|| Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such document.")))?;
-    let perm = effective_permission(&mut tx, principal, profile_id).await?;
-    if !perm.can("review") {
-        return Err(cannot_review(&perm));
+        .ok_or_else(no_doc)?;
+    let doc = match super::documents::visible_document(&mut tx, principal, document_id, None, false).await {
+        Ok(doc) => doc,
+        Err(err) if err.status == StatusCode::NOT_FOUND => return Err(no_doc()),
+        Err(err) => return Err(err.into()),
+    };
+    if !doc.perm.can("review") {
+        return Err(cannot_review(&doc.perm));
     }
-    let doc = changeable_document(&mut tx, principal, document_id, "review", "review on this profile").await?;
+    doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
     // A clinical archive PDF row is reconciled in the archive preview only, never in bulk.
     let items = review::lock_bulk_candidates(&mut tx, document_id, profile_id, min_row_conf, |item| {
@@ -982,4 +1045,71 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     write_audit(&mut tx, &a).await?;
     tx.commit().await?;
     Ok(Json(json!({"accepted": accepted})))
+}
+
+#[doc(hidden)]
+pub fn mcp_change_result_filter<'a>(
+    perms: &'a [Permission],
+    item: &'a ReviewItem,
+) -> Option<(&'a Permission, &'a str)> {
+    let perm = item
+        .profile_id
+        .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))?;
+    let record_kind = item.payload.pointer("/draft/record_kind").and_then(Value::as_str)?;
+    Some((perm, record_kind))
+}
+
+#[doc(hidden)]
+pub async fn render_review_item_for_test(
+    conn: &mut PgConnection,
+    perms: &[Permission],
+    item: &ReviewItem,
+) -> ownhealth_core::Result<Option<Value>> {
+    item_out(conn, perms, item, &ReviewBatch::default())
+        .await
+        .map_err(|_| ownhealth_core::Error::Invalid("item_out failed".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accepted_mcp_item(profile_id: Option<Uuid>, payload: Value) -> ReviewItem {
+        ReviewItem {
+            id: Uuid::new_v4(),
+            household_id: None,
+            profile_id,
+            kind: ownhealth_core::review::MCP_CHANGE_KIND.into(),
+            reasons: Vec::new(),
+            document_id: None,
+            candidate_row_id: None,
+            observation_id: None,
+            ref_table: None,
+            ref_id: None,
+            payload,
+            row_conf: None,
+            proposed_by_token: None,
+            context_documents: None,
+            context_src_ids: None,
+            status: "accepted".into(),
+            decided_by: None,
+            decided_at: None,
+            decision_reason: None,
+            result_ids: Some(vec![Uuid::new_v4()]),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn mcp_change_result_filter_returns_none_without_matching_permission() {
+        let profile_id = Uuid::new_v4();
+        let with_kind = accepted_mcp_item(Some(profile_id), json!({"draft": {"record_kind": "condition"}}));
+        assert!(mcp_change_result_filter(&[], &with_kind).is_none());
+
+        let without_kind = accepted_mcp_item(Some(profile_id), json!({"draft": {}}));
+        assert!(mcp_change_result_filter(&[], &without_kind).is_none());
+
+        let no_profile = accepted_mcp_item(None, json!({"draft": {"record_kind": "condition"}}));
+        assert!(mcp_change_result_filter(&[], &no_profile).is_none());
+    }
 }

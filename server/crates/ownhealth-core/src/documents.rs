@@ -702,7 +702,7 @@ pub struct DocumentRef {
 }
 
 /// The `document.doc_type` check constraint (migration 1221; `check_mirror.rs` keeps them equal).
-pub const DOC_TYPES: [&str; 8] = [
+pub const DOC_TYPES: [&str; 9] = [
     "lab_report",
     "imaging_report",
     "discharge",
@@ -711,6 +711,7 @@ pub const DOC_TYPES: [&str; 8] = [
     "ecg",
     "other",
     WEARABLES_DOC_TYPE,
+    CYCLE_DOC_TYPE,
 ];
 
 /// The `doc_type` of a raw wearables export: a FIT activity file (`import.fit`) and a Gadgetbridge
@@ -724,10 +725,17 @@ pub const WEARABLES_DOC_TYPE: &str = "wearables";
 /// activity, but a run is no medical record, and its readings are on the Wearables screen under
 /// read:wearables. So every reader that takes documents by date or cites them (the timeline, the
 /// record gaps and their visits, the evidence of a Due decision) leaves wearables exports out through
-/// this one rule.
+/// this one rule. The original of a cycle CSV import ([`CYCLE_DOC_TYPE`]) is left out the same way:
+/// its rows are on the Cycle page, and the file is no visit.
 pub fn record_document_sql(doc: &str) -> String {
-    format!("{doc}.doc_type is distinct from '{WEARABLES_DOC_TYPE}'")
+    format!("({doc}.doc_type is null or {doc}.doc_type not in ('{WEARABLES_DOC_TYPE}', '{CYCLE_DOC_TYPE}'))")
 }
+
+/// The `doc_type` of the original of a cycle CSV import (`ownhealth_core::cycle_csv`). [`scope_for`]
+/// gives it the read key [`crate::access::CYCLE_DATA`]: read:records and read:sensitive from one
+/// grant before the file shows at all, in a list, a search, a count or an export. Set when the import
+/// stores the file, so every generic reader classifies it without knowing about the cycle history.
+pub const CYCLE_DOC_TYPE: &str = "cycle";
 
 /// The `document_source.channel` check constraint: how one arrival came in.
 pub const CHANNELS: [&str; 22] = [
@@ -838,7 +846,106 @@ pub async fn restore_studies(conn: &mut PgConnection, document_id: Uuid, profile
     Ok(done.rows_affected())
 }
 
-/// Insert a document or return the existing one for the same profile and bytes.
+/// Which deduplication family a document belongs to (`document_profile_blob`'s third key column,
+/// `(doc_type is not distinct from 'cycle')`): cycle CSV originals never collide with ordinary
+/// documents holding the same bytes on the same profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentFamily {
+    Ordinary,
+    Cycle,
+}
+
+impl DocumentFamily {
+    pub fn of_doc_type(doc_type: Option<&str>) -> Self {
+        if doc_type == Some(CYCLE_DOC_TYPE) {
+            Self::Cycle
+        } else {
+            Self::Ordinary
+        }
+    }
+
+    pub fn is_cycle(self) -> bool {
+        matches!(self, Self::Cycle)
+    }
+}
+
+/// One document row returned by [`find_by_blob`].
+#[derive(Debug, Clone)]
+pub struct BlobDocument {
+    pub id: Uuid,
+    pub status: String,
+}
+
+/// Find the document holding `sha256` for `(household_id, profile_id)` in `family`, using the
+/// `document_profile_blob` unique index `(coalesce(profile_id, household_id), blob_sha256, (doc_type is not distinct from 'cycle'))`.
+pub async fn find_by_blob(
+    conn: &mut PgConnection,
+    household_id: Option<Uuid>,
+    profile_id: Option<Uuid>,
+    sha256: &[u8],
+    family: DocumentFamily,
+) -> Result<Option<BlobDocument>> {
+    let row: Option<(Uuid, String)> = match (profile_id, household_id) {
+        (Some(pid), Some(hid)) => {
+            sqlx::query_as(
+                "select id, status from document \
+             where coalesce(profile_id, household_id) = coalesce($1, $2) \
+               and blob_sha256 = $3 \
+               and (doc_type is not distinct from 'cycle') = $4",
+            )
+            .bind(Some(pid))
+            .bind(hid)
+            .bind(sha256)
+            .bind(family.is_cycle())
+            .fetch_optional(conn)
+            .await?
+        }
+        (None, Some(hid)) => {
+            sqlx::query_as(
+                "select id, status from document \
+             where coalesce(profile_id, household_id) = $1 \
+               and profile_id is null \
+               and blob_sha256 = $2 \
+               and (doc_type is not distinct from 'cycle') = $3",
+            )
+            .bind(hid)
+            .bind(sha256)
+            .bind(family.is_cycle())
+            .fetch_optional(conn)
+            .await?
+        }
+        (Some(pid), None) => {
+            sqlx::query_as(
+                "select id, status from document \
+             where coalesce(profile_id, household_id) = $1 \
+               and profile_id = $1 \
+               and blob_sha256 = $2 \
+               and (doc_type is not distinct from 'cycle') = $3",
+            )
+            .bind(pid)
+            .bind(sha256)
+            .bind(family.is_cycle())
+            .fetch_optional(conn)
+            .await?
+        }
+        (None, None) => return Ok(None),
+    };
+    Ok(row.map(|(id, status)| BlobDocument { id, status }))
+}
+
+/// Up to `limit` document IDs across any profile or family that name `sha256` (for operator
+/// error reporting when sealing plain files).
+pub async fn find_ids_by_blob_any_profile(conn: &mut PgConnection, sha256: &[u8], limit: i64) -> Result<Vec<Uuid>> {
+    Ok(
+        sqlx::query_scalar("select id from document where blob_sha256 = $1 order by id limit $2")
+            .bind(sha256)
+            .bind(limit)
+            .fetch_all(conn)
+            .await?,
+    )
+}
+
+/// Insert a document or return the existing one for the same profile, bytes, and deduplication family.
 pub async fn create_document(conn: &mut PgConnection, d: &NewDocument<'_>) -> Result<DocumentRef> {
     store_document(conn, d, true, false).await
 }
@@ -880,34 +987,30 @@ async fn store_document(
             crate::review_locks::lock_blob_for_upload(conn, p, d.blob_sha256).await?;
         }
     }
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "select id, status from document where coalesce(profile_id, household_id) = coalesce($1, $2) and blob_sha256 = $3",
-    )
-    .bind(d.profile_id)
-    .bind(d.household_id)
-    .bind(&sha)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let family = DocumentFamily::of_doc_type(d.doc_type);
+    let row = find_by_blob(&mut *conn, Some(d.household_id), d.profile_id, &sha, family).await?;
     // The same bytes uploaded again after a retraction bring the document back; its import runs
     // again (the retraction cleared the import flags).
-    let reactivated = reactivate && row.as_ref().is_some_and(|(_, s)| s == "retracted");
-    if reactivated && let Some((id, _)) = &row {
+    let reactivated = reactivate && row.as_ref().is_some_and(|r| r.status == "retracted");
+    if reactivated && let Some(r) = &row {
         sqlx::query("update document set status = 'active', status_reason = null where id = $1")
-            .bind(id)
+            .bind(r.id)
             .execute(&mut *conn)
             .await?;
         // An imaging study retracted with it stays retracted here: only a person who may change the
         // study's profile brings it back ([`restore_studies`], from `POST /api/imports`).
     }
     let (id, created) = match row {
-        Some((id, _)) => (id, false),
+        Some(r) => (r.id, false),
         None => {
-            // A concurrent upload of the same bytes can insert between the select and here: the
-            // conflict then yields no id and the row that won is the duplicate.
+            // A concurrent upload of the same bytes in the same family can insert between the select
+            // and here: `document_profile_blob` is the only non-PK unique index on `document`, so
+            // `on conflict do nothing` matches both the post-1520 3-column index and pre-1520
+            // schemas during upgrade tests.
             let id: Option<Uuid> = sqlx::query_scalar(
                 "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, \
                  source_id, derived_from) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-                 on conflict ((coalesce(profile_id, household_id)), blob_sha256) do nothing returning id",
+                 on conflict do nothing returning id",
             )
             .bind(d.household_id)
             .bind(d.profile_id)
@@ -924,15 +1027,10 @@ async fn store_document(
             match id {
                 Some(id) => (id, true),
                 None => {
-                    let id: Uuid = sqlx::query_scalar(
-                        "select id from document where coalesce(profile_id, household_id) = coalesce($1, $2) and blob_sha256 = $3",
-                    )
-                    .bind(d.profile_id)
-                    .bind(d.household_id)
-                    .bind(&sha)
-                    .fetch_one(&mut *conn)
-                    .await?;
-                    (id, false)
+                    let existing = find_by_blob(&mut *conn, Some(d.household_id), d.profile_id, &sha, family)
+                        .await?
+                        .ok_or_else(|| Error::Lifecycle("concurrent document insert disappeared".into()))?;
+                    (existing.id, false)
                 }
             }
         }
@@ -1042,18 +1140,21 @@ pub async fn dispatch_archive_upload(
         ));
     }
     for (file, kind) in files.iter().zip(kinds) {
-        let existing: Option<(Uuid, String)> =
-            sqlx::query_as("select id, status from document where profile_id = $1 and blob_sha256 = decode($2, 'hex')")
-                .bind(permission.profile.id)
-                .bind(&file.sha256)
-                .fetch_optional(&mut *conn)
-                .await?;
-        if let Some((id, status)) = existing {
-            if !file_opens(conn, permission, id).await? {
+        let sha = sha256_hex_to_bytes(&file.sha256)?;
+        let existing = find_by_blob(
+            &mut *conn,
+            None,
+            Some(permission.profile.id),
+            &sha,
+            DocumentFamily::Ordinary,
+        )
+        .await?;
+        if let Some(doc) = existing {
+            if !file_opens(conn, permission, doc.id).await? {
                 return Err(Error::Upload(ARCHIVE_FILE_UNAVAILABLE.into()));
             }
             // A reviewed FHIR job never restores a removed document, so its readings would stay out.
-            if status == "retracted" && matches!(*kind, "fhir_json" | "fhir_ndjson") {
+            if doc.status == "retracted" && matches!(*kind, "fhir_json" | "fhir_ndjson") {
                 return Err(Error::Upload(ARCHIVE_REMOVED_FHIR.into()));
             }
         }
@@ -1477,11 +1578,12 @@ pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
 
 /// The rule of `document_is_sensitive` as a SQL boolean over `doc` (a bind like `$1` or a column
 /// like `d.id`), for queries that must leave sensitive documents out. The rule lives once, in the
-/// SQL function `oh_document_is_sensitive` (migration 1394, with the health log since 1799), because
-/// the shared family views use it too: a fact table row or a health log record (with the labels of
-/// the course it links), a held review row (an observation, a record or a relative, or a held change
-/// to a sensitive health log record), a medication label, the document's `unprojected`/`sensitive`
-/// flags, or a family source observation it holds.
+/// SQL function `oh_document_is_sensitive` (migration 1394, with the health log since 1799 and
+/// cycle records since 1800, plus pregnancy episodes since 1801), because the shared family views use it too: a fact table row, a
+/// cycle entry/interval, or a health log record (with the labels of the course it links), a held
+/// review row (an observation, a record or a relative, or a held change to a sensitive health log
+/// record), a medication label, the document's `unprojected`/`sensitive` flags, or a family source
+/// observation it holds.
 /// A held raw resource (`payload->'resource'`) is not read: the importer counts every labelled or
 /// restricted entry of a file into the `sensitive` flag before any entry routes.
 pub fn sensitive_document_sql(doc: &str) -> String {
@@ -1504,15 +1606,22 @@ pub async fn document_is_sensitive(conn: &mut PgConnection, document_id: Uuid) -
     Ok(v.unwrap_or(false))
 }
 
-const DOCUMENT_TYPE_SCOPES: [(&str, &[&str]); 3] = [
+const DOCUMENT_TYPE_SCOPES: [(&str, &[&str]); 4] = [
     ("read:wearables", &[WEARABLES_DOC_TYPE, "cgm", "apple_health"]),
     ("read:labs", &["lab_report", "lab"]),
     ("read:genome", &["genomics", "genome", "vcf"]),
+    (crate::access::CYCLE_DATA, &[CYCLE_DOC_TYPE]),
 ];
 
-/// The scope a document needs, by its type; a document whose flags hold a CGM import (`cgm`) holds every
-/// reading of the export, so it needs read:wearables whatever its type.
+/// The scope a document needs, by its type. A cycle CSV original ([`CYCLE_DOC_TYPE`]) needs the read
+/// key [`crate::access::CYCLE_DATA`], which `Permission::has` understands, so a reader that checks the
+/// scope of a document leaves it out without read:records and read:sensitive from one grant. Any
+/// other document whose flags hold a CGM import (`cgm`) holds every reading of the export, so it
+/// needs read:wearables whatever its type. [`scope_sql`] is the same rule in SQL.
 pub fn scope_for(doc_type: Option<&str>, cgm: bool) -> &'static str {
+    if doc_type == Some(CYCLE_DOC_TYPE) {
+        return crate::access::CYCLE_DATA;
+    }
     if cgm {
         return "read:wearables";
     }
@@ -1522,10 +1631,20 @@ pub fn scope_for(doc_type: Option<&str>, cgm: bool) -> &'static str {
         .map_or("read:records", |(scope, _)| *scope)
 }
 
+/// A document of `scope` does not show that it exists to `perm`: a cycle CSV original without its
+/// required scope. Every documents route and tool asks this before anything else it could answer
+/// differently (a role, a scope, a page rule, a destination), so a hidden document answers as a
+/// missing one does.
+pub fn hides_existence(scope: &str, perm: &crate::access::Permission) -> bool {
+    scope == crate::access::CYCLE_DATA && !perm.has(scope)
+}
+
 /// The same scope classification as [`scope_for`], over the document alias `d`.
 pub fn scope_sql() -> String {
     use std::fmt::Write;
-    let mut sql = format!("case when {CGM_SQL} then 'read:wearables'");
+    let cycle = crate::access::CYCLE_DATA;
+    let mut sql =
+        format!("case when d.doc_type = '{CYCLE_DOC_TYPE}' then '{cycle}' when {CGM_SQL} then 'read:wearables'");
     for (scope, types) in DOCUMENT_TYPE_SCOPES {
         let types = types.join("', '");
         let _ = write!(sql, " when d.doc_type in ('{types}') then '{scope}'");
@@ -2118,6 +2237,16 @@ mod tests {
                 "{table} is missing from oh_document_is_sensitive"
             );
         }
+        for table in ["cycle_entry", "cycle_interval"] {
+            assert!(
+                rule.contains(&format!("from {table} f join src s on s.id = f.src_id")),
+                "{table} is missing from oh_document_is_sensitive"
+            );
+        }
+        assert!(
+            rule.contains("from cycle_source_link l join src s on s.id = l.src_id"),
+            "cycle_source_link is missing from oh_document_is_sensitive"
+        );
     }
 
     /// An end record alone whose central directory is one byte over the upload budget.

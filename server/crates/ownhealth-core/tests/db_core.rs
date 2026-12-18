@@ -287,21 +287,21 @@ async fn migrations_are_idempotent_and_refuse_newer_or_edited_schemas() -> R {
 }
 
 #[tokio::test]
-async fn migration_1800_updates_the_rule_after_1799_was_applied() -> R {
+async fn migration_1801_updates_the_rule_after_1800_was_applied() -> R {
     use ownhealth_core::documents::{NewDocument, create_document};
     use ownhealth_core::provenance::create_src;
     use sha2::{Digest, Sha256};
 
     let db = TestDb::empty().await?;
     let all = migrate::embedded()?;
-    let before: Vec<_> = all.iter().filter(|m| m.version <= 1799).cloned().collect();
+    let before: Vec<_> = all.iter().filter(|m| m.version <= 1800).cloned().collect();
     migrate::migrate(&db.pool, &before).await?;
 
     let mut c = db.pool.acquire().await?;
-    let checksum: String = sqlx::query_scalar("select checksum from schema_migrations where version = 1799")
+    let checksum: String = sqlx::query_scalar("select checksum from schema_migrations where version = 1800")
         .fetch_one(&mut *c)
         .await?;
-    assert_eq!(checksum, before.last().expect("1799 is shipped").checksum);
+    assert_eq!(checksum, before.last().expect("1800 is shipped").checksum);
 
     let f = family(&mut c).await?;
     let profile = f.profile("alex");
@@ -334,7 +334,7 @@ async fn migration_1800_updates_the_rule_after_1799_was_applied() -> R {
         .bind(document)
         .fetch_one(&mut *c)
         .await?;
-    assert!(!before_sensitive, "1799 has no pregnancy branch yet");
+    assert!(!before_sensitive, "1800 has no pregnancy branch yet");
     drop(c);
 
     // This is the checksum failure caused by editing 1799 in cdbb1c5e.
@@ -347,13 +347,13 @@ async fn migration_1800_updates_the_rule_after_1799_was_applied() -> R {
         .expect_err("edited 1799 must be rejected");
     assert!(error.to_string().contains("forward-only"), "{error}");
 
-    assert!(migrate::migrate(&db.pool, &all).await?.contains(&1800));
+    assert!(migrate::migrate(&db.pool, &all).await?.contains(&1801));
     let mut c = db.pool.acquire().await?;
     let after_sensitive: bool = sqlx::query_scalar("select oh_document_is_sensitive($1)")
         .bind(document)
         .fetch_one(&mut *c)
         .await?;
-    assert!(after_sensitive, "1800 must cover pregnancy episodes");
+    assert!(after_sensitive, "1801 must cover pregnancy episodes");
     Ok(())
 }
 

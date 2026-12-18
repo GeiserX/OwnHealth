@@ -485,7 +485,8 @@ async fn a_retracted_pull_imports_again_when_it_comes_back() -> R {
 
     let (doc, _) = pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
     // what the retract route does
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, doc, "document retracted: test").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut tx, doc, "document retracted: test")
+        .await?;
     for item in open_items(&mut tx, p).await? {
         review::dismiss(&mut tx, item.id, fam.user("alex"), Some("document retracted")).await?;
     }
@@ -633,7 +634,8 @@ fn ldl_pending() -> Value {
 
 /// What the retract route does to a document: its facts withdrawn, its open items dismissed.
 async fn retract(conn: &mut PgConnection, fam: &Family, doc: Uuid) -> R {
-    ownhealth_ingest_structured::retract::retract_document_facts(&mut *conn, doc, "document retracted: test").await?;
+    ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut *conn, doc, "document retracted: test")
+        .await?;
     let items: Vec<Uuid> = sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
         .bind(doc)
         .fetch_all(&mut *conn)
@@ -877,7 +879,7 @@ async fn a_pull_moved_to_another_profile_imports_again_for_its_own() -> R {
         &searchset("a", vec![htn("1", "2015-03"), care_plan()]),
     )
     .await?;
-    // what assign_document does when the person moves the pull to Sam
+    // what assign_document_as_system does when the person moves the pull to Sam
     retract(&mut tx, &fam, doc).await?;
     sqlx::query("update document set status = 'active', profile_id = $1 where id = $2")
         .bind(fam.profile("sam"))
