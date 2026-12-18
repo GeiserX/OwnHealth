@@ -12003,15 +12003,34 @@ async fn unreadable_received_code_beside_readable_display_never_silently_convert
         ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "r12-blank-code", "FHIR").await?;
         tx.commit().await?;
     }
+    let blank_item: (Uuid, Value) = sqlx::query_as(
+        "select id, payload from review_item where profile_id = $1 and status = 'open' order by created_at desc limit 1",
+    )
+    .bind(pid)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        blank_item.1["observation"]["unit_ucum"].as_str(),
+        Some("mg/dL"),
+        "whitespace-only received code must fall back to display mg/dL on initial derivation: {}",
+        blank_item.1
+    );
+    assert!(
+        blank_item.1["observation"]["value_canonical"].is_string(),
+        "whitespace-only received code must derive canonical value on initial derivation: {}",
+        blank_item.1
+    );
+    let (s, out) = post(&a, "alex", &format!("/review/{}/accept", blank_item.0), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "accept blank-code: {out}");
     let blank_row = fixpoint_row(&a, pid, "Glucose Blank Code").await?;
     assert_eq!(
         blank_row.unit_ucum.as_deref(),
         Some("mg/dL"),
-        "whitespace-only received code must fall back to display mg/dL on initial derivation"
+        "whitespace-only received code must keep display mg/dL after accept"
     );
     assert!(
         blank_row.value_canonical.is_some(),
-        "whitespace-only received code must derive canonical value"
+        "whitespace-only received code must keep canonical value after accept"
     );
     {
         let mut conn = a.rt.pool.acquire().await?;

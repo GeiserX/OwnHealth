@@ -1571,7 +1571,12 @@ impl Run<'_> {
             .timing
             .unwrap_or_else(|| EffectiveTiming::unspecified(Utc::now().fixed_offset()));
         let when = timing.at();
-        let nonempty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
+        let nonempty = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
         let received_loinc = nonempty(&row.loinc);
         let received_ucum = nonempty(&row.unit_ucum);
         let loinc_ok = mapping::loinc_valid(row.loinc.as_deref());
