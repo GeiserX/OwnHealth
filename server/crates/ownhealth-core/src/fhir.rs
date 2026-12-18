@@ -1592,7 +1592,7 @@ mod tests {
             reexpressed: true,
             unit_cleared: false,
         });
-        let exported = Value::Object(Judged::of_new(&obs, timing).apply(Map::new()));
+        let exported = stored_observation(&obs, "final", timing, ValuePart::Resource);
         assert_eq!(
             exported["referenceRange"][0]["low"]["unit"],
             json!("mmol/L"),
@@ -1605,7 +1605,7 @@ mod tests {
         // Different-scale basis (mg/dL or mS/cm bounds next to mmol/L value) keeps the basis unit
         // AND emits its UCUM code so re-import reads it strictly (e.g. mS/cm stays millisiemens/cm).
         obs.ref_basis.as_mut().expect("basis").unit = Some("mS/cm".into());
-        let diff_scale = Value::Object(Judged::of_new(&obs, timing).apply(Map::new()));
+        let diff_scale = stored_observation(&obs, "final", timing, ValuePart::Resource);
         assert_eq!(diff_scale["referenceRange"][0]["low"]["unit"], json!("mS/cm"));
         assert_eq!(
             diff_scale["referenceRange"][0]["low"]["code"],
