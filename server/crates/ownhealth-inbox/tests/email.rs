@@ -1472,3 +1472,250 @@ async fn a_held_mail_waiting_two_days_keeps_its_key_and_file_through_the_sweep()
     assert_eq!(fresh.get_bytes(BlobOwner::Pending(qid), &sha)?, raw);
     Ok(())
 }
+
+#[tokio::test]
+async fn retry_locked_rechecks_original_moved_after_initial_read() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+
+    let env = Env::new().await?;
+    let source = env.mailbox(json!({})).await?;
+    let locked = lock(&slip(), "12345678Z")?;
+    let first = env
+        .ingest(&source, &lab_mail("race-move@labnorte.example", locked.clone()))
+        .await?;
+    assert_eq!(first.document_ids.len(), 1, "{first:?}");
+    let original = first.document_ids[0];
+    let alex = env.fam.profile("alex");
+    let lucia = env.fam.profile("lucia");
+    let mut c = env.db.pool.acquire().await?;
+    let rule = email::list_rules(&mut c, source.id).await?[0].id;
+    email::add_pdf_password(&mut c, &env.sb, rule, &SecretString::new("12345678Z"), Some("DNI")).await?;
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(original)
+        .fetch_one(&mut *c)
+        .await?;
+    drop(c);
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let pool = env.db.pool.clone();
+    let blobs = env.ctx.blobs.clone();
+    let sb = SecretBox::from_settings(&env.ctx.settings)?;
+    let retrying = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let opened = email::retry_locked_paused(&mut tx, &blobs, &sb, rule, Some((paused_tx, resume_rx)), None).await?;
+        tx.commit().await?;
+        anyhow::Ok(opened)
+    });
+
+    paused_rx.await?;
+
+    // Model the production move (`assign_locked_document`): copy the sealed blob to Lucia,
+    // reassign the document, dismiss its open review items, and drop Alex's unheld sealed copy.
+    let mut move_tx = env.db.pool.begin().await?;
+    ownhealth_core::arrive::store_bytes(&mut move_tx, &env.ctx.blobs, BlobOwner::Profile(lucia), locked).await?;
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(lucia)
+        .bind(original)
+        .execute(&mut *move_tx)
+        .await?;
+    let open_items: Vec<Uuid> =
+        sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open' order by id")
+            .bind(original)
+            .fetch_all(&mut *move_tx)
+            .await?;
+    assert_eq!(open_items.len(), 1, "{open_items:?}");
+    for item_id in open_items {
+        ownhealth_core::review::dismiss(
+            &mut move_tx,
+            item_id,
+            env.fam.user("alex"),
+            Some("document moved to another profile"),
+        )
+        .await?;
+    }
+    move_tx.commit().await?;
+
+    let mut drop_tx = env.db.pool.begin().await?;
+    let _ = ownhealth_core::blobs::remove_unheld_upload(&mut drop_tx, &env.ctx.blobs, alex, &sha).await?;
+    drop_tx.commit().await?;
+
+    let _ = resume_tx.send(());
+    let opened = retrying.await??;
+    assert!(
+        opened.is_empty(),
+        "retry_locked should skip an original whose move dismissed its open item: {opened:?}"
+    );
+    let derived_copies: i64 = sqlx::query_scalar("select count(*) from document where derived_from = $1")
+        .bind(original)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(derived_copies, 0, "no unlocked copy should be filed after a move");
+    let (item_status, decision_reason): (String, Option<String>) = sqlx::query_as(
+        "select status, decision_reason from review_item where document_id = $1 and kind = 'encrypted_document'",
+    )
+    .bind(original)
+    .fetch_one(&env.db.pool)
+    .await?;
+    assert_eq!(item_status, "dismissed");
+    assert_eq!(decision_reason.as_deref(), Some("document moved to another profile"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_locked_unlocks_original_released_to_another_profile() -> R {
+    let env = Env::new().await?;
+    let source = env.mailbox(json!({})).await?;
+    let lucia = env.fam.profile("lucia");
+    let locked = lock(&slip(), "12345678Z")?;
+    let raw = lab_mail("released-other@labnorte.example", locked);
+    let mut tx = env.db.pool.begin().await?;
+    let first = email::ingest_message(&mut tx, &env.ctx.blobs, Some(&env.sb), &source, &raw, Some(lucia)).await?;
+    tx.commit().await?;
+    assert_eq!(first.document_ids.len(), 1, "{first:?}");
+    let original = first.document_ids[0];
+    let mut c = env.db.pool.acquire().await?;
+    let rule = email::list_rules(&mut c, source.id).await?[0].id;
+    email::add_pdf_password(&mut c, &env.sb, rule, &SecretString::new("12345678Z"), Some("DNI")).await?;
+    drop(c);
+
+    let opened = retry(&env, rule).await?;
+    assert_eq!(
+        opened.len(),
+        1,
+        "locked PDF released to another profile should still unlock: {opened:?}"
+    );
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(opened[0])
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(owner, lucia);
+    let derived: Option<Uuid> = sqlx::query_scalar("select derived_from from document where id = $1")
+        .bind(opened[0])
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(derived, Some(original));
+    Ok(())
+}
+
+#[tokio::test]
+async fn move_waits_for_retry_locked_held_locks() -> R {
+    use std::time::{Duration, Instant};
+
+    use ownhealth_core::lock_set::{RowMode, lock_document, lock_profile};
+
+    let env = Env::new().await?;
+    let source = env.mailbox(json!({})).await?;
+    let locked = lock(&slip(), "12345678Z")?;
+    let first = env
+        .ingest(&source, &lab_mail("wait-move@labnorte.example", locked))
+        .await?;
+    assert_eq!(first.document_ids.len(), 1, "{first:?}");
+    let original = first.document_ids[0];
+    let alex = env.fam.profile("alex");
+    let lucia = env.fam.profile("lucia");
+    let mut c = env.db.pool.acquire().await?;
+    let rule = email::list_rules(&mut c, source.id).await?[0].id;
+    email::add_pdf_password(&mut c, &env.sb, rule, &SecretString::new("12345678Z"), Some("DNI")).await?;
+    drop(c);
+
+    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let pool = env.db.pool.clone();
+    let blobs = env.ctx.blobs.clone();
+    let sb = SecretBox::from_settings(&env.ctx.settings)?;
+    let retrying = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await?;
+        let _ = pid_tx.send(pid);
+        let opened = email::retry_locked_paused(&mut tx, &blobs, &sb, rule, None, Some((paused_tx, resume_rx))).await?;
+        tx.commit().await?;
+        anyhow::Ok(opened)
+    });
+
+    let retry_pid = pid_rx.await?;
+    paused_rx.await?;
+
+    let move_pool = env.db.pool.clone();
+    let moving = tokio::spawn(async move {
+        let mut tx = move_pool.begin().await?;
+        let _ = lock_profile(&mut tx, alex, RowMode::NoKeyUpdate).await?;
+        let _ = lock_document(&mut tx, original, RowMode::NoKeyUpdate).await?;
+        sqlx::query("update document set profile_id = $1 where id = $2")
+            .bind(lucia)
+            .bind(original)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        anyhow::Ok(())
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut blocked = false;
+    while Instant::now() < deadline {
+        if moving.is_finished() {
+            break;
+        }
+        blocked = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(retry_pid)
+        .fetch_one(&env.db.pool)
+        .await?;
+        if blocked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(blocked, "move did not wait on retry_locked's held locks");
+
+    let _ = resume_tx.send(());
+    let opened = retrying.await??;
+    moving.await??;
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    let unlocked_owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(opened[0])
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(unlocked_owner, alex);
+    let original_owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(original)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(original_owner, lucia);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_retry_locked_calls_unlock_once() -> R {
+    let env = Env::new().await?;
+    let source = env.mailbox(json!({})).await?;
+    let locked = lock(&slip(), "12345678Z")?;
+    let first = env
+        .ingest(&source, &lab_mail("concurrent@labnorte.example", locked))
+        .await?;
+    assert_eq!(first.document_ids.len(), 1, "{first:?}");
+    let original = first.document_ids[0];
+    let mut c = env.db.pool.acquire().await?;
+    let rule = email::list_rules(&mut c, source.id).await?[0].id;
+    email::add_pdf_password(&mut c, &env.sb, rule, &SecretString::new("12345678Z"), Some("DNI")).await?;
+    drop(c);
+
+    let (a, b) = tokio::join!(retry(&env, rule), retry(&env, rule));
+    let (a, b) = (a?, b?);
+    assert_eq!(
+        a.len() + b.len(),
+        1,
+        "expected one unlocked copy total: a={a:?}, b={b:?}"
+    );
+    let derived: i64 = sqlx::query_scalar("select count(*) from document where derived_from = $1")
+        .bind(original)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(derived, 1);
+    Ok(())
+}
