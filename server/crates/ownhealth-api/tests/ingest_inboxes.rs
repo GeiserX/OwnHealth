@@ -822,7 +822,7 @@ async fn the_shortcut_pushes_with_a_token_bound_to_one_profile() -> R {
 /// why (a deleted inbox took its run with it, which is no fault of the push).
 #[tokio::test]
 async fn a_shortcut_push_whose_inbox_changed_while_it_was_sent_files_nothing() -> R {
-    for change in ["moved", "deleted"] {
+    for change in ["moved", "deleted", "re-enabled"] {
         let a = app().await?;
         let (source, token) = push_source(&a, "shortcut", Some("lucia")).await?;
         let pdf = report("LN-SC-STALE");
@@ -853,13 +853,24 @@ async fn a_shortcut_push_whose_inbox_changed_while_it_was_sent_files_nothing() -
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let changed = match change {
-                "moved" => sqlx::query("update source set profile_id = $2 where id = $1")
-                    .bind(source.id)
-                    .bind(a.family.profile("carmen")),
-                _ => sqlx::query("delete from source where id = $1").bind(source.id),
-            };
-            changed.execute(&a.rt.pool).await?;
+            if change == "re-enabled" {
+                let mut c = a.rt.pool.acquire().await?;
+                for enabled in [false, true] {
+                    let patch = sources::SourcePatch {
+                        enabled: Some(enabled),
+                        ..Default::default()
+                    };
+                    sources::update_source(&mut c, source.id, &patch).await?;
+                }
+            } else {
+                let changed = match change {
+                    "moved" => sqlx::query("update source set profile_id = $2 where id = $1")
+                        .bind(source.id)
+                        .bind(a.family.profile("carmen")),
+                    _ => sqlx::query("delete from source where id = $1").bind(source.id),
+                };
+                changed.execute(&a.rt.pool).await?;
+            }
             send.unbounded_send(Ok(tail.to_vec()))?;
             send.close_channel();
             anyhow::Ok(())
@@ -881,6 +892,17 @@ async fn a_shortcut_push_whose_inbox_changed_while_it_was_sent_files_nothing() -
             let owner = ownhealth_core::blobs::BlobOwner::Profile(a.family.profile(who));
             assert!(!a.rt.blobs.exists(owner, &sha), "{change}: a copy for {who}");
         }
+        if change == "re-enabled" {
+            let (status, value) = a
+                .send(push(
+                    "/ingest/shortcut",
+                    &[("authorization", &format!("Bearer {token}"))],
+                    body.clone(),
+                )?)
+                .await?;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            assert_eq!(value["items"][0]["outcome"], "queued");
+        }
         if change == "moved" {
             let run = last_run(&a, source.id).await?;
             assert_eq!(
@@ -890,6 +912,55 @@ async fn a_shortcut_push_whose_inbox_changed_while_it_was_sent_files_nothing() -
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shortcut_waiting_for_a_file_does_not_block_disabling_its_source() -> R {
+    use ownhealth_core::lock_set::{self, BlobMode};
+    let a = app().await?;
+    let (source, token) = push_source(&a, "shortcut", Some("lucia")).await?;
+    let pdf = report("LN-SC-LOCK");
+    let sha: String = sqlx::query_scalar("select encode(sha256($1), 'hex')")
+        .bind(&pdf)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let mut gate = a.rt.pool.begin().await?;
+    lock_set::lock_blob(&mut gate, a.family.profile("lucia"), &sha, BlobMode::Exclusive).await?;
+    let req = push(
+        "/ingest/shortcut",
+        &[("authorization", &format!("Bearer {token}"))],
+        multipart(&[], &[("file", "Report.pdf", &pdf)]),
+    )?;
+    let disable = async {
+        let started = Instant::now();
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_locks where locktype = 'advisory' and not granted
+                 and pg_backend_pid() = any(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *gate)
+            .await?;
+            if waiting {
+                break;
+            }
+            anyhow::ensure!(started.elapsed() < Duration::from_secs(15), "no wait for the file");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        sqlx::query("set local lock_timeout = '1s'").execute(&mut *gate).await?;
+        sqlx::query("update source set enabled = false where id = $1")
+            .bind(source.id)
+            .execute(&mut *gate)
+            .await?;
+        gate.commit().await?;
+        anyhow::Ok(())
+    };
+    let (pushed, disabled) = tokio::join!(a.send(req), disable);
+    disabled?;
+    let (status, value) = pushed?;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["detail"]["message"], sources::STALE_DELIVERY);
+    assert_eq!(a.count("select count(*) from document").await?, 0);
     Ok(())
 }
 

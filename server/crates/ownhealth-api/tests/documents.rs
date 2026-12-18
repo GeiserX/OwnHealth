@@ -313,6 +313,68 @@ async fn tokens_need_their_scopes_and_other_households_see_nothing() -> R {
 }
 
 #[tokio::test]
+async fn a_legacy_gadgetbridge_peer_requires_confirmation_before_losing_readings() -> R {
+    let a = app().await?;
+    let profile = a.fam.profile("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    let mut ids = Vec::new();
+    for bytes in [b"older".as_slice(), b"newer".as_slice()] {
+        let sha =
+            a.rt.blobs
+                .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile), bytes)?;
+        let doc = create_document(
+            &mut c,
+            &NewDocument {
+                doc_type: Some("wearables"),
+                ..NewDocument::upload(
+                    a.fam.household_id,
+                    Some(profile),
+                    &sha,
+                    "application/vnd.sqlite3",
+                    bytes.len() as i64,
+                )
+            },
+        )
+        .await?;
+        let summary = json!({"import":{"accepted":1},"gadgetbridge":{"samples":1}});
+        sqlx::query("update document set flags = $2 where id = $1")
+            .bind(doc.id)
+            .bind(summary)
+            .execute(&mut *c)
+            .await?;
+        ids.push(doc.id);
+    }
+    let newer = ids[1];
+    sqlx::query("with s as (insert into wearable_source (profile_id, provider, device) values ($1, 'gadgetbridge', 'Band') returning id)
+                 insert into wearable_sample (profile_id, metric, t, v, source_id, document_id)
+                 select $1, 'hr_resting', now(), 58, id, $2 from s")
+        .bind(profile).bind(newer).execute(&mut *c).await?;
+    drop(c);
+    let path = format!("/documents/{newer}/retract");
+    let r = post(&a, "alex", &path, json!({"reason":"wrong file"})).await?;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+    assert_eq!(r.json()["detail"]["code"], "gadgetbridge_recovery_unverified");
+    let intact: bool = sqlx::query_scalar(
+        "select exists (select 1 from wearable_sample s join document d on d.id = s.document_id
+        where d.id = $1 and d.status = 'active' and d.flags ? 'import')",
+    )
+    .bind(newer)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert!(intact);
+    let r = post(
+        &a,
+        "alex",
+        &path,
+        json!({"reason":"wrong file", "accept_unverified_recovery": true}),
+    )
+    .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert_eq!(r.json()["deleted_wearable_samples"], 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn assign_and_retract() -> R {
     let a = app().await?;
     let doc = imported(&a).await?;
