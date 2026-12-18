@@ -1867,3 +1867,30 @@ async fn contradictory_aliases_are_unmapped_even_for_a_familiar_name() -> R {
     assert_ne!(tied.alias_group, "total_protein");
     Ok(())
 }
+
+/// Globulin printed in g/L under a g/dL unit, or with a lost decimal point, is ten times too high:
+/// the limits hold it for review. A usual value, and a usual albumin/globulin ratio, pass.
+#[tokio::test]
+async fn test_globulin_and_its_ratio_on_the_wrong_scale_wait_in_review() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let en = || Opt {
+        lang: Some("en"),
+        ..Opt::default()
+    };
+    for (name, value, unit, implausible) in [
+        ("Globulin", "2.8", Some("g/dL"), false),
+        ("Globulin", "28", Some("g/L"), false),
+        ("Globulin", "28", Some("g/dL"), true),
+        ("Globulin", "0.028", Some("g/dL"), true),
+        ("Albumin/Globulin Ratio", "1.6", None, false),
+        ("Albumin/Globulin Ratio", "16", None, true),
+        ("Albumin/Globulin Ratio", "0.016", None, true),
+    ] {
+        let n = row_with(&mut tx, &f, name, value, unit, None, en()).await?;
+        assert_eq!(has(&n, "implausible"), implausible, "{name} {value}: {:?}", failed(&n));
+        assert_eq!(failed(&n).is_empty(), !implausible, "{name} {value}: {:?}", failed(&n));
+    }
+    Ok(())
+}
