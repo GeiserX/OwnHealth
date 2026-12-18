@@ -89,9 +89,9 @@ struct CycleResultBatch {
 }
 
 impl CycleResultBatch {
-    async fn read(conn: &mut PgConnection, perms: &[Permission], items: &[ReviewItem]) -> R<Self> {
+    async fn read(conn: &mut PgConnection, perms: &[Permission], items: &[&ReviewItem]) -> R<Self> {
         let mut grouped: HashMap<(Uuid, String), (&Permission, Vec<Uuid>)> = HashMap::new();
-        for item in items {
+        for &item in items {
             if item.kind != ownhealth_core::review::MCP_CHANGE_KIND || item.status != "accepted" {
                 continue;
             }
@@ -453,6 +453,8 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     // returned.
     let mut shown_ids: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
+    let mut page: Vec<(usize, ReviewItem)> = Vec::new();
+    let mut review_batches: Vec<ReviewBatch> = Vec::new();
     let mut skipped = 0;
     let kinds = [
         (ownhealth_imaging::import::REVIEW_KIND, imaging_profiles.as_slice()),
@@ -469,15 +471,16 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         },
         &kinds,
     );
-    while filter_readable && (out.len() as i64) < limit {
+    while filter_readable && (page.len() as i64) < limit {
         let batch = scan.next(&mut tx).await?;
         if batch.is_empty() {
             break;
         }
         let cycle = ReviewBatch::read(&mut tx, &batch).await?;
-        let cycle_results = CycleResultBatch::read(&mut tx, &perms, &batch).await?;
+        let batch_idx = review_batches.len();
+        let mut kept_any = false;
         for i in batch {
-            if (out.len() as i64) >= limit {
+            if (page.len() as i64) >= limit {
                 break;
             }
             let show = match i.profile_id {
@@ -501,20 +504,30 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                 skipped += 1;
                 continue;
             }
-            // `-> dict`: pydantic's JSON mode writes the datetimes with `Z` (GET /review/{id} did not)
-            let Some(mut v) = item_out(&mut tx, &perms, &i, &cycle, &cycle_results).await? else {
-                continue;
-            };
-            if let Some(p) = i.profile_id.and_then(|pid| by_profile.get(&pid))
-                && !visible(&i, &p.own_only())
-            {
-                p.read_scopes();
-            }
-            pydantic_datetimes(&mut v, &["decided_at", "created_at"]);
-            hide_unread_document(&mut tx, &perms, &i, &mut v).await?;
-            shown_ids.push(i.id.to_string());
-            out.push(v);
+            page.push((batch_idx, i));
+            kept_any = true;
         }
+        if kept_any {
+            review_batches.push(cycle);
+        }
+    }
+    let page_items: Vec<&ReviewItem> = page.iter().map(|(_, i)| i).collect();
+    let cycle_results = CycleResultBatch::read(&mut tx, &perms, &page_items).await?;
+    for (batch_idx, i) in page {
+        let cycle = &review_batches[batch_idx];
+        // `-> dict`: pydantic's JSON mode writes the datetimes with `Z` (GET /review/{id} did not)
+        let Some(mut v) = item_out(&mut tx, &perms, &i, cycle, &cycle_results).await? else {
+            continue;
+        };
+        if let Some(p) = i.profile_id.and_then(|pid| by_profile.get(&pid))
+            && !visible(&i, &p.own_only())
+        {
+            p.read_scopes();
+        }
+        pydantic_datetimes(&mut v, &["decided_at", "created_at"]);
+        hide_unread_document(&mut tx, &perms, &i, &mut v).await?;
+        shown_ids.push(i.id.to_string());
+        out.push(v);
     }
     let household = principal.household_id.unwrap_or_default();
     // per kind for the Import & review cards, which would otherwise count only this page
