@@ -11955,5 +11955,69 @@ async fn unreadable_received_code_beside_readable_display_never_silently_convert
             "{tag}: manual correction must not silently convert unreadable code {code}"
         );
     }
+
+    // CR 4978580701: a whitespace-only received FHIR `valueQuantity.code` ("   ") beside a
+    // readable display ("mg/dL") must be treated as absent during initial derivation so import
+    // derives "mg/dL" and rederive produces 0 diffs.
+    let blank_code_bundle = json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [
+            {
+                "resource": {
+                    "resourceType": "Patient",
+                    "id": "alex-rivera",
+                    "name": [{"text": "Alex Rivera"}],
+                    "birthDate": "2008-12-07"
+                }
+            },
+            {
+                "resource": {
+                    "resourceType": "Observation",
+                    "id": "obs-blank-code",
+                    "status": "final",
+                    "category": [{"coding": [{"code": "laboratory"}]}],
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}], "text": "Glucose Blank Code"},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": AT18,
+                    "valueQuantity": {
+                        "value": 92,
+                        "unit": "mg/dL",
+                        "system": "http://unitsofmeasure.org",
+                        "code": "   "
+                    }
+                }
+            }
+        ]
+    });
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&blank_code_bundle)?, false)?;
+    let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+    {
+        let mut conn = a.rt.pool.acquire().await?;
+        let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("profile"))?;
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "r12-blank-code", "FHIR").await?;
+        tx.commit().await?;
+    }
+    let blank_row = fixpoint_row(&a, pid, "Glucose Blank Code").await?;
+    assert_eq!(
+        blank_row.unit_ucum.as_deref(),
+        Some("mg/dL"),
+        "whitespace-only received code must fall back to display mg/dL on initial derivation"
+    );
+    assert!(
+        blank_row.value_canonical.is_some(),
+        "whitespace-only received code must derive canonical value"
+    );
+    {
+        let mut conn = a.rt.pool.acquire().await?;
+        assert_eq!(
+            ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?,
+            0,
+            "rederive must produce 0 diffs for whitespace-only received code"
+        );
+    }
     Ok(())
 }
