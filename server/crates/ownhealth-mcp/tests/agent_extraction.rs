@@ -1118,8 +1118,11 @@ async fn an_accepted_grounded_agent_row_opens_its_unextracted_page_to_a_reader_o
     Ok(())
 }
 
+/// The page an ungrounded row cites is only the agent's claim: the word layer did not find the value
+/// there. Accepting the row keeps that page on its source for the panel, but it is no evidence that
+/// the page was extracted, so the page stays withheld from a reader of one category.
 #[tokio::test]
-async fn an_accepted_ungrounded_agent_row_opens_its_unextracted_page_like_a_grounded_one() -> R {
-    assert!(page_opens_after_accepting(false).await?);
+async fn an_accepted_ungrounded_agent_row_keeps_its_unextracted_page_withheld() -> R {
+    assert!(!page_opens_after_accepting(false).await?);
     Ok(())
 }

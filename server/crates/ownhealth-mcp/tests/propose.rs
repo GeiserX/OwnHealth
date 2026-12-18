@@ -207,6 +207,44 @@ async fn an_accepted_row_citing_a_page_outside_the_document_keeps_no_page() -> R
     Ok(())
 }
 
+/// A document whose pages are not counted yet (`pages` null) has no bound to check against: the
+/// source keeps the page the agent cited, as the check at propose time does.
+#[tokio::test]
+async fn an_accepted_row_on_a_document_with_no_page_count_keeps_its_page() -> R {
+    let w = world().await?;
+    sqlx::query("update document set pages = null where id = $1")
+        .bind(w.doc_id)
+        .execute(&w.db.pool)
+        .await?;
+    let doc = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
+    let payload = json!({"doc_id": doc, "rows": [
+        {"name": "Hierro", "value": "1,62", "unit": "mg/dL", "date": "2026-09-14", "page": 1},
+    ]});
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call_tool(
+            "propose",
+            json!({"profile": "alex", "kind": "observations", "payload": payload}),
+        )
+        .await?
+        .ok();
+    let d = &env["data"];
+    assert_eq!(d["rows"][0]["grounded"], false, "{d}");
+    let it = item(&w, d["proposal_id"].as_str().unwrap_or_default()).await?;
+
+    let mut conn = w.conn().await?;
+    let created = review::accept(&mut conn, item_id(&it)?, w.user("alex"), None).await?;
+    let (src_document, page): (Option<Uuid>, Option<i32>) = sqlx::query_as(
+        "select s.document_id, s.page_no from observation o join src s on s.id = o.src_id where o.id = $1",
+    )
+    .bind(created[0])
+    .fetch_one(&mut *conn)
+    .await?;
+    assert_eq!(src_document, Some(w.doc_id));
+    assert_eq!(page, Some(1), "an unknown page count keeps the cited page");
+    Ok(())
+}
+
 #[tokio::test]
 async fn proposals_treat_withheld_pages_like_an_unknown_document() -> R {
     let w = world().await?;
