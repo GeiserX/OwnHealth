@@ -1,0 +1,53 @@
+name: Reproduce device delivery and recovery regressions
+on:
+  push:
+    branches: [ci/365-red]
+permissions:
+  contents: read
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.11
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: server
+    env:
+      OWNHEALTH_TEST_ADMIN_URL: postgresql://postgres:postgres@127.0.0.1:55432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server
+          # PRs read main's caches and never write their own: a per-PR cache evicts main's (10 GB repo cap)
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # rust-cache hashes Cargo.lock and the member manifests, not this root one, so a [profile]
+          # change would never reach main's cache; its hash in the key gives a fresh cache instead
+          key: ${{ hashFiles('server/Cargo.toml') }}
+      - name: PDFium (pinned, sha256-checked)
+        working-directory: .
+        run: bash scripts/fetch-pdfium.sh linux-x64
+      - run: mkdir -p static
+      - run: >-
+          cargo test --locked --no-fail-fast -p ownhealth-api -p ownhealth-devices
+          --test ingest_inboxes --test documents --test gadgetbridge --
+          a_shortcut_waiting_for_a_file a_shortcut_push_whose_inbox_changed
+          a_legacy_gadgetbridge_peer an_unsupported_sample_table a_mixed_legacy_export
