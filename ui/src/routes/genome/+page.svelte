@@ -17,7 +17,7 @@
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
-	import { genomeEmpty, gridCall, limitLines, releaseParts, resultCell as resultCellOf, svNote } from '#lib/logic/genome';
+	import { genomeEmpty, gridCall, groupHla, hlaMoreInOwnGenome, hlaResult, limitLines, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
 	import { reinterpText } from '#lib/logic/inbox';
 	import { app, currentProfile } from '#lib/state/app.svelte';
 
@@ -135,13 +135,22 @@
 	const g = $derived(gen.data);
 	const ds = $derived(g?.dataset ?? null);
 	const v = (f: GenomeFindingFull, k: string) => f.value?.[k] as string | number | boolean | string[] | undefined;
-	function variantCell(f: GenomeFindingFull): string {
+	function variantCell(f: GenomeFindingFull & { hla_markers?: HlaMarker[] }): string {
 		if (f.category === 'prs') return String(v(f, 'pgs_id') ?? '');
+		if (f.hla_markers) return f.hla_markers.map((m) => m.marker).join(', ');
 		if (f.category === 'hla') return String(v(f, 'marker') ?? '');
 		const ids = f.variants?.length ? f.variants.map((x) => x.rsid).filter(Boolean) : [f.rsid];
 		return [ids.join(', '), f.hgvs].filter(Boolean).join(' · ');
 	}
 	const resultCell = (f: GenomeFindingFull) => resultCellOf(f, t, tf);
+	// One table row per HLA gene: OwnGenome writes one finding per tested allele with the same typing.
+	const rows = $derived(groupHla(g?.findings ?? []));
+	const rowResult = (f: GenomeFindingFull & { hla_markers?: HlaMarker[] }) =>
+		f.hla_markers ? hlaResult(v(f, 'alleles') as string[] | undefined, f.hla_markers, t) : resultCell(f);
+	// The finding a withdraw button acts on: each tested allele of an HLA row is its own finding.
+	const wdTargets = (f: GenomeFindingFull & { hla_markers?: HlaMarker[] }) =>
+		f.hla_markers && f.hla_markers.length > 1 ? f.hla_markers.map((m) => ({ id: m.id, label: m.marker.replace(/^HLA-/, '') })) : [{ id: f.id, label: '' }];
+	const hlaMore = $derived(hlaMoreInOwnGenome(g?.findings ?? []));
 	function noteCell(f: GenomeFindingFull): string {
 		const parts = [f.evidence_native, f.clinvar ? `VariationID ${f.clinvar.variation_id}` : null, f.drugs?.length ? f.drugs.join(', ') : null];
 		return parts.filter(Boolean).join(' · ');
@@ -311,13 +320,13 @@
 				<tr><th>{t('i2_g_cat')}</th><th>{t('i2_g_gene')}</th><th>{t('i2_g_var')}</th><th>{t('i2_g_res')}</th><th>{t('i2_g_ev')}</th><th>{t('i2_g_conf')}</th><th>{t('i2_g_cs')}</th><th>{t('i2_g_note')}</th></tr>
 			</thead>
 			<tbody>
-				{#each g.findings as f (f.id)}
+				{#each rows as f (f.id)}
 					<tr id="f-{f.id}" class:sens={f.sensitive}>
-						<td><span class="chip" title={f.category}>{catLabel(f.category)}</span></td>
+						<td><span class="chip" title={f.category}>{catLabel(f.category)}</span>{#each (f.hla_markers ?? []).slice(1) as m (m.id)}<span id="f-{m.id}"></span>{/each}</td>
 						<td><b>{f.gene ?? '—'}</b></td>
 						<td class="mono muted">{variantCell(f)}</td>
 						<td>
-							<button class="lnk" onclick={() => openSource(f.src)} title={t('open_src')}>{resultCell(f)}</button>
+							<button class="lnk" onclick={() => openSource(f.src)} title={t('open_src')}>{rowResult(f)}</button>
 							{#if f.stale}<span class="pill p-stale" style="margin-left:6px" title={staleTitle(f.stale)}><i aria-hidden="true"></i>{t('gen_stale')}</span>{/if}
 							{#if f.prs?.reason_code}<div class="dim" style="font-size:11px">{t('gen_prs_' + f.prs.reason_code)}</div>{/if}
 							{#if f.confirm_clinically || f.chip_note}<div class="dim" style="font-size:11px">{t('i2_confirm_clin')}</div>{/if}
@@ -335,19 +344,21 @@
 									<button class="btn sm" onclick={() => consent(false)}>{t('i2_hide_btn')}</button>
 								</div>
 							{/if}
-							{#if canWrite && withdrawing !== f.id}
-								<div style="margin-top:4px"><button class="btn sm" onclick={() => openWithdraw(f.id)}>{t('gen_wd_btn')}</button></div>
-							{/if}
-							{#if withdrawing === f.id}
-								<form use:appForm class="wdform" onsubmit={(e) => { e.preventDefault(); withdraw(f.id); }} use:focusOnOpen={{ oncancel: () => (withdrawing = null) }}>
-									<label for="wd-{f.id}" class="dim">{t('gen_wd_q')}</label>
-									<textarea id="wd-{f.id}" class="p2in" rows="2" maxlength="2000" required autocomplete="off" bind:value={wdReason}></textarea>
-									<div class="p2row">
-										<button class="btn sm pri" type="submit" disabled={wdBusy || !wdReason.trim()}>{t('gen_wd_go')}</button>
-										<button class="btn sm" type="button" onclick={() => (withdrawing = null)}>{t('i2_cancel')}</button>
-									</div>
-								</form>
-							{/if}
+							{#each wdTargets(f) as w (w.id)}
+								{#if canWrite && withdrawing !== w.id}
+									<div style="margin-top:4px"><button class="btn sm" onclick={() => openWithdraw(w.id)}>{t('gen_wd_btn')}{w.label ? ' ' + w.label : ''}</button></div>
+								{/if}
+								{#if withdrawing === w.id}
+									<form use:appForm class="wdform" onsubmit={(e) => { e.preventDefault(); withdraw(w.id); }} use:focusOnOpen={{ oncancel: () => (withdrawing = null) }}>
+										<label for="wd-{w.id}" class="dim">{t('gen_wd_q')}{w.label ? ' (' + w.label + ')' : ''}</label>
+										<textarea id="wd-{w.id}" class="p2in" rows="2" maxlength="2000" required autocomplete="off" bind:value={wdReason}></textarea>
+										<div class="p2row">
+											<button class="btn sm pri" type="submit" disabled={wdBusy || !wdReason.trim()}>{t('gen_wd_go')}</button>
+											<button class="btn sm" type="button" onclick={() => (withdrawing = null)}>{t('i2_cancel')}</button>
+										</div>
+									</form>
+								{/if}
+							{/each}
 						</td>
 					</tr>
 				{/each}
@@ -416,6 +427,7 @@
 		</span>
 		<span style="margin-left:auto">{t('i2_ev_legend')}</span>
 	</div>
+	{#if hlaMore}<div class="note" style="margin-top:6px">{t('gen_hla_more')} <a href={OWNGENOME} target="_blank" rel="noopener">OwnGenome</a></div>{/if}
 	<div class="note" style="margin-top:6px">{g.notice_code ? t('i2_gen_notice') : plain(g.notice)}</div>
 {/if}
 

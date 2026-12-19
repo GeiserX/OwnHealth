@@ -1098,6 +1098,7 @@ export const fr: Table = {
 	ir_pdf_password: "PDF protégé par mot de passe : enregistrez une copie sans mot de passe et envoyez-la.",
 	i2_gen_from2: "réalise l'analyse génomique (WGS ou puce grand public) et écrit genome-facts.json et le VCF. OwnHealth ne fait que les importer ; il n'a pas de moteur génomique.",
 	i2_coverage: "Couverture",
+	gen_hla_more: "HLA-C, les gènes de classe II (DRB1, DQA1, DQB1) et le résultat DQ2/DQ8 de la maladie cœliaque figurent dans le rapport d'OwnGenome. Son genome-facts.json ne contient pour l'instant que les allèles HLA liés aux médicaments.",
 	i2_cov_line: "{a} gènes cibles évalués sur {n}",
 	i2_cov_partial: "partielle",
 	i2_cs_na: "pour les typages et les scores",
