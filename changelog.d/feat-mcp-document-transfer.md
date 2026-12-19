@@ -1,1 +1,0 @@
-- **MCP document catalogue and reviewed imports.** Agents can find documents their profile grant allows and send a PDF, image, FHIR file or C-CDA document for review. Retrying a transfer keeps the same review item.

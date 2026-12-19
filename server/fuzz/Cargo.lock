@@ -1962,7 +1962,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "ownhealth-core"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-genome"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-ingest-pdf"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-ingest-structured"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-normalize"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "chrono",
  "futures",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-ops"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-rules"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "chrono",
