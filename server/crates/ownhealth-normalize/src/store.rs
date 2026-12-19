@@ -56,7 +56,14 @@ async fn profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<ProfileFac
 /// True when a current pregnancy episode of the profile covers `date`: from its start (or 280 days
 /// before its due date) to its end (or 42 days after its due date, or 300 days after its start when
 /// it states neither).
+/// A database not yet migrated to the pregnancy table (a demo seeded before an upgrade) records none.
 pub async fn pregnant_on(conn: &mut PgConnection, profile_id: Uuid, date: NaiveDate) -> Result<bool> {
+    let recorded: bool = sqlx::query_scalar("select to_regclass('pregnancy_episode') is not null")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !recorded {
+        return Ok(false);
+    }
     Ok(sqlx::query_scalar(
         "select exists (select 1 from pregnancy_episode where profile_id = $1 and status = 'current' \
          and superseded_at is null \
