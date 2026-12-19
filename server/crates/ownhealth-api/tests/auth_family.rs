@@ -615,3 +615,256 @@ async fn only_an_owner_invites_a_member() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn unenrolled_invitee_can_be_renamed_and_removed() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+
+    // Invite a member with a mistaken name, then let the invite expire.
+    let inv = alex
+        .post(
+            "/api/household/invites",
+            &json!({"display_name": "Pasted Mistake", "locale": "en"}),
+        )
+        .await?;
+    assert_eq!(inv.status, StatusCode::CREATED);
+    let uid = inv.json["user_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing user_id"))?
+        .to_string();
+    let uid_uuid = Uuid::parse_str(&uid)?;
+    sqlx::query("update auth_challenge set expires_at = now() - interval '1 day' where user_id = $1")
+        .bind(uid_uuid)
+        .execute(env.pool())
+        .await?;
+
+    // Confirm the expired invitee is listed with enrolled=false, invite_pending=false.
+    let members = alex.get("/api/household").await?.json["members"].clone();
+    let found = members
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["user_id"] == uid)
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        (&found["display_name"], &found["enrolled"], &found["invite_pending"]),
+        (&json!("Pasted Mistake"), &json!(false), &json!(false))
+    );
+
+    // A non-owner (viewer-only member) cannot rename or remove an invitee.
+    let viewer_id: Uuid = sqlx::query_scalar(
+        "insert into app_user (household_id, display_name, locale) \
+         select household_id, 'Viewer Guest', 'en' from app_user where id = $1 returning id",
+    )
+    .bind(env.user("alex"))
+    .fetch_one(env.pool())
+    .await?;
+    sqlx::query(
+        "insert into profile_grant (user_id, profile_id, role, categories) values ($1, $2, 'viewer', array['labs'])",
+    )
+    .bind(viewer_id)
+    .bind(env.profile("alex"))
+    .execute(env.pool())
+    .await?;
+    let mut viewer = env.as_user(viewer_id).await?;
+    let r = viewer
+        .put(
+            &format!("/api/household/members/{uid}"),
+            &json!({"display_name": "Should Fail"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = viewer.delete(&format!("/api/household/members/{uid}")).await?;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // An enrolled member cannot be renamed or removed through these routes.
+    let sam_id = env.user("sam");
+    let r = alex
+        .put(
+            &format!("/api/household/members/{sam_id}"),
+            &json!({"display_name": "Not Allowed"}),
+        )
+        .await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "member_enrolled"));
+    let r = alex.delete(&format!("/api/household/members/{sam_id}")).await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "member_enrolled"));
+
+    // Owner renames the expired invitee.
+    let r = alex
+        .put(
+            &format!("/api/household/members/{uid}"),
+            &json!({"display_name": "Elena Ruiz"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["display_name"], "Elena Ruiz");
+    let members = alex.get("/api/household").await?.json["members"].clone();
+    let renamed = members
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["user_id"] == uid)
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(renamed["display_name"], "Elena Ruiz");
+
+    // Owner removes the expired invitee; they disappear from GET /api/household.
+    let r = alex.delete(&format!("/api/household/members/{uid}")).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["removed"], true);
+    let members = alex.get("/api/household").await?.json["members"].clone();
+    let gone = members.as_array().into_iter().flatten().find(|m| m["user_id"] == uid);
+    assert!(gone.is_none(), "removed invitee still listed: {gone:?}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn invitee_management_preserves_guardian_auth_and_protects_grants() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.login(env.user("alex"), true, "passkey").await?;
+    let alex_profile = env.profile("alex");
+
+    // Create a guardian user who manages ONLY an unclaimed child profile (not an owner of any profile).
+    let guardian_id: Uuid = sqlx::query_scalar(
+        "insert into app_user (household_id, display_name, locale) \
+         select household_id, 'Guardian Only', 'en' from app_user where id = $1 returning id",
+    )
+    .bind(env.user("alex"))
+    .fetch_one(env.pool())
+    .await?;
+    let child_id: Uuid = sqlx::query_scalar(
+        "insert into profile (household_id, slug, display_name, relationship, birth_date) \
+         select household_id, 'child-claim-test', 'Child Claim', 'child', '2005-01-01' \
+         from app_user where id = $1 returning id",
+    )
+    .bind(env.user("alex"))
+    .fetch_one(env.pool())
+    .await?;
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories, granted_by) \
+         values ($1, $2, 'guardian', '{}', $3)",
+    )
+    .bind(child_id)
+    .bind(guardian_id)
+    .bind(env.user("alex"))
+    .execute(env.pool())
+    .await?;
+    let mut guardian = env.login(guardian_id, true, "passkey").await?;
+
+    // Owner creates an unrelated invitee; guardian creates a claim invitee for child-claim-test.
+    let other_inv = alex
+        .post(
+            "/api/household/invites",
+            &json!({"display_name": "Other Invitee", "locale": "en"}),
+        )
+        .await?;
+    assert_eq!(other_inv.status, StatusCode::CREATED);
+    let other_uid = other_inv.json["user_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing other user_id"))?
+        .to_string();
+
+    let claim_inv = guardian
+        .post(
+            "/api/household/invites",
+            &json!({"display_name": "Claim Typo", "locale": "en", "claim_profile": "child-claim-test"}),
+        )
+        .await?;
+    assert_eq!(claim_inv.status, StatusCode::CREATED, "{}", claim_inv.json);
+    let claim_uid = claim_inv.json["user_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing claim user_id"))?
+        .to_string();
+    let claim_uuid = Uuid::parse_str(&claim_uid)?;
+
+    // Simulate challenge cleanup (> 1 day expired): delete the auth_challenge row.
+    sqlx::query("delete from auth_challenge where user_id = $1")
+        .bind(claim_uuid)
+        .execute(env.pool())
+        .await?;
+
+    // GET /api/household reports per-member can_manage: true for claim_uid, false for other_uid.
+    let members = guardian.get("/api/household").await?.json["members"].clone();
+    let find_m = |id: &str| {
+        members
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["user_id"] == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(find_m(&claim_uid)["can_manage"], true);
+    assert_eq!(find_m(&other_uid)["can_manage"], false);
+
+    // Guardian can still rename claim_uid even after auth_challenge was pruned.
+    let r = guardian
+        .put(
+            &format!("/api/household/members/{claim_uid}"),
+            &json!({"display_name": "Claim Fixed"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+
+    // If alex grants claim_uuid access to alex's own profile, guardian cannot remove claim_uuid
+    // because guardian does not manage alex's profile, and GET /api/household reports can_remove=false.
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories, granted_by) \
+         values ($1, $2, 'viewer', array['read:labs'], $3)",
+    )
+    .bind(alex_profile)
+    .bind(claim_uuid)
+    .bind(env.user("alex"))
+    .execute(env.pool())
+    .await?;
+    let members = guardian.get("/api/household").await?.json["members"].clone();
+    let claim_m = members
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["user_id"] == claim_uid)
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(claim_m["can_manage"], true);
+    assert_eq!(claim_m["can_remove"], false);
+    let r = guardian.delete(&format!("/api/household/members/{claim_uid}")).await?;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
+
+    // Removing the cross-profile grant and granting access on child_id instead:
+    // removing an invitee who holds a grant requires fresh step-up.
+    sqlx::query("delete from profile_grant where profile_id = $1 and user_id = $2")
+        .bind(alex_profile)
+        .bind(claim_uuid)
+        .execute(env.pool())
+        .await?;
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories, granted_by) \
+         values ($1, $2, 'viewer', array['read:labs'], $3)",
+    )
+    .bind(child_id)
+    .bind(claim_uuid)
+    .bind(guardian_id)
+    .execute(env.pool())
+    .await?;
+    // Expire guardian's step_up_at so the session is no longer fresh.
+    sqlx::query("update user_session set step_up_at = now() - interval '1 hour' where user_id = $1")
+        .bind(guardian_id)
+        .execute(env.pool())
+        .await?;
+    let r = guardian.delete(&format!("/api/household/members/{claim_uid}")).await?;
+    assert_eq!((r.status, r.code()), (StatusCode::FORBIDDEN, "step_up_required"));
+
+    // After fresh step-up, guardian can remove claim_uuid and its grant.
+    sqlx::query("update user_session set step_up_at = now() where user_id = $1")
+        .bind(guardian_id)
+        .execute(env.pool())
+        .await?;
+    let r = guardian.delete(&format!("/api/household/members/{claim_uid}")).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["removed"], true);
+
+    Ok(())
+}
