@@ -1085,6 +1085,7 @@ export const pt: Table = {
 	ir_pdf_password: "PDF com palavra-passe: guarda uma cópia sem palavra-passe e carrega essa.",
 	i2_gen_from2: "faz a análise genómica (WGS ou chip de consumo) e escreve genome-facts.json e o VCF. O OwnHealth só os importa; não tem motor genómico.",
 	i2_coverage: "Cobertura",
+	gen_hla_more: "O HLA-C, os genes de classe II (DRB1, DQA1, DQB1) e o resultado DQ2/DQ8 da doença celíaca estão no relatório do OwnGenome. O seu genome-facts.json só inclui, por agora, os alelos HLA ligados a medicamentos.",
 	i2_cov_line: "{a} de {n} genes-alvo avaliados",
 	i2_cov_partial: "parcial",
 	i2_cs_na: "para tipagens e pontuações",

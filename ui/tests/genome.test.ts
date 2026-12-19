@@ -1,6 +1,7 @@
 // The Genome screen's PGx gene grid and its chip note, in both languages.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { groupHla, hlaMoreInOwnGenome, hlaResult } from '../src/lib/logic/genome.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
 import { COVERAGE_REASONS, genomeEmpty, gridCall, limitLines, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
 
@@ -98,6 +99,39 @@ test('the stale texts name the OwnGenome command that re-runs the out-of-date st
 		}
 		assert.ok(d.gen_stale_title.includes('{by}') && d.gen_stale_title.includes('{steps}'), `${lang}: ${d.gen_stale_title}`);
 	}
+});
+
+test('one HLA row per gene: the typing once, every tested allele, the lowest confidence', () => {
+	const typing = ['HLA-B*07:02', 'HLA-B*44:02'];
+	const hla = (id: string, marker: string, present: boolean, confidence = 'medium') => ({
+		id,
+		category: 'hla',
+		gene: marker.split('*')[0],
+		confidence,
+		call_state: present ? 'alt' : 'ref',
+		value: { alleles: typing, marker, present }
+	});
+	const pgx = { id: 'f_p', category: 'pgx', gene: 'CYP2C19', confidence: 'high', call_state: 'alt', value: {} };
+	const input = [pgx, hla('f_1', 'HLA-B*58:01', false), hla('f_2', 'HLA-B*57:01', true, 'low'), hla('f_3', 'HLA-B*15:02', false), hla('f_4', 'HLA-A*31:01', false)];
+	const rows = groupHla(input);
+	assert.deepEqual(rows.map((r) => r.id), ['f_p', 'f_1', 'f_4']);
+	const b = rows[1];
+	assert.deepEqual(b.hla_markers?.map((m) => m.id), ['f_1', 'f_2', 'f_3']);
+	assert.equal(b.confidence, 'low');
+	assert.equal(b.call_state, 'alt');
+	assert.deepEqual(b.value?.alleles, typing);
+	assert.equal(input[1].confidence, 'medium', 'the finding itself is not changed');
+	assert.equal(input[1].call_state, 'ref');
+	assert.equal(hlaResult(b.value?.alleles as string[], b.hla_markers ?? [], en), 'HLA-B*07:02 · HLA-B*44:02 · B*58:01 ' + en('i2_absent') + ' · B*57:01 ' + en('i2_present') + ' · B*15:02 ' + en('i2_absent'));
+	assert.equal(rows[2].hla_markers?.length, 1);
+});
+
+test('the page says where HLA-C and class II are until the file carries them', () => {
+	const f = (gene: string) => ({ id: gene, category: 'hla', gene });
+	assert.equal(hlaMoreInOwnGenome([f('HLA-B')]), true);
+	assert.equal(hlaMoreInOwnGenome([f('HLA-B'), f('HLA-DQB1')]), false);
+	assert.equal(hlaMoreInOwnGenome([{ id: 'x', category: 'pgx', gene: 'CYP2D6' }]), false);
+	for (const lang of ['en', 'es'] as const) assert.ok(tr(lang)('gen_hla_more').includes('OwnGenome'));
 });
 
 test('two datasets with the same limitation show it once, so the keyed list never repeats a key', () => {

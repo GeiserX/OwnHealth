@@ -1085,6 +1085,7 @@ export const ca: Table = {
 	ir_pdf_password: "PDF amb contrasenya: desa'n una còpia sense contrasenya i puja-la.",
 	i2_gen_from2: "fa l'anàlisi genòmica (genoma complet o xip de consum) i escriu genome-facts.json i el VCF. OwnHealth només els importa; no té motor genòmic.",
 	i2_coverage: "Cobertura",
+	gen_hla_more: "HLA-C, els gens de classe II (DRB1, DQA1, DQB1) i el resultat DQ2/DQ8 de la celiaquia són a l'informe d'OwnGenome. El seu genome-facts.json només inclou de moment els al·lels HLA relacionats amb fàrmacs.",
 	i2_cov_line: "{a} de {n} gens objectiu avaluats",
 	i2_cov_partial: "parcial",
 	i2_cs_na: "per a tipatges i puntuacions",

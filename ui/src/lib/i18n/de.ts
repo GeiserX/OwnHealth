@@ -1085,6 +1085,7 @@ export const de: Table = {
 	ir_pdf_password: "Passwortgeschütztes PDF: Speichere eine Kopie ohne Passwort und lade diese hoch.",
 	i2_gen_from2: "führt die Genomanalyse durch (WGS oder Verbraucher-Chip) und schreibt genome-facts.json und die VCF. OwnHealth importiert sie nur; es hat keine Genom-Engine.",
 	i2_coverage: "Abdeckung",
+	gen_hla_more: "HLA-C, die Klasse-II-Gene (DRB1, DQA1, DQB1) und das Zöliakie-Ergebnis DQ2/DQ8 stehen im Bericht von OwnGenome. Seine genome-facts.json enthält bisher nur die arzneimittelbezogenen HLA-Allele.",
 	i2_cov_line: "{a} von {n} Zielgenen ausgewertet",
 	i2_cov_partial: "teilweise",
 	i2_cs_na: "für Typisierungen und Scores",
