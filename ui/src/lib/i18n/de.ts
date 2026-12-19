@@ -943,6 +943,8 @@ export const de: Table = {
 	i2_reason_name_not_on_line: "Name und Wert stehen in verschiedenen Zeilen",
 	i2_reason_identity_mismatch: "Der Patient im Dokument passt nicht zum Profil",
 	i2_reason_identity_missing: "Kein Patientenname im Dokument gefunden",
+	i2_identity_hint: "Ist der Bericht von dieser Person, bleiben die angenommenen Zeilen in diesem Profil. Ist er von jemand anderem, lehnen Sie das Dokument ab.",
+	i2_select_all: "Alle Zeilen auswählen",
 	i2_reason_date_invalid: "Das Entnahmedatum fehlt oder ist seltsam",
 	i2_reason_duplicate: "Schon in der Akte",
 	i2_reason_conflict: "Widerspricht einem schon erfassten Wert",

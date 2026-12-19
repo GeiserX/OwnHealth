@@ -943,6 +943,8 @@ export const ca: Table = {
 	i2_reason_name_not_on_line: "Nom i valor són en línies diferents",
 	i2_reason_identity_mismatch: "El pacient del document no coincideix amb el perfil",
 	i2_reason_identity_missing: "No s'ha trobat el nom del pacient al document",
+	i2_identity_hint: "Si l'informe és d'aquesta persona, les files acceptades queden en aquest perfil. Si és d'una altra persona, rebutja el document.",
+	i2_select_all: "Triar totes les files",
 	i2_reason_date_invalid: "La data d'extracció falta o és estranya",
 	i2_reason_duplicate: "Ja és a l'historial",
 	i2_reason_conflict: "Contradiu un valor ja registrat",

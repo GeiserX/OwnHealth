@@ -30,7 +30,7 @@
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
 	import SharedRelative from '#lib/components/inbox/SharedRelative.svelte';
 	import { familyTitle, isFamilyKind } from '#lib/logic/sharedFamily';
-	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -310,6 +310,15 @@
 	const duplicate = $derived(rows.flatMap((i) => ((i.payload as { checks?: { reason: string | null; detail: string | null }[] }).checks ?? []).filter((c) => c.reason === 'duplicate'))[0] ?? null);
 	const bulkable = $derived(rows.filter((i) => !i.reasons.length && (i.row_conf ?? 0) >= THRESHOLD).length);
 	const picked = $derived(rows.filter((i) => checked[i.id]).map((i) => i.id));
+	// The header box: every row that can be ticked (quarantined rows cannot), all or none.
+	const tickable = $derived(selectableRows(rows));
+	const allPicked = $derived(tickable.length > 0 && tickable.every((id) => checked[id]));
+	function pickAll(on: boolean) {
+		for (const id of tickable) checked[id] = on;
+	}
+	// A reason every row of the document carries (the patient on the report is not this profile's) is said
+	// once above the rows, with what to do about it, instead of on each row or nowhere.
+	const docReasons = $derived(documentReasons(rows));
 	// Only this document's rows: the footer must not claim an agent proposed rows a PDF import produced.
 	const agentCount = $derived(
 		rows.filter((i) => i.proposed_by_token != null).length + items.filter((i) => i.kind === 'agent_proposal' && i.document_id === docId).length
@@ -756,7 +765,17 @@
 					<span class="muted" style="font-size:12px">{t('i2_dup')} {duplicate.detail ?? ''}</span>
 				</div>
 			{/if}
-			<div class="xr h" aria-hidden="true"><span></span><span>{t('i2_h_name')}</span><span>{t('i2_h_loinc')}</span><span>{t('i2_h_value')}</span><span>{t('i2_h_conf')}</span><span style="text-align:right">{t('i2_h_act')}</span></div>
+			{#each docReasons as r (r)}
+				<div class="banner" role="note" style="margin:10px 12px;padding:7px 10px;border-color:rgba(224,168,74,.5);background:var(--watch-bg)">
+					<span style="font-size:12px"><b style="color:var(--watch)">{t('i2_reason_' + r)}</b> · <span class="muted">{t('i2_identity_hint')}</span></span>
+				</div>
+			{/each}
+			<div class="xr h">
+				{#if tickable.length}
+					<input type="checkbox" checked={allPicked} indeterminate={picked.length > 0 && !allPicked} onchange={(e) => pickAll(e.currentTarget.checked)} aria-label={t('i2_select_all')} title={t('i2_select_all')} />
+					<span class="sa-l" aria-hidden="true">{t('i2_select_all')}</span>
+				{:else}<span></span>{/if}
+				<span aria-hidden="true">{t('i2_h_name')}</span><span aria-hidden="true">{t('i2_h_loinc')}</span><span aria-hidden="true">{t('i2_h_value')}</span><span aria-hidden="true">{t('i2_h_conf')}</span><span aria-hidden="true" style="text-align:right">{t('i2_h_act')}</span></div>
 			{#each rows as it (it.id)}
 				<ReviewRow
 					item={it}
@@ -766,6 +785,7 @@
 					oncheck={(on) => (checked[it.id] = on)}
 					{busy}
 					docName={docNameOf}
+					{docReasons}
 					onselect={() => pick(it.id)}
 					onaccept={(edits) =>
 						rowAct(async () => {
