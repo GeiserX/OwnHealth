@@ -107,8 +107,11 @@
         "rsid": { "type": "string", "pattern": "^rs[0-9]+$" },
         "hgvs_c": { "type": "string" },
         "hgvs_p": { "type": "string" },
-        "vrs_id": { "type": "string", "pattern": "^ga4gh:VA\\." },
-        "clinvar_variation_id": { "type": "integer" }
+        "vrs_id": { "type": "string", "pattern": "^ga4gh:(VA|CN)\\." },
+        "clinvar_variation_id": { "type": "integer" },
+        "end": { "type": "integer", "minimum": 1 },
+        "copy_number": { "type": "integer", "minimum": 0 },
+        "sv_type": { "enum": ["DEL", "DUP", "CNV", "INV", "INS"] }
       }
     },
     "genotype": {
