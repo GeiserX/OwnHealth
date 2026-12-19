@@ -612,6 +612,8 @@ pub struct Edited {
     /// Also persist `ref_basis.keep_identity = true` so future `rederive` calls keep the
     /// reviewer's explicitly chosen `loinc` and `alias_group`.
     pub pin_identity: bool,
+    /// The reviewer explicitly supplied `method` in the edit.
+    pub method: bool,
     /// Optional language override for analyte/range resolution (e.g. an MCP proposal's language).
     pub lang: Option<String>,
 }
@@ -812,6 +814,7 @@ impl ObservationEdit {
             mark("loinc");
             loinc_edited = true;
         }
+        let method_edited = self.method.is_some();
         column!(method);
         column!(specimen);
         let mut alias_group_edited = false;
@@ -849,6 +852,7 @@ impl ObservationEdit {
             alias_group: alias_group_edited,
             previous_alias_group,
             date: date_edited,
+            method: method_edited,
             archive_reexpression,
             ..Edited::default()
         };

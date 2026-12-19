@@ -1715,6 +1715,9 @@ struct LayerIn<'a> {
     printed_flag: Option<&'a str>,
     specimen: Option<&'a str>,
     method: Option<&'a str>,
+    /// True when the reviewer explicitly supplied `method` in `ObservationEdit`, so `derived_layer`
+    /// keeps it rather than stripping it via `source_method` when it matches a unit note.
+    method_edited: bool,
     loinc: Option<&'a str>,
     /// the row's LOINC is received truth: committed by an import, or sent by a FHIR source
     received: bool,
@@ -1742,12 +1745,17 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
         None => (None, None),
     };
     // A method the unit note implied (`mg/dL (calc)`) is not the source's: passed back as one it
-    // would beat an alias saved since. The note is read again, last, as on import.
-    let method = crate::units::source_method(
-        x.method.filter(|m| matches!(*m, "direct" | "calculated")),
-        printed_unit.or(unit_ucum),
-        x.received,
-    );
+    // would beat an alias saved since. The note is read again, last, as on import, unless the
+    // reviewer explicitly edited `method`.
+    let method = if x.method_edited {
+        x.method.filter(|m| matches!(*m, "direct" | "calculated"))
+    } else {
+        crate::units::source_method(
+            x.method.filter(|m| matches!(*m, "direct" | "calculated")),
+            printed_unit.or(unit_ucum),
+            x.received,
+        )
+    };
     let (mut derived, _res, _) = derive(
         Some(&mut *conn),
         &DeriveIn {
@@ -2585,6 +2593,7 @@ pub fn judge<'c>(
                 printed_flag: obs.printed_flag.as_deref(),
                 specimen: obs.specimen.as_deref(),
                 method: obs.method.as_deref(),
+                method_edited: edited.method,
                 loinc: obs.loinc.as_deref(),
                 received,
                 lang: doc_lang,
@@ -2763,6 +2772,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                     printed_flag: r.printed_flag.as_deref(),
                     specimen: r.specimen.as_deref(),
                     method: r.method.as_deref(),
+                    method_edited: false,
                     loinc: r.loinc.as_deref(),
                     received,
                     lang,
