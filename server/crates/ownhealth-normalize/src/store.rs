@@ -92,6 +92,22 @@ pub fn known_sex(sex_at_birth: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// The passing range check of a result judged on the general band while its report also gives a
+/// range for pregnancy and nothing records whether she is pregnant (issue 432): the assumption is
+/// said, never silent. The printed and the received range paths both carry it.
+pub fn assumed_not_pregnant_check() -> Check {
+    Check {
+        name: "range".into(),
+        ok: true,
+        reason: Some("assumed_not_pregnant".into()),
+        detail: Some(
+            "assessed as not pregnant: the report gives a range for pregnancy and no pregnancy is \
+             recorded; record a pregnancy to change this"
+                .into(),
+        ),
+    }
+}
+
 /// What is known about a pregnancy on the stored date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pregnancy {
@@ -1621,16 +1637,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
             } else if let Some(r) = pick_range_at(&bands, ctx.sex(), ctx.age_at_precision()).cloned() {
                 check = Some(inverted(&r).unwrap_or_else(|| {
                     if ctx.assumes_not_pregnant(&bands) {
-                        Check {
-                            name: "range".into(),
-                            ok: true,
-                            reason: Some("assumed_not_pregnant".into()),
-                            detail: Some(
-                                "assessed as not pregnant: the report prints a range for pregnancy and no \
-                                 pregnancy is recorded; record a pregnancy to change this"
-                                    .into(),
-                            ),
-                        }
+                        assumed_not_pregnant_check()
                     } else {
                         Check::pass("range")
                     }

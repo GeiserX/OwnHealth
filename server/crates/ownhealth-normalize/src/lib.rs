@@ -45,11 +45,11 @@ pub mod units;
 
 pub use store::{
     AliasIn, BoundsSource, JudgingContext, Pregnancy, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
-    ValueSource, add_alias, age_at, carried_ucum_for, derive_canonical_fields, explicit_ucum, has_fhir_bounds, judge,
-    known_sex, normalize_correction, normalize_correction_edited, normalize_pdf_row, normalize_received_row,
-    normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text, range_language, read_basis, received,
-    rederive, register, register_sent_ranges, report_provider, resolve_stored_range, resource_language, row_received,
-    stored_basis, stored_value_ucum, value_ucum,
+    ValueSource, add_alias, age_at, assumed_not_pregnant_check, carried_ucum_for, derive_canonical_fields,
+    explicit_ucum, has_fhir_bounds, judge, known_sex, normalize_correction, normalize_correction_edited,
+    normalize_pdf_row, normalize_received_row, normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text,
+    range_language, read_basis, received, rederive, register, register_sent_ranges, report_provider,
+    resolve_stored_range, resource_language, row_received, stored_basis, stored_value_ucum, value_ucum,
 };
 pub use units::UnitInput;
 
@@ -272,6 +272,19 @@ pub struct SentRange {
 /// source sent stands. The ranges as sent stay in the stored resource.
 pub fn pick_sent_range(sent: &[SentRange], ctx: &JudgingContext) -> SentRange {
     pick_sent_range_in(sent, ctx, None, "en")
+}
+
+/// Whether judging on a range picked from `sent` assumes the person is not pregnant: a range sent
+/// for pregnancy, and nothing records whether she is (issue 432). The importer then carries
+/// [`assumed_not_pregnant_check`], as the printed path does.
+pub fn sent_assumes_not_pregnant(sent: &[SentRange], ctx: &JudgingContext) -> bool {
+    ctx.pregnancy() == Pregnancy::Unknown
+        && sent.iter().any(|r| {
+            r.applies
+                .as_ref()
+                .and_then(|a| a.get("pregnancy"))
+                .is_some_and(|v| v.as_bool() == Some(true))
+        })
 }
 
 /// [`pick_sent_range`] with the original FHIR value unit (`value_unit`) and resource language
@@ -1237,6 +1250,31 @@ mod tests {
             assert_eq!(pick_sent_range(&ranges, &ctx), SentRange::default(), "{ranges:?}");
         }
         assert_eq!(pick_sent_range(&[mgdl.clone(), mgdl.clone()], &ctx), mgdl);
+    }
+
+    /// Issue 432: a range sent for pregnancy beside the general one, with no pregnancy recorded,
+    /// assumes she is not pregnant; a man is known not pregnant, and a recorded pregnancy assumes
+    /// nothing.
+    #[test]
+    fn a_sent_pregnancy_range_without_a_record_assumes_not_pregnant() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00").expect("instant");
+        let timing = ownhealth_core::observations::EffectiveTiming::exact(at);
+        let general = sent(12, 16, "g/dL");
+        let mut pregnancy = sent(11, 14, "g/dL");
+        pregnancy.applies = Some(serde_json::Map::from_iter([("pregnancy".into(), true.into())]));
+        let both = [general.clone(), pregnancy];
+        let female = JudgingContext::new(timing, Some("female"), None);
+        assert!(sent_assumes_not_pregnant(&both, &female));
+        assert!(!sent_assumes_not_pregnant(&[general], &female));
+        assert!(!sent_assumes_not_pregnant(
+            &both,
+            &JudgingContext::new(timing, Some("male"), None)
+        ));
+        assert!(!sent_assumes_not_pregnant(&both, &female.with_pregnancy(true)));
+        assert_eq!(
+            store::assumed_not_pregnant_check().reason.as_deref(),
+            Some("assumed_not_pregnant")
+        );
     }
 
     /// Two equally specific titre bands with one reading are one band, however the dilution is
