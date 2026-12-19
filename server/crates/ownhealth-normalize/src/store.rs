@@ -506,6 +506,8 @@ async fn normalize_with_previous(
     if keep_prev_identity {
         basis.keep_identity = true;
     }
+    // the method's origin: the source's, or one an alias, a name word or a unit note gave (issue 397)
+    basis.method_derived = !basis.keep_method && derived.method.is_some() && derived.method.as_deref() != row.method;
     let interpretation = stored_flag(derived.interpretation, &basis, row.printed_flag);
     let mut observation = ObservationIn {
         profile_id: row.profile_id,
@@ -1035,6 +1037,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         unit_cleared: false,
         unit_display_only,
         keep_method: false,
+        method_derived: false,
     }
 }
 
@@ -1458,6 +1461,7 @@ fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(Re
     let mut moved = read_basis(row.basis.source, UnitInput::from_stored(row.unit.as_deref()), lang);
     moved.keep_identity = row.basis.keep_identity;
     moved.keep_method = row.basis.keep_method;
+    moved.method_derived = row.basis.method_derived;
     moved.carried_ucum.clone_from(&row.basis.carried_ucum);
     moved.reexpressed = row.basis.reexpressed;
     moved.unit_cleared = row.basis.unit_cleared;
@@ -1720,6 +1724,8 @@ struct LayerIn<'a> {
     /// True when the reviewer explicitly supplied `method` in `ObservationEdit`, so `derived_layer`
     /// keeps it rather than stripping it via `source_method` when it matches a unit note.
     method_edited: bool,
+    /// The stored method was not the source's (`RefBasis::method_derived`): derive it again.
+    method_derived: bool,
     loinc: Option<&'a str>,
     /// the row's LOINC is received truth: committed by an import, or sent by a FHIR source
     received: bool,
@@ -1735,13 +1741,14 @@ struct LayerIn<'a> {
 /// that `rederive` stores for a row judged by `resolved`. The review-queue judge stores it too, so
 /// an accepted edit of the value, unit or name stores what rederive would. None when the row would
 /// lose the LOINC it has: rederive then leaves the row alone.
-/// The derived layer of a stored row, and whether its value fails the plausibility check; None
+/// The derived layer of a stored row, whether its value fails the plausibility check, and whether
+/// its method came from an alias, a name word or a unit note rather than the source; None
 /// when the row keeps a code the derivation would lose.
 async fn derived_layer(
     conn: &mut PgConnection,
     x: &LayerIn<'_>,
     resolved: &ResolvedRange,
-) -> Result<Option<(Derived, bool)>> {
+) -> Result<Option<(Derived, bool, bool)>> {
     // A supplied code outside the cut is still evidence. Never replace it by guessing from the name
     // when an unrelated alias triggers re-derivation.
     let keep_code = x
@@ -1757,6 +1764,9 @@ async fn derived_layer(
     // reviewer explicitly edited `method`.
     let method = if x.method_edited {
         x.method.filter(|m| matches!(*m, "direct" | "calculated"))
+    } else if x.method_derived {
+        // an alias, a name word or a unit note gave it: those decide again, as on a fresh import
+        None
     } else {
         crate::units::source_method(
             x.method.filter(|m| matches!(*m, "direct" | "calculated")),
@@ -1797,7 +1807,8 @@ async fn derived_layer(
     }
     derived.interpretation = stored_flag(derived.interpretation.take(), resolved.basis(), x.printed_flag);
     let implausible = checks.iter().any(|c| c.name == "plausibility" && !c.ok);
-    Ok(Some((derived, implausible)))
+    let method_derived = derived.method.is_some() && derived.method.as_deref() != method;
+    Ok(Some((derived, implausible, method_derived)))
 }
 
 /// The reader of the `referenceRange`s of an Observation or one of its components, as the FHIR
@@ -2139,6 +2150,7 @@ fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edite
             if let Some(prev) = obs.ref_basis.as_ref() {
                 b.keep_identity = prev.keep_identity;
                 b.keep_method = prev.keep_method;
+                b.method_derived = prev.method_derived;
                 b.carried_ucum.clone_from(&prev.carried_ucum);
                 b.reexpressed = prev.reexpressed;
                 b.unit_cleared = prev.unit_cleared;
@@ -2357,6 +2369,7 @@ pub fn judge<'c>(
             if let Some(prev) = obs.ref_basis.as_ref() {
                 basis.keep_identity = prev.keep_identity;
                 basis.keep_method = prev.keep_method;
+                basis.method_derived = prev.method_derived;
                 basis.carried_ucum.clone_from(&prev.carried_ucum);
                 basis.reexpressed = prev.reexpressed;
             }
@@ -2445,6 +2458,7 @@ pub fn judge<'c>(
                     b.inactive = basis.inactive;
                     b.keep_identity = basis.keep_identity;
                     b.keep_method = basis.keep_method;
+                    b.method_derived = basis.method_derived;
                     b.carried_ucum = basis.carried_ucum;
                     b.reexpressed = basis.reexpressed;
                     b.unit_cleared = basis.unit_cleared;
@@ -2614,6 +2628,7 @@ pub fn judge<'c>(
                 specimen: obs.specimen.as_deref(),
                 method: obs.method.as_deref(),
                 method_edited: keep_method,
+                method_derived: obs.ref_basis.as_ref().is_some_and(|b| b.method_derived),
                 loinc: obs.loinc.as_deref(),
                 received,
                 lang: doc_lang,
@@ -2624,8 +2639,11 @@ pub fn judge<'c>(
             &resolved,
         )
         .await?;
-        match derived.map(|(d, _)| d) {
-            Some(d) => {
+        match derived.map(|(d, _, method_derived)| (d, method_derived)) {
+            Some((d, method_derived)) => {
+                if let Some(b) = obs.ref_basis.as_mut() {
+                    b.method_derived = !keep_method && method_derived;
+                }
                 if !edited.archive_reexpression {
                     let loinc_overridden = edited.loinc && d.loinc != obs.loinc;
                     let group_overridden = edited.alias_group && d.alias_group != obs.alias_group;
@@ -2751,7 +2769,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
         let resolved = resolve_stored_range(&RangeInput::stored(r, &basis, source.as_deref()), &ctx)?;
         let received = received(&r.accepted_by, row.src_kind.as_deref());
-        let derived = if basis.keep_identity {
+        let (derived, method_derived) = if basis.keep_identity {
             // Reviewer-chosen analyte identity (e.g. archive approval or proposal accept): keep
             // `loinc` and `alias_group` intact and recompute canonical value + interpretation.
             let unit_ucum =
@@ -2769,7 +2787,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 range: resolved.range(),
                 printed_flag: r.printed_flag.as_deref(),
             });
-            Derived {
+            let derived = Derived {
                 loinc: r.loinc.clone(),
                 alias_group: r.alias_group.clone(),
                 method: r.method.clone(),
@@ -2778,9 +2796,10 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 unit_canonical: canonical,
                 interpretation: stored_flag(interpretation, resolved.basis(), r.printed_flag.as_deref()),
                 specimen: r.specimen.clone(),
-            }
+            };
+            (derived, basis.method_derived)
         } else {
-            let Some((mut derived, implausible)) = derived_layer(
+            let Some((mut derived, implausible, method_derived)) = derived_layer(
                 &mut *conn,
                 &LayerIn {
                     printed_name: &r.printed_name,
@@ -2793,6 +2812,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                     specimen: r.specimen.as_deref(),
                     method: r.method.as_deref(),
                     method_edited: basis.keep_method,
+                    method_derived: basis.method_derived,
                     loinc: r.loinc.as_deref(),
                     received,
                     lang,
@@ -2815,8 +2835,10 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             if fhir_import && derived.unit_ucum.is_none() {
                 derived.unit_ucum = source.clone();
             }
-            derived
+            (derived, method_derived)
         };
+        let mut basis_now = resolved.basis().clone();
+        basis_now.method_derived = !basis_now.keep_method && method_derived;
         let changed = diff(r, &derived, &resolved);
         if changed.is_empty() {
             continue;
@@ -2838,7 +2860,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             ref_low: resolved.ref_low(),
             ref_high: resolved.ref_high(),
             ref_applies: resolved.ref_applies(),
-            ref_basis: Some(resolved.basis().clone()),
+            ref_basis: Some(basis_now),
             specimen: r.specimen.clone(),
             loinc: derived.loinc,
             alias_group: derived.alias_group,
@@ -3018,6 +3040,7 @@ mod tests {
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
+            method_derived: false,
         });
         value_ucum(
             ValueSource::new(true, Some(resource), Some("b/Observation/x"), None).with_carried_ucum(basis.as_ref()),
@@ -3470,6 +3493,7 @@ mod tests {
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
+            method_derived: false,
         };
         let row = RangeInput {
             printed_ref_range: Some("< 100"),
