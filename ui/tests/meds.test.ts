@@ -1,7 +1,7 @@
 // The Medications screen: which medicines are current, the history grouped per medicine, and the code chips.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { codeChips, courseDates, decisionOf, decisionReasonOf, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, type MedRecord } from '../src/lib/logic/meds.ts';
+import { codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, type MedRecord } from '../src/lib/logic/meds.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
@@ -110,6 +110,17 @@ test('PGx answers show only for the profile they were asked for, and never on a 
 	assert.equal(pgxFor(views, 'sam', 'atorvastatin', 'medication'), null, 'another profile');
 	assert.equal(pgxFor(views, 'alex', 'atorvastatin', 'supplement'), null, 'a supplement');
 	assert.equal(pgxFor(null, 'alex', 'atorvastatin', 'medication'), null);
+});
+
+test('every current medicine gets a gene-check state: a drug the table lacks is not assessed, never blank', () => {
+	const views = { slug: 'alex', views: { atorvastatin: { pgx: [] }, zolpidem: null, warfarin: null }, missing: ['zolpidem'], cpic: '2026-11-07' };
+	assert.equal(geneCheck(views, 'alex', 'atorvastatin', 'medication'), 'checked');
+	assert.equal(geneCheck(views, 'alex', 'zolpidem', 'medication'), 'missing', 'not in the drug table');
+	assert.equal(geneCheck(views, 'alex', 'warfarin', 'medication'), 'failed', 'the check itself failed');
+	assert.equal(geneCheck(views, 'alex', 'folic acid', 'supplement'), 'supplement', 'supplements are not in CPIC');
+	assert.equal(geneCheck(views, 'alex', 'codeine', 'medication'), 'pending', 'not asked yet');
+	assert.equal(geneCheck(views, 'sam', 'zolpidem', 'medication'), 'pending', 'another profile');
+	assert.equal(geneCheck(null, 'alex', 'zolpidem', 'medication'), 'pending');
 });
 
 test('code chips show the primary code first and every received code once', () => {
