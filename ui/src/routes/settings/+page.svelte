@@ -38,7 +38,10 @@
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { createPasskey } from '#lib/components/pages2/webauthn';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { t } from '#lib/i18n/index.svelte';
+	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { intlLocale } from '#lib/i18n/langs';
+	import CountrySelect from '#lib/components/CountrySelect.svelte';
+	import { countryName } from '#lib/logic/country';
 	import { around, deletedNoteKeys, identityNameProblem, lastSignIn, nameTaken, todayIso } from '#lib/logic/people';
 	import { app, setProfile } from '#lib/state/app.svelte';
 
@@ -403,7 +406,7 @@
 									<option value="">—</option><option value="female">{t('i2_sex_f')}</option><option value="male">{t('i2_sex_m')}</option><option value="unknown">{t('i2_sex_u')}</option>
 								</select>
 							</label>
-							<label>{t('i2_country')}<input autocomplete="off" class="p2in" bind:value={idf.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
+							<label>{t('i2_country')}<CountrySelect bind:value={idf.country} /></label>
 						</div>
 						<label class="check"><input type="checkbox" bind:checked={idf.deceased} /> {t('fam_deceased')}</label>
 						<div class="note">{tf('pid_slug', { slug: p.slug })} {t('pid_not_rechecked')}</div>
@@ -417,7 +420,7 @@
 					<div class="set">
 						<div style="flex:1;min-width:0">
 							<div>{p.display_name}</div>
-							<div class="dim" style="font-size:11px"><span class="num">{day(p.birth_date)}</span> · {sexWord(p.sex_at_birth)} · {p.country ?? '—'}{#if p.deceased} · {t('fam_deceased')}{/if}</div>
+							<div class="dim" style="font-size:11px"><span class="num">{day(p.birth_date)}</span> · {sexWord(p.sex_at_birth)} · {p.country ? countryName(p.country, intlLocale(i18n.lang)) : '—'}{#if p.deceased} · {t('fam_deceased')}{/if}</div>
 						</div>
 						<button class="btn sm" id="pid-edit-{p.slug}" disabled={busy || hh.loading} onclick={() => editIdentity(p)} aria-label="{t('pid_edit')} · {p.display_name}">{t('pid_edit')}</button>
 					</div>

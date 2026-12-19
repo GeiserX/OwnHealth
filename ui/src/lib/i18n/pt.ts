@@ -2000,7 +2000,6 @@ export const pt: Table = {
 	i2_ik_dexcom_clarity_csv: "CSV do Dexcom Clarity",
 	i2_ik_ccda: "C-CDA",
 	i2_pw_new: "Palavra-passe (mínimo 12 caracteres)",
-	i2_country_t: "Duas letras, como PT ou BR",
 	err_birth_future: "A data de nascimento está no futuro.",
 	err_birth_old: "A data de nascimento é anterior a 1900.",
 	err_country: "O país são duas letras, como PT ou BR.",

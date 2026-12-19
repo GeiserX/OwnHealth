@@ -2000,7 +2000,6 @@ export const ca: Table = {
 	i2_ik_dexcom_clarity_csv: "CSV de Dexcom Clarity",
 	i2_ik_ccda: "C-CDA",
 	i2_pw_new: "Contrasenya (mínim 12 caràcters)",
-	i2_country_t: "Dues lletres, com ES o AD",
 	err_birth_future: "La data de naixement és en el futur.",
 	err_birth_old: "La data de naixement és anterior a 1900.",
 	err_country: "El país són dues lletres, com ES o AD.",

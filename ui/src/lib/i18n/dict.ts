@@ -2016,7 +2016,6 @@ export const dict = {
 		// ---- end UI polish batch 4 ----
 		// ---- UI polish batch 5 ----
 		i2_pw_new: "Password (at least 12 characters)",
-		i2_country_t: "Two letters, such as ES or GB",
 		err_birth_future: "The birth date is in the future.",
 		err_birth_old: "The birth date is before 1900.",
 		err_country: "The country is two letters, such as ES or GB.",
@@ -5352,7 +5351,6 @@ export const dict = {
 		// ---- end UI polish batch 4 ----
 		// ---- UI polish batch 5 ----
 		i2_pw_new: "Contraseña (mínimo 12 caracteres)",
-		i2_country_t: "Dos letras, como ES o GB",
 		err_birth_future: "La fecha de nacimiento está en el futuro.",
 		err_birth_old: "La fecha de nacimiento es anterior a 1900.",
 		err_country: "El país son dos letras, como ES o GB.",
