@@ -274,11 +274,13 @@ pub fn pick_sent_range(sent: &[SentRange], ctx: &JudgingContext) -> SentRange {
     pick_sent_range_in(sent, ctx, None, "en")
 }
 
-/// Whether judging on a range picked from `sent` assumes the person is not pregnant: a range sent
+/// Whether judging on `picked`, the range [`pick_sent_range_in`] picked from `sent`, assumes the
+/// person is not pregnant: a range applies (with bounds or as text only), the source also sent one
 /// for pregnancy, and nothing records whether she is (issue 432). The importer then carries
 /// [`assumed_not_pregnant_check`], as the printed path does.
-pub fn sent_assumes_not_pregnant(sent: &[SentRange], ctx: &JudgingContext) -> bool {
-    ctx.pregnancy() == Pregnancy::Unknown
+pub fn sent_assumes_not_pregnant(sent: &[SentRange], picked: &SentRange, ctx: &JudgingContext) -> bool {
+    *picked != SentRange::default()
+        && ctx.pregnancy() == Pregnancy::Unknown
         && sent.iter().any(|r| {
             r.applies
                 .as_ref()
@@ -1264,15 +1266,32 @@ mod tests {
         let general = sent(12, 16, "g/dL");
         let mut pregnancy = sent(11, 14, "g/dL");
         pregnancy.applies = Some(serde_json::Map::from_iter([("pregnancy".into(), true.into())]));
-        let both = [general.clone(), pregnancy];
+        let both = [general.clone(), pregnancy.clone()];
         let female = JudgingContext::new(timing, Some("female"), None);
-        assert!(sent_assumes_not_pregnant(&both, &female));
-        assert!(!sent_assumes_not_pregnant(&[general], &female));
+        let picked = pick_sent_range(&both, &female);
+        assert_eq!((picked.low, picked.high), (general.low, general.high));
+        assert!(sent_assumes_not_pregnant(&both, &picked, &female));
+        assert!(!sent_assumes_not_pregnant(&both, &SentRange::default(), &female));
+        assert!(!sent_assumes_not_pregnant(&[general.clone()], &general, &female));
+        let male = JudgingContext::new(timing, Some("male"), None);
+        assert!(!sent_assumes_not_pregnant(&both, &general, &male));
         assert!(!sent_assumes_not_pregnant(
             &both,
-            &JudgingContext::new(timing, Some("male"), None)
+            &general,
+            &female.with_pregnancy(true)
         ));
-        assert!(!sent_assumes_not_pregnant(&both, &female.with_pregnancy(true)));
+        // a general range sent as text only, with no numeric bounds, still carries the note
+        let text_only = SentRange {
+            text: Some("12 - 16 g/dL".into()),
+            applies: Some(serde_json::Map::new()),
+            normal: true,
+            ..SentRange::default()
+        };
+        let both = [text_only.clone(), pregnancy];
+        let picked = pick_sent_range(&both, &female);
+        assert_ne!(picked, SentRange::default(), "{both:?}");
+        assert!(sent_assumes_not_pregnant(&both, &picked, &female));
+        assert!(sent_assumes_not_pregnant(&both, &text_only, &female));
         assert_eq!(
             store::assumed_not_pregnant_check().reason.as_deref(),
             Some("assumed_not_pregnant")
