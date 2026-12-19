@@ -343,12 +343,60 @@ fn span_errors(at: &str, fact: &Value) -> Vec<String> {
     for (j, v) in arr(fact, "variants").iter().enumerate() {
         let chrom = s(v, "chrom").unwrap_or_default();
         let pos = int_of(v.get("pos"));
+        // A structural variant reaches from pos to its end: it is in a span when it overlaps it.
+        let end = v.get("end").map_or(pos, |e| int_of(Some(e)).max(pos));
         for (label, overlap) in &checks {
-            if overlap(chrom, pos, pos).is_empty() {
+            if overlap(chrom, pos, end).is_empty() {
                 errors.push(format!(
                     "{at}.variants[{j}]: {label_of} {chrom}:{} is outside {label}, so a raw lookup would not be \
                      gated; the gene list in OwnHealth needs an update",
                     py_str(v.get("pos"))
+                ));
+            }
+        }
+    }
+    errors
+}
+
+/// Rule 10: a structural variant or copy-number change is a variant with a symbolic `alt` (`<DEL>`,
+/// `<DUP>`, `<CN0>`…), its `end`, its `sv_type` and a VRS copy-number id (`ga4gh:CN.`) as its key. Any one
+/// of these brings the others: a sequence change keeps a `ga4gh:VA.` id and a spelled-out `alt`.
+fn sv_errors(at: &str, fact: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (j, v) in arr(fact, "variants").iter().enumerate() {
+        let alt = s(v, "alt").unwrap_or_default();
+        let symbolic = alt.len() > 2 && alt.starts_with('<') && alt.ends_with('>');
+        let cn = s(v, "vrs_id").is_some_and(|id| id.starts_with("ga4gh:CN."));
+        let sv_type = s(v, "sv_type");
+        let has_end = v.get("end").is_some();
+        if !(symbolic || cn || sv_type.is_some() || has_end || v.get("copy_number").is_some()) {
+            continue;
+        }
+        let at = format!("{at}.variants[{j}]");
+        if !symbolic {
+            errors.push(format!(
+                "{at}.alt: a structural variant has a symbolic alt such as <DEL>"
+            ));
+        }
+        if !cn {
+            errors.push(format!("{at}.vrs_id: a structural variant is keyed by a ga4gh:CN. id"));
+        }
+        if sv_type.is_none() {
+            errors.push(format!("{at}.sv_type: a structural variant names its type"));
+        }
+        if !has_end || int_of(v.get("end")) < int_of(v.get("pos")) {
+            errors.push(format!("{at}.end: a structural variant ends at or after pos"));
+        }
+        if let Some(n) = v.get("copy_number").and_then(Value::as_i64) {
+            let fits = match sv_type {
+                Some("DEL") => n < 2,
+                Some("DUP") => n > 2,
+                _ => true,
+            };
+            if !fits {
+                errors.push(format!(
+                    "{at}.copy_number: {n} copies does not fit {}",
+                    sv_type.unwrap_or_default()
                 ));
             }
         }
@@ -588,6 +636,7 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
         }
         errors.extend(id_errors(&at, fact));
         errors.extend(span_errors(&at, fact));
+        errors.extend(sv_errors(&at, fact));
         errors.extend(vocabulary_errors(&at, fact));
         let mut texts: Vec<(String, Option<&Value>)> = vec![("summary".into(), fact.get("summary"))];
         texts.push((
