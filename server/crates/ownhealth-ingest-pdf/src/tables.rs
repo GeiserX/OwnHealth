@@ -15,7 +15,7 @@ use ownhealth_core::acceptance::MIN_THRESHOLD;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::classify::{SPANISH_LOCALE, fold, label_values, parse_date};
+use crate::classify::{SPANISH_LOCALE, fold, label_values, reads_as_date};
 use crate::py::{az, has_bounded, py_isupper, py_round, py_round3, strip, strip_chars};
 use crate::textlayer::{PWord, PageModel, group_lines, union};
 
@@ -970,8 +970,7 @@ static REPORT_FOOTER: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn has_date(text: &str) -> bool {
-    parse_date(text).is_some()
-        || (text.contains('/') && parse_date(&text.replace(" /", "/").replace("/ ", "/")).is_some())
+    reads_as_date(text) || (text.contains('/') && reads_as_date(&text.replace(" /", "/").replace("/ ", "/")))
 }
 
 fn is_metadata(text: &str) -> bool {
@@ -1304,7 +1303,7 @@ pub(crate) fn infer_unlabelled_table(
 
 // A date in the value column of a known qualitative test still needs review.
 fn ordinal_date_cell(parts: &Parts) -> bool {
-    parse_date(&text_of(part(parts, "value"))).is_some()
+    reads_as_date(&text_of(part(parts, "value")))
         && {
             let name = ownhealth_normalize::tables::fold(&text_of(part(parts, "name")));
             ownhealth_normalize::tables::aliases()

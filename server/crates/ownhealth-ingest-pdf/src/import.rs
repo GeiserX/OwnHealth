@@ -128,6 +128,7 @@ struct Profile {
     household_id: Uuid,
     display_name: String,
     birth_date: Option<chrono::NaiveDate>,
+    country: Option<String>,
 }
 
 /// One stored PDF or image -> pages, guesses, candidate rows (threshold: the default 0.95).
@@ -292,10 +293,10 @@ async fn import_locked(
     }
 
     let pdf = doc.mime == "application/pdf";
-    let ext = tokio_blocking_extract(data, pdf, ocr_in.map(|o| o.pages.clone())).await?;
+    let mut ext = tokio_blocking_extract(data, pdf, ocr_in.map(|o| o.pages.clone())).await?;
     let uncertain_visibility = ext.pdf.has_uncertain_visibility();
     let ocr_set: BTreeSet<i32> = ocr_in.map_or_else(BTreeSet::new, |o| o.pages.iter().map(|p| p.page_no).collect());
-    let r = sqlx::query("select id, household_id, display_name, birth_date from profile where id = $1")
+    let r = sqlx::query("select id, household_id, display_name, birth_date, country from profile where id = $1")
         .bind(profile_id)
         .fetch_one(&mut *conn)
         .await?;
@@ -304,7 +305,12 @@ async fn import_locked(
         household_id: r.try_get("household_id")?,
         display_name: r.try_get("display_name")?,
         birth_date: r.try_get("birth_date")?,
+        country: r.try_get("country")?,
     };
+    // #438: `11/03/2026` is 3 November on a US report and 11 March on a Spanish one.
+    for cls in std::iter::once(&mut ext.cls).chain(ext.trusted_cls.as_mut()) {
+        cls.settle_date_order(profile.birth_date, profile.country.as_deref());
+    }
     let owner = BlobOwner::of_document(doc.profile_id, doc.id);
     store_pages(&mut *conn, blobs, owner, document_id, &ext, ocr_in).await?;
     let near = if doc.reviewed_ingest {
@@ -1769,6 +1775,9 @@ fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, 
     }
     if c.collected_at.is_none() {
         problems.push("only a report date was found");
+    }
+    if c.date_order_unclear {
+        problems.push("the page does not show whether its dates print the day or the month first");
     }
     if problems.is_empty() {
         return (eff, Check::pass("dates"));
