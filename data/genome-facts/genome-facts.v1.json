@@ -56,6 +56,7 @@
       }
     },
     "files": { "type": "array", "items": { "$ref": "#/$defs/file" } },
+    "inputs": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/input" } },
     "coverage": { "type": "array", "items": { "$ref": "#/$defs/coverage" } },
     "facts": { "type": "array", "items": { "$ref": "#/$defs/fact" } },
     "qc": {
@@ -78,6 +79,15 @@
         "index_path": { "type": "string" },
         "index_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "bytes": { "type": "integer" }
+      }
+    },
+    "input": {
+      "type": "object",
+      "required": ["kind", "path"],
+      "properties": {
+        "kind": { "enum": ["fastq", "bam", "cram", "vcf", "gvcf", "chip_raw"] },
+        "path": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "bytes": { "type": "integer", "minimum": 0 }
       }
     },
     "coverage": {

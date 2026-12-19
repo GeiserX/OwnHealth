@@ -13,6 +13,7 @@ import type {
 	DocumentSummary,
 	DrugCheckView,
 	GenomeEvents,
+	GenomeFiles,
 	GenomeView,
 	GenomeWithdrawn,
 	Household,
@@ -127,6 +128,8 @@ export const setLocks = (profile: string, locks: Scope[]) => put<{ ok: true }>(`
 // ---- lane I-ui-2: genome, drug check, documents, review helpers, auth, settings ----
 
 export const getGenomeView = (profile: string, lang?: string) => get<GenomeView>(`${p(profile)}/genome`, { lang });
+/** Where each genome dataset on file keeps its raw files. */
+export const getGenomeFiles = (profile: string) => get<GenomeFiles>(`${p(profile)}/genome/files`);
 export const getGenomeEvents = (profile: string) => get<GenomeEvents>(`${p(profile)}/genome/events`);
 /** Needs a fresh step-up (withStepUp). */
 export const setGenomeConsent = (profile: string, body: { ui?: boolean; agents?: boolean }) =>

@@ -1,5 +1,6 @@
 // The Genome screen's PGx gene grid and its chip note, in both languages.
 import { test } from 'node:test';
+import { dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
 import assert from 'node:assert/strict';
 import { groupHla, hlaMoreInOwnGenome, hlaResult } from '../src/lib/logic/genome.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
@@ -17,6 +18,18 @@ const row = (extra: Partial<GridRow>): GridRow => ({
 	coverage: { state: 'assessed', reason: null },
 	sv_coverage: null,
 	...extra
+});
+
+test('file sizes reach gigabytes, and a dataset that names no file is left out of the file list', () => {
+	assert.equal(dataSize(null), '');
+	assert.equal(dataSize(500), '1 KB');
+	assert.equal(dataSize(5 * 1048576), '5.0 MB');
+	assert.equal(dataSize(90 * 1073741824), '90.0 GB');
+	const named = { files: [{ role: 'calls_vcf', path: 'vcf/s.vcf.gz' }], inputs: [] };
+	const inputsOnly = { files: [], inputs: [{ kind: 'cram', path: '/data/s.cram' }] };
+	const old = { files: [], inputs: [] };
+	assert.deepEqual(datasetsWithFiles([named, old, inputsOnly]), [named, inputsOnly]);
+	assert.deepEqual(datasetsWithFiles(undefined), []);
 });
 
 test('an absence on partial coverage reads as partial with its reason, never as an assessed negative', () => {

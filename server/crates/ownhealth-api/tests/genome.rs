@@ -428,6 +428,39 @@ async fn a_lost_raw_genome_file_is_a_server_error_that_names_no_hash() -> R {
     Ok(())
 }
 
+/// Where the genome files live: the facts file's own list, paths only, with what OwnHealth holds.
+#[tokio::test]
+async fn the_genome_files_are_listed_with_what_ownhealth_holds() -> R {
+    let env = genome_family().await?;
+    let alex = env.login("alex", false).await?;
+    let (s, body) = env.get(&alex, "/api/profiles/alex/genome/files").await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let ds = &body["datasets"][0];
+    assert_eq!(ds["sample_id"], "AR-01");
+    let files = ds["files"].as_array().cloned().unwrap_or_default();
+    assert_eq!(files.len(), 2, "{body}");
+    let vcf = files.iter().find(|f| f["role"] == "calls_vcf").unwrap_or(&Value::Null);
+    assert_eq!(vcf["path"], "vcf/AR-01.vcf.gz");
+    assert_eq!(vcf["index_path"], "vcf/AR-01.vcf.gz.tbi");
+    assert_eq!(vcf["attached"], true);
+    assert!(vcf["bytes"].as_u64().is_some_and(|b| b > 0));
+    assert!(!body.to_string().contains("sha256"), "paths only: {body}");
+    assert_eq!(ds["inputs"], json!([]));
+    let read = env.audits("alex", "read").await?;
+    assert!(read.iter().any(|r| r.0 == "GET /api/profiles/{p}/genome/files"));
+
+    // Lucía's facts file lists no file: her dataset names none.
+    let (s, body) = env.get(&alex, "/api/profiles/lucia/genome/files").await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["datasets"][0]["files"], json!([]));
+
+    // Sam may not read Alex's genome.
+    let sam = env.login("sam", false).await?;
+    let (s, _) = env.get(&sam, "/api/profiles/alex/genome/files").await?;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
 fn arr_has(v: &Value, s: &str) -> bool {
     v.as_array().is_some_and(|a| a.iter().any(|x| x == s))
 }

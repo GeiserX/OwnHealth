@@ -534,9 +534,33 @@ async fn genome_consent(
     ok(consent(&rt, &c, &p, ui, agents).await?)
 }
 
+/// `GET /profiles/{p}/genome/files` for one principal: where each genome dataset on file keeps its raw
+/// files (the facts file's own list, and the reads or VCF the run started from when it names them), and
+/// which of them OwnHealth holds. Paths only; read:genome, audited like the overview.
+pub async fn files(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
+    let mut tx = rt.pool.begin().await?;
+    let perm = Caller(principal.clone())
+        .require(&mut tx, p, Some("read:genome"), None)
+        .await?;
+    let datasets = ownhealth_genome::findings::current_datasets(&mut tx, perm.profile.id, None).await?;
+    let mut e = event(principal, &perm, "read", "GET /api/profiles/{p}/genome/files");
+    e.resource_type = Some("genome_dataset".into());
+    e.src_ids = Some(datasets.iter().map(|d| d.src_id.clone()).collect());
+    e.rows_out = i32::try_from(datasets.len()).ok();
+    write_audit(&mut tx, &e).await?;
+    tx.commit().await?;
+    let out: Vec<Value> = datasets.iter().map(ownhealth_genome::findings::files_out).collect();
+    Ok(json!({"datasets": out}))
+}
+
+async fn genome_files(State(rt): State<Runtime>, Caller(c): Caller, Path(p): Path<String>) -> R {
+    ok(files(&rt, &c, &p).await?)
+}
+
 pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/profiles/{p}/genome", get(genome_overview))
+        .route("/profiles/{p}/genome/files", get(genome_files))
         .route("/profiles/{p}/genome/variant", get(genome_variant))
         .route("/profiles/{p}/genome/consent", post(genome_consent))
         .route("/profiles/{p}/genome/withdrawn", get(genome_withdrawn))

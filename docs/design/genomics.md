@@ -108,6 +108,7 @@ Versioning: within v1, producers may add optional fields and new `db_versions` k
       "generated_utc": { "type": "string", "format": "date-time" },
       "db_versions": { "type": "object", "additionalProperties": { "type": "string" } } } },
     "files": { "type": "array", "items": { "$ref": "#/$defs/file" } },
+    "inputs": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/input" } },
     "coverage": { "type": "array", "items": { "$ref": "#/$defs/coverage" } },
     "facts": { "type": "array", "items": { "$ref": "#/$defs/fact" } },
     "qc": { "type": "object", "properties": {
@@ -119,6 +120,9 @@ Versioning: within v1, producers may add optional fields and new `db_versions` k
       "role": { "enum": ["calls_vcf", "gvcf", "annotated_vcf", "chip_sites", "original"] },
       "path": { "type": "string" }, "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
       "index_path": { "type": "string" }, "index_sha256": { "type": "string" }, "bytes": { "type": "integer" } } },
+    "input": { "type": "object", "required": ["kind", "path"], "properties": {
+      "kind": { "enum": ["fastq", "bam", "cram", "vcf", "gvcf", "chip_raw"] },
+      "path": { "type": "string", "minLength": 1, "maxLength": 1024 }, "bytes": { "type": "integer", "minimum": 0 } } },
     "coverage": { "type": "object", "required": ["scope", "id", "state"], "properties": {
       "scope": { "enum": ["gene", "locus", "panel"] }, "id": { "type": "string" },
       "panel": { "enum": ["acmg_sf_v3.3", "cpic", "carrier", "callability", "other"] },
@@ -337,7 +341,7 @@ Raw genome files never enter Postgres. The facts file (kilobytes) is parsed into
 | `genome_event` | reinterpretation and re-run events (section 9) |
 | `ref_rsid` | curated rsID to GRCh38 index |
 
-CRAM and BAM are not stored. A source may record a pointer (path, size, sha256) so the coverage map can say which re-derivations are possible; without reads, CYP2D6 SVs, Lp(a) KIV-2, HLA re-typing and SV re-calls cannot be redone, and OwnHealth says so.
+CRAM and BAM are not stored. A source records pointers instead: `genome_dataset.files` keeps the facts file's `files[]` (role, path relative to the sample folder, size, index path) and `genome_dataset.inputs` keeps the optional `inputs[]` (the FASTQ, BAM, CRAM, VCF or chip file the run started from, as an absolute path on the machine that ran OwnGenome). `GET /profiles/{p}/genome/files` returns both, paths only, with `attached` on each file whose bytes OwnHealth holds, and the Genome page lists them under "Where the genome files are". A dataset imported before these columns existed names no file until its facts file is imported again. Without reads, CYP2D6 SVs, Lp(a) KIV-2, HLA re-typing and SV re-calls cannot be redone, and OwnHealth says so.
 
 Lookups use pysam `TabixFile` on the blob paths (indexes passed explicitly, since blob names are hashes). The `ref_rsid` table is the union of the consumer array sites (23andMe, AncestryDNA, MyHeritage, LivingDNA), PharmCAT positions, ClinVar rsIDs and the trait panel, taken from dbSNP (public domain), shipped as a versioned bgzipped TSV and loaded by a migration. Expected size: a few million rows (unverified). Full dbSNP is not shipped. Remote rsID resolution (NCBI or Ensembl) leaks what the person is interested in and is off; an rsID outside the index returns `rsid_unknown` with a hint to ask by position.
 

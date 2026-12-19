@@ -141,6 +141,38 @@ async fn owned(conn: &mut PgConnection, profile_id: Uuid, sha: &str, attachments
     Ok(found.is_some())
 }
 
+/// The longest path kept from a facts file, in characters.
+const PATH_MAX: usize = 1024;
+
+/// Where the dataset's files live, as the facts file says: `files[]` (role, path relative to the sample
+/// folder, size, index path) and the optional `inputs[]` (the reads or VCF the run started from). Paths
+/// only, clipped to [`PATH_MAX`]; an entry with no path is left out.
+pub fn file_locations(doc: &Value) -> (Vec<Value>, Vec<Value>) {
+    let path = |v: &Value, key: &str| {
+        s(v, key)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.chars().filter(|c| !c.is_control()).take(PATH_MAX).collect::<String>())
+    };
+    let bytes = |v: &Value| v.get("bytes").and_then(Value::as_u64);
+    let files = arr(doc, "files")
+        .iter()
+        .filter_map(|f| {
+            Some(json!({
+                "role": s(f, "role"),
+                "path": path(f, "path")?,
+                "bytes": bytes(f),
+                "index_path": path(f, "index_path"),
+            }))
+        })
+        .collect();
+    let inputs = arr(doc, "inputs")
+        .iter()
+        .filter_map(|i| Some(json!({"kind": s(i, "kind"), "path": path(i, "path")?, "bytes": bytes(i)})))
+        .collect();
+    (files, inputs)
+}
+
 /// Column -> blob sha (bytes) for every raw file the facts list, we hold and this profile may use
 /// (uploaded with it, or already its own), after a sha256 check; plus the files that are missing.
 async fn raw_files(
@@ -489,12 +521,13 @@ pub async fn import(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let col = |c: &str| raw.get(c).cloned();
+    let (files, inputs) = file_locations(&doc);
     let dataset_id: Uuid = sqlx::query_scalar(
         "insert into genome_dataset (profile_id, sample_id, assay, facts_schema, facts_sha256, facts_blob, \
          vcf_blob, tbi_blob, gvcf_blob, gvcf_tbi_blob, sites_blob, sites_tbi_blob, build, owngenome_version, \
-         db_versions, src_id, document_id, assay_detail, producer, subject, qc, imported_at) \
+         db_versions, src_id, document_id, assay_detail, producer, subject, qc, imported_at, files, inputs) \
          values ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
-         coalesce(cast($21 as timestamptz), now())) returning id",
+         coalesce(cast($21 as timestamptz), now()), $22, $23) returning id",
     )
     .bind(profile_id)
     .bind(&sample_id)
@@ -517,6 +550,8 @@ pub async fn import(
     .bind(Json(&subject))
     .bind(Json(&qc))
     .bind(imported_at)
+    .bind(Json(&files))
+    .bind(Json(&inputs))
     .fetch_one(&mut *conn)
     .await?;
 
@@ -639,5 +674,39 @@ mod tests {
         assert_eq!(fingerprint_concordance(&a, "0000"), None);
         assert_eq!(pct(0.5135), "51%");
         assert_eq!(pct(0.95), "95%");
+    }
+
+    #[test]
+    fn file_locations_keep_paths_only() {
+        let doc = json!({
+            "files": [
+                {"role": "calls_vcf", "path": "vcf/sample.vcf.gz", "sha256": "0".repeat(64),
+                 "index_path": "vcf/sample.vcf.gz.tbi", "bytes": 1200},
+                {"role": "original", "path": "  ", "sha256": "1".repeat(64)},
+                {"role": "gvcf", "path": "gvcf/a\u{7}b.g.vcf.gz", "sha256": "2".repeat(64)}
+            ],
+            "inputs": [
+                {"kind": "cram", "path": "/data/sample/sample.cram", "bytes": 9},
+                {"kind": "fastq"}
+            ]
+        });
+        let (files, inputs) = file_locations(&doc);
+        assert_eq!(files.len(), 2, "a file with no path is left out");
+        assert_eq!(files[0]["path"], "vcf/sample.vcf.gz");
+        assert_eq!(files[0]["index_path"], "vcf/sample.vcf.gz.tbi");
+        assert_eq!(files[0]["bytes"], 1200);
+        assert!(files[0].get("sha256").is_none(), "paths only");
+        assert_eq!(files[1]["path"], "gvcf/ab.g.vcf.gz", "control characters dropped");
+        assert_eq!(files[1]["index_path"], Value::Null);
+        assert_eq!(
+            inputs,
+            vec![json!({"kind": "cram", "path": "/data/sample/sample.cram", "bytes": 9})]
+        );
+        let long = json!({"inputs": [{"kind": "bam", "path": "x".repeat(PATH_MAX + 50)}]});
+        assert_eq!(
+            file_locations(&long).1[0]["path"].as_str().map(str::len),
+            Some(PATH_MAX)
+        );
+        assert_eq!(file_locations(&json!({})), (vec![], vec![]));
     }
 }

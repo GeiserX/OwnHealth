@@ -3,8 +3,8 @@
 	// Mockup screen #genome: findings imported from OwnGenome, with evidence levels, call_state, and
 	// sensitive findings behind the profile's consent switch. OwnHealth runs no genome engine.
 	import '#lib/components/pages2/pages2.css';
-	import { dismissReview, getGenomeView, getGenomeWithdrawn, listReview, lookupVariant, restoreGenomeFinding, setGenomeConsent, withdrawGenomeFinding } from '#lib/api';
-	import type { GenomeFindingFull, GenomeView, GenomeWithdrawn, PgxStale, ReviewItem } from '#lib/api/types';
+	import { dismissReview, getGenomeFiles, getGenomeView, getGenomeWithdrawn, listReview, lookupVariant, restoreGenomeFinding, setGenomeConsent, withdrawGenomeFinding } from '#lib/api';
+	import type { GenomeFiles, GenomeFindingFull, GenomeView, GenomeWithdrawn, PgxStale, ReviewItem } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
@@ -17,7 +17,7 @@
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
-	import { genomeEmpty, gridCall, groupHla, hlaMoreInOwnGenome, hlaResult, limitLines, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
+	import { dataSize, datasetsWithFiles, genomeEmpty, gridCall, groupHla, hlaMoreInOwnGenome, hlaResult, limitLines, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
 	import { reinterpText } from '#lib/logic/inbox';
 	import { app, currentProfile } from '#lib/state/app.svelte';
 
@@ -36,6 +36,8 @@
 	let withdrawing = $state<string | null>(null);
 	let wdReason = $state('');
 	let wdBusy = $state(false);
+	const files = new Loader<GenomeFiles>();
+	const withFiles = $derived(datasetsWithFiles(files.data?.datasets));
 	let actionError = $state<string | null>(null);
 	let lookupOpen = $state(false);
 	let rsid = $state('');
@@ -67,6 +69,7 @@
 		if (!slug) return;
 		gen.run(() => getGenomeView(slug, i18n.lang), slug);
 		alerts.run(async () => (await listReview({ status: 'open', profile: slug, kind: 'genome_reinterpretation' })).items, slug);
+		files.run(() => getGenomeFiles(slug), slug);
 		wd.run(() => getGenomeWithdrawn(slug), slug);
 	}
 
@@ -430,6 +433,31 @@
 	{#if hlaMore}<div class="note" style="margin-top:6px">{t('gen_hla_more')} <a href={OWNGENOME} target="_blank" rel="noopener">OwnGenome</a></div>{/if}
 	<div class="note" style="margin-top:6px">{g.notice_code ? t('i2_gen_notice') : plain(g.notice)}</div>
 {/if}
+{#if g && !empty && withFiles.length}
+	<details class="card gfiles">
+		<summary>{t('gen_files_t')}</summary>
+		<div class="dim gfd">{t('gen_files_d')}</div>
+		{#each withFiles as d (d.src)}
+			<div class="gfset">
+				{#if withFiles.length > 1}<div><b>{d.sample_id}</b> · {d.assay.toUpperCase()} · {day(d.imported_at)}</div>{/if}
+				<ul>
+					{#each d.files as f, i (i)}
+						<li><span class="mono">{f.path}</span>{#if f.index_path}{' + '}<span class="mono">{f.index_path}</span>{/if}
+							<span class="dim">· {f.role.replace(/_/g, ' ')}{#if f.bytes != null} · {dataSize(f.bytes)}{/if} · {f.attached ? t('gen_files_held') : t('gen_files_away')}</span></li>
+					{/each}
+				</ul>
+				{#if d.inputs.length}
+					<div class="dim">{t('gen_files_inputs')}</div>
+					<ul>
+						{#each d.inputs as f, i (i)}
+							<li><span class="mono">{f.path}</span> <span class="dim">· {f.kind.toUpperCase()}{#if f.bytes != null} · {dataSize(f.bytes)}{/if}</span></li>
+						{/each}
+					</ul>
+				{/if}
+			</div>
+		{/each}
+	</details>
+{/if}
 
 {#if g && prof}<CoupleCarrierCard profile={prof} rev={gen.data} />{/if}
 <SourcePanel />
@@ -491,6 +519,24 @@
 	}
 	.lk dd {
 		margin: 0;
+	}
+	.gfiles {
+		margin-top: 10px;
+		font-size: 12.5px;
+	}
+	.gfiles summary {
+		cursor: pointer;
+		font-weight: 600;
+	}
+	.gfiles .gfd {
+		margin: 6px 0;
+	}
+	.gfiles ul {
+		margin: 4px 0 8px;
+		padding-left: 18px;
+	}
+	.gfiles .mono {
+		word-break: break-all;
 	}
 	.pgxgrid {
 		margin-bottom: 12px;

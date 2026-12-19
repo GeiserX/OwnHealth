@@ -100,6 +100,19 @@ export interface ResultRow {
 
 type TF = (key: string, vars: Record<string, string>) => string;
 
+/** A file's size for the file list: a BAM or CRAM runs to tens of gigabytes. */
+export function dataSize(n: number | null | undefined): string {
+	if (n == null || n < 0) return '';
+	if (n >= 1073741824) return `${(n / 1073741824).toFixed(1)} GB`;
+	if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+	return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+/** The datasets that name at least one file or input; an import from before the list was kept names none. */
+export function datasetsWithFiles<T extends { files: unknown[]; inputs: unknown[] }>(datasets: T[] | undefined): T[] {
+	return (datasets ?? []).filter((d) => d.files.length > 0 || d.inputs.length > 0);
+}
+
 /** The result cell of one finding. A refused PRS says so before anything its fact carries. */
 export function resultCell(f: ResultRow, t: T, tf: TF): string {
 	const v = (k: string) => f.value?.[k] as string | number | boolean | string[] | undefined;

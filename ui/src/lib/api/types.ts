@@ -832,6 +832,20 @@ export interface GenomeWithdrawn {
 	withheld: number;
 }
 
+/** Where a genome dataset keeps its files: the facts file's own list and the run's inputs. Paths only. */
+export interface GenomeFiles {
+	datasets: {
+		src: string;
+		sample_id: string;
+		assay: string;
+		imported_at: IsoDateTime;
+		/** Paths relative to the sample folder; `attached` when OwnHealth holds the bytes. */
+		files: { role: string; path: string; bytes: number | null; index_path: string | null; attached: boolean }[];
+		/** The reads or VCF the run started from, when the facts file names them. */
+		inputs: { kind: string; path: string; bytes: number | null }[];
+	}[];
+}
+
 export interface GenomeView {
 	dataset: {
 		assay: string;

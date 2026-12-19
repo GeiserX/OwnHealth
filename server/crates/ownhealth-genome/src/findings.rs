@@ -211,6 +211,10 @@ pub struct DatasetRow {
     pub gvcf_tbi: Option<String>,
     pub sites: Option<String>,
     pub sites_tbi: Option<String>,
+    /// The facts file's `files[]`, paths only (see [`crate::ingest::file_locations`]).
+    pub files: Json<Value>,
+    /// The facts file's optional `inputs[]`: where the run's reads or VCF live.
+    pub inputs: Json<Value>,
 }
 
 /// The profile's datasets visible at as_of, newest first.
@@ -225,7 +229,7 @@ pub async fn current_datasets(
         "select id, sample_id, assay, build, owngenome_version, db_versions, src_id, imported_at, assay_detail, \
          producer, encode(vcf_blob, 'hex') as vcf, encode(tbi_blob, 'hex') as tbi, encode(gvcf_blob, 'hex') as gvcf, \
          encode(gvcf_tbi_blob, 'hex') as gvcf_tbi, encode(sites_blob, 'hex') as sites, \
-         encode(sites_tbi_blob, 'hex') as sites_tbi from genome_dataset where profile_id = $1 and \
+         encode(sites_tbi_blob, 'hex') as sites_tbi, files, inputs from genome_dataset where profile_id = $1 and \
          not exists (select 1 from document doc where doc.id = genome_dataset.document_id \
          and doc.status = 'retracted') and \
          (case when cast($2 as timestamptz) is null then status = 'current' else imported_at <= \
@@ -776,6 +780,40 @@ pub fn assay_out(ds: &DatasetRow) -> Value {
             "chip_sites": ds.sites.is_some(),
         },
         "src": ds.src_id,
+    })
+}
+
+/// Where a dataset's files live: each file the facts file lists, with whether OwnHealth holds its bytes
+/// (`attached`), and the reads or VCF the run started from when the facts file names them.
+pub fn files_out(ds: &DatasetRow) -> Value {
+    let held = |role: &str| match role {
+        "calls_vcf" => ds.vcf.is_some(),
+        "gvcf" => ds.gvcf.is_some(),
+        "chip_sites" => ds.sites.is_some(),
+        _ => false,
+    };
+    let files: Vec<Value> = ds
+        .files
+        .0
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            let mut f = f.clone();
+            let attached = held(f.get("role").and_then(Value::as_str).unwrap_or_default());
+            if let Some(o) = f.as_object_mut() {
+                o.insert("attached".into(), Value::Bool(attached));
+            }
+            f
+        })
+        .collect();
+    json!({
+        "src": ds.src_id,
+        "sample_id": ds.sample_id,
+        "assay": ds.assay,
+        "imported_at": py_isoformat_utc(&ds.imported_at),
+        "files": files,
+        "inputs": ds.inputs.0.as_array().cloned().unwrap_or_default(),
     })
 }
 
