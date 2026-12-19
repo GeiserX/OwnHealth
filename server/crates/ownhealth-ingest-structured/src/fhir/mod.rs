@@ -1601,6 +1601,7 @@ impl Run<'_> {
             unitless_bounds: sent.unitless_bounds,
             inactive: sent.inactive,
         };
+        let provider = normalize::report_provider(&mut *conn, Some(self.document_id)).await?;
         let normalized = normalize::normalize_received_row(
             &mut *conn,
             &normalize::RowIn {
@@ -1613,7 +1614,8 @@ impl Run<'_> {
                 timing,
                 lang,
                 specimen: None,
-                provider: None,
+                // the report's lab, so an unmapped name gets the group every other path gives it
+                provider: provider.as_deref(),
                 // the received LOINC and UCUM code are truth like the printed text: they drive the
                 // derived layer (alias group, canonical value), not only the columns they land in
                 loinc: received_loinc.as_deref(),
