@@ -463,6 +463,7 @@ export const fr: Table = {
 	bio_th_change: "Modifier",
 	bio_fix_t: "Corriger la valeur du {date}",
 	bio_fix_d: "La valeur corrigée la remplace dans le graphique. L'ancienne reste dans son historique avec votre motif.",
+	bio_fix_clear_range: "Cette valeur n’a pas de plage de référence : retirer la plage et le repère qu’elle donne",
 	bio_done_retract: "Retirée. Elle n'apparaît plus dans le graphique ni dans le tableau.",
 	bio_done_correct: "Corrigée. L'ancienne valeur reste dans son historique.",
 	bio_fix_reason_required: "Un motif est nécessaire pour corriger cette valeur.",

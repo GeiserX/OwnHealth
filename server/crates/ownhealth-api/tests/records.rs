@@ -2342,6 +2342,64 @@ async fn manual_observation_anchored_range_and_correction_preserves_stored_range
     Ok(())
 }
 
+/// A correction can say a value has no reference range (#421): a wrong range (a printed interval
+/// taken for a normal range) and the flag it gave go, and a later correction that names no range
+/// keeps none. Only a correction can clear, and never together with a new range.
+#[tokio::test]
+async fn a_correction_can_clear_a_wrong_reference_range_and_its_flag() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/manual-observations";
+    let (s, orig) = post(
+        &a,
+        "alex",
+        uri,
+        json!({"name": "Synthetic interval", "value": "45", "unit": "U/L", "ref_text": "0 - 40", "date": "2026-03-05"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{orig}");
+    let mut conn = a.rt.pool.acquire().await?;
+    let row = async |conn: &mut sqlx::PgConnection, body: &Value| -> anyhow::Result<ownhealth_core::observations::Observation> {
+        let id: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+        ownhealth_core::observations::get_observation(conn, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("observation {id}"))
+    };
+    let first = row(&mut *conn, &orig).await?;
+    assert_eq!(first.interpretation.as_deref(), Some("H"));
+
+    let fix = |extra: Value, corrects: &Value| {
+        let mut body = json!({"name": "Synthetic interval", "value": "45", "unit": "U/L", "date": "2026-03-05",
+                              "corrects": corrects, "reason": "not a normal range"});
+        body.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
+        body
+    };
+    // only a correction clears, and never beside a new range
+    for bad in [
+        json!({"name": "Synthetic interval", "value": "45", "date": "2026-03-05", "clear_range": true}),
+        fix(json!({"clear_range": true, "ref_text": "0 - 50"}), &orig["id"]),
+        fix(json!({"clear_range": true, "ref_high": "50"}), &orig["id"]),
+        fix(json!({"clear_range": "yes"}), &orig["id"]),
+    ] {
+        let (s, out) = post(&a, "alex", uri, bad.clone()).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "expected 422 for {bad}: {out}");
+    }
+
+    let (s, cleared) = post(&a, "alex", uri, fix(json!({"clear_range": true}), &orig["id"])).await?;
+    assert_eq!(s, StatusCode::CREATED, "{cleared}");
+    let cleared_row = row(&mut *conn, &cleared).await?;
+    assert_eq!(cleared_row.printed_ref_range, None);
+    assert_eq!((cleared_row.ref_low, cleared_row.ref_high), (None, None));
+    assert_eq!(cleared_row.interpretation, None);
+
+    // a later correction with no range keeps none
+    let (s, again) = post(&a, "alex", uri, fix(json!({"value": "46"}), &cleared["id"])).await?;
+    assert_eq!(s, StatusCode::CREATED, "{again}");
+    let again_row = row(&mut *conn, &again).await?;
+    assert_eq!(again_row.printed_ref_range, None);
+    assert_eq!(again_row.interpretation, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
     let a = app().await?;
@@ -2483,6 +2541,7 @@ async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
             loinc: None,
             value_code: None,
             previous: None,
+            clear_range: false,
         },
     )
     .await?
