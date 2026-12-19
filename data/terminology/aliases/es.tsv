@@ -474,3 +474,23 @@ Título de antiestreptolisina O	aso_titre		curated	2026-12-06
 25-hidroxi vitamina D	vitamin_d_25oh		curated	2026-12-19
 25-hidroxi vitamina D (D3+D2)	vitamin_d_25oh		curated	2026-12-19
 25-hidroxivitamina D (D2+D3)	vitamin_d_25oh		curated	2026-12-19
+Haptoglobina	haptoglobin		curated	2026-12-20
+Amilasa pancreática	amylase_pancreatic		curated	2026-12-20
+HOMA-IR	homa_ir		curated	2026-12-20
+Índice HOMA	homa_ir		curated	2026-12-20
+Índice HOMA-IR	homa_ir		curated	2026-12-20
+Anti-HBs	anti_hbs		curated	2026-12-20
+Ac. anti-HBs	anti_hbs		curated	2026-12-20
+Anticuerpos anti-HBs	anti_hbs		curated	2026-12-20
+Anticuerpos frente al antígeno de superficie de la hepatitis B	anti_hbs		curated	2026-12-20
+Anti-HBc	anti_hbc		curated	2026-12-20
+Anti-HBc total	anti_hbc		curated	2026-12-20
+Ac. anti-HBc	anti_hbc		curated	2026-12-20
+Anticuerpos anti-core de la hepatitis B	anti_hbc		curated	2026-12-20
+Actividad de protrombina	pt_activity		curated	2026-12-20
+Índice de Quick	pt_activity		curated	2026-12-20
+Ratio TTPA	aptt_ratio		curated	2026-12-20
+Ratio TTPa	aptt_ratio		curated	2026-12-20
+TTPA ratio	aptt_ratio		curated	2026-12-20
+DHEA	dhea		curated	2026-12-20
+Dehidroepiandrosterona	dhea		curated	2026-12-20
