@@ -1039,6 +1039,7 @@ export const ca: Table = {
 	i2_gen_empty_t: "Aquest perfil encara no té dades genòmiques",
 	i2_gen_empty_d: "Els resultats genòmics vénen d'OwnGenome, el procés de codi obert que converteix un genoma complet o un xip de consum en genome-facts.json i un VCF. Executa'l i després importa aquí la seva carpeta de sortida. OwnHealth no té motor genòmic propi.",
 	i2_gen_get: "Obtenir OwnGenome",
+	gen_raw_file: "{name}: OwnHealth no analitza dades genòmiques en brut (lectures, alineaments o un VCF sense comprimir), així que el fitxer no s'ha enviat. Processa'l amb OwnGenome (https://github.com/GeiserX/OwnGenome) i puja el genome-facts.json que genera, amb el seu .vcf.gz i el seu .tbi.",
 	i2_gen_import: "Importar-ne la sortida",
 	i2_cat_pgx: "FGx",
 	i2_cat_carrier: "Portador",
