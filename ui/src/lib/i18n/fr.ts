@@ -1020,6 +1020,7 @@ export const fr: Table = {
 	i2_gen_empty_t: "Ce profil n'a pas encore de données génomiques",
 	i2_gen_empty_d: "Les résultats génomiques viennent d'OwnGenome, le pipeline open source qui transforme un génome complet (WGS) ou une puce grand public en genome-facts.json et en VCF. Lancez-le, puis importez ici son dossier de sortie. OwnHealth n'a pas de moteur génomique propre.",
 	i2_gen_get: "Obtenir OwnGenome",
+	gen_raw_file: "{name} : OwnHealth n'analyse pas les données génomiques brutes (lectures, alignements ou VCF non compressé), le fichier n'a donc pas été envoyé. Traitez-le avec OwnGenome (https://github.com/GeiserX/OwnGenome), puis importez le genome-facts.json qu'il produit avec son .vcf.gz et son .tbi.",
 	i2_gen_import: "Importer sa sortie",
 	i2_cat_pgx: "PGx",
 	i2_cat_carrier: "Porteur",
