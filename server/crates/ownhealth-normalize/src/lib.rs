@@ -1268,6 +1268,7 @@ mod tests {
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
+            method_derived: false,
         };
         let (low, high) = (Some(Decimal::from(70)), Some(Decimal::from(100)));
         let mg = basis(Some("mg/dL"));

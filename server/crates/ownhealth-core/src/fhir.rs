@@ -1481,6 +1481,7 @@ mod tests {
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
+            method_derived: false,
         });
         let rr_inactive = Judged::of_new(&inactive_obs, timing).reference_range();
         assert!(
@@ -1602,6 +1603,7 @@ mod tests {
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
+            method_derived: false,
         });
         let exported = stored_observation(&obs, "final", timing, ValuePart::Resource);
         assert_eq!(
