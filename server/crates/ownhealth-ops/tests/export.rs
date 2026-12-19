@@ -451,6 +451,555 @@ async fn every_raw_line_is_the_whole_row() -> R {
     Ok(())
 }
 
+/// A FHIR panel is stored on each of its component rows, each with only its own component judged:
+/// the ZIP exports each row with only its own part, so no component is exported twice with two
+/// judgments. The resource as sent stays in `source_fhir`.
+#[tokio::test]
+async fn a_panel_row_exports_only_its_own_component() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (panel export)").await?;
+    let pid = family.profile("alex");
+    let flag = |code: &str| json!([{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation", "code": code}]}]);
+    let glucose =
+        |value: f64| json!({"value": value, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"});
+    let panel = json!({
+        "resourceType": "Observation", "id": "synthetic-panel-export", "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "24323-8"}]},
+        "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+        "component": [
+            {"code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]}, "valueQuantity": glucose(120.0),
+             "referenceRange": [{"low": glucose(70.0), "high": glucose(100.0)}], "interpretation": flag("N")},
+            {"code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]}, "valueQuantity": glucose(80.0),
+             "referenceRange": [{"low": glucose(70.0), "high": glucose(100.0)}], "interpretation": flag("H")},
+        ],
+    });
+    let mut srcs = Vec::new();
+    let mut committed_ids = Vec::new();
+    for (n, (loinc, value, judged)) in [("2345-7", "120", "H"), ("2339-0", "80", "N")].into_iter().enumerate() {
+        let mut row = obs(pid, value, "2026-11-06")?;
+        row.loinc = Some(loinc.into());
+        row.ref_low = Some(70.into());
+        row.ref_high = Some(100.into());
+        row.printed_ref_range = Some("70 - 100".into());
+        row.interpretation = Some(judged.into());
+        row.fhir = Some(ownhealth_core::fhir::Received::new(panel.clone()));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some(format!(
+                "synthetic-bundle/Observation/synthetic-panel-export#component{n}"
+            )),
+            ..SrcIn::new("fhir_import")
+        };
+        let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+        let sent: Value = sqlx::query_scalar("select source_fhir from observation where id = $1")
+            .bind(committed.id)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(sent, panel, "source_fhir is not the panel as sent");
+        srcs.push(committed.src_id);
+        committed_ids.push(committed.id.to_string());
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    let mut judged = std::collections::BTreeMap::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for (n, src) in srcs.iter().enumerate() {
+        let source = format!("urn:ownhealth:src:{src}");
+        let matches: Vec<&Value> = exported
+            .iter()
+            .filter(|r| r["meta"]["source"] == source.as_str())
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly one exported row for component {n}, got {}",
+            matches.len()
+        );
+        let resource = matches[0];
+        let exported_id = resource["id"].as_str().expect("id");
+        assert_eq!(
+            exported_id, committed_ids[n],
+            "split panel component {n} must export with its own observation UUID"
+        );
+        ids.insert(exported_id.to_string());
+        let components = resource["component"].as_array().expect("the row's component");
+        assert_eq!(
+            components.len(),
+            1,
+            "component {n} row exported other parts: {resource}"
+        );
+        assert_eq!(components[0]["code"], panel["component"][n]["code"]);
+        for c in components {
+            let code = c["code"]["coding"][0]["code"].to_string();
+            let flag = c["interpretation"][0]["coding"][0]["code"].clone();
+            if let Some(other) = judged.insert(code.clone(), flag.clone()) {
+                assert_eq!(other, flag, "{code} exported as both {other} and {flag}");
+            }
+        }
+    }
+    assert_eq!(
+        ids.len(),
+        2,
+        "split panel rows must have distinct exported ids: {ids:?}"
+    );
+    assert_eq!(
+        judged.values().map(Value::to_string).collect::<Vec<_>>(),
+        ["\"N\"", "\"H\""]
+    );
+    Ok(())
+}
+
+/// 4944598058: a FHIR Observation carrying both a root value and one valued component exports
+/// each split row with its own distinct observation UUID id.
+#[tokio::test]
+async fn root_and_single_component_export_with_distinct_ids() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (root+comp export)").await?;
+    let pid = family.profile("alex");
+
+    let qty = |v: f64| json!({"value": v, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"});
+    let panel = json!({
+        "resourceType": "Observation",
+        "id": "root-plus-one-comp",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+        "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+        "valueQuantity": qty(120.0),
+        "component": [{
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]},
+            "valueQuantity": qty(80.0),
+        }],
+    });
+    let mut expected = Vec::new();
+    for (import_ref, loinc, value) in [
+        ("bundle/Observation/root-plus-one-comp", "2345-7", "120"),
+        ("bundle/Observation/root-plus-one-comp#component0", "2339-0", "80"),
+    ] {
+        let mut row = obs(pid, value, "2026-11-06")?;
+        row.loinc = Some(loinc.into());
+        row.fhir = Some(ownhealth_core::fhir::Received::new(panel.clone()));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some(import_ref.into()),
+            ..SrcIn::new("fhir_import")
+        };
+        let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+        expected.push((committed.src_id, committed.id.to_string()));
+    }
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    assert_eq!(exported.len(), 2, "expected 2 exported observations: {exported:?}");
+    for (src_id, obs_id) in &expected {
+        let source = format!("urn:ownhealth:src:{src_id}");
+        let res = exported
+            .iter()
+            .find(|r| r["meta"]["source"] == source.as_str())
+            .expect("exported row");
+        assert_eq!(
+            res["id"].as_str(),
+            Some(obs_id.as_str()),
+            "root+component split row must export with its own observation UUID: {res}"
+        );
+    }
+    Ok(())
+}
+
+/// Round 9 item I (root-with-value branch): a split panel whose root row has its own value keeps
+/// 2 exported Observations (each under its own observation UUID), and the root row adds
+/// `hasMember` pointing at the component row's UUID.
+#[tokio::test]
+async fn root_with_value_split_panel_adds_has_member_to_component_uuids() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (root+comp hasMember)").await?;
+    let pid = family.profile("alex");
+
+    let qty = |v: f64| json!({"value": v, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"});
+    let panel = json!({
+        "resourceType": "Observation",
+        "id": "root-plus-one-comp-hm",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+        "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+        "valueQuantity": qty(120.0),
+        "component": [{
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]},
+            "valueQuantity": qty(80.0),
+        }],
+    });
+    let mut ids = Vec::new();
+    for (import_ref, loinc, value) in [
+        ("bundle/Observation/root-plus-one-comp-hm", "2345-7", "120"),
+        ("bundle/Observation/root-plus-one-comp-hm#component0", "2339-0", "80"),
+    ] {
+        let mut row = obs(pid, value, "2026-11-06")?;
+        row.loinc = Some(loinc.into());
+        row.fhir = Some(ownhealth_core::fhir::Received::new(panel.clone()));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some(import_ref.into()),
+            ..SrcIn::new("fhir_import")
+        };
+        let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+        ids.push(committed.id.to_string());
+    }
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    assert_eq!(
+        exported.len(),
+        2,
+        "root-with-value split panel must emit 2 rows, no extra wrapper"
+    );
+    let root = exported
+        .iter()
+        .find(|r| r["id"].as_str() == Some(ids[0].as_str()))
+        .expect("root observation exported under its own UUID");
+    assert_eq!(root["valueQuantity"]["value"].as_f64(), Some(120.0));
+    assert_eq!(
+        root["hasMember"],
+        json!([{"reference": format!("Observation/{}", ids[1])}]),
+        "root-with-value row must add hasMember pointing at component UUID: {root}"
+    );
+    Ok(())
+}
+
+/// Round 10 M1: re-importing the same bundle tag (same `base_ref`) on a second document (e.g. a
+/// connector re-pull or retract-then-re-pull) must export BOTH root-with-value rows (never
+/// overwrite `panel.root`) and isolate each document's `hasMember` to its own components, for both
+/// root-with-value and valueless split panels.
+#[tokio::test]
+async fn reimported_same_bundle_tag_with_root_value_exports_both_roots_and_isolated_members() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (panel reimport M1)").await?;
+    let pid = family.profile("alex");
+
+    let mut docs = Vec::new();
+    for tag in ["bundle-v1", "bundle-v2"] {
+        let bytes = tag.as_bytes();
+        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(pid), bytes)?;
+        let new_doc = NewDocument::upload(
+            family.household_id,
+            Some(pid),
+            &sha,
+            "application/fhir+json",
+            bytes.len() as i64,
+        );
+        docs.push(create_document(&mut c, &new_doc).await?.id);
+    }
+
+    let qty = |v: f64| {
+        json!({
+            "value": v,
+            "unit": "mg/dL",
+            "system": "http://unitsofmeasure.org",
+            "code": "mg/dL",
+        })
+    };
+    let mut rv_roots = Vec::new();
+    let mut rv_comps = Vec::new();
+    let mut vp_comps: Vec<Vec<String>> = Vec::new();
+
+    for (idx, doc_id) in docs.iter().enumerate() {
+        let root_val = if idx == 0 { 120.0 } else { 130.0 };
+        let comp_val = if idx == 0 { 80.0 } else { 85.0 };
+        let rv_panel = json!({
+            "resourceType": "Observation",
+            "id": "same-rv-panel",
+            "status": "final",
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+            "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+            "valueQuantity": qty(root_val),
+            "component": [{
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]},
+                "valueQuantity": qty(comp_val),
+            }],
+        });
+        let mut pair = Vec::new();
+        for (import_ref, loinc, value) in [
+            ("same-tag/Observation/same-rv-panel", "2345-7", root_val.to_string()),
+            (
+                "same-tag/Observation/same-rv-panel#component0",
+                "2339-0",
+                comp_val.to_string(),
+            ),
+        ] {
+            let mut row = obs(pid, &value, "2026-11-06")?;
+            row.loinc = Some(loinc.into());
+            row.fhir = Some(ownhealth_core::fhir::Received::new(rv_panel.clone()));
+            let src = SrcIn {
+                profile_id: Some(pid),
+                document_id: Some(*doc_id),
+                import_ref: Some(import_ref.into()),
+                ..SrcIn::new("fhir_import")
+            };
+            let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+            pair.push(committed.id.to_string());
+        }
+        rv_roots.push(pair[0].clone());
+        rv_comps.push(pair[1].clone());
+
+        let vp_panel = json!({
+            "resourceType": "Observation",
+            "id": "same-vp-panel",
+            "status": "final",
+            "code": {"coding": [{"system": "http://loinc.org", "code": "85354-9"}]},
+            "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+            "component": [
+                {
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "8480-6"}]},
+                    "valueQuantity": qty(root_val),
+                },
+                {
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4"}]},
+                    "valueQuantity": qty(comp_val),
+                },
+            ],
+        });
+        let mut vp_ids = Vec::new();
+        for (import_ref, loinc, value) in [
+            (
+                "same-tag/Observation/same-vp-panel#component0",
+                "8480-6",
+                root_val.to_string(),
+            ),
+            (
+                "same-tag/Observation/same-vp-panel#component1",
+                "8462-4",
+                comp_val.to_string(),
+            ),
+        ] {
+            let mut row = obs(pid, &value, "2026-11-06")?;
+            row.loinc = Some(loinc.into());
+            row.fhir = Some(ownhealth_core::fhir::Received::new(vp_panel.clone()));
+            let src = SrcIn {
+                profile_id: Some(pid),
+                document_id: Some(*doc_id),
+                import_ref: Some(import_ref.into()),
+                ..SrcIn::new("fhir_import")
+            };
+            let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+            vp_ids.push(committed.id.to_string());
+        }
+        vp_comps.push(vp_ids);
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+
+    // Both root-with-value rows must be exported, each pointing ONLY to its own document's component.
+    for idx in 0..2 {
+        let root = exported
+            .iter()
+            .find(|r| r["id"].as_str() == Some(rv_roots[idx].as_str()))
+            .unwrap_or_else(|| panic!("root-with-value doc {idx} missing from export (overwritten?): {exported:?}"));
+        assert_eq!(
+            root["hasMember"],
+            json!([{"reference": format!("Observation/{}", rv_comps[idx])}]),
+            "root-with-value doc {idx} must list only its own document's component: {root}"
+        );
+    }
+
+    // Both valueless panel wrappers must be exported separately, each holding ONLY its own 2 members.
+    let wrappers: Vec<&Value> = exported
+        .iter()
+        .filter(|r| {
+            r["identifier"].as_array().is_some_and(|ids| {
+                ids.iter()
+                    .any(|i| i["system"] == "urn:ownhealth:fhir-id" && i["value"] == "same-vp-panel")
+            })
+        })
+        .collect();
+    assert_eq!(
+        wrappers.len(),
+        2,
+        "each document's valueless panel must export its own wrapper (never merged): {wrappers:?}"
+    );
+    for w in &wrappers {
+        let members: Vec<&str> = w["hasMember"]
+            .as_array()
+            .expect("wrapper hasMember")
+            .iter()
+            .filter_map(|m| m["reference"].as_str())
+            .collect();
+        assert_eq!(
+            members.len(),
+            2,
+            "wrapper must hold only its own document's 2 members, not mixed versions: {w}"
+        );
+    }
+    Ok(())
+}
+
+/// Round 10 m5: `hasMember` on a split panel lists only current members (matching the root's
+/// version) and excludes any retracted component.
+#[tokio::test]
+async fn split_panel_has_member_excludes_retracted_component() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (panel retracted member m5)").await?;
+    let pid = family.profile("alex");
+
+    let qty = |v: f64| {
+        json!({
+            "value": v,
+            "unit": "mg/dL",
+            "system": "http://unitsofmeasure.org",
+            "code": "mg/dL",
+        })
+    };
+    let rv_panel = json!({
+        "resourceType": "Observation",
+        "id": "panel-retract-rv",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+        "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+        "valueQuantity": qty(120.0),
+        "component": [
+            {
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]},
+                "valueQuantity": qty(80.0),
+            },
+            {
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2340-8"}]},
+                "valueQuantity": qty(90.0),
+            },
+        ],
+    });
+    let mut ids = Vec::new();
+    for (import_ref, loinc, value) in [
+        ("retract-tag/Observation/panel-retract-rv", "2345-7", "120"),
+        ("retract-tag/Observation/panel-retract-rv#component0", "2339-0", "80"),
+        ("retract-tag/Observation/panel-retract-rv#component1", "2340-8", "90"),
+    ] {
+        let mut row = obs(pid, value, "2026-11-06")?;
+        row.loinc = Some(loinc.into());
+        row.fhir = Some(ownhealth_core::fhir::Received::new(rv_panel.clone()));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some(import_ref.into()),
+            ..SrcIn::new("fhir_import")
+        };
+        let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+        ids.push(committed.id);
+    }
+    sqlx::query("update observation set status = 'retracted' where id = $1")
+        .bind(ids[2])
+        .execute(&mut *c)
+        .await?;
+
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    let root = exported
+        .iter()
+        .find(|r| r["id"].as_str() == Some(ids[0].to_string().as_str()))
+        .expect("root observation exported");
+    assert_eq!(
+        root["hasMember"],
+        json!([{"reference": format!("Observation/{}", ids[1])}]),
+        "hasMember must exclude retracted component: {root}"
+    );
+    Ok(())
+}
+
+/// CR 4964162999: split panel components must merge into an existing `hasMember` array (preserving
+/// links to standalone Observations) and deduplicate references instead of replacing `hasMember`.
+#[tokio::test]
+async fn split_panel_merges_and_dedups_existing_has_member() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (panel merge hasMember)").await?;
+    let pid = family.profile("alex");
+
+    let qty = |v: f64| {
+        json!({
+            "value": v,
+            "unit": "mg/dL",
+            "system": "http://unitsofmeasure.org",
+            "code": "mg/dL",
+        })
+    };
+    let panel = json!({
+        "resourceType": "Observation",
+        "id": "panel-with-existing-hm",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+        "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+        "hasMember": [
+            {"reference": "Observation/standalone-obs-1"},
+            {"reference": "Observation/standalone-obs-1"}
+        ],
+        "valueQuantity": qty(120.0),
+        "component": [{
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]},
+            "valueQuantity": qty(80.0),
+        }],
+    });
+    let mut ids = Vec::new();
+    for (import_ref, loinc, value) in [
+        ("merge-hm/Observation/panel-with-existing-hm", "2345-7", "120"),
+        ("merge-hm/Observation/panel-with-existing-hm#component0", "2339-0", "80"),
+    ] {
+        let mut row = obs(pid, value, "2026-11-06")?;
+        row.loinc = Some(loinc.into());
+        row.fhir = Some(ownhealth_core::fhir::Received::new(panel.clone()));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some(import_ref.into()),
+            ..SrcIn::new("fhir_import")
+        };
+        let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+        ids.push(committed.id.to_string());
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    let root = exported
+        .iter()
+        .find(|r| r["id"].as_str() == Some(ids[0].as_str()))
+        .expect("root observation exported");
+    let refs: Vec<&str> = root["hasMember"]
+        .as_array()
+        .expect("hasMember array")
+        .iter()
+        .filter_map(|m| m["reference"].as_str())
+        .collect();
+    let comp_ref = format!("Observation/{}", ids[1]);
+    assert_eq!(
+        refs,
+        vec!["Observation/standalone-obs-1", comp_ref.as_str()],
+        "existing duplicate hasMember must be deduped in order and merged with split component: {root}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
     let db = TestDb::new().await?;
@@ -491,8 +1040,29 @@ async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
         "code": {"text": "Synthetic imported observation"},
         "effectiveDateTime": "2026-11",
     });
-    input.fhir = Some(supplied.clone());
+    input.fhir = Some(ownhealth_core::fhir::Received::new(supplied.clone()));
+    // the importer reads "2026-11" as an unspecified time at its first instant; while the row says
+    // that, the resource keeps its own partial date
+    input.effective_at = chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00+00:00")?;
     let imported = commit_observation(
+        &mut c,
+        &input,
+        &manual,
+        CommitOptions {
+            effective_precision: EffectivePrecision::Unspecified,
+            ..CommitOptions::new("import")
+        },
+    )
+    .await?;
+    let (sent, stored): (Value, Value) = sqlx::query_as("select source_fhir, fhir from observation where id = $1")
+        .bind(imported.id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(sent, supplied);
+    assert_eq!(stored["effectiveDateTime"], "2026-11", "{stored}");
+    // a row dated otherwise than its resource stores its own date
+    input.effective_at = chrono::DateTime::parse_from_rfc3339("2026-11-06T12:00:00+00:00")?;
+    let redated = commit_observation(
         &mut c,
         &input,
         &manual,
@@ -502,11 +1072,6 @@ async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
         },
     )
     .await?;
-    let stored: Value = sqlx::query_scalar("select fhir from observation where id = $1")
-        .bind(imported.id)
-        .fetch_one(&mut *c)
-        .await?;
-    assert_eq!(stored, supplied);
 
     let mut out = Cursor::new(Vec::new());
     export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
@@ -516,6 +1081,7 @@ async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
         (dated.id, "2026-11-06"),
         (timed.id, "2026-11-06T00:30:00+02:00"),
         (imported.id, "2026-11"),
+        (redated.id, "2026-11-06"),
     ] {
         let id = id.to_string();
         let resource = exported

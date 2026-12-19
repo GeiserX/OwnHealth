@@ -37,7 +37,7 @@ pub fn property_dims(prop: &str) -> Option<&'static [Dims]> {
         "ACnc" => &[u::D_IU_CONC, u::D_ARB_CONC],
         "CCnc" => &[u::D_CAT_CONC],
         "NCnc" => &[u::D_NUM_CONC],
-        "MFr" | "NFr" | "VFr" | "SFr" | "MRto" | "RelTime" | "SpGrav" | "DistWidth" => &[ZERO],
+        "MFr" | "NFr" | "VFr" | "SFr" | "MRto" | "RelTime" | "SpGrav" | "DistWidth" | "Titr" => &[ZERO],
         "Ratio" => &[ZERO, u::D_MASS_PER_MOL],
         "EntMass" => &[u::D_MASS],
         "EntMeanVol" | "Vol" => &[u::D_VOL],
@@ -116,9 +116,25 @@ pub fn specimen_from_name(folded: &str) -> Option<&'static str> {
 }
 
 re!(SUBSTANCE_FRACTION, r"mol/(?:[a-z]?)mol$");
+re!(UCUM_ANNOTATION, r"\{[^}]*\}");
+
+fn is_substance_fraction(ucum: &str) -> bool {
+    let without_annotations = UCUM_ANNOTATION.replace_all(ucum, "");
+    let stripped: String = without_annotations
+        .chars()
+        .filter(|c| !matches!(c, '(' | ')' | ' '))
+        .collect();
+    SUBSTANCE_FRACTION.is_match(&stripped)
+}
 
 /// The unit's dimension matches the LOINC property. mmol/mol is a substance fraction (SFr) only.
 pub fn unit_fits(prop: &str, ucum: Option<&str>) -> bool {
+    if prop == "Titr" {
+        // a dilution has no unit or a dimensionless one; mmol/mol (including parenthesized
+        // spellings like `(mmol/mol)`) cancels to no dimension too but is a substance fraction,
+        // never a titre
+        return ucum.is_none() || (u::dims_of(ucum) == Some(ZERO) && !is_substance_fraction(ucum.unwrap_or("")));
+    }
     let Some(allowed) = property_dims(prop) else {
         return true;
     };
@@ -129,7 +145,7 @@ pub fn unit_fits(prop: &str, ucum: Option<&str>) -> bool {
         return false;
     }
     if dims == ZERO && matches!(prop, "SFr" | "MFr" | "NFr" | "VFr") {
-        return (prop == "SFr") == SUBSTANCE_FRACTION.is_match(ucum.unwrap_or(""));
+        return (prop == "SFr") == is_substance_fraction(ucum.unwrap_or(""));
     }
     true
 }
@@ -317,10 +333,10 @@ async fn user_aliases(
     .fetch_all(conn)
     .await?;
     let fits_unit = |unit: &str| {
-        let Some(want) = u::to_ucum(Some(unit)) else {
+        let Some(want) = u::read_unit(Some(unit), u::UnitOrigin::DisplayUcum) else {
             return false;
         };
-        q.unit_ucum.is_some_and(|have| u::same_scale(have, &want))
+        q.unit_ucum.is_some_and(|have| u::same_ucum_scale(have, &want))
     };
     let fits_specimen =
         |specimen: &str| spec.is_some_and(|have| specimen_code(Some(specimen)).as_deref() == Some(have));
@@ -625,6 +641,27 @@ mod tests {
         assert_eq!(replace_printed_u("m[IU]/L", "[IU]"), "m[IU]/L");
         assert_eq!(replace_printed_u("kU/L", "[IU]"), "k[IU]/L");
         assert_eq!(replace_printed_u("xmU/L", "[IU]"), "xmU/L");
+    }
+
+    #[test]
+    fn a_titre_takes_no_unit_or_a_dimensionless_one_but_never_a_substance_fraction() {
+        assert!(unit_fits("Titr", None));
+        assert!(unit_fits("Titr", Some("1")));
+        assert!(!unit_fits("Titr", Some("mmol/mol")));
+        assert!(!unit_fits("Titr", Some("(mmol/mol)")));
+        assert!(!unit_fits("Titr", Some("mmol/(mol)")));
+        assert!(!unit_fits("Titr", Some("(mmol)/(mol)")));
+        assert!(unit_fits("SFr", Some("mmol/(mol)")));
+        assert!(!unit_fits("Titr", Some("mol/mol")));
+        assert!(!unit_fits("Titr", Some("mg/dL")));
+    }
+
+    #[test]
+    fn is_substance_fraction_strips_ucum_annotations() {
+        assert!(is_substance_fraction("mmol/mol{ratio}"));
+        assert!(is_substance_fraction("mmol/mol{Hb}"));
+        assert!(!is_substance_fraction("1"));
+        assert!(!is_substance_fraction("{ratio}"));
     }
 
     #[test]

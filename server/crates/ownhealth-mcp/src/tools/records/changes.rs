@@ -1,20 +1,20 @@
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, FixedOffset, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use ownhealth_core::access::Permission;
 use ownhealth_core::observations::{
-    CommitOptions, EffectivePrecision, Observation, ObservationIn, SENSITIVITY, category_scope, commit_observation,
-    correct_observation, get_observation_for_profile, retract_observation,
+    CommitOptions, EffectivePrecision, EffectiveTiming, Observation, ObservationIn, SENSITIVITY, category_scope,
+    commit_observation, correct_observation, get_observation_for_profile, retract_observation,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, get_src};
 use ownhealth_core::records::{
     self, RecordIn, RecordOptions, add_record, editable_fields, get_record_for_profile, prepare_record_patch,
     retract_record, supersede_record_with_decision,
 };
-use ownhealth_core::review::{ChangeDraft, McpChange, ReplacedNote};
+use ownhealth_core::review::{ChangeCheck, ChangeDraft, McpChange, ReplacedNote};
 use ownhealth_ingest_structured::manual;
 use ownhealth_normalize::{
-    DerivedIdentity, RowIn, SMOKING, SMOKING_LOINC, apply_derived_identity, normalize_correction, normalize_row,
+    DerivedIdentity, RowIn, SMOKING, SMOKING_LOINC, apply_derived_identity, normalize_correction_edited, normalize_row,
     parse_value, report_provider,
 };
 use serde_json::{Map, Value, json};
@@ -97,7 +97,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
             Box::pin(async move {
                 // the note the agent read guards the change; the stored patch keeps only the note
                 let note_id = draft.fields.as_mut().and_then(|fields| fields.shift_remove("note_id"));
-                let (candidate, before, note) = prepare(conn, ctx, &draft, note_id.as_ref()).await?;
+                let (candidate, before, note, checks) = prepare(conn, ctx, &draft, note_id.as_ref()).await?;
                 let replaces_note = draft
                     .fields
                     .as_ref()
@@ -123,7 +123,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                         category: candidate.scope.into(),
                         sensitive,
                         manage: false,
-                        checks: Vec::new(),
+                        checks,
                         previous_fields: before,
                         next_fields: None,
                         required_documents: Vec::new(),
@@ -494,7 +494,7 @@ async fn prepare(
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
     note_id: Option<&Value>,
-) -> ToolResult<(Authorized, Map<String, Value>, Option<ShownNote>)> {
+) -> ToolResult<(Authorized, Map<String, Value>, Option<ShownNote>, Vec<ChangeCheck>)> {
     let auth = authorize(conn, ctx, draft).await?;
     check_version(ctx, draft, auth.old.as_ref())?;
     let changes_note = draft.fields.as_ref().is_some_and(|fields| fields.contains_key("note"));
@@ -525,6 +525,7 @@ async fn prepare(
         }
         _ => Map::new(),
     };
+    let mut checks = Vec::new();
     if changes_note {
         check_shown_note(ctx, note.as_ref(), note_id)?;
     }
@@ -534,14 +535,15 @@ async fn prepare(
                 Some(Target::Observation(row)) => Some(row.as_ref()),
                 _ => None,
             };
-            observation_input(conn, ctx, draft, fields, old).await?;
+            let (_, _, obs_checks) = observation_input(conn, ctx, draft, fields, old).await?;
+            checks = obs_checks;
         }
         Some(fields) => {
             clinical_input(ctx, draft, fields, auth.old.as_ref())?;
         }
         None => {}
     }
-    Ok((auth, before, note))
+    Ok((auth, before, note, checks))
 }
 
 /// A note change names the note the agent read (`fields.note_id` from `list_records`): the
@@ -628,43 +630,39 @@ fn observation_previous(old: &Observation) -> Map<String, Value> {
     ])
 }
 
-fn timing(value: Option<&Value>, old: Option<&Observation>) -> ToolResult<(DateTime<FixedOffset>, EffectivePrecision)> {
+/// The timing the observation will be stored with: the requested one, else the corrected row's own.
+fn timing(value: Option<&Value>, old: Option<&Observation>) -> ToolResult<EffectiveTiming> {
     if let Some(value) = value {
         if let Some(instant) = value["effective_at"]
             .as_str()
             .and_then(v2::instant)
             .filter(|instant| instant.offset().local_minus_utc().abs() <= 14 * 3_600)
         {
-            return Ok((instant, EffectivePrecision::Exact));
+            return Ok(EffectiveTiming::exact(instant));
         }
         if let Some(date) = value["date"].as_str().and_then(v2::date) {
             let noon = NaiveTime::from_hms_opt(12, 0, 0).unwrap_or(NaiveTime::MIN);
-            return Ok((
+            return Ok(EffectiveTiming::date_only(
                 Utc.from_utc_datetime(&date.and_time(noon)).fixed_offset(),
-                EffectivePrecision::Date,
+                date,
             ));
         }
         return Err(v2::bad_input().into());
     }
     let old = old.ok_or_else(v2::bad_input)?;
-    Ok((
-        old.effective_at_with_offset()
-            .unwrap_or_else(|| old.effective_at.fixed_offset()),
-        old.precision(),
-    ))
+    Ok(old.timing())
 }
 
 fn validate_observation_entry(
     value: &str,
-    at: DateTime<FixedOffset>,
-    precision: EffectivePrecision,
+    timing: &EffectiveTiming,
     now: DateTime<Utc>,
     validate_value: bool,
     validate_timing: bool,
 ) -> ToolResult<()> {
-    let future = match precision {
-        EffectivePrecision::Date => at.date_naive() > now.date_naive() + chrono::TimeDelta::days(1),
-        _ => manual::future(at, now).is_some(),
+    let future = match timing.precision() {
+        EffectivePrecision::Date => timing.calendar_date() > now.date_naive() + chrono::TimeDelta::days(1),
+        _ => manual::future(timing.at(), now).is_some(),
     };
     if (validate_value && manual::value_refusal(value).is_some()) || (validate_timing && future) {
         return Err(v2::bad_input().into());
@@ -684,14 +682,25 @@ fn smoking_code_matches(value: &str, code: &str) -> bool {
     !SMOKING.iter().any(|(_, known)| value.eq_ignore_ascii_case(known)) || value.eq_ignore_ascii_case(status)
 }
 
+fn range_change_checks(checks: &[ownhealth_core::acceptance::Check]) -> Vec<ChangeCheck> {
+    checks
+        .iter()
+        .filter(|c| !c.ok && c.reason.as_deref() == Some("range_parse"))
+        .map(|c| ChangeCheck {
+            code: c.reason.clone().unwrap_or_else(|| c.name.clone()),
+            severity: "warning".into(),
+        })
+        .collect()
+}
+
 async fn observation_input(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
     fields: &Map<String, Value>,
     old: Option<&Observation>,
-) -> ToolResult<(ObservationIn, EffectivePrecision)> {
-    let (at, precision) = timing(fields.get("timing"), old)?;
+) -> ToolResult<(ObservationIn, EffectiveTiming, Vec<ChangeCheck>)> {
+    let timing = timing(fields.get("timing"), old)?;
     let category = observation_category(draft, old)?;
     let mut merged = old.map_or_else(Map::new, observation_previous);
     merged.extend(fields.clone());
@@ -802,8 +811,7 @@ async fn observation_input(
         && (value_changed || (old_explicit && edited("value_code")));
     validate_observation_entry(
         value,
-        at,
-        precision,
+        &timing,
         Utc::now(),
         numeric_value,
         old.is_none() || edited("timing"),
@@ -829,8 +837,7 @@ async fn observation_input(
         printed_unit: unit,
         printed_range: range,
         printed_flag: flag,
-        effective_at: at,
-        effective_precision: precision,
+        timing,
         lang,
         specimen: old.and_then(|row| row.specimen.as_deref()),
         provider: provider.as_deref(),
@@ -839,23 +846,35 @@ async fn observation_input(
         document_id: old.and_then(|row| row.document_id),
     };
     let corrected_value = parsed.filter(|_| value_changed || requested_code.is_some_and(ordinal_code));
+    let mut checks = Vec::new();
     let mut obs = if let Some(old) = old {
-        let judged = normalize_correction(conn, &inputs, old, corrected_value)
-            .await?
-            .observation;
-        let identity = DerivedIdentity::from_observation(&judged);
-        let mut observation = if !value_changed
+        let keep_fields = !value_changed
             && !printed_changed
             && old.printed_name == name
             && old.printed_unit.as_deref() == unit
             && old.loinc.as_deref() == loinc
-            && requested_code.is_none_or(|code| Some(code) == old_code)
-        {
-            let mut observation = old.correction_input(at);
-            // A different local date can select a different age-specific reference range.
-            if at.date_naive() != old.local_date() && old.printed_ref_range.is_some() {
+            && requested_code.is_none_or(|code| Some(code) == old_code);
+        let normalized = normalize_correction_edited(
+            conn,
+            &inputs,
+            old,
+            if keep_fields { None } else { corrected_value },
+            edited("loinc"),
+        )
+        .await?;
+        checks = range_change_checks(&normalized.checks);
+        let judged = normalized.observation;
+        let identity = DerivedIdentity::from_observation(&judged);
+        let mut observation = if keep_fields {
+            let mut observation = old.correction_input(timing.at());
+            // the range, bounds, flag and basis are the ones judged for the row as it is stored now
+            // (a new date or sex can pick another band): the row rederive would store
+            if observation.category == "laboratory" {
+                observation.ref_low = judged.ref_low;
+                observation.ref_high = judged.ref_high;
                 observation.ref_applies = judged.ref_applies;
                 observation.interpretation = judged.interpretation;
+                observation.ref_basis = judged.ref_basis;
             }
             observation
         } else {
@@ -888,7 +907,7 @@ async fn observation_input(
         obs.unit_canonical = None;
         obs.interpretation = None;
     }
-    Ok((obs, precision))
+    Ok((obs, timing, checks))
 }
 
 fn proposal_source(ctx: &ReviewContext<'_>) -> SrcIn {
@@ -987,11 +1006,11 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                 Some(Target::Observation(row)) => Some(row.as_ref()),
                 _ => None,
             };
-            let (obs, precision) = observation_input(conn, proposer, draft, fields, old).await?;
+            let (obs, timing, _) = observation_input(conn, proposer, draft, fields, old).await?;
             let reviewer_id = ctx.reviewer.user_id.ok_or_else(v2::scope_missing)?;
             let src = SrcRef::New(source.clone());
             let saved = if let Some(old) = old {
-                correct_observation(conn, old, obs.clone(), &src, reason, reviewer_id, precision).await?
+                correct_observation(conn, old, obs.clone(), &src, reason, reviewer_id, &timing).await?
             } else {
                 commit_observation(
                     conn,
@@ -999,9 +1018,9 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                     &src,
                     CommitOptions {
                         reviewed_by: Some(reviewer_id),
-                        effective_precision: precision,
                         ..CommitOptions::new("person")
-                    },
+                    }
+                    .with_timing(&timing),
                 )
                 .await?
             };
@@ -1182,6 +1201,7 @@ async fn clinical_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::FixedOffset;
 
     #[test]
     fn date_only_observations_allow_the_full_calendar_day_tomorrow() -> anyhow::Result<()> {
@@ -1190,15 +1210,34 @@ mod tests {
         let day_after = "2026-12-03T12:00:00Z".parse::<DateTime<FixedOffset>>()?;
         for validate_value in [true, false] {
             assert!(
-                validate_observation_entry("12", tomorrow, EffectivePrecision::Date, now, validate_value, true).is_ok()
+                validate_observation_entry(
+                    "12",
+                    &EffectiveTiming::new(tomorrow, EffectivePrecision::Date),
+                    now,
+                    validate_value,
+                    true
+                )
+                .is_ok()
             );
             assert!(
-                validate_observation_entry("12", day_after, EffectivePrecision::Date, now, validate_value, true)
-                    .is_err()
+                validate_observation_entry(
+                    "12",
+                    &EffectiveTiming::new(day_after, EffectivePrecision::Date),
+                    now,
+                    validate_value,
+                    true
+                )
+                .is_err()
             );
             assert!(
-                validate_observation_entry("12", tomorrow, EffectivePrecision::Exact, now, validate_value, true)
-                    .is_err()
+                validate_observation_entry(
+                    "12",
+                    &EffectiveTiming::new(tomorrow, EffectivePrecision::Exact),
+                    now,
+                    validate_value,
+                    true
+                )
+                .is_err()
             );
         }
         Ok(())

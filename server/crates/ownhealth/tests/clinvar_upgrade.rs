@@ -21,12 +21,16 @@ const CLINVAR: i32 = 1120;
 /// 1250 the `not_assessed_n` and `arg_bytes` that `audit::write_audit` writes (the demo's family
 /// share logs its consent change; 1250 also starts the audit chain, which links that event), and
 /// 1310 the `effective_precision`, `effective_date` and `effective_offset_minutes` that
-/// `observations::insert` writes for every seeded observation. The family seed needs the fields in 1381,
-/// and its shared relative needs the household history head and authored changes of 1394 (which reads
-/// the revision reason of 1384). The FHIR demo import needs the bundle key column in 1392 and signer
-/// table in 1393. The state_hash read before 1120 runs today's state code too: `provenance::FACT_TABLES`
-/// includes `cycle_entry` (1320) and `cycle_interval` (1520), so that read needs both tables.
-const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1320, 1381, 1384, 1392, 1393, 1394, 1520, 1802];
+/// `observations::insert` writes for every seeded observation (and 1770 `analyte_alias.profile_id`
+/// that `ownhealth_normalize::judge` reads while seeding labs, 1803 its `ref_basis`, 1804 its
+/// `source_fhir`). The family seed needs the fields in 1381, and its shared relative needs the
+/// household history head and authored changes of 1394 (which reads the revision reason of 1384).
+/// The FHIR demo import needs the bundle key column in 1392 and signer table in 1393. The
+/// state_hash read before 1120 runs today's state code too: `provenance::FACT_TABLES` includes
+/// `cycle_entry` (1320) and `cycle_interval` (1520), so that read needs both tables.
+const SEED_NEEDS: &[i32] = &[
+    1202, 1250, 1310, 1320, 1381, 1384, 1392, 1393, 1394, 1520, 1770, 1802, 1803, 1804,
+];
 
 async fn hashes(
     conn: &mut PgConnection,

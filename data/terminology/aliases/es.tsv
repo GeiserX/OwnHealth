@@ -462,3 +462,12 @@ Proteínas	total_protein		curated	2026-11-08
 Proteína	total_protein		curated	2026-11-08
 Ac. Anti-Nucleares (Hep-2) IFA	ana_hep2	hep2-ifa	curated	2026-12-03
 Ac. asociados a Hepatopatías y Gastropatías (ANOES)	anoes		curated	2026-12-03
+Título ANA	ana_titre		curated	2026-12-06
+Título de ANA	ana_titre		curated	2026-12-06
+Anticuerpos antinucleares título	ana_titre		curated	2026-12-06
+Título de anticuerpos antinucleares	ana_titre		curated	2026-12-06
+Título RPR	rpr_titre		curated	2026-12-06
+Título de RPR	rpr_titre		curated	2026-12-06
+Título ASLO	aso_titre		curated	2026-12-06
+Título de ASLO	aso_titre		curated	2026-12-06
+Título de antiestreptolisina O	aso_titre		curated	2026-12-06
