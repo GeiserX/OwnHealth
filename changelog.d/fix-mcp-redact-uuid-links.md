@@ -1,1 +1,0 @@
-- **MCP review links stay intact in minimal mode.** Minimal-mode date redaction and untrusted-text phone scrubbing now leave UUIDs embedded inside strings and URLs untouched, so review links whose proposal ID starts with eight date-like digits no longer break.

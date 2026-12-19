@@ -361,6 +361,104 @@ fn safe_resource_type(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+fn panel_members_for_status(
+    active_components: &[(String, String, Option<String>)],
+    root_status: Option<&str>,
+) -> Vec<Value> {
+    let mut parts: Vec<&str> = Vec::new();
+    for (part, _, _) in active_components {
+        if !parts.contains(&part.as_str()) {
+            parts.push(part.as_str());
+        }
+    }
+    let mut out = Vec::new();
+    for part in parts {
+        let matching: Vec<Value> = active_components
+            .iter()
+            .filter(|(p, _, s)| {
+                p == part
+                    && match root_status {
+                        Some("current") => s.as_deref().is_none_or(|st| st == "current"),
+                        Some(rs) => s.as_deref() == Some(rs),
+                        None => true,
+                    }
+            })
+            .map(|(_, r, _)| json!({"reference": r}))
+            .collect();
+        if !matching.is_empty() || matches!(root_status, None | Some("current")) {
+            out.extend(matching);
+        } else {
+            // When rederive supersedes a root (and possibly other parts) while this component
+            // part remains current, keep the historical root linked to this part's current row.
+            out.extend(
+                active_components
+                    .iter()
+                    .filter(|(p, _, s)| p == part && s.as_deref().is_none_or(|st| st == "current"))
+                    .map(|(_, r, _)| json!({"reference": r})),
+            );
+        }
+    }
+    out
+}
+
+fn merge_has_member(obj: &mut Map<String, Value>, members: Vec<Value>) {
+    if members.is_empty() {
+        return;
+    }
+    let existing = match obj.get("hasMember") {
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    let mut merged: Vec<Value> = Vec::with_capacity(existing.len() + members.len());
+    for m in existing.into_iter().chain(members) {
+        let m_ref = m.get("reference").and_then(Value::as_str);
+        let dup = merged
+            .iter()
+            .any(|e| match (e.get("reference").and_then(Value::as_str), m_ref) {
+                (Some(a), Some(b)) => a == b,
+                _ => e == &m,
+            });
+        if !dup {
+            merged.push(m);
+        }
+    }
+    obj.insert("hasMember".into(), Value::Array(merged));
+}
+
+/// Fixed UUID v5 namespace for valueless split-panel wrapper Observations.
+const PANEL_WRAPPER_NAMESPACE: Uuid = Uuid::from_bytes([
+    0x7a, 0x3e, 0x8b, 0x1c, 0x4d, 0x92, 0x4f, 0x6a, 0x81, 0x2b, 0x5c, 0x9e, 0x3f, 0x0a, 0x6d, 0x41,
+]);
+
+/// Deterministic UUID v5 for a valueless split-panel wrapper Observation derived from
+/// `(src_id, original FHIR id)`, so repeated exports are stable and repeated imports of the same
+/// panel bundle never collide on the raw original FHIR id.
+fn panel_wrapper_id(src_id: &str, orig_id: &str) -> String {
+    let name = format!("{src_id}:{orig_id}");
+    Uuid::new_v5(&PANEL_WRAPPER_NAMESPACE, name.as_bytes()).to_string()
+}
+
+#[cfg(test)]
+mod panel_wrapper_id_tests {
+    use super::*;
+
+    #[test]
+    fn panel_wrapper_id_is_deterministic_namespaced_uuid_v5() {
+        let a = panel_wrapper_id("src_1", "bp-panel");
+        let b = panel_wrapper_id("src_1", "bp-panel");
+        assert_eq!(a, b, "wrapper id must be deterministic");
+        let parsed = Uuid::parse_str(&a).expect("valid UUID");
+        assert_eq!(parsed.get_version_num(), 5, "wrapper id must be RFC 4122 UUID v5");
+        assert_eq!(
+            a,
+            Uuid::new_v5(&PANEL_WRAPPER_NAMESPACE, b"src_1:bp-panel").to_string(),
+            "wrapper id must use Uuid::new_v5 with PANEL_WRAPPER_NAMESPACE"
+        );
+        assert_ne!(a, panel_wrapper_id("src_2", "bp-panel"));
+        assert_ne!(a, panel_wrapper_id("src_1", "other-panel"));
+    }
+}
+
 /// Write the full export of one profile into `out` and return the manifest. `out` is written to,
 /// never stored: the export does not land in the blob store or in backups.
 ///
@@ -609,6 +707,27 @@ pub async fn export_profile_for<W: Write + Seek>(
         Option<Value>,
         Option<Value>,
     );
+    // a FHIR panel is stored on each of its component rows, with only that row's own part judged:
+    // each row is exported with only its own part (`component<n>`, or "" for the panel's own value),
+    // so no part is exported twice with two judgments. The resource as sent stays in `source_fhir`.
+    // Map `src_id -> (base_ref, document_id, part)` so rows belonging to the same imported panel
+    // document group cleanly without colliding across repeated imports, re-pulls, or retractions.
+    let parts: HashMap<String, (String, Option<Uuid>, String)> = sqlx::query_as::<_, (String, String, Option<Uuid>)>(
+        "select distinct s.id::text, s.import_ref, s.document_id from observation o join src s on s.id = o.src_id \
+             where o.profile_id = $1 and s.kind = 'fhir_import' and s.import_ref is not null",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(src, import_ref, document_id)| {
+        let (base, part) = match import_ref.rsplit_once('#') {
+            Some((b, p)) => (b.to_string(), p.to_string()),
+            None => (import_ref, String::new()),
+        };
+        (src, (base, document_id, part))
+    })
+    .collect();
     for table in &fhir_tables {
         let log_kind = health_log::kind_for_table(table);
         let q = if let Some(spec) = log_kind {
@@ -691,6 +810,20 @@ pub async fn export_profile_for<W: Write + Seek>(
         let mut rows = sqlx::query_as::<_, FhirRow>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
+        struct SplitPanelRoot {
+            res: Map<String, Value>,
+            status: Option<String>,
+            cite_ref: Option<(String, String)>,
+            id: String,
+        }
+        struct SplitPanel {
+            orig_id: Option<String>,
+            min_src_id: String,
+            shell: Map<String, Value>,
+            roots: Vec<SplitPanelRoot>,
+            component_refs: Vec<(String, String, Option<String>)>,
+        }
+        let mut split_panels: BTreeMap<(String, Option<Uuid>), SplitPanel> = BTreeMap::new();
         while let Some((id, fhir, status, src_id, family_conditions, ancestor, _, row_columns)) =
             rows.try_next().await?
         {
@@ -709,6 +842,58 @@ pub async fn export_profile_for<W: Write + Seek>(
                 Some(Value::Object(m)) => m,
                 _ => Map::new(),
             };
+            let mut split_panel = false;
+            let mut split_panel_root_key: Option<(String, Option<Uuid>)> = None;
+            let mut split_panel_component_key: Option<((String, Option<Uuid>), String)> = None;
+            if table == "observation"
+                && let Some(src_key) = src_id.as_ref()
+                && let Some((base_ref, document_id, part)) = parts.get(src_key)
+            {
+                let has_root_value = res.keys().any(|k| k.starts_with("value"));
+                let before_components = res
+                    .get("component")
+                    .and_then(Value::as_array)
+                    .map(|cs| {
+                        cs.iter()
+                            .filter(|c| c.as_object().is_some_and(|o| o.keys().any(|k| k.starts_with("value"))))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let before_parts = usize::from(has_root_value) + before_components;
+                if before_parts > 1 {
+                    split_panel = true;
+                    let orig_id = res.get("id").and_then(Value::as_str).map(str::to_string);
+                    let panel_key = (base_ref.clone(), *document_id);
+                    let entry = split_panels.entry(panel_key.clone()).or_insert_with(|| {
+                        let mut shell = res.clone();
+                        shell.insert("resourceType".into(), json!("Observation"));
+                        shell.shift_remove("component");
+                        shell.shift_remove("referenceRange");
+                        shell.shift_remove("interpretation");
+                        shell.shift_remove("dataAbsentReason");
+                        shell.retain(|k, _| !k.starts_with("value"));
+                        if !shell.contains_key("subject") {
+                            shell.insert("subject".into(), patient_ref.clone());
+                        }
+                        SplitPanel {
+                            orig_id: orig_id.clone(),
+                            min_src_id: src_key.clone(),
+                            shell,
+                            roots: Vec::new(),
+                            component_refs: Vec::new(),
+                        }
+                    });
+                    if src_key < &entry.min_src_id {
+                        entry.min_src_id.clone_from(src_key);
+                    }
+                    if part.is_empty() {
+                        split_panel_root_key = Some(panel_key);
+                    } else {
+                        split_panel_component_key = Some((panel_key, part.clone()));
+                    }
+                }
+                crate::ips::only_shown(&mut res, std::slice::from_ref(part));
+            }
             if let Some(Json(conditions)) = family_conditions
                 && ancestor.is_none()
                 && !conditions.is_empty()
@@ -722,7 +907,7 @@ pub async fn export_profile_for<W: Write + Seek>(
                 .unwrap_or("Basic")
                 .to_string();
             res.insert("resourceType".into(), json!(rtype));
-            if !res.contains_key("id") {
+            if split_panel || !res.contains_key("id") {
                 res.insert("id".into(), json!(id));
             }
             // the typed columns the resource does not say (privacy labels, a medicine's own fields),
@@ -734,7 +919,7 @@ pub async fn export_profile_for<W: Write + Seek>(
                 Some(Value::Object(m)) => m.clone(),
                 _ => Map::new(),
             };
-            if let Some(s) = status.filter(|s| !s.is_empty()) {
+            if let Some(s) = status.as_deref().filter(|s| !s.is_empty()) {
                 let mut tags = match meta.get("tag") {
                     Some(Value::Array(a)) => a.clone(),
                     _ => Vec::new(),
@@ -778,12 +963,81 @@ pub async fn export_profile_for<W: Write + Seek>(
                 };
                 res.insert(field.into(), patient_ref.clone());
             }
-            if w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))? {
+            if let Some(root_key) = split_panel_root_key
+                && let Some(panel) = split_panels.get_mut(&root_key)
+            {
+                panel.roots.push(SplitPanelRoot {
+                    res,
+                    status,
+                    cite_ref,
+                    id: id.clone(),
+                });
+            } else if w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))? {
+                if let Some((comp_key, comp_part)) = split_panel_component_key
+                    && let Some(panel) = split_panels.get_mut(&comp_key)
+                {
+                    panel
+                        .component_refs
+                        .push((comp_part, format!("Observation/{id}"), status.clone()));
+                }
                 if let Some((s, reference)) = cite_ref {
                     by_fact.insert((table.clone(), id.clone()), reference.clone());
                     cites.entry(s).or_default().push(reference);
                 }
                 bump(&mut counts, &rtype, 1);
+            }
+        }
+        // Finalize split panels:
+        // - If the root row has its own value, attach `hasMember` to the root row (under its own
+        //   observation UUID) pointing at the split component UUIDs matching its version (never
+        //   retracted) — no extra resource.
+        // - If the root has no value (a pure panel), emit one wrapper Observation with `hasMember`
+        //   to the active component UUIDs, using a deterministic UUID v5 derived from `(src_id, orig_id)`
+        //   and carrying the original FHIR id in `identifier` (`urn:ownhealth:fhir-id`).
+        for (_, mut panel) in split_panels {
+            let active_components: Vec<(String, String, Option<String>)> = panel
+                .component_refs
+                .into_iter()
+                .filter(|(_, _, s)| s.as_deref() != Some("retracted"))
+                .collect();
+            if !panel.roots.is_empty() {
+                for mut root in panel.roots {
+                    let members = panel_members_for_status(&active_components, root.status.as_deref());
+                    merge_has_member(&mut root.res, members);
+                    if w.line("fhir/Observation.ndjson", &Value::Object(root.res))? {
+                        if let Some((s, reference)) = root.cite_ref {
+                            by_fact.insert((table.clone(), root.id), reference.clone());
+                            cites.entry(s).or_default().push(reference);
+                        }
+                        bump(&mut counts, "Observation", 1);
+                    }
+                }
+            } else {
+                let has_current = active_components
+                    .iter()
+                    .any(|(_, _, s)| s.as_deref() == Some("current"));
+                let members: Vec<Value> = active_components
+                    .into_iter()
+                    .filter(|(_, _, s)| !has_current || s.as_deref() == Some("current"))
+                    .map(|(_, r, _)| json!({"reference": r}))
+                    .collect();
+                if !members.is_empty() {
+                    let orig = panel.orig_id.as_deref().unwrap_or("");
+                    let wrapper_id = panel_wrapper_id(&panel.min_src_id, orig);
+                    panel.shell.insert("id".into(), json!(wrapper_id));
+                    if let Some(orig_id) = panel.orig_id.filter(|s| !s.is_empty()) {
+                        let mut ids = match panel.shell.get("identifier") {
+                            Some(Value::Array(a)) => a.clone(),
+                            _ => Vec::new(),
+                        };
+                        ids.push(json!({"system": "urn:ownhealth:fhir-id", "value": orig_id}));
+                        panel.shell.insert("identifier".into(), Value::Array(ids));
+                    }
+                    merge_has_member(&mut panel.shell, members);
+                    if w.line("fhir/Observation.ndjson", &Value::Object(panel.shell))? {
+                        bump(&mut counts, "Observation", 1);
+                    }
+                }
             }
         }
     }
@@ -1396,6 +1650,72 @@ mod tests {
         assert_eq!(
             location(id, Some(1), Some(&[56.0, 600.45, 1.0, 2.5])),
             format!("{{\"document_id\": \"{id}\", \"page\": 1, \"bbox\": [56.0, 600.45, 1.0, 2.5]}}")
+        );
+    }
+
+    #[test]
+    fn merge_has_member_dedups_existing_and_incoming_in_order() {
+        let mut obj = Map::new();
+        obj.insert(
+            "hasMember".into(),
+            json!([
+                {"reference": "Observation/a"},
+                {"reference": "Observation/b"},
+                {"reference": "Observation/a"},
+            ]),
+        );
+        merge_has_member(
+            &mut obj,
+            vec![
+                json!({"reference": "Observation/b"}),
+                json!({"reference": "Observation/c"}),
+                json!({"reference": "Observation/c"}),
+            ],
+        );
+        let refs: Vec<&str> = obj["hasMember"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["reference"].as_str())
+            .collect();
+        assert_eq!(refs, vec!["Observation/a", "Observation/b", "Observation/c"]);
+    }
+
+    #[test]
+    fn panel_members_for_status_links_both_current_and_historical_roots() {
+        // When root R and component A have superseded + current versions while component B
+        // remained current, the historical root links old A AND unchanged B per part, and the
+        // current root links new A and B.
+        let mixed = vec![
+            (
+                "component0".to_string(),
+                "Observation/a-old".to_string(),
+                Some("superseded".to_string()),
+            ),
+            (
+                "component0".to_string(),
+                "Observation/a-new".to_string(),
+                Some("current".to_string()),
+            ),
+            (
+                "component1".to_string(),
+                "Observation/b-cur".to_string(),
+                Some("current".to_string()),
+            ),
+        ];
+        assert_eq!(
+            panel_members_for_status(&mixed, Some("superseded")),
+            vec![
+                json!({"reference": "Observation/a-old"}),
+                json!({"reference": "Observation/b-cur"}),
+            ]
+        );
+        assert_eq!(
+            panel_members_for_status(&mixed, Some("current")),
+            vec![
+                json!({"reference": "Observation/a-new"}),
+                json!({"reference": "Observation/b-cur"}),
+            ]
         );
     }
 }

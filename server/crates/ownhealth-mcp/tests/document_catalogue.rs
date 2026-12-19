@@ -744,7 +744,8 @@ async fn existing_record_reads_show_corroboration_only_while_source_is_visible()
 #[tokio::test]
 async fn corrected_pdf_source_remains_visible_with_just_lab_scope() -> R {
     use ownhealth_core::observations::{
-        CommitOptions, EffectivePrecision, ObservationIn, commit_observation, correct_observation, get_observation,
+        CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation, correct_observation,
+        get_observation,
     };
     use ownhealth_core::provenance::{SrcIn, SrcRef};
 
@@ -780,6 +781,7 @@ async fn corrected_pdf_source_remains_visible_with_just_lab_scope() -> R {
     .await?;
     let previous = get_observation(&mut tx, old.id).await?.context("previous reading")?;
     observation.printed_value = "94".into();
+    let timing = EffectiveTiming::new(observation.effective_at, EffectivePrecision::Date);
     correct_observation(
         &mut tx,
         &previous,
@@ -787,7 +789,7 @@ async fn corrected_pdf_source_remains_visible_with_just_lab_scope() -> R {
         &SrcRef::New(SrcIn::manual(Some(user))),
         "synthetic correction",
         user,
-        EffectivePrecision::Date,
+        &timing,
     )
     .await?;
     tx.commit().await?;

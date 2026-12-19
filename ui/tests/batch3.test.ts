@@ -77,6 +77,10 @@ test('a refused hand-entered value reads in the reader language', () => {
 	const has2 = (k: string) => ['err_decimal', 'err_obs_value', 'err_ref_order'].includes(k);
 	assert.equal(errKey('bad_input', 'The value is not read as a number, comparator, qualitative result or titre (for example 5.4, <10, Negative or 1/160).', has2), 'err_obs_value');
 	assert.equal(errKey('bad_input', 'Reference low is not lower than reference high.', has2), 'err_ref_order');
+	const has3 = (k: string) => ['err_review_loinc_derived', 'err_review_alias_group_derived', 'err_review_analyte_derived'].includes(k);
+	assert.equal(errKey('invalid', 'loinc cannot be changed here: it is derived from the observation.', has3), 'err_review_loinc_derived');
+	assert.equal(errKey('invalid', 'alias_group cannot be changed here: it is derived from the observation.', has3), 'err_review_alias_group_derived');
+	assert.equal(errKey('invalid', 'loinc and alias_group cannot be changed here: they are derived from the observation.', has3), 'err_review_analyte_derived');
 });
 
 test('passkeys: the browser\'s WebAuthn refusals get our own words, any other error keeps its message', () => {

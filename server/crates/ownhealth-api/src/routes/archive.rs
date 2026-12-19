@@ -194,11 +194,8 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
         // The unit the normalizer reads from the printed one, as a PDF row's derivation does: through
         // the LOINC code it picks for the group, so CA 125's printed U/mL reads as [arb'U]/mL there too.
         use ownhealth_normalize::resolve;
-        let printed = lab
-            .unit
-            .as_deref()
-            .filter(|unit| !unit.is_empty())
-            .and_then(ownhealth_normalize::to_ucum);
+        // Text it cannot read is not an empty cell: a ratio or an INR takes no unit from it (issue 383).
+        let (printed, unread) = ownhealth_normalize::units::read_unit_cell(None, lab.unit.as_deref());
         let specimen = resolve::specimen_code(lab.specimen.as_deref())
             .or_else(|| resolve::specimen_from_name(&ownhealth_normalize::tables::fold(&lab.name)).map(String::from));
         let methods = resolve::group_methods(&lab.alias_group);
@@ -216,11 +213,12 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
         let (code, _, _) = resolve::pick_code(
             &lab.alias_group,
             printed.as_deref(),
+            unread,
             specimen.as_deref(),
             method,
             !lab.states_number(),
         );
-        lab.unit_ucum = resolve::effective_unit(&lab.alias_group, printed.as_deref(), code);
+        lab.unit_ucum = resolve::effective_unit(&lab.alias_group, printed.as_deref(), unread, code);
     }
     let pages = archive::resolve_pages(
         conn,
@@ -509,103 +507,6 @@ struct Decision {
     edits: Option<serde_json::Map<String, Value>>,
 }
 
-async fn edited_measurement(
-    conn: &mut PgConnection,
-    item: &ReviewItem,
-    mut edits: serde_json::Map<String, Value>,
-) -> R<Value> {
-    use ownhealth_normalize::{
-        canonical_unit, convert, derivation_version, interpret, parse_range, range_language, with_printed_critical,
-    };
-    if edits.is_empty() {
-        return Ok(Value::Object(edits));
-    }
-    let original = ObservationIn::from_json(item.payload["observation"].clone())?;
-    let mut data = item.payload["observation"].as_object().cloned().unwrap_or_default();
-    data.extend(edits.clone());
-    let mut updated = ObservationIn::from_json(Value::Object(data))?;
-    if let Some(code) = updated
-        .loinc
-        .as_deref()
-        .and_then(|code| ownhealth_normalize::tables::loinc_codes().get(code))
-    {
-        if edits.contains_key("loinc") && !edits.contains_key("alias_group") {
-            updated.alias_group.clone_from(&code.alias_group);
-            edits.insert("alias_group".into(), json!(updated.alias_group));
-        } else if edits.contains_key("alias_group") && updated.alias_group != code.alias_group {
-            if edits.contains_key("loinc") {
-                return Err(Error::Invalid("This LOINC code uses a different analyte group.".into()).into());
-            }
-            edits.insert("loinc".into(), Value::Null);
-        }
-    }
-    let canonical = canonical_unit(&updated.alias_group).filter(|unit| !unit.is_empty());
-    let value_canonical = match (updated.value_num, updated.unit_ucum.as_deref(), canonical.as_deref()) {
-        (Some(value), Some(from), Some(to)) => convert(value, from, to, &updated.alias_group)?,
-        _ => None,
-    };
-    let interpreted = if updated.alias_group == original.alias_group {
-        let lang = range_language(conn, original.document_id).await?;
-        let ranges = parse_range(
-            original.printed_ref_range.as_deref().unwrap_or_default(),
-            lang,
-            original.printed_unit.as_deref(),
-        )?;
-        let range = ranges
-            .iter()
-            .find(|range| (range.low, range.high) == (original.ref_low, original.ref_high));
-        let value = match (
-            updated.value_num,
-            updated.unit_ucum.as_deref(),
-            original.unit_ucum.as_deref(),
-        ) {
-            (Some(value), Some(from), Some(to)) if from != to => convert(value, from, to, &updated.alias_group)?,
-            (value, from, to) if from == to => value,
-            _ => None,
-        };
-        // The printed range still applies, so the lab's printed critical flag keeps its rule.
-        with_printed_critical(
-            interpret(
-                value,
-                updated.value_code.as_deref(),
-                range,
-                updated.value_cmp.as_deref(),
-            ),
-            original.printed_flag.as_deref(),
-        )
-    } else {
-        None
-    };
-    // The structured bounds follow the saved unit. The printed range stays as the source printed it.
-    if updated.alias_group != original.alias_group || updated.unit_ucum != original.unit_ucum {
-        // Outer `None`: the bound cannot be expressed in the saved unit, so both bounds are cleared.
-        let bound = |value: Option<rust_decimal::Decimal>| match (
-            value,
-            original.unit_ucum.as_deref(),
-            updated.unit_ucum.as_deref(),
-        ) {
-            (None, _, _) => Some(None),
-            (Some(value), Some(from), Some(to)) if updated.alias_group == original.alias_group => {
-                convert(value, from, to, &updated.alias_group).ok().flatten().map(Some)
-            }
-            _ => None,
-        };
-        let (low, high) = bound(original.ref_low)
-            .zip(bound(original.ref_high))
-            .unwrap_or((None, None));
-        edits.insert("ref_low".into(), json!(low.map(|value| value.to_string())));
-        edits.insert("ref_high".into(), json!(high.map(|value| value.to_string())));
-    }
-    edits.insert(
-        "value_canonical".into(),
-        json!(value_canonical.map(|value| value.to_string())),
-    );
-    edits.insert("unit_canonical".into(), json!(canonical));
-    edits.insert("interpretation".into(), json!(interpreted));
-    edits.insert("derivation_version".into(), json!(derivation_version()));
-    Ok(Value::Object(edits))
-}
-
 /// A batch links each exact row to its one match. Hold the manual-entry turn of every analyte it links,
 /// in name order, then compare every exact row again, lab or not: a record saved after the preview, or
 /// while the batch waited for a turn, can make a row ambiguous.
@@ -654,7 +555,7 @@ async fn save_pdf_reading(
     edits: Option<&Value>,
     src_ids: &mut Vec<String>,
 ) -> R<()> {
-    let created = review::accept(conn, item, user, edits).await?;
+    let created = review::accept_archive_pdf(conn, item, user, edits).await?;
     let sources: Vec<String> = sqlx::query_scalar("select src_id from observation where id = any($1) order by id")
         .bind(&created)
         .fetch_all(conn)
@@ -704,7 +605,7 @@ async fn approve(
                 && decision.target.is_none()
                 && let Some(item) = entry.pdf
             {
-                let edits = edited_measurement(&mut tx, &item, edits.clone()).await?;
+                let edits = Value::Object(edits.clone());
                 save_pdf_reading(&mut tx, item.id, user, Some(&edits), &mut src_ids).await?;
                 n += 1;
             }
