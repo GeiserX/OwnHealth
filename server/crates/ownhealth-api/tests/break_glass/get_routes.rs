@@ -83,6 +83,7 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/genome",
     "/profiles/{p}/genome/events",
     "/profiles/{p}/genome/variant",
+    "/profiles/{p}/genome/withdrawn",
     "/profiles/{p}/ice",
     "/profiles/{p}/next-draw",
     "/profiles/{p}/next-draw.pdf",
