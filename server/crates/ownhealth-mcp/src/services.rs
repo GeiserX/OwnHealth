@@ -308,7 +308,7 @@ impl Services for Lanes {
         near: Option<[f64; 4]>,
     ) -> BoxFuture<'a, Result<Option<crate::grounding::Located>>> {
         Box::pin(async move {
-            let words = ownhealth_ingest_pdf::page_words(conn, blobs, document_id, page_no).await?;
+            let words = ownhealth_ingest_pdf::grounding_words(conn, blobs, document_id, page_no).await?;
             Ok(crate::grounding::locate_row(&words, name, value, unit, near))
         })
     }

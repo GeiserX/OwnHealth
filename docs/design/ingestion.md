@@ -145,6 +145,10 @@ A usable text layer meets all of these conditions.
 
 A page above the CID density limit goes to OCR or waits for OCR. On a usable page, rows with isolated undecoded glyphs go to review.
 
+Hidden text (section 10.2) does not count towards these conditions. Words whose visibility is uncertain (`uncertain_text_visibility`) still count. The usability statistics only measure the text layer. A separate visibility verdict decides whether the page may use the native lane: an uncertain clip, words stacked over each other, hidden text beside a value line, or a failed or inconclusive ink check (section 10.2) sends the page to OCR, or makes it wait for OCR.
+
+Text drawn in an invisible render mode (PDF text render mode 3 or 7) is what a scanner with built-in OCR, or OCRmyPDF, lays over the page image. That is another tool's OCR output, not a native text layer. When such text sits inside a page image, the page gets the `scanner_ocr_layer` flag and goes to OCR or waits for OCR, even when it also prints visible text.
+
 | Library | Licence | Use |
 |---|---|---|
 | pdfplumber (pdfminer.six) | MIT | Words with bbox, font name, size and fill colour; table heuristics. Default reader. |
@@ -449,7 +453,9 @@ Lab PDFs, email bodies, Paperless documents, FHIR narratives and agent notes can
 2. **Hidden text detection** per page, stored as page flags and shown in review:
    - fill colour within 5% luminance of the background behind it (white on white);
    - font size under 2 pt;
+   - text render mode 3 or 7 (invisible text). Invisible text inside a page image is a scanner's OCR layer: the page gets `scanner_ocr_layer` instead of a hidden-text warning and goes to OCR. Invisible text outside every page image keeps the hidden-text warning;
    - words outside the CropBox or under an opaque image;
+   - the ink check: the page is rendered with and without its text, and each value word's own characters must leave visible ink. A word that fails is marked `uncertain_text_visibility`, and a render that cannot give a verdict makes the whole page uncertain;
    - text-layer words with no matching OCR word on the rendered image (only when the `ocr` profile runs);
    - text in PDF metadata, XMP, annotations, form fields and embedded files (stored, never extracted as values).
 3. **Instruction-pattern flag.** A small multilingual pattern list ("ignore previous", "system prompt", "you are now", "call the tool", URLs inside lab tables) raises a visible `possible_injection` warning on the document. It is a warning, not a filter: we keep the text, because silently dropping content breaks principle 2.
