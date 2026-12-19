@@ -341,7 +341,7 @@
 							{#if withdrawing === f.id}
 								<form use:appForm class="wdform" onsubmit={(e) => { e.preventDefault(); withdraw(f.id); }} use:focusOnOpen={{ oncancel: () => (withdrawing = null) }}>
 									<label for="wd-{f.id}" class="dim">{t('gen_wd_q')}</label>
-									<textarea id="wd-{f.id}" class="p2in" rows="2" maxlength="2000" required bind:value={wdReason}></textarea>
+									<textarea id="wd-{f.id}" class="p2in" rows="2" maxlength="2000" required autocomplete="off" bind:value={wdReason}></textarea>
 									<div class="p2row">
 										<button class="btn sm pri" type="submit" disabled={wdBusy || !wdReason.trim()}>{t('gen_wd_go')}</button>
 										<button class="btn sm" type="button" onclick={() => (withdrawing = null)}>{t('i2_cancel')}</button>
