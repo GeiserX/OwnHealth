@@ -3116,7 +3116,8 @@ async fn single_exact_lab_result_is_unassessed_on_both_chart_and_rules() -> R {
         &a,
         "alex",
         "/profiles/alex/manual-observations",
-        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "99", "date": "2026-03-02"}),
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "99", "date": "2026-03-02",
+               "ref_text": "< 130"}),
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -3136,7 +3137,8 @@ async fn single_exact_lab_result_is_unassessed_on_both_chart_and_rules() -> R {
         &a,
         "alex",
         "/profiles/alex/manual-observations",
-        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "101", "date": "2026-03-03"}),
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "101", "date": "2026-03-03",
+               "ref_text": "< 130"}),
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -5156,7 +5158,8 @@ async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
     let sam_uid = a.family.user("sam");
     let mut conn = a.rt.pool.acquire().await?;
 
-    // Earlier vital-signs glucose (exact, mg/dL, no bounds/flag) + later laboratory glucose.
+    // Earlier vital-signs glucose (exact, mg/dL, range 70-110) + later laboratory glucose. A value
+    // with no range and no flag is never in range (issue 402), so both carry one.
     let make = |category: &str, at: &str, val: i64| -> anyhow::Result<ObservationIn> {
         Ok(ObservationIn {
             profile_id: pid,
@@ -5165,15 +5168,15 @@ async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
             printed_name: "Glucose".into(),
             printed_value: val.to_string(),
             printed_unit: Some("mg/dL".into()),
-            printed_ref_range: None,
+            printed_ref_range: Some("70 - 110".into()),
             printed_flag: None,
             value_num: Some(Decimal::from(val)),
             value_cmp: None,
             value_text: None,
             value_code: None,
             method: None,
-            ref_low: None,
-            ref_high: None,
+            ref_low: Some(Decimal::from(70)),
+            ref_high: Some(Decimal::from(110)),
             ref_applies: None,
             ref_basis: None,
             specimen: None,
