@@ -42,7 +42,7 @@ pub use import::{
     assign_locked_document, identity_destination, import_ocr, import_pdf, import_pdf_opts, import_pdf_with,
     use_normalizer,
 };
-pub use pages::{decode_image, ground_value, page_words, render_page_png};
+pub use pages::{decode_image, ground_value, grounding_words, page_words, render_page_png};
 
 pub use ownhealth_core::documents::page_words::Word;
 

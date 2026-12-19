@@ -133,6 +133,17 @@ pub async fn obs(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<Value
     .await?)
 }
 
+/// True when an observation row (from [`obs`]) holds `value`: as its printed text, or as its number
+/// (`value_num` is a JSON number, so a string comparison never matches it).
+pub fn holds_value(row: &Value, value: &str) -> bool {
+    let Ok(want) = value.parse::<f64>() else {
+        return row["printed_value"].as_str() == Some(value);
+    };
+    row["printed_value"].as_str() == Some(value)
+        || row["value_num"].as_f64() == Some(want)
+        || row["value_num"].as_str().and_then(|s| s.parse::<f64>().ok()) == Some(want)
+}
+
 pub fn uuid(v: &Value) -> Uuid {
     v.as_str().and_then(|s| s.parse().ok()).unwrap_or_default()
 }
