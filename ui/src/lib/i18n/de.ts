@@ -864,7 +864,7 @@ export const de: Table = {
 	i2_in_later: "E-Mail, Ordner",
 	i2_in_later_d: "auch Paperless-ngx",
 	i2_in_none: "noch nichts importiert",
-	i2_in_fhir_none: "Noch kein eigenständiger FHIR-Import",
+	i2_in_fhir_none: "Noch kein FHIR- / IPS-Bundle importiert",
 	i2_tile_review: "zu prüfen",
 	i2_count_unavailable: "Anzahl zu prüfender Einträge nicht verfügbar",
 	i2_count_unavailable_note: "Anzahlen nicht verfügbar: Der Server hat sie nicht gemeldet",
