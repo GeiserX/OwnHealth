@@ -206,7 +206,14 @@ re!(
 re!(LOST_EXPONENT, r"^(?:x|\*)?10[1-9]\d?/");
 re!(SUPERSCRIPT_POWER, r"10\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+)");
 re!(PER_AREA, r"/1[.,]73(?:m2|m\^2|sqm|msq)?$");
-re!(CREAT_SUFFIX, r"(?i)\s*(?:de\s*)?(?:creat\w*|crea)\.?\s*$");
+// A per-creatinine suffix (`mg/g creat`, `mg/g de creatinina`), read on the unfolded text so that
+// whitespace still tells a word from a garbled cell: a bare `creat` or `crea` needs whitespace before
+// it (`mg/dLdecreat` stays unread), and only creatinine spellings count (`mg/dL creative` stays
+// unread). A method note after the suffix (`mg/g creat (calc)`) is kept in group 1 for `method_note`.
+re!(
+    CREAT_SUFFIX,
+    r"(?i)(?:\s+(?:de\s*)?(?:creat|crea)|(?:\s+de)?\s*creatinin[ae]?)\.?(\s*\(\s*(?:calc\.?|calculated|calculad[oa]|berechnet|calcul[eé])\s*\))?\s*$"
+);
 // A note after the unit that says how the value was obtained, on the folded unit (no whitespace):
 // `mg/dL(calc)`. Only the parenthesised form: parentheses inside a unit (`g/(24.h)`) never end this way.
 re!(
@@ -506,7 +513,7 @@ pub fn fold_unit(printed: &str) -> String {
     let s: String = printed.chars().map(superscript).collect::<String>().nfkc().collect();
     let s = s.replace(['µ', 'μ'], "u").replace('×', "x").replace(['−', '–'], "-");
     let s = if s.contains('/') {
-        CREAT_SUFFIX.replace_all(&s, "").into_owned()
+        CREAT_SUFFIX.replace(&s, "$1").into_owned()
     } else {
         s
     };
@@ -679,13 +686,9 @@ pub fn source_method<'a>(stored: Option<&'a str>, printed_unit: Option<&str>, re
 fn unit_text(printed: &str) -> Option<String> {
     // Some US labs print `mg/dL (calc)` on a calculated value. The note is not part of the unit, and
     // a note alone (`(calc)` on a ratio) is no unit at all. `method_note` reads what it says.
+    // A per-creatinine suffix before the note (`mg/g creat (calc)`) is gone already: `fold_unit` drops
+    // it while whitespace still shows where its word starts.
     let s = METHOD_NOTE.replace(&fold_unit(printed), "").into_owned();
-    // a per-creatinine suffix before the note (`mg/g creat (calc)`) goes once the note is gone
-    let s = if s.contains('/') {
-        CREAT_SUFFIX.replace(&s, "").into_owned()
-    } else {
-        s
-    };
     // any run of dashes is a placeholder: `-`, `--`, an em dash, a figure dash, a horizontal bar
     let dash = |c: char| c == '-' || ('\u{2010}'..='\u{2015}').contains(&c);
     (!s.is_empty() && s != "." && !s.chars().all(dash)).then_some(s)
@@ -699,9 +702,13 @@ pub fn is_unread(printed: &str) -> bool {
 
 /// A unit cell as every reader of a measurement takes it: the UCUM code, and whether the cell holds
 /// something we cannot read. A received code is the unit and display text beside it holds nothing; a
-/// received code nothing can read is unread, as printed text is.
+/// received code nothing can read is unread, as printed text is. A placeholder code (`-`, `--`, `.`)
+/// is no code, as [`UnitInput::from_pair`] reads it on replay: the display text decides (issue 431).
 pub fn read_unit_cell(code: Option<&str>, printed: Option<&str>) -> (Option<String>, bool) {
-    match (code.filter(|c| !c.is_empty()), printed.filter(|p| !p.is_empty())) {
+    match (
+        code.filter(|c| !is_absent_unit(Some(c))),
+        printed.filter(|p| !p.is_empty()),
+    ) {
         (Some(code), _) => {
             let ucum = read_code(code);
             let unread = ucum.is_none();
