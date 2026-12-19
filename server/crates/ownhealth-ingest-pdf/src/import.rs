@@ -1756,7 +1756,14 @@ fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, 
                 name: "dates".into(),
                 ok: false,
                 reason: Some("date_invalid".into()),
-                detail: Some("no collection date found".into()),
+                detail: Some(
+                    if c.short_year_date {
+                        "a date prints a two-digit year, so no collection date was read"
+                    } else {
+                        "no collection date found"
+                    }
+                    .into(),
+                ),
             },
         );
     };
@@ -1778,6 +1785,9 @@ fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, 
     }
     if c.date_order_unclear {
         problems.push("the page does not show whether its dates print the day or the month first");
+    }
+    if c.short_year_date {
+        problems.push("a date prints a two-digit year");
     }
     if problems.is_empty() {
         return (eff, Check::pass("dates"));
