@@ -1735,7 +1735,13 @@ struct LayerIn<'a> {
 /// that `rederive` stores for a row judged by `resolved`. The review-queue judge stores it too, so
 /// an accepted edit of the value, unit or name stores what rederive would. None when the row would
 /// lose the LOINC it has: rederive then leaves the row alone.
-async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &ResolvedRange) -> Result<Option<Derived>> {
+/// The derived layer of a stored row, and whether its value fails the plausibility check; None
+/// when the row keeps a code the derivation would lose.
+async fn derived_layer(
+    conn: &mut PgConnection,
+    x: &LayerIn<'_>,
+    resolved: &ResolvedRange,
+) -> Result<Option<(Derived, bool)>> {
     // A supplied code outside the cut is still evidence. Never replace it by guessing from the name
     // when an unrelated alias triggers re-derivation.
     let keep_code = x
@@ -1758,7 +1764,7 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
             x.received,
         )
     };
-    let (mut derived, _res, _) = derive(
+    let (mut derived, _res, checks) = derive(
         Some(&mut *conn),
         &DeriveIn {
             printed_name: x.printed_name,
@@ -1790,7 +1796,8 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
         derived.unit_ucum = Some(code.to_string());
     }
     derived.interpretation = stored_flag(derived.interpretation.take(), resolved.basis(), x.printed_flag);
-    Ok(Some(derived))
+    let implausible = checks.iter().any(|c| c.name == "plausibility" && !c.ok);
+    Ok(Some((derived, implausible)))
 }
 
 /// The reader of the `referenceRange`s of an Observation or one of its components, as the FHIR
@@ -2617,7 +2624,7 @@ pub fn judge<'c>(
             &resolved,
         )
         .await?;
-        match derived {
+        match derived.map(|(d, _)| d) {
             Some(d) => {
                 if !edited.archive_reexpression {
                     let loinc_overridden = edited.loinc && d.loinc != obs.loinc;
@@ -2773,7 +2780,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 specimen: r.specimen.clone(),
             }
         } else {
-            let Some(mut derived) = derived_layer(
+            let Some((mut derived, implausible)) = derived_layer(
                 &mut *conn,
                 &LayerIn {
                     printed_name: &r.printed_name,
@@ -2799,6 +2806,12 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             else {
                 continue; // never lose a code a row already had
             };
+            // A value the tables in force call implausible is never published over the stored one
+            // (issue 378): a unit read on another scale would replace a sound value with one a
+            // thousand times off. The row keeps its stored value until a person reviews it.
+            if implausible && derived.value_canonical != r.value_canonical {
+                continue;
+            }
             if fhir_import && derived.unit_ucum.is_none() {
                 derived.unit_ucum = source.clone();
             }
@@ -2942,6 +2955,38 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
         tx.commit().await?;
         Ok(Some(json!({"changed": changed})))
     })
+}
+
+/// The `normalize.rederive` jobs that bring stored rows to the tables in force after an upgrade
+/// (issue 391): one per profile that has a current lab row derived under another
+/// `derivation_version`. A profile is queued once per version: a row a re-derivation leaves
+/// unchanged keeps its old version (rows are immutable), and its job, done or still waiting, keeps
+/// the next start from queueing that profile again. Returns how many jobs it queued.
+pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
+    let version = derivation_version();
+    let profiles: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct o.profile_id from observation o \
+         where o.status = 'current' and o.superseded_at is null and o.category = 'laboratory' \
+         and o.derivation_version <> $1 \
+         and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
+           and j.dedupe_key = 'normalize.rederive:' || $1 || ':' || o.profile_id::text \
+           and j.state in ('queued', 'running', 'done'))",
+    )
+    .bind(&version)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut queued = 0;
+    for pid in profiles {
+        let key = format!("normalize.rederive:{version}:{pid}");
+        let payload = json!({"profile_id": pid.to_string()});
+        if jobs::enqueue(&mut *conn, "normalize.rederive", &payload, EnqueueOptions::dedupe(&key))
+            .await?
+            .is_some()
+        {
+            queued += 1;
+        }
+    }
+    Ok(queued)
 }
 
 /// Register lane A's job handler (`normalize.rederive`) and the judge core runs a row through before
