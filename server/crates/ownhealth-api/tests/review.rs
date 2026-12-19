@@ -4343,7 +4343,10 @@ async fn rederive_diff_items_include_observation_and_document_detail() -> R {
     assert_eq!(s, StatusCode::OK, "{limited}");
     let row = &limited["payload"]["rows"][0];
     assert!(row.is_object(), "{limited}");
-    assert!(row.get("changed").is_none(), "saved lab values shown without read:labs: {row}");
+    assert!(
+        row.get("changed").is_none(),
+        "saved lab values shown without read:labs: {row}"
+    );
     assert!(row.get("printed_name").is_none(), "{row}");
     assert!(row.get("document_id").is_none(), "{row}");
 
