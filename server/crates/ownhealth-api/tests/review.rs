@@ -4255,6 +4255,7 @@ async fn rederive_diff_items_include_observation_and_document_detail() -> R {
         ref_low: Some(rust_decimal::Decimal::ZERO),
         ref_high: Some(rust_decimal::Decimal::from(130)),
         ref_applies: None,
+        ref_basis: None,
         specimen: None,
         loinc: None,
         alias_group: "unmapped:colesterol_ldl_sintetico".into(),
