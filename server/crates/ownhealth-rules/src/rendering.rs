@@ -90,7 +90,8 @@ pub fn convert(group: Option<&str>, value: Option<&str>, unit: Option<&str>, uni
         .find(|(k, _)| k == units)
         .map(|(_, v)| v)
         .filter(|t| !t.is_empty())?;
-    let source = ownhealth_normalize::to_ucum(unit).filter(|s| !s.is_empty())?;
+    let source = ownhealth_normalize::units::read_unit(Some(unit), ownhealth_normalize::units::UnitOrigin::DisplayUcum)
+        .filter(|s| !s.is_empty())?;
     if target == source {
         return None;
     }

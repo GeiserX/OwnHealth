@@ -4,7 +4,7 @@
 
 use anyhow::Context;
 use ownhealth_contract_tests::shape::assert_shape;
-use ownhealth_contract_tests::{Client, patient_line, pdf};
+use ownhealth_contract_tests::{Client, patient_line, pdf, uniq_alpha};
 use serde_json::{Value, json};
 
 /// A profile with one LabNorte report: LDL and glucose accepted, the white cells held for review.
@@ -66,8 +66,19 @@ async fn accept_with_an_edit_writes_the_corrected_fact() -> anyhow::Result<()> {
         r.json["detail"]["message"],
         "edits cannot change profile_id"
     );
+    // an internal column is not an edit
     let r = c
-        .post(&format!("/api/review/{item}/accept"), &json!({"edits": {"value_num": "6.8", "printed_value": "6.8", "value_canonical": "6.8"}}))
+        .post(
+            &format!("/api/review/{item}/accept"),
+            &json!({"edits": {"value_num": "6.8", "value_canonical": "6.8"}}),
+        )
+        .await?;
+    assert_eq!((r.status, r.code()), (400, Some("bad_request")));
+    let r = c
+        .post(
+            &format!("/api/review/{item}/accept"),
+            &json!({"edits": {"value_num": "6.8", "printed_value": "6.8"}}),
+        )
         .await?
         .expect(200)?;
     assert_eq!(r.json["id"], json!(item));
@@ -436,5 +447,72 @@ async fn assigning_a_document_moves_it_and_reimports() -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!((r.status, r.code()), (403, Some("forbidden")));
+    Ok(())
+}
+
+/// A rederive that changes a stored row opens one `rederive_diff` item for the row's profile. The
+/// queue lists it with the derivation version and the rows it changed (old and new id, source, and
+/// each changed column as `[old, new]`), counts it by kind, and a reviewer can dismiss it.
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn a_rederive_that_changes_a_row_is_listed_for_review() -> anyhow::Result<()> {
+    let c = Client::new()?;
+    let (p, _) = c.new_patient().await?;
+    // a name no table knows yet, so mapping it to a group changes the stored row
+    let name = format!("Kolesterol {}", uniq_alpha());
+    let saved = c
+        .post(
+            &format!("/api/profiles/{p}/manual-observations"),
+            &json!({"name": name, "value": "140", "unit": "mg/dL", "effective_at": "2026-06-01T08:00:00Z"}),
+        )
+        .await?
+        .expect(201)?;
+    anyhow::ensure!(
+        saved.json["alias_group"] != "ldl_c",
+        "already mapped: {}",
+        saved.json
+    );
+    let r = c
+        .post(
+            "/api/aliases",
+            &json!({"profile": p, "alias": name, "alias_group": "ldl_c", "lang": "es", "unit": "mg/dL"}),
+        )
+        .await?
+        .expect(200)?;
+    assert!(
+        r.json["rederived"].as_u64().is_some_and(|n| n >= 1),
+        "{}",
+        r.json
+    );
+    let q = c
+        .get(&format!("/api/review?profile={p}&kind=rederive_diff"))
+        .await?
+        .expect(200)?
+        .json;
+    assert_shape("review_rederive_diff", &q)?;
+    assert_eq!(count(&q), 1, "{q}");
+    assert_eq!(q["open_by_kind"]["rederive_diff"], 1, "{q}");
+    let item = &q["items"][0];
+    assert_eq!(item["kind"], "rederive_diff");
+    let rows = item["payload"]["rows"].as_array().context("rows")?;
+    assert_eq!(rows.len(), 1, "{item}");
+    assert_eq!(rows[0]["old"], saved.json["id"], "{item}");
+    assert_eq!(rows[0]["changed"]["alias_group"][1], "ldl_c", "{item}");
+    assert!(item["payload"]["derivation_version"].is_string(), "{item}");
+    let id = item["id"].as_str().context("item id")?;
+    let r = c
+        .post(
+            &format!("/api/review/{id}/dismiss"),
+            &json!({"reason": "seen"}),
+        )
+        .await?
+        .expect(200)?;
+    assert_eq!(r.json, json!({"id": id, "status": "dismissed"}));
+    let q = c
+        .get(&format!("/api/review?profile={p}&kind=rederive_diff"))
+        .await?
+        .expect(200)?
+        .json;
+    assert_eq!(count(&q), 0, "{q}");
     Ok(())
 }

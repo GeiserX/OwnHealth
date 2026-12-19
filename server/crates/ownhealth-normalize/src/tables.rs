@@ -21,11 +21,8 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use regex::Regex;
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
-use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::canonical_combining_class;
 
 pub const LANGS: [&str; 4] = ["es", "en", "de", "fr"];
 
@@ -240,10 +237,6 @@ fn cell<'a>(r: &'a HashMap<String, String>, key: &str) -> &'a str {
     r.get(key).map_or("", String::as_str)
 }
 
-// These normalization patterns are source literals.
-static SPACE_AROUND_PUNCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*([/(),:])\s*").expect("static regex"));
-static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\s_]+").expect("static regex"));
-
 /// Python's `str.strip(chars)`.
 pub fn strip_chars<'a>(s: &'a str, chars: &str) -> &'a str {
     s.trim_matches(|c| chars.contains(c))
@@ -251,13 +244,7 @@ pub fn strip_chars<'a>(s: &'a str, chars: &str) -> &'a str {
 
 /// Matching key for names: lower case, no accents, µ as u, dashes and spaces folded.
 pub fn fold(text: &str) -> String {
-    let s = text.replace(['µ', 'μ'], "u").replace('ß', "ss");
-    let s: String = s.nfkd().filter(|c| canonical_combining_class(*c) == 0).collect();
-    let s = s.to_lowercase();
-    let s = s.replace('œ', "oe").replace(['–', '−'], "-").replace('\u{a0}', " ");
-    let s = SPACE_AROUND_PUNCT.replace_all(&s, "$1");
-    let s = SPACES.replace_all(&s, " ");
-    strip_chars(&s, " .:*").replace("( ", "(").replace(" )", ")")
+    ownhealth_core::observations::fold_printed_name(text)
 }
 
 /// A decimal string as an exact fraction (`Fraction("180.156")`).

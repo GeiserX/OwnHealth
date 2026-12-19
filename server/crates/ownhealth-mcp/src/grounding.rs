@@ -394,7 +394,10 @@ fn classify(text: &str) -> Printed<'_> {
         Printed::Range
     } else if !matches!(bare, "h" | "l") && printed_flag_code(Some(bare)).is_some() {
         Printed::Flag
-    } else if ownhealth_normalize::to_ucum(text).is_some() || text.contains(['/', '%']) {
+    } else if ownhealth_normalize::units::read_unit(Some(text), ownhealth_normalize::units::UnitOrigin::DisplayUcum)
+        .is_some()
+        || text.contains(['/', '%'])
+    {
         Printed::Unit(text)
     } else {
         Printed::Other(text)
@@ -517,7 +520,10 @@ fn same_unit(page: (&str, Option<&str>), proposed: &str) -> bool {
             .filter(|c| !c.is_whitespace())
             .collect()
     };
-    match (ownhealth_normalize::to_ucum(a), ownhealth_normalize::to_ucum(b)) {
+    match (
+        ownhealth_normalize::units::read_unit(Some(a), ownhealth_normalize::units::UnitOrigin::DisplayUcum),
+        ownhealth_normalize::units::read_unit(Some(b), ownhealth_normalize::units::UnitOrigin::DisplayUcum),
+    ) {
         (Some(x), Some(y)) => x == y,
         _ => fold_unit(a) == fold_unit(b),
     }

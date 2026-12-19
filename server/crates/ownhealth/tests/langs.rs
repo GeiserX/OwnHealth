@@ -156,11 +156,6 @@ const ALLOWED: &[(&str, &str)] = &[
     // the full-text search configuration of the language a document is printed in
     ("ownhealth-ingest-pdf/src/import.rs", r#"Some("es") => "spanish","#),
     ("ownhealth-ingest-pdf/src/import.rs", r#"Some("en") => "english","#),
-    // the language a received FHIR resource declares, for the normalizer's number parsing
-    (
-        "ownhealth-ingest-structured/src/fhir/mod.rs",
-        r#".is_some_and(|l| l.starts_with("es"))"#,
-    ),
     // the normalizer's number parsing of a printed value
     ("ownhealth-normalize/src/text.rs", ""),
     // a printed range parsed again with the normalizer's two parse locales

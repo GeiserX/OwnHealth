@@ -66,8 +66,7 @@ async fn row(c: &mut PgConnection, f: &Family, day: &str, name: &str, value: &st
             printed_unit: Some(unit),
             printed_range: Some(rng),
             printed_flag: None,
-            effective_at: when.fixed_offset(),
-            effective_precision: Default::default(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(when.fixed_offset()),
             lang: "es",
             specimen: None,
             provider: None,
@@ -326,8 +325,7 @@ async fn lab_row_in(c: &mut PgConnection, f: &Family, lab: &str, day: &str, valu
             printed_unit: unit,
             printed_range: Some("< 130"),
             printed_flag: None,
-            effective_at: when.fixed_offset(),
-            effective_precision: Default::default(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(when.fixed_offset()),
             lang: "es",
             specimen: None,
             provider: None,
@@ -370,12 +368,12 @@ async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
                 printed_unit: Some("/min"),
                 printed_range: None,
                 printed_flag: None,
-                effective_at: Utc
-                    .with_ymd_and_hms(2026, 3, day, 8, 0, 0)
-                    .single()
-                    .ok_or_else(|| anyhow::anyhow!("date"))?
-                    .fixed_offset(),
-                effective_precision: Default::default(),
+                timing: ownhealth_core::observations::EffectiveTiming::exact(
+                    Utc.with_ymd_and_hms(2026, 3, day, 8, 0, 0)
+                        .single()
+                        .ok_or_else(|| anyhow::anyhow!("date"))?
+                        .fixed_offset(),
+                ),
                 lang: "es",
                 specimen: None,
                 provider: None,
@@ -461,12 +459,12 @@ async fn a_vitals_reader_learns_no_lab_from_labels_groups_or_sources() -> R {
             printed_unit: Some("/min"),
             printed_range: None,
             printed_flag: None,
-            effective_at: Utc
-                .with_ymd_and_hms(2026, 3, 10, 8, 0, 0)
-                .single()
-                .ok_or_else(|| anyhow::anyhow!("date"))?
-                .fixed_offset(),
-            effective_precision: Default::default(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(
+                Utc.with_ymd_and_hms(2026, 3, 10, 8, 0, 0)
+                    .single()
+                    .ok_or_else(|| anyhow::anyhow!("date"))?
+                    .fixed_offset(),
+            ),
             lang: "es",
             specimen: None,
             provider: None,
@@ -586,12 +584,12 @@ async fn cited_row(
             printed_unit: Some("/min"),
             printed_range: None,
             printed_flag: None,
-            effective_at: Utc
-                .with_ymd_and_hms(2026, 3, day, 8, 0, 0)
-                .single()
-                .ok_or_else(|| anyhow::anyhow!("date"))?
-                .fixed_offset(),
-            effective_precision: Default::default(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(
+                Utc.with_ymd_and_hms(2026, 3, day, 8, 0, 0)
+                    .single()
+                    .ok_or_else(|| anyhow::anyhow!("date"))?
+                    .fixed_offset(),
+            ),
             lang: "es",
             specimen: None,
             provider: None,
@@ -1554,6 +1552,89 @@ async fn a_tie_between_two_units_keeps_the_oldest() -> R {
     Ok(())
 }
 
+/// The trend reads a received value's unit as rederive and the rules do: the unit a reviewer
+/// corrected it to, not the code its source sent. Bounds sent for the old unit are not drawn on the
+/// corrected value; bounds typed for the corrected unit are.
+#[tokio::test]
+async fn the_trend_reads_a_reviewed_unit_over_the_code_sent() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let sent = json!({
+        "resourceType": "Observation", "id": "synthetic-glucose", "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+        "valueQuantity": {"value": 5.5, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+    });
+    for (day, low, high, basis) in [
+        (
+            10,
+            "70",
+            "100",
+            ownhealth_normalize::read_basis(
+                ownhealth_normalize::BoundsSource::Received,
+                Some(ownhealth_normalize::UnitInput::Ucum("mg/dL")),
+                "en",
+            ),
+        ),
+        (
+            11,
+            "3.9",
+            "5.5",
+            ownhealth_normalize::read_basis(
+                ownhealth_normalize::BoundsSource::Typed,
+                Some(ownhealth_normalize::UnitInput::Display("mmol/L")),
+                "en",
+            ),
+        ),
+    ] {
+        let sent = sent.clone();
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            "LabA",
+            "fhir_import",
+            &format!("LabA · 2026-03-{day}"),
+            "indice_q@laba",
+            day,
+            |o| {
+                o.category = "laboratory".into();
+                o.printed_value = "5.5".into();
+                o.value_num = "5.5".parse().ok();
+                o.printed_unit = Some("mmol/L".into());
+                o.unit_ucum = Some("mmol/L".into());
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+                o.ref_low = low.parse().ok();
+                o.ref_high = high.parse().ok();
+                let mut basis = basis;
+                basis.carried_ucum = Some("mmol/L".into());
+                o.ref_basis = Some(basis);
+                o.interpretation = None;
+                o.fhir = Some(ownhealth_core::fhir::Received::new(sent));
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    let (s, trend) = get(&a, "alex", "/profiles/alex/trend?window=all&lang=en&code=indice_q@laba").await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    let points = trend["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{trend}");
+    let bounds = |p: &Value| (p["ref_low"].clone(), p["ref_high"].clone());
+    assert_eq!(
+        bounds(&points[0]),
+        (Value::Null, Value::Null),
+        "bounds sent in mg/dL drawn on a value corrected to mmol/L: {trend}"
+    );
+    assert_ne!(
+        bounds(&points[1]).0,
+        Value::Null,
+        "bounds typed in the corrected unit hidden: {trend}"
+    );
+    Ok(())
+}
+
 async fn typed_row(
     c: &mut PgConnection,
     f: &Family,
@@ -1573,8 +1654,7 @@ async fn typed_row(
             printed_unit: Some("mg/dL"),
             printed_range: None,
             printed_flag: None,
-            effective_at: when.fixed_offset(),
-            effective_precision: Default::default(),
+            timing: ownhealth_core::observations::EffectiveTiming::unspecified(when.fixed_offset()),
             lang: "es",
             specimen: None,
             provider: None,
@@ -1722,5 +1802,104 @@ async fn a_name_lookup_reads_the_alias_of_the_requested_language() -> R {
         assert_eq!(s, StatusCode::OK, "{tail}: {o}");
         assert_eq!(groups(&o), vec![group.to_string()], "{tail}: {o}");
     }
+    Ok(())
+}
+
+/// Round 7 architecture (privacy): per-point trend status must use only observations in categories
+/// the caller can read. A hidden-category (`laboratory`) `ldl_c` reading of `70 mg/dL` must never
+/// trigger `rcv.ldl_c` (`"watch"`) on a later visible (`vital-signs`) in-range reading of `110 mg/dL`,
+/// which on its own is `"ok"`.
+#[tokio::test]
+async fn hidden_category_reading_cannot_change_visible_trend_point_status() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    // Earlier reading in `laboratory` (hidden from `sam`, who only has `read:vitals`): in-range 70.
+    cited_row(
+        &mut tx,
+        &a,
+        None,
+        "LabA",
+        "manual",
+        "LabA · 2026-03-01",
+        "ldl_c",
+        1,
+        |o| {
+            o.category = "laboratory".into();
+            o.printed_name = "LDL Cholesterol".into();
+            o.printed_value = "70".into();
+            o.value_num = "70".parse().ok();
+            o.printed_unit = Some("mg/dL".into());
+            o.unit_ucum = Some("mg/dL".into());
+            o.value_canonical = "70".parse().ok();
+            o.unit_canonical = Some("mg/dL".into());
+            o.printed_ref_range = Some("50 - 130".into());
+            o.ref_low = "50".parse().ok();
+            o.ref_high = "130".parse().ok();
+            o.interpretation = Some("N".into());
+        },
+    )
+    .await?;
+    // Later reading in `vital-signs` (visible to `sam`), same lab so `rcv.ldl_c` applies:
+    // in-range 110 (+57% > 24% RCV for ldl_c).
+    cited_row(
+        &mut tx,
+        &a,
+        None,
+        "LabA",
+        "manual",
+        "LabA · 2026-03-10",
+        "ldl_c",
+        10,
+        |o| {
+            o.category = "vital-signs".into();
+            o.printed_name = "LDL Cholesterol".into();
+            o.printed_value = "110".into();
+            o.value_num = "110".parse().ok();
+            o.printed_unit = Some("mg/dL".into());
+            o.unit_ucum = Some("mg/dL".into());
+            o.value_canonical = "110".parse().ok();
+            o.unit_canonical = Some("mg/dL".into());
+            o.printed_ref_range = Some("50 - 130".into());
+            o.ref_low = "50".parse().ok();
+            o.ref_high = "130".parse().ok();
+            o.interpretation = Some("N".into());
+        },
+    )
+    .await?;
+    // Restrict `sam` on `alex`'s profile to `read:vitals` only (cannot read `laboratory`).
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(vec!["read:vitals".to_string()])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let uri = "/profiles/alex/trend?code=ldl_c&window=all";
+    // Owner (`alex`) sees both readings: +57% jump triggers rcv.ldl_c ("watch").
+    let (s, alex_trend) = get(&a, "alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{alex_trend}");
+    let alex_pts = alex_trend["points"].as_array().expect("alex points");
+    assert_eq!(alex_pts.len(), 2, "{alex_trend}");
+    let alex_second_status = alex_pts[1]["status"].as_str().expect("alex status");
+
+    // Restricted reader (`sam`) sees ONLY the `vital-signs` reading: in-range alone is "ok".
+    let (s, sam_trend) = get(&a, "sam", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{sam_trend}");
+    let sam_pts = sam_trend["points"].as_array().expect("sam points");
+    assert_eq!(sam_pts.len(), 1, "{sam_trend}");
+    let sam_status = sam_pts[0]["status"].as_str().expect("sam status");
+    assert_ne!(
+        sam_status, alex_second_status,
+        "hidden laboratory reading leaked into sam's vital-signs trend point status (both {sam_status:?})"
+    );
+    assert_eq!(
+        sam_status, "ok",
+        "single visible in-range reading must be ok: {sam_trend}"
+    );
+    assert_eq!(
+        alex_second_status, "watch",
+        "two in-range readings with +57% jump for owner must be watch: {alex_trend}"
+    );
     Ok(())
 }

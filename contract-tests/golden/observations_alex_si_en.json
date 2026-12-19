@@ -29,6 +29,7 @@
       "method": {
         "|": [
           "=calculated",
+          "=ckd-epi-2021",
           "=direct",
           "null"
         ]
