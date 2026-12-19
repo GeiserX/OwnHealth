@@ -212,3 +212,10 @@ loinc	alias_group	method	long_name	component	property	time	system	scale	example_
 5048-4	ana_titre		Nuclear Ab [Titer] in Serum by Immunofluorescence	Nuclear Ab	Titr	Pt	Ser	SemiQn	{titer}	ACTIVE
 31147-2	rpr_titre		Reagin Ab [Titer] in Serum by RPR	Reagin Ab	Titr	Pt	Ser	SemiQn	{titer}	ACTIVE
 5371-0	aso_titre		Streptolysin O Ab [Titer] in Serum by Latex agglutination	Streptolysin O Ab	Titr	Pt	Ser	Qn	{titer}	ACTIVE
+4542-7	haptoglobin		Haptoglobin [Mass/volume] in Serum or Plasma	Haptoglobin	MCnc	Pt	Ser/Plas	Qn	mg/dL	ACTIVE
+1805-1	amylase_pancreatic		Amylase.pancreatic [Enzymatic activity/volume] in Serum or Plasma	Amylase.pancreatic	CCnc	Pt	Ser/Plas	Qn	U/L	ACTIVE
+16935-9	anti_hbs		Hepatitis B virus surface Ab [Units/volume] in Serum	Hepatitis B virus surface Ab	ACnc	Pt	Ser	Qn	m[IU]/mL	ACTIVE
+16933-4	anti_hbc		Hepatitis B virus core Ab [Presence] in Serum	Hepatitis B virus core Ab	PrThr	Pt	Ser	Ord		ACTIVE
+13952-7	anti_hbc		Hepatitis B virus core Ab [Presence] in Serum or Plasma by Immunoassay	Hepatitis B virus core Ab	PrThr	Pt	Ser/Plas	Ord		ACTIVE
+63561-5	aptt_ratio		aPTT actual/normal in Platelet poor plasma by Coagulation assay	Coagulation actual/normal	RelTime	Pt	PPP	Qn	{ratio}	ACTIVE
+2193-1	dhea		Dehydroepiandrosterone (DHEA) [Mass/volume] in Serum or Plasma	Dehydroepiandrosterone	MCnc	Pt	Ser/Plas	Qn	ng/dL;ng/mL	ACTIVE

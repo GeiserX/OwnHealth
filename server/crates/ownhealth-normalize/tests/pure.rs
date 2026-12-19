@@ -1678,6 +1678,33 @@ async fn test_another_labs_name_for_an_analyte_joins_its_series() {
     );
 }
 
+/// Issue 404: analytes labs print that had no group of their own now join one, with the LOINC code
+/// the shipped subset has for them (blank: a local group with no code), and DHEA is not DHEA-S.
+#[tokio::test]
+async fn test_analytes_without_a_group_now_have_one() {
+    for (name, lang, unit, group, loinc) in [
+        ("Haptoglobina", "es", Some("mg/dL"), "haptoglobin", "4542-7"),
+        ("Haptoglobin", "en", Some("g/L"), "haptoglobin", "4542-7"),
+        ("Amilasa pancreática", "es", Some("U/L"), "amylase_pancreatic", "1805-1"),
+        ("Índice HOMA-IR", "es", None, "homa_ir", ""),
+        ("Anti-HBs", "es", Some("mUI/mL"), "anti_hbs", "16935-9"),
+        ("Actividad de protrombina", "es", Some("%"), "pt_activity", ""),
+        ("Ratio TTPA", "es", None, "aptt_ratio", "63561-5"),
+        ("DHEA", "en", Some("ng/mL"), "dhea", "2193-1"),
+        ("DHEA-S", "en", Some("ug/dL"), "dhea_s", "2191-5"),
+    ] {
+        let r = res(name, lang, unit, None).await;
+        assert_eq!(r.alias_group, group, "{name}: {r:?}");
+        if loinc.is_empty() {
+            assert_eq!(r.loinc, None, "{name}: {r:?}");
+        } else {
+            assert_eq!(r.loinc.as_deref(), Some(loinc), "{name}: {r:?}");
+        }
+    }
+    let core = res("Anti-HBc", "es", None, None).await;
+    assert_eq!(core.alias_group, "anti_hbc", "{core:?}");
+}
+
 /// Issue 431: a placeholder received code (`-`, `--`, `.`) is no code on import, as replay reads it,
 /// so an INR of 1.1 with display `INR` reads `{INR}` on both paths.
 #[tokio::test]

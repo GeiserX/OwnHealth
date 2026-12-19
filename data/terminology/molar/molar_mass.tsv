@@ -51,6 +51,7 @@ estradiol	estradiol C18H24O2	272.388		numerator	https://pubchem.ncbi.nlm.nih.gov
 progesterone	progesterone C21H30O2	314.469		numerator	https://pubchem.ncbi.nlm.nih.gov/compound/5994
 cortisol	cortisol C21H30O5	362.466		numerator	https://pubchem.ncbi.nlm.nih.gov/compound/5754
 dhea_s	DHEA sulfate C19H28O5S	368.49		numerator	https://pubchem.ncbi.nlm.nih.gov/compound/12594
+dhea	DHEA C19H28O2	288.42		numerator	https://pubchem.ncbi.nlm.nih.gov/compound/5881	
 homocysteine	homocysteine C4H9NO2S	135.18		numerator	https://pubchem.ncbi.nlm.nih.gov/compound/778
 lactate	lactic acid C3H6O3	90.078		numerator	https://pubchem.ncbi.nlm.nih.gov/compound/612
 ammonia	ammonia NH3	17.031		numerator	https://pubchem.ncbi.nlm.nih.gov/compound/222
