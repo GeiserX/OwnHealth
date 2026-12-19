@@ -1126,9 +1126,10 @@ pub async fn evaluate_through(
                 put(&mut markers, m);
                 continue;
             };
-            let has_prior_exact = m.points[..m.points.len() - 1]
-                .iter()
-                .any(|q| q.comparable().is_some() && q.comparable_unit() == p.comparable_unit());
+            let has_prior_exact = p.comparable().is_some()
+                && m.points[..m.points.len() - 1]
+                    .iter()
+                    .any(|q| q.comparable().is_some() && q.comparable_unit() == p.comparable_unit());
             m.status = if is_point_unassessed(
                 has_prior_exact,
                 p.ref_low.is_some() || p.ref_high.is_some(),
