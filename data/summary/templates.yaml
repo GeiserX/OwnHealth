@@ -95,6 +95,7 @@ templates:
     stop: {en: decided to stop it, es: decidió dejarlo, de: "hat entschieden, es abzusetzen", fr: "a décidé de l'arrêter", ca: "va decidir deixar-lo", it: "ha deciso di sospenderlo", pt: "decidiu deixar de o tomar"}
     do_not_repurchase: {en: decided not to buy it again, es: decidió no volver a comprarlo, de: "hat entschieden, es nicht erneut zu kaufen", fr: "a décidé de ne pas le racheter", ca: "va decidir no tornar-lo a comprar", it: "ha deciso di non riacquistarlo", pt: "decidiu não o voltar a comprar"}
   decision_on: {en: "{decision} on {date}", es: "{decision} el {date}", de: "{decision} am {date}", fr: "{decision} le {date}", ca: "{decision} el {date}", it: "{decision} il {date}", pt: "{decision} em {date}"}
+  unassessed: {en: Unassessed, es: Sin evaluar, de: "Nicht bewertet", fr: "Non évalué", ca: "Sense avaluar", it: "Non valutato", pt: "Não avaliado"}
   due_status:
     overdue: {en: overdue, es: vencido, de: "überfällig", fr: "en retard", ca: "vençut", it: "scaduto", pt: "vencido"}
     due: {en: due, es: pendiente, de: "fällig", fr: "à faire", ca: "pendent", it: "da fare", pt: "pendente"}

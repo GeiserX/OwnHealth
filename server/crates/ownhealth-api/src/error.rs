@@ -75,6 +75,7 @@ impl From<Error> for ApiError {
             }
             Error::Upload(m) => ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_upload", m),
             Error::Invalid(m) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", m),
+            Error::BadRequest(m) => ApiError::new(StatusCode::BAD_REQUEST, "bad_request", m),
             Error::Coded(c) => {
                 let status = if c.conflict {
                     StatusCode::CONFLICT

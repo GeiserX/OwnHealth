@@ -30,5 +30,6 @@ pub use extract::{Caller, SessionCaller, SourceCaller};
 /// a read through an open emergency request is audited and told to the owner before the answer leaves
 /// (`routes::break_glass::record_uses`).
 pub fn router() -> Router<Runtime> {
+    ownhealth_ingest_structured::register_judge();
     routes::all().layer(axum::middleware::from_fn(routes::break_glass::record_uses))
 }

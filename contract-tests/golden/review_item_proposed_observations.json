@@ -118,6 +118,11 @@
           "printed_value": "string",
           "profile_id": "uuid",
           "ref_applies": "null",
+          "ref_basis": {
+            "lang": "=es",
+            "source": "string",
+            "unit": "string"
+          },
           "ref_high": "null",
           "ref_low": "null",
           "report_key": "null",

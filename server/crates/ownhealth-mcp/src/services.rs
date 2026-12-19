@@ -280,8 +280,11 @@ impl Services for Lanes {
                 printed_unit: row.printed_unit.as_deref(),
                 printed_range: row.printed_range.as_deref(),
                 printed_flag: row.printed_flag.as_deref(),
-                effective_at: row.effective_at,
-                effective_precision: ownhealth_core::observations::EffectivePrecision::Date,
+                // a proposed row states its collection date only (`start_of_day` of the day the agent read)
+                timing: ownhealth_core::observations::EffectiveTiming::new(
+                    row.effective_at,
+                    ownhealth_core::observations::EffectivePrecision::Date,
+                ),
                 lang: &row.lang,
                 specimen: None,
                 provider: None,
