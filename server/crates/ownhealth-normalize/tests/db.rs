@@ -1886,11 +1886,12 @@ async fn rederive_preserves_the_interpretation_of_annotated_pdf_results() -> R {
     Ok(())
 }
 
-/// core-data-30: a recorded pregnancy is never read to choose a range. With a current pregnancy
-/// covering the draw, a report that prints a pregnancy band still gets the band for her sex, and a
-/// report that prints only a pregnancy band gets no range at all.
+/// Issue 432: with a recorded pregnancy covering the draw, a report that prints a band for pregnancy
+/// says the general band does not apply, and no trimester is known here, so no band judges the
+/// value: it stays unassessed instead of being judged on the band for her sex. A report that prints
+/// no pregnancy band is judged as before.
 #[tokio::test]
-async fn a_recorded_pregnancy_never_selects_a_pregnancy_range() -> R {
+async fn a_recorded_pregnancy_leaves_a_report_with_pregnancy_bands_unassessed() -> R {
     use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
@@ -1925,8 +1926,26 @@ async fn a_recorded_pregnancy_never_selects_a_pregnancy_range() -> R {
     .await?
     .observation;
     assert_eq!(
-        (banded.ref_low, banded.interpretation.as_deref(), banded.ref_applies),
-        (Some(d("12.0")), Some("L"), Some(json!({"sex": "female"})))
+        (banded.ref_low, banded.ref_high, banded.interpretation.as_deref()),
+        (None, None, None),
+        "{:?}",
+        banded.ref_applies
+    );
+    // the control: a report with no pregnancy band is judged on the band for her sex
+    let general = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some("Mujeres: 12,0-16,0"),
+        sams(),
+    )
+    .await?
+    .observation;
+    assert_eq!(
+        (general.ref_low, general.interpretation.as_deref()),
+        (Some(d("12.0")), Some("L"))
     );
     let only = row_with(
         &mut tx,
