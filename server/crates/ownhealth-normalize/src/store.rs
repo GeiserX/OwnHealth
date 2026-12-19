@@ -2058,7 +2058,7 @@ fn validate_kept_bound(
     };
     let sent = part.and(obs.fhir.as_ref().map(Received::sent));
     let part = part.unwrap_or_default();
-    let known_unitless = crate::resolve::effective_unit(&obs.alias_group, None, None).is_some();
+    let known_unitless = crate::resolve::effective_unit(&obs.alias_group, None, false, None).is_some();
     let unit = match (&kept.unit, sent) {
         (Some(unit), _) => KeptUnit::Known(unit.clone()),
         // a row queued before its basis was stored: the unit its source sent the bound with

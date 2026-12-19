@@ -53,7 +53,7 @@ pub use store::{
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.5";
+pub const NORMALIZER_VERSION: &str = "0.1.6";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -551,20 +551,22 @@ pub async fn resolve_analyte(
     printed_name: &str,
     q: &ResolveQuery<'_>,
 ) -> Result<Resolution> {
-    let ucum = units::read_unit(non_empty(q.unit), units::UnitOrigin::DisplayUcum);
-    resolve_read(conn, printed_name, q, ucum).await
+    let (ucum, unread) = units::read_unit_cell(None, q.unit);
+    resolve_read(conn, printed_name, q, ucum, unread).await
 }
 
-/// `resolve_analyte` with the unit already read: a received code is read by `units::read_code`.
+/// `resolve_analyte` with the unit cell already read by `units::read_unit_cell`.
 async fn resolve_read(
     conn: Option<&mut PgConnection>,
     printed_name: &str,
     q: &ResolveQuery<'_>,
     ucum: Option<String>,
+    unread: bool,
 ) -> Result<Resolution> {
     let query = resolve::Query {
         lang: q.lang,
         unit_ucum: ucum.as_deref(),
+        unit_unread: unread,
         specimen: q.specimen,
         method: q.method,
         // A note in the unit column (`mg/dL (calc)`) names the method only when nothing else does.
@@ -768,10 +770,14 @@ async fn derive_measurement(
     use text::py_repr;
     let mut checks: Vec<Check> = Vec::new();
     let text_result = x.value.is_none() && x.text_code.is_some();
+    // Text in the unit cell that we cannot read is not an empty cell. A test with no unit of its own
+    // (a ratio, an INR, a pH) takes its canonical unit only when nothing is printed; unread text may
+    // be a flag, part of a range or a unit we do not know yet, so the row waits in review as any
+    // other test's would.
     let raw_unit = non_empty(x.unit_ucum).or(non_empty(x.printed_unit));
-    let printed_ucum = match non_empty(x.unit_ucum) {
-        Some(code) => units::read_code(code),
-        None => units::read_unit(non_empty(x.printed_unit), units::UnitOrigin::DisplayUcum),
+    let (printed_ucum, unread) = units::read_unit_cell(x.unit_ucum, x.printed_unit);
+    let effective_unit = |group: &str, code: Option<&tables::LoincCode>| {
+        resolve::effective_unit(group, printed_ucum.as_deref(), unread, code)
     };
     let mut res = resolve_read(
         conn,
@@ -788,6 +794,7 @@ async fn derive_measurement(
             lookup: false,
         },
         printed_ucum.clone(),
+        unread,
     )
     .await?;
     let codes = tables::loinc_codes();
@@ -819,7 +826,7 @@ async fn derive_measurement(
         };
     } else if let Some(code) = code {
         // a structured import brought its own code: keep it, check it like any other
-        let eff = resolve::effective_unit(&code.alias_group, printed_ucum.as_deref(), Some(code));
+        let eff = effective_unit(&code.alias_group, Some(code));
         let fits = resolve::unit_fits(&code.property, eff.as_deref());
         let quantitative = matches!(code.scale.as_str(), "Qn" | "SemiQn");
         res = Resolution {
@@ -864,7 +871,7 @@ async fn derive_measurement(
     } else if checks.is_empty() {
         checks.push(ok("loinc"));
     }
-    let ucum = resolve::effective_unit(&res.alias_group, printed_ucum.as_deref(), c);
+    let ucum = effective_unit(&res.alias_group, c);
     let quantitative = c.is_none_or(|c| matches!(c.scale.as_str(), "Qn" | "SemiQn"));
     let titre_result = x.value.is_none() && x.printed_value.is_some_and(|v| text::printed_titre(v).is_some());
     if let Some(c) = c

@@ -206,7 +206,7 @@ re!(
 re!(LOST_EXPONENT, r"^(?:x|\*)?10[1-9]\d?/");
 re!(SUPERSCRIPT_POWER, r"10\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+)");
 re!(PER_AREA, r"/1[.,]73(?:m2|m\^2|sqm|msq)?$");
-re!(CREAT_SUFFIX, r"(?i)\s*(?:de\s+)?(?:creat\w*|crea)\.?\s*$");
+re!(CREAT_SUFFIX, r"(?i)\s*(?:de\s*)?(?:creat\w*|crea)\.?\s*$");
 // A note after the unit that says how the value was obtained, on the folded unit (no whitespace):
 // `mg/dL(calc)`. Only the parenthesised form: parentheses inside a unit (`g/(24.h)`) never end this way.
 re!(
@@ -674,18 +674,47 @@ pub fn source_method<'a>(stored: Option<&'a str>, printed_unit: Option<&str>, re
     stored.filter(|m| received || printed_unit.and_then(method_note) != Some(*m))
 }
 
-/// The UCUM code for a unit as printed, or None when we cannot read it.
-pub fn to_ucum(printed: Option<&str>) -> Option<String> {
-    if is_absent_unit(printed) {
-        return None;
-    }
-    let s = fold_unit(printed?);
+/// The text of a unit cell that could name a unit, folded, or None when nothing is printed there:
+/// an empty cell, a placeholder dash, or a method note alone.
+fn unit_text(printed: &str) -> Option<String> {
     // Some US labs print `mg/dL (calc)` on a calculated value. The note is not part of the unit, and
     // a note alone (`(calc)` on a ratio) is no unit at all. `method_note` reads what it says.
-    let s = METHOD_NOTE.replace(&s, "").into_owned();
-    if is_absent_unit(Some(&s)) {
-        return None;
+    let s = METHOD_NOTE.replace(&fold_unit(printed), "").into_owned();
+    // a per-creatinine suffix before the note (`mg/g creat (calc)`) goes once the note is gone
+    let s = if s.contains('/') {
+        CREAT_SUFFIX.replace(&s, "").into_owned()
+    } else {
+        s
+    };
+    // any run of dashes is a placeholder: `-`, `--`, an em dash, a figure dash, a horizontal bar
+    let dash = |c: char| c == '-' || ('\u{2010}'..='\u{2015}').contains(&c);
+    (!s.is_empty() && s != "." && !s.chars().all(dash)).then_some(s)
+}
+
+/// True when a unit cell holds text we cannot read as a unit. `to_ucum` answers None for that and
+/// for an empty cell alike; a test with no unit of its own must tell the two apart (issue 383).
+pub fn is_unread(printed: &str) -> bool {
+    unit_text(printed).is_some() && read_unit(Some(printed), UnitOrigin::DisplayUcum).is_none()
+}
+
+/// A unit cell as every reader of a measurement takes it: the UCUM code, and whether the cell holds
+/// something we cannot read. A received code is the unit and display text beside it holds nothing; a
+/// received code nothing can read is unread, as printed text is.
+pub fn read_unit_cell(code: Option<&str>, printed: Option<&str>) -> (Option<String>, bool) {
+    match (code.filter(|c| !c.is_empty()), printed.filter(|p| !p.is_empty())) {
+        (Some(code), _) => {
+            let ucum = read_code(code);
+            let unread = ucum.is_none();
+            (ucum, unread)
+        }
+        (None, Some(printed)) => (read_unit(Some(printed), UnitOrigin::DisplayUcum), is_unread(printed)),
+        (None, None) => (None, false),
     }
+}
+
+/// The UCUM code for a unit as printed, or None when we cannot read it.
+pub fn to_ucum(printed: Option<&str>) -> Option<String> {
+    let s = unit_text(printed?)?;
     if let Some(c) = cased(&s) {
         return Some(c.into());
     }

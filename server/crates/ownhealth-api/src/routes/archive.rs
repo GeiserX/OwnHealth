@@ -194,10 +194,8 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
         // The unit the normalizer reads from the printed one, as a PDF row's derivation does: through
         // the LOINC code it picks for the group, so CA 125's printed U/mL reads as [arb'U]/mL there too.
         use ownhealth_normalize::resolve;
-        let printed = ownhealth_normalize::units::read_unit(
-            lab.unit.as_deref().filter(|unit| !unit.is_empty()),
-            ownhealth_normalize::units::UnitOrigin::DisplayUcum,
-        );
+        // Text it cannot read is not an empty cell: a ratio or an INR takes no unit from it (issue 383).
+        let (printed, unread) = ownhealth_normalize::units::read_unit_cell(None, lab.unit.as_deref());
         let specimen = resolve::specimen_code(lab.specimen.as_deref())
             .or_else(|| resolve::specimen_from_name(&ownhealth_normalize::tables::fold(&lab.name)).map(String::from));
         let methods = resolve::group_methods(&lab.alias_group);
@@ -215,11 +213,12 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
         let (code, _, _) = resolve::pick_code(
             &lab.alias_group,
             printed.as_deref(),
+            unread,
             specimen.as_deref(),
             method,
             !lab.states_number(),
         );
-        lab.unit_ucum = resolve::effective_unit(&lab.alias_group, printed.as_deref(), code);
+        lab.unit_ucum = resolve::effective_unit(&lab.alias_group, printed.as_deref(), unread, code);
     }
     let pages = archive::resolve_pages(
         conn,
