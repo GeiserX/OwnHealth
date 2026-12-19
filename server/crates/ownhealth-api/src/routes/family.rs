@@ -464,10 +464,10 @@ async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, ta
             "Only an owner can manage an invited member.",
         ));
     }
-    let row: Option<(i64, bool, bool, bool)> = sqlx::query_as(
-        "select (select count(*) from passkey k where k.user_id = u.id), \
-         u.oidc_subject is not null, u.password_hash is not null, \
-         exists (select 1 from profile p where p.user_id = u.id) \
+    // Lock only the target app_user row (serializing with redeem_invite and grant/break-glass
+    // writers) before reading passkey and profile ownership.
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "select u.oidc_subject is not null, u.password_hash is not null \
          from app_user u where u.id = $1 and u.household_id = $2 and u.disabled_at is null \
          for update",
     )
@@ -475,9 +475,16 @@ async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, ta
     .bind(household_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((passkeys, oidc, password, has_profile)) = row else {
+    let Some((oidc, password)) = row else {
         return Err(detail(StatusCode::NOT_FOUND, "not_found", "Member not found."));
     };
+    let (passkeys, has_profile): (i64, bool) = sqlx::query_as(
+        "select (select count(*) from passkey k where k.user_id = $1), \
+                exists (select 1 from profile p where p.user_id = $1)",
+    )
+    .bind(target_id)
+    .fetch_one(&mut *tx)
+    .await?;
     if passkeys > 0 || oidc || password || has_profile {
         return Err(detail(
             StatusCode::CONFLICT,
