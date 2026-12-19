@@ -14,7 +14,9 @@ import type {
 	DrugCheckView,
 	GenomeEvents,
 	GenomeView,
+	GenomeWithdrawn,
 	Household,
+	IsoDateTime,
 	PasskeyOut,
 	RecordOut,
 	Role,
@@ -134,6 +136,13 @@ export const getGenomeEvents = (profile: string) => get<GenomeEvents>(`${p(profi
 export const setGenomeConsent = (profile: string, body: { ui?: boolean; agents?: boolean }) =>
 	post<{ ui: boolean; agents: boolean }>(`${p(profile)}/genome/consent`, body);
 export const lookupVariant = (profile: string, rsid: string) => get<Record<string, unknown>>(`${p(profile)}/genome/variant`, { rsid });
+/** The findings withdrawn now, with their reasons; findings the gate withholds are only counted. */
+export const getGenomeWithdrawn = (profile: string) => get<GenomeWithdrawn>(`${p(profile)}/genome/withdrawn`);
+/** Withdraw one genome finding known to be wrong. It leaves the page, the drug check, the summary and MCP. */
+export const withdrawGenomeFinding = (profile: string, factId: string, reason: string) =>
+	post<{ fact_id: string; reason: string; withdrawn_at: IsoDateTime }>(`${p(profile)}/genome/findings/${encodeURIComponent(factId)}/withdraw`, { reason });
+export const restoreGenomeFinding = (profile: string, factId: string) =>
+	post<{ fact_id: string; restored_at: IsoDateTime }>(`${p(profile)}/genome/findings/${encodeURIComponent(factId)}/restore`, {});
 
 export const getDrugCheckView = (profile: string, drug: string, lang?: string) =>
 	get<DrugCheckView>(`${p(profile)}/drug-check`, { drug, lang });
