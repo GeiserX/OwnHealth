@@ -943,6 +943,8 @@ export const it: Table = {
 	i2_reason_name_not_on_line: "Nome e valore sono su righe diverse",
 	i2_reason_identity_mismatch: "Il paziente del documento non corrisponde al profilo",
 	i2_reason_identity_missing: "Nessun nome del paziente trovato nel documento",
+	i2_identity_hint: "Se il referto è di questa persona, le righe accettate restano in questo profilo. Se è di un'altra persona, rifiuta il documento.",
+	i2_select_all: "Seleziona tutte le righe",
 	i2_reason_date_invalid: "La data del prelievo manca o è strana",
 	i2_reason_duplicate: "Già nella cartella clinica",
 	i2_reason_conflict: "Contraddice un valore già registrato",

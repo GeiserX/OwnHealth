@@ -943,6 +943,8 @@ export const fr: Table = {
 	i2_reason_name_not_on_line: "Le nom et la valeur sont sur des lignes différentes",
 	i2_reason_identity_mismatch: "Le patient du document ne correspond pas au profil",
 	i2_reason_identity_missing: "Aucun nom de patient trouvé dans le document",
+	i2_identity_hint: "Si le compte rendu est celui de cette personne, les lignes acceptées restent dans ce profil. S'il est celui de quelqu'un d'autre, rejetez le document.",
+	i2_select_all: "Sélectionner toutes les lignes",
 	i2_reason_date_invalid: "La date de prélèvement manque ou est étrange",
 	i2_reason_duplicate: "Déjà dans le dossier",
 	i2_reason_conflict: "Contredit une valeur déjà enregistrée",
