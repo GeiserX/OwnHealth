@@ -15,9 +15,11 @@ use uuid::Uuid;
 /// The last migration 0.3.0 shipped.
 const V030: i32 = 1052;
 
-/// Later migrations the seed's code writes to: 1310 the `effective_precision`, `effective_date` and
-/// `effective_offset_minutes` that `observations::insert` writes for every seeded observation.
-const SEED_NEEDS: &[i32] = &[1310];
+/// Later migrations the seed's code reads or writes: 1310 the `effective_precision`,
+/// `effective_date` and `effective_offset_minutes` that `observations::insert` writes for every
+/// seeded observation, 1770 `analyte_alias.profile_id` that `ownhealth_normalize::judge` reads
+/// while seeding labs, and 1803 its `ref_basis` and 1804 its `source_fhir`.
+const SEED_NEEDS: &[i32] = &[1310, 1770, 1803, 1804];
 
 async fn hashes(
     conn: &mut PgConnection,

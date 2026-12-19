@@ -6,7 +6,7 @@
 //! the `reproductive` label. A stored period never stands in for a day: `get_cycle_history` keeps the
 //! daily log, the periods and the cycles derived from each apart, and counts the days nobody logged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use ownhealth_core::access::Permission;
@@ -197,18 +197,126 @@ async fn rows_at(call: &mut Call<'_>) -> ToolResult<(Rows<CycleEntryRow>, Rows<C
             out.intervals.entry(id).or_default().push(src);
         }
     }
-    Ok((
-        Rows {
-            rows: entries,
-            src_kind: src_kind.clone(),
-            links: out.entries,
-        },
-        Rows {
-            rows: intervals,
-            src_kind,
-            links: out.intervals,
-        },
-    ))
+    let mut entry_rows = Rows {
+        rows: entries,
+        src_kind: src_kind.clone(),
+        links: out.entries,
+    };
+    let mut interval_rows = Rows {
+        rows: intervals,
+        src_kind,
+        links: out.intervals,
+    };
+    mask_hidden_successors(call, &mut entry_rows, &mut interval_rows).await?;
+    Ok((entry_rows, interval_rows))
+}
+
+/// Mask `superseded` state on any visible predecessor whose every successor is hidden from the
+/// caller, so callers without `read:wearables` cannot infer that a hidden correction exists.
+async fn mask_hidden_successors(
+    call: &mut Call<'_>,
+    entries: &mut Rows<CycleEntryRow>,
+    intervals: &mut Rows<CycleIntervalRow>,
+) -> ToolResult<()> {
+    let has_sup = entries.rows.iter().any(|e| e.status == "superseded")
+        || intervals.rows.iter().any(|i| i.status == "superseded");
+    if !has_sup {
+        return Ok(());
+    }
+    let mut srcs: Vec<String> = entries
+        .rows
+        .iter()
+        .map(|r| r.src_id.clone())
+        .chain(intervals.rows.iter().map(|r| r.src_id.clone()))
+        .chain(entries.links.values().flatten().cloned())
+        .chain(intervals.links.values().flatten().cloned())
+        .collect();
+    srcs.sort();
+    srcs.dedup();
+    let perm = call.perm()?.clone();
+    let hidden = crate::gate::hidden_record_sources(&mut *call.conn, &perm, &srcs).await?;
+
+    fn has_visible_descendant(start: Uuid, children: &HashMap<Uuid, Vec<Uuid>>, visible: &HashSet<Uuid>) -> bool {
+        let mut stack: Vec<Uuid> = children.get(&start).cloned().unwrap_or_default();
+        let mut seen: HashSet<Uuid> = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if visible.contains(&id) {
+                return true;
+            }
+            if let Some(next) = children.get(&id) {
+                stack.extend(next.iter().copied());
+            }
+        }
+        false
+    }
+
+    let mut entry_children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut visible_entries: HashSet<Uuid> = HashSet::new();
+    let mut occupied_dates: HashSet<NaiveDate> = HashSet::new();
+    for r in &entries.rows {
+        if let Some(pred) = r.supersedes {
+            entry_children.entry(pred).or_default().push(r.id);
+        }
+        if record_shown(&hidden, &r.src_id, entries.links.get(&r.id).map(Vec::as_slice)) {
+            visible_entries.insert(r.id);
+            if r.status == "current" {
+                occupied_dates.insert(r.entry_date);
+            }
+        }
+    }
+    let mut winner_by_date: HashMap<NaiveDate, (DateTime<Utc>, Uuid)> = HashMap::new();
+    for e in &entries.rows {
+        if e.status == "superseded"
+            && visible_entries.contains(&e.id)
+            && entry_children.contains_key(&e.id)
+            && !has_visible_descendant(e.id, &entry_children, &visible_entries)
+            && !occupied_dates.contains(&e.entry_date)
+        {
+            let key = (e.recorded_at, e.id);
+            winner_by_date
+                .entry(e.entry_date)
+                .and_modify(|best| {
+                    if key > *best {
+                        *best = key;
+                    }
+                })
+                .or_insert(key);
+        }
+    }
+    let mask_entry_ids: HashSet<Uuid> = winner_by_date.values().map(|(_, id)| *id).collect();
+    for e in &mut entries.rows {
+        if mask_entry_ids.contains(&e.id) {
+            e.status = "current".into();
+            e.superseded_at = None;
+            e.status_reason = None;
+        }
+    }
+
+    let mut interval_children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut visible_intervals: HashSet<Uuid> = HashSet::new();
+    for r in &intervals.rows {
+        if let Some(pred) = r.supersedes {
+            interval_children.entry(pred).or_default().push(r.id);
+        }
+        if record_shown(&hidden, &r.src_id, intervals.links.get(&r.id).map(Vec::as_slice)) {
+            visible_intervals.insert(r.id);
+        }
+    }
+    for i in &mut intervals.rows {
+        if i.status == "superseded"
+            && visible_intervals.contains(&i.id)
+            && interval_children.contains_key(&i.id)
+            && !has_visible_descendant(i.id, &interval_children, &visible_intervals)
+        {
+            i.status = "current".into();
+            i.superseded_at = None;
+            i.status_reason = None;
+        }
+    }
+    Ok(())
 }
 
 /// Convert PostgreSQL JSON date strings carrying a ` BC` suffix (e.g. `"0001-12-31 BC"`) into

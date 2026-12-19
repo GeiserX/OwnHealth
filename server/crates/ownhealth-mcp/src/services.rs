@@ -280,8 +280,11 @@ impl Services for Lanes {
                 printed_unit: row.printed_unit.as_deref(),
                 printed_range: row.printed_range.as_deref(),
                 printed_flag: row.printed_flag.as_deref(),
-                effective_at: row.effective_at,
-                effective_precision: ownhealth_core::observations::EffectivePrecision::Date,
+                // a proposed row states its collection date only (`start_of_day` of the day the agent read)
+                timing: ownhealth_core::observations::EffectiveTiming::new(
+                    row.effective_at,
+                    ownhealth_core::observations::EffectivePrecision::Date,
+                ),
                 lang: &row.lang,
                 specimen: None,
                 provider: None,
@@ -305,7 +308,7 @@ impl Services for Lanes {
         near: Option<[f64; 4]>,
     ) -> BoxFuture<'a, Result<Option<crate::grounding::Located>>> {
         Box::pin(async move {
-            let words = ownhealth_ingest_pdf::page_words(conn, blobs, document_id, page_no).await?;
+            let words = ownhealth_ingest_pdf::grounding_words(conn, blobs, document_id, page_no).await?;
             Ok(crate::grounding::locate_row(&words, name, value, unit, near))
         })
     }

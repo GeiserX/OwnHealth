@@ -35,7 +35,7 @@ pub const INVITE_TTL_DAYS: i64 = 7;
 const SETUP_LOCK: i64 = 0x0E_0600;
 
 pub fn can_manage(perm: &Permission) -> bool {
-    perm.role == "owner" || (perm.role == "guardian" && perm.profile.user_id.is_none())
+    perm.can_manage()
 }
 
 pub fn require_manage(perm: Permission) -> Result<Permission> {

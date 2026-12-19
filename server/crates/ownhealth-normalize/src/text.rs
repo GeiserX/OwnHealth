@@ -78,6 +78,14 @@ fn unannotated_result(printed: &str) -> &str {
     annotated_result(printed).map_or(printed, |(base, _)| base)
 }
 
+/// The titre a printed result reads as, with any recognized annotation after it (`1/320 (AC-4)`)
+/// and a flag tail removed: value parsing and unit checks read a titre through this one rule.
+pub fn printed_titre(printed: &str) -> Option<ParsedTitre> {
+    let folded = fold(printed);
+    let unflagged = FLAG_TAIL.replace_all(&folded, "");
+    parse_titre(unannotated_result(unflagged.trim()))
+}
+
 /// Printed results that carry information beyond a bare qualitative code.
 pub(crate) fn is_literal_result(printed: &str) -> bool {
     let folded = fold(printed);
@@ -152,7 +160,8 @@ pub(crate) fn interpret_titre_with_code(
     printed_range: &str,
     expected_code: Option<&str>,
 ) -> Option<&'static str> {
-    let v = parse_titre(unannotated_result(printed_value))?;
+    // read by the one titre rule, so `1/320 (AC-4) H` is the titre 1/320
+    let v = printed_titre(printed_value)?;
     let (v_cmp, v_den) = (v.comparator, v.denominator);
     if let Some(expected) = expected_code.or_else(|| manual_text_code(printed_range)) {
         if let Some(label) = v.label {
@@ -241,6 +250,34 @@ pub fn parse_manual_decimal(raw: &str) -> Option<Decimal> {
         return None;
     }
     py_decimal(&format!("{sign}{normalized}"))
+}
+
+/// The known result (`negative`, `positive` ...) a text value reads as, from the columns every
+/// writer stores: its stored code when that reads as a known result (`negative`, `Negativo`), else
+/// the result its printed value reads as (a FHIR `valueString`, or a coded concept whose code is
+/// not a result word). None for a number, or when neither reads as a known result.
+pub fn known_text_code(value_code: Option<&str>, value: Option<Decimal>, printed: Option<&str>) -> Option<String> {
+    if value.is_some() {
+        return None;
+    }
+    let known = |s: &str| {
+        let f = fold(s);
+        text_code(strip_chars(&f, "() ")).map(String::from)
+    };
+    value_code
+        .and_then(known)
+        .or_else(|| printed.and_then(|p| parse_value(p, "en", None).text_code.map(String::from)))
+}
+
+/// The result code a text value is judged on: the known result it reads as
+/// ([`known_text_code`]), else its stored code as it is. Import, corrections and rederive all judge
+/// through this, so a text result is judged the same whoever stored it. A number is never judged
+/// by a text code, so a number judges on no code.
+pub fn judged_text_code(value_code: Option<&str>, value: Option<Decimal>, printed: Option<&str>) -> Option<String> {
+    if value.is_some() {
+        return None;
+    }
+    known_text_code(value_code, value, printed).or_else(|| value_code.map(String::from))
 }
 
 fn same_text_code(a: &str, b: &str) -> bool {
@@ -547,6 +584,9 @@ pub fn parse_range(printed: &str, locale: &str, ucum: Option<&str>) -> Vec<RefRa
     if printed.trim().is_empty() {
         return Vec::new();
     }
+    if range_titre(printed).is_some() {
+        return vec![range(None, None, printed.trim(), Map::new())];
+    }
     let count = is_count_unit(ucum);
     let mut out: Vec<RefRange> = Vec::new();
     let single = ENTRY_SPLIT.split(printed.trim()).count() == 1;
@@ -733,13 +773,221 @@ fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
+/// A person's age on a date as exact calendar counts: completed years, completed months and whole
+/// days since birth. It is never negative: [`Age::on`] gives none for a date before the birth date.
+/// A band's age bound is compared exactly in its own unit ([`AGE_KEYS`]): years with completed
+/// years, months with completed months, days, hours and minutes with the whole days lived. An age
+/// known only in years (`Age::years`) cannot place a bound given in months or smaller units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Age {
+    years: i32,
+    months: Option<i32>,
+    days: Option<i64>,
+}
+
+impl Age {
+    /// The age of someone born on `birth` on `date`, at every precision; none when `date` is before
+    /// `birth` (a typo in either date), which places no age band, as a missing birth date does.
+    pub fn on(birth: chrono::NaiveDate, date: chrono::NaiveDate) -> Option<Age> {
+        use chrono::Datelike;
+        if date < birth {
+            return None;
+        }
+        let early = (date.month(), date.day()) < (birth.month(), birth.day());
+        let years = date.year() - birth.year() - i32::from(early);
+        let months = (date.year() - birth.year()) * 12 + date.month() as i32
+            - birth.month() as i32
+            - i32::from(date.day() < birth.day());
+        Some(Age {
+            years,
+            months: Some(months),
+            days: Some((date - birth).num_days()),
+        })
+    }
+
+    /// An age known in completed years only.
+    pub fn years(years: i32) -> Age {
+        Age {
+            years,
+            months: None,
+            days: None,
+        }
+    }
+
+    /// Completed years.
+    pub fn in_years(&self) -> i32 {
+        self.years
+    }
+
+    /// This age as a count of `unit`, exactly: completed years or months, or the whole days lived
+    /// as days, hours or minutes. None when the age is not known at that precision.
+    fn count(&self, unit: AgeUnit) -> Option<Decimal> {
+        Some(match unit {
+            AgeUnit::Years => Decimal::from(self.years),
+            AgeUnit::Months => Decimal::from(self.months?),
+            AgeUnit::Days => Decimal::from(self.days?),
+            AgeUnit::Hours => Decimal::from(self.days?.checked_mul(24)?),
+            AgeUnit::Minutes => Decimal::from(self.days?.checked_mul(1440)?),
+        })
+    }
+}
+
+/// The unit a band's age bound is stored in. A bound in weeks is stored in days (7 per week),
+/// so every bound is an exact decimal count of one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgeUnit {
+    Years,
+    Months,
+    Days,
+    Hours,
+    Minutes,
+}
+
+impl AgeUnit {
+    /// The `ref_applies` key suffix of a bound in this unit (`age_min` + suffix).
+    pub fn suffix(self) -> &'static str {
+        match self {
+            AgeUnit::Years => "",
+            AgeUnit::Months => "_months",
+            AgeUnit::Days => "_days",
+            AgeUnit::Hours => "_hours",
+            AgeUnit::Minutes => "_minutes",
+        }
+    }
+}
+
+/// The `ref_applies` keys of an age bound, each with the unit its number counts.
+pub const AGE_KEYS: [&str; 10] = [
+    "age_min",
+    "age_max",
+    "age_min_months",
+    "age_max_months",
+    "age_min_days",
+    "age_max_days",
+    "age_min_hours",
+    "age_max_hours",
+    "age_min_minutes",
+    "age_max_minutes",
+];
+
+fn age_key_unit(key: &str) -> AgeUnit {
+    match key.trim_start_matches("age_min").trim_start_matches("age_max") {
+        "_months" => AgeUnit::Months,
+        "_days" => AgeUnit::Days,
+        "_hours" => AgeUnit::Hours,
+        "_minutes" => AgeUnit::Minutes,
+        _ => AgeUnit::Years,
+    }
+}
+
+/// A JSON number as the exact decimal it is written as (`28`, `0.5`, `1e-3`); none for anything
+/// else. Read from its text, never through a float, so `28` stays 28.
+pub fn exact_decimal(v: &Value) -> Option<Decimal> {
+    let Value::Number(n) = v else { return None };
+    let text = n.to_string();
+    Decimal::from_str_exact(&text)
+        .or_else(|_| Decimal::from_scientific(&text))
+        .ok()
+}
+
+/// True when the age fits every age bound of `a`; false when it does not, or when a bound is given
+/// at a precision the age is not known in. Month bounds compare against completed months, matching
+/// the completed-years rule.
+fn age_fits(a: &Map<String, Value>, age: Option<&Age>) -> bool {
+    for key in AGE_KEYS {
+        let Some(bound) = a.get(key) else { continue };
+        let Some(age) = age else { return false };
+        let unit = age_key_unit(key);
+        let Some(bound) = exact_decimal(bound) else {
+            return false;
+        };
+        let Some(here) = age.count(unit) else {
+            return false;
+        };
+        let fits = if key.starts_with("age_min") {
+            here >= bound
+        } else {
+            here <= bound
+        };
+        if !fits {
+            return false;
+        }
+    }
+    true
+}
+
 /// The range that applies to this person; None when none does or two equally specific disagree.
 pub fn pick_range<'r>(ranges: &'r [RefRange], sex: Option<&str>, age_years: Option<i32>) -> Option<&'r RefRange> {
+    pick_range_at(ranges, sex, age_years.map(Age::years).as_ref())
+}
+
+/// [`pick_range`] with the age at every precision, so a band whose age is given in months or days
+/// is placed by the age in months or days.
+pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<&Age>) -> Option<&'r RefRange> {
+    pick_range_by(ranges, sex, age, |_, _| true)
+}
+
+/// True when `ranges` has two or more equally specific applicable bands that disagree for `(sex,
+/// age)` (as opposed to no band applying or missing demographics).
+pub fn has_conflicting_tie(ranges: &[RefRange], sex: Option<&str>, age: Option<&Age>) -> bool {
     let empty = Map::new();
-    let applies = |r: &'r RefRange| r.applies_to.as_object().unwrap_or(&empty).clone();
-    let mut fits: Vec<(&RefRange, usize)> = Vec::new();
+    let mut best: Option<usize> = None;
+    let mut top_count = 0usize;
     for r in ranges {
-        let a = applies(r);
+        let a = r.applies_to.as_object().unwrap_or(&empty);
+        if truthy(a.get("pregnancy")) {
+            continue;
+        }
+        if let Some(s) = a.get("sex")
+            && s.as_str() != sex
+        {
+            continue;
+        }
+        if !age_fits(a, age) {
+            continue;
+        }
+        let n = a.len();
+        match best {
+            Some(b) if n > b => {
+                best = Some(n);
+                top_count = 1;
+            }
+            Some(b) if n == b => top_count += 1,
+            None => {
+                best = Some(n);
+                top_count = 1;
+            }
+            _ => {}
+        }
+    }
+    top_count >= 2 && pick_range_at(ranges, sex, age).is_none()
+}
+
+/// [`pick_range_at`], where two equally specific bands that read the same are one band only when
+/// `same` also says so (a structured source's bands in two units, [`crate::pick_sent_range`]).
+pub fn pick_range_by<'r>(
+    ranges: &'r [RefRange],
+    sex: Option<&str>,
+    age: Option<&Age>,
+    same: impl Fn(&RefRange, &RefRange) -> bool,
+) -> Option<&'r RefRange> {
+    pick_range_by_in(ranges, sex, age, "en", |_| None, same)
+}
+
+/// [`pick_range_by`] using `lang` and each band's effective unit (`band_unit`) to parse text-only
+/// ranges with the same parser that will judge them (`parse_range`).
+pub fn pick_range_by_in<'r, 'u>(
+    ranges: &'r [RefRange],
+    sex: Option<&str>,
+    age: Option<&Age>,
+    lang: &str,
+    band_unit: impl Fn(&RefRange) -> Option<&'u str>,
+    same: impl Fn(&RefRange, &RefRange) -> bool,
+) -> Option<&'r RefRange> {
+    let empty = Map::new();
+    let mut fits: Vec<(&'r RefRange, usize)> = Vec::new();
+    for r in ranges {
+        let a = r.applies_to.as_object().unwrap_or(&empty);
         if truthy(a.get("pregnancy")) {
             continue; // we do not know a pregnancy stage in v0.1: never pick a trimester range
         }
@@ -748,30 +996,86 @@ pub fn pick_range<'r>(ranges: &'r [RefRange], sex: Option<&str>, age_years: Opti
         {
             continue;
         }
-        let min = a.get("age_min");
-        let max = a.get("age_max");
-        if min.is_some() || max.is_some() {
-            let Some(age) = age_years else { continue };
-            let age = f64::from(age);
-            if min.is_some_and(|m| m.as_f64().is_none_or(|m| age < m)) {
-                continue;
-            }
-            if max.is_some_and(|m| m.as_f64().is_none_or(|m| age > m)) {
-                continue;
-            }
+        if !age_fits(a, age) {
+            continue;
         }
         fits.push((r, a.len()));
     }
     let best = fits.iter().map(|(_, n)| *n).max()?;
-    let top: Vec<&RefRange> = fits.iter().filter(|(_, n)| *n == best).map(|(r, _)| *r).collect();
+    let mut top: Vec<&'r RefRange> = fits.iter().filter(|(_, n)| *n == best).map(|(r, _)| *r).collect();
+    // Break adjacent-band boundary ties (e.g. "1-6 mo" vs "6-12 mo" at 6m15d) in favour of the
+    // band whose lower age bound equals the person's completed age count in that unit, ONLY when
+    // every excluded band ends at that exact same boundary in the same age unit (so genuinely
+    // overlapping bands like "1-7 mo" vs "6-12 mo" stay an ambiguous tie and return None).
+    if top.len() > 1
+        && let Some(age) = age
+    {
+        let start_boundary = |r: &RefRange| -> Option<(AgeUnit, Decimal)> {
+            let a = r.applies_to.as_object().unwrap_or(&empty);
+            AGE_KEYS.iter().filter(|k| k.starts_with("age_min")).find_map(|key| {
+                let bound = a.get(*key).and_then(exact_decimal)?;
+                (age.count(age_key_unit(key)) == Some(bound)).then_some((age_key_unit(key), bound))
+            })
+        };
+        let ends_at = |r: &RefRange, unit: AgeUnit, bound: Decimal| -> bool {
+            let a = r.applies_to.as_object().unwrap_or(&empty);
+            AGE_KEYS
+                .iter()
+                .filter(|k| k.starts_with("age_max") && age_key_unit(k) == unit)
+                .any(|key| a.get(*key).and_then(exact_decimal) == Some(bound))
+        };
+        let mut preferred: Vec<&'r RefRange> = Vec::new();
+        let mut excluded: Vec<&'r RefRange> = Vec::new();
+        let mut boundary: Option<(AgeUnit, Decimal)> = None;
+        let mut single_boundary = true;
+        for &r in &top {
+            if let Some(b) = start_boundary(r) {
+                if let Some(prev) = boundary
+                    && prev != b
+                {
+                    single_boundary = false;
+                }
+                boundary = Some(b);
+                preferred.push(r);
+            } else {
+                excluded.push(r);
+            }
+        }
+        if single_boundary
+            && !preferred.is_empty()
+            && !excluded.is_empty()
+            && let Some((unit, bound)) = boundary
+            && excluded.iter().all(|r| ends_at(r, unit, bound))
+        {
+            top = preferred;
+        }
+    }
     let first = top[0];
     let bounds = |r: &RefRange| (r.low, r.high, r.low_inclusive, r.high_inclusive);
     let first_titre = range_titre(&first.text);
-    if top
-        .iter()
-        .skip(1)
-        .any(|r| bounds(r) != bounds(first) || r.text_code != first.text_code || range_titre(&r.text) != first_titre)
-    {
+    // a band with no numbers and no code judges by its text, read with `parse_range` in the
+    // resource's language and the band's effective unit (falling back to manual/folded text),
+    // unless it reads as a titre, which the titre reading compares (`<1/80 (IFI)` is `<1:80 (IFI)`)
+    let text_reading = |r: &'r RefRange| {
+        (r.low.is_none() && r.high.is_none() && r.text_code.is_none() && range_titre(&r.text).is_none()).then(|| {
+            let parsed = parse_range(&r.text, lang, band_unit(r));
+            if let Some(p) = pick_range_at(&parsed, sex, age) {
+                Ok((bounds(p), p.text_code.clone()))
+            } else if let Some(p) = parse_manual_range(&r.text) {
+                Ok((bounds(&p), p.text_code))
+            } else {
+                Err(r.text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+            }
+        })
+    };
+    let first_reading = text_reading(first);
+    if top.iter().copied().skip(1).any(|r| {
+        bounds(r) != bounds(first)
+            || r.text_code != first.text_code
+            || range_titre(&r.text) != first_titre
+            || text_reading(r) != first_reading
+            || !same(r, first)
+    }) {
         return None;
     }
     Some(first)
@@ -795,6 +1099,12 @@ pub fn interpret(
         return None;
     }
     let (lo, hi) = (r.low, r.high);
+    if let (Some(lo), Some(hi)) = (lo, hi)
+        && lo >= hi
+    {
+        // bounds out of order judge nothing, whoever stored them
+        return None;
+    }
     let below = lo.is_some_and(|lo| value < lo || (value == lo && !r.low_inclusive));
     let above = hi.is_some_and(|hi| value > hi || (value == hi && !r.high_inclusive));
     if matches!(comparator, Some("<" | "<=")) {
@@ -868,6 +1178,37 @@ pub fn flag_disagrees(printed: Option<&str>, computed: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_result_is_judged_on_the_code_its_columns_read_as() {
+        use rust_decimal::Decimal;
+        // a known stored code, in any spelling, is that result
+        assert_eq!(
+            judged_text_code(Some("negative"), None, Some("Neg")).as_deref(),
+            Some("negative")
+        );
+        assert_eq!(
+            judged_text_code(Some("Negativo"), None, None).as_deref(),
+            Some("negative")
+        );
+        // no code (a FHIR valueString) or a code that is not a result word: the printed text decides
+        assert_eq!(
+            judged_text_code(None, None, Some("Negative")).as_deref(),
+            Some("negative")
+        );
+        assert_eq!(
+            judged_text_code(Some("260385009"), None, Some("Negative")).as_deref(),
+            Some("negative")
+        );
+        // nothing reads as a result: the stored code stays as it is
+        assert_eq!(
+            judged_text_code(Some("x-code"), None, Some("see note")).as_deref(),
+            Some("x-code")
+        );
+        assert_eq!(judged_text_code(None, None, Some("see note")), None);
+        // a number is never judged by a text code
+        assert_eq!(judged_text_code(None, Some(Decimal::from(5)), Some("Negative")), None);
+    }
 
     #[test]
     fn repr_like_python() {
@@ -1045,5 +1386,246 @@ mod tests {
         assert_eq!(p2.value, None);
         assert_eq!(p2.comparator, None);
         assert_eq!(p2.text_code, None);
+    }
+
+    #[test]
+    fn a_band_in_months_is_placed_by_the_age_in_months() {
+        use chrono::NaiveDate;
+        use serde_json::json;
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("date");
+        let age = |born, on| Age::on(born, on).expect("born before the date");
+        use rust_decimal::Decimal;
+        let band = |applies: Value, high: i64| {
+            let applies = applies.as_object().cloned().unwrap_or_default();
+            range(None, Some(Decimal::from(high)), "", applies)
+        };
+        let ranges = [
+            band(json!({"age_max_months": 6}), 40),
+            band(json!({"age_min_months": 6, "age_max_months": 12}), 80),
+            band(json!({"age_min": 1}), 100),
+        ];
+        // nine months old: zero completed years, nine completed months
+        let infant = age(day(2026, 1, 1), day(2026, 10, 1));
+        assert_eq!(infant.in_years(), 0);
+        assert_eq!(
+            pick_range_at(&ranges, None, Some(&infant)).and_then(|r| r.high),
+            Some(Decimal::from(80))
+        );
+        let newborn = age(day(2026, 1, 1), day(2026, 3, 31));
+        assert_eq!(
+            pick_range_at(&ranges, None, Some(&newborn)).and_then(|r| r.high),
+            Some(Decimal::from(40))
+        );
+        let toddler = age(day(2025, 1, 31), day(2026, 3, 1));
+        assert_eq!(
+            pick_range_at(&ranges, None, Some(&toddler)).and_then(|r| r.high),
+            Some(Decimal::from(100))
+        );
+        // an age known in years only places no band given in months
+        assert!(pick_range_at(&ranges[..2], None, Some(&Age::years(0))).is_none());
+        assert!(pick_range(&ranges[..2], None, Some(0)).is_none());
+        // days, and a month that has not come round yet on the day of the month
+        let days = [
+            band(json!({"age_max_days": 28}), 10),
+            band(json!({"age_min_days": 29}), 20),
+        ];
+        assert_eq!(
+            pick_range_at(&days, None, Some(&age(day(2026, 1, 1), day(2026, 1, 20)))).and_then(|r| r.high),
+            Some(Decimal::from(10))
+        );
+        assert_eq!(age(day(2026, 1, 31), day(2026, 2, 28)).months, Some(0));
+    }
+
+    /// Every day of the first 60 against neonatal bands given in days and in weeks, as the FHIR
+    /// mapper stores them: each day falls in exactly the band its count says, with the edges at
+    /// day 7, 14, 28 and 29 exact.
+    #[test]
+    fn every_day_of_the_first_sixty_lands_in_its_neonatal_band() {
+        use chrono::{Days, NaiveDate};
+        use serde_json::json;
+        let born = NaiveDate::from_ymd_opt(2026, 1, 31).expect("date");
+        let band = |applies: Value, high: i64| {
+            let applies = applies.as_object().cloned().unwrap_or_default();
+            range(None, Some(Decimal::from(high)), "", applies)
+        };
+        // 0–28 d, >= 29 d
+        let by_days = [
+            band(json!({"age_max_days": 28}), 1),
+            band(json!({"age_min_days": 29}), 2),
+        ];
+        // 0–1 wk (7 d), 8–14 d, 15 d – 4 wk (28 d), >= 29 d
+        let by_weeks = [
+            band(json!({"age_max_days": 7}), 1),
+            band(json!({"age_min_days": 8, "age_max_days": 14}), 2),
+            band(json!({"age_min_days": 15, "age_max_days": 28}), 3),
+            band(json!({"age_min_days": 29}), 4),
+        ];
+        // 0–24 h, 25 h – 7 d in hours (168 h), > 7 d in minutes (10081 min)
+        let by_hours = [
+            band(json!({"age_max_hours": 24}), 1),
+            band(json!({"age_min_hours": 25, "age_max_hours": 168}), 2),
+            band(json!({"age_min_minutes": 10081}), 3),
+        ];
+        for n in 0..=60u64 {
+            let on = born + Days::new(n);
+            let age = Age::on(born, on).expect("born before the date");
+            assert_eq!(age.days, Some(n as i64), "day {n}");
+            let high = |bands: &[RefRange]| pick_range_at(bands, None, Some(&age)).and_then(|r| r.high);
+            let want_days = if n <= 28 { 1 } else { 2 };
+            assert_eq!(high(&by_days), Some(Decimal::from(want_days)), "days band on day {n}");
+            let want_weeks = match n {
+                0..=7 => 1,
+                8..=14 => 2,
+                15..=28 => 3,
+                _ => 4,
+            };
+            assert_eq!(
+                high(&by_weeks),
+                Some(Decimal::from(want_weeks)),
+                "weeks band on day {n}"
+            );
+            // a day lived counts 24 hours: day 1 is 24 h, day 2 is 48 h
+            let want_hours = match n {
+                0..=1 => Some(1),
+                2..=7 => Some(2),
+                _ => Some(3),
+            };
+            assert_eq!(high(&by_hours), want_hours.map(Decimal::from), "hours band on day {n}");
+        }
+    }
+
+    /// Completed months turn on the day of the month the person was born on, or on the last day of
+    /// a shorter month only once that day has passed; years the same.
+    #[test]
+    fn completed_months_and_years_turn_on_the_birth_day() {
+        use chrono::NaiveDate;
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("date");
+        let cases = [
+            // (born, on, years, months, days)
+            ((2026, 1, 31), (2026, 1, 31), 0, 0, 0),
+            ((2026, 1, 31), (2026, 2, 28), 0, 0, 28),
+            ((2026, 1, 31), (2026, 3, 1), 0, 1, 29),
+            ((2026, 1, 31), (2026, 3, 30), 0, 1, 58),
+            ((2026, 1, 31), (2026, 3, 31), 0, 2, 59),
+            ((2026, 1, 15), (2026, 2, 14), 0, 0, 30),
+            ((2026, 1, 15), (2026, 2, 15), 0, 1, 31),
+            ((2025, 6, 10), (2026, 6, 9), 0, 11, 364),
+            ((2025, 6, 10), (2026, 6, 10), 1, 12, 365),
+            ((2024, 2, 29), (2025, 2, 28), 0, 11, 365),
+            ((2024, 2, 29), (2025, 3, 1), 1, 12, 366),
+        ];
+        for (born, on, years, months, days) in cases {
+            let age = Age::on(day(born.0, born.1, born.2), day(on.0, on.1, on.2)).expect("born before the date");
+            assert_eq!(
+                (age.years, age.months, age.days),
+                (years, Some(months), Some(days)),
+                "born {born:?}, on {on:?}"
+            );
+        }
+    }
+
+    /// A date before the birth date gives no age, and no age band applies to it: an open-ended
+    /// band (`<= 28 d`, `<= 17 a`) never matches a negative age.
+    #[test]
+    fn a_date_before_birth_has_no_age_and_places_no_band() {
+        use chrono::NaiveDate;
+        use serde_json::json;
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("date");
+        assert_eq!(Age::on(day(2026, 10, 1), day(2026, 1, 1)), None);
+        assert_eq!(Age::on(day(2026, 1, 2), day(2026, 1, 1)), None);
+        assert!(Age::on(day(2026, 1, 1), day(2026, 1, 1)).is_some());
+        let band = |applies: Value, high: i64| {
+            let applies = applies.as_object().cloned().unwrap_or_default();
+            range(None, Some(Decimal::from(high)), "", applies)
+        };
+        let bands = [
+            band(json!({"age_max_days": 28}), 10),
+            band(json!({"age_max_months": 6}), 40),
+            band(json!({"age_max": 17}), 60),
+            band(json!({"age_min": 18}), 80),
+        ];
+        let age = Age::on(day(2026, 10, 1), day(2026, 1, 1));
+        for b in &bands {
+            assert!(
+                pick_range_at(std::slice::from_ref(b), None, age.as_ref()).is_none(),
+                "{:?} placed before birth",
+                b.applies_to
+            );
+        }
+    }
+
+    /// A bound is read as the decimal it is written as, never through a float.
+    #[test]
+    fn age_bounds_are_read_as_exact_decimals() {
+        use serde_json::json;
+        assert_eq!(exact_decimal(&json!(28)), Some(Decimal::from(28)));
+        assert_eq!(exact_decimal(&json!(0.5)), Some(Decimal::new(5, 1)));
+        assert_eq!(exact_decimal(&json!(36.525)), Some(Decimal::new(36525, 3)));
+        assert_eq!(exact_decimal(&json!("28")), None);
+    }
+
+    /// Ranges with no numbers and no code are judged by their text: two that apply and read
+    /// differently are not picked, as bands with different numbers are not; the same range written
+    /// twice still is.
+    #[test]
+    fn text_ranges_that_read_differently_are_not_picked() {
+        let band = |text: &str| RefRange {
+            low: None,
+            high: None,
+            text: text.into(),
+            applies_to: serde_json::json!({"age_min": 0}),
+            low_inclusive: true,
+            high_inclusive: true,
+            text_code: None,
+        };
+        let child = Age::years(9);
+        assert!(pick_range_at(&[band("< 50"), band("< 80")], None, Some(&child)).is_none());
+        assert!(pick_range_at(&[band("< 50"), band("<50")], None, Some(&child)).is_some());
+        assert!(pick_range_at(&[band("< 50"), band("< 50")], None, Some(&child)).is_some());
+    }
+
+    #[test]
+    fn month_bounds_use_completed_months_and_tie_on_shared_boundary() {
+        let birth = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).expect("birth");
+        let six_m_15d = Age::on(birth, chrono::NaiveDate::from_ymd_opt(2026, 7, 16).expect("d"));
+        let band = |applies: Value, hi: i64| RefRange {
+            low: None,
+            high: Some(Decimal::from(hi)),
+            text: format!("< {hi}"),
+            applies_to: applies,
+            low_inclusive: true,
+            high_inclusive: true,
+            text_code: None,
+        };
+        // Disjoint completed-month bands: 0-6 months vs 7-12 months -> baby aged 6m15d falls in 0-6.
+        let disjoint = [
+            band(serde_json::json!({"age_min_months": 0, "age_max_months": 6}), 50),
+            band(serde_json::json!({"age_min_months": 7, "age_max_months": 12}), 80),
+        ];
+        assert_eq!(
+            pick_range_at(&disjoint, None, six_m_15d.as_ref()).and_then(|r| r.high),
+            Some(Decimal::from(50)),
+        );
+        // O6: shared inclusive boundary (1-6 months vs 6-12 months) at 6m15d breaks the tie in
+        // favour of the band whose minimum equals the completed count (6-12 months).
+        let shared = [
+            band(serde_json::json!({"age_min_months": 1, "age_max_months": 6}), 50),
+            band(serde_json::json!({"age_min_months": 6, "age_max_months": 12}), 80),
+        ];
+        assert_eq!(
+            pick_range_at(&shared, None, six_m_15d.as_ref()).and_then(|r| r.high),
+            Some(Decimal::from(80)),
+        );
+        // 4950292195: genuinely overlapping bands (1-7 months vs 6-12 months) at 6m15d do NOT
+        // share a boundary (7 != 6), so pick_range_at must return None.
+        let overlap = [
+            band(serde_json::json!({"age_min_months": 1, "age_max_months": 7}), 50),
+            band(serde_json::json!({"age_min_months": 6, "age_max_months": 12}), 80),
+        ];
+        assert_eq!(
+            pick_range_at(&overlap, None, six_m_15d.as_ref()),
+            None,
+            "1-7 mo vs 6-12 mo at 6m15d is a genuine overlap and must return None"
+        );
     }
 }

@@ -3756,7 +3756,7 @@ async fn held_pressure(a: &App, id: &str, value: i32, at: &str) -> anyhow::Resul
     )
     .await?;
     let printed = value.to_string();
-    let normalized = ownhealth_normalize::normalize_coded_row(
+    let normalized = ownhealth_normalize::normalize_row(
         &mut conn,
         &ownhealth_normalize::RowIn {
             profile_id: profile,
@@ -3765,8 +3765,10 @@ async fn held_pressure(a: &App, id: &str, value: i32, at: &str) -> anyhow::Resul
             printed_unit: Some("mm[Hg]"),
             printed_range: None,
             printed_flag: None,
-            effective_at: chrono::DateTime::parse_from_rfc3339(at)?,
-            effective_precision: EffectivePrecision::Exact,
+            timing: ownhealth_core::observations::EffectiveTiming::new(
+                chrono::DateTime::parse_from_rfc3339(at)?,
+                EffectivePrecision::Exact,
+            ),
             lang: "en",
             specimen: None,
             provider: None,
@@ -3774,11 +3776,12 @@ async fn held_pressure(a: &App, id: &str, value: i32, at: &str) -> anyhow::Resul
             method: None,
             document_id: Some(doc.id),
         },
-        Some("mm[Hg]"),
     )
     .await?;
     let mut observation = normalized.observation;
-    observation.fhir = Some(resource);
+    // The FHIR importer keeps the received code even without a local mapping.
+    observation.loinc = Some("8462-4".into());
+    observation.fhir = Some(ownhealth_core::fhir::Received::new(resource));
     observation.document_id = Some(doc.id);
     let src = SrcIn {
         profile_id: Some(profile),
@@ -3794,7 +3797,11 @@ async fn held_pressure(a: &App, id: &str, value: i32, at: &str) -> anyhow::Resul
             profile_id: Some(profile),
             document_id: Some(doc.id),
             reasons: vec!["conflict".into()],
-            payload: json!({"observation": observation, "src": src, "checks": [Check::fail("conflict", "conflict")]}),
+            payload: json!({"observation": observation, "src": src, "checks": [
+                Check::fail("conflict", "conflict"),
+                Check::fail("factor_1000", "suspect_separator"),
+                Check::fail("plausibility", "implausible")
+            ]}),
             ..Default::default()
         },
     )
@@ -4027,6 +4034,52 @@ async fn fhir_recheck_preserves_identity_failures_from_real_imports() -> R {
                 .any(|check| check["name"] == "identity" && check["ok"] == false)
         );
         assert_eq!(status_of(&a, id).await?, "open");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_recheck_hides_demographic_changes_from_caregivers() -> R {
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    ownhealth_core::access::set_grant(
+        &mut *a.conn().await?,
+        a.family.user("sam"),
+        profile,
+        "caregiver",
+        None,
+        Some(a.family.user("alex")),
+        None,
+    )
+    .await?;
+    for (id, mut range) in [
+        (
+            "age",
+            json!({"age":{"low":{"value":18,"system":"http://unitsofmeasure.org","code":"a"}}}),
+        ),
+        ("sex", json!({"appliesTo":[{"text":"male"}]})),
+    ] {
+        let held = held_pressure(&a, id, 83, "2026-02-01T09:00:00Z").await?;
+        range["high"] = json!({"value":90,"system":"http://unitsofmeasure.org","code":"mm[Hg]"});
+        sqlx::query("update review_item set payload = jsonb_set(payload, '{observation,fhir,referenceRange}', $2) where id = $1")
+            .bind(held).bind(json!([range])).execute(&a.rt.pool).await?;
+        let path = format!("/review/{held}/recheck");
+        let mut previews = Vec::new();
+        for (birth, sex) in [("1980-01-01", "male"), ("2015-01-01", "female")] {
+            sqlx::query("update profile set birth_date = $2::text::date, sex_at_birth = $3 where id = $1")
+                .bind(profile)
+                .bind(birth)
+                .bind(sex)
+                .execute(&a.rt.pool)
+                .await?;
+            for user in ["alex", "sam"] {
+                let (status, result) = a.post(user, &path, None).await?;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                previews.push(result);
+            }
+        }
+        assert_ne!(previews[0], previews[2], "owner should see the {id} range change");
+        assert_eq!(previews[1], previews[3], "caregiver saw the {id} range change");
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::Word;
 use crate::classify::fold;
 use crate::pdfium::{pdf_error, pdfium};
-use crate::textlayer::read_pdf_page;
+use crate::textlayer::{UNCERTAIN_VISIBILITY, read_pdf_page};
 
 /// The stored word layer of one page (hidden words included and marked). [] for an unknown page.
 pub async fn page_words(
@@ -25,35 +25,67 @@ pub async fn page_words(
     document_id: Uuid,
     page_no: i32,
 ) -> Result<Vec<Word>> {
+    Ok(stored_page_words(conn, blobs, document_id, page_no).await?.0)
+}
+
+/// The word layer of one page for grounding a printed value: [`page_words`], with every word not
+/// yet marked hidden marked `uncertain_text_visibility` when the page's native text layer was not
+/// proven visible (`word_layer = 'none'`: the visibility check failed, was inconclusive, or never
+/// ran). Such a word cannot show that a value is printed. OCR words and the words of a verified
+/// native layer keep their marks.
+pub async fn grounding_words(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    page_no: i32,
+) -> Result<Vec<Word>> {
+    let (mut words, verified) = stored_page_words(conn, blobs, document_id, page_no).await?;
+    if !verified {
+        for w in words.iter_mut().filter(|w| w.hidden.is_none()) {
+            w.hidden = Some(UNCERTAIN_VISIBILITY.into());
+        }
+    }
+    Ok(words)
+}
+
+/// The page's words, and whether its layer is OCR output or a native layer proven visible.
+async fn stored_page_words(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    page_no: i32,
+) -> Result<(Vec<Word>, bool)> {
     let row = sqlx::query(
-        "select p.words_blob, d.blob_sha256, d.mime, d.profile_id from document d left join document_page p \
-         on p.document_id = d.id and p.page_no = $2 where d.id = $1",
+        "select p.words_blob, p.word_layer, d.blob_sha256, d.mime, d.profile_id from document d \
+         left join document_page p on p.document_id = d.id and p.page_no = $2 where d.id = $1",
     )
     .bind(document_id)
     .bind(page_no)
     .fetch_optional(conn)
     .await?;
-    let Some(row) = row else { return Ok(Vec::new()) };
+    let Some(row) = row else { return Ok((Vec::new(), false)) };
     let words_blob: Option<Vec<u8>> = row.try_get("words_blob")?;
+    let word_layer: Option<String> = row.try_get("word_layer")?;
     let mime: String = row.try_get("mime")?;
     let owner = BlobOwner::of_document(row.try_get("profile_id")?, document_id);
     if let Some(wb) = words_blob {
-        return read_words(blobs, owner, &wb);
+        let verified = word_layer.as_deref().is_some_and(|l| l != "none");
+        return Ok((read_words(blobs, owner, &wb)?, verified));
     }
-    let words: Vec<Value> = if mime == "application/pdf" {
+    let (words, verified): (Vec<Value>, bool) = if mime == "application/pdf" {
         let sha: Vec<u8> = row.try_get("blob_sha256")?;
         let data = blobs.get_bytes(owner, &hex::encode(sha))?;
         let page = tokio::task::spawn_blocking(move || read_pdf_page(&data, page_no))
             .await
             .map_err(|e| Error::Other(anyhow::anyhow!("PDF read panicked: {e}")))??;
         let Some(page) = page else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
-        page.words.iter().map(|w| w.as_dict()).collect()
+        (page.words.iter().map(|w| w.as_dict()).collect(), page.text_layer_ok)
     } else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
-    Ok(words.iter().filter_map(word_from).collect())
+    Ok((words.iter().filter_map(word_from).collect(), verified))
 }
 
 /// The most pixels one page render may hold (A3 at scale 4 is about 16 M): a page's own `MediaBox`
@@ -250,7 +282,8 @@ fn same_line(a: &Word, b: &Word) -> bool {
 /// Find a printed value on the page word layer (decimal-separator tolerant). Used by `propose`.
 ///
 /// Returns the bbox of the value word, widened to the name words when they sit on the same line;
-/// None when the value is not on the page. Hidden words never ground a value.
+/// None when the value is not on the page. Hidden words, and the words of a native layer not proven
+/// visible ([`grounding_words`]), never ground a value.
 pub async fn ground_value(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -259,7 +292,7 @@ pub async fn ground_value(
     name: &str,
     value: &str,
 ) -> Result<Option<[f64; 4]>> {
-    let words: Vec<Word> = page_words(conn, blobs, document_id, page_no)
+    let words: Vec<Word> = grounding_words(conn, blobs, document_id, page_no)
         .await?
         .into_iter()
         .filter(|w| w.hidden.is_none())

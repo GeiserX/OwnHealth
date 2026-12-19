@@ -516,7 +516,7 @@ fn test_every_language_has_aliases_for_the_core_panel() {
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();
     assert!(
-        v.starts_with("norm-0.1.3+t") && v.split("+t").nth(1).map(str::len) == Some(8),
+        v.starts_with("norm-0.1.6+t") && v.split("+t").nth(1).map(str::len) == Some(8),
         "{v}"
     );
     // a table edit changes the version, so rederive runs
@@ -1110,6 +1110,141 @@ fn test_printed_units_read_as_before_the_siemens_and_litre_atoms() {
     );
 }
 
+/// Some US labs print how a value was obtained after its unit: `mg/dL (calc)` on a calculated LDL.
+/// The note is not part of the unit. Parentheses that belong to a unit stay, and a note with no unit
+/// before it is still no unit.
+#[tokio::test]
+async fn test_a_method_note_after_the_unit_is_not_part_of_the_unit() {
+    for (printed, ucum) in [
+        ("mg/dL (calc)", Some("mg/dL")),
+        ("MG/DL (CALC)", Some("mg/dL")),
+        ("mg/dL(calc)", Some("mg/dL")),
+        ("mg/dL (calc.)", Some("mg/dL")),
+        ("mg/dL (calculated)", Some("mg/dL")),
+        ("mmol/L (calc)", Some("mmol/L")),
+        ("(calc)", None),
+        ("(CALC)", None),
+        ("mg/dL calc", None),
+        ("mg/dL (fasting)", None),
+        ("g/(24.h)", Some("g/(24.h)")),
+        ("x10(3)/uL", Some("10*3/uL")),
+    ] {
+        assert_eq!(to_ucum(printed).as_deref(), ucum, "{printed}");
+    }
+    let row = async |name: &'static str, value: &'static str, unit: Option<&'static str>| {
+        let x = n::DeriveIn {
+            printed_name: name,
+            printed_unit: unit,
+            unit_ucum: None,
+            value: Some(d(value)),
+            comparator: None,
+            text_code: None,
+            printed_value: Some(value),
+            range: None,
+            printed_flag: None,
+            lang: "en",
+            specimen: None,
+            method: None,
+            provider: None,
+            loinc: None,
+            household_id: None,
+            profile_id: None,
+        };
+        let (derived, _, checks) = n::derive(None, &x).await.unwrap_or_else(|e| panic!("{e}"));
+        let failed: Vec<String> = checks
+            .iter()
+            .filter(|c| !c.ok)
+            .filter_map(|c| c.reason.clone())
+            .collect();
+        (derived.loinc, derived.value_canonical, failed)
+    };
+    for (name, value, unit, loinc) in [
+        ("LDL Cholesterol", "100", Some("mg/dL (calc)"), "13457-7"),
+        ("LDL Cholesterol", "100", Some("MG/DL (CALC)"), "13457-7"),
+        ("Non-HDL cholesterol", "130", Some("mg/dL (calc)"), "43396-1"),
+        ("Cholesterol/HDL ratio", "3.5", Some("(calc)"), "9830-1"),
+    ] {
+        assert_eq!(
+            row(name, value, unit).await,
+            (Some(loinc.to_string()), Some(d(value)), vec![]),
+            "{name} {unit:?}"
+        );
+    }
+    // A name that names a method keeps it: the note in the unit column is the last choice.
+    for name in ["LDL cholesterol (direct)", "LDL cholesterol (calculated)", "LDL direct"] {
+        assert_eq!(
+            row(name, "100", Some("mg/dL (calc)")).await,
+            row(name, "100", Some("mg/dL")).await,
+            "{name}"
+        );
+    }
+    // When nothing before it names a method the group tells apart (the source, the alias, the
+    // name), the note does. A German `LDL` is the method-agnostic code on its own and the
+    // calculated one with the note.
+    for (unit, loinc, method) in [
+        ("mg/dL", "2089-1", None),
+        ("mg/dL (berechnet)", "13457-7", Some("calculated")),
+        ("mg/dL (calc)", "13457-7", Some("calculated")),
+    ] {
+        let r = res("LDL", "de", Some(unit), None).await;
+        assert_eq!(
+            (r.loinc.as_deref(), r.method.as_deref(), r.reasons.len()),
+            (Some(loinc), method, 0),
+            "LDL {unit}"
+        );
+    }
+    let direct = res("LDL direkt", "de", Some("mg/dL (calc)"), None).await;
+    assert_eq!(
+        (direct.loinc.as_deref(), direct.method.as_deref()),
+        (Some("18262-6"), Some("direct"))
+    );
+    // A source that sends the calculated method with the note gets the calculated code.
+    let noted = ResolveQuery {
+        lang: "de",
+        unit: Some("mg/dL (calc)"),
+        method: Some("calculated"),
+        ..Default::default()
+    };
+    let again = n::resolve_analyte(None, "LDL", &noted)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(again.loinc.as_deref(), Some("13457-7"));
+    assert_eq!(units::method_note("(CALC)"), Some("calculated"));
+    assert_eq!(units::method_note("mg/dL"), None);
+    assert_eq!(units::method_note("mg/dL (fasting)"), None);
+    // A note alone is no unit: a test that needs one still waits in review.
+    let (_, canonical, failed) = row("Glucose", "90", Some("(calc)")).await;
+    assert!(canonical.is_none() && failed.iter().any(|r| r == "unit_dimension_mismatch"));
+}
+
+/// The note in the unit column is the last choice for the method, after the source's method, the
+/// alias's own method and a method word in the name. A method the source sends that the group does
+/// not tell apart is skipped, and the note still applies.
+#[tokio::test]
+async fn test_a_method_note_comes_after_every_other_method() {
+    let q = ResolveQuery {
+        lang: "de",
+        unit: Some("mg/dL (calc)"),
+        method: Some("enzymatic"),
+        ..Default::default()
+    };
+    let r = n::resolve_analyte(None, "LDL", &q)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (r.loinc.as_deref(), r.method.as_deref()),
+        (Some("13457-7"), Some("calculated")),
+        "{r:?}"
+    );
+    // Globulin tells calculated apart too: the note files it under the calculated code.
+    let r = res("Globulin", "en", Some("g/dL (calc)"), None).await;
+    assert_eq!(
+        (r.alias_group.as_str(), r.loinc.as_deref(), r.reasons.len()),
+        ("globulin", Some("10834-0"), 0),
+        "{r:?}"
+    );
+}
+
 /// Some US labs print globulin and the albumin/globulin ratio on every metabolic panel. They are
 /// tests of their own: globulin is total protein minus albumin, and the ratio has no unit. A name
 /// that only contains "globulin" (SHBG, thyroglobulin, an immunoglobulin) stays where it was.
@@ -1239,5 +1374,191 @@ async fn test_us_lab_names_resolve_to_the_tests_they_name() {
             r.alias_group == "eosinophils_pct" && r.reasons.is_empty(),
             "{lang}: {r:?}"
         );
+    }
+}
+
+/// A test with no unit of its own (a ratio, an INR, a pH, a specific gravity) takes its canonical unit
+/// when nothing is printed in the unit cell. Text we cannot read is not nothing: it may be a flag, part
+/// of a range or a unit we do not know yet, so the row waits in review like any other test's would.
+#[tokio::test]
+async fn test_unreadable_unit_text_on_a_unitless_test_waits_in_review() {
+    let row =
+        async |name: &'static str, value: &'static str, unit: Option<&'static str>, code: Option<&'static str>| {
+            let x = n::DeriveIn {
+                printed_name: name,
+                printed_unit: unit,
+                unit_ucum: code,
+                value: Some(d(value)),
+                comparator: None,
+                text_code: None,
+                printed_value: Some(value),
+                range: None,
+                printed_flag: None,
+                lang: "en",
+                specimen: None,
+                method: None,
+                provider: None,
+                loinc: None,
+                household_id: None,
+                profile_id: None,
+            };
+            let (derived, _, checks) = n::derive(None, &x).await.unwrap_or_else(|e| panic!("{e}"));
+            let failed: Vec<String> = checks
+                .iter()
+                .filter(|c| !c.ok)
+                .filter_map(|c| c.reason.clone())
+                .collect();
+            (derived.unit_ucum, derived.value_canonical, failed)
+        };
+    for (name, value, canonical) in [
+        ("Cholesterol/HDL ratio", "3.5", "{ratio}"),
+        ("INR", "1.1", "{INR}"),
+        ("Urine specific gravity", "1.015", "{Spec_grav}"),
+        ("Urine pH", "6.0", "[pH]"),
+        ("pH (arterial)", "7.40", "[pH]"),
+    ] {
+        // Nothing printed: no cell, an empty cell, a placeholder dash, a method note alone.
+        for unit in [None, Some(""), Some("-"), Some("--"), Some("."), Some("(calc)")] {
+            assert_eq!(
+                row(name, value, unit, None).await,
+                (Some(canonical.to_string()), Some(d(value)), vec![]),
+                "{name} {unit:?}"
+            );
+        }
+        // Text we cannot read: held, with no canonical value.
+        for unit in ["xyz", "0.8-1.2", "units", "n/a", "calc"] {
+            let (ucum, value_canonical, failed) = row(name, value, Some(unit), None).await;
+            assert!(
+                ucum.is_none() && value_canonical.is_none() && failed.iter().any(|r| r == "unit_dimension_mismatch"),
+                "{name} {unit}: {ucum:?} {value_canonical:?} {failed:?}"
+            );
+        }
+    }
+    // A unit we can read is judged as before.
+    assert_eq!(row("INR", "1.1", Some("INR"), None).await.2, Vec::<String>::new());
+    assert_eq!(
+        row("Cholesterol/HDL ratio", "3.5", Some("ratio"), None).await.2,
+        Vec::<String>::new()
+    );
+    assert_eq!(row("Urine pH", "6.0", Some("pH"), None).await.2, Vec::<String>::new());
+    assert!(
+        row("INR", "1.1", Some("mg/dL"), None)
+            .await
+            .2
+            .iter()
+            .any(|r| r == "unit_dimension_mismatch")
+    );
+    // A received unit code is the unit: display text beside it does not hold the row.
+    assert_eq!(
+        row("Cholesterol/HDL ratio", "3.5", Some("xyz"), Some("{ratio}")).await,
+        (Some("{ratio}".to_string()), Some(d("3.5")), vec![])
+    );
+    for (printed, unread) in [
+        ("xyz", true),
+        ("0.8-1.2", true),
+        ("103/uL", true),
+        ("", false),
+        (" ", false),
+        ("-", false),
+        ("(calc)", false),
+        ("ratio", false),
+        ("mg/dL", false),
+        ("mg/dL (calc)", false),
+    ] {
+        assert_eq!(units::is_unread(printed), unread, "{printed:?}");
+    }
+}
+
+/// An INR of 1.1 with this unit cell and received code -> (unit_ucum, value_canonical, failed checks).
+async fn inr_row(unit: Option<&str>, code: Option<&str>) -> (Option<String>, Option<Decimal>, Vec<String>) {
+    let x = n::DeriveIn {
+        printed_name: "INR",
+        printed_unit: unit,
+        unit_ucum: code,
+        value: Some(d("1.1")),
+        comparator: None,
+        text_code: None,
+        printed_value: Some("1.1"),
+        range: None,
+        printed_flag: None,
+        lang: "en",
+        specimen: None,
+        method: None,
+        provider: None,
+        loinc: None,
+        household_id: None,
+        profile_id: None,
+    };
+    let (derived, _, checks) = n::derive(None, &x).await.unwrap_or_else(|e| panic!("{e}"));
+    let failed = checks
+        .iter()
+        .filter(|c| !c.ok)
+        .filter_map(|c| c.reason.clone())
+        .collect();
+    (derived.unit_ucum, derived.value_canonical, failed)
+}
+
+/// Issue 383 through a received code: a code we can read is the unit, one nothing can read holds the
+/// row as unread printed text does.
+#[tokio::test]
+async fn test_a_received_code_nothing_can_read_waits_in_review() {
+    assert_eq!(
+        inr_row(None, Some("{INR}")).await,
+        (Some("{INR}".to_string()), Some(d("1.1")), vec![])
+    );
+    for code in ["0.8-1.2", "xyz!"] {
+        assert_eq!(units::read_code(code), None, "{code}");
+        let (ucum, value_canonical, failed) = inr_row(Some("xyz"), Some(code)).await;
+        assert!(
+            ucum.is_none() && value_canonical.is_none() && failed.iter().any(|r| r == "unit_dimension_mismatch"),
+            "{code}: {ucum:?} {value_canonical:?} {failed:?}"
+        );
+    }
+}
+
+/// An em dash or a longer run of dashes in the unit cell is a placeholder, as `-` and `--` are.
+#[tokio::test]
+async fn test_a_run_of_dashes_is_nothing_printed() {
+    for unit in [
+        "\u{2014}",
+        "---",
+        "\u{2013}\u{2013}",
+        "\u{2015}",
+        "\u{2012}",
+        "\u{2010}",
+        "\u{2011}",
+    ] {
+        assert!(!units::is_unread(unit), "{unit:?}");
+        assert_eq!(
+            inr_row(Some(unit), None).await,
+            (Some("{INR}".to_string()), Some(d("1.1")), vec![]),
+            "{unit:?}"
+        );
+    }
+}
+
+/// Name resolution scores the unit as the derivation judges it: unread text in the unit cell of a
+/// test with no unit of its own does not fit, while nothing printed and a unit we read do.
+#[tokio::test]
+async fn test_resolution_judges_an_unread_unit_as_the_derivation_does() {
+    for (unit, fits) in [
+        (None, true),
+        (Some("(calc)"), true),
+        (Some("INR"), true),
+        (Some("xyz"), false),
+        (Some("0.8-1.2"), false),
+    ] {
+        let r = res("INR", "en", unit, None).await;
+        assert_eq!(r.candidates.first().map(|c| c.unit_ok), Some(fits), "{unit:?} {r:?}");
+    }
+}
+
+/// A method note after a per-creatinine unit (`mg/g creat (calc)`) leaves the unit as `mg/g creat`
+/// reads: the suffix goes once the note is gone.
+#[test]
+fn test_a_note_after_a_creatinine_suffix_reads_the_unit() {
+    for printed in ["mg/g creat (calc)", "mg/g creat(calc)", "mg/g de creatinina (calc)"] {
+        assert_eq!(n::units::to_ucum(Some(printed)).as_deref(), Some("mg/g"), "{printed}");
+        assert!(!units::is_unread(printed), "{printed}");
     }
 }

@@ -464,8 +464,7 @@ async fn import_locked(
             printed_unit: Some(row.text("unit")).filter(|s| !s.is_empty()),
             printed_range: Some(row.text("ref_range")).filter(|s| !s.is_empty()),
             printed_flag: Some(row.text("flag")).filter(|s| !s.is_empty()),
-            effective_at,
-            effective_precision,
+            timing: ownhealth_core::observations::EffectiveTiming::new(effective_at, effective_precision),
             lang: locale,
             specimen: row.specimen.as_deref(),
             provider: provider.as_deref(),
@@ -1259,7 +1258,14 @@ pub(crate) async fn accept_amended(
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
     let p = &item.payload;
-    let obs = ObservationIn::from_json(merge(&p["observation"], edits))?;
+    // a reviewer changes only the columns `ObservationEdit` lists, then the row is judged again on
+    // the date and value it is stored with, as every correction and rederive judge it
+    let edit = ownhealth_core::observations::ObservationEdit::from_json(edits)?;
+    let obs = ObservationIn::from_json(p["observation"].clone())?;
+    let precision = payload_precision(p)?;
+    let (obs, _, reread) = edit.apply(obs, precision)?;
+    let timing = ownhealth_core::observations::EffectiveTiming::new(obs.effective_at, precision);
+    let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, None, &reread).await?;
     let src_v = merge(
         &p["src"],
         Some(&json!({"actor_kind": "user", "actor_id": user_id.to_string()})),
@@ -1285,8 +1291,7 @@ pub(crate) async fn accept_amended(
         &CommitOptions {
             status,
             reviewed_by: Some(user_id),
-            effective_precision: payload_precision(p)?,
-            ..CommitOptions::new("person")
+            ..CommitOptions::new("person").with_timing(&timing)
         },
     )
     .await?;
@@ -2076,6 +2081,7 @@ mod same_value_tests {
             ref_low: None,
             ref_high: None,
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "test".into(),

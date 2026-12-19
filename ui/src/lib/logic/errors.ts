@@ -47,6 +47,9 @@ const PATTERNS: [RegExp, string][] = [
 	[/^the value is not read as a number/i, 'err_obs_value'],
 	[/^reference low is not lower/i, 'err_ref_order'],
 	[/^reference range could not be understood/i, 'err_ref_text'],
+	[/^loinc and alias_group cannot be changed here:/i, 'err_review_analyte_derived'],
+	[/^loinc cannot be changed here:/i, 'err_review_loinc_derived'],
+	[/^alias_group cannot be changed here:/i, 'err_review_alias_group_derived'],
 	[/^the date is in the future/i, 'err_future_date'],
 	// a relative's condition that starts later in life than the relative has lived (core family.rs)
 	[/^conditions: onset_age \d+ is above the relative's age/i, 'err_onset_after_age'],

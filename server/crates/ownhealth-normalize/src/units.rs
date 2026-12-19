@@ -206,7 +206,13 @@ re!(
 re!(LOST_EXPONENT, r"^(?:x|\*)?10[1-9]\d?/");
 re!(SUPERSCRIPT_POWER, r"10\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+)");
 re!(PER_AREA, r"/1[.,]73(?:m2|m\^2|sqm|msq)?$");
-re!(CREAT_SUFFIX, r"(?i)\s*(?:de\s+)?(?:creat\w*|crea)\.?\s*$");
+re!(CREAT_SUFFIX, r"(?i)\s*(?:de\s*)?(?:creat\w*|crea)\.?\s*$");
+// A note after the unit that says how the value was obtained, on the folded unit (no whitespace):
+// `mg/dL(calc)`. Only the parenthesised form: parentheses inside a unit (`g/(24.h)`) never end this way.
+re!(
+    METHOD_NOTE,
+    r"(?i)\((?:calc\.?|calculated|calculad[oa]|berechnet|calcul[eé])\)$"
+);
 re!(
     TOKEN,
     r"\{[^}]*\}|mm\[Hg\]|[kdcmunpf]?\[[^\]]*\]|\d+\*[-+]?\d+|[A-Za-z%']+|[-+]?\d+|[./()]"
@@ -429,6 +435,11 @@ fn atom(tok: &str, code: &str, coded: bool) -> Result<(BigRational, Dims), UnitE
     Err(UnitError(format!("unknown unit {} in {}", py_repr(tok), py_repr(code))))
 }
 
+/// True when `code` parses as strict UCUM (never via display synonyms).
+pub fn is_strict_ucum(code: &str) -> bool {
+    parse_ucum(code).is_ok()
+}
+
 /// Parse a UCUM code from our subset. Annotations count as 1.
 pub fn parse_ucum(code: &str) -> Result<Unit, UnitError> {
     parse(code, true)
@@ -502,17 +513,208 @@ pub fn fold_unit(printed: &str) -> String {
     WHITESPACE.replace_all(&s, "").into_owned()
 }
 
-/// Two UCUM spellings can represent the same scale (for example, mg/dL and cg/L).
-pub(crate) fn same_scale(a: &str, b: &str) -> bool {
+/// True when a unit cell prints no unit: blank, or a placeholder such as `-`, `--` or `.`. A row
+/// with such a cell has no unit, which is not the same as a unit we cannot read.
+pub fn is_absent_unit(printed: Option<&str>) -> bool {
+    printed.is_none_or(|p| {
+        let s = fold_unit(p);
+        s.is_empty() || matches!(s.as_str(), "-" | "--" | ".")
+    })
+}
+
+/// Parse a unit string via [`read_code`] (strict UCUM first, preserving exact UCUM spellings like
+/// `m/uL` and normalizing lowercase `l` to `L`, falling back to display synonyms only when the
+/// parser rejects it).
+fn parsed_unit(s: &str) -> Option<Unit> {
+    read_code(s).and_then(|u| parse_ucum(&u).ok())
+}
+
+/// The scale rule for reference ranges: true when a value in `value_unit` reads on the scale of a
+/// range read in `range_unit`. That holds when neither prints a unit, when both print the same unit,
+/// or when one converts to the other by a factor of exactly 1 (`/uL` and `/mm3`). A unit on one side
+/// only, or a unit we cannot read, is another scale. A range never judges a value on another scale.
+pub fn same_scale(range_unit: Option<&str>, value_unit: Option<&str>) -> bool {
+    match (range_unit, value_unit) {
+        _ if is_absent_unit(range_unit) && is_absent_unit(value_unit) => true,
+        _ if is_absent_unit(range_unit) || is_absent_unit(value_unit) => false,
+        (Some(r), Some(v)) if fold_unit(r) == fold_unit(v) => true,
+        (Some(r), Some(v)) => match (parsed_unit(r), parsed_unit(v)) {
+            (Some(x), Some(y)) => x.dims == y.dims && x.factor == y.factor,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Two UCUM codes on the same scale (for example, mg/dL and cg/L): equal, or the same dimensions and
+/// factor. Both sides are already UCUM; [`same_scale`] is the rule for printed or absent units.
+pub(crate) fn same_ucum_scale(a: &str, b: &str) -> bool {
     a == b || matches!((parse_ucum(a), parse_ucum(b)), (Ok(x), Ok(y)) if x.dims == y.dims && x.factor == y.factor)
+}
+
+/// Where a unit string came from, which decides whether UCUM syntax or display synonyms win
+/// (for example, `m/uL` is valid UCUM metre/microlitre as a FHIR code, but `10*6/uL` as a printed
+/// report unit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitOrigin {
+    /// Printed or typed display text from a report or form: display synonyms first (`to_ucum`),
+    /// falling back to the trimmed text when unreadable.
+    Display,
+    /// Printed or typed display text from a report or form: display synonyms first (`to_ucum`),
+    /// returning `None` when the result is not valid UCUM.
+    DisplayUcum,
+    /// A received FHIR UCUM code, reviewer-entered `unit_ucum`, or stored received basis unit:
+    /// valid UCUM syntax first (`parse_ucum`), falling back to `to_ucum` only if it yields valid
+    /// UCUM.
+    UcumCode,
+}
+
+/// Turn a unit string into its canonical unit for `origin`, or `None` when blank/placeholder (or
+/// unreadable as UCUM for [`UnitOrigin::UcumCode`] / [`UnitOrigin::DisplayUcum`]).
+pub fn read_unit(raw: Option<&str>, origin: UnitOrigin) -> Option<String> {
+    let s = raw?.trim();
+    if is_absent_unit(Some(s)) {
+        return None;
+    }
+    match origin {
+        UnitOrigin::UcumCode => read_code(s).filter(|c| parse_ucum(c).is_ok()),
+        UnitOrigin::DisplayUcum => to_ucum(Some(s)).filter(|c| parse_ucum(c).is_ok()),
+        UnitOrigin::Display => Some(to_ucum(Some(s)).unwrap_or_else(|| s.to_string())),
+    }
+}
+
+/// A unit string paired with its provenance: authoritative UCUM code vs printed/typed display text.
+/// Passed end-to-end through derivation (`DeriveIn`) and range-basis construction (`read_basis`)
+/// so an authoritative UCUM code (such as `m/uL`) is never re-parsed through display synonyms
+/// (`10*6/uL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitInput<'a> {
+    /// Authoritative UCUM code (received FHIR code, reviewer `unit_ucum`, stored `unit_ucum`).
+    Ucum(&'a str),
+    /// Printed or typed display text from a report or form.
+    Display(&'a str),
+}
+
+impl<'a> UnitInput<'a> {
+    /// Build a [`UnitInput`] from an optional explicit UCUM code and an optional display unit.
+    /// When an explicit code is present (non-blank/non-placeholder), it is NEVER replaced by the
+    /// display unit — even if unreadable (`103/uL`, `Mil/mcL`) — so `DeriveIn.unit_ucum` reads it
+    /// strictly via [`read_code`]. Only when no explicit code is present is `display` used.
+    pub fn from_pair(ucum: Option<&'a str>, display: Option<&'a str>) -> Option<Self> {
+        if let Some(u) = ucum.map(str::trim).filter(|s| !is_absent_unit(Some(s))) {
+            return Some(Self::Ucum(u));
+        }
+        display
+            .map(str::trim)
+            .filter(|s| !is_absent_unit(Some(s)))
+            .map(Self::Display)
+    }
+
+    /// Classify an already-resolved unit string (such as a stored `RefBasis::unit` or `RangeInput`
+    /// scale unit): valid UCUM stays [`UnitInput::Ucum`] (never rewritten by display synonyms),
+    /// while an unreadable display unit stays [`UnitInput::Display`] (preserved rather than dropped).
+    pub fn from_stored(unit: Option<&'a str>) -> Option<Self> {
+        let s = unit.map(str::trim).filter(|s| !is_absent_unit(Some(s)))?;
+        if parse_ucum(s).is_ok() {
+            Some(Self::Ucum(s))
+        } else {
+            Some(Self::Display(s))
+        }
+    }
+
+    /// The underlying raw text (for diagnostic messages).
+    pub fn raw(self) -> &'a str {
+        match self {
+            Self::Ucum(s) | Self::Display(s) => s,
+        }
+    }
+
+    /// Resolve to the canonical scale unit (UCUM code, or trimmed display text when unreadable).
+    pub fn resolve(self) -> Option<String> {
+        match self {
+            Self::Ucum(s) => read_unit(Some(s), UnitOrigin::UcumCode),
+            Self::Display(s) => read_unit(Some(s), UnitOrigin::Display),
+        }
+    }
+
+    /// Resolve to a valid UCUM code only (`None` for unreadable display text). Never applies
+    /// display synonyms to [`UnitInput::Ucum`].
+    pub fn as_ucum(self) -> Option<String> {
+        match self {
+            Self::Ucum(s) => read_unit(Some(s), UnitOrigin::UcumCode),
+            Self::Display(s) => read_unit(Some(s), UnitOrigin::DisplayUcum),
+        }
+    }
+}
+
+/// The unit of a value, or of one reference bound, as every scale decision reads it: the UCUM code
+/// its source gave when we can read it ([`UnitOrigin::UcumCode`]), else its display unit read as
+/// printed ([`UnitOrigin::Display`]), so two units we cannot read stay two units. None when neither
+/// names a unit. Each endpoint of a range has a unit of its own.
+///
+/// This is the one place a unit is chosen for a scale decision: writers, the review judge, rederive,
+/// the trend view and the rules engine pass their units through it and compare them with
+/// [`same_scale`], and never read a display unit or a stored `unit_ucum` for a scale by themselves.
+pub fn unit_of(ucum: Option<&str>, display: Option<&str>) -> Option<String> {
+    read_unit(ucum, UnitOrigin::UcumCode).or_else(|| read_unit(display, UnitOrigin::Display))
+}
+
+/// The method a note in the unit column names: `mg/dL (calc)` and `(calc)` say the value was
+/// calculated. The only note we read today is that one.
+pub fn method_note(printed: &str) -> Option<&'static str> {
+    METHOD_NOTE.is_match(&fold_unit(printed)).then_some("calculated")
+}
+
+/// A stored row's method as its source's, for a replay or a correction to pass back: None when the
+/// note in the unit the row was read from (`mg/dL (calc)`) names that method. The note gave it, not
+/// the source, so the note is read again, last, from the unit being derived, and a note taken out
+/// takes its method with it. A `received` row (see [`crate::received`]) keeps its method: its code
+/// came from the source and named the method there.
+pub fn source_method<'a>(stored: Option<&'a str>, printed_unit: Option<&str>, received: bool) -> Option<&'a str> {
+    stored.filter(|m| received || printed_unit.and_then(method_note) != Some(*m))
+}
+
+/// The text of a unit cell that could name a unit, folded, or None when nothing is printed there:
+/// an empty cell, a placeholder dash, or a method note alone.
+fn unit_text(printed: &str) -> Option<String> {
+    // Some US labs print `mg/dL (calc)` on a calculated value. The note is not part of the unit, and
+    // a note alone (`(calc)` on a ratio) is no unit at all. `method_note` reads what it says.
+    let s = METHOD_NOTE.replace(&fold_unit(printed), "").into_owned();
+    // a per-creatinine suffix before the note (`mg/g creat (calc)`) goes once the note is gone
+    let s = if s.contains('/') {
+        CREAT_SUFFIX.replace(&s, "").into_owned()
+    } else {
+        s
+    };
+    // any run of dashes is a placeholder: `-`, `--`, an em dash, a figure dash, a horizontal bar
+    let dash = |c: char| c == '-' || ('\u{2010}'..='\u{2015}').contains(&c);
+    (!s.is_empty() && s != "." && !s.chars().all(dash)).then_some(s)
+}
+
+/// True when a unit cell holds text we cannot read as a unit. `to_ucum` answers None for that and
+/// for an empty cell alike; a test with no unit of its own must tell the two apart (issue 383).
+pub fn is_unread(printed: &str) -> bool {
+    unit_text(printed).is_some() && read_unit(Some(printed), UnitOrigin::DisplayUcum).is_none()
+}
+
+/// A unit cell as every reader of a measurement takes it: the UCUM code, and whether the cell holds
+/// something we cannot read. A received code is the unit and display text beside it holds nothing; a
+/// received code nothing can read is unread, as printed text is.
+pub fn read_unit_cell(code: Option<&str>, printed: Option<&str>) -> (Option<String>, bool) {
+    match (code.filter(|c| !c.is_empty()), printed.filter(|p| !p.is_empty())) {
+        (Some(code), _) => {
+            let ucum = read_code(code);
+            let unread = ucum.is_none();
+            (ucum, unread)
+        }
+        (None, Some(printed)) => (read_unit(Some(printed), UnitOrigin::DisplayUcum), is_unread(printed)),
+        (None, None) => (None, false),
+    }
 }
 
 /// The UCUM code for a unit as printed, or None when we cannot read it.
 pub fn to_ucum(printed: Option<&str>) -> Option<String> {
-    let s = fold_unit(printed?);
-    if s.is_empty() || matches!(s.as_str(), "-" | "--" | ".") {
-        return None;
-    }
+    let s = unit_text(printed?)?;
     if let Some(c) = cased(&s) {
         return Some(c.into());
     }
@@ -739,5 +941,77 @@ mod tests {
         assert_eq!(parse_ucum(&ok).map(|u| u.dims), Ok(D_MASS));
         let deep = format!("{}mg{}", "(".repeat(100_000), ")".repeat(100_000));
         assert!(parse_ucum(&deep).is_err());
+    }
+
+    #[test]
+    fn a_range_judges_only_a_value_on_its_own_scale() {
+        assert!(same_scale(None, Some("-")));
+        assert!(same_scale(Some("/uL"), Some("/µL")));
+        assert!(same_scale(Some("/uL"), Some("/mm3")));
+        assert!(same_scale(Some("mg/dL"), Some("mg/dl")));
+        assert!(!same_scale(Some("/uL"), None));
+        assert!(!same_scale(None, Some("/uL")));
+        assert!(!same_scale(Some("/uL"), Some("10^3/uL")));
+        assert!(!same_scale(Some("mg/dL"), Some("mmol/L")));
+        assert!(!same_scale(Some("mg/dL"), Some("g/L")));
+    }
+
+    #[test]
+    fn a_unit_is_its_ucum_code_first_then_its_display() {
+        // a code we read wins over any display, readable or not
+        assert_eq!(
+            unit_of(Some("mg/dL"), Some("milligrams per deciliter")).as_deref(),
+            Some("mg/dL")
+        );
+        assert_eq!(unit_of(Some("g/L"), Some("mg/dL")).as_deref(), Some("g/L"));
+        // no code, or one we cannot read: the display read as UCUM, else as printed
+        assert_eq!(unit_of(None, Some("mg/dl")), unit_of(Some("mg/dL"), None));
+        assert_eq!(unit_of(Some("not a unit"), Some("mmol/L")).as_deref(), Some("mmol/L"));
+        assert_eq!(
+            unit_of(None, Some(" milligrams per deciliter ")).as_deref(),
+            Some("milligrams per deciliter")
+        );
+        // a blank or a placeholder names no unit
+        assert_eq!(unit_of(Some(" "), Some("-")), None);
+        assert_eq!(unit_of(None, None), None);
+        // the scale rule reads the identities
+        assert!(same_scale(
+            unit_of(Some("mg/dL"), Some("milligrams per deciliter")).as_deref(),
+            unit_of(None, Some("mg/dL")).as_deref()
+        ));
+        assert!(!same_scale(
+            unit_of(Some("mmol/L"), Some("mg/dL")).as_deref(),
+            unit_of(None, Some("mg/dL")).as_deref()
+        ));
+    }
+
+    #[test]
+    fn a_stored_unit_identity_reads_back_as_itself() {
+        // a basis stores the identity; reading it again as a display gives the same identity
+        for unit in [
+            "10*3/uL",
+            "/uL",
+            "mg/dL",
+            "mmol/L",
+            "ng/mL",
+            "%",
+            "{INR}",
+            "milligrams per deciliter",
+        ] {
+            let once = unit_of(None, Some(unit));
+            assert_eq!(unit_of(None, once.as_deref()), once, "{unit}");
+            assert_eq!(
+                unit_of(once.as_deref(), None),
+                once.filter(|u| parse_ucum(u).is_ok()),
+                "{unit}"
+            );
+        }
+    }
+
+    #[test]
+    fn unit_of_and_same_scale_preserve_valid_ucum_m_per_ul() {
+        assert_eq!(unit_of(Some("m/uL"), None).as_deref(), Some("m/uL"));
+        assert!(!same_scale(Some("10*6/uL"), Some("m/uL")));
+        assert_eq!(unit_of(None, Some("m/ul")).as_deref(), Some("10*6/uL"));
     }
 }

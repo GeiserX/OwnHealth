@@ -7552,3 +7552,621 @@ async fn cr_review_accept_moving_wearables_doc_supporting_cycle_period_requires_
     assert_eq!(item_status, "open");
     Ok(())
 }
+
+#[tokio::test]
+async fn cycle_374_superseded_day_hides_superseded_state_when_successor_is_hidden() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    // 1. Create an ordinary visible entry and period.
+    let (s, e_row) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-07-08", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{e_row}");
+    let entry_id: Uuid = e_row["id"].as_str().context("entry id")?.parse()?;
+
+    let (s, i_row) = post(
+        &a,
+        "/profiles/alex/cycle/intervals",
+        json!({"start_on": "2026-07-08", "end_on": "2026-07-11"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{i_row}");
+    let interval_id: Uuid = i_row["id"].as_str().context("interval id")?.parse()?;
+
+    // 2. Supersede both with CGM-backed replacements (hidden from callers without read:wearables).
+    let cgm_bytes = b"cgm-hidden-successor-state-374";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), cgm_bytes)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let cgm_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-succ-374.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(alex),
+                &sha,
+                "text/csv",
+                cgm_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    let cgm_src = ownhealth_core::provenance::ensure_src(
+        &mut tx,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(cgm_doc.id),
+            ..ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")))
+        }),
+        Some(alex),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let alex_perm = effective_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    ownhealth_core::private_records::correct_cycle_entry(
+        &mut tx,
+        &alex_perm,
+        entry_id,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 7, 8).context("date")?,
+            flow: Some("heavy".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        None,
+        &ownhealth_core::provenance::SrcRef::Id(cgm_src.clone()),
+        "person",
+        "CGM hidden correction",
+    )
+    .await?;
+    ownhealth_core::cycle_history::correct_interval(
+        &mut tx,
+        &alex_perm,
+        interval_id,
+        &ownhealth_core::cycle_history::CycleIntervalIn {
+            profile_id: alex,
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 7, 8).context("date")?,
+            end_on: Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 12).context("date")?),
+            start_precision: None,
+            end_precision: None,
+            classification: None,
+            sensitivity: vec![],
+        },
+        None,
+        &ownhealth_core::provenance::SrcRef::Id(cgm_src),
+        "person",
+        "CGM hidden period correction",
+    )
+    .await?;
+    tx.commit().await?;
+
+    // 3. Sam has Cycle read access (`read:records` + `read:sensitive`), WITHOUT `read:wearables`.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let sam_cookie = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
+    let alex_cookie = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+    drop(c);
+
+    // REST: versions, interval detail, interval list, and history must show the visible
+    // predecessor as `current` with no `superseded_at` or `status_reason`.
+    let (s, sam_versions) =
+        get_review_json(&a, &sam_cookie, &format!("/profiles/alex/cycle/{entry_id}/versions")).await?;
+    assert_eq!(s, StatusCode::OK, "{sam_versions}");
+    let versions = sam_versions["versions"].as_array().context("versions array")?;
+    assert_eq!(versions.len(), 1, "{sam_versions}");
+    assert_eq!(
+        versions[0]["lifecycle"], "current",
+        "REST versions leaked superseded: {sam_versions}"
+    );
+    assert_eq!(versions[0]["status_reason"], Value::Null, "{sam_versions}");
+
+    let (s, sam_interval) = get_review_json(
+        &a,
+        &sam_cookie,
+        &format!("/profiles/alex/cycle/intervals/{interval_id}"),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{sam_interval}");
+    assert_eq!(
+        sam_interval["lifecycle"], "current",
+        "REST interval detail leaked superseded: {sam_interval}"
+    );
+    assert_eq!(sam_interval["status_reason"], Value::Null, "{sam_interval}");
+
+    let (s, sam_all_intervals) =
+        get_review_json(&a, &sam_cookie, "/profiles/alex/cycle/intervals?lifecycle=all").await?;
+    assert_eq!(s, StatusCode::OK, "{sam_all_intervals}");
+    let items = sam_all_intervals["items"].as_array().context("items")?;
+    assert_eq!(items.len(), 1, "{sam_all_intervals}");
+    assert_eq!(items[0]["lifecycle"], "current", "{sam_all_intervals}");
+
+    let (s, sam_hist_intervals) =
+        get_review_json(&a, &sam_cookie, "/profiles/alex/cycle/intervals?lifecycle=history").await?;
+    assert_eq!(s, StatusCode::OK, "{sam_hist_intervals}");
+    assert_eq!(
+        sam_hist_intervals["items"].as_array().map(Vec::len),
+        Some(0),
+        "REST history intervals must not show predecessor whose successor is hidden: {sam_hist_intervals}"
+    );
+
+    let (s, sam_rest_history) = get_review_json(
+        &a,
+        &sam_cookie,
+        "/profiles/alex/cycle/history?from=2026-07-08&to=2026-07-12&as_of=2026-07-12",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{sam_rest_history}");
+    let rest_entries = sam_rest_history["entries"].as_array().context("entries")?;
+    assert_eq!(
+        rest_entries.len(),
+        1,
+        "REST history must still show visible predecessor entry: {sam_rest_history}"
+    );
+    assert_eq!(rest_entries[0]["lifecycle"], "current", "{sam_rest_history}");
+    let rest_intervals = sam_rest_history["intervals"].as_array().context("intervals")?;
+    assert_eq!(
+        rest_intervals.len(),
+        1,
+        "REST history must still show visible predecessor interval: {sam_rest_history}"
+    );
+    assert_eq!(rest_intervals[0]["lifecycle"], "current", "{sam_rest_history}");
+
+    // MCP: list_cycle_entries (current/all/history) and get_cycle_history must also show the
+    // visible predecessor as `current` and never `superseded`.
+    let sam_tok = token(&a, "sam", &["alex"], &[], "full").await?;
+    let sam_cur = tool(
+        &a,
+        &sam_tok,
+        "list_cycle_entries",
+        json!({"profile": "alex", "from": "2026-07-08", "to": "2026-07-08"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&sam_cur), None, "{sam_cur}");
+    let cur_recs = sam_cur["structuredContent"]["data"]["records"]
+        .as_array()
+        .context("cur records")?;
+    assert_eq!(
+        cur_recs.len(),
+        1,
+        "MCP current entries must show visible predecessor: {sam_cur}"
+    );
+    assert_eq!(cur_recs[0]["lifecycle"], "current", "{sam_cur}");
+    assert_eq!(cur_recs[0]["fields"]["flow"], "light", "{sam_cur}");
+
+    let sam_all = tool(
+        &a,
+        &sam_tok,
+        "list_cycle_entries",
+        json!({"profile": "alex", "from": "2026-07-08", "to": "2026-07-08", "lifecycle": "all"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&sam_all), None, "{sam_all}");
+    let all_recs = sam_all["structuredContent"]["data"]["records"]
+        .as_array()
+        .context("all records")?;
+    assert_eq!(all_recs.len(), 1, "{sam_all}");
+    assert_eq!(
+        all_recs[0]["lifecycle"], "current",
+        "MCP lifecycle=all leaked superseded: {sam_all}"
+    );
+
+    let sam_hist = tool(
+        &a,
+        &sam_tok,
+        "list_cycle_entries",
+        json!({"profile": "alex", "from": "2026-07-08", "to": "2026-07-08", "lifecycle": "history"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&sam_hist), None, "{sam_hist}");
+    assert_eq!(
+        sam_hist["structuredContent"]["data"]["records"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "MCP lifecycle=history must not show predecessor whose successor is hidden: {sam_hist}"
+    );
+
+    let sam_mcp_hist = tool(
+        &a,
+        &sam_tok,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2026-07-08", "to": "2026-07-12"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&sam_mcp_hist), None, "{sam_mcp_hist}");
+    let periods = sam_mcp_hist["structuredContent"]["data"]["periods"]
+        .as_array()
+        .context("periods")?;
+    assert_eq!(
+        periods.len(),
+        1,
+        "MCP get_cycle_history must show visible predecessor period: {sam_mcp_hist}"
+    );
+    assert_eq!(periods[0]["lifecycle"], "current", "{sam_mcp_hist}");
+    assert_eq!(
+        sam_mcp_hist["structuredContent"]["data"]["coverage"]["logged"], 1,
+        "{sam_mcp_hist}"
+    );
+
+    // Positive control: Alex (with read:wearables) still sees the real superseded state and successor.
+    let (s, alex_versions) =
+        get_review_json(&a, &alex_cookie, &format!("/profiles/alex/cycle/{entry_id}/versions")).await?;
+    assert_eq!(s, StatusCode::OK, "{alex_versions}");
+    let alex_v = alex_versions["versions"].as_array().context("alex versions")?;
+    assert_eq!(alex_v.len(), 1, "{alex_versions}");
+    assert_eq!(
+        alex_v[0]["lifecycle"], "superseded",
+        "owner must still see predecessor as superseded: {alex_versions}"
+    );
+    assert_eq!(
+        alex_v[0]["status_reason"], "CGM hidden correction",
+        "owner must still see predecessor correction reason: {alex_versions}"
+    );
+
+    let alex_tok = token(&a, "alex", &["alex"], &[], "full").await?;
+    let alex_all = tool(
+        &a,
+        &alex_tok,
+        "list_cycle_entries",
+        json!({"profile": "alex", "from": "2026-07-08", "to": "2026-07-08", "lifecycle": "all"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&alex_all), None, "{alex_all}");
+    let alex_recs = alex_all["structuredContent"]["data"]["records"]
+        .as_array()
+        .context("alex records")?;
+    assert_eq!(alex_recs.len(), 2, "{alex_all}");
+    assert!(alex_recs.iter().any(|r| r["lifecycle"] == "superseded"), "{alex_all}");
+    assert!(alex_recs.iter().any(|r| r["lifecycle"] == "current"), "{alex_all}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cycle_374_daily_list_transitive_successor_and_moved_date_collision() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let alex_user = a.family.user("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    let alex_cookie = create_session(&mut c, alex_user, None, None, "passkey").await?;
+    drop(c);
+
+    // Build a CGM-restricted source (requires read:wearables) and a manual source.
+    let cgm_bytes = b"date,glucose\n2026-07-08,104\n";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), cgm_bytes)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let cgm_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-374-edge.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(alex),
+                &sha,
+                "text/csv",
+                cgm_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    let cgm_src = ownhealth_core::provenance::ensure_src(
+        &mut tx,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(cgm_doc.id),
+            ..ownhealth_core::provenance::SrcIn::manual(Some(alex_user))
+        }),
+        Some(alex),
+    )
+    .await?;
+    let make_src = |label: &str, kind: &str| {
+        ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+            kind: kind.into(),
+            profile_id: Some(alex),
+            import_ref: (kind == "fhir_import").then(|| label.into()),
+            label: Some(label.into()),
+            ..ownhealth_core::provenance::SrcIn::manual(Some(alex_user))
+        })
+    };
+    let alex_perm = effective_permission(&mut tx, &Principal::session(alex_user, a.family.household_id), alex).await?;
+
+    // Case 1 (list_cycle): 2026-07-08 visible predecessor -> hidden CGM successor.
+    let d1 = chrono::NaiveDate::from_ymd_opt(2026, 7, 8).context("d1")?;
+    let e1 = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &alex_perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: d1,
+            flow: Some("medium".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &make_src("e1", "manual"),
+        "person",
+    )
+    .await?;
+    ownhealth_core::private_records::correct_cycle_entry(
+        &mut tx,
+        &alex_perm,
+        e1.id,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: d1,
+            flow: Some("heavy".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        None,
+        &ownhealth_core::provenance::SrcRef::Id(cgm_src.clone()),
+        "person",
+        "hidden cgm",
+    )
+    .await?;
+
+    // Case 2 (transitive successor): 2026-07-15 visible t1 -> hidden CGM t2 -> visible import t3.
+    let d2 = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).context("d2")?;
+    let t1 = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &alex_perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: d2,
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &make_src("t1", "manual"),
+        "person",
+    )
+    .await?;
+    let t2 = ownhealth_core::private_records::correct_cycle_entry(
+        &mut tx,
+        &alex_perm,
+        t1.id,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: d2,
+            flow: Some("medium".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        None,
+        &ownhealth_core::provenance::SrcRef::Id(cgm_src.clone()),
+        "person",
+        "hidden mid",
+    )
+    .await?;
+    let t3 = ownhealth_core::private_records::correct_cycle_entry(
+        &mut tx,
+        &alex_perm,
+        t2.id,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: d2,
+            flow: Some("heavy".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        None,
+        &make_src("t3-import", "fhir_import"),
+        "person",
+        "visible final",
+    )
+    .await?;
+
+    // Case 3 (moved correction + new visible current on old day):
+    // 2026-07-20 visible m1 -> moved to hidden CGM m2 on 2026-07-21, plus new visible manual m3 on 2026-07-20.
+    let d3 = chrono::NaiveDate::from_ymd_opt(2026, 7, 20).context("d3")?;
+    let d3_moved = chrono::NaiveDate::from_ymd_opt(2026, 7, 21).context("d3_moved")?;
+    let m1 = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &alex_perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: d3,
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &make_src("m1", "manual"),
+        "person",
+    )
+    .await?;
+    ownhealth_core::private_records::correct_cycle_entry(
+        &mut tx,
+        &alex_perm,
+        m1.id,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: d3_moved,
+            flow: Some("heavy".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        None,
+        &ownhealth_core::provenance::SrcRef::Id(cgm_src),
+        "person",
+        "moved hidden",
+    )
+    .await?;
+    let m3 = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &alex_perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: d3,
+            flow: Some("medium".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &make_src("m3", "manual"),
+        "person",
+    )
+    .await?;
+    tx.commit().await?;
+
+    // Sam has Cycle read access without read:wearables.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let sam_cookie = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
+    drop(c);
+    let sam_tok = token(&a, "sam", &["alex"], &[], "full").await?;
+
+    // Verify Case 1: REST daily list (default current + history + derived cycles).
+    let (s, daily_cur) = get_review_json(&a, &sam_cookie, "/profiles/alex/cycle?from=2026-07-08&to=2026-07-08").await?;
+    assert_eq!(s, StatusCode::OK, "{daily_cur}");
+    let cur_items = daily_cur["items"].as_array().context("daily cur items")?;
+    assert_eq!(
+        cur_items.len(),
+        1,
+        "daily list must include masked current: {daily_cur}"
+    );
+    assert_eq!(cur_items[0]["id"], e1.id.to_string(), "{daily_cur}");
+    assert_eq!(cur_items[0]["lifecycle"], "current", "{daily_cur}");
+    let derived = daily_cur["cycles"].as_array().context("derived cycles")?;
+    assert!(
+        derived.iter().any(|c| c["start_date"] == "2026-07-08"),
+        "derived cycles must include masked current day: {daily_cur}"
+    );
+    let (s, daily_hist) = get_review_json(
+        &a,
+        &sam_cookie,
+        "/profiles/alex/cycle?from=2026-07-08&to=2026-07-08&lifecycle=history",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{daily_hist}");
+    assert_eq!(
+        daily_hist["items"].as_array().map(Vec::len),
+        Some(0),
+        "daily history must not return masked-current entry: {daily_hist}"
+    );
+
+    // Verify Case 2: transitive visible successor keeps t1 superseded in REST and MCP.
+    let (s, trans_rest) = get_review_json(
+        &a,
+        &sam_cookie,
+        "/profiles/alex/cycle?from=2026-07-15&to=2026-07-15&lifecycle=all",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{trans_rest}");
+    let trans_items = trans_rest["items"].as_array().context("trans rest items")?;
+    assert_eq!(trans_items.len(), 2, "{trans_rest}");
+    let t1_rest = trans_items
+        .iter()
+        .find(|v| v["id"] == t1.id.to_string())
+        .context("t1 rest")?;
+    let t3_rest = trans_items
+        .iter()
+        .find(|v| v["id"] == t3.id.to_string())
+        .context("t3 rest")?;
+    assert_eq!(
+        t1_rest["lifecycle"], "superseded",
+        "t1 must stay superseded when transitive successor t3 is visible: {trans_rest}"
+    );
+    assert_eq!(t3_rest["lifecycle"], "current", "{trans_rest}");
+
+    let trans_mcp = tool(
+        &a,
+        &sam_tok,
+        "list_cycle_entries",
+        json!({"profile": "alex", "from": "2026-07-15", "to": "2026-07-15", "lifecycle": "all"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&trans_mcp), None, "{trans_mcp}");
+    let trans_recs = trans_mcp["structuredContent"]["data"]["records"]
+        .as_array()
+        .context("trans mcp records")?;
+    assert_eq!(trans_recs.len(), 2, "{trans_mcp}");
+    assert_eq!(
+        trans_recs.iter().filter(|r| r["lifecycle"] == "current").count(),
+        1,
+        "MCP must have exactly one current entry when transitive successor is visible: {trans_mcp}"
+    );
+    assert_eq!(
+        trans_recs.iter().filter(|r| r["lifecycle"] == "superseded").count(),
+        1,
+        "MCP must keep t1 superseded when transitive successor is visible: {trans_mcp}"
+    );
+
+    // Verify Case 3: moved correction + new visible current on old day yields only m3 as current (no duplicate day).
+    let (s, moved_rest) =
+        get_review_json(&a, &sam_cookie, "/profiles/alex/cycle?from=2026-07-20&to=2026-07-20").await?;
+    assert_eq!(s, StatusCode::OK, "{moved_rest}");
+    let moved_items = moved_rest["items"].as_array().context("moved rest items")?;
+    assert_eq!(
+        moved_items.len(),
+        1,
+        "old day must have only one current entry when a new visible current exists: {moved_rest}"
+    );
+    assert_eq!(moved_items[0]["id"], m3.id.to_string(), "{moved_rest}");
+
+    let moved_mcp = tool(
+        &a,
+        &sam_tok,
+        "list_cycle_entries",
+        json!({"profile": "alex", "from": "2026-07-20", "to": "2026-07-20"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&moved_mcp), None, "{moved_mcp}");
+    let moved_recs = moved_mcp["structuredContent"]["data"]["records"]
+        .as_array()
+        .context("moved mcp records")?;
+    assert_eq!(
+        moved_recs.len(),
+        1,
+        "MCP old day must have only one current entry: {moved_mcp}"
+    );
+    assert_eq!(moved_recs[0]["fields"]["flow"], "medium", "{moved_mcp}");
+    let _ = alex_cookie;
+    Ok(())
+}

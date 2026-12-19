@@ -25,7 +25,8 @@ use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
 use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, observation_tail, reviewed_version};
 use crate::observations::{
-    CommitOptions, EffectivePrecision, ObservationIn, commit_observation, supersede_observation_with_options,
+    CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation,
+    supersede_observation_with_options,
 };
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
@@ -311,6 +312,9 @@ pub struct RouteFact<'a> {
     pub candidate_row_id: Option<Uuid>,
     /// Merged into the review payload.
     pub extra_payload: Option<Map<String, Value>>,
+    /// How the source dated the fact; it is committed, now or on accept, with exactly this. None
+    /// stores the observation's instant with the unspecified precision (the UTC date).
+    pub timing: Option<EffectiveTiming>,
 }
 
 impl<'a> RouteFact<'a> {
@@ -335,7 +339,37 @@ impl<'a> RouteFact<'a> {
             provisional: false,
             candidate_row_id: None,
             extra_payload: None,
+            timing: None,
         }
+    }
+
+    /// The timing the fact is committed with: `timing` when the source gave one, else the
+    /// observation's instant at `effective_precision`.
+    fn timing(&self) -> EffectiveTiming {
+        self.timing
+            .unwrap_or_else(|| EffectiveTiming::new(self.observation.effective_at, self.effective_precision))
+    }
+}
+
+/// The review payload key that carries a date-only fact's calendar date to its accept, beside
+/// [`PRECISION_KEY`].
+const DATE_KEY: &str = "effective_date";
+
+/// The timing an accepted candidate is committed with: the one it was routed with, unless the
+/// reviewer edited the instant, which keeps the precision and dates the row by the new instant.
+fn payload_timing(
+    payload: &Value,
+    obs: &ObservationIn,
+    precision: EffectivePrecision,
+    instant_edited: bool,
+) -> EffectiveTiming {
+    let date = payload
+        .get(DATE_KEY)
+        .and_then(Value::as_str)
+        .and_then(|d| d.parse::<chrono::NaiveDate>().ok());
+    match (precision, date) {
+        (EffectivePrecision::Date, Some(date)) if !instant_edited => EffectiveTiming::date_only(obs.effective_at, date),
+        (precision, _) => EffectiveTiming::new(obs.effective_at, precision),
     }
 }
 
@@ -350,9 +384,9 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
             &SrcRef::New(f.src.clone()),
             CommitOptions {
                 status,
-                effective_precision: f.effective_precision,
                 ..CommitOptions::new("auto")
-            },
+            }
+            .with_timing(&f.timing()),
         )
         .await?;
         return Ok(RouteResult {
@@ -372,10 +406,18 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
     payload.insert("row_conf".into(), json!(f.row_conf));
     payload.insert("why_not".into(), json!(decision.why_not));
     payload.insert("provisional".into(), json!(f.provisional));
+    let timing = f.timing();
     if let Some(extra) = f.extra_payload {
         payload.extend(extra);
     }
-    put_precision(&mut payload, f.effective_precision);
+    put_precision(&mut payload, timing.precision());
+    // a date-only fact whose date is not the instant's own date carries it; otherwise the accept
+    // reads the date from the instant ([`payload_timing`])
+    if timing.precision() == EffectivePrecision::Date
+        && let Some(date) = timing.stored_date().filter(|d| *d != timing.at().date_naive())
+    {
+        payload.insert(DATE_KEY.into(), json!(date.to_string()));
+    }
     let household_id = household_of_profile(&mut *conn, f.observation.profile_id).await?;
     let item_id = create_item(
         conn,
@@ -605,49 +647,17 @@ async fn lock_item_with(
     Ok(locked)
 }
 
-/// Which parts of a FHIR Observation each column feeds (`fhir::observation` builds them).
-fn fhir_parts(column: &str) -> &'static [&'static str] {
-    const VALUE_X: &[&str] = &["valueQuantity", "valueCodeableConcept", "valueString"];
-    match column {
-        "value_num" | "value_cmp" | "value_code" | "value_text" | "printed_value" => VALUE_X,
-        "printed_unit" | "unit_ucum" => &["valueQuantity", "valueCodeableConcept", "valueString", "referenceRange"],
-        "ref_low" | "ref_high" | "printed_ref_range" => &["referenceRange"],
-        "loinc" | "printed_name" => &["code"],
-        "effective_at" => &["effectiveDateTime"],
-        "interpretation" => &["interpretation"],
-        "category" => &["category"],
-        _ => &[],
+/// Record on a received resource the parts an edited column feeds that the row's judgment does not
+/// decide (its value, code, category, effective time): the commit builds them from the edited row on
+/// the part of the resource the row's value came from (`fhir::stored_observation`), and the judged
+/// parts (`interpretation`, `referenceRange`, the quantity's unit and code) from the judged row,
+/// whatever was edited. The resource as sent is never changed: it is the row's `source_fhir`.
+fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> ObservationIn {
+    let mut parts = crate::fhir::Rebuilt::default();
+    for column in edited {
+        parts.of_column(column);
     }
-}
-
-/// Keep a received resource, but rebuild the parts an edited column feeds, so the export never
-/// disagrees with the stored columns.
-fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>, precision: EffectivePrecision) -> ObservationIn {
-    let Some(Value::Object(received)) = obs.fhir.clone() else {
-        return obs;
-    };
-    let parts: BTreeSet<&str> = edited.iter().flat_map(|c| fhir_parts(c).iter().copied()).collect();
-    if parts.is_empty() {
-        return obs;
-    }
-    let built = crate::fhir::observation(
-        &ObservationIn {
-            fhir: None,
-            ..obs.clone()
-        },
-        "",
-        precision,
-    );
-    let mut resource: Map<String, Value> = received
-        .into_iter()
-        .filter(|(k, _)| !parts.contains(k.as_str()))
-        .collect();
-    for part in &parts {
-        if let Some(v) = built.get(*part) {
-            resource.insert((*part).to_string(), v.clone());
-        }
-    }
-    obs.fhir = Some(Value::Object(resource));
+    obs.fhir = obs.fhir.map(|received| received.rebuilding(parts));
     obs
 }
 
@@ -657,7 +667,7 @@ fn accept_candidate_boxed<'c>(
     user_id: Uuid,
     edits: Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>> {
-    Box::pin(accept_candidate(conn, item, user_id, edits))
+    Box::pin(accept_candidate(conn, item, user_id, edits, false))
 }
 
 async fn accept_candidate(
@@ -665,6 +675,7 @@ async fn accept_candidate(
     item: &ReviewItem,
     user_id: Uuid,
     edits: Option<&Value>,
+    archive_reexpression: bool,
 ) -> Result<Vec<Uuid>> {
     let payload = &item.payload;
     let received = payload
@@ -672,75 +683,23 @@ async fn accept_candidate(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    // The resource is what arrived; a reviewer edits columns, never the resource itself.
-    let edits: Map<String, Value> = edits
-        .and_then(Value::as_object)
-        .map(|m| {
-            m.iter()
-                .filter(|(k, _)| k.as_str() != "fhir")
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut data = received.clone();
-    data.extend(edits.clone());
-    let mut obs = ObservationIn::from_json(Value::Object(data))?;
-    let mut edited: BTreeSet<String> = edits
-        .iter()
-        .filter(|(k, v)| received.get(k.as_str()) != Some(*v))
-        .map(|(k, _)| k.clone())
-        .collect();
-    // Numeric bounds come from the printed range: clearing the range clears them, and an edit
-    // cannot clear the range while it sets bounds.
-    if edited.contains("printed_ref_range") && obs.printed_ref_range.is_none() {
-        let bound = ["ref_low", "ref_high", "ref_applies"];
-        if bound.iter().any(|k| edits.get(*k).is_some_and(|v| !v.is_null())) {
-            return Err(Error::Review(
-                "a cleared printed range cannot keep reference bounds".into(),
-            ));
-        }
-        if obs.clear_reference_range() {
-            edited.insert("interpretation".into());
-        }
-        edited.extend(bound.map(String::from));
-    }
-    let mut precision = payload_precision(payload)?;
-    // Old FHIR review items predate timing precision. Recover it from the received measurement,
-    // never from `issued`. An explicit reviewer edit still owns the entered time and precision.
+    // a reviewer changes only the columns `ObservationEdit` lists; the resource is what arrived
+    let edit = crate::observations::ObservationEdit::from_json(edits)?;
+    let obs = ObservationIn::from_json(Value::Object(received.clone()))?;
+    let precision = payload_precision(payload)?;
+    let (mut obs, edited, reread) = edit.apply_with_archive(obs, precision, archive_reexpression)?;
+    let mut timing = payload_timing(payload, &obs, precision, edited.contains("effective_at"));
+    // Recover a legacy measurement time without replacing a reviewer edit or promoting issued.
     if payload["src"]["kind"] == "fhir_import"
         && precision == EffectivePrecision::Unspecified
         && !edited.contains("effective_at")
         && let Some(resource) = received.get("fhir").filter(|r| r["resourceType"] == "Observation")
+        && let Some(measured) = crate::fhir::time::observation_timing(resource)
+        && measured.precision() != EffectivePrecision::Unspecified
     {
-        let effective = [
-            resource.get("effectiveDateTime"),
-            resource.get("effectiveInstant"),
-            resource.get("effectivePeriod").and_then(|p| p.get("start")),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|v| !v.is_null() && v.as_str() != Some(""));
-        precision = EffectivePrecision::Unspecified;
-        if let Some(text) = effective.and_then(Value::as_str) {
-            if text.len() == 10 {
-                if let Ok(date) = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
-                    && chrono::Datelike::year(&date) >= 1
-                    && let Some(at) = date.and_hms_opt(0, 0, 0)
-                {
-                    obs.effective_at = at.and_utc().fixed_offset();
-                    precision = EffectivePrecision::Date;
-                }
-            } else if let Ok(at) = crate::pyjson::parse_datetime(text)
-                && chrono::Datelike::year(&at) >= 1
-            {
-                obs.effective_at = at;
-                if crate::observations::exact_offset_minutes(&at).is_ok() {
-                    precision = EffectivePrecision::Exact;
-                }
-            }
-        }
+        timing = measured;
+        obs.effective_at = timing.at();
     }
-    let obs = reconcile_fhir(obs, &edited, precision);
     let mut src_json = payload
         .get("src")
         .and_then(Value::as_object)
@@ -780,14 +739,23 @@ async fn accept_candidate(
         Version::New => None,
         Version::Changed(old) => Some(old),
     };
+    // judged again as it is stored, with any reviewer edits: the range, flag and basis every other
+    // writer and rederive give it, reading the unit of the part of the resource its value came from
+    let received =
+        (src.kind == "fhir_import").then(|| crate::fhir::ValuePart::of_import_ref(src.import_ref.as_deref()));
+    let obs = crate::observations::judged(&mut *conn, obs, timing, received, &reread).await?;
+    // the edited value and code parts of the resource are built from the edited columns; the
+    // commit builds the flag, range, unit and date from the judged row, so the export never carries
+    // one the row does not store; the parts nobody edited stay as received
+    let obs = reconcile_fhir(obs, &edited);
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
     let options = CommitOptions {
         status: if provisional { "provisional" } else { "current" },
         reviewed_by: Some(user_id),
-        effective_precision: precision,
         ..CommitOptions::new("person")
-    };
+    }
+    .with_timing(&timing);
     let mut committed = None;
     if let Some(old) = previous {
         // A changed upstream version replaces the value it corrects; if that one left the current
@@ -822,10 +790,39 @@ async fn accept_candidate(
     Ok(vec![committed.id])
 }
 
+#[derive(Default)]
+struct AcceptOpts {
+    archive_reexpression: bool,
+    can_touch_cycle: bool,
+}
+
 /// Accept an open item (with optional edits). Returns the ids of the rows it created. A kind whose
 /// accept moves files needs the blob store: [`accept_with`].
 pub async fn accept(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, edits: Option<&Value>) -> Result<Vec<Uuid>> {
-    accept_in(conn, None, item_id, user_id, edits, None, false).await
+    accept_in(conn, None, item_id, user_id, edits, None, AcceptOpts::default()).await
+}
+
+/// [`accept`] for the clinical archive PDF approval route, opting into archive re-expression rules
+/// (bound conversion on unit scale changes, analyte-change bound clearing, and keeping chosen identity).
+pub async fn accept_archive_pdf(
+    conn: &mut PgConnection,
+    item_id: Uuid,
+    user_id: Uuid,
+    edits: Option<&Value>,
+) -> Result<Vec<Uuid>> {
+    accept_in(
+        conn,
+        None,
+        item_id,
+        user_id,
+        edits,
+        None,
+        AcceptOpts {
+            archive_reexpression: true,
+            can_touch_cycle: false,
+        },
+    )
+    .await
 }
 
 /// [`accept`] with the blob store, which a `document_identity` accept needs to move the document's
@@ -840,7 +837,19 @@ pub async fn accept_with(
     prelocked: Option<&DocumentState>,
     can_touch_cycle: bool,
 ) -> Result<Vec<Uuid>> {
-    accept_in(conn, Some(blobs), item_id, user_id, edits, prelocked, can_touch_cycle).await
+    accept_in(
+        conn,
+        Some(blobs),
+        item_id,
+        user_id,
+        edits,
+        prelocked,
+        AcceptOpts {
+            archive_reexpression: false,
+            can_touch_cycle,
+        },
+    )
+    .await
 }
 
 /// Returns the profile id to lock `FOR NO KEY UPDATE` before locking `review_item` for family
@@ -953,8 +962,12 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
     prelocked: Option<&DocumentState>,
-    can_touch_cycle: bool,
+    opts: AcceptOpts,
 ) -> Result<Vec<Uuid>> {
+    let AcceptOpts {
+        archive_reexpression,
+        can_touch_cycle,
+    } = opts;
     let mut decision = conn.begin().await?;
     let conn = &mut *decision;
     // the household history head comes before the decision's profile, document and item locks, in the
@@ -964,6 +977,11 @@ async fn accept_in(
     }
     let LockedDecision { item, change } =
         lock_item_with(&mut *conn, item_id, "open", Decision::Accept(edits), prelocked).await?;
+    if archive_reexpression && !archive_pdf(&item) {
+        return Err(Error::Review(
+            "archive approval only applies to clinical archive PDF review items".into(),
+        ));
+    }
     let moving = MOVING_HANDLERS.read().ok().and_then(|m| m.get(&item.kind).copied());
     let handler = accept_handler(&item.kind);
     if moving.is_none() && handler.is_none() {
@@ -1006,7 +1024,13 @@ async fn accept_in(
                 item.kind
             )));
         }
-        (None, Some(h), _) => h(&mut *conn, &item, user_id, edits).await?,
+        (None, Some(h), _) => {
+            if archive_reexpression {
+                accept_candidate(&mut *conn, &item, user_id, edits, true).await?
+            } else {
+                h(&mut *conn, &item, user_id, edits).await?
+            }
+        }
         (None, None, _) => Vec::new(), // refused above
     };
     // a handler that closed the item itself (a family item whose file moved) keeps that decision

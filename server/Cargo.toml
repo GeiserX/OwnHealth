@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "../contract-tests"]
 
 [workspace.package]
-version = "1.0.5"
+version = "1.0.6"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-or-later"
@@ -51,7 +51,7 @@ serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision
 serde_yaml = "0.9"
 # the LibreView and Dexcom Clarity CSV exports (slice 28)
 csv = "1.4"
-uuid = { version = "1.29", features = ["v4", "serde"] }
+uuid = { version = "1.29", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 chrono-tz = "0.10.4"
 rust_decimal = { version = "1.43", features = ["serde-with-str", "maths"] }

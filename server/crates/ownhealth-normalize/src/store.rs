@@ -5,9 +5,13 @@ use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::access::Permission;
-use ownhealth_core::fhir::received_ucum;
+use ownhealth_core::fhir::{Received, ValuePart, sent_ucum};
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
-use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation_with_precision};
+pub use ownhealth_core::observations::{BoundsSource, RefBasis};
+use ownhealth_core::observations::{
+    CommitOptions, Edited, EffectiveTiming, Observation, ObservationIn, register_judge,
+    supersede_observation_with_options,
+};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -17,20 +21,14 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use crate::text::{is_literal_result, looks_like_range, py_repr};
+use crate::text::{AGE_KEYS, Age, is_literal_result, looks_like_range, py_repr};
+use crate::units::UnitInput;
 use crate::{
     DeriveIn, Derived, Normalized, ParsedValue, RefRange, RowIn, derivation_version, derive, derive_measurement,
-    parse_range, parse_value, pick_range, printed_language, tables,
+    parse_range, parse_value, pick_range_at, tables,
 };
 
 const LANE: &str = "lane A (ownhealth-normalize)";
-
-#[derive(Clone, Copy)]
-enum ComparisonContext<'a> {
-    Other,
-    FhirImport,
-    FhirReview(&'a Permission),
-}
 
 fn fail(name: &str, reason: &str, detail: String) -> Check {
     Check {
@@ -62,46 +60,93 @@ pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
     Some(on.year() - b.year() - i32::from((on.month(), on.day()) < (b.month(), b.day())))
 }
 
+/// A profile's sex at birth as reference bands read it: `female` or `male`, else unknown. The stored
+/// value `unknown` and a blank are both missing, never a third sex that matches unlabelled bands.
+pub fn known_sex(sex_at_birth: Option<&str>) -> Option<&'static str> {
+    match sex_at_birth.map(str::trim) {
+        Some("female") => Some("female"),
+        Some("male") => Some("male"),
+        _ => None,
+    }
+}
+
+/// Everything a reference band is picked by, derived once from the timing the row will be stored
+/// with: the calendar date readers will see, the known sex, and the age on that date. Fields are
+/// private and the only constructor takes the stored timing, so no writer can judge a result on
+/// one date or sex and store another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JudgingContext {
+    timing: EffectiveTiming,
+    sex: Option<&'static str>,
+    age: Option<Age>,
+}
+
+impl JudgingContext {
+    /// A delegated review must not reveal changes to private profile facts through range selection.
+    pub fn for_normalization(
+        timing: EffectiveTiming,
+        sex: Option<&str>,
+        birth: Option<NaiveDate>,
+        reviewer: Option<&Permission>,
+    ) -> Self {
+        if reviewer.is_some_and(|permission| !permission.can_manage()) {
+            Self::new(timing, None, None)
+        } else {
+            Self::new(timing, sex, birth)
+        }
+    }
+
+    pub fn new(timing: EffectiveTiming, sex_at_birth: Option<&str>, birth_date: Option<NaiveDate>) -> Self {
+        JudgingContext {
+            timing,
+            sex: known_sex(sex_at_birth),
+            // a birth date after the stored date is an unknown age, as a missing one is
+            age: birth_date.and_then(|b| Age::on(b, timing.calendar_date())),
+        }
+    }
+
+    /// The context for `timing` with the profile's facts read from the database.
+    pub async fn load(conn: &mut PgConnection, profile_id: Uuid, timing: EffectiveTiming) -> Result<Self> {
+        let prof = profile(conn, profile_id).await?;
+        Ok(Self::new(timing, prof.sex_at_birth.as_deref(), prof.birth_date))
+    }
+
+    /// The timing this context was derived from: commit with exactly this.
+    pub fn timing(&self) -> EffectiveTiming {
+        self.timing
+    }
+
+    /// The calendar date the row will be stored on, and judged on.
+    pub fn date(&self) -> NaiveDate {
+        self.timing.calendar_date()
+    }
+
+    pub fn sex(&self) -> Option<&'static str> {
+        self.sex
+    }
+
+    /// The age in completed years on the stored date.
+    pub fn age(&self) -> Option<i32> {
+        self.age.map(|a| a.in_years())
+    }
+
+    /// The age on the stored date at every precision a band's age bound can be given in (years,
+    /// months, days), so a band given in months is placed by the age in months.
+    pub fn age_at_precision(&self) -> Option<&Age> {
+        self.age.as_ref()
+    }
+}
+
 /// One printed lab row to an ObservationIn plus every validator result (dimension, plausibility,
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, false, None, ComparisonContext::Other).await
-}
-
-/// Normalize a row from a structured source that sent a UCUM code: the code is the unit, read by
-/// `units::read_code`, so a printed spelling never changes what a valid code means.
-/// FHIR callers use this entry point even when the resource has no UCUM code.
-pub async fn normalize_coded_row(
-    conn: &mut PgConnection,
-    row: &RowIn<'_>,
-    unit_ucum: Option<&str>,
-) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, false, unit_ucum, ComparisonContext::FhirImport).await
-}
-
-/// Normalize a held FHIR row, comparing only accepted observations the reviewer may read.
-pub async fn normalize_coded_row_for_review(
-    conn: &mut PgConnection,
-    row: &RowIn<'_>,
-    unit_ucum: Option<&str>,
-    permission: &Permission,
-) -> Result<Normalized> {
-    normalize_with_previous(
-        conn,
-        row,
-        None,
-        None,
-        false,
-        unit_ucum,
-        ComparisonContext::FhirReview(permission),
-    )
-    .await
+    normalize_with_previous(conn, row, None, None, None, false, false, None, None).await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, true, None, ComparisonContext::Other).await
+    normalize_with_previous(conn, row, None, None, None, true, false, None, None).await
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -117,7 +162,7 @@ pub async fn report_provider(conn: &mut PgConnection, document_id: Option<Uuid>)
     })
 }
 
-/// The language a stored row's printed range is read in: its document's, else English (rederive's rule).
+/// The language a report's printed range is read in: its document's, else English.
 pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) -> Result<&'static str> {
     let doc_lang: Option<String> = match document_id {
         Some(id) => sqlx::query_scalar("select language from document where id = $1")
@@ -127,7 +172,41 @@ pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) 
             .flatten(),
         None => None,
     };
-    Ok(printed_language(doc_lang.as_deref(), "en").locale)
+    Ok(known_lang(doc_lang.as_deref()))
+}
+
+/// True when `obs_id` or any observation it superseded came from `fhir_import`, so its stored
+/// numeric reference bounds are received truth and must never be re-picked from printed text.
+pub async fn has_fhir_bounds(conn: &mut PgConnection, obs_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "with recursive chain (id, src_id, supersedes) as ( \
+             select id, src_id, supersedes from observation where id = $1 \
+             union \
+             select p.id, p.src_id, p.supersedes from observation p join chain c on p.id = c.supersedes \
+         ) \
+         select exists (select 1 from chain c join src s on s.id = c.src_id where s.kind = 'fhir_import')",
+    )
+    .bind(obs_id)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// Whether a stored row's code came from its source: a structured import, or a FHIR file a person
+/// accepted. Replay and corrections keep such a code, and the method it names, as received.
+pub fn received(accepted_by: &str, src_kind: Option<&str>) -> bool {
+    accepted_by == "import" || src_kind == Some("fhir_import")
+}
+
+/// [`received`] for a stored row, reading the kind of its source.
+pub async fn row_received(conn: &mut PgConnection, row: &Observation) -> Result<bool> {
+    if received(&row.accepted_by, None) {
+        return Ok(true);
+    }
+    let kind: Option<String> = sqlx::query_scalar("select kind from src where id = $1")
+        .bind(&row.src_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(received(&row.accepted_by, kind.as_deref()))
 }
 
 /// Normalize edited measurement fields using the stored parse for any unchanged value or range.
@@ -138,27 +217,80 @@ pub async fn normalize_correction(
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
+    normalize_correction_edited(conn, row, previous, corrected_value, false).await
+}
+
+/// Like [`normalize_correction`], with `loinc_edited` telling whether the caller explicitly edited
+/// (including cleared) `loinc`, so clearing a pinned LOINC drops `keep_identity`.
+pub async fn normalize_correction_edited(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    previous: &Observation,
+    corrected_value: Option<ParsedValue>,
+    loinc_edited: bool,
+) -> Result<Normalized> {
     normalize_with_previous(
         conn,
         row,
         Some(previous),
         corrected_value,
-        false,
         None,
-        ComparisonContext::Other,
+        false,
+        loinc_edited,
+        None,
+        None,
     )
     .await
 }
 
+/// Normalize a row a structured source sent (FHIR): its value and its numeric reference bounds are
+/// the received ones, so it is judged on exactly what it stores.
+pub async fn normalize_received_row(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    received: &crate::Received,
+    reviewer: Option<&Permission>,
+) -> Result<Normalized> {
+    // the printed text still says whether it reads two ways ("1.200" in a Spanish resource)
+    let printed = parse_value(row.printed_value, known_lang(Some(row.lang)), row.printed_unit)?;
+    let value = ParsedValue {
+        printed: row.printed_value.to_string(),
+        value: received.value_num,
+        comparator: received.value_cmp.clone(),
+        text_code: received.value_code.clone(),
+        reason: printed.reason,
+    };
+    normalize_with_previous(
+        conn,
+        row,
+        None,
+        Some(value),
+        Some(received),
+        false,
+        false,
+        received.value_ucum.as_deref(),
+        reviewer,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn normalize_with_previous(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
     previous: Option<&Observation>,
     corrected_value: Option<ParsedValue>,
+    received: Option<&crate::Received>,
     pdf: bool,
+    loinc_edited: bool,
     unit_ucum: Option<&str>,
-    comparison_context: ComparisonContext<'_>,
+    reviewer: Option<&Permission>,
 ) -> Result<Normalized> {
+    // a regional tag (`es-ES`, `es-419`) reads as its language, as the judge and rederive read it
+    let row = &RowIn {
+        lang: known_lang(Some(row.lang)),
+        ..row.clone()
+    };
     let prof = profile(&mut *conn, row.profile_id).await?;
     let unchanged_value = previous.filter(|old| corrected_value.is_none() && old.printed_value == row.printed_value);
     let pv = if let Some(parsed) = corrected_value {
@@ -176,7 +308,7 @@ async fn normalize_with_previous(
     };
     let mut checks: Vec<Check> = Vec::new();
     let value_is_range = looks_like_range(row.printed_value);
-    let is_titre = crate::text::parse_titre(row.printed_value).is_some();
+    let is_titre = crate::text::printed_titre(row.printed_value).is_some();
     if let Some(reason) = &pv.reason
         && (!pdf || !value_is_range)
     {
@@ -196,7 +328,11 @@ async fn normalize_with_previous(
             "value_is_range",
             format!("the value {} looks like a range", py_repr(row.printed_value)),
         ));
-    } else if !pdf && pv.value.is_none() && pv.text_code.is_none() && !is_titre {
+    } else if !pdf
+        && pv.value.is_none()
+        && crate::text::known_text_code(pv.text_code.as_deref(), pv.value, Some(row.printed_value)).is_none()
+        && !is_titre
+    {
         checks.push(fail(
             "value",
             "implausible",
@@ -205,70 +341,131 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
+    let ctx = JudgingContext::for_normalization(row.timing, prof.sex_at_birth.as_deref(), prof.birth_date, reviewer);
+    let literal_result = pdf && is_literal_result(row.printed_value);
     // Even a replacement range is copied from the report. Only an unchanged range reuses
-    // stored bounds. Without a report, use the entry language.
+    // stored bounds and basis. Without a report, use the entry language.
     let kept_range = previous.filter(|old| old.printed_ref_range.as_deref().filter(|r| !r.is_empty()) == printed_range);
     let range_lang = match previous.and_then(|old| old.document_id) {
         Some(id) => range_language(&mut *conn, Some(id)).await?,
         None => row.lang,
     };
-    let ranges = match printed_range {
-        Some(r) => parse_range(r, range_lang, row.printed_unit)?,
-        None => Vec::new(),
+    let prev_basis = match previous {
+        Some(old) => Some(stored_basis(&mut *conn, old).await?),
+        None => None,
     };
-    let on = row.effective_at.date_naive();
-    let mut range: Option<RefRange> = if ranges.is_empty() {
-        None
-    } else {
-        pick_range(&ranges, prof.sex_at_birth.as_deref(), age_at(prof.birth_date, on)).cloned()
+    let identity_changed = previous.is_some_and(|old| {
+        !ownhealth_core::observations::same_printed_name(&old.printed_name, row.printed_name)
+            || (loinc_edited && old.loinc.as_deref() != row.loinc)
+            || row.loinc.is_some_and(|l| old.loinc.as_deref() != Some(l))
+    });
+    let keep_prev_identity = prev_basis.as_ref().is_some_and(|b| b.keep_identity) && !identity_changed;
+    let prev_reexpressed = prev_basis.as_ref().is_some_and(|b| b.reexpressed);
+    let prev_unit_cleared = prev_basis.as_ref().is_some_and(|b| b.unit_cleared);
+    let kept_with_basis = match (kept_range, prev_basis) {
+        (Some(old), Some(b)) => Some((old, b)),
+        _ => None,
     };
-    if let Some(pr) = printed_range.filter(|r| !r.trim().is_empty()) {
-        if ranges.is_empty() {
-            checks.push(fail(
-                "range",
-                "range_parse",
-                format!("cannot read the range {}", py_repr(pr)),
-            ));
-        } else if let Some(r) = &range {
-            if let (Some(lo), Some(hi)) = (r.low, r.high)
-                && lo >= hi
-            {
-                checks.push(fail(
-                    "range",
-                    "range_parse",
-                    format!("low {} is not below high {}", py_decimal_str(&lo), py_decimal_str(&hi)),
-                ));
-                range = None;
+    let prev_source_ucum = match previous {
+        Some(old) if old.printed_unit.as_deref() == row.printed_unit => stored_value_ucum(&mut *conn, old).await?,
+        _ => None,
+    };
+    // judged as the row will be stored: the value it stores, in the unit saved now, with the range
+    // read on the basis it is stored with (see `RangeInput`); a correction that keeps its range
+    // keeps its range's basis, while a replacement range is read freshly
+    let mut basis = match (&kept_with_basis, received) {
+        (Some((_, b)), _) => b.clone(),
+        // received bounds are on the scale of the unit sent with them, else on the value's
+        // (unless the exported range carried `REF_BASIS_UNITLESS_EXTENSION`)
+        (None, Some(rc)) => {
+            let value_unit = crate::units::unit_of(rc.value_ucum.as_deref(), rc.printed_unit.as_deref());
+            let bounds = rc.ref_low.is_some() || rc.ref_high.is_some();
+            let mut b = if rc.scale_conflict && rc.bounds_unit.is_none() {
+                read_basis(
+                    BoundsSource::Received,
+                    UnitInput::from_stored(value_unit.as_deref()),
+                    row.lang,
+                )
             } else {
-                checks.push(Check::pass("range"));
+                let unit = if rc.unitless_bounds {
+                    None
+                } else {
+                    rc.bounds_unit
+                        .clone()
+                        .filter(|_| bounds || rc.scale_conflict)
+                        .or(value_unit)
+                };
+                read_basis(
+                    BoundsSource::Received,
+                    UnitInput::from_stored(unit.as_deref()),
+                    row.lang,
+                )
+            };
+            if rc.inactive || (rc.scale_conflict && rc.bounds_unit.is_none()) {
+                b.inactive = true;
             }
-        } else {
-            checks.push(fail(
-                "range",
-                "range_parse",
-                "no printed range applies to this profile's sex and age".into(),
-            ));
+            b.carried_ucum = carried_ucum_for(rc.value_ucum.as_deref(), rc.printed_unit.as_deref());
+            b
         }
+        (None, None) => read_basis(
+            BoundsSource::Printed,
+            UnitInput::from_pair(prev_source_ucum.as_deref(), row.printed_unit),
+            range_lang,
+        ),
+    };
+    if received.is_none() {
+        basis.carried_ucum = carried_ucum_for(prev_source_ucum.as_deref(), row.printed_unit);
+        basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
+        basis.unit_cleared =
+            prev_unit_cleared && basis.carried_ucum.is_none() && crate::units::is_absent_unit(row.printed_unit);
     }
-
-    let literal_result = pdf && is_literal_result(row.printed_value);
-    if let Some(old) = kept_range {
-        range = judging_range(old, range, range_lang, row.printed_unit)?;
-    } else if pdf
-        && pv.value.is_none()
-        && (pv.text_code.is_some() || literal_result)
-        && let Some(r) = &mut range
-    {
-        // Numeric reference limits on a qualitative slip are only printed context.
-        r.low = None;
-        r.high = None;
+    if identity_changed {
+        basis.keep_identity = false;
+    } else if keep_prev_identity {
+        basis.keep_identity = true;
     }
+    let stored = match (kept_with_basis, received) {
+        (Some((old, _)), _) => {
+            RangeInput::replacing_with_ucum(old, &basis, pv.value, prev_source_ucum.as_deref(), row.printed_unit)
+        }
+        (None, Some(rc)) => RangeInput::received(
+            printed_range,
+            rc.ref_low,
+            rc.ref_high,
+            rc.ref_applies.as_ref(),
+            pv.value,
+            rc.value_ucum.as_deref(),
+            rc.printed_unit.as_deref(),
+            &basis,
+        ),
+        (None, None) => RangeInput::fresh(
+            printed_range,
+            pv.value,
+            prev_source_ucum.as_deref(),
+            row.printed_unit,
+            &basis,
+        ),
+    };
+    let resolved = resolve_stored_range(&stored, &ctx)?;
+    if let Some(c) = resolved.check() {
+        checks.push(c.clone());
+    }
+    let range: Option<RefRange> = resolved.range().cloned();
+    let explicit_unit = [
+        received.and_then(|rc| rc.value_ucum.as_deref()),
+        unit_ucum,
+        prev_source_ucum.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|c| !c.is_empty());
     let (derived, _res, dchecks) = derive_measurement(
         Some(&mut *conn),
         &DeriveIn {
             printed_name: row.printed_name,
-            printed_unit: row.printed_unit,
-            unit_ucum,
+            printed_unit: received.and_then(|rc| rc.printed_unit.as_deref()).or(row.printed_unit),
+            unit_ucum: explicit_unit,
             value: pv.value,
             comparator: pv.comparator.as_deref(),
             text_code: pv.text_code.as_deref(),
@@ -317,12 +514,19 @@ async fn normalize_with_previous(
             .then(|| row.printed_value.trim().to_string())
             .filter(|s| crate::text::is_meaningful_text(s))
     };
-    checks.extend(duplicates(&mut *conn, row, &derived, &pv, comparison_context).await?);
-    let ref_applies = range
-        .as_ref()
-        .map(|r| r.applies_to.clone())
-        .filter(|a| a.as_object().is_some_and(|o| !o.is_empty()));
-    let observation = ObservationIn {
+    let mut derived = derived;
+    if keep_prev_identity && let Some(old) = previous {
+        derived.loinc.clone_from(&old.loinc);
+        derived.alias_group.clone_from(&old.alias_group);
+        derived.method.clone_from(&old.method);
+    }
+    checks.extend(duplicates(&mut *conn, row, &derived, &pv, received.is_some(), reviewer).await?);
+    let mut basis = resolved.basis().clone();
+    if keep_prev_identity {
+        basis.keep_identity = true;
+    }
+    let interpretation = stored_flag(derived.interpretation, &basis, row.printed_flag);
+    let mut observation = ObservationIn {
         profile_id: row.profile_id,
         category: "laboratory".into(),
         source_kind: "clinical".into(),
@@ -336,40 +540,30 @@ async fn normalize_with_previous(
         value_text,
         value_code: pv.text_code.clone(),
         method: derived.method,
-        // a correction that keeps the range keeps the bounds the row stored, as rederive does: the range
-        // picked again only judges the value, it never adds numeric bounds the row did not have
-        ref_low: match kept_range {
-            Some(old) => old.ref_low,
-            None => range.as_ref().and_then(|r| r.low),
-        },
-        ref_high: match kept_range {
-            Some(old) => old.ref_high,
-            None => range.as_ref().and_then(|r| r.high),
-        },
-        ref_applies: match kept_range {
-            Some(old) if old.ref_low.is_some() || old.ref_high.is_some() => old.ref_applies.clone(),
-            // a range without stored bounds was picked again for this date: keep what it applies to
-            Some(_) => range
-                .as_ref()
-                .map(|r| r.applies_to.clone())
-                .filter(|a| a.as_object().is_some_and(|o| !o.is_empty())),
-            None => ref_applies,
-        },
+        // the bounds that judge the value are the bounds that are stored (`resolve_stored_range`)
+        ref_low: resolved.ref_low(),
+        ref_high: resolved.ref_high(),
+        ref_applies: resolved.ref_applies(),
+        ref_basis: Some(basis),
         specimen: derived.specimen,
         loinc: derived.loinc,
         alias_group: derived.alias_group,
         unit_ucum: derived.unit_ucum,
         value_canonical: derived.value_canonical,
         unit_canonical: derived.unit_canonical,
-        interpretation: derived.interpretation,
+        interpretation,
         derivation_version: derivation_version(),
-        effective_at: row.effective_at,
+        effective_at: row.timing.at(),
         document_id: None,
         candidate_row_id: None,
         report_key: None,
         sensitivity: Vec::new(),
         fhir: None,
     };
+    if keep_prev_identity {
+        let value_unit = crate::units::unit_of(prev_source_ucum.as_deref(), row.printed_unit);
+        derive_canonical_fields(&mut observation, value_unit)?;
+    }
     Ok(Normalized { observation, checks })
 }
 
@@ -392,13 +586,11 @@ struct Accepted {
 /// True when two units read on one scale: the same UCUM code, or codes of one dimension that convert
 /// by a factor of exactly 1. Two units we cannot read are never the same scale.
 fn one_scale(a_ucum: Option<&str>, a_printed: Option<&str>, b_ucum: Option<&str>, b_printed: Option<&str>) -> bool {
-    let code = |ucum: Option<&str>, printed: Option<&str>| {
-        ucum.filter(|u| !u.is_empty())
-            .map(String::from)
-            .or_else(|| crate::units::to_ucum(printed))
-    };
-    match (code(a_ucum, a_printed), code(b_ucum, b_printed)) {
-        (Some(a), Some(b)) => crate::units::same_scale(&a, &b),
+    match (
+        crate::units::unit_of(a_ucum, a_printed),
+        crate::units::unit_of(b_ucum, b_printed),
+    ) {
+        (Some(a), Some(b)) => crate::units::same_ucum_scale(&a, &b),
         _ => a_ucum.is_none() && b_ucum.is_none() && a_printed.is_none() && b_printed.is_none(),
     }
 }
@@ -416,11 +608,11 @@ async fn duplicates(
     row: &RowIn<'_>,
     derived: &Derived,
     pv: &ParsedValue,
-    comparison_context: ComparisonContext<'_>,
+    fhir: bool,
+    reviewer: Option<&Permission>,
 ) -> Result<Vec<Check>> {
-    let (profile_id, effective_at, document_id) = (row.profile_id, row.effective_at, row.document_id);
-    // Two FHIR exact times match only by instant. Other sources keep the same wall-clock
-    // compatibility below for PDFs. Exact times match by instant, or by the same wall-clock
+    let (profile_id, effective_at, document_id) = (row.profile_id, row.timing.at(), row.document_id);
+    // Two exact FHIR times match only by instant. Other sources also match by the same wall-clock
     // time when at least one side is stored at +00:00 (a PDF prints its time without a zone and is
     // stored there); two times with real, different zones never match by wall clock. Any other
     // pair matches by calendar day. A legacy row ('unspecified', on either side) has no zone, so no
@@ -442,13 +634,14 @@ async fn duplicates(
     .bind(profile_id)
     .bind(&derived.alias_group)
     .bind(effective_at)
-    .bind(row.effective_precision.as_str())
+    .bind(row.timing.precision().as_str())
     .bind(effective_at - Duration::hours(24))
     .bind(effective_at + Duration::hours(24))
     .bind(effective_at.naive_local())
-    .bind(effective_at.date_naive())
+    // the calendar date the row is stored with (a date-only row keeps its own)
+    .bind(row.timing.calendar_date())
     .bind(effective_at.offset().local_minus_utc() / 60)
-    .bind(!matches!(comparison_context, ComparisonContext::Other))
+    .bind(fhir)
     .fetch_all(conn)
     .await?;
     if rows.is_empty() {
@@ -458,7 +651,7 @@ async fn duplicates(
     let mut conflict: Option<Uuid> = None;
     let mut uncertain: Option<Uuid> = None;
     for r in &rows {
-        if let ComparisonContext::FhirReview(permission) = comparison_context {
+        if let Some(permission) = reviewer {
             let scope = ownhealth_core::observations::category_scope(&r.category);
             if !permission.has(scope) || (!r.sensitivity.is_empty() && !permission.may_read_sensitive(scope)) {
                 continue;
@@ -598,6 +791,7 @@ struct RederiveRow {
     sex_at_birth: Option<String>,
     birth_date: Option<NaiveDate>,
     src_kind: Option<String>,
+    src_import_ref: Option<String>,
 }
 
 /// `_json`: decimals as their `str`, everything else as it is.
@@ -609,8 +803,8 @@ fn json_of_str(v: &Option<String>) -> Value {
     v.as_ref().map_or(Value::Null, |s| Value::String(s.clone()))
 }
 
-/// The derived columns that changed, in `_DERIVED` order, as `[old, new]` pairs.
-fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
+/// The derived columns (and any re-picked reference band columns) that changed, as `[old, new]` pairs.
+fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
     let mut out = Map::new();
     let mut text = |k: &str, a: &Option<String>, b: &Option<String>| {
         if a != b {
@@ -637,58 +831,880 @@ fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
     };
     text("unit_canonical", &o.unit_canonical, &d.unit_canonical);
     text("interpretation", &o.interpretation, &d.interpretation);
+    if o.ref_low != r.ref_low() {
+        out.insert(
+            "ref_low".into(),
+            json!([json_of_decimal(o.ref_low), json_of_decimal(r.ref_low())]),
+        );
+    }
+    if o.ref_high != r.ref_high() {
+        out.insert(
+            "ref_high".into(),
+            json!([json_of_decimal(o.ref_high), json_of_decimal(r.ref_high())]),
+        );
+    }
+    // a stored basis rederive reads another way (a legacy row has none to compare)
+    if let Some(stored) = o.basis()
+        && stored != r.basis()
+    {
+        out.insert("ref_basis".into(), json!([stored, r.basis()]));
+    }
+    let old_applies = o.ref_applies.as_ref().and_then(non_empty_applies);
+    if old_applies != r.ref_applies() {
+        out.insert(
+            "ref_applies".into(),
+            json!([
+                old_applies.unwrap_or(Value::Null),
+                r.ref_applies().unwrap_or(Value::Null),
+            ]),
+        );
+    }
     out
 }
 
-/// `lang` is the language the row was printed in: its reading wins over any other that also matches.
-/// `unit` is the row's printed unit as it is saved now, so a unit edit reads the range as rederive will.
-/// The range a stored row is judged by, the same for a correction and for rederive: its stored bounds
-/// when it has them (with the operator its printed range gives them), else the range picked again from
-/// its printed text. The stored bounds themselves are never changed here.
-pub fn judging_range(
-    row: &Observation,
-    picked: Option<RefRange>,
-    lang: &str,
-    unit: Option<&str>,
-) -> Result<Option<RefRange>> {
-    if row.ref_low.is_some() || row.ref_high.is_some() {
-        return Ok(Some(stored_numeric_range(row, picked, lang, unit)?));
-    }
-    Ok(picked)
+/// Single authoritative range resolution for a stored observation, shared by every writer and
+/// `rederive`.
+///
+/// The fields are private and every constructor derives the stored bounds from the band that
+/// judges the value, so the range a result is judged against always carries exactly the numeric
+/// bounds that are stored with it.
+#[derive(Debug, Clone)]
+pub struct ResolvedRange {
+    outcome: RangeOutcome,
+    check: Option<Check>,
+    basis: RefBasis,
 }
 
-pub fn stored_numeric_range(
-    row: &Observation,
-    parsed: Option<RefRange>,
+/// What the resolver decided for a stored row. Each variant fixes both the range that judges the
+/// value and the bounds that are stored, so the two can never come from different bands, dates or
+/// profiles.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RangeOutcome {
+    /// No band judges the value and no bounds are stored.
+    None,
+    /// A band of the printed (or typed) range was picked for this profile on the stored date: it
+    /// judges the value, and its bounds and applicability are stored.
+    Band(RefRange),
+    /// The stored numeric bounds are kept and judge the value, read with their printed operator.
+    KeptStored(RefRange),
+    /// Received bounds that cannot judge the value: a text value, bounds out of order, or a value on
+    /// another scale. They are stored exactly as received; `band` judges instead (a text band for a
+    /// text value, the printed band for a number on the bounds' own scale), or nothing.
+    Received {
+        low: Option<Decimal>,
+        high: Option<Decimal>,
+        applies: Option<Value>,
+        band: Option<RefRange>,
+    },
+    /// The row stores no numeric bounds and never gains them: the band picked from its printed
+    /// range judges it, and only the band's applicability is stored.
+    PrintedBand(RefRange),
+    /// The row stores no numeric bounds and its band's sex or age is now unknown or matches no
+    /// band: its stored applicability stays, and the historical band judges only when it is valid.
+    KeptApplies { applies: Value, band: Option<RefRange> },
+}
+
+impl ResolvedRange {
+    /// The decision, for callers that report which path was taken.
+    pub fn outcome(&self) -> &RangeOutcome {
+        &self.outcome
+    }
+
+    /// The range the value is judged against.
+    pub fn range(&self) -> Option<&RefRange> {
+        match &self.outcome {
+            RangeOutcome::None => None,
+            RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) | RangeOutcome::PrintedBand(r) => Some(r),
+            RangeOutcome::Received { band, .. } | RangeOutcome::KeptApplies { band, .. } => band.as_ref(),
+        }
+    }
+
+    /// Numeric lower bound to persist.
+    pub fn ref_low(&self) -> Option<Decimal> {
+        match &self.outcome {
+            RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) => r.low,
+            RangeOutcome::Received { low, .. } => *low,
+            RangeOutcome::None | RangeOutcome::PrintedBand(_) | RangeOutcome::KeptApplies { .. } => None,
+        }
+    }
+
+    /// Numeric upper bound to persist.
+    pub fn ref_high(&self) -> Option<Decimal> {
+        match &self.outcome {
+            RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) => r.high,
+            RangeOutcome::Received { high, .. } => *high,
+            RangeOutcome::None | RangeOutcome::PrintedBand(_) | RangeOutcome::KeptApplies { .. } => None,
+        }
+    }
+
+    /// `ref_applies` metadata to persist.
+    pub fn ref_applies(&self) -> Option<Value> {
+        match &self.outcome {
+            RangeOutcome::None => None,
+            RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) | RangeOutcome::PrintedBand(r) => {
+                non_empty_applies(&r.applies_to)
+            }
+            RangeOutcome::Received { applies, .. } => applies.clone(),
+            RangeOutcome::KeptApplies { applies, .. } => Some(applies.clone()),
+        }
+    }
+
+    /// The range check (`range` pass, or a failed `range_parse`) when the row has a printed range.
+    pub fn check(&self) -> Option<&Check> {
+        self.check.as_ref()
+    }
+
+    /// The basis the stored range and bounds are read with: the row's, or, when the range was read
+    /// again in the unit of a value on another scale, that unit's. Writers store this one.
+    pub fn basis(&self) -> &RefBasis {
+        &self.basis
+    }
+
+    /// Failed checks only: the non-blocking warnings a correction shows.
+    pub fn warnings(&self) -> Vec<Check> {
+        self.check.iter().filter(|c| !c.ok).cloned().collect()
+    }
+}
+
+/// True when the row's printed range originated from a hand-entry / agent form rather than a
+/// report or structured import. Keyed on provenance (`document_id` and original `source_kind`),
+/// never on the latest correction's author. Only rows stored before migration 1803 are read this
+/// way; every row since stores its [`RefBasis`].
+fn is_manual_range_source(row: &Observation) -> bool {
+    row.document_id.is_none() && matches!(row.source_kind.as_str(), "self_reported" | "agent_written")
+}
+
+fn non_empty_applies(v: &Value) -> Option<Value> {
+    v.as_object().is_some_and(|o| !o.is_empty()).then(|| v.clone())
+}
+
+fn needs_unknown_demographic(applies: &Value, ctx: &JudgingContext) -> bool {
+    (applies.get("sex").is_some() && ctx.sex().is_none())
+        || (AGE_KEYS.iter().any(|k| applies.get(k).is_some()) && ctx.age_at_precision().is_none())
+}
+
+/// A band is usable only when its bounds are in order; the same rule rejects a freshly picked
+/// band, received bounds and a historical band recovered for a profile whose sex or age is now
+/// unknown.
+fn inverted(r: &RefRange) -> Option<Check> {
+    match (r.low, r.high) {
+        (Some(lo), Some(hi)) if lo >= hi => Some(fail(
+            "range",
+            "range_parse",
+            format!("low {} is not below high {}", py_decimal_str(&lo), py_decimal_str(&hi)),
+        )),
+        _ => None,
+    }
+}
+
+/// The band of `text` whose bounds are the stored ones, read in the range's own unit, to recover
+/// the printed operator (`<` or `<=`).
+fn find_matching_band(
+    text: &str,
     lang: &str,
     unit: Option<&str>,
-) -> Result<RefRange> {
+    matches_bounds: impl Fn(&RefRange) -> bool,
+) -> Result<Option<RefRange>> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if let Some(range) = parse_range(text, lang, unit)?.into_iter().find(&matches_bounds) {
+        return Ok(Some(range));
+    }
+    if let Some(range) = parse_typed_bounds_text(text, unit).filter(&matches_bounds) {
+        return Ok(Some(range));
+    }
+    for l in tables::LANGS {
+        if let Some(range) = parse_range(text, l, unit)?.into_iter().find(&matches_bounds) {
+            return Ok(Some(range));
+        }
+    }
+    Ok(None)
+}
+
+/// The language the range parser reads a text in when its source names none it reads (no report,
+/// or a language without range tables). It is a fact of the parser, not a reader's language.
+const RANGE_DEFAULT_LANG: &str = "en";
+
+/// A language the range parser reads, else [`RANGE_DEFAULT_LANG`]: the one rule every range reader
+/// (writers, the review-queue judge, rederive) reads a source's language with.
+fn known_lang(lang: Option<&str>) -> &'static str {
+    lang.and_then(ownhealth_core::langs::of_tag)
+        .and_then(|l| tables::LANGS.iter().copied().find(|known| *known == l))
+        .unwrap_or(RANGE_DEFAULT_LANG)
+}
+
+/// The language a FHIR resource's text is read in: the registry language of its `language` tag
+/// when the range parser reads it, else [`RANGE_DEFAULT_LANG`].
+pub fn resource_language(resource: &Value) -> &'static str {
+    known_lang(
+        resource
+            .get("language")
+            .and_then(Value::as_str)
+            .and_then(ownhealth_core::langs::of_tag),
+    )
+}
+
+/// The basis of a range read now: its bounds come from `source`, it was printed for `unit` (whose
+/// [`UnitInput`] tag says whether it is an authoritative UCUM code or display text; unreadable
+/// display text is kept verbatim so `same_scale` still matches the row's own display unit, while
+/// blank/placeholder strings become `None`), and its text reads in `lang`.
+pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str) -> RefBasis {
+    let canonical = unit.and_then(|u| match u {
+        UnitInput::Ucum(code) => crate::units::read_unit(Some(code), crate::units::UnitOrigin::UcumCode),
+        UnitInput::Display(raw) => crate::units::read_unit(Some(raw), crate::units::UnitOrigin::Display),
+    });
+    let unit_display_only = canonical.is_some() && unit.and_then(UnitInput::as_ucum).is_none();
+    RefBasis {
+        source,
+        unit: canonical,
+        lang: known_lang(Some(lang)).into(),
+        inactive: false,
+        keep_identity: false,
+        carried_ucum: None,
+        reexpressed: false,
+        unit_cleared: false,
+        unit_display_only,
+        keep_method: false,
+    }
+}
+
+/// The authoritative UCUM code to carry on [`RefBasis::carried_ucum`] when `source_ucum` resolves
+/// to a UCUM unit that differs from reading `display` as display text (or when `display` is
+/// unreadable/absent). Returns `None` when `display` alone already resolves to the same unit.
+pub fn carried_ucum_for(source_ucum: Option<&str>, display: Option<&str>) -> Option<String> {
+    let code = source_ucum.map(str::trim).filter(|c| !c.is_empty())?;
+    let Some(resolved) = crate::units::read_unit(Some(code), crate::units::UnitOrigin::UcumCode) else {
+        // An unreadable received code (for example `103/uL` or `Mil/mcL`) beside a readable display
+        // unit (`10³/uL` or `M/uL`) must still be carried across corrections so rederive and later
+        // readers do not silently fall back to the display unit.
+        return crate::units::read_unit(display, crate::units::UnitOrigin::Display)
+            .is_some()
+            .then(|| code.to_string());
+    };
+    if crate::units::read_unit(display, crate::units::UnitOrigin::Display).as_deref() == Some(resolved.as_str()) {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
+/// The basis of a row stored before migration 1803, as its writers read it: received bounds when
+/// it or a row it corrects came from a structured import, typed when its range was typed on a
+/// form, else printed; the range printed for the row's unit, read as every writer reads a stored
+/// value's unit (`units::unit_of` of the code its source sent, `source`, and its display unit); the
+/// text in the language its received FHIR resource names, else its report's (`doc_lang`).
+fn legacy_basis(row: &Observation, received: bool, doc_lang: &str, source: Option<&str>) -> RefBasis {
+    let unit_input = UnitInput::from_pair(source, row.printed_unit.as_deref());
+    let resolved_unit = unit_input.and_then(UnitInput::resolve);
+    let bounds = if received {
+        BoundsSource::Received
+    } else if is_manual_range_source(row)
+        && row
+            .printed_ref_range
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .is_none_or(|pr| parse_typed_bounds_text(pr, resolved_unit.as_deref()).is_some())
+    {
+        BoundsSource::Typed
+    } else {
+        BoundsSource::Printed
+    };
+    // every committed row carries a FHIR resource; only a received one that names its language says
+    // what the range text is written in
+    let resource = row.source_resource();
+    let lang = if received && resource.get("language").is_some() {
+        resource_language(resource)
+    } else {
+        doc_lang
+    };
+    read_basis(bounds, unit_input, lang)
+}
+
+/// The value's UCUM code for a stored observation row, read through [`value_ucum`].
+pub async fn stored_value_ucum(conn: &mut PgConnection, row: &Observation) -> Result<Option<String>> {
+    let (fhir_import, import_ref): (bool, Option<String>) =
+        sqlx::query_as("select coalesce(bool_or(kind = 'fhir_import'), false), max(import_ref) from src where id = $1")
+            .bind(&row.src_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(value_ucum(
+        ValueSource::stored(fhir_import, row, import_ref.as_deref()),
+        ReviewedUnit::Stored,
+    ))
+}
+
+/// The basis a stored row's range is read with: the one it stores, else [`legacy_basis`]. A
+/// correction that keeps the range keeps this basis, so the range is read as it always was.
+pub async fn stored_basis(conn: &mut PgConnection, row: &Observation) -> Result<RefBasis> {
+    if let Some(basis) = row.basis() {
+        return Ok(basis.clone());
+    }
+    let received = has_fhir_bounds(&mut *conn, row.id).await?;
+    let doc_lang = range_language(&mut *conn, row.document_id).await?;
+    let source = stored_value_ucum(&mut *conn, row).await?;
+    Ok(legacy_basis(row, received, doc_lang, source.as_deref()))
+}
+
+/// The columns of a row, as it will be stored, that decide its reference range: the range truth it
+/// carries (printed range, stored bounds and applicability), the [`RefBasis`] they are read with,
+/// and the value it stores with the unit that value is on.
+///
+/// The fields are private and every constructor takes the value and basis that will be stored, and
+/// the value's unit as its source gave it (a UCUM code and a display unit), which it reads through
+/// [`crate::units::unit_of`]; so every writer and rederive judge a row on the same inputs, and the
+/// rules live once in [`resolve_stored_range`].
+#[derive(Debug, Clone)]
+pub struct RangeInput<'a> {
+    printed_ref_range: Option<&'a str>,
+    ref_low: Option<Decimal>,
+    ref_high: Option<Decimal>,
+    ref_applies: Option<&'a Value>,
+    basis: &'a RefBasis,
+    numeric_value: bool,
+    /// the value's unit (`units::unit_of`)
+    unit: Option<String>,
+    /// A new row with no decision stored yet: its bounds are those of the band picked now.
+    fresh: bool,
+}
+
+impl<'a> RangeInput<'a> {
+    /// A stored row stored again as it is (`rederive`): its own value, unit, bounds and basis.
+    /// `source_ucum` is the UCUM code its value is read with ([`value_ucum`]).
+    pub fn stored(row: &'a Observation, basis: &'a RefBasis, source_ucum: Option<&str>) -> Self {
+        Self {
+            printed_ref_range: row.printed_ref_range.as_deref(),
+            ref_low: row.ref_low,
+            ref_high: row.ref_high,
+            ref_applies: row.ref_applies.as_ref(),
+            basis,
+            numeric_value: row.value_num.is_some(),
+            unit: crate::units::unit_of(source_ucum, row.printed_unit.as_deref()),
+            fresh: false,
+        }
+    }
+
+    /// The row that replaces `previous` and keeps its range: its printed range, bounds and basis
+    /// ([`stored_basis`]), with `value_num` stored in the display unit `unit`.
+    pub fn replacing(
+        previous: &'a Observation,
+        basis: &'a RefBasis,
+        value_num: Option<Decimal>,
+        unit: Option<&str>,
+    ) -> Self {
+        Self::replacing_with_ucum(previous, basis, value_num, None, unit)
+    }
+
+    /// Like [`RangeInput::replacing`], keeping `source_ucum` (from [`value_ucum`]) when the
+    /// measurement's unit was not edited.
+    pub fn replacing_with_ucum(
+        previous: &'a Observation,
+        basis: &'a RefBasis,
+        value_num: Option<Decimal>,
+        source_ucum: Option<&str>,
+        unit: Option<&str>,
+    ) -> Self {
+        Self {
+            numeric_value: value_num.is_some(),
+            unit: crate::units::unit_of(source_ucum, unit),
+            ..Self::stored(previous, basis, source_ucum)
+        }
+    }
+
+    /// A row about to be committed as it stands (a review-queue or proposal accept, edits
+    /// included): its range, bounds, value and unit, read with `basis`. `source_ucum` is the UCUM
+    /// code its source (or its reviewer) gave with the value.
+    pub fn committing(obs: &'a ObservationIn, basis: &'a RefBasis, source_ucum: Option<&str>) -> Self {
+        Self {
+            printed_ref_range: obs.printed_ref_range.as_deref(),
+            ref_low: obs.ref_low,
+            ref_high: obs.ref_high,
+            ref_applies: obs.ref_applies.as_ref(),
+            basis,
+            numeric_value: obs.value_num.is_some(),
+            unit: crate::units::unit_of(source_ucum, obs.printed_unit.as_deref()),
+            fresh: false,
+        }
+    }
+
+    /// A new row whose range is read now with `basis` (printed on a report, typed on a form, or
+    /// edited by a reviewer): the band picked now judges it, and a number stores that band's bounds.
+    pub fn fresh(
+        printed_ref_range: Option<&'a str>,
+        value_num: Option<Decimal>,
+        source_ucum: Option<&str>,
+        unit: Option<&str>,
+        basis: &'a RefBasis,
+    ) -> Self {
+        Self {
+            printed_ref_range,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            basis,
+            numeric_value: value_num.is_some(),
+            unit: crate::units::unit_of(source_ucum, unit),
+            fresh: true,
+        }
+    }
+
+    /// A new row with the bounds its source sent (FHIR), or none: they are stored as received.
+    #[allow(clippy::too_many_arguments)]
+    pub fn received(
+        printed_ref_range: Option<&'a str>,
+        ref_low: Option<Decimal>,
+        ref_high: Option<Decimal>,
+        ref_applies: Option<&'a Value>,
+        value_num: Option<Decimal>,
+        source_ucum: Option<&str>,
+        unit: Option<&str>,
+        basis: &'a RefBasis,
+    ) -> Self {
+        Self {
+            printed_ref_range,
+            ref_low,
+            ref_high,
+            ref_applies,
+            basis,
+            numeric_value: value_num.is_some(),
+            unit: crate::units::unit_of(source_ucum, unit),
+            fresh: false,
+        }
+    }
+}
+
+/// Where a row's value came from, as [`value_ucum`] reads its unit: the resource its FHIR source
+/// sent (none for a row any other source wrote), the part of it the row's value came from, as its
+/// importer named it in the row's `import_ref`, and the row's LOINC.
+#[derive(Debug, Clone, Copy)]
+pub struct ValueSource<'a> {
+    resource: Option<&'a Value>,
+    part: ValuePart,
+    loinc: Option<&'a str>,
+    carried_ucum: Option<&'a str>,
+    unit_cleared: bool,
+}
+
+impl<'a> ValueSource<'a> {
+    /// A row from a source of kind `fhir_import` or another, which sent `resource` (the resource as
+    /// sent: `source_fhir`, else `fhir`) and named the part with `import_ref` (`src.import_ref`).
+    pub fn new(
+        fhir_import: bool,
+        resource: Option<&'a Value>,
+        import_ref: Option<&str>,
+        loinc: Option<&'a str>,
+    ) -> Self {
+        Self {
+            resource: resource.filter(|_| fhir_import),
+            part: ValuePart::of_import_ref(import_ref),
+            loinc,
+            carried_ucum: None,
+            unit_cleared: false,
+        }
+    }
+
+    /// Attach the authoritative UCUM code carried on [`RefBasis::carried_ucum`] (and whether the
+    /// reviewer explicitly cleared the unit via [`RefBasis::unit_cleared`]), used when a row's
+    /// provenance is no longer `fhir_import` or its unit was cleared on a FHIR row.
+    pub fn with_carried_ucum(mut self, basis: Option<&'a RefBasis>) -> Self {
+        self.carried_ucum = basis.and_then(|b| b.carried_ucum.as_deref());
+        self.unit_cleared = basis.is_some_and(|b| b.unit_cleared);
+        self
+    }
+
+    /// A stored row, from a source of kind `fhir_import` or another, whose `src.import_ref` is
+    /// `import_ref`.
+    pub fn stored(fhir_import: bool, row: &'a Observation, import_ref: Option<&str>) -> Self {
+        Self::new(
+            fhir_import,
+            Some(row.source_resource()),
+            import_ref,
+            row.loinc.as_deref(),
+        )
+        .with_carried_ucum(row.basis())
+    }
+
+    /// A row about to be committed by lane A's judge: `received` is the part a FHIR source's
+    /// resource gave its value ([`ownhealth_core::observations::Judge`]).
+    fn committing(obs: &'a ObservationIn, received: Option<ValuePart>) -> Self {
+        Self {
+            resource: received.and(obs.fhir.as_ref().map(Received::sent)),
+            part: received.unwrap_or_default(),
+            loinc: obs.loinc.as_deref(),
+            carried_ucum: obs.ref_basis.as_ref().and_then(|b| b.carried_ucum.as_deref()),
+            unit_cleared: obs.ref_basis.as_ref().is_some_and(|b| b.unit_cleared),
+        }
+    }
+}
+
+/// What a reviewer left of a row's unit, as [`explicit_ucum`] / [`value_ucum`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub enum ReviewedUnit<'a> {
+    /// A row about to be committed, with the inputs its reviewer changed: a corrected unit is the
+    /// code they gave (none for a display unit alone).
+    Edit(&'a Edited),
+    /// A stored row: its explicit UCUM code comes only from `basis.carried_ucum` or the received
+    /// FHIR `valueQuantity.code`, never inferred from derived `unit_ucum`.
+    Stored,
+}
+
+/// The single source of truth for an observation's explicit UCUM code: returns ONLY a
+/// reviewer-entered code (`edited.ucum` when `edited.unit`), `basis.carried_ucum`, or the received
+/// FHIR `valueQuantity.code` on the row's own part of the resource (unless `basis.unit_cleared`
+/// marks an explicit unit removal). Never reads or infers from derived `unit_ucum`.
+pub fn explicit_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option<String> {
+    if let ReviewedUnit::Edit(edited) = reviewed
+        && edited.unit
+    {
+        return edited.ucum.clone();
+    }
+    if source.unit_cleared {
+        return None;
+    }
+    source.carried_ucum.map(str::to_string).or_else(|| {
+        source
+            .resource
+            .and_then(|res| sent_ucum(res, source.part, source.loinc))
+            .map(|code| crate::units::received_code(&code))
+    })
+}
+
+/// The UCUM code a row's value is read with, delegating to [`explicit_ucum`].
+///
+/// The one reader of a row's value unit: the judge, rederive, the stored basis, the trend view and
+/// the rules engine all read it here, so they never disagree on a row (a scan in
+/// `ownhealth-api/tests/value_unit_readers.rs` refuses any other reader).
+pub fn value_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option<String> {
+    explicit_ucum(source, reviewed)
+}
+
+/// Resolve the judging range and persisted bounds for a row.
+///
+/// `row` is the row as it will be stored (see [`RangeInput`]); `ctx` is derived from the timing the
+/// row will be stored with. Every writer (hand entry, structured writer, MCP correction, imports,
+/// review-queue accepts) and `rederive` call this function, so a stored row is always the row
+/// rederive would store. The rules:
+///
+/// - **language and unit**: the printed range is read in its basis language and in the unit it
+///   was printed for, never in the unit of the value stored now.
+/// - **scale**: a range judges only a number on its own scale ([`crate::units::same_scale`]). For a
+///   number in another unit the printed text is read again in that unit when it reads differently
+///   there (`2.234` is 2234 per µL in a Spanish report, 2.234 with no unit), and that unit becomes
+///   the basis; otherwise the number is unassessed: printed and typed bounds are dropped, received
+///   bounds stay stored and judge nothing. A cutoff from another scale is never kept, and
+///   restoring the unit reads the range again.
+/// - **value kind**: numeric bounds judge a number only. A text value keeps received bounds as
+///   received and carries no printed or typed bounds.
+/// - **source**: received bounds are never re-picked; bounds out of order never judge, and the
+///   printed band judges instead.
+pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<ResolvedRange> {
+    let basis = row.basis;
+    if basis.inactive {
+        let outcome = if basis.source == BoundsSource::Received {
+            RangeOutcome::Received {
+                low: row.ref_low,
+                high: row.ref_high,
+                applies: row.ref_applies.and_then(non_empty_applies),
+                band: None,
+            }
+        } else {
+            RangeOutcome::None
+        };
+        return Ok(ResolvedRange {
+            outcome,
+            check: None,
+            basis: basis.clone(),
+        });
+    }
+    let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
+    if row.numeric_value
+        && !crate::units::same_scale(basis.unit.as_deref(), row.unit.as_deref())
+        && !(basis.source == BoundsSource::Received && stored_bounds)
+        && let Some((moved, picked)) = reread_basis(row, ctx)?
+    {
+        // The band that applies to the row reads differently in the value's unit (`2.234` is 2234
+        // per µL in a Spanish report): the range is read again in that unit, which becomes the unit
+        // of its basis. Stored bounds stay only when they are the band this reading picks for the
+        // row; any other stored bounds are of the old scale, or of a reading that picks no band
+        // (two bands that disagree), and are replaced by the band picked now, if any.
+        let on_new_scale = picked
+            .as_ref()
+            .is_some_and(|b| (b.low, b.high) == (row.ref_low, row.ref_high));
+        let replace = stored_bounds && !on_new_scale;
+        let again = RangeInput {
+            basis: &moved,
+            ref_low: if replace { None } else { row.ref_low },
+            ref_high: if replace { None } else { row.ref_high },
+            ref_applies: if replace { None } else { row.ref_applies },
+            fresh: replace,
+            ..row.clone()
+        };
+        let (outcome, check) = decide(&again, ctx)?;
+        return Ok(ResolvedRange {
+            outcome,
+            check,
+            basis: moved,
+        });
+    }
+    let (outcome, check) = decide(row, ctx)?;
+    Ok(ResolvedRange {
+        outcome,
+        check,
+        basis: basis.clone(),
+    })
+}
+
+/// The basis to read `row`'s printed range in the unit of the value it stores, with the band that
+/// reading picks for the row's sex and age (none when two applicable bands disagree), when a band
+/// that applies to the row reads differently there than in the range's own unit. None when every
+/// applicable band reads the same (`70 - 100` is the same cutoff whatever the unit, so it never
+/// judges a value on another scale), or when no band applies. A band that does not apply never
+/// moves the basis. A typed range reads the same in every unit.
+fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(RefBasis, Option<RefRange>)>> {
+    let Some(pr) = row.printed_ref_range.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if row.basis.source == BoundsSource::Typed && parse_typed_bounds_text(pr, row.basis.unit.as_deref()).is_some() {
+        return Ok(None);
+    }
+    let lang = row.basis.lang.as_str();
+    let own = parse_range(pr, lang, row.basis.unit.as_deref())?;
+    let again = parse_range(pr, lang, row.unit.as_deref())?;
+    // one text read twice: the same bands, with the same applicability, in the same order
+    if own.len() != again.len() || own.iter().zip(&again).any(|(a, b)| a.applies_to != b.applies_to) {
+        return Ok(None);
+    }
+    // Compare the winning band on both readings before moving the basis: changes to lower-ranked
+    // bands do not move the basis when the winning cutoff itself stays unchanged.
+    let own_pick = pick_range_at(&own, ctx.sex(), ctx.age_at_precision());
+    let again_pick = pick_range_at(&again, ctx.sex(), ctx.age_at_precision());
+    let same_winner = match (own_pick, again_pick) {
+        (Some(a), Some(b)) => (a.low, a.high) == (b.low, b.high) && a.applies_to == b.applies_to,
+        (None, None) => true,
+        _ => false,
+    };
+    if same_winner {
+        return Ok(None);
+    }
+    let mut moved = read_basis(row.basis.source, UnitInput::from_stored(row.unit.as_deref()), lang);
+    moved.keep_identity = row.basis.keep_identity;
+    moved.keep_method = row.basis.keep_method;
+    moved.carried_ucum.clone_from(&row.basis.carried_ucum);
+    moved.reexpressed = row.basis.reexpressed;
+    moved.unit_cleared = row.basis.unit_cleared;
+    Ok(Some((moved, again_pick.cloned())))
+}
+
+fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>)> {
+    let basis = row.basis;
+    let lang = basis.lang.as_str();
+    let range_unit = basis.unit.as_deref();
+    let printed = row.printed_ref_range.filter(|s| !s.trim().is_empty());
+    let mut check: Option<Check> = None;
+    let mut picked: Option<RefRange> = None;
+    let mut operator_hint: Option<RefRange> = None;
+    let mut bands: Vec<RefRange> = Vec::new();
+
+    if let Some(pr) = printed {
+        if basis.source == BoundsSource::Typed {
+            let candidates = parse_typed_bounds_candidates(pr, range_unit);
+            let has_stored = row.ref_low.is_some() || row.ref_high.is_some();
+            let typed = if has_stored {
+                candidates
+                    .iter()
+                    .find(|c| (c.low, c.high) == (row.ref_low, row.ref_high))
+                    .cloned()
+            } else {
+                candidates.first().cloned()
+            };
+            if let Some(m) = typed {
+                check = Some(inverted(&m).unwrap_or_else(|| Check::pass("range")));
+                picked = inverted(&m).is_none().then(|| m.clone());
+                bands = vec![m];
+            } else if has_stored && !candidates.is_empty() {
+                check = Some(fail(
+                    "range",
+                    "range_bounds_mismatch",
+                    format!("stored bounds do not match {}", py_repr(pr)),
+                ));
+                operator_hint = candidates
+                    .into_iter()
+                    .find(|c| c.low.is_some() == row.ref_low.is_some() && c.high.is_some() == row.ref_high.is_some())
+                    .filter(|c| inverted(c).is_none());
+            } else {
+                check = Some(fail(
+                    "range",
+                    "range_parse",
+                    format!("cannot read the range {}", py_repr(pr)),
+                ));
+            }
+        } else {
+            bands = parse_range(pr, lang, range_unit)?;
+            if bands.is_empty() {
+                check = Some(fail(
+                    "range",
+                    "range_parse",
+                    format!("cannot read the range {}", py_repr(pr)),
+                ));
+            } else if let Some(r) = pick_range_at(&bands, ctx.sex(), ctx.age_at_precision()).cloned() {
+                check = Some(inverted(&r).unwrap_or_else(|| Check::pass("range")));
+                picked = inverted(&r).is_none().then_some(r);
+            } else {
+                check = Some(fail(
+                    "range",
+                    "range_parse",
+                    "no printed range applies to this profile's sex and age".into(),
+                ));
+            }
+        }
+    }
+
+    let row_applies = row.ref_applies.and_then(non_empty_applies);
+    let numeric_value = row.numeric_value;
+    let received = basis.source == BoundsSource::Received;
+    let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
+
+    if numeric_value && !crate::units::same_scale(range_unit, row.unit.as_deref()) {
+        // a number on another scale, and the range text reads the same in its unit: no cutoff of
+        // this range judges it
+        let outcome = if received {
+            RangeOutcome::Received {
+                low: row.ref_low,
+                high: row.ref_high,
+                applies: row_applies,
+                band: None,
+            }
+        } else {
+            RangeOutcome::None
+        };
+        return Ok((outcome, check));
+    }
+
+    if row.fresh {
+        // a new row: the band picked now judges it, and a number stores its bounds
+        let outcome = match picked {
+            Some(band) if numeric_value => RangeOutcome::Band(band),
+            Some(band) => RangeOutcome::PrintedBand(band),
+            None => RangeOutcome::None,
+        };
+        return Ok((outcome, check));
+    }
+
+    if stored_bounds && received {
+        let kept = received_range(row);
+        if numeric_value && inverted(&kept).is_none() {
+            return Ok((RangeOutcome::KeptStored(kept), check));
+        }
+        // stored as received; the printed band judges a number, only a text band a text value
+        let band = picked.filter(|b| numeric_value || (b.low.is_none() && b.high.is_none()));
+        let check = if numeric_value {
+            inverted(&kept).or(check)
+        } else {
+            check
+        };
+        return Ok((
+            RangeOutcome::Received {
+                low: row.ref_low,
+                high: row.ref_high,
+                applies: row_applies,
+                band,
+            },
+            check,
+        ));
+    }
+
+    if stored_bounds && numeric_value {
+        // Printed or typed bounds of a number. Re-pick only when the stored bounds are a band of
+        // the printed range (with the applicability stored) and the band picked now is numeric;
+        // otherwise the stored numbers judge, so a missing sex or birth date or a text-only band
+        // never drops an H/L flag (#261).
+        if let Some(new_band) = &picked {
+            let band_derived = match &row_applies {
+                Some(applies) => {
+                    !needs_unknown_demographic(applies, ctx)
+                        && bands
+                            .iter()
+                            .any(|r| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == *applies)
+                }
+                None => {
+                    bands.len() >= 2
+                        && bands.iter().any(|r| {
+                            (r.low, r.high) == (row.ref_low, row.ref_high) && non_empty_applies(&r.applies_to).is_none()
+                        })
+                }
+            };
+            if band_derived && (new_band.low.is_some() || new_band.high.is_some()) {
+                return Ok((RangeOutcome::Band(new_band.clone()), check));
+            }
+        }
+        let r = stored_numeric_range(row, picked.or(operator_hint))?;
+        return Ok((RangeOutcome::KeptStored(r), check));
+    }
+
+    // no numeric bounds to keep: none stored, or printed or typed bounds of a text value
+    if let Some(applies) = &row_applies
+        && (picked.is_none() || needs_unknown_demographic(applies, ctx))
+    {
+        // A conflicting tie between equally specific bands must not fall back to judging with the
+        // historical band; keep the stored applicability with no judging band.
+        let conflicting_tie = !bands.is_empty()
+            && picked.is_none()
+            && crate::text::has_conflicting_tie(&bands, ctx.sex(), ctx.age_at_precision());
+        let band = if conflicting_tie {
+            None
+        } else {
+            bands
+                .iter()
+                .find(|r| r.applies_to == *applies && inverted(r).is_none())
+                .cloned()
+        };
+        return Ok((
+            RangeOutcome::KeptApplies {
+                applies: applies.clone(),
+                band,
+            },
+            check,
+        ));
+    }
+
+    // a row that stores no numeric bounds never gains them: the band judges it
+    let outcome = picked.map_or(RangeOutcome::None, RangeOutcome::PrintedBand);
+    Ok((outcome, check))
+}
+
+/// Received bounds as they judge: both endpoints inclusive, as FHIR defines them (a synthesized
+/// `< 5` never makes a received upper bound of 5 strict), with the applicability stored.
+fn received_range(row: &RangeInput<'_>) -> RefRange {
+    RefRange {
+        low: row.ref_low,
+        high: row.ref_high,
+        text: row.printed_ref_range.unwrap_or_default().into(),
+        applies_to: row
+            .ref_applies
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new())),
+        low_inclusive: true,
+        high_inclusive: true,
+        text_code: None,
+    }
+}
+
+fn stored_numeric_range(row: &RangeInput<'_>, parsed: Option<RefRange>) -> Result<RefRange> {
     let applies_to = row
         .ref_applies
-        .clone()
         .filter(|v| !v.is_null())
+        .cloned()
         .unwrap_or_else(|| Value::Object(Map::new()));
     let matches_bounds = |r: &RefRange| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == applies_to;
     if let Some(range) = parsed.as_ref().filter(|range| matches_bounds(range)) {
         return Ok(range.clone());
     }
 
-    // The bounds already stored for this row identify its printed range. Recover its operator
-    // even if the correction's locale or unit reads the printed number differently.
-    let text = row.printed_ref_range.as_deref().unwrap_or_default();
-    if !text.is_empty() {
-        if let Some(range) = parse_range(text, lang, unit)?.into_iter().find(matches_bounds) {
-            return Ok(range);
-        }
-        // a range typed by hand ("<.5", "<= 1,234") is read the way the form reads it
-        if let Some(range) = crate::text::parse_manual_range(text).filter(matches_bounds) {
-            return Ok(range);
-        }
-        for lang in tables::LANGS {
-            if let Some(range) = parse_range(text, lang, unit)?.into_iter().find(matches_bounds) {
-                return Ok(range);
-            }
-        }
+    // The bounds already stored for this row identify its printed range: recover its operator.
+    let text = row.printed_ref_range.unwrap_or_default();
+    if let Some(range) = find_matching_band(text, &row.basis.lang, row.basis.unit.as_deref(), matches_bounds)? {
+        return Ok(range);
     }
     let (low_inclusive, high_inclusive) = parsed
         .filter(|r| {
@@ -708,23 +1724,1011 @@ pub fn stored_numeric_range(
     })
 }
 
-fn reparse(
-    printed: &str,
-    lang: &str,
-    unit: Option<&str>,
-    sex: Option<&str>,
-    age: Option<i32>,
-) -> Result<Option<RefRange>> {
-    let ranges = parse_range(printed, lang, unit)?;
-    Ok(pick_range(&ranges, sex, age).cloned())
+/// The flag stored for a lab row: the one its range gives, else, for a row whose bounds its source
+/// sent, the interpretation the source sent (kept as the printed flag). Every writer and rederive
+/// store this, so a received `H` without a range is kept and a range always wins.
+fn stored_flag(derived: Option<String>, basis: &RefBasis, printed_flag: Option<&str>) -> Option<String> {
+    derived.or_else(|| {
+        (basis.source == BoundsSource::Received)
+            .then(|| crate::text::printed_flag_code(printed_flag).map(String::from))
+            .flatten()
+    })
+}
+
+/// Lane A's judge for rows core commits as they stand (a review-queue accept, an amended report,
+/// an agent's proposal): the range, bounds, flag and basis rederive gives `obs` stored with `timing`.
+/// The columns of a lab row the derived layer is computed from.
+struct LayerIn<'a> {
+    printed_name: &'a str,
+    unit: Option<UnitInput<'a>>,
+    value_num: Option<Decimal>,
+    value_cmp: Option<&'a str>,
+    value_code: Option<&'a str>,
+    printed_value: &'a str,
+    printed_flag: Option<&'a str>,
+    specimen: Option<&'a str>,
+    method: Option<&'a str>,
+    /// True when the reviewer explicitly supplied `method` in `ObservationEdit`, so `derived_layer`
+    /// keeps it rather than stripping it via `source_method` when it matches a unit note.
+    method_edited: bool,
+    loinc: Option<&'a str>,
+    /// the row's LOINC is received truth: committed by an import, or sent by a FHIR source
+    received: bool,
+    /// the language of the row's report, which names are resolved in
+    lang: &'a str,
+    provider: Option<&'a str>,
+    household_id: Uuid,
+    /// the row's profile: the aliases saved for it apply too
+    profile_id: Uuid,
+}
+
+/// The derived layer (LOINC, alias group, UCUM unit, canonical value, method and the stored flag)
+/// that `rederive` stores for a row judged by `resolved`. The review-queue judge stores it too, so
+/// an accepted edit of the value, unit or name stores what rederive would. None when the row would
+/// lose the LOINC it has: rederive then leaves the row alone.
+async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &ResolvedRange) -> Result<Option<Derived>> {
+    // A supplied code outside the cut is still evidence. Never replace it by guessing from the name
+    // when an unrelated alias triggers re-derivation.
+    let keep_code = x
+        .loinc
+        .filter(|l| x.received || !tables::loinc_codes().contains_key(*l));
+    let (printed_unit, unit_ucum) = match x.unit {
+        Some(UnitInput::Ucum(code)) => (None, Some(code)),
+        Some(UnitInput::Display(text)) => (Some(text), None),
+        None => (None, None),
+    };
+    // A method the unit note implied (`mg/dL (calc)`) is not the source's: passed back as one it
+    // would beat an alias saved since. The note is read again, last, as on import, unless the
+    // reviewer explicitly edited `method`.
+    let method = if x.method_edited {
+        x.method.filter(|m| matches!(*m, "direct" | "calculated"))
+    } else {
+        crate::units::source_method(
+            x.method.filter(|m| matches!(*m, "direct" | "calculated")),
+            printed_unit.or(unit_ucum),
+            x.received,
+        )
+    };
+    let (mut derived, _res, _) = derive(
+        Some(&mut *conn),
+        &DeriveIn {
+            printed_name: x.printed_name,
+            printed_unit,
+            unit_ucum,
+            value: x.value_num,
+            comparator: x.value_cmp,
+            text_code: x.value_code,
+            printed_value: Some(x.printed_value),
+            range: resolved.range(),
+            printed_flag: x.printed_flag,
+            lang: x.lang,
+            specimen: x.specimen,
+            method,
+            provider: x.provider,
+            loinc: keep_code,
+            household_id: Some(x.household_id),
+            profile_id: Some(x.profile_id),
+        },
+    )
+    .await?;
+    if derived.loinc.is_none() && x.loinc.is_some() {
+        return Ok(None);
+    }
+    if x.received
+        && derived.unit_ucum.is_none()
+        && let Some(UnitInput::Ucum(code)) = x.unit
+    {
+        derived.unit_ucum = Some(code.to_string());
+    }
+    derived.interpretation = stored_flag(derived.interpretation.take(), resolved.basis(), x.printed_flag);
+    Ok(Some(derived))
+}
+
+/// The reader of the `referenceRange`s of an Observation or one of its components, as the FHIR
+/// importer reads them (lane C installs it, [`register_sent_ranges`]).
+pub type SentRanges = fn(&Value) -> Vec<crate::SentRange>;
+
+static SENT_RANGES: std::sync::RwLock<Option<SentRanges>> = std::sync::RwLock::new(None);
+
+/// Install the FHIR importer's reader of sent ranges, so a review accept reads a queued row's
+/// ranges as its import did.
+pub fn register_sent_ranges(reader: SentRanges) {
+    if let Ok(mut r) = SENT_RANGES.write() {
+        *r = Some(reader);
+    }
+}
+
+/// The ranges `resource` sent with the part a row's value came from ([`ValuePart`]); none when the
+/// part cannot be told.
+fn sent_ranges(resource: &Value, part: ValuePart, loinc: Option<&str>) -> Result<Vec<crate::SentRange>> {
+    let reader = SENT_RANGES.read().ok().and_then(|r| *r).ok_or(Error::NotImplemented(
+        "reading a FHIR row's sent ranges: the FHIR importer is not registered",
+    ))?;
+    Ok(ownhealth_core::fhir::value_part(resource, part, loinc)
+        .map(|p| reader(&Value::Object(p.clone())))
+        .unwrap_or_default())
+}
+
+/// Whether the unit of a kept reference bound is known or cannot be told.
+///
+/// Distinguishes a bound that is genuinely unitless (`Known(None)`, e.g. from a stored `RefBasis`,
+/// `REF_BASIS_UNITLESS_EXTENSION`, or a known unitless analyte such as INR/pH) from a legacy
+/// queued FHIR item where neither the source value nor the range carried any unit (`Unknown`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeptUnit {
+    Known(Option<String>),
+    Unknown,
+}
+
+/// The unit a source sent the kept bound with: that of every sent range with that bound, when they
+/// agree (a range sent with no unit is on the value's scale, as the importer reads it); `Unknown`
+/// when no sent range has it, when they disagree, or when a legacy item omits units on both the
+/// value and the range and is neither explicitly unitless nor a known unitless analyte.
+fn kept_sent_unit(
+    ranges: &[crate::SentRange],
+    kept: &ownhealth_core::observations::KeptBound,
+    value_unit: Option<&str>,
+    known_unitless: bool,
+) -> KeptUnit {
+    let mut resolved = ranges
+        .iter()
+        .filter(|r| if kept.high { r.high } else { r.low } == Some(kept.value))
+        .map(|r| {
+            if r.unitless_bounds {
+                KeptUnit::Known(None)
+            } else if let Some(u) = r.unit.clone().or_else(|| value_unit.map(str::to_string)) {
+                KeptUnit::Known(Some(u))
+            } else if known_unitless {
+                KeptUnit::Known(None)
+            } else {
+                KeptUnit::Unknown
+            }
+        });
+    let Some(KeptUnit::Known(first)) = resolved.next() else {
+        return KeptUnit::Unknown;
+    };
+    if resolved.all(|u| matches!(u, KeptUnit::Known(ref u) if crate::units::same_scale(u.as_deref(), first.as_deref())))
+    {
+        KeptUnit::Known(first)
+    } else {
+        KeptUnit::Unknown
+    }
+}
+
+/// The unit the FHIR source originally sent with the row's value (ignoring any reviewer unit
+/// edit), read through `value_ucum` and the sent `valueQuantity`. Never falls back to the
+/// reviewer's edited `obs.printed_unit` when the sent value carried no unit.
+fn original_fhir_value_unit(obs: &ObservationIn, part: Option<ValuePart>) -> Option<String> {
+    let orig_source = value_ucum(
+        ValueSource::committing(obs, part),
+        ReviewedUnit::Edit(&Edited::default()),
+    );
+    let orig_display = part
+        .and(obs.fhir.as_ref().map(Received::sent))
+        .and_then(|r| ownhealth_core::fhir::value_part(r, part.unwrap_or_default(), obs.loinc.as_deref()))
+        .and_then(|p| p.get("valueQuantity"))
+        .and_then(|q| {
+            q.get("unit")
+                .and_then(Value::as_str)
+                .or_else(|| q.get("code").and_then(Value::as_str))
+        });
+    crate::units::unit_of(orig_source.as_deref(), orig_display)
+}
+
+/// The unit a FHIR source sent for a legacy row's stored `(low, high)` bounds, when every matching
+/// sent range agrees on scale; none when matching ranges disagree on scale or none match.
+fn sent_bounds_unit(
+    ranges: &[crate::SentRange],
+    low: Option<Decimal>,
+    high: Option<Decimal>,
+    orig_value_unit: Option<&str>,
+) -> Option<Option<String>> {
+    let mut units = ranges.iter().filter(|r| (r.low, r.high) == (low, high)).map(|r| {
+        if r.unitless_bounds {
+            None
+        } else {
+            r.unit.clone().or_else(|| orig_value_unit.map(str::to_string))
+        }
+    });
+    let first = units.next()?;
+    units
+        .all(|u| crate::units::same_scale(u.as_deref(), first.as_deref()))
+        .then_some(first)
+}
+
+/// Recompute `unit_ucum`, `unit_canonical`, and `value_canonical` from the row's current
+/// `value_num`, `value_unit`, and `alias_group` without overwriting `loinc` / `alias_group`.
+pub fn derive_canonical_fields(obs: &mut ObservationIn, value_unit: Option<String>) -> Result<()> {
+    let unit_ucum = crate::units::read_unit(value_unit.as_deref(), crate::units::UnitOrigin::UcumCode);
+    let canonical = crate::canonical_unit(&obs.alias_group).filter(|unit| !unit.is_empty());
+    let value_canonical = match (obs.value_num, unit_ucum.as_deref(), canonical.as_deref()) {
+        (Some(value), Some(from), Some(to)) => crate::convert(value, from, to, &obs.alias_group)?,
+        _ => None,
+    };
+    obs.unit_ucum = unit_ucum;
+    obs.value_canonical = value_canonical;
+    obs.unit_canonical = canonical;
+    Ok(())
+}
+
+/// Strip thousands-separator commas (a comma followed by exactly 3 digits, starting with `[1-9]`,
+/// e.g. `1,200` -> `1200` or `1,200,000` -> `1200000`) from a typed range string, returning `Some`
+/// only when every comma-containing numeric token is a standalone valid thousands-grouped integer
+/// (never matching after `.`/`,`/word chars like `1.2,000` and never mixing decimal-comma like
+/// `0,350` with thousands-comma like `4,940` in the same range).
+fn strip_thousands_commas(text: &str) -> Option<String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static NUM_TOKEN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[0-9][0-9.,]*").ok());
+    static THOUSANDS: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[1-9]\d{0,2}(?:,\d{3})+$").ok());
+    let (Some(num_token), Some(thousands)) = (NUM_TOKEN.as_ref(), THOUSANDS.as_ref()) else {
+        return None;
+    };
+
+    let bytes = text.as_bytes();
+    let mut has_thousands = false;
+    for m in num_token.find_iter(text) {
+        let tok = m.as_str();
+        if !tok.contains(',') {
+            continue;
+        }
+        // Reject tokens immediately preceded or followed by a word char, `.` or `,`.
+        let prev_bad = m.start() > 0 && bytes[m.start() - 1].is_ascii_alphanumeric()
+            || (m.start() > 0 && matches!(bytes[m.start() - 1], b'_' | b'.' | b','));
+        let next_bad = m.end() < bytes.len()
+            && (bytes[m.end()].is_ascii_alphanumeric() || matches!(bytes[m.end()], b'_' | b'.' | b','));
+        if prev_bad || next_bad || !thousands.is_match(tok) {
+            return None;
+        }
+        has_thousands = true;
+    }
+    if !has_thousands {
+        return None;
+    }
+    Some(
+        num_token
+            .replace_all(text, |caps: &regex::Captures<'_>| {
+                let tok = &caps[0];
+                if tok.contains(',') {
+                    tok.replace(',', "")
+                } else {
+                    tok.to_string()
+                }
+            })
+            .into_owned(),
+    )
+}
+
+/// Extract the numeric/comparator core of a typed reference-range string, trying both numeric
+/// grammars on the full text first (`parse_manual_range` and thousands-grouped integers like
+/// `1,200,000 - 2,200,000`), and stripping a trailing display unit token (e.g. `"100 - 130 mmHg"`
+/// -> `"100 - 130"`) ONLY when that tail reads as `Display` on the same scale as `value_unit`.
+fn typed_bounds_core<'a>(text: &'a str, value_unit: Option<&str>) -> Option<&'a str> {
+    if crate::text::parse_manual_range(text).is_some()
+        || strip_thousands_commas(text).is_some_and(|t| crate::text::parse_manual_range(&t).is_some())
+    {
+        return Some(text);
+    }
+    let trimmed = text.trim();
+    let (prefix, tail) = trimmed.rsplit_once(char::is_whitespace)?;
+    let bare_number = tail
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '+' | '-'));
+    if bare_number
+        || !tail
+            .chars()
+            .any(|c| c.is_alphabetic() || matches!(c, '%' | '°' | 'µ' | 'μ'))
+    {
+        return None;
+    }
+    let tail_unit = crate::units::read_unit(Some(tail), crate::units::UnitOrigin::Display)?;
+    if !crate::units::same_scale(Some(&tail_unit), value_unit) {
+        return None;
+    }
+    Some(prefix.trim())
+}
+
+/// Parse typed reference-range text (with an optional trailing display unit token on the same scale
+/// as `value_unit`) into its candidate [`RefRange`] readings. When the text contains a
+/// comma-thousands group (a comma followed by exactly 3 digits, e.g. `1,200 - 2,200`), returns both
+/// the decimal-comma reading (`1.2 - 2.2`) and the thousands-comma reading (`1200 - 2200`) so typed
+/// bounds disambiguate them.
+pub fn parse_typed_bounds_candidates(text: &str, value_unit: Option<&str>) -> Vec<RefRange> {
+    let Some(core) = typed_bounds_core(text, value_unit) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(primary) = crate::text::parse_manual_range(core) {
+        out.push(primary);
+    }
+    if let Some(thousands_text) = strip_thousands_commas(core)
+        && let Some(alt) = crate::text::parse_manual_range(&thousands_text)
+        && !out.iter().any(|r| (r.low, r.high) == (alt.low, alt.high))
+    {
+        out.push(alt);
+    }
+    out
+}
+
+/// Parse typed reference-range text (with an optional trailing display unit token on the same scale
+/// as `value_unit`) using the shared typed-range reader.
+pub fn parse_typed_bounds_text(text: &str, value_unit: Option<&str>) -> Option<RefRange> {
+    parse_typed_bounds_candidates(text, value_unit).into_iter().next()
+}
+
+fn validate_typed_bounds(
+    printed_ref_range: Option<&str>,
+    ref_low: Option<Decimal>,
+    ref_high: Option<Decimal>,
+    value_unit: Option<&str>,
+) -> Result<()> {
+    if let Some(text) = printed_ref_range {
+        let candidates = parse_typed_bounds_candidates(text, value_unit);
+        if candidates.is_empty() {
+            return Err(Error::Invalid("Reference range could not be understood.".into()));
+        }
+        if !candidates.iter().any(|c| (c.low, c.high) == (ref_low, ref_high)) {
+            return Err(Error::Invalid(
+                "The reference range and the typed bounds disagree.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_kept_bound(
+    obs: &ObservationIn,
+    edited: &Edited,
+    part: Option<ValuePart>,
+    value_unit: Option<&str>,
+    orig_fhir_unit: Option<&str>,
+) -> Result<()> {
+    let Some(kept) = &edited.kept_bound else {
+        return Ok(());
+    };
+    let sent = part.and(obs.fhir.as_ref().map(Received::sent));
+    let part = part.unwrap_or_default();
+    let known_unitless = crate::resolve::effective_unit(&obs.alias_group, None, false, None).is_some();
+    let unit = match (&kept.unit, sent) {
+        (Some(unit), _) => KeptUnit::Known(unit.clone()),
+        // a row queued before its basis was stored: the unit its source sent the bound with
+        (None, Some(resource)) => {
+            let ranges = sent_ranges(resource, part, obs.loinc.as_deref())?;
+            kept_sent_unit(&ranges, kept, orig_fhir_unit, known_unitless)
+        }
+        // printed or typed bounds of a row with no basis were read in the pre-edit value's unit
+        (None, None) => {
+            if edited.unit {
+                match UnitInput::from_pair(edited.previous_unit_ucum.as_deref(), edited.previous_display.as_deref())
+                    .and_then(UnitInput::resolve)
+                {
+                    Some(prev) => KeptUnit::Known(Some(prev)),
+                    None if known_unitless => KeptUnit::Known(None),
+                    None => KeptUnit::Unknown,
+                }
+            } else {
+                KeptUnit::Known(value_unit.map(str::to_string))
+            }
+        }
+    };
+    match unit {
+        KeptUnit::Known(unit) if crate::units::same_scale(unit.as_deref(), value_unit) => Ok(()),
+        KeptUnit::Known(unit) => Err(Error::Invalid(format!(
+            "The kept reference bound is in {}, not in the value's unit: type both bounds, or clear the other one.",
+            unit.as_deref().unwrap_or("no unit")
+        ))),
+        KeptUnit::Unknown => Err(Error::Invalid(
+            "The unit of the kept reference bound cannot be told: type both bounds, or clear the other one.".into(),
+        )),
+    }
+}
+
+fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edited) -> Result<ObservationIn> {
+    let received = part.is_some();
+    let mut orig_src = ValueSource::committing(&obs, part);
+    orig_src.carried_ucum = None;
+    orig_src.unit_cleared = false;
+    let orig_fhir_unit = value_ucum(orig_src, ReviewedUnit::Stored).filter(|c| crate::units::is_strict_ucum(c));
+    let explicit_code = if edited.unit {
+        edited.ucum.clone()
+    } else {
+        value_ucum(ValueSource::committing(&obs, part), ReviewedUnit::Edit(edited))
+            .filter(|c| crate::units::is_strict_ucum(c))
+    };
+    let non_lab_unit = crate::units::unit_of(explicit_code.as_deref(), obs.printed_unit.as_deref());
+    let orig_fhir_display = original_fhir_value_unit(&obs, part);
+    validate_kept_bound(
+        &obs,
+        edited,
+        part,
+        non_lab_unit.as_deref(),
+        orig_fhir_display.as_deref(),
+    )?;
+    if edited.bounds {
+        validate_typed_bounds(
+            obs.printed_ref_range.as_deref(),
+            obs.ref_low,
+            obs.ref_high,
+            non_lab_unit.as_deref(),
+        )?;
+    }
+    if edited.unit || edited.bounds {
+        let mut basis = if edited.bounds {
+            let mut b = read_basis(
+                BoundsSource::Typed,
+                UnitInput::from_stored(non_lab_unit.as_deref()),
+                "en",
+            );
+            if let Some(prev) = obs.ref_basis.as_ref() {
+                b.keep_identity = prev.keep_identity;
+                b.keep_method = prev.keep_method;
+                b.carried_ucum.clone_from(&prev.carried_ucum);
+                b.reexpressed = prev.reexpressed;
+                b.unit_cleared = prev.unit_cleared;
+            }
+            b
+        } else {
+            obs.ref_basis.clone().unwrap_or_else(|| {
+                read_basis(
+                    if received {
+                        BoundsSource::Received
+                    } else {
+                        BoundsSource::Printed
+                    },
+                    UnitInput::from_stored(orig_fhir_unit.as_deref().or(non_lab_unit.as_deref())),
+                    "en",
+                )
+            })
+        };
+        if edited.unit {
+            basis.carried_ucum = carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref()).or_else(|| {
+                received
+                    .then(|| non_lab_unit.clone())
+                    .flatten()
+                    .filter(|u| Some(u.as_str()) != orig_fhir_unit.as_deref())
+            });
+            basis.unit_cleared =
+                received && edited.ucum.is_none() && crate::units::is_absent_unit(obs.printed_unit.as_deref());
+            basis.reexpressed =
+                edited.archive_reexpression && !edited.display_unit_sent && basis.carried_ucum.is_some();
+            if !edited.bounds
+                && (obs.ref_low.is_some() || obs.ref_high.is_some())
+                && let (Some(from_u), Some(to_u)) = (basis.unit.as_deref(), non_lab_unit.as_deref())
+                && from_u != to_u
+            {
+                let conv = |v: Option<Decimal>| -> Result<Option<Decimal>> {
+                    match v {
+                        Some(v) => crate::convert(v, from_u, to_u, &obs.alias_group),
+                        None => Ok(None),
+                    }
+                };
+                let low = conv(obs.ref_low)?;
+                let high = conv(obs.ref_high)?;
+                if (obs.ref_low.is_none() || low.is_some()) && (obs.ref_high.is_none() || high.is_some()) {
+                    obs.ref_low = low;
+                    obs.ref_high = high;
+                    basis.unit = Some(to_u.to_string());
+                    basis.unit_display_only = UnitInput::from_stored(Some(to_u))
+                        .and_then(UnitInput::as_ucum)
+                        .is_none();
+                }
+            }
+        }
+        obs.ref_basis = Some(basis);
+    }
+    Ok(obs)
+}
+
+/// The judge every lab writer that commits through core runs a row through (registered with
+/// [`register_judge`]; the demo seeder calls it directly): the row as rederive would store it.
+pub fn judge<'c>(
+    conn: &'c mut PgConnection,
+    mut obs: ObservationIn,
+    timing: EffectiveTiming,
+    part: Option<ValuePart>,
+    edited: &'c Edited,
+) -> BoxFuture<'c, Result<ObservationIn>> {
+    Box::pin(async move {
+        if obs.category != "laboratory" {
+            return judge_non_lab(obs, part, edited);
+        }
+        // a row a FHIR source sent: its codes are received truth, and its value's unit is read on
+        // the part of the resource it came from
+        let received = part.is_some();
+        let (doc_lang, provider, household_id): (Option<String>, Option<String>, Uuid) = sqlx::query_as(
+            "select d.language, d.provider_name, p.household_id from profile p \
+             left join document d on d.id = $2 where p.id = $1",
+        )
+        .bind(obs.profile_id)
+        .bind(obs.document_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let doc_lang = edited
+            .lang
+            .as_deref()
+            .map(|l| known_lang(Some(l)))
+            .unwrap_or_else(|| known_lang(doc_lang.as_deref()));
+        // archive approval opt-in: reconcile an explicit analyte identity edit (`loinc` /
+        // `alias_group`) against the LOINC table and keep the reviewer's chosen analyte
+        if edited.archive_reexpression
+            && (edited.loinc || edited.alias_group)
+            && let Some(code) = obs.loinc.as_deref().and_then(|code| tables::loinc_codes().get(code))
+        {
+            if edited.loinc && !edited.alias_group {
+                obs.alias_group.clone_from(&code.alias_group);
+            } else if edited.alias_group && obs.alias_group != code.alias_group {
+                if edited.loinc {
+                    return Err(Error::Invalid("This LOINC code uses a different analyte group.".into()));
+                }
+                obs.loinc = None;
+            }
+        }
+        let stored_keep_identity = obs.ref_basis.as_ref().is_some_and(|b| b.keep_identity);
+        let keep_method = if edited.method {
+            obs.method.is_some()
+        } else {
+            obs.ref_basis.as_ref().is_some_and(|b| b.keep_method)
+        };
+        let identity_changed = edited.name || edited.loinc || edited.alias_group;
+        if !edited.archive_reexpression
+            && identity_changed
+            && let Some(b) = obs.ref_basis.as_mut()
+        {
+            b.keep_identity = false;
+        }
+        let identity_edited = edited.keep_identity
+            || (edited.archive_reexpression && (edited.loinc || edited.alias_group))
+            || (stored_keep_identity && !identity_changed);
+        let pin_identity = edited.pin_identity
+            || (edited.archive_reexpression && (edited.loinc || edited.alias_group))
+            || (stored_keep_identity && !identity_changed);
+        let analyte_changed = edited.archive_reexpression
+            && edited
+                .previous_alias_group
+                .as_deref()
+                .is_some_and(|prev| prev != obs.alias_group);
+        // a code a reviewer gave must name a unit we read, on the scale of the display unit
+        if edited.unit
+            && let Some(code) = &edited.ucum
+        {
+            let read = crate::units::read_unit(Some(code), crate::units::UnitOrigin::UcumCode);
+            if read.is_none() {
+                return Err(Error::Invalid(format!(
+                    "unit_ucum: {code:?} is not a UCUM unit we read"
+                )));
+            }
+            if edited.display_unit_sent
+                && !crate::units::same_scale(
+                    crate::units::read_unit(obs.printed_unit.as_deref(), crate::units::UnitOrigin::Display).as_deref(),
+                    read.as_deref(),
+                )
+            {
+                return Err(Error::Invalid(
+                    "unit_ucum and printed_unit name units on different scales.".into(),
+                ));
+            }
+        }
+        // the unit the value is on: the code a reviewer gave, else (unit untouched) the code the
+        // source sent with the row's part; a new display unit alone is read as printed
+        let source = value_ucum(ValueSource::committing(&obs, part), ReviewedUnit::Edit(edited));
+        let value_unit = crate::units::unit_of(source.as_deref(), obs.printed_unit.as_deref());
+        // the original FHIR value unit (before any reviewer unit edit), used when interpreting
+        // unitless received bounds or re-picking sent ranges on a date change
+        let orig_fhir_unit = original_fhir_value_unit(&obs, part);
+        // the resource a FHIR source sent the row in, read on the part the row's value came from
+        let sent = part.and(obs.fhir.as_ref().map(Received::sent));
+        // a bound kept beside a typed one is stored and judged in the value's unit with it: it must
+        // have been read on the value's scale
+        validate_kept_bound(&obs, edited, part, value_unit.as_deref(), orig_fhir_unit.as_deref())?;
+        let part = part.unwrap_or_default();
+        // the language the range is read in: the one its basis names, else its resource's or report's
+        let resource = obs
+            .fhir
+            .as_ref()
+            .map(Received::sent)
+            .filter(|r| received && r.get("language").is_some());
+        let lang = match (&obs.ref_basis, resource) {
+            (Some(basis), _) => known_lang(Some(&basis.lang)),
+            (None, Some(resource)) => resource_language(resource),
+            (None, None) => doc_lang,
+        };
+        let ctx = JudgingContext::load(&mut *conn, obs.profile_id, timing).await?;
+        // a received range picked for a sex or an age is picked again, as the importer picks it, when
+        // a reviewer moves the row's date: the age it applies to is the age on the new date. Bounds
+        // or a range text a reviewer gave stay theirs
+        if edited.date
+            && !edited.bounds
+            && !edited.range
+            && let Some(resource) = sent
+            && obs
+                .ref_basis
+                .as_ref()
+                .is_none_or(|b| b.source == BoundsSource::Received)
+        {
+            let picked = crate::pick_sent_range_in(
+                &sent_ranges(resource, part, obs.loinc.as_deref())?,
+                &ctx,
+                orig_fhir_unit.as_deref(),
+                lang,
+            );
+            let bounds = picked.low.is_some() || picked.high.is_some();
+            // received bounds are on the scale of the unit sent with them, else on the original
+            // FHIR value's unit (never the reviewer's edited unit, and None if marked unitless);
+            // when endpoints conflicted in scale and the retained text names no unit, mark the
+            // basis inactive rather than falling back to the value's unit.
+            let mut basis = if picked.scale_conflict && picked.unit.is_none() {
+                read_basis(
+                    BoundsSource::Received,
+                    UnitInput::from_stored(orig_fhir_unit.as_deref()),
+                    lang,
+                )
+            } else {
+                let unit = if picked.unitless_bounds {
+                    None
+                } else {
+                    picked
+                        .unit
+                        .clone()
+                        .filter(|_| bounds || picked.scale_conflict)
+                        .or_else(|| orig_fhir_unit.clone())
+                };
+                read_basis(BoundsSource::Received, UnitInput::from_stored(unit.as_deref()), lang)
+            };
+            if picked.inactive || (picked.scale_conflict && picked.unit.is_none()) {
+                basis.inactive = true;
+            }
+            if let Some(prev) = obs.ref_basis.as_ref() {
+                basis.keep_identity = prev.keep_identity;
+                basis.keep_method = prev.keep_method;
+                basis.carried_ucum.clone_from(&prev.carried_ucum);
+                basis.reexpressed = prev.reexpressed;
+            }
+            obs.ref_low = picked.low;
+            obs.ref_high = picked.high;
+            obs.printed_ref_range = picked.text;
+            obs.ref_applies = picked.applies.filter(|a| !a.is_empty()).map(Value::Object);
+            obs.ref_basis = Some(basis);
+        }
+        let printed_bounds = match &obs.ref_basis {
+            Some(b) => b.source == BoundsSource::Printed,
+            None => !received,
+        };
+        // archive approval opt-in: when a reviewer re-expresses the unit of a printed row that
+        // already had structured bounds on another scale (for example mg/dL -> mmol/L on a PDF
+        // reading), convert both bounds into the saved unit while preserving the printed range
+        // text; clear both if they cannot be converted
+        let mut converted_printed = false;
+        let mut unconvertible_printed = false;
+        let prev_resolved_unit =
+            UnitInput::from_pair(edited.previous_unit_ucum.as_deref(), edited.previous_display.as_deref())
+                .and_then(UnitInput::resolve);
+        if edited.archive_reexpression
+            && edited.unit
+            && !edited.bounds
+            && !edited.range
+            && !analyte_changed
+            && printed_bounds
+            && (obs.ref_low.is_some() || obs.ref_high.is_some())
+            && let Some(from) = prev_resolved_unit.as_deref()
+            && !crate::units::same_scale(Some(from), value_unit.as_deref())
+        {
+            let convert_bound = |value: Option<Decimal>| match (value, value_unit.as_deref()) {
+                (None, _) => Some(None),
+                (Some(value), Some(to)) => crate::convert(value, from, to, &obs.alias_group)
+                    .ok()
+                    .flatten()
+                    .map(Some),
+                _ => None,
+            };
+            if let Some((low, high)) = convert_bound(obs.ref_low).zip(convert_bound(obs.ref_high)) {
+                obs.ref_low = low;
+                obs.ref_high = high;
+                converted_printed = true;
+            } else {
+                obs.ref_low = None;
+                obs.ref_high = None;
+                obs.ref_applies = None;
+                unconvertible_printed = true;
+            }
+        }
+        let reread_printed = edited.unit && printed_bounds && !converted_printed && !unconvertible_printed;
+        let mut basis = if edited.bounds {
+            // typed bounds: a typed range, which reads the same in every unit
+            read_basis(
+                BoundsSource::Typed,
+                UnitInput::from_stored(value_unit.as_deref()),
+                RANGE_DEFAULT_LANG,
+            )
+        } else if unconvertible_printed {
+            // the printed range stays on its original unit's scale so it does not judge the new unit
+            match obs.ref_basis.as_ref().and_then(|b| b.unit.as_deref()) {
+                Some(prev_unit) => read_basis(BoundsSource::Printed, UnitInput::from_stored(Some(prev_unit)), lang),
+                None => read_basis(
+                    BoundsSource::Printed,
+                    UnitInput::from_pair(edited.previous_unit_ucum.as_deref(), edited.previous_display.as_deref()),
+                    lang,
+                ),
+            }
+        } else if edited.range || reread_printed || converted_printed {
+            // a range text a reviewer edited is read now as printed, in the value's unit; so is the
+            // printed range of a row whose unit a reviewer corrected, since the range was printed
+            // for the unit the reviewer read off the report (received and typed bounds keep theirs)
+            read_basis(
+                BoundsSource::Printed,
+                UnitInput::from_stored(value_unit.as_deref()),
+                lang,
+            )
+        } else {
+            match obs.ref_basis.clone() {
+                // normalize a basis written outside this crate without re-parsing an already
+                // resolved UCUM unit as display text, preserving `inactive`, `keep_identity`,
+                // and `carried_ucum`
+                Some(basis) => {
+                    let mut b = read_basis(basis.source, UnitInput::from_stored(basis.unit.as_deref()), &basis.lang);
+                    b.inactive = basis.inactive;
+                    b.keep_identity = basis.keep_identity;
+                    b.keep_method = basis.keep_method;
+                    b.carried_ucum = basis.carried_ucum;
+                    b.reexpressed = basis.reexpressed;
+                    b.unit_cleared = basis.unit_cleared;
+                    b
+                }
+                None => {
+                    if received {
+                        if let Some(resource) = sent
+                            && (obs.ref_low.is_some() || obs.ref_high.is_some())
+                        {
+                            let ranges = sent_ranges(resource, part, obs.loinc.as_deref())?;
+                            match sent_bounds_unit(&ranges, obs.ref_low, obs.ref_high, orig_fhir_unit.as_deref()) {
+                                Some(unit) => {
+                                    read_basis(BoundsSource::Received, UnitInput::from_stored(unit.as_deref()), lang)
+                                }
+                                None => {
+                                    // Matching ranges disagree on scale (or none match): keep bounds
+                                    // as evidence only without judging against them.
+                                    let mut b = read_basis(
+                                        BoundsSource::Received,
+                                        UnitInput::from_stored(orig_fhir_unit.as_deref()),
+                                        lang,
+                                    );
+                                    b.inactive = true;
+                                    b
+                                }
+                            }
+                        } else {
+                            read_basis(
+                                BoundsSource::Received,
+                                UnitInput::from_stored(orig_fhir_unit.as_deref()),
+                                lang,
+                            )
+                        }
+                    } else {
+                        read_basis(
+                            BoundsSource::Printed,
+                            UnitInput::from_stored(value_unit.as_deref()),
+                            lang,
+                        )
+                    }
+                }
+            }
+        };
+        basis.carried_ucum = if edited.unit {
+            carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref()).or_else(|| {
+                // On a received FHIR row whose immutable `source_fhir` still carries the original
+                // `valueQuantity.code`, a reviewer unit edit (even when the new code matches
+                // `printed_unit`) must record `carried_ucum` so `explicit_ucum` overrides the
+                // original FHIR code on trend, rules, and rederive.
+                received.then(|| value_unit.clone()).flatten().filter(|u| {
+                    let mut orig_src = ValueSource::committing(&obs, received.then_some(part));
+                    orig_src.carried_ucum = None;
+                    orig_src.unit_cleared = false;
+                    let orig_code = value_ucum(orig_src, ReviewedUnit::Stored);
+                    Some(u.as_str()) != orig_code.as_deref()
+                })
+            })
+        } else {
+            carried_ucum_for(source.as_deref(), obs.printed_unit.as_deref())
+        };
+        basis.reexpressed = if edited.unit {
+            edited.archive_reexpression && !edited.display_unit_sent && basis.carried_ucum.is_some()
+        } else {
+            obs.ref_basis.as_ref().is_some_and(|b| b.reexpressed) && basis.carried_ucum.is_some()
+        };
+        basis.unit_cleared = if edited.unit {
+            received && edited.ucum.is_none() && crate::units::is_absent_unit(obs.printed_unit.as_deref())
+        } else {
+            obs.ref_basis.as_ref().is_some_and(|b| b.unit_cleared)
+        };
+        if edited.bounds {
+            // a range typed beside the bounds must say what the bounds say
+            validate_typed_bounds(
+                obs.printed_ref_range.as_deref(),
+                obs.ref_low,
+                obs.ref_high,
+                value_unit.as_deref(),
+            )?;
+        }
+        let clear_analyte_bounds = analyte_changed && !edited.bounds && !edited.range;
+        let resolved = if clear_analyte_bounds {
+            // the printed range text belonged to the original analyte: preserve the print as
+            // evidence only (`inactive = true`), clear both structured bounds, and do not
+            // interpret the new analyte against the old range now or on future rederive
+            obs.ref_low = None;
+            obs.ref_high = None;
+            obs.ref_applies = None;
+            let mut inactive_basis = basis.clone();
+            inactive_basis.inactive = true;
+            obs.ref_basis = Some(inactive_basis);
+            None
+        } else {
+            let input = if edited.bounds || edited.range || reread_printed {
+                let mut fresh = RangeInput::fresh(
+                    obs.printed_ref_range.as_deref(),
+                    obs.value_num,
+                    source.as_deref(),
+                    obs.printed_unit.as_deref(),
+                    &basis,
+                );
+                if edited.bounds {
+                    fresh.ref_low = obs.ref_low;
+                    fresh.ref_high = obs.ref_high;
+                }
+                fresh
+            } else {
+                RangeInput::committing(&obs, &basis, source.as_deref())
+            };
+            let resolved = resolve_stored_range(&input, &ctx)?;
+            obs.ref_low = resolved.ref_low();
+            obs.ref_high = resolved.ref_high();
+            obs.ref_applies = resolved.ref_applies();
+            obs.ref_basis = Some(resolved.basis().clone());
+            Some(resolved)
+        };
+        if let Some(b) = obs.ref_basis.as_mut() {
+            b.keep_method = keep_method;
+        }
+        if identity_edited {
+            // keep the reviewer's chosen analyte identity (or proposal identity); persist
+            // `keep_identity` on `ref_basis` only when `pin_identity` is set so unmapped
+            // proposals still pick up future table updates on `rederive`
+            if pin_identity && let Some(b) = obs.ref_basis.as_mut() {
+                b.keep_identity = true;
+            }
+            let canonical_unit_input =
+                UnitInput::from_pair(source.as_deref(), obs.printed_unit.as_deref()).and_then(UnitInput::as_ucum);
+            let keep_unreadable = received && !edited.unit && canonical_unit_input.is_none();
+            derive_canonical_fields(&mut obs, canonical_unit_input)?;
+            if keep_unreadable {
+                obs.unit_ucum = source.clone();
+            }
+            obs.interpretation = if let Some(resolved) = &resolved {
+                let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
+                    value: obs.value_num,
+                    comparator: obs.value_cmp.as_deref(),
+                    text_code: obs.value_code.as_deref(),
+                    printed_value: Some(&obs.printed_value),
+                    range: resolved.range(),
+                    printed_flag: obs.printed_flag.as_deref(),
+                });
+                stored_flag(interpretation, resolved.basis(), obs.printed_flag.as_deref())
+            } else {
+                None
+            };
+            obs.derivation_version = derivation_version();
+            return Ok(obs);
+        }
+        let Some(resolved) = resolved else {
+            return Ok(obs);
+        };
+        // the derived layer rederive stores for the row as it is committed: `source` comes solely
+        // from `explicit_ucum` (FHIR sent, carried, or reviewer-entered), which is a property of
+        // the measurement and survives analyte renames; derived `obs.unit_ucum` never enters here.
+        let layer_unit = UnitInput::from_pair(source.as_deref(), obs.printed_unit.as_deref());
+        let derived = derived_layer(
+            &mut *conn,
+            &LayerIn {
+                printed_name: &obs.printed_name,
+                unit: layer_unit,
+                value_num: obs.value_num,
+                value_cmp: obs.value_cmp.as_deref(),
+                value_code: obs.value_code.as_deref(),
+                printed_value: &obs.printed_value,
+                printed_flag: obs.printed_flag.as_deref(),
+                specimen: obs.specimen.as_deref(),
+                method: obs.method.as_deref(),
+                method_edited: keep_method,
+                loinc: obs.loinc.as_deref(),
+                received,
+                lang: doc_lang,
+                provider: provider.as_deref(),
+                household_id,
+                profile_id: obs.profile_id,
+            },
+            &resolved,
+        )
+        .await?;
+        match derived {
+            Some(d) => {
+                if !edited.archive_reexpression {
+                    let loinc_overridden = edited.loinc && d.loinc != obs.loinc;
+                    let group_overridden = edited.alias_group && d.alias_group != obs.alias_group;
+                    if loinc_overridden && group_overridden {
+                        return Err(Error::Invalid(
+                            "loinc and alias_group cannot be changed here: they are derived from the observation."
+                                .into(),
+                        ));
+                    }
+                    if loinc_overridden {
+                        return Err(Error::Invalid(
+                            "loinc cannot be changed here: it is derived from the observation.".into(),
+                        ));
+                    }
+                    if group_overridden {
+                        return Err(Error::Invalid(
+                            "alias_group cannot be changed here: it is derived from the observation.".into(),
+                        ));
+                    }
+                }
+                if edited.archive_reexpression
+                    && edited.name
+                    && !edited.loinc
+                    && !edited.alias_group
+                    && !edited.bounds
+                    && !edited.range
+                    && d.alias_group != obs.alias_group
+                {
+                    obs.ref_low = None;
+                    obs.ref_high = None;
+                    obs.ref_applies = None;
+                    if let Some(b) = obs.ref_basis.as_mut() {
+                        b.inactive = true;
+                    }
+                    obs.method = d.method;
+                    obs.loinc = d.loinc;
+                    obs.alias_group = d.alias_group;
+                    obs.unit_ucum = d.unit_ucum;
+                    obs.value_canonical = d.value_canonical;
+                    obs.unit_canonical = d.unit_canonical;
+                    obs.interpretation = None;
+                } else {
+                    obs.method = d.method;
+                    obs.loinc = d.loinc;
+                    obs.alias_group = d.alias_group;
+                    obs.unit_ucum = d.unit_ucum;
+                    obs.value_canonical = d.value_canonical;
+                    obs.unit_canonical = d.unit_canonical;
+                    obs.interpretation = d.interpretation;
+                }
+            }
+            None => {
+                // the row keeps the code it has, as rederive keeps it; recompute canonical fields
+                // so a value or unit edit never leaves stale `value_canonical`/`unit_ucum` behind
+                derive_canonical_fields(&mut obs, value_unit)?;
+                let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
+                    value: obs.value_num,
+                    comparator: obs.value_cmp.as_deref(),
+                    text_code: obs.value_code.as_deref(),
+                    printed_value: Some(&obs.printed_value),
+                    range: resolved.range(),
+                    printed_flag: obs.printed_flag.as_deref(),
+                });
+                obs.interpretation = stored_flag(interpretation, resolved.basis(), obs.printed_flag.as_deref());
+            }
+        }
+        Ok(obs)
+    })
 }
 
 /// Recompute the derived layer (loinc, alias group, canonical, interpretation) after a table change.
 ///
 /// Observation rows are immutable, so a changed row is superseded by a copy with the new derived
-/// layer and the same source; truth and parsed columns never change. Only current rows are touched
-/// (a provisional row waits for its final report). One `rederive_diff` review item lists what
-/// changed, and each touched profile gets a `state.rebuild` job. Returns the changed count.
+/// layer and the same source; truth columns never change, except that age/sex-banded `ref_low`,
+/// `ref_high`, and `ref_applies` parsed from `printed_ref_range` (never received FHIR bounds or
+/// hand-typed bounds) may be re-picked when the profile or date matches a different band. Only
+/// current rows are touched (a provisional row waits for its final report). One `rederive_diff`
+/// review item lists what changed, and each touched profile gets a `state.rebuild` job. Returns
+/// the changed count.
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {
     let version = derivation_version();
     let since = since.and_then(|d| {
@@ -735,7 +2739,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .map(|t| t.with_timezone(&Utc))
     });
     let sql = "select o.*, d.language as doc_lang, d.provider_name, p.household_id as household_id, \
-               p.sex_at_birth, p.birth_date, s.kind as src_kind \
+               p.sex_at_birth, p.birth_date, s.kind as src_kind, s.import_ref as src_import_ref \
                from observation o join profile p on p.id = o.profile_id left join src s on s.id = o.src_id \
                left join document d on d.id = o.document_id where o.status = 'current' and o.superseded_at is null \
                and o.category = 'laboratory' and ($1::uuid is null or o.profile_id = $1) \
@@ -749,61 +2753,89 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
     for row in rows {
         let r = &row.o;
-        let lang = printed_language(row.doc_lang.as_deref(), "en").locale;
-        let sex = row.sex_at_birth.as_deref();
-        let age_then = age_at(row.birth_date, r.local_date());
-        let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());
-        let parsed = printed_range
-            .map(|pr| reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then))
-            .transpose()?
-            .flatten();
-        let range = judging_range(r, parsed, lang, r.printed_unit.as_deref())?;
-        // a structured source's LOINC and UCUM code are truth: keep them, whoever accepted the row
+        let lang = known_lang(row.doc_lang.as_deref());
+        // a structured source's LOINC, UCUM code, and ref bounds are truth: keep them
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
-        let received = r.accepted_by == "import" || fhir_import;
-        // A supplied code outside the cut is still evidence. Never replace it by guessing
-        // from the name when an unrelated alias triggers re-derivation.
-        let keep_code = r
-            .loinc
-            .as_deref()
-            .filter(|l| received || !tables::loinc_codes().contains_key(*l));
-        // The received code is read exactly as the import read it, so replay and import agree.
-        let keep_unit = if fhir_import {
-            received_ucum(Some(&r.fhir), r.loinc.as_deref()).map(|u| crate::units::received_code(&u))
-        } else {
-            None
+        // the value's unit as every writer reads it: the code its source (or its reviewer) gave,
+        // else its display (with received FHIR codes read through `units::received_code`)
+        let source = value_ucum(
+            ValueSource::stored(fhir_import, r, row.src_import_ref.as_deref()),
+            ReviewedUnit::Stored,
+        );
+        // the range is read on the basis the row stores, as its writer read it
+        let basis = match r.basis() {
+            Some(basis) => basis.clone(),
+            None => {
+                let received_bounds =
+                    fhir_import || (r.supersedes.is_some() && has_fhir_bounds(&mut *conn, r.id).await?);
+                legacy_basis(r, received_bounds, lang, source.as_deref())
+            }
         };
-        let printed_unit = keep_unit
-            .as_deref()
-            .filter(|u| !u.is_empty())
-            .or(r.printed_unit.as_deref());
-        let method = r.method.as_deref().filter(|m| matches!(*m, "direct" | "calculated"));
-        let (derived, _res, _) = derive(
-            Some(&mut *conn),
-            &DeriveIn {
-                printed_name: &r.printed_name,
-                printed_unit,
-                unit_ucum: keep_unit.as_deref().filter(|u| !u.is_empty()),
+        // rederive stores the row's own timing again, so it judges on that timing's date
+        let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
+        let resolved = resolve_stored_range(&RangeInput::stored(r, &basis, source.as_deref()), &ctx)?;
+        let received = received(&r.accepted_by, row.src_kind.as_deref());
+        let derived = if basis.keep_identity {
+            // Reviewer-chosen analyte identity (e.g. archive approval or proposal accept): keep
+            // `loinc` and `alias_group` intact and recompute canonical value + interpretation.
+            let unit_ucum =
+                UnitInput::from_pair(source.as_deref(), r.printed_unit.as_deref()).and_then(UnitInput::as_ucum);
+            let canonical = crate::canonical_unit(&r.alias_group).filter(|unit| !unit.is_empty());
+            let value_canonical = match (r.value_num, unit_ucum.as_deref(), canonical.as_deref()) {
+                (Some(value), Some(from), Some(to)) => crate::convert(value, from, to, &r.alias_group)?,
+                _ => None,
+            };
+            let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
                 value: r.value_num,
                 comparator: r.value_cmp.as_deref(),
                 text_code: r.value_code.as_deref(),
                 printed_value: Some(&r.printed_value),
-                range: range.as_ref(),
+                range: resolved.range(),
                 printed_flag: r.printed_flag.as_deref(),
-                lang,
-                specimen: r.specimen.as_deref(),
-                method,
-                provider: row.provider_name.as_deref(),
-                loinc: keep_code,
-                household_id: Some(row.household_id),
-                profile_id: Some(r.profile_id),
-            },
-        )
-        .await?;
-        if derived.loinc.is_none() && r.loinc.is_some() {
-            continue; // never lose a code a row already had
-        }
-        let changed = diff(r, &derived);
+            });
+            Derived {
+                loinc: r.loinc.clone(),
+                alias_group: r.alias_group.clone(),
+                method: r.method.clone(),
+                unit_ucum: unit_ucum.or_else(|| fhir_import.then(|| source.clone()).flatten()),
+                value_canonical,
+                unit_canonical: canonical,
+                interpretation: stored_flag(interpretation, resolved.basis(), r.printed_flag.as_deref()),
+                specimen: r.specimen.clone(),
+            }
+        } else {
+            let Some(mut derived) = derived_layer(
+                &mut *conn,
+                &LayerIn {
+                    printed_name: &r.printed_name,
+                    unit: UnitInput::from_pair(source.as_deref(), r.printed_unit.as_deref()),
+                    value_num: r.value_num,
+                    value_cmp: r.value_cmp.as_deref(),
+                    value_code: r.value_code.as_deref(),
+                    printed_value: &r.printed_value,
+                    printed_flag: r.printed_flag.as_deref(),
+                    specimen: r.specimen.as_deref(),
+                    method: r.method.as_deref(),
+                    method_edited: basis.keep_method,
+                    loinc: r.loinc.as_deref(),
+                    received,
+                    lang,
+                    provider: row.provider_name.as_deref(),
+                    household_id: row.household_id,
+                    profile_id: r.profile_id,
+                },
+                &resolved,
+            )
+            .await?
+            else {
+                continue; // never lose a code a row already had
+            };
+            if fhir_import && derived.unit_ucum.is_none() {
+                derived.unit_ucum = source.clone();
+            }
+            derived
+        };
+        let changed = diff(r, &derived, &resolved);
         if changed.is_empty() {
             continue;
         }
@@ -821,9 +2853,10 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             value_text: r.value_text.clone(),
             value_code: r.value_code.clone(),
             method: derived.method,
-            ref_low: r.ref_low,
-            ref_high: r.ref_high,
-            ref_applies: r.ref_applies.clone().filter(|v| !v.is_null()),
+            ref_low: resolved.ref_low(),
+            ref_high: resolved.ref_high(),
+            ref_applies: resolved.ref_applies(),
+            ref_basis: Some(resolved.basis().clone()),
             specimen: r.specimen.clone(),
             loinc: derived.loinc,
             alias_group: derived.alias_group,
@@ -832,24 +2865,29 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             unit_canonical: derived.unit_canonical,
             interpretation: derived.interpretation,
             derivation_version: version.clone(),
-            effective_at: r
-                .effective_at_with_offset()
-                .unwrap_or_else(|| r.effective_at.fixed_offset()),
+            effective_at: ctx.timing().at(),
             document_id: r.document_id,
             candidate_row_id: r.candidate_row_id,
             report_key: r.report_key.clone(),
             sensitivity: r.sensitivity.clone(),
-            fhir: if received { Some(r.fhir.clone()) } else { None },
+            // the resource its source sent; the stored one is built from it and this row
+            fhir: if received {
+                Some(Received::of_row(r, legacy_sent(&mut *conn, r).await?))
+            } else {
+                None
+            },
         };
-        let committed = supersede_observation_with_precision(
+        let committed = supersede_observation_with_options(
             &mut *conn,
             r.id,
             &new,
             &SrcRef::Id(r.src_id.clone()),
-            &r.accepted_by,
             &format!("rederive {version}"),
-            r.reviewed_by,
-            r.precision(),
+            &CommitOptions {
+                reviewed_by: r.reviewed_by,
+                ..CommitOptions::new(&r.accepted_by)
+            }
+            .with_timing(&ctx.timing()),
         )
         .await?;
         changes
@@ -889,6 +2927,35 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
     Ok(total)
 }
 
+/// The resource a row stored before migration 1804 (no `source_fhir`) was sent as, from its
+/// writer's evidence, on the row or else the nearest row it replaces: the observation of the review
+/// item whose accept stored that row, or that row's own `fhir` when a writer committed it unedited
+/// (`auto`, `import`: stored as received), or its `source_fhir`. None for a row that has
+/// `source_fhir`, and when no evidence holds it: a person's accept or correction may have
+/// rewritten `fhir`, so that is never taken as sent.
+async fn legacy_sent(conn: &mut PgConnection, r: &Observation) -> Result<Option<Value>> {
+    if r.source_fhir.is_some() {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "with recursive chain(id, supersedes, depth) as ( \
+           select id, supersedes, 0 from observation where id = $1 \
+           union all select o.id, o.supersedes, c.depth + 1 from observation o join chain c on o.id = c.supersedes) \
+         select e.sent from chain c join observation o on o.id = c.id \
+         cross join lateral (select coalesce(o.source_fhir, \
+           (select ri.payload #> '{observation,fhir}' from review_item ri \
+             where ri.profile_id = $2 and ri.status = 'accepted' and o.id = any(ri.result_ids) \
+               and jsonb_typeof(ri.payload #> '{observation,fhir}') = 'object' \
+             order by ri.decided_at desc nulls last limit 1), \
+           case when o.accepted_by in ('auto', 'import') then o.fhir end) as sent) e \
+         where e.sent is not null order by c.depth limit 1",
+    )
+    .bind(r.id)
+    .bind(r.profile_id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
 /// Job `normalize.rederive`: re-derive one profile's observations, or every profile's, with the
 /// tables in force. Rows whose derived layer changed are superseded; the printed layer never changes.
 fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerResult> {
@@ -908,8 +2975,577 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
     })
 }
 
-/// Register lane A's job handler (`normalize.rederive`). Lane A has no demo hook.
+/// Register lane A's job handler (`normalize.rederive`) and the judge core runs a row through before
+/// it commits it from the review queue. Lane A has no demo hook.
 pub fn register() {
     tracing::debug!(lane = LANE, "register");
     jobs::register_handler("normalize.rederive", rederive_job);
+    register_judge(judge);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sent(code: &str) -> Value {
+        json!({"resourceType": "Observation", "valueQuantity":
+            {"value": 5.5, "unit": "mmol/L", "system": "http://unitsofmeasure.org", "code": code}})
+    }
+
+    fn stored(resource: &Value, carried: Option<&str>) -> Option<String> {
+        let basis = carried.map(|c| RefBasis {
+            source: BoundsSource::Received,
+            unit: None,
+            lang: "en".into(),
+            inactive: false,
+            keep_identity: false,
+            carried_ucum: Some(c.into()),
+            reexpressed: false,
+            unit_cleared: false,
+            unit_display_only: false,
+            keep_method: false,
+        });
+        value_ucum(
+            ValueSource::new(true, Some(resource), Some("b/Observation/x"), None).with_carried_ucum(basis.as_ref()),
+            ReviewedUnit::Stored,
+        )
+    }
+
+    /// An explicit carried UCUM code (from a reviewer edit) overrides the received code; without a
+    /// carried code, the code the received resource sent stays the unit (never inferred from
+    /// derived `unit_ucum`).
+    #[test]
+    fn a_reviewed_code_over_an_unreadable_code_sent_is_the_unit() {
+        let r = sent("not a unit");
+        assert_eq!(stored(&r, Some("mmol/L")).as_deref(), Some("mmol/L"));
+        assert_eq!(stored(&r, None).as_deref(), Some("not a unit"));
+    }
+
+    #[test]
+    fn a_reviewed_unit_over_a_readable_code_sent_is_the_unit() {
+        let r = sent("mg/dL");
+        assert_eq!(stored(&r, Some("mmol/L")).as_deref(), Some("mmol/L"));
+        assert_eq!(stored(&r, None).as_deref(), Some("mg/dL"));
+    }
+
+    #[test]
+    fn a_row_another_source_wrote_sent_no_code() {
+        let r = sent("mg/dL");
+        let source = ValueSource::new(false, Some(&r), Some("b/Observation/x"), None);
+        assert_eq!(value_ucum(source, ReviewedUnit::Stored), None);
+    }
+
+    #[test]
+    fn a_unit_edited_on_accept_is_the_reviewers() {
+        let r = sent("mg/dL");
+        let source = ValueSource::new(true, Some(&r), Some("b/Observation/x"), None);
+        let edited = Edited {
+            unit: true,
+            ucum: Some("mmol/L".into()),
+            ..Edited::default()
+        };
+        assert_eq!(
+            value_ucum(source, ReviewedUnit::Edit(&edited)).as_deref(),
+            Some("mmol/L")
+        );
+        let display_only = Edited {
+            unit: true,
+            ..Edited::default()
+        };
+        assert_eq!(value_ucum(source, ReviewedUnit::Edit(&display_only)), None);
+        assert_eq!(
+            value_ucum(source, ReviewedUnit::Edit(&Edited::default())).as_deref(),
+            Some("mg/dL")
+        );
+    }
+
+    fn adult_ctx() -> JudgingContext {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-09-14T08:00:00Z").expect("at");
+        let birth_adult = chrono::NaiveDate::from_ymd_opt(2000, 1, 1);
+        JudgingContext::new(EffectiveTiming::exact(at), Some("female"), birth_adult)
+    }
+
+    fn sample_glucose_obs() -> ObservationIn {
+        ObservationIn::from_json(json!({
+            "profile_id": Uuid::nil(),
+            "printed_name": "Glucose",
+            "printed_value": "5.1",
+            "printed_unit": "mmol/L",
+            "unit_ucum": "mmol/L",
+            "value_num": "5.1",
+            "value_canonical": "92",
+            "alias_group": "glucose",
+            "derivation_version": "test",
+            "effective_at": "2026-09-14T08:00:00+00:00",
+        }))
+        .expect("obs")
+    }
+
+    #[test]
+    fn reread_basis_ignores_unused_band_changes() {
+        let ctx_adult = adult_ctx();
+        // Unused default band `<2.234` changing when unit is cleared must not move the basis when
+        // the winning band (`Adultos: <1234`) is unchanged.
+        let basis_ul = read_basis(BoundsSource::Printed, Some(UnitInput::Display("/uL")), "es");
+        let row_reread = RangeInput::fresh(
+            Some("<2.234; Adultos: <1234"),
+            Some(Decimal::from(1000)),
+            None,
+            None,
+            &basis_ul,
+        );
+        let res = resolve_stored_range(&row_reread, &ctx_adult).expect("resolve");
+        assert!(res.range().is_none(), "expected unassessed, got {:?}", res.range());
+    }
+
+    #[test]
+    fn reread_basis_preserves_keep_identity_when_moving_band() {
+        // 4944598033: moving a basis via `reread_basis` must keep `keep_identity`.
+        let ctx_adult = adult_ctx();
+        let mut basis = read_basis(BoundsSource::Printed, Some(UnitInput::Display("/uL")), "es");
+        basis.keep_identity = true;
+        let row = RangeInput::fresh(Some("2.234 - 5.000"), Some(Decimal::from(3)), None, None, &basis);
+        let res = resolve_stored_range(&row, &ctx_adult).expect("resolve");
+        assert!(res.basis().unit.is_none(), "basis should move to unitless");
+        assert!(
+            res.basis().keep_identity,
+            "reread_basis must preserve keep_identity when moving the basis"
+        );
+    }
+
+    #[test]
+    fn conflicting_tie_does_not_judge_historically() {
+        let ctx_adult = adult_ctx();
+        let basis_es = read_basis(BoundsSource::Printed, None, "es");
+        let applies = json!({"sex": "female"});
+        let row_tie = RangeInput {
+            printed_ref_range: Some("Mujeres: <1/80; Adultos: <1/160"),
+            ref_low: None,
+            ref_high: None,
+            ref_applies: Some(&applies),
+            basis: &basis_es,
+            numeric_value: false,
+            unit: None,
+            fresh: false,
+        };
+        let res_tie = resolve_stored_range(&row_tie, &ctx_adult).expect("resolve tie");
+        assert!(res_tie.range().is_none(), "tie must not judge historically");
+    }
+
+    #[test]
+    fn inactive_basis_never_judges() {
+        let ctx_adult = adult_ctx();
+        let mut inactive = read_basis(BoundsSource::Printed, Some(UnitInput::Display("mg/dL")), "en");
+        inactive.inactive = true;
+        let row_inactive = RangeInput::fresh(
+            Some("70 - 100"),
+            Some(Decimal::from(120)),
+            Some("mg/dL"),
+            Some("mg/dL"),
+            &inactive,
+        );
+        let res_inactive = resolve_stored_range(&row_inactive, &ctx_adult).expect("inactive");
+        assert!(res_inactive.range().is_none());
+    }
+
+    #[test]
+    fn derive_canonical_fields_recomputes_canonical_and_skips_unreadable_unit() {
+        let mut obs = sample_glucose_obs();
+        derive_canonical_fields(&mut obs, Some("mmol/L".into())).expect("canonical");
+        assert_eq!(
+            obs.value_canonical,
+            crate::convert(Decimal::new(51, 1), "mmol/L", "mg/dL", "glucose").expect("conv")
+        );
+        // O3: unreadable display text must never be written into `unit_ucum`.
+        let mut unreadable = sample_glucose_obs();
+        unreadable.printed_unit = Some("unreadable-unit-xyz".into());
+        derive_canonical_fields(&mut unreadable, Some("unreadable-unit-xyz".into())).expect("unreadable");
+        assert_eq!(unreadable.unit_ucum, None);
+    }
+
+    #[test]
+    fn read_basis_respects_unit_input_origin() {
+        // M1 + 4944598007: Display `m/uL` reads as synonym `10*6/uL`; Ucum `m/uL` stays `m/uL`.
+        assert_eq!(
+            read_basis(BoundsSource::Printed, Some(UnitInput::Display("m/uL")), "en")
+                .unit
+                .as_deref(),
+            Some("10*6/uL")
+        );
+        assert_eq!(
+            read_basis(BoundsSource::Received, Some(UnitInput::Ucum("m/uL")), "en")
+                .unit
+                .as_deref(),
+            Some("m/uL")
+        );
+        assert_eq!(
+            read_basis(BoundsSource::Printed, UnitInput::from_stored(Some("m/uL")), "en")
+                .unit
+                .as_deref(),
+            Some("m/uL")
+        );
+    }
+
+    #[test]
+    fn original_fhir_value_unit_ignores_edited_printed_unit_when_source_omits_unit() {
+        // 4898313859: `original_fhir_value_unit` must not fall back to a reviewer-edited
+        // `printed_unit` when the sent FHIR valueQuantity carried no unit/code.
+        let mut unitless_fhir = sample_glucose_obs();
+        unitless_fhir.printed_unit = Some("mg/dL".into());
+        unitless_fhir.fhir = Some(Received::new(json!({
+            "resourceType": "Observation",
+            "valueQuantity": {"value": 5.1}
+        })));
+        assert_eq!(
+            original_fhir_value_unit(
+                &unitless_fhir,
+                Some(ValuePart::of_import_ref(Some("fhir:Observation/obs-1")))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn kept_sent_unit_distinguishes_unknown_legacy_from_known_unitless() {
+        // 4898313859: `kept_sent_unit` distinguishes an unknown legacy unit from a known unitless
+        // analyte (INR/pH) or explicitly unitless range.
+        let kept_low = ownhealth_core::observations::KeptBound {
+            high: false,
+            value: Decimal::from(70),
+            unit: None,
+        };
+        let legacy_no_unit = [crate::SentRange {
+            low: Some(Decimal::from(70)),
+            high: Some(Decimal::from(100)),
+            ..crate::SentRange::default()
+        }];
+        assert_eq!(
+            kept_sent_unit(&legacy_no_unit, &kept_low, None, false),
+            KeptUnit::Unknown
+        );
+        assert_eq!(
+            kept_sent_unit(&legacy_no_unit, &kept_low, None, true),
+            KeptUnit::Known(None)
+        );
+        let explicit_unitless = [crate::SentRange {
+            low: Some(Decimal::from(70)),
+            high: Some(Decimal::from(100)),
+            unitless_bounds: true,
+            ..crate::SentRange::default()
+        }];
+        assert_eq!(
+            kept_sent_unit(&explicit_unitless, &kept_low, None, false),
+            KeptUnit::Known(None)
+        );
+    }
+
+    #[test]
+    fn validate_typed_bounds_accepts_unit_tail_and_rejects_mismatch() {
+        // Opus m5 + Round 8 item 4: vital-sign range text with a unit tail validates only when the
+        // tail is on the same scale as the value's unit; cross-scale tails (e.g. mg/dL on mmol/L)
+        // and mismatched bounds are rejected.
+        assert!(
+            validate_typed_bounds(
+                Some("100 - 130 mmHg"),
+                Some(Decimal::from(100)),
+                Some(Decimal::from(130)),
+                Some("mm[Hg]"),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("100 - 130 mmHg"),
+                Some(Decimal::from(90)),
+                Some(Decimal::from(120)),
+                Some("mm[Hg]"),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("70 - 110 mg/dL"),
+                Some(Decimal::from(70)),
+                Some(Decimal::from(110)),
+                Some("mmol/L"),
+            )
+            .is_err(),
+            "cross-scale unit tail mg/dL on mmol/L value must be refused"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("70 - 100 mmol/L"),
+                Some(Decimal::from(70)),
+                Some(Decimal::from(100)),
+                Some("mg/dL"),
+            )
+            .is_err(),
+            "cross-scale unit tail mmol/L on mg/dL value must be refused"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("1,200 - 2,200 mg/dL"),
+                Some(Decimal::new(12, 1)),
+                Some(Decimal::new(22, 1)),
+                Some("mg/dL"),
+            )
+            .is_ok(),
+            "comma decimal with same-scale unit tail matches typed 1.2 - 2.2"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("1,200 - 2,200 mg/dL"),
+                Some(Decimal::from(1200)),
+                Some(Decimal::from(2200)),
+                Some("mg/dL"),
+            )
+            .is_ok(),
+            "thousands-comma reading 1200 - 2200 must be accepted for 1,200 - 2,200 mg/dL"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("1,200 - 2,200 mg/dL"),
+                Some(Decimal::from(5)),
+                Some(Decimal::from(9)),
+                Some("mg/dL"),
+            )
+            .is_err(),
+            "typed 5 - 9 disagrees with both readings of 1,200 - 2,200 mg/dL"
+        );
+    }
+
+    #[test]
+    fn decide_typed_basis_never_falls_back_to_parse_range() {
+        // Round 9 item F: for BoundsSource::Typed, decide must not fall back to the report parser
+        // `parse_range` when typed text fails `parse_typed_bounds_candidates` (e.g. multi-band
+        // report text or a conflicting unit tail).
+        let basis = read_basis(BoundsSource::Typed, Some(UnitInput::Display("mg/dL")), "en");
+        let row = RangeInput::fresh(
+            Some("Male: 70 - 110; Female: 60 - 100"),
+            Some(Decimal::from(90)),
+            None,
+            Some("mg/dL"),
+            &basis,
+        );
+        let (outcome, check) = decide(&row, &adult_ctx()).expect("decide");
+        assert!(
+            matches!(outcome, RangeOutcome::None),
+            "Typed basis must not fall back to parse_range; got {outcome:?}"
+        );
+        assert!(
+            check
+                .as_ref()
+                .is_some_and(|c| !c.ok && c.reason.as_deref() == Some("range_parse")),
+            "expected range_parse failure check, got {check:?}"
+        );
+    }
+
+    #[test]
+    fn parse_typed_bounds_candidates_does_not_treat_leading_zero_as_thousands() {
+        // Round 10 m2: Spanish "0,350 - 4,940" must only read as 0.35 - 4.94, never 350 - 4940.
+        let candidates = parse_typed_bounds_candidates("0,350 - 4,940", Some("mIU/L"));
+        assert_eq!(
+            candidates.len(),
+            1,
+            "0,350 - 4,940 must not produce a thousands-comma candidate: {candidates:?}"
+        );
+        assert_eq!(candidates[0].low, Some(Decimal::new(350, 3)));
+        assert_eq!(candidates[0].high, Some(Decimal::new(4940, 3)));
+        assert!(
+            validate_typed_bounds(
+                Some("0,350 - 4,940"),
+                Some(Decimal::from(350)),
+                Some(Decimal::from(4940)),
+                Some("mIU/L"),
+            )
+            .is_err(),
+            "350 - 4940 must be rejected for 0,350 - 4,940"
+        );
+    }
+
+    #[test]
+    fn decide_typed_basis_mismatched_stored_bounds_warns_instead_of_picking_first() {
+        // Round 10 m3: when a typed basis has stored bounds that match no parsed candidate,
+        // decide emits a range_bounds_mismatch warning instead of silently picking the first reading.
+        let basis = read_basis(BoundsSource::Typed, Some(UnitInput::Display("mg/dL")), "en");
+        let row = RangeInput {
+            printed_ref_range: Some("70 - 100"),
+            ref_low: Some(Decimal::from(50)),
+            ref_high: Some(Decimal::from(80)),
+            ref_applies: None,
+            numeric_value: true,
+            unit: Some("mg/dL".into()),
+            basis: &basis,
+            fresh: false,
+        };
+        let (outcome, check) = decide(&row, &adult_ctx()).expect("decide");
+        assert!(
+            check
+                .as_ref()
+                .is_some_and(|c| !c.ok && c.reason.as_deref() == Some("range_bounds_mismatch")),
+            "expected range_bounds_mismatch warning check, got {check:?}"
+        );
+        assert!(
+            matches!(
+                outcome,
+                RangeOutcome::KeptStored(ref r)
+                    if r.low == Some(Decimal::from(50)) && r.high == Some(Decimal::from(80))
+            ),
+            "expected KeptStored(50..80), got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn validate_typed_bounds_rejects_malformed_decimal_and_comma_mix() {
+        // CR 4964162904: `1.2,000 - 2.2,000` must never strip `,000` to `1.2 - 2.2`.
+        let candidates = parse_typed_bounds_candidates("1.2,000 - 2.2,000", Some("mg/dL"));
+        assert!(
+            candidates.is_empty(),
+            "malformed 1.2,000 - 2.2,000 must produce no candidates: {candidates:?}"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("1.2,000 - 2.2,000"),
+                Some(Decimal::new(12, 1)),
+                Some(Decimal::new(22, 1)),
+                Some("mg/dL"),
+            )
+            .is_err(),
+            "malformed 1.2,000 - 2.2,000 must be rejected"
+        );
+    }
+
+    #[test]
+    fn validate_typed_bounds_accepts_multi_comma_thousands_without_unit_suffix() {
+        // CR 4964162923: `1,200,000 - 2,200,000` without a unit suffix must be accepted,
+        // while a mismatched unit suffix is still rejected.
+        assert!(
+            validate_typed_bounds(
+                Some("1,200,000 - 2,200,000"),
+                Some(Decimal::from(1_200_000)),
+                Some(Decimal::from(2_200_000)),
+                Some("/uL"),
+            )
+            .is_ok(),
+            "1,200,000 - 2,200,000 without unit suffix must be accepted"
+        );
+        assert!(
+            validate_typed_bounds(
+                Some("1,200,000 - 2,200,000 mmol/L"),
+                Some(Decimal::from(1_200_000)),
+                Some(Decimal::from(2_200_000)),
+                Some("mg/dL"),
+            )
+            .is_err(),
+            "mismatched unit suffix on multi-comma thousands must still be rejected"
+        );
+    }
+
+    #[test]
+    fn decide_typed_bounds_mismatch_keeps_stored_bound_and_exclusive_operator() {
+        // CR 4978580712: stored upper bound 110 with typed text `< 100` keeps 110, emits
+        // `range_bounds_mismatch`, and preserves `high_inclusive == false` from `< 100`.
+        let basis = RefBasis {
+            source: BoundsSource::Typed,
+            unit: Some("mg/dL".into()),
+            lang: "en".into(),
+            inactive: false,
+            keep_identity: false,
+            carried_ucum: None,
+            reexpressed: false,
+            unit_cleared: false,
+            unit_display_only: false,
+            keep_method: false,
+        };
+        let row = RangeInput {
+            printed_ref_range: Some("< 100"),
+            ref_low: None,
+            ref_high: Some(Decimal::from(110)),
+            ref_applies: None,
+            numeric_value: true,
+            unit: Some("mg/dL".into()),
+            basis: &basis,
+            fresh: false,
+        };
+        let (outcome, check) = decide(&row, &adult_ctx()).expect("decide");
+        assert_eq!(
+            check.as_ref().and_then(|c| c.reason.as_deref()),
+            Some("range_bounds_mismatch")
+        );
+        assert!(
+            matches!(
+                outcome,
+                RangeOutcome::KeptStored(ref r)
+                    if r.low.is_none() && r.high == Some(Decimal::from(110)) && !r.high_inclusive
+            ),
+            "expected KeptStored(< 110, exclusive), got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn non_lab_partial_bound_edit_rejects_cross_scale_kept_endpoint() {
+        // CR 4980923980: a queued vital-sign result of 90 mg/dL with received bounds 3.9-5.6 mmol/L
+        // edited on ref_low only must reject the retained 5.6 mmol/L endpoint, while accepting
+        // same-scale partial edits and edits that explicitly supply both endpoints.
+        let mut obs: ObservationIn = serde_json::from_value(serde_json::json!({
+            "profile_id": Uuid::nil(),
+            "category": "vital-signs",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "90",
+            "printed_unit": "mg/dL",
+            "printed_ref_range": "1 - 5.6",
+            "value_num": "90",
+            "ref_low": "1",
+            "ref_high": "5.6",
+            "alias_group": "glucose",
+            "derivation_version": "test",
+            "effective_at": "2026-06-01T08:00:00Z",
+        }))
+        .expect("obs");
+        obs.fhir = Some(Received::new(serde_json::json!({
+            "resourceType": "Observation",
+            "status": "final",
+            "valueQuantity": {"value": 90, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+            "referenceRange": [{
+                "low": {"value": 3.9, "unit": "mmol/L", "system": "http://unitsofmeasure.org", "code": "mmol/L"},
+                "high": {"value": 5.6, "unit": "mmol/L", "system": "http://unitsofmeasure.org", "code": "mmol/L"},
+            }],
+        })));
+        let part = Some(ValuePart::of_import_ref(Some("b/Observation/x")));
+        let cross_scale_edit = Edited {
+            bounds: true,
+            kept_bound: Some(ownhealth_core::observations::KeptBound {
+                unit: Some(Some("mmol/L".into())),
+                high: true,
+                value: Decimal::new(56, 1),
+            }),
+            ..Edited::default()
+        };
+        let err = judge_non_lab(obs.clone(), part, &cross_scale_edit)
+            .expect_err("cross-scale retained bound on non-lab row must be rejected");
+        assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+
+        let same_scale_edit = Edited {
+            bounds: true,
+            kept_bound: Some(ownhealth_core::observations::KeptBound {
+                unit: Some(Some("mg/dL".into())),
+                high: true,
+                value: Decimal::new(100, 0),
+            }),
+            ..Edited::default()
+        };
+        let mut same_scale_obs = obs.clone();
+        same_scale_obs.printed_ref_range = Some("65 - 100".into());
+        same_scale_obs.ref_low = Some(Decimal::from(65));
+        same_scale_obs.ref_high = Some(Decimal::from(100));
+        assert!(judge_non_lab(same_scale_obs, part, &same_scale_edit).is_ok());
+
+        let both_supplied_edit = Edited {
+            bounds: true,
+            kept_bound: None,
+            ..Edited::default()
+        };
+        assert!(judge_non_lab(obs, part, &both_supplied_edit).is_ok());
+    }
 }

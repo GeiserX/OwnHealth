@@ -288,7 +288,7 @@ async fn medication_label_added_after_the_cursor_is_absent_from_its_page() -> R 
 
 #[tokio::test]
 async fn accepted_browser_corrections_keep_the_documentless_provider() -> R {
-    use ownhealth_core::observations::{EffectivePrecision, correct_observation, get_observation};
+    use ownhealth_core::observations::{EffectiveTiming, correct_observation, get_observation};
     let w = world().await?;
     let plain = w.tok_scopes(scopes(&["read:wearables", "write:propose"])).await?;
     let mcp = w.connect(&plain).await?;
@@ -311,6 +311,7 @@ async fn accepted_browser_corrections_keep_the_documentless_provider() -> R {
     let previous = get_observation(&mut conn, original.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("seed"))?;
+    let timing = EffectiveTiming::unspecified(seed.effective_at);
     let replacement = correct_observation(
         &mut conn,
         &previous,
@@ -318,7 +319,7 @@ async fn accepted_browser_corrections_keep_the_documentless_provider() -> R {
         &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
         "Synthetic browser correction",
         w.user("alex"),
-        EffectivePrecision::Unspecified,
+        &timing,
     )
     .await?;
     let page = mcp
@@ -426,7 +427,10 @@ async fn observation_corrections_keep_the_stored_number_across_locales() -> R {
         .ok_or_else(|| anyhow::anyhow!("edited unit"))?;
     assert_eq!(edited.printed_unit.as_deref(), Some("mmol/L"));
     assert_eq!(edited.value_num, saved.value_num);
-    assert_eq!((edited.ref_low, edited.ref_high), (saved.ref_low, saved.ref_high));
+    // the mg/dL bounds never judge a value in mmol/L, and `0,500 - 3,500` reads the same in either
+    // unit, so the corrected row is unassessed
+    assert_eq!((edited.ref_low, edited.ref_high), (None, None));
+    assert_eq!(edited.interpretation, None);
     Ok(())
 }
 
@@ -1334,8 +1338,11 @@ async fn a_unit_correction_reads_the_stored_range_with_the_new_unit() -> R {
     let saved = get_observation(&mut *w.conn().await?, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("corrected count"))?;
-    // under a count unit "<1.234" is "<1234", which excludes 1234
-    assert_eq!(saved.interpretation.as_deref(), Some("H"));
+    // under a count unit "<1.234" is "<1234", and the two bands `<1234` and `<=1234` disagree at
+    // 1234, so no band applies: the stored cutoff is not kept from that reading and the result is
+    // unassessed (CodeRabbit round 5, a cutoff from an ambiguous re-read)
+    assert_eq!(saved.interpretation.as_deref(), None);
+    assert_eq!(saved.ref_high, None);
     let mut tx = w.db.pool.begin().await?;
     assert_eq!(
         ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
@@ -1861,6 +1868,128 @@ async fn a_date_only_correction_refreshes_full_derived_identity_after_mapping_ch
     assert_eq!(
         ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
         0
+    );
+    Ok(())
+}
+
+/// The code and method a fresh import of a Spanish `LDL` row with `unit` gets.
+async fn fresh_ldl(w: &World, unit: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
+    use ownhealth_normalize::{ResolveQuery, resolve_analyte};
+    let mut conn = w.conn().await?;
+    let q = ResolveQuery {
+        lang: "es",
+        unit: Some(unit),
+        household_id: Some(w.family.household_id),
+        ..Default::default()
+    };
+    let r = resolve_analyte(Some(&mut *conn), "LDL", &q).await?;
+    Ok((r.loinc, r.method))
+}
+
+/// A method the old unit's note implied (`mg/dL (calc)`) is not the source's. A correction that
+/// removes the note derives the row as a fresh import of the corrected fields would.
+#[tokio::test]
+async fn a_correction_that_removes_a_unit_note_drops_the_method_it_implied() -> R {
+    use ownhealth_core::observations::get_observation;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let row = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "LDL",
+            "printed_value": "100",
+            "value_num": "100",
+            "printed_unit": "mg/dL (calc)",
+            "unit_ucum": "mg/dL",
+            "loinc": "13457-7",
+            "method": "calculated",
+            "alias_group": "ldl_c",
+            "derivation_version": "0",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    // the note alone makes the old row calculated; the plain unit names no method
+    assert_eq!(
+        fresh_ldl(&w, "mg/dL (calc)").await?,
+        (Some("13457-7".into()), Some("calculated".into()))
+    );
+    let plain = fresh_ldl(&w, "mg/dL").await?;
+    assert_eq!(plain.1, None);
+
+    let queued = propose_correction(&mcp, row.id, json!({"unit": "mg/dL", "loinc": null}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+    assert_eq!(saved.printed_unit.as_deref(), Some("mg/dL"));
+    assert_eq!((saved.loinc, saved.method), plain);
+    Ok(())
+}
+
+/// An `LDL` row stored at 100 `mg/dL (calc)` as 13457-7, calculated, from `source`, taken on `day`.
+async fn noted_ldl(w: &World, source: SrcIn, day: &str) -> anyhow::Result<Uuid> {
+    let row = observation(
+        w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "LDL",
+            "printed_value": "100",
+            "value_num": "100",
+            "printed_unit": "mg/dL (calc)",
+            "unit_ucum": "mg/dL",
+            "loinc": "13457-7",
+            "method": "calculated",
+            "alias_group": "ldl_c",
+            "derivation_version": "0",
+            "effective_at": format!("{day}T12:00:00Z"),
+        }),
+        source,
+    )
+    .await?;
+    Ok(row.id)
+}
+
+/// The code the note chose goes with the note too: a correction that sends only the plain unit gets
+/// the code and method a fresh import of `LDL mg/dL` gets, not the inherited 13457-7. A received code
+/// (a FHIR file) stays, with the method it names.
+#[tokio::test]
+async fn a_unit_only_correction_that_removes_a_note_reads_the_code_again() -> R {
+    use ownhealth_core::observations::get_observation;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let plain = fresh_ldl(&w, "mg/dL").await?;
+    assert_eq!(plain, (Some("2089-1".into()), None));
+
+    let read = noted_ldl(&w, SrcIn::manual(Some(w.user("alex"))), "2024-03-02").await?;
+    let queued = propose_correction(&mcp, read, json!({"unit": "mg/dL"})).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+    assert_eq!(saved.printed_unit.as_deref(), Some("mg/dL"));
+    assert_eq!((saved.loinc, saved.method), plain);
+
+    let source = SrcIn {
+        import_ref: Some("synthetic-fhir:noted-ldl".into()),
+        ..SrcIn::new("fhir_import")
+    };
+    let received = noted_ldl(&w, source, "2024-03-09").await?;
+    let queued = propose_correction(&mcp, received, json!({"unit": "mg/dL"})).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected received row"))?;
+    assert_eq!(
+        (saved.loinc.as_deref(), saved.method.as_deref()),
+        (Some("13457-7"), Some("calculated"))
     );
     Ok(())
 }
@@ -2422,6 +2551,368 @@ async fn a_null_range_correction_clears_stale_bounds() -> R {
     assert_eq!((corrected.ref_low, corrected.ref_high), (None, None));
     assert_eq!(corrected.ref_applies, None);
     assert_eq!(corrected.interpretation, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_date_only_correction_repicks_an_age_banded_numeric_range() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    sqlx::query("update profile set birth_date = date '2006-03-03' where id = $1")
+        .bind(w.pid("alex"))
+        .execute(&w.db.pool)
+        .await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    let banded = observation(
+        &w,
+        json!({
+            "category": "laboratory", "printed_name": "Synthetic banded", "printed_value": "60",
+            "value_num": "60", "printed_ref_range": "Children: <40; Adults: <80",
+            "interpretation": "H", "ref_high": "40", "ref_applies": {"age_max": 17}
+        }),
+        source,
+    )
+    .await?;
+    let queued = propose_correction(&mcp, banded.id, json!({"timing": {"date": "2024-03-03"}}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected banded"))?;
+    assert_eq!(saved.ref_high, Some(80.into()));
+    assert_eq!(saved.ref_applies, Some(json!({"age_min": 18})));
+    assert_eq!(saved.interpretation.as_deref(), Some("N"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn correcting_a_date_only_observation_without_timing_keeps_local_date() -> R {
+    use ownhealth_core::observations::{
+        CommitOptions, EffectivePrecision, ObservationIn, commit_observation, get_observation,
+    };
+    use ownhealth_core::provenance::SrcRef;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-07T00:30:00+01:00")?;
+    let mut conn = w.conn().await?;
+    let orig = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: w.pid("alex"),
+            category: "laboratory".into(),
+            source_kind: "self_reported".into(),
+            printed_name: "Synthetic date marker".into(),
+            printed_value: "60".into(),
+            printed_unit: None,
+            printed_ref_range: None,
+            printed_flag: None,
+            value_num: Some(60.into()),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            ref_basis: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_date_marker".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: None,
+            derivation_version: "v".into(),
+            effective_at: at,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    drop(conn);
+
+    // Correct value only (no timing field): must keep Date precision and 2026-12-07 (not UTC 2026-12-06).
+    let queued = propose_correction(&mcp, orig.id, json!({"value": "61"})).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected date row"))?;
+    assert_eq!(saved.precision(), EffectivePrecision::Date);
+    assert_eq!(saved.effective_date, chrono::NaiveDate::from_ymd_opt(2026, 12, 7));
+    assert_eq!(saved.effective_at, at.with_timezone(&chrono::Utc));
+    Ok(())
+}
+
+/// A lab row of profile alex with a printed range, stored with the given timing.
+async fn banded_row(
+    w: &World,
+    name: &str,
+    range: &str,
+    value: i64,
+    (ref_high, applies): (Option<i64>, Option<Value>),
+    at: &str,
+    date: Option<&str>,
+) -> anyhow::Result<Uuid> {
+    use ownhealth_core::observations::{CommitOptions, EffectivePrecision, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let mut conn = w.conn().await?;
+    Ok(commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: w.pid("alex"),
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: name.into(),
+            printed_value: value.to_string(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: Some(range.into()),
+            printed_flag: None,
+            value_num: Some(value.into()),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: ref_high.map(Into::into),
+            ref_applies: applies,
+            ref_basis: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_banded".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(value.into()),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "v".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339(at)?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions {
+            effective_precision: if date.is_some() {
+                EffectivePrecision::Date
+            } else {
+                EffectivePrecision::Exact
+            },
+            effective_date: date.map(str::parse).transpose()?,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?
+    .id)
+}
+
+async fn proposal_checks(w: &World, queued: &Value) -> anyhow::Result<Vec<Value>> {
+    let id: Uuid = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal_id: {queued}"))?
+        .parse()?;
+    let payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+        .bind(id)
+        .fetch_one(&mut *w.conn().await?)
+        .await?;
+    Ok(payload["checks"].as_array().cloned().unwrap_or_default())
+}
+
+#[tokio::test]
+async fn a_value_correction_picks_the_band_of_the_stored_local_date() -> R {
+    use ownhealth_core::observations::get_observation;
+
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mcp = w.connect(&w.tok().await?).await?;
+    sqlx::query("update profile set birth_date = '2008-12-07' where id = $1")
+        .bind(pid)
+        .execute(&mut *w.conn().await?)
+        .await?;
+    // a date-only result of the 18th birthday whose stored instant is still 6 December in UTC
+    let id = banded_row(
+        &w,
+        "Synthetic birthday band",
+        "Children: <40; Adults: <80",
+        60,
+        (Some(80), Some(json!({"age_min": 18}))),
+        "2026-12-07T00:30:00+01:00",
+        Some("2026-12-07"),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, id, json!({"value": "61"})).await?.ok();
+    let saved_id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, saved_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("saved"))?;
+    assert_eq!(saved.local_date().to_string(), "2026-12-07");
+    assert_eq!(saved.ref_high, Some(80.into()), "the adult band of the stored date");
+    assert_eq!(saved.ref_applies, Some(json!({"age_min": 18})));
+    assert_eq!(saved.interpretation.as_deref(), Some("N"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_same_day_timing_correction_still_reports_an_unreadable_range() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mcp = w.connect(&w.tok().await?).await?;
+    sqlx::query("update profile set sex_at_birth = null where id = $1")
+        .bind(pid)
+        .execute(&mut *w.conn().await?)
+        .await?;
+    let id = banded_row(
+        &w,
+        "Synthetic sexed same day",
+        "Men: 10 - 20; Women: 15 - 25",
+        18,
+        (Some(20), Some(json!({"sex": "male"}))),
+        "2025-06-15T12:00:00Z",
+        Some("2025-06-15"),
+    )
+    .await?;
+    // the date-only result gets an exact time on the same day: no band applies to an unknown sex
+    let queued = propose_correction(
+        &mcp,
+        id,
+        json!({"timing": {"effective_at": "2025-06-15T09:00:00+00:00"}}),
+    )
+    .await?
+    .ok();
+    let checks = proposal_checks(&w, &queued).await?;
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["code"] == "range_parse" && c["severity"] == "warning"),
+        "same-day timing correction must surface range_parse: {checks:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn propose_correction_surfaces_failed_range_parse_check() -> R {
+    use ownhealth_core::observations::{
+        CommitOptions, EffectivePrecision, ObservationIn, commit_observation, get_observation,
+    };
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mcp = w.connect(&w.tok().await?).await?;
+
+    let mut conn = w.conn().await?;
+    sqlx::query("update profile set sex_at_birth = null where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    let at = chrono::DateTime::parse_from_rfc3339("2025-06-15T12:00:00Z")?;
+    let orig = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic sexed marker".into(),
+            printed_value: "18".into(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: Some("Men: 10 - 20; Women: 15 - 25".into()),
+            printed_flag: None,
+            value_num: Some(18.into()),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(10.into()),
+            ref_high: Some(20.into()),
+            ref_applies: Some(json!({"sex": "male"})),
+            ref_basis: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_sexed_marker".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(18.into()),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "v".into(),
+            effective_at: at,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    drop(conn);
+
+    // Path 1: date-only correction (existing value unchanged).
+    let queued_date = propose_correction(&mcp, orig.id, json!({"timing": {"date": "2025-06-16"}}))
+        .await?
+        .ok();
+    let date_proposal_id: Uuid = queued_date["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("date proposal_id"))?
+        .parse()?;
+    let date_payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+        .bind(date_proposal_id)
+        .fetch_one(&mut *w.conn().await?)
+        .await?;
+    let date_checks = date_payload["checks"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("checks array: {date_payload}"))?;
+    assert!(
+        date_checks
+            .iter()
+            .any(|c| c["code"] == "range_parse" && c["severity"] == "warning"),
+        "date-only correction must surface range_parse warning: {date_payload}"
+    );
+
+    // Path 2: value + date correction.
+    let queued_val = propose_correction(&mcp, orig.id, json!({"value": "19", "timing": {"date": "2025-06-17"}}))
+        .await?
+        .ok();
+    let val_proposal_id: Uuid = queued_val["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("val proposal_id"))?
+        .parse()?;
+    let val_payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+        .bind(val_proposal_id)
+        .fetch_one(&mut *w.conn().await?)
+        .await?;
+    let val_checks = val_payload["checks"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("checks array: {val_payload}"))?;
+    assert!(
+        val_checks
+            .iter()
+            .any(|c| c["code"] == "range_parse" && c["severity"] == "warning"),
+        "value correction must surface range_parse warning: {val_payload}"
+    );
+
+    // Approving keeps stored bounds unchanged.
+    let saved_id = accept_correction(&w, queued_val).await?;
+    let saved = get_observation(&mut *w.conn().await?, saved_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("saved"))?;
+    assert_eq!(saved.ref_low, Some(10.into()));
+    assert_eq!(saved.ref_high, Some(20.into()));
+    assert_eq!(saved.ref_applies, Some(json!({"sex": "male"})));
     Ok(())
 }
 

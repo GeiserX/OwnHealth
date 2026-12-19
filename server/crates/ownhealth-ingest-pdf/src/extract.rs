@@ -16,7 +16,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-15";
+pub const CODE_VERSION: &str = "b-16";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -360,8 +360,9 @@ mod tests {
                 printed_unit: Some(row.text("unit")),
                 printed_range: Some(row.text("ref_range")),
                 printed_flag: None,
-                effective_at: "2026-06-18T00:00:00+00:00".parse()?,
-                effective_precision: Default::default(),
+                timing: ownhealth_core::observations::EffectiveTiming::unspecified(
+                    "2026-06-18T00:00:00+00:00".parse()?,
+                ),
                 lang: locale,
                 specimen: None,
                 provider: ext.template.as_ref().map(|t| t.provider_name.as_str()),

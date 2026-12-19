@@ -28,6 +28,10 @@ pub enum Error {
     /// A value that fails validation (the Python ValueError / pydantic error). HTTP 422.
     #[error("{0}")]
     Invalid(String),
+    /// A request that names a field the operation does not take (a review edit of a column a
+    /// reviewer may not set). HTTP 400 `bad_request`.
+    #[error("{0}")]
+    BadRequest(String),
     /// A refusal a page says in the person's own language: a stable code and the values its message
     /// needs. HTTP 409 when it conflicts with what is stored, 422 when the input is wrong.
     #[error("{}", .0.message)]

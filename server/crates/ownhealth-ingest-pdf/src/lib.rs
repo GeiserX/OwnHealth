@@ -42,7 +42,7 @@ pub use import::{
     assign_locked_document, identity_destination, import_ocr, import_pdf, import_pdf_opts, import_pdf_with,
     use_normalizer,
 };
-pub use pages::{decode_image, ground_value, page_words, render_page_png};
+pub use pages::{decode_image, ground_value, grounding_words, page_words, render_page_png};
 
 pub use ownhealth_core::documents::page_words::Word;
 
@@ -101,6 +101,8 @@ fn import_pdf_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::Handler
 /// Register lane B's job handler (`import.pdf`) and accept handlers (`amended_report`,
 /// `document_identity`).
 pub fn register() {
+    // the judge every review-queue accept runs a lab row through (lane A)
+    ownhealth_ingest_structured::register_judge();
     jobs::register_handler("import.pdf", import_pdf_job);
     register_accept_handler("amended_report", |conn, item, user, edits| {
         Box::pin(import::accept_amended(conn, item, user, edits))

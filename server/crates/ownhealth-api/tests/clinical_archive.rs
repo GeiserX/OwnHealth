@@ -420,6 +420,67 @@ async fn repeated_archive_rows_count_and_audit_only_the_created_source() -> R {
     Ok(())
 }
 
+/// A sidecar that copies `mg/dL (calc)` without a method field reads the method from the note, as
+/// the PDF derivation does, so it matches the calculated LDL saved from that row.
+#[tokio::test]
+async fn a_sidecar_reads_the_method_from_a_note_in_the_unit() -> R {
+    let app = app().await?;
+    let saved = ObservationIn::from_json(json!({
+        "profile_id": app.family.profile("alex"),
+        "source_kind": "self_reported", "printed_name": "LDL",
+        "printed_value": "100", "value_num": "100", "printed_unit": "mg/dL (calc)", "unit_ucum": "mg/dL",
+        "method": "calculated", "loinc": "13457-7",
+        "derivation_version": "test", "alias_group": "ldl_c",
+        "effective_at": "2026-09-14T00:00:00Z",
+    }))?;
+    store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    let (file, _) = original(&app).await?;
+    let row = json!({
+        "source": {"sha256": file["sha256"], "page": 1},
+        "kind": "observation",
+        "lab": {"alias_group":"ldl_c", "date":"2026-09-14", "name":"LDL", "value":"100", "unit":"mg/dL (calc)"}
+    });
+    let (status, sidecar) = sidecar_upload(&app, &[row]).await?;
+    assert_eq!(status, StatusCode::OK, "{sidecar}");
+    let doc = sidecar["items"][0]["document_id"].as_str().unwrap_or_default();
+    let (_, preview) = app.get("alex", &format!("/documents/{doc}/archive")).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    Ok(())
+}
+
+/// The preview reads a sidecar's unit cell as the import does (issue 383). An INR an older build saved
+/// in `{INR}` from unread unit text (`xyz`) no longer matches that print exactly: the import now reads
+/// no unit there. An INR saved from a cell with nothing printed (`-`) still does.
+#[tokio::test]
+async fn a_sidecar_reads_unread_unit_text_on_an_inr_as_the_import_does() -> R {
+    let app = app().await?;
+    for (unit, date) in [("-", "2026-09-14"), ("xyz", "2026-09-15")] {
+        let saved = ObservationIn::from_json(json!({
+            "profile_id": app.family.profile("alex"),
+            "source_kind": "self_reported", "printed_name": "INR",
+            "printed_value": "1.1", "value_num": "1.1", "printed_unit": unit, "unit_ucum": "{INR}",
+            "loinc": "6301-6", "derivation_version": "test", "alias_group": "inr",
+            "effective_at": format!("{date}T00:00:00Z"),
+        }))?;
+        store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    }
+    let (file, _) = original(&app).await?;
+    let row = |unit: &str, date: &str| {
+        json!({
+            "source": {"sha256": file["sha256"], "page": 1},
+            "kind": "observation",
+            "lab": {"alias_group":"inr", "date": date, "name":"INR", "value":"1.1", "unit": unit}
+        })
+    };
+    let (status, sidecar) = sidecar_upload(&app, &[row("-", "2026-09-14"), row("xyz", "2026-09-15")]).await?;
+    assert_eq!(status, StatusCode::OK, "{sidecar}");
+    let doc = sidecar["items"][0]["document_id"].as_str().unwrap_or_default();
+    let (_, preview) = app.get("alex", &format!("/documents/{doc}/archive")).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_ne!(preview["rows"][1]["outcome"], "exact", "{preview}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn reupload_retracted_sidecar_reopens_its_preview() -> R {
     let app = app().await?;
@@ -1510,20 +1571,110 @@ async fn edit_conflicting_glucose(app: &App, edits: Value) -> R {
 }
 
 #[tokio::test]
-async fn editing_a_pdf_unit_converts_both_bounds_and_preserves_the_printed_range() -> R {
+async fn editing_a_pdf_unit_converts_both_bounds_keeps_printed_evidence_and_preserves_the_printed_range() -> R {
     use ownhealth_normalize::convert;
     use rust_decimal::Decimal;
     let app = app().await?;
     edit_conflicting_glucose(&app, json!({"unit_ucum":"mmol/L", "value_num":"5.1"})).await?;
-    let (unit, printed, low, high): (String, String, Decimal, Decimal) = sqlx::query_as(
-        "select unit_ucum, printed_ref_range, ref_low, ref_high from observation where document_id is not null",
+    let (id, unit, printed_unit, printed_value, printed, low, high): (
+        Uuid,
+        String,
+        String,
+        String,
+        String,
+        Decimal,
+        Decimal,
+    ) = sqlx::query_as(
+        "select id, unit_ucum, printed_unit, printed_value, printed_ref_range, ref_low, ref_high
+         from observation where document_id is not null and superseded_at is null",
     )
     .fetch_one(&app.rt.pool)
     .await?;
     assert_eq!(unit, "mmol/L");
+    assert_eq!(printed_unit, "mg/dL");
+    assert_eq!(printed_value, "92");
     assert_eq!(printed, "70 - 110");
     assert_eq!(Some(low), convert(70.into(), "mg/dL", "mmol/L", "glucose")?);
     assert_eq!(Some(high), convert(110.into(), "mg/dL", "mmol/L", "glucose")?);
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_normalize::rederive(&mut conn, Some(app.family.profile("alex")), None).await?;
+    let (after_id, after_unit, after_printed_unit, after_printed_value): (Uuid, String, String, String) =
+        sqlx::query_as(
+            "select id, unit_ucum, printed_unit, printed_value
+             from observation where document_id is not null and superseded_at is null",
+        )
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_eq!(
+        after_id, id,
+        "rederive must leave the re-expressed archive row untouched"
+    );
+    assert_eq!(after_unit, "mmol/L");
+    assert_eq!(after_printed_unit, "mg/dL");
+    assert_eq!(after_printed_value, "92");
+    Ok(())
+}
+
+#[tokio::test]
+async fn editing_a_pdf_unit_to_an_unconvertible_unit_keeps_printed_evidence_and_clears_bounds() -> R {
+    let app = app().await?;
+    edit_conflicting_glucose(&app, json!({"unit_ucum":"U/L"})).await?;
+    let (id, unit, printed_unit, printed, cleared): (Uuid, String, String, String, bool) = sqlx::query_as(
+        "select id, unit_ucum, printed_unit, printed_ref_range, ref_low is null and ref_high is null
+         from observation where document_id is not null and superseded_at is null",
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
+    assert_eq!(unit, "U/L");
+    assert_eq!(printed_unit, "mg/dL");
+    assert_eq!(printed, "70 - 110");
+    assert!(cleared);
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_normalize::rederive(&mut conn, Some(app.family.profile("alex")), None).await?;
+    let after_id: Uuid =
+        sqlx::query_scalar("select id from observation where document_id is not null and superseded_at is null")
+            .fetch_one(&app.rt.pool)
+            .await?;
+    assert_eq!(
+        after_id, id,
+        "rederive must leave the unconvertible archive row untouched"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn accept_archive_pdf_refuses_non_archive_review_item() -> R {
+    let app = app().await?;
+    store_lab(&app, &lab_observation(&app, "92")?, EffectivePrecision::Date).await?;
+    let pdf = glucose_report("14/09/2026 00:00", "70 - 110");
+    let (status, upload) = app
+        .upload("alex", &[("profile", "alex")], &[("ordinary.pdf", &pdf)])
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{upload}");
+    let doc_id: Uuid = serde_json::from_value(upload["items"][0]["document_id"].clone())?;
+    let mut tx = app.rt.pool.begin().await?;
+    ownhealth_ingest_pdf::import_pdf(&mut tx, &app.rt.blobs, doc_id, false).await?;
+    tx.commit().await?;
+    let item_id: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open'",
+    )
+    .bind(doc_id)
+    .fetch_one(&app.rt.pool)
+    .await?;
+    let mut tx = app.rt.pool.begin().await?;
+    let err = ownhealth_core::review::accept_archive_pdf(&mut tx, item_id, app.family.user("alex"), None)
+        .await
+        .expect_err("accept_archive_pdf must refuse a non-archive review item");
+    assert!(
+        matches!(err, ownhealth_core::Error::Review(_)),
+        "expected Error::Review, got {err:?}"
+    );
+    tx.rollback().await?;
+    let status: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(item_id)
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_eq!(status, "open");
     Ok(())
 }
 
@@ -1531,15 +1682,221 @@ async fn editing_a_pdf_unit_converts_both_bounds_and_preserves_the_printed_range
 async fn editing_a_pdf_analyte_clears_both_bounds_and_preserves_the_printed_range() -> R {
     let app = app().await?;
     edit_conflicting_glucose(&app, json!({"alias_group":"ldl_c"})).await?;
-    let (alias, printed, cleared): (String, String, bool) = sqlx::query_as(
-        "select alias_group, printed_ref_range, ref_low is null and ref_high is null
-         from observation where document_id is not null",
-    )
-    .fetch_one(&app.rt.pool)
-    .await?;
+    let (id, orig_doc, alias, printed, cleared, interp): (Uuid, Option<Uuid>, String, String, bool, Option<String>) =
+        sqlx::query_as(
+            "select id, document_id, alias_group, printed_ref_range, ref_low is null and ref_high is null, interpretation
+             from observation where document_id is not null and superseded_at is null",
+        )
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert!(orig_doc.is_some());
     assert_eq!(alias, "ldl_c");
     assert_eq!(printed, "70 - 110");
     assert!(cleared);
+    assert_eq!(interp, None);
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_normalize::rederive(&mut conn, Some(app.family.profile("alex")), None).await?;
+    let (after_id, after_alias, after_loinc, after_interp): (Uuid, String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "select id, alias_group, loinc, interpretation from observation where document_id is not null and superseded_at is null",
+        )
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_eq!(
+        after_id, id,
+        "rederive must leave the analyte-changed archive row untouched"
+    );
+    assert_eq!(
+        after_alias, "ldl_c",
+        "rederive must keep the reviewer's chosen alias_group"
+    );
+    assert_eq!(after_loinc, None, "rederive must keep the cleared loinc");
+    assert_eq!(after_interp, None, "old analyte range must stay inactive on rederive");
+    drop(conn);
+
+    // M2: value correction via HTTP must preserve the reviewer's chosen alias_group, cleared loinc,
+    // and inactive bounds (never re-deriving glucose/2345-7 from printed_name).
+    let (status, body) = app
+        .post(
+            "alex",
+            "/profiles/alex/manual-observations",
+            Some(json!({
+                "name": "Glucosa",
+                "value": "95",
+                "unit": "mg/dL",
+                "effective_at": "2026-09-14T00:00:00Z",
+                "corrects": id,
+                "reason": "typo"
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    type ArchiveObsRow = (
+        Uuid,
+        String,
+        Option<String>,
+        Option<rust_decimal::Decimal>,
+        Option<Uuid>,
+        bool,
+        Option<String>,
+    );
+    let (http_id, http_alias, http_loinc, http_val, http_doc, http_cleared, http_interp): ArchiveObsRow =
+        sqlx::query_as(
+            "select id, alias_group, loinc, value_num, document_id, ref_low is null and ref_high is null, interpretation
+             from observation where document_id is not null and superseded_at is null",
+        )
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_ne!(http_id, id);
+    assert_eq!(http_alias, "ldl_c", "HTTP value fix must keep alias_group=ldl_c");
+    assert_eq!(http_loinc, None, "HTTP value fix must keep cleared loinc");
+    assert_eq!(http_val, Some(rust_decimal::Decimal::from(95)));
+    assert_eq!(http_doc, orig_doc, "HTTP value fix must stay on the original document");
+    assert!(http_cleared, "HTTP value fix must keep cleared bounds");
+    assert_eq!(http_interp, None, "HTTP value fix must keep inactive range");
+
+    // M2: value correction via MCP must also preserve alias_group, cleared loinc, and inactive bounds.
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+    ownhealth_mcp::register();
+    let pid = app.family.profile("alex");
+    let uid = app.family.user("alex");
+    let token = {
+        let mut c = app.rt.pool.acquire().await?;
+        ownhealth_auth::tokens::create_token(
+            &mut c,
+            &ownhealth_auth::tokens::TokenIn {
+                user_id: uid,
+                label: "Claude Code · test",
+                profile_ids: vec![pid],
+                scopes: ownhealth_core::access::all_scopes().into_iter().collect(),
+                default_profile: None,
+                days: 90,
+                identity_mode: "full",
+                lang: "en",
+                units: "si",
+            },
+        )
+        .await?
+        .plaintext
+    };
+    let call_mcp = |name: &'static str, args: Value| {
+        let rt = app.rt.clone();
+        let token = token.clone();
+        async move {
+            let payload = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": name, "arguments": args,
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            });
+            let req = Request::post("/mcp")
+                .header("host", "127.0.0.1:8080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", name)
+                .body(Body::from(payload.to_string()))?;
+            let res = ownhealth_mcp::router(rt).oneshot(req).await?;
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+            let body: Value = serde_json::from_slice(&bytes)?;
+            anyhow::ensure!(
+                status == StatusCode::OK && body["result"]["isError"] == json!(false),
+                "{name}: {status} {body}"
+            );
+            Ok::<Value, anyhow::Error>(body["result"]["structuredContent"].clone())
+        }
+    };
+    let listed = call_mcp(
+        "list_records",
+        json!({"profile": "alex", "kind": "observation", "id": http_id}),
+    )
+    .await?;
+    let queued = call_mcp(
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "observation",
+            "op": "correct",
+            "target": {"id": http_id, "version": listed["data"]["records"][0]["version"]},
+            "reason": "value typo",
+            "fields": {"value": "96", "unit": "mg/dL"}
+        }),
+    )
+    .await?;
+    let proposal = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+    let (s, out) = app
+        .post("alex", &format!("/review/{proposal}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let (mcp_id, mcp_alias, mcp_loinc, mcp_val, mcp_doc, mcp_cleared, mcp_interp): ArchiveObsRow = sqlx::query_as(
+        "select id, alias_group, loinc, value_num, document_id, ref_low is null and ref_high is null, interpretation
+         from observation where document_id is not null and superseded_at is null",
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
+    assert_ne!(mcp_id, http_id);
+    assert_eq!(mcp_alias, "ldl_c", "MCP value fix must keep alias_group=ldl_c");
+    assert_eq!(mcp_loinc, None, "MCP value fix must keep cleared loinc");
+    assert_eq!(mcp_val, Some(rust_decimal::Decimal::from(96)));
+    assert_eq!(mcp_doc, http_doc);
+    assert!(mcp_cleared, "MCP value fix must keep cleared bounds");
+    assert_eq!(mcp_interp, None, "MCP value fix must keep inactive range");
+
+    // O1 / CR 4944597997: renaming the ldl_c row with its retained inactive glucose range must
+    // keep the range inactive (never re-activate an evidence-only range on an identity change).
+    let (rename_status, rename_body) = app
+        .post(
+            "alex",
+            "/profiles/alex/manual-observations",
+            Some(json!({
+                "name": "Glucose",
+                "value": "200",
+                "unit": "mg/dL",
+                "effective_at": "2026-09-14T00:00:00Z",
+                "corrects": mcp_id,
+                "reason": "rename back to Glucose"
+            })),
+        )
+        .await?;
+    assert_eq!(rename_status, StatusCode::CREATED, "{rename_body}");
+    let (renamed_cleared, renamed_interp, renamed_basis): (
+        bool,
+        Option<String>,
+        Option<sqlx::types::Json<ownhealth_core::observations::RefBasis>>,
+    ) = sqlx::query_as(
+        "select ref_low is null and ref_high is null, interpretation, ref_basis
+         from observation where document_id is not null and superseded_at is null",
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
+    assert!(renamed_cleared, "rename must keep cleared bounds");
+    assert_eq!(
+        renamed_interp, None,
+        "rename must not re-activate inactive glucose range"
+    );
+    assert!(
+        renamed_basis.as_ref().is_some_and(|b| b.inactive),
+        "rename must keep ref_basis.inactive = true"
+    );
+
+    let mut conn = app.rt.pool.acquire().await?;
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?,
+        0,
+        "rederive must be a fixpoint after HTTP, MCP, and rename fixes"
+    );
     Ok(())
 }
 
