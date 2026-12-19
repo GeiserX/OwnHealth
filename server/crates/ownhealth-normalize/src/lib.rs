@@ -53,7 +53,7 @@ pub use store::{
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.6";
+pub const NORMALIZER_VERSION: &str = "0.1.7";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -1047,7 +1047,9 @@ pub fn interpretation(x: &JudgeIn<'_>) -> (Option<String>, Vec<Check>) {
 }
 
 fn plausibility(v: Decimal, g: &tables::Group, unit: &str) -> Vec<Check> {
-    let inside = |x: Decimal| g.plaus_low.is_none_or(|lo| x >= lo) && g.plaus_high.is_none_or(|hi| x <= hi);
+    let inside = |x: Decimal| {
+        (g.plaus_low.is_none_or(|lo| x >= lo) || (g.zero_ok && x.is_zero())) && g.plaus_high.is_none_or(|hi| x <= hi)
+    };
     if inside(v) {
         return vec![ok("plausibility")];
     }
