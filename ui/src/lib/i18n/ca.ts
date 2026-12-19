@@ -864,7 +864,7 @@ export const ca: Table = {
 	i2_in_later: "Correu, carpeta",
 	i2_in_later_d: "també Paperless-ngx",
 	i2_in_none: "encara no s'ha importat res",
-	i2_in_fhir_none: "Encara no hi ha cap importació FHIR independent",
+	i2_in_fhir_none: "Encara no s'ha importat cap paquet FHIR / IPS",
 	i2_tile_review: "per revisar",
 	i2_count_unavailable: "Recompte de revisió no disponible",
 	i2_count_unavailable_note: "Recomptes no disponibles: el servidor no els ha proporcionat",

@@ -864,7 +864,7 @@ export const fr: Table = {
 	i2_in_later: "E-mail, dossier",
 	i2_in_later_d: "Paperless-ngx aussi",
 	i2_in_none: "rien d'importé pour l'instant",
-	i2_in_fhir_none: "Aucune importation FHIR indépendante pour l’instant",
+	i2_in_fhir_none: "Aucun bundle FHIR / IPS importé pour l’instant",
 	i2_tile_review: "à vérifier",
 	i2_count_unavailable: "Nombre d’éléments à vérifier indisponible",
 	i2_count_unavailable_note: "Comptages indisponibles : le serveur ne les a pas communiqués",
