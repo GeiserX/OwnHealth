@@ -1768,27 +1768,7 @@ fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, 
         );
     };
     let eff = when.and_utc().fixed_offset();
-    let mut problems = Vec::new();
-    if eff > Utc::now().fixed_offset() {
-        problems.push("collection date in the future");
-    }
-    if profile.birth_date.is_some_and(|b| eff.date_naive() < b) {
-        problems.push("collection date before birth");
-    }
-    if let (Some(a), Some(b)) = (c.collected_at, c.reported_at)
-        && a > b
-    {
-        problems.push("collection date after report date");
-    }
-    if c.collected_at.is_none() {
-        problems.push("only a report date was found");
-    }
-    if c.date_order_unclear {
-        problems.push("the page does not show whether its dates print the day or the month first");
-    }
-    if c.short_year_date {
-        problems.push("a date prints a two-digit year");
-    }
+    let problems = c.date_problems(profile.birth_date, Utc::now().naive_utc());
     if problems.is_empty() {
         return (eff, Check::pass("dates"));
     }

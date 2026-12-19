@@ -858,9 +858,10 @@ impl Classification {
     /// Spain).
     /// - A page whose dates prove both orders mixes formats: the order is unclear, whatever the
     ///   profile says.
-    /// - A page date with a part above 12 proves the order of its own field only. A collection or
-    ///   report date that reads two ways may print another format, so its order is unclear; a printed
-    ///   birth date is shown when it equals the profile's birth date in the proven order.
+    /// - A page date with a part above 12 proves the order, and every date on the page reads in it:
+    ///   a lab prints one format per report. A printed birth date that equals the profile's birth
+    ///   date only in the other order contradicts the proof: the order is unclear. A date read in the
+    ///   wrong order is left to the sanity checks of [`Classification::date_problems`].
     /// - With no proof on the page, the profile's birth date (when the printed one equals it in only
     ///   one order), then the profile's country, settle every date.
     /// - With none of these the dates read day first and any date that reads two ways is unclear.
@@ -881,10 +882,7 @@ impl Classification {
         let p = &self.printed_dates;
         let (order, unclear) = match self.page_dates {
             PageDates::Conflict => (DateOrder::DayFirst, true),
-            PageDates::Proves(o) => (
-                o,
-                two_ways(&p.collected) || two_ways(&p.reported) || (two_ways(&p.birth) && by_birth() != Some(o)),
-            ),
+            PageDates::Proves(o) => (o, two_ways(&p.birth) && by_birth().is_some_and(|b| b != o)),
             PageDates::NoProof => match by_birth().or_else(|| country.and_then(country_date_order)) {
                 Some(o) => (o, false),
                 None => (
@@ -895,6 +893,41 @@ impl Classification {
         };
         self.read_dates_in(order);
         self.date_order_unclear = unclear;
+    }
+
+    /// What is wrong with the dates as read, for the import's dates check: a collection after `now`
+    /// or a report on a later day, a collection before the profile's birth or after the report, only
+    /// a report date, an unclear order, a two-digit year. A date read in the wrong order (`12/03/2026`
+    /// beside a report on `11/14/2026`) usually fails one of them.
+    pub fn date_problems(&self, profile_birth: Option<NaiveDate>, now: NaiveDateTime) -> Vec<&'static str> {
+        let mut problems = Vec::new();
+        let when = self.collected_at.or(self.reported_at);
+        if when.is_some_and(|w| w > now) {
+            problems.push("collection date in the future");
+        }
+        if self.collected_at.is_some() && self.reported_at.is_some_and(|r| r.date() > now.date()) {
+            problems.push("report date in the future");
+        }
+        if let (Some(b), Some(w)) = (profile_birth, when)
+            && w.date() < b
+        {
+            problems.push("collection date before birth");
+        }
+        if let (Some(a), Some(b)) = (self.collected_at, self.reported_at)
+            && a > b
+        {
+            problems.push("collection date after report date");
+        }
+        if self.collected_at.is_none() && self.reported_at.is_some() {
+            problems.push("only a report date was found");
+        }
+        if self.date_order_unclear {
+            problems.push("the page does not show whether its dates print the day or the month first");
+        }
+        if self.short_year_date {
+            problems.push("a date prints a two-digit year");
+        }
+        problems
     }
 }
 
@@ -1484,9 +1517,10 @@ mod tests {
         );
         assert_eq!(c.birth_date, Some(d(1985, 4, 12)));
         assert!(!c.date_order_unclear);
-        // the printed birth date reads two ways and nothing shows which
-        c.settle_date_order(None, Some("US"));
-        assert!(c.date_order_unclear);
+        // with no profile birth date the printed one reads in the proven order too
+        c.settle_date_order(None, Some("ES"));
+        assert_eq!(c.birth_date, Some(d(1985, 4, 12)));
+        assert!(!c.date_order_unclear);
         // it equals the profile's birth date only in the other order: the page mixes formats
         c.settle_date_order(Some(d(1985, 12, 4)), Some("US"));
         assert!(c.date_order_unclear);
@@ -1552,29 +1586,43 @@ mod tests {
         assert!(c.date_order_unclear);
     }
 
-    /// #438: one field's date proves the order of that field only. A collection date that reads
-    /// two ways may print another format, so it waits even when the profile's country agrees.
+    /// #438: a lab prints one format per report, so a date with a part above 12 settles the order
+    /// of every date on the page, those that read two ways included.
     #[test]
-    fn test_a_date_that_reads_two_ways_beside_a_proven_one_is_unclear() {
+    fn test_a_proven_order_reads_every_date_on_the_page() {
         let mut c = classify(&report_with(&[
             "DOB: 1985-04-25",
             "Collected: 11/03/2026 08:15",
             "Reported: 12/14/2026",
         ]));
         assert_eq!(c.page_dates, PageDates::Proves(DateOrder::MonthFirst));
-        c.settle_date_order(Some(d(1985, 4, 25)), Some("US"));
-        assert!(c.date_order_unclear);
-        assert_eq!(c.reported_at.map(|t| t.date()), Some(d(2026, 12, 14)));
-
-        // the same page with a collection date that reads one way only is clear
-        let mut c = classify(&report_with(&[
-            "DOB: 1985-04-25",
-            "Collected: 11/13/2026 08:15",
-            "Reported: 12/14/2026",
-        ]));
-        c.settle_date_order(Some(d(1985, 4, 25)), Some("US"));
+        c.settle_date_order(Some(d(1985, 4, 25)), None);
         assert!(!c.date_order_unclear);
-        assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 11, 13)));
+        assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 11, 3)));
+        assert_eq!(c.reported_at.map(|t| t.date()), Some(d(2026, 12, 14)));
+        let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
+        assert_eq!(c.date_problems(Some(d(1985, 4, 25)), now), Vec::<&str>::new());
+    }
+
+    /// #438: a date that the proven order reads wrongly is caught by the sanity checks: a
+    /// collection on 12/03/2026 beside a report on 11/14/2026 reads as 3 December, after the report.
+    #[test]
+    fn test_the_sanity_checks_catch_a_date_read_in_the_wrong_order() {
+        let mut c = classify(&report_with(&["Collected: 12/03/2026 08:15", "Reported: 11/14/2026"]));
+        c.settle_date_order(None, None);
+        assert!(!c.date_order_unclear);
+        let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
+        assert_eq!(c.date_problems(None, now), vec!["collection date after report date"]);
+        // read on 20 November, the same page also has its collection in the future
+        let early = d(2026, 11, 20).and_hms_opt(9, 0, 0).expect("time");
+        assert!(c.date_problems(None, early).contains(&"collection date in the future"));
+        // a report on a later day than the import, and a collection before the birth date
+        let mut c = classify(&report_with(&["Collected: 11/03/2026 08:15", "Reported: 12/24/2026"]));
+        c.settle_date_order(None, None);
+        assert_eq!(
+            c.date_problems(Some(d(2026, 11, 4)), now),
+            vec!["report date in the future", "collection date before birth"]
+        );
     }
 
     /// #438: a two-digit year is never expanded by a guessed century: it is flagged, and no date is
