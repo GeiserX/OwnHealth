@@ -4332,5 +4332,20 @@ async fn rederive_diff_items_include_observation_and_document_detail() -> R {
         "{single}"
     );
 
+    // a reviewer without read:labs keeps the item and its Dismiss, but not the saved lab values
+    sqlx::query("update profile_grant set role = 'guardian', categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(profile_id)
+        .bind(&["read:summary"][..])
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, limited) = a.get("sam", &format!("/review/{item_id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{limited}");
+    let row = &limited["payload"]["rows"][0];
+    assert!(row.is_object(), "{limited}");
+    assert!(row.get("changed").is_none(), "saved lab values shown without read:labs: {row}");
+    assert!(row.get("printed_name").is_none(), "{row}");
+    assert!(row.get("document_id").is_none(), "{row}");
+
     Ok(())
 }

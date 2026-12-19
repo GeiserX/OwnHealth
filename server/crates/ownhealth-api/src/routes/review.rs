@@ -235,10 +235,13 @@ async fn enrich_rederive_diff(
     profile_id: Uuid,
     payload: &mut Value,
 ) -> R<()> {
-    let Some(perm) = perms.iter().find(|p| p.profile.id == profile_id && p.has("read:labs")) else {
+    let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut) else {
+    // the saved before-and-after pairs are lab values: they show only with the scopes that would show
+    // the row itself, while the item and its Dismiss stay for every reviewer
+    let Some(perm) = perms.iter().find(|p| p.profile.id == profile_id && p.has("read:labs")) else {
+        rows.iter_mut().for_each(drop_changed);
         return Ok(());
     };
     let mut ids: Vec<Uuid> = Vec::with_capacity(rows.len());
@@ -254,6 +257,7 @@ async fn enrich_rederive_diff(
         }
     }
     if ids.is_empty() {
+        rows.iter_mut().for_each(drop_changed);
         return Ok(());
     }
     ids.sort_unstable();
@@ -296,6 +300,7 @@ async fn enrich_rederive_diff(
             .filter_map(|k| obj.get(k).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()))
             .find_map(|id| by_id.get(&id));
         let Some(obs) = obs else {
+            obj.shift_remove("changed");
             continue;
         };
         read_labs = true;
@@ -340,6 +345,13 @@ async fn enrich_rederive_diff(
         perm.record_read(&["read:sensitive"]);
     }
     Ok(())
+}
+
+/// Remove a `rederive_diff` row's saved change pairs, for a caller who may not read the row.
+fn drop_changed(row: &mut Value) {
+    if let Some(obj) = row.as_object_mut() {
+        obj.shift_remove("changed");
+    }
 }
 
 fn collect_group_pair(val: Option<&Value>, out: &mut Vec<String>) {
