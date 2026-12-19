@@ -85,6 +85,17 @@ pub fn known_sex(sex_at_birth: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// What is known about a pregnancy on the stored date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pregnancy {
+    /// A pregnancy the person recorded covers the date ([`pregnant_on`]). Its trimester is not known.
+    Recorded,
+    /// Known not pregnant: the profile's sex at birth is male.
+    No,
+    /// Nothing recorded either way.
+    Unknown,
+}
+
 /// Everything a reference band is picked by, derived once from the timing the row will be stored
 /// with: the calendar date readers will see, the known sex, and the age on that date. Fields are
 /// private and the only constructor takes the stored timing, so no writer can judge a result on
@@ -94,25 +105,33 @@ pub struct JudgingContext {
     timing: EffectiveTiming,
     sex: Option<&'static str>,
     age: Option<Age>,
-    /// A pregnancy the person recorded covers the stored date ([`pregnant_on`]).
-    pregnant: bool,
+    pregnancy: Pregnancy,
 }
 
 impl JudgingContext {
     pub fn new(timing: EffectiveTiming, sex_at_birth: Option<&str>, birth_date: Option<NaiveDate>) -> Self {
+        let sex = known_sex(sex_at_birth);
         JudgingContext {
             timing,
-            sex: known_sex(sex_at_birth),
+            sex,
             // a birth date after the stored date is an unknown age, as a missing one is
             age: birth_date.and_then(|b| Age::on(b, timing.calendar_date())),
-            pregnant: false,
+            pregnancy: if sex == Some("male") {
+                Pregnancy::No
+            } else {
+                Pregnancy::Unknown
+            },
         }
     }
 
     /// This context for a person whose recorded pregnancy covers the stored date, or not.
     #[must_use]
     pub fn with_pregnancy(mut self, pregnant: bool) -> Self {
-        self.pregnant = pregnant;
+        if pregnant {
+            self.pregnancy = Pregnancy::Recorded;
+        } else if self.pregnancy == Pregnancy::Recorded {
+            self.pregnancy = Pregnancy::Unknown;
+        }
         self
     }
 
@@ -130,14 +149,26 @@ impl JudgingContext {
 
     /// True when a pregnancy the person recorded covers the stored date.
     pub fn pregnant(&self) -> bool {
-        self.pregnant
+        self.pregnancy == Pregnancy::Recorded
+    }
+
+    /// What is known about a pregnancy on the stored date.
+    pub fn pregnancy(&self) -> Pregnancy {
+        self.pregnancy
     }
 
     /// Whether `bands` cannot be judged for this person: the report prints a range for pregnancy and
     /// a recorded pregnancy covers the date, but no trimester is known here, so neither a pregnancy
     /// band nor the general band is valid evidence (issue 432). The result stays unassessed.
     pub fn pregnancy_bands_unjudged(&self, bands: &[RefRange]) -> bool {
-        self.pregnant && bands.iter().any(crate::text::is_pregnancy_band)
+        self.pregnant() && bands.iter().any(crate::text::is_pregnancy_band)
+    }
+
+    /// Whether picking from `bands` assumes this person is not pregnant: the report prints a range
+    /// for pregnancy and nothing records whether she is. The general band is picked, and the check
+    /// says so, so the reader can record a pregnancy to change it.
+    pub fn assumes_not_pregnant(&self, bands: &[RefRange]) -> bool {
+        self.pregnancy == Pregnancy::Unknown && bands.iter().any(crate::text::is_pregnancy_band)
     }
 
     /// The context for `timing` with the profile's facts read from the database.
@@ -1581,7 +1612,22 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
                         .into(),
                 ));
             } else if let Some(r) = pick_range_at(&bands, ctx.sex(), ctx.age_at_precision()).cloned() {
-                check = Some(inverted(&r).unwrap_or_else(|| Check::pass("range")));
+                check = Some(inverted(&r).unwrap_or_else(|| {
+                    if ctx.assumes_not_pregnant(&bands) {
+                        Check {
+                            name: "range".into(),
+                            ok: true,
+                            reason: Some("assumed_not_pregnant".into()),
+                            detail: Some(
+                                "assessed as not pregnant: the report prints a range for pregnancy and no \
+                                 pregnancy is recorded; record a pregnancy to change this"
+                                    .into(),
+                            ),
+                        }
+                    } else {
+                        Check::pass("range")
+                    }
+                }));
                 picked = inverted(&r).is_none().then_some(r);
             } else {
                 check = Some(fail(
