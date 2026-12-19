@@ -1392,6 +1392,7 @@ export const pt: Table = {
 	me_f_name: "Nome tal como aparece",
 	me_f_value: "Valor",
 	me_f_unit: "Unidade",
+	me_f_lab: "Laboratório",
 	me_f_date: "Data",
 	me_f_med: "Medicamento",
 	me_f_strength: "Dosagem",

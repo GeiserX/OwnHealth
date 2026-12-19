@@ -1392,6 +1392,7 @@ export const ca: Table = {
 	me_f_name: "Nom tal com apareix",
 	me_f_value: "Valor",
 	me_f_unit: "Unitat",
+	me_f_lab: "Laboratori",
 	me_f_date: "Data",
 	me_f_med: "Medicament",
 	me_f_strength: "Concentració",
