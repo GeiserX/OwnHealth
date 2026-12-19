@@ -1968,6 +1968,63 @@ async fn a_recorded_pregnancy_leaves_a_report_with_pregnancy_bands_unassessed() 
     Ok(())
 }
 
+/// Issue 432, science review: with no pregnancy recorded, a report that prints a pregnancy band
+/// beside the general one is judged on the general band, and the check says it assumed she is not
+/// pregnant. A man is known not pregnant: nothing is assumed. A recorded pregnancy still leaves it
+/// unassessed (above).
+#[tokio::test]
+async fn no_recorded_pregnancy_judges_on_the_general_band_and_says_so() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let banded = "Mujeres: 12,0-16,0; Hombres: 13,5-17,5; 3er trimestre: 11,0-14,0";
+    let range_check = |n: &Normalized| n.checks.iter().find(|c| c.name == "range").cloned();
+    let sam = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some(banded),
+        Opt {
+            profile: Some("sam"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        (sam.observation.ref_low, sam.observation.interpretation.as_deref()),
+        (Some(d("12.0")), Some("L"))
+    );
+    let check = range_check(&sam).unwrap_or_else(|| panic!("a range check"));
+    assert!(check.ok, "{check:?}");
+    assert_eq!(check.reason.as_deref(), Some("assumed_not_pregnant"));
+    assert!(
+        check
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("record a pregnancy")),
+        "{check:?}"
+    );
+
+    let alex = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "13,0",
+        Some("g/dL"),
+        Some(banded),
+        Opt::default(),
+    )
+    .await?;
+    assert_eq!(
+        (alex.observation.ref_low, alex.observation.interpretation.as_deref()),
+        (Some(d("13.5")), Some("L"))
+    );
+    assert_eq!(range_check(&alex).and_then(|c| c.reason), None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn titre_on_shipped_titr_code_is_accepted_without_review() -> R {
     let db = TestDb::new().await?;
