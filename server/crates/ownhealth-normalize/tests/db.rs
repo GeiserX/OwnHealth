@@ -1265,6 +1265,48 @@ async fn rederive_reads_a_noted_method_after_an_alias_saved_since() -> R {
     Ok(())
 }
 
+/// #397: a method an alias supplied is not the source's method. When the household changes the
+/// alias, re-derivation must read the new alias, not pass the old alias's method back as received.
+#[tokio::test]
+async fn rederive_follows_an_alias_that_changed_the_method_it_supplied() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let alex = f.profile("alex");
+    let direct = AliasIn {
+        lang: None,
+        ..alias(f.household_id, "LDL casa", "ldl_c", Some("18262-6"))
+    };
+    add_alias(&mut tx, &direct).await?;
+    let old = commit_row(&mut tx, &f, "LDL casa", "97", "mg/dL", "< 130").await?;
+    let code_and_method =
+        "select loinc, method from observation where status = 'current' and (id = $1 or supersedes = $1)";
+    let stored = observation(&mut tx, code_and_method, old.id).await?;
+    assert_eq!(
+        (
+            stored.try_get::<Option<String>, _>("loinc")?,
+            stored.try_get::<Option<String>, _>("method")?
+        ),
+        (Some("18262-6".into()), Some("direct".into()))
+    );
+    let calculated = AliasIn {
+        lang: None,
+        ..alias(f.household_id, "LDL casa", "ldl_c", Some("13457-7"))
+    };
+    add_alias(&mut tx, &calculated).await?;
+    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 1);
+    let replayed = observation(&mut tx, code_and_method, old.id).await?;
+    assert_eq!(
+        (
+            replayed.try_get::<Option<String>, _>("loinc")?,
+            replayed.try_get::<Option<String>, _>("method")?
+        ),
+        (Some("13457-7".into()), Some("calculated".into()))
+    );
+    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
+    Ok(())
+}
+
 /// core-data-10: an alias saved for a unit or a specimen applies only to rows on that unit and
 /// specimen, whatever order the aliases were saved in.
 #[tokio::test]
