@@ -1634,7 +1634,7 @@ impl Run<'_> {
         let (mut obs, mut checks) = (normalized.observation, normalized.checks);
         // judged on a general range the source sent beside one for pregnancy, with no pregnancy
         // recorded: say the assumption, as the printed path does (issue 432)
-        if (sent.low.is_some() || sent.high.is_some()) && normalize::sent_assumes_not_pregnant(&row.ref_ranges, &ctx) {
+        if normalize::sent_assumes_not_pregnant(&row.ref_ranges, &sent, &ctx) {
             checks.retain(|c| !(c.name == "range" && c.ok));
             checks.push(normalize::assumed_not_pregnant_check());
         }
