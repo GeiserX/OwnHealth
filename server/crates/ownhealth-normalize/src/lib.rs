@@ -292,6 +292,16 @@ pub fn pick_sent_range_in(sent: &[SentRange], ctx: &JudgingContext, value_unit: 
     if candidates.iter().any(|r| r.applies.is_none()) {
         return SentRange::default();
     }
+    let pregnancy = |r: &&SentRange| {
+        r.applies
+            .as_ref()
+            .and_then(|a| a.get("pregnancy"))
+            .is_some_and(|v| v.as_bool() == Some(true))
+    };
+    // a pregnancy band beside a recorded pregnancy of unknown trimester: no range judges (issue 432)
+    if ctx.pregnant() && candidates.iter().any(pregnancy) {
+        return SentRange::default();
+    }
     let bands: Vec<RefRange> = candidates
         .iter()
         .map(|r| RefRange {

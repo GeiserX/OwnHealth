@@ -1584,7 +1584,14 @@ impl Run<'_> {
         let lang = normalize::resource_language(resource);
         let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
         // judged on the value and bounds it stores: the received ones, of the range that applies
-        let ctx = normalize::JudgingContext::new(timing, self.profile.sex_at_birth.as_deref(), self.profile.birth_date);
+        let ctx = normalize::JudgingContext::of_profile(
+            &mut *conn,
+            self.profile.id,
+            timing,
+            self.profile.sex_at_birth.as_deref(),
+            self.profile.birth_date,
+        )
+        .await?;
         let value_unit = normalize::units::unit_of(received_ucum.as_deref(), row.printed_unit.as_deref());
         let sent = sent_range(row, &ctx, value_unit.as_deref(), lang);
         let received = normalize::Received {
