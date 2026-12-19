@@ -309,6 +309,34 @@ pub async fn enqueue(
     Ok(id)
 }
 
+/// The dedupe key of the job [`enqueue_after_commit`] adds behind a running one.
+pub const FOLLOW_UP_SUFFIX: &str = ":next";
+
+/// Make sure a job with `key` runs after the caller's transaction commits, so it reads what the
+/// caller wrote. A queued job with the key is enough: it is held (`for update`) so no worker claims
+/// it before the commit. A running job may already have read the old rows, so it is never enough:
+/// one follow-up waits behind it (`key` + [`FOLLOW_UP_SUFFIX`]), held the same way when queued.
+/// When both are running, the job is added with no key.
+pub async fn enqueue_after_commit(conn: &mut PgConnection, kind: &str, payload: &Value, key: &str) -> sqlx::Result<()> {
+    let follow_up = format!("{key}{FOLLOW_UP_SUFFIX}");
+    for k in [key, follow_up.as_str()] {
+        if enqueue(&mut *conn, kind, payload, EnqueueOptions::dedupe(k)).await?.is_some() {
+            return Ok(());
+        }
+        // skip locked: a job a worker is claiming right now counts as running
+        let held: Option<i64> =
+            sqlx::query_scalar("select id from job where dedupe_key = $1 and state = 'queued' for update skip locked")
+                .bind(k)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if held.is_some() {
+            return Ok(());
+        }
+    }
+    enqueue(conn, kind, payload, EnqueueOptions::default()).await?;
+    Ok(())
+}
+
 /// Reserved by `sources::enqueue_grant_poll` for the previous poll of a reconnected source.
 pub(crate) const PREVIOUS_POLL_SUFFIX: &str = ":previous";
 

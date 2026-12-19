@@ -190,11 +190,7 @@ pub async fn store_snapshot(conn: &mut PgConnection, profile_id: Uuid, body: &Va
 pub async fn commit_read(mut tx: Transaction<'_, Postgres>, profile_id: Uuid, body: &Value) -> Result<()> {
     match store_snapshot(&mut tx, profile_id, body, &*load_pack()?).await {
         Ok(_) => tx.commit().await?,
-        Err(Error::Db(e))
-            if e.as_database_error()
-                .and_then(|d| d.code())
-                .is_some_and(|c| c == "40001") =>
-        {
+        Err(Error::Db(e)) if serialization_failure(&e) => {
             tx.rollback().await?;
         }
         Err(e) => return Err(e),
@@ -395,21 +391,43 @@ pub async fn rebuild(ctx: &JobContext, payload: &Value) -> std::result::Result<V
         Some(v) => Some(Uuid::parse_str(&pack::text(v)).map_err(|e| bad(e.to_string()))?),
         None => None,
     };
-    let mut tx = ctx.pool.begin().await.map_err(Error::from)?;
     let ids: Vec<Uuid> = match pid {
         Some(p) => vec![p],
         None => sqlx::query_scalar("select id from profile where not deceased order by id")
-            .fetch_all(&mut *tx)
+            .fetch_all(&ctx.pool)
             .await
             .map_err(Error::from)?,
     };
     let mut hashes = Map::new();
     for id in ids {
-        let body = build_state(&mut tx, id, as_of, None).await?;
+        // Each profile is read from one snapshot and stored only if no newer state was stored
+        // since (#375): a rebuild that read before a correction committed never overwrites the state
+        // a later reader stored from it. It runs again instead, and reads the correction.
+        let mut tx = ctx
+            .pool
+            .begin_with("begin isolation level repeatable read")
+            .await
+            .map_err(Error::from)?;
+        let (body, _) = evaluate_state(&mut tx, id, as_of, None).await?;
+        match store_snapshot(&mut tx, id, &body, &*load_pack()?).await {
+            Ok(_) => tx.commit().await.map_err(Error::from)?,
+            Err(Error::Db(e)) if serialization_failure(&e) => {
+                tx.rollback().await.map_err(Error::from)?;
+                return Err(JobError::retry(format!(
+                    "profile {id}: a newer state was stored while this one was read; reading again"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
         hashes.insert(id.to_string(), body.get("state_hash").cloned().unwrap_or(Value::Null));
     }
-    tx.commit().await.map_err(Error::from)?;
     Ok(json!({"as_of": engine::iso(as_of), "profiles": hashes.len(), "hashes": hashes}))
+}
+
+/// Postgres refused a write in a REPEATABLE READ transaction because another one changed the row
+/// after this one's snapshot began (SQLSTATE 40001).
+fn serialization_failure(e: &sqlx::Error) -> bool {
+    e.as_database_error().and_then(|d| d.code()).is_some_and(|c| c == "40001")
 }
 
 fn rebuild_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerResult> {

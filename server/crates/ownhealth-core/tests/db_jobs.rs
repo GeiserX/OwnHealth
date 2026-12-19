@@ -103,6 +103,56 @@ async fn enqueue_dedupes_while_queued() -> R {
     Ok(())
 }
 
+/// A job asked for after a write runs after that write commits (#375). A queued job with the key is
+/// enough, and no worker can claim it before the commit; a running one may have read the old rows,
+/// so one follow-up waits behind it, and with both running the job is added with no key.
+#[tokio::test]
+async fn enqueue_after_commit_never_leans_on_a_running_job() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let key = "state.rebuild:after";
+    let keys = async || -> anyhow::Result<Vec<(Option<String>, String)>> {
+        Ok(sqlx::query_as("select dedupe_key, state from job where kind = 'test.ok' order by id")
+            .fetch_all(&db.pool)
+            .await?)
+    };
+    let mut c = db.pool.acquire().await?;
+    jobs::enqueue_after_commit(&mut c, "test.ok", &json!({"n": 1}), key).await?;
+    assert_eq!(keys().await?, [(Some(key.into()), "queued".into())]);
+
+    // queued: no second job, and the queued one waits for this transaction before a worker takes it
+    let mut tx = c.begin().await?;
+    jobs::enqueue_after_commit(&mut tx, "test.ok", &json!({"n": 2}), key).await?;
+    assert!(claim(&db.pool, "core", "w1", Some(only("test.ok").as_slice())).await?.is_none(), "claimed before the commit");
+    tx.commit().await?;
+    assert_eq!(keys().await?.len(), 1);
+    let running = claim(&db.pool, "core", "w1", Some(only("test.ok").as_slice())).await?;
+    assert!(running.is_some());
+
+    // running: a follow-up waits behind it
+    jobs::enqueue_after_commit(&mut c, "test.ok", &json!({"n": 3}), key).await?;
+    let next = format!("{key}{}", jobs::FOLLOW_UP_SUFFIX);
+    assert_eq!(
+        keys().await?,
+        [(Some(key.into()), "running".into()), (Some(next.clone()), "queued".into())]
+    );
+    // the follow-up queued: it is enough again
+    jobs::enqueue_after_commit(&mut c, "test.ok", &json!({"n": 4}), key).await?;
+    assert_eq!(keys().await?.len(), 2);
+
+    // both running: the job is added with no key
+    assert!(claim(&db.pool, "core", "w2", Some(only("test.ok").as_slice())).await?.is_some());
+    jobs::enqueue_after_commit(&mut c, "test.ok", &json!({"n": 5}), key).await?;
+    assert_eq!(
+        keys().await?,
+        [
+            (Some(key.into()), "running".into()),
+            (Some(next), "running".into()),
+            (None, "queued".into())
+        ]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn run_success_and_retry_with_backoff() -> R {
     let (db, ctx, _dir) = setup().await?;
@@ -121,7 +171,7 @@ async fn run_success_and_retry_with_backoff() -> R {
     .await?
     .unwrap_or_default();
     assert_eq!(
-        run_one(&ctx, "core", Some(&only("test.ok"))).await?.map(|j| j.id),
+        run_one(&ctx, "core", Some(only("test.ok").as_slice())).await?.map(|j| j.id),
         Some(ok)
     );
     let s = state(&db.pool, ok).await?;
