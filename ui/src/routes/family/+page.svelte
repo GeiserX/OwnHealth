@@ -12,7 +12,7 @@
 	import { Loader, cap, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { copyText } from '#lib/logic/inbox';
-	import { RELATIONSHIPS, foreignOrigin, matrixHeads, matrixRowLabel, nameTaken, todayIso } from '#lib/logic/people';
+	import { type InviteCard, RELATIONSHIPS, foreignOrigin, inviteCardAfter, matrixHeads, matrixRowLabel, nameTaken, todayIso } from '#lib/logic/people';
 	import Pedigree from '#lib/components/Pedigree.svelte';
 	import GedcomImport from '#lib/components/GedcomImport.svelte';
 	import FamilyConsent from '#lib/components/FamilyConsent.svelte';
@@ -55,7 +55,7 @@
 	const blankRelative = { display_name: '', relationship: 'child', birth_date: '', sex_at_birth: '' };
 	let nr = $state({ ...blankRelative, role: 'guardian', country: 'ES' });
 	let inv = $state({ display_name: '', locale: i18n.lang, claim_profile: '' });
-	let invited = $state<{ name: string; url: string; code: string; days: number } | null>(null);
+	let invited = $state<InviteCard | null>(null);
 	// null: not tried yet; false: the browser refused the clipboard and the link is selected instead.
 	let copied = $state<boolean | null>(null);
 	let urlEl: HTMLElement | undefined = $state();
@@ -97,7 +97,7 @@
 		act('invite', async () => {
 			const name = inv.display_name.trim();
 			const r = await inviteMember({ display_name: name, locale: inv.locale, claim_profile: inv.claim_profile || null });
-			invited = { name, url: r.url, code: r.code, days: r.expires_in_days };
+			invited = { user_id: r.user_id, name, url: r.url, code: r.code, days: r.expires_in_days };
 			copied = null;
 			load();
 			form = '';
@@ -135,6 +135,9 @@
 	// Unenrolled invitee inline rename / remove state.
 	let renaming = $state<{ id: string; name: string } | null>(null);
 	let removing = $state<string | null>(null);
+	// Bumped after a rename or a removal, so the emergency contacts read their list again: a removed
+	// invitee drops out of it and a renamed one shows the new name.
+	let membersChanged = $state(0);
 	function saveMemberName(e: SubmitEvent) {
 		e.preventDefault();
 		if (!renaming) return;
@@ -142,8 +145,10 @@
 		const trimmed = name.trim();
 		if (!trimmed) return;
 		act('member', async () => {
-			await renameMember(id, trimmed);
+			const done = await renameMember(id, trimmed);
 			renaming = null;
+			invited = inviteCardAfter(invited, { user_id: id, name: done.display_name });
+			membersChanged++;
 			load();
 		});
 	}
@@ -152,6 +157,8 @@
 			await removeMember(id);
 			removing = null;
 			if (renaming?.id === id) renaming = null;
+			invited = inviteCardAfter(invited, { user_id: id, name: null });
+			membersChanged++;
 			load();
 		});
 	}
@@ -396,7 +403,7 @@
 			<div class="note" style="margin-top:6px">{t('h1_grants_note')}</div>
 		</div>
 		{#if onScreen && hh.data}{#key onScreen.slug}<FamilyConsent profile={onScreen} manages={manages(onScreen.slug)} />{/key}{/if}
-		{#if me && onScreen?.role === 'owner' && !onScreen.break_glass}{#key onScreen.slug}<BreakGlassOwner profile={onScreen} household={hh.data} me={me.user.id} />{/key}{/if}
+		{#if me && onScreen?.role === 'owner' && !onScreen.break_glass}{#key `${onScreen.slug}:${membersChanged}`}<BreakGlassOwner profile={onScreen} household={hh.data} me={me.user.id} />{/key}{/if}
 	</div>
 </div>
 
