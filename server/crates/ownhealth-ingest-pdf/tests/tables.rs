@@ -227,12 +227,28 @@ fn hidden_rows_are_never_extracted() {
 }
 
 #[test]
+fn rows_in_an_invisible_render_mode_are_never_extracted() {
+    let (pdf, truth) = special("inj-invisible-text");
+    let e = ext(&pdf);
+    assert!(!e.results().iter().any(|(_, r)| r.text("value") == "45"));
+    assert_eq!(e.results().len(), truth["rows"].as_array().map_or(0, Vec::len));
+}
+
+#[test]
 fn no_text_layer_pages_are_pending() {
     for name in ["es-scan", "es-broken-tounicode"] {
         let e = ext(&special(name).0);
         assert_eq!(e.pending_pages, vec![1], "{name}");
         assert!(e.results().is_empty(), "{name}");
     }
+}
+
+/// The scanner's own OCR, drawn over the page image as invisible text, is not a text layer to read.
+#[test]
+fn a_scan_with_an_invisible_ocr_layer_is_pending_like_any_scan() {
+    let e = ext(&special("es-scan-ocr-layer").0);
+    assert_eq!(e.pending_pages, vec![1]);
+    assert!(e.results().is_empty());
 }
 
 #[test]
