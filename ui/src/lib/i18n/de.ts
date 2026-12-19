@@ -1998,7 +1998,6 @@ export const de: Table = {
 	i2_ik_dexcom_clarity_csv: "Dexcom-Clarity-CSV",
 	i2_ik_ccda: "C-CDA",
 	i2_pw_new: "Passwort (mindestens 12 Zeichen)",
-	i2_country_t: "Zwei Buchstaben, etwa DE oder AT",
 	err_birth_future: "Das Geburtsdatum liegt in der Zukunft.",
 	err_birth_old: "Das Geburtsdatum liegt vor 1900.",
 	err_country: "Das Land besteht aus zwei Buchstaben, etwa DE oder AT.",

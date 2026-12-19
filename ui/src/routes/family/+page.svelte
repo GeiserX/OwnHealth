@@ -23,6 +23,8 @@
 	import { roleCell } from '#lib/logic/grants';
 	import { backSummary, giveBackGrant, lapsed, localDay, type FormerAccess } from '#lib/logic/transfer';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
+	import CountrySelect from '#lib/components/CountrySelect.svelte';
+	import { browserCountry } from '#lib/logic/country';
 	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
 	const me = $derived(app.me);
@@ -53,7 +55,9 @@
 	let error = $state<{ where: string; text: string; raw: string } | null>(null);
 	// The person fields start empty for each new relative; the relationship starts at its default again too.
 	const blankRelative = { display_name: '', relationship: 'child', birth_date: '', sex_at_birth: '' };
-	let nr = $state({ ...blankRelative, role: 'guardian', country: 'ES' });
+	// A relative most often lives where the person adding them does: their own profile's country, else the browser's.
+	const homeCountry = () => app.me?.profiles.find((p) => p.is_self)?.country ?? browserCountry(navigator.languages);
+	let nr = $state({ ...blankRelative, role: 'guardian', country: homeCountry() });
 	let inv = $state({ display_name: '', locale: i18n.lang, claim_profile: '' });
 	let invited = $state<{ name: string; url: string; code: string; days: number } | null>(null);
 	// null: not tried yet; false: the browser refused the clipboard and the link is selected instead.
@@ -220,7 +224,7 @@
 					<option value="">—</option><option value="female">{t('i2_sex_f')}</option><option value="male">{t('i2_sex_m')}</option><option value="unknown">{t('i2_sex_u')}</option>
 				</select>
 			</label>
-			<label>{t('i2_country')}<input autocomplete="off" class="p2in" bind:value={nr.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
+			<label>{t('i2_country')}<CountrySelect bind:value={nr.country} /></label>
 		</div>
 		<div class="note">{t('fm_role_d')}</div>
 		{#if error?.where === 'relative'}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
