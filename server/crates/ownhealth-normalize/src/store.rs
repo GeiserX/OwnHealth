@@ -1034,6 +1034,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         reexpressed: false,
         unit_cleared: false,
         unit_display_only,
+        keep_method: false,
     }
 }
 
@@ -1456,6 +1457,7 @@ fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(Re
     }
     let mut moved = read_basis(row.basis.source, UnitInput::from_stored(row.unit.as_deref()), lang);
     moved.keep_identity = row.basis.keep_identity;
+    moved.keep_method = row.basis.keep_method;
     moved.carried_ucum.clone_from(&row.basis.carried_ucum);
     moved.reexpressed = row.basis.reexpressed;
     moved.unit_cleared = row.basis.unit_cleared;
@@ -2129,6 +2131,7 @@ fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edite
             );
             if let Some(prev) = obs.ref_basis.as_ref() {
                 b.keep_identity = prev.keep_identity;
+                b.keep_method = prev.keep_method;
                 b.carried_ucum.clone_from(&prev.carried_ucum);
                 b.reexpressed = prev.reexpressed;
                 b.unit_cleared = prev.unit_cleared;
@@ -2231,6 +2234,11 @@ pub fn judge<'c>(
             }
         }
         let stored_keep_identity = obs.ref_basis.as_ref().is_some_and(|b| b.keep_identity);
+        let keep_method = if edited.method {
+            obs.method.is_some()
+        } else {
+            obs.ref_basis.as_ref().is_some_and(|b| b.keep_method)
+        };
         let identity_changed = edited.name || edited.loinc || edited.alias_group;
         if !edited.archive_reexpression
             && identity_changed
@@ -2341,6 +2349,7 @@ pub fn judge<'c>(
             }
             if let Some(prev) = obs.ref_basis.as_ref() {
                 basis.keep_identity = prev.keep_identity;
+                basis.keep_method = prev.keep_method;
                 basis.carried_ucum.clone_from(&prev.carried_ucum);
                 basis.reexpressed = prev.reexpressed;
             }
@@ -2428,6 +2437,7 @@ pub fn judge<'c>(
                     let mut b = read_basis(basis.source, UnitInput::from_stored(basis.unit.as_deref()), &basis.lang);
                     b.inactive = basis.inactive;
                     b.keep_identity = basis.keep_identity;
+                    b.keep_method = basis.keep_method;
                     b.carried_ucum = basis.carried_ucum;
                     b.reexpressed = basis.reexpressed;
                     b.unit_cleared = basis.unit_cleared;
@@ -2544,6 +2554,9 @@ pub fn judge<'c>(
             obs.ref_basis = Some(resolved.basis().clone());
             Some(resolved)
         };
+        if let Some(b) = obs.ref_basis.as_mut() {
+            b.keep_method = keep_method;
+        }
         if identity_edited {
             // keep the reviewer's chosen analyte identity (or proposal identity); persist
             // `keep_identity` on `ref_basis` only when `pin_identity` is set so unmapped
@@ -2593,7 +2606,7 @@ pub fn judge<'c>(
                 printed_flag: obs.printed_flag.as_deref(),
                 specimen: obs.specimen.as_deref(),
                 method: obs.method.as_deref(),
-                method_edited: edited.method,
+                method_edited: keep_method,
                 loinc: obs.loinc.as_deref(),
                 received,
                 lang: doc_lang,
@@ -2772,7 +2785,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                     printed_flag: r.printed_flag.as_deref(),
                     specimen: r.specimen.as_deref(),
                     method: r.method.as_deref(),
-                    method_edited: false,
+                    method_edited: basis.keep_method,
                     loinc: r.loinc.as_deref(),
                     received,
                     lang,
@@ -2959,6 +2972,7 @@ mod tests {
             reexpressed: false,
             unit_cleared: false,
             unit_display_only: false,
+            keep_method: false,
         });
         value_ucum(
             ValueSource::new(true, Some(resource), Some("b/Observation/x"), None).with_carried_ucum(basis.as_ref()),
@@ -3410,6 +3424,7 @@ mod tests {
             reexpressed: false,
             unit_cleared: false,
             unit_display_only: false,
+            keep_method: false,
         };
         let row = RangeInput {
             printed_ref_range: Some("< 100"),

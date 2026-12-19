@@ -192,6 +192,11 @@ pub struct RefBasis {
     /// `code`. False (omitted from JSON) for confirmed UCUM codes and unitless bases.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unit_display_only: bool,
+    /// When true, the row's `method` was explicitly chosen by a reviewer in `ObservationEdit`, so
+    /// `rederive` preserves it rather than dropping it via `source_method` when it matches a unit
+    /// note such as `(calc)`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_method: bool,
 }
 
 fn laboratory() -> String {
