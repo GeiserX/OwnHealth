@@ -1779,6 +1779,8 @@ export const pt: Table = {
 	err_sender_other: "Este remetente já está na lista de outro perfil. Muda-o ou remove-o lá primeiro.",
 	err_folder_overlap: "Outra origem de pasta já lê esta pasta, uma pasta dentro dela ou uma que a contém.",
 	err_unsupported_file: "Este tipo de ficheiro não é suportado: envia um PDF, uma imagem, uma exportação do Apple Health, um ZIP de exportação Garmin ou Strava, um ZIP Fitbit Takeout, uma base de dados Gadgetbridge, um ficheiro de atividade FIT, uma exportação CSV do LibreView ou Dexcom Clarity, um pacote FHIR, um documento C-CDA ou um ficheiro de genoma.",
+	err_genome_raw: "São dados genómicos em bruto (um ficheiro de chip de ADN, leituras de sequenciação ou um VCF não comprimido). O OwnHealth não analisa dados genómicos em bruto. O OwnGenome converte-os num genome-facts.json; o OwnHealth importa esse ficheiro, com o VCF e o respetivo .tbi quando o OwnGenome os escreve.",
+	err_genome_vcf_alone: "Um VCF ou o respetivo índice sozinho: o OwnHealth só lê um VCF junto com o genome-facts.json que o OwnGenome escreve para ele, carregados ao mesmo tempo.",
 	err_cgm_unreadable: "Este CSV parece uma exportação do LibreView ou Dexcom Clarity, mas falta uma coluna necessária ou não pode ser lido. Exporta-o de novo a partir do site do fabricante.",
 	err_cgm_too_many: "Esta exportação tem demasiadas leituras para um só ficheiro: exporta um período mais curto.",
 	err_cgm_too_large: "Esta exportação tem mais de 256 MB: exporta um período mais curto.",

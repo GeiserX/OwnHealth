@@ -1779,6 +1779,8 @@ export const ca: Table = {
 	err_sender_other: "Aquest remitent ja és a la llista d'un altre perfil. Canvia'l o treu-lo d'allà primer.",
 	err_folder_overlap: "Un altre origen de carpeta ja llegeix aquesta carpeta, una carpeta de dins o una que la conté.",
 	err_unsupported_file: "Aquest tipus de fitxer no s'admet: envia un PDF, una imatge, una exportació d'Apple Health, un ZIP de Garmin o Strava, un ZIP de Fitbit Takeout, una base de dades de Gadgetbridge, un fitxer d'activitat FIT, una exportació CSV de LibreView o Dexcom Clarity, un paquet FHIR, un document C-CDA o un fitxer de genoma.",
+	err_genome_raw: "Són dades genòmiques en brut (un fitxer de xip d'ADN, lectures de seqüenciació o un VCF sense comprimir). OwnHealth no analitza dades genòmiques en brut. OwnGenome les converteix en un genome-facts.json; OwnHealth importa aquest fitxer, amb el VCF i el seu .tbi quan OwnGenome els escriu.",
+	err_genome_vcf_alone: "Un VCF o el seu índex per separat: OwnHealth només llegeix un VCF juntament amb el genome-facts.json que OwnGenome escriu per a ell, pujats alhora.",
 	err_cgm_unreadable: "Aquest CSV sembla una exportació de LibreView o Dexcom Clarity, però li falta una columna necessària o no es pot llegir. Torna'l a exportar des del web del fabricant.",
 	err_cgm_too_many: "Aquesta exportació té massa lectures per a un sol fitxer: exporta un període més curt.",
 	err_cgm_too_large: "Aquesta exportació ocupa més de 256 MB: exporta un període més curt.",
