@@ -1,1 +1,0 @@
-- **MCP & access shows every tool and the right numbers.** The tool list now covers every tool with the scopes it needs, and the tool guide documents each one. Changing the profile or filter clears the old audit rows at once. Expired tokens are marked as expired, and the budget card shows the live token used last, or the one you pick.
