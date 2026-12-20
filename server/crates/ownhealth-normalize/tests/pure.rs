@@ -1705,11 +1705,16 @@ async fn test_analytes_without_a_group_now_have_one() {
 
 /// Issue 448: a placeholder received code beside a display that carries a method note reads the
 /// note, so a calculated LDL keeps the calculated code (13457-7), not the method-agnostic 2089-1.
+/// A German `LDL` names no method on its own (2089-1 with a plain `mg/dL`), so only the note can
+/// make it the calculated code.
 #[tokio::test]
 async fn test_a_placeholder_code_does_not_hide_the_method_note_in_the_display() {
-    for code in [None, Some("-"), Some("--"), Some(".")] {
+    for ((name, lang), code) in [("LDL Cholesterol", "en"), ("LDL", "de")]
+        .into_iter()
+        .flat_map(|named| [None, Some("-"), Some("--"), Some(".")].map(|code| (named, code)))
+    {
         let x = n::DeriveIn {
-            printed_name: "LDL Cholesterol",
+            printed_name: name,
             printed_unit: Some("mg/dL (calc)"),
             unit_ucum: code,
             value: Some(d("100")),
@@ -1718,7 +1723,7 @@ async fn test_a_placeholder_code_does_not_hide_the_method_note_in_the_display() 
             printed_value: Some("100"),
             range: None,
             printed_flag: None,
-            lang: "en",
+            lang,
             specimen: None,
             method: None,
             provider: None,
@@ -1740,7 +1745,7 @@ async fn test_a_placeholder_code_does_not_hide_the_method_note_in_the_display() 
                 failed
             ),
             (Some("13457-7"), Some("calculated"), Some("mg/dL"), vec![]),
-            "{code:?}"
+            "{name} {code:?}"
         );
     }
 }
