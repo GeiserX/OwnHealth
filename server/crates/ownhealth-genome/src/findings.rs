@@ -1417,6 +1417,8 @@ mod tests {
             gvcf_tbi: None,
             sites: None,
             sites_tbi: None,
+            files: Json(json!([])),
+            inputs: Json(json!([])),
         };
         let notes = dataset_notes(&[ds("wgs"), ds("wgs"), ds("chip"), ds("chip_imputed")]);
         let codes: Vec<(&str, &str)> = notes.iter().map(|(c, a, _)| (*c, a.as_str())).collect();
