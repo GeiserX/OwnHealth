@@ -409,7 +409,7 @@ pub async fn rebuild(ctx: &JobContext, payload: &Value) -> std::result::Result<V
             .await
             .map_err(Error::from)?;
         let (body, _) = evaluate_state(&mut tx, id, as_of, None).await?;
-        match store_snapshot(&mut tx, id, &body, &*load_pack()?).await {
+        match store_snapshot(&mut tx, id, &body, &*load_pack().map_err(Error::from)?).await {
             Ok(_) => tx.commit().await.map_err(Error::from)?,
             Err(Error::Db(e)) if serialization_failure(&e) => {
                 tx.rollback().await.map_err(Error::from)?;
