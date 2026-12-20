@@ -1594,7 +1594,12 @@ pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Resul
         } else {
             RangeOutcome::None
         };
-        return Ok(ResolvedRange::finish(outcome, None, basis.clone(), PregnancyEffect::None));
+        return Ok(ResolvedRange::finish(
+            outcome,
+            None,
+            basis.clone(),
+            PregnancyEffect::None,
+        ));
     }
     let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
     if row.numeric_value
@@ -1687,7 +1692,9 @@ fn decide_with(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutco
     let (outcome, check, unjudged) = decide_outcome(row, ctx)?;
     let pregnancy = if unjudged {
         PregnancyEffect::Unjudged
-    } else if check.as_ref().is_some_and(|c| c.reason.as_deref() == Some("assumed_not_pregnant"))
+    } else if check
+        .as_ref()
+        .is_some_and(|c| c.reason.as_deref() == Some("assumed_not_pregnant"))
         || (row.basis.assumed_not_pregnant
             && row.basis.source == BoundsSource::Received
             && ctx.pregnancy() == Pregnancy::Unknown

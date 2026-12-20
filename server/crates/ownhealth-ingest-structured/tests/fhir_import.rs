@@ -4416,12 +4416,18 @@ async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_record
     let held = hold_reviewed_rows(&mut tx, &env, &fam, "pregnancy-range", "urn:labnorte", &sent).await?;
     let checks = held[0].payload["checks"].as_array().cloned().unwrap_or_default();
     assert!(
-        checks.iter().any(|c| c["reason"] == "assumed_not_pregnant" && c["ok"] == true),
+        checks
+            .iter()
+            .any(|c| c["reason"] == "assumed_not_pregnant" && c["ok"] == true),
         "{checks:?}"
     );
     let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
     let (flag, low, high, basis) = bounds(&mut tx, row).await?;
-    assert_eq!((flag.as_deref(), low, high), (Some("N"), Some(70.0), Some(100.0)), "{basis}");
+    assert_eq!(
+        (flag.as_deref(), low, high),
+        (Some("N"), Some(70.0), Some(100.0)),
+        "{basis}"
+    );
     assert_eq!(basis["assumed_not_pregnant"], true, "{basis}");
 
     let jobs_before: i64 = sqlx::query_scalar("select count(*) from job where kind = 'normalize.rederive'")
@@ -4431,7 +4437,11 @@ async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_record
     let jobs_after: i64 = sqlx::query_scalar("select count(*) from job where kind = 'normalize.rederive'")
         .fetch_one(&mut *tx)
         .await?;
-    assert_eq!(jobs_after, jobs_before + 1, "recording a pregnancy queues one re-derive");
+    assert_eq!(
+        jobs_after,
+        jobs_before + 1,
+        "recording a pregnancy queues one re-derive"
+    );
 
     ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
     let (now, flag, labels, basis) = current_of(&mut tx, row).await?;
@@ -4440,7 +4450,11 @@ async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_record
     assert!(labels.contains(&"reproductive".to_string()), "{labels:?}");
     assert_eq!(basis.get("assumed_not_pregnant"), None, "{basis}");
     let (_, low, high, _) = bounds(&mut tx, now).await?;
-    assert_eq!((low, high), (Some(70.0), Some(100.0)), "the received bounds stay as evidence");
+    assert_eq!(
+        (low, high),
+        (Some(70.0), Some(100.0)),
+        "the received bounds stay as evidence"
+    );
     Ok(())
 }
 
@@ -4467,14 +4481,22 @@ async fn a_pregnancy_later_in_the_bundle_still_covers_an_earlier_observation() -
                   {"resource": glucose_with_pregnancy_range("synthetic-pregnancy-order", 95.0)},
                   {"resource": pregnancy}],
     });
-    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &serde_json::to_vec(&bundle)?, "order.json", JSON).await?;
-    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
-    let current: i64 = sqlx::query_scalar(
-        "select count(*) from pregnancy_episode where profile_id = $1 and status = 'current'",
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&bundle)?,
+        "order.json",
+        JSON,
     )
-    .bind(fam.profile("alex"))
-    .fetch_one(&mut *tx)
     .await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    let current: i64 =
+        sqlx::query_scalar("select count(*) from pregnancy_episode where profile_id = $1 and status = 'current'")
+            .bind(fam.profile("alex"))
+            .fetch_one(&mut *tx)
+            .await?;
     assert_eq!(current, 1, "the bundle's pregnancy was recorded: {summary:?}");
     let stored: Vec<(Option<String>, Vec<String>)> = sqlx::query_as(
         "select interpretation, sensitivity from observation where document_id = $1 and status = 'current'",
@@ -4497,6 +4519,9 @@ async fn a_pregnancy_later_in_the_bundle_still_covers_an_earlier_observation() -
             checks.iter().any(|c| c["name"] == "range" && c["ok"] == false),
             "{checks:?}"
         );
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn diastolic_file_imports_keep_the_reported_time_gaps() -> R {

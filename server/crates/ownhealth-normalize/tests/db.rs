@@ -2050,7 +2050,10 @@ async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged_and_labelle
         },
     )
     .await?;
-    assert_eq!(n.observation.ref_basis.as_ref().map(|b| b.assumed_not_pregnant), Some(true));
+    assert_eq!(
+        n.observation.ref_basis.as_ref().map(|b| b.assumed_not_pregnant),
+        Some(true)
+    );
     commit(&mut tx, &n, None).await?;
     async fn current(
         c: &mut PgConnection,
@@ -2089,7 +2092,10 @@ async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged_and_labelle
     assert_eq!(rederive(&mut tx, Some(sam), None).await?, 1);
     let (flag, _, labels, basis) = current(&mut tx, sam).await?;
     assert_eq!(flag.as_deref(), Some("L"));
-    assert_eq!(basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")), Some(&json!(true)));
+    assert_eq!(
+        basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")),
+        Some(&json!(true))
+    );
     // the label stays: removing one is never automatic
     assert_eq!(labels, ["reproductive"]);
     Ok(())
