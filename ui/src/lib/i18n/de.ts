@@ -2354,6 +2354,8 @@ export const de: Table = {
 	med_sup_dec_keep: "beibehalten",
 	med_sup_dec_stop: "absetzen",
 	med_sup_dec_do_not_repurchase: "nicht nachkaufen",
+	med_stop_no_rebuy: "Nicht wieder kaufen",
+	med_stop_no_rebuy_why: "Warum nicht wieder (optional)",
 	med_sup_no_decision: "Keine Entscheidung erfasst",
 	med_sup_on: "am {date}",
 	med_sup_seg: "Eine Entscheidung erfassen",
