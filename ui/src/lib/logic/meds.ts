@@ -185,13 +185,25 @@ export type Decision = (typeof DECISIONS)[number];
 export const DECISION_RECORDED = 'decision recorded';
 
 /**
- * What the "no longer taken" form adds to a supplement when the person also ticks "not buying it again":
- * the same decision the Supplements card records, dated today, with its optional reason. Unticked, or on a
- * medicine, it adds nothing, so the decision already stored stays as it was.
+ * What the "no longer taken" form adds to a supplement for its "not buying it again" box, given the stored
+ * version: ticked, the same decision the Supplements card records, dated the day it is saved, with its
+ * optional reason. A stored "not buying it again" left as it was is not sent again, so it keeps its own
+ * day; unticked, it becomes "stop" from today. On a medicine, or unticked with no such decision stored, it
+ * adds nothing, so the decision already stored stays as it was.
  */
-export function stopDecision(kind: unknown, noRebuy: boolean, why: string, today: string): Record<string, unknown> {
-	if (kind !== 'supplement' || !noRebuy) return {};
-	return { decision: 'do_not_repurchase' satisfies Decision, decision_reason: why.trim() || null, decision_on: today };
+export function stopDecision(stored: Record<string, unknown>, noRebuy: boolean, why: string, today: string): Record<string, unknown> {
+	if (stored.kind !== 'supplement') return {};
+	const had = decisionOf(stored) === 'do_not_repurchase';
+	const reason = why.trim() || null;
+	if (!noRebuy) return had ? { decision: 'stop' satisfies Decision, decision_reason: null, decision_on: today } : {};
+	if (had && (decisionReasonOf(stored)?.trim() || null) === reason) return {};
+	return { decision: 'do_not_repurchase' satisfies Decision, decision_reason: reason, decision_on: today };
+}
+
+/** The "not buying it again" box and reason as the stop form opens them: what the stored version says. */
+export function stopPrefill(stored: Record<string, unknown>): { noRebuy: boolean; why: string } {
+	const had = stored.kind === 'supplement' && decisionOf(stored) === 'do_not_repurchase';
+	return { noRebuy: had, why: had ? (decisionReasonOf(stored) ?? '') : '' };
 }
 
 /** The decision a version carries, or null when none was recorded (or the value is not one we know). */

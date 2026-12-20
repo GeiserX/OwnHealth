@@ -218,7 +218,7 @@ fn observation_schema() -> Value {
                 "pattern": r"\S",
                 "minLength": 1,
                 "maxLength": 10,
-                "description": "The lab's printed flag beside the value (e.g. 'H', 'L', '*'). Left out: the stored flag stays. null: the flag is cleared.",
+                "description": "The lab's printed flag beside the value (e.g. 'H', 'L', '*'). Left out: the stored flag stays, unless the value or the unit changes, which clears it (it was printed beside the old value). null: the flag is cleared.",
             },
             "note": text_schema(500, true),
             "note_id": {"type": ["string", "null"], "maxLength": 80,
@@ -752,11 +752,18 @@ async fn observation_input(
             .filter(|v| !v.is_empty())
     };
     let range = printed("range");
-    let flag = printed("flag");
+    let value_changed = old.is_none_or(|old| old.printed_value != value);
+    // A printed flag belongs to the value it was printed beside: a new value or unit left out of
+    // `flag` drops the old one, as hand entry and structured corrections do. A flag sent wins.
+    let unit_changed = old.is_some_and(|old| old.printed_unit.as_deref() != unit);
+    let flag = if !edited("flag") && old.is_some() && (value_changed || unit_changed) {
+        None
+    } else {
+        printed("flag")
+    };
     let printed_changed =
         old.is_some_and(|old| old.printed_ref_range.as_deref() != range || old.printed_flag.as_deref() != flag);
 
-    let value_changed = old.is_none_or(|old| old.printed_value != value);
     let requested_code = fields.get("value_code").and_then(Value::as_str).map(str::trim);
     let old_code = old.and_then(|old| old.value_code.as_deref());
     let old_explicit = old_code.is_some_and(|code| !ordinal_code(code));

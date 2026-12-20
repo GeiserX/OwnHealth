@@ -631,6 +631,22 @@ pub async fn link_observation(
     Ok(())
 }
 
+/// Give a successor every source linked to the version it replaces, with the time each was linked.
+/// Every path that supersedes an observation (a correction, an amended report, re-derivation) calls
+/// it through `supersede_observation_with_options`, in the same transaction.
+pub async fn carry_observation_links(conn: &mut PgConnection, old_id: Uuid, new_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "insert into observation_link (observation_id, src_id, document_id, linked_at) \
+         select $2, src_id, document_id, linked_at from observation_link where observation_id = $1 \
+         on conflict do nothing",
+    )
+    .bind(old_id)
+    .bind(new_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The transaction lock a hand entry takes before it looks for a stored copy of itself: two identical
 /// entries saved at once are then checked one after the other. Released at commit or rollback.
 pub async fn lock_manual_entry(conn: &mut PgConnection, profile_id: Uuid, alias_group: &str) -> Result<()> {
