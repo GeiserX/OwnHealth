@@ -11,8 +11,8 @@ use ownhealth_core::archive::PrintedTiming;
 use ownhealth_core::arrive::{enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::dedup::{
-    NearDuplicate, ObservationMatch, find_near_duplicate, flag_near_duplicate, link_observation, match_observation,
-    simhash64, store_page_fingerprint,
+    NearDuplicate, ObservationMatch, find_near_duplicate, flag_near_duplicate, link_observation, lock_live_observation,
+    match_observation, simhash64, store_page_fingerprint,
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{
@@ -688,11 +688,19 @@ async fn import_locked(
                         detail: Some("the same reading is stored for a different printed sample ID".into()),
                         reason: Some("duplicate".into()),
                     });
-                } else {
-                    link_confirmed_row(&mut *conn, run_id, document_id, &cand, observation_id).await?;
+                } else if link_confirmed_row(&mut *conn, run_id, document_id, &cand, observation_id).await? {
                     summary.skipped += 1;
                     bump(&mut summary, "duplicate");
                     continue;
+                } else {
+                    // the stored row was replaced while this document was read: its successor may hold
+                    // another value, so a person decides instead of a citation on a superseded row
+                    cand.checks.push(Check {
+                        name: "duplicate".into(),
+                        ok: false,
+                        detail: Some("the stored result changed while this document was read".into()),
+                        reason: Some("duplicate".into()),
+                    });
                 }
             }
             ObservationMatch::Review { reason, .. } => cand.checks.push(Check {
@@ -1159,13 +1167,19 @@ async fn insert_candidate(
     .await?)
 }
 
+/// Cites this document's row as one more source of a stored observation, when that observation is
+/// still live: it is locked first, so nothing is written for a row superseded meanwhile (false), and a
+/// supersession after this point carries the citation to its successor.
 async fn link_confirmed_row(
     conn: &mut PgConnection,
     run_id: Uuid,
     document_id: Uuid,
     cand: &CandidateIn,
     observation_id: Uuid,
-) -> Result<()> {
+) -> Result<bool> {
+    if !lock_live_observation(&mut *conn, observation_id).await? {
+        return Ok(false);
+    }
     let row_id = insert_candidate(conn, run_id, cand, "confirmed", Some(observation_id)).await?;
     let src = SrcIn {
         profile_id: Some(cand.observation.profile_id),
@@ -1178,7 +1192,8 @@ async fn link_confirmed_row(
         ..SrcIn::new("document_region")
     };
     let src_id = create_src(conn, &src).await?;
-    link_observation(conn, observation_id, &src_id, Some(document_id)).await
+    link_observation(conn, observation_id, &src_id, Some(document_id)).await?;
+    Ok(true)
 }
 
 async fn amended_item(
