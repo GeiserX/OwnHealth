@@ -2258,6 +2258,22 @@ pub async fn rekey_document(
 mod tests {
     use super::*;
 
+    /// #450: a clinical archive's notes file that names a DNA vendor is kept as a supporting file; a
+    /// real chip export in the same archive is still refused with its own reason.
+    #[test]
+    fn an_archive_notes_file_naming_a_vendor_is_supporting() {
+        let notes = b"# MyHeritage report\n\nKit ordered in 2024. Results discussed at the visit.\n";
+        let kind = upload_kind(
+            "myheritage-notes.md",
+            std::io::Cursor::new(notes.to_vec()),
+            IntakePolicy::Archive,
+        );
+        assert_eq!(kind.ok(), Some("archive_support"));
+        let chip = b"#AncestryDNA raw data download\nrsid\tchromosome\tposition\tallele1\tallele2\nrs100000001\t1\t10001\tA\tA\n";
+        let kind = upload_kind("dna.txt", std::io::Cursor::new(chip.to_vec()), IntakePolicy::Archive);
+        assert!(kind.is_err());
+    }
+
     /// The SQL rule (`oh_document_is_sensitive`, as the last migration that defines it leaves it)
     /// reads every health log table through its sources: a dose read from a file keeps that file
     /// closed, for document access and the family views alike.
