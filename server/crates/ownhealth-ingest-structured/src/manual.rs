@@ -374,11 +374,14 @@ pub async fn prepare_manual_observation(
         let resolved = normalize::resolve_stored_range(&stored, &ctx)?;
         (basis, Some(resolved), prev.printed_ref_range.clone())
     } else {
-        (
-            normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang),
-            None,
-            None,
-        )
+        // no range, or a cleared one: the row still keeps what its unit and identity carried, as above
+        let mut basis = normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang);
+        if keep_prev_identity {
+            basis.keep_identity = true;
+        }
+        basis.carried_ucum = carried_ucum;
+        basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
+        (basis, None, None)
     };
     let effective_range = resolved.as_ref().and_then(|r| r.range().cloned());
     let mut warnings = resolved.as_ref().map(|r| r.warnings()).unwrap_or_default();

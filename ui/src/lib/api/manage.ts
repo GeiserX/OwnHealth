@@ -49,7 +49,7 @@ export const listRecords = (profile: string, kind: RecordOut['kind'], history = 
 // Manual entry and corrections (backend api/records.py). A correction is a new version; the old one stays.
 export type ManualObservationIn = { name: string; value: string; value_cmp?: '<' | '<=' | '>' | '>=' | null; unit?: string | null; ref_low?: string | number | null; ref_high?: string | number | null; ref_text?: string | null; effective_at: string; note?: string | null; loinc?: string | null; category?: string | null; value_code?: string | null; corrects?: Uuid; clear_range?: boolean; reason?: string };
 export const addManualObservation = (profile: string, body: ManualObservationIn) =>
-	post<{ id: Uuid; src: string; status: string }>(`${p(profile)}/manual-observations`, body);
+	post<{ id: Uuid; src: string; status: string; range_cleared?: boolean }>(`${p(profile)}/manual-observations`, body);
 /** Withdraw a lab value (typed in error, or read wrongly): it turns retracted with the reason; nothing is deleted. */
 export const retractObservation = (profile: string, id: Uuid, reason: string) =>
 	post<{ id: Uuid; status: string; status_reason: string | null }>(`${p(profile)}/observations/${id}/retract`, { reason });

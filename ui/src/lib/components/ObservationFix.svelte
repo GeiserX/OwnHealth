@@ -74,7 +74,7 @@
 				await retractObservation(profile, point.id, reason.trim());
 				done(t('bio_done_retract'));
 			} else if (row) {
-				await addManualObservation(profile, {
+				const saved = await addManualObservation(profile, {
 					name: row.printed.name,
 					value: value.trim(),
 					unit: unit.trim() || null,
@@ -84,6 +84,11 @@
 					...(clearRange ? { clear_range: true } : {}),
 					reason: reason.trim()
 				});
+				// a server that does not know `clear_range` saves the correction and keeps the range
+				if (clearRange && saved.range_cleared !== true) {
+					error = t('bio_fix_clear_range_kept');
+					return;
+				}
 				done(t('bio_done_correct'));
 			}
 		} catch (err) {

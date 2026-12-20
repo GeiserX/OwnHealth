@@ -1643,6 +1643,11 @@ async fn manual_observation(
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
+    if body.clear_range {
+        // a client that asked to clear checks this: a server without `clear_range` keeps the range
+        out["range_cleared"] =
+            json!(row.printed_ref_range.is_none() && row.ref_low.is_none() && row.ref_high.is_none());
+    }
     if let Some(code) = body.loinc.as_deref().filter(|s| !s.is_empty())
         && !normalize::tables::loinc_codes().contains_key(code)
     {

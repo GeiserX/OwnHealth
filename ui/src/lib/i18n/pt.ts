@@ -464,6 +464,7 @@ export const pt: Table = {
 	bio_fix_t: "Corrigir o valor de {date}",
 	bio_fix_d: "O valor corrigido substitui-o no gráfico. O anterior fica no seu histórico com o teu motivo.",
 	bio_fix_clear_range: "Este valor não tem intervalo de referência: remover o intervalo e a marca que ele dá",
+	bio_fix_clear_range_kept: "A correção está guardada, mas este servidor manteve o intervalo. Recarrega a página e corrige o valor outra vez.",
 	bio_done_retract: "Retirado. Já não aparece no gráfico nem na tabela.",
 	bio_done_correct: "Corrigido. O valor anterior fica no seu histórico.",
 	bio_fix_reason_required: "É preciso um motivo para corrigir este valor.",

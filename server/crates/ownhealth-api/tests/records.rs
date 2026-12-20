@@ -2404,6 +2404,78 @@ async fn a_correction_can_clear_a_wrong_reference_range_and_its_flag() -> R {
     Ok(())
 }
 
+/// Clearing the range of a FHIR reading keeps the unit code it was sent with (#421): the cleared
+/// correction keeps the printed unit, so its basis still carries `[IU]/L` and the export still
+/// sends that code, as a correction that keeps the range does. The answer confirms the clear.
+#[tokio::test]
+async fn clearing_the_range_of_a_fhir_reading_keeps_its_carried_unit_code() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "clear-range-carried",
+        vec![json!({
+            "resource": {
+                "resourceType": "Observation",
+                "id": "fhir-alt-clear-range",
+                "status": "final",
+                "category": [{"coding": [{"code": "laboratory"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "1742-6"}], "text": "ALT Cleared"},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": AT18,
+                "valueQuantity": {"value": 65, "unit": "U/L", "system": "http://unitsofmeasure.org", "code": "[IU]/L"},
+                "referenceRange": [{
+                    "low": {"value": 0, "unit": "U/L", "system": "http://unitsofmeasure.org", "code": "[IU]/L"},
+                    "high": {"value": 41, "unit": "U/L", "system": "http://unitsofmeasure.org", "code": "[IU]/L"}
+                }]
+            }
+        })],
+    )
+    .await?;
+    let orig = fixpoint_row(&a, pid, "ALT Cleared").await?;
+    assert_eq!(orig.basis().and_then(|b| b.carried_ucum.as_deref()), Some("[IU]/L"));
+    assert_eq!(orig.interpretation.as_deref(), Some("H"));
+
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "ALT Cleared",
+            "value": "65",
+            "unit": "U/L",
+            "effective_at": AT18,
+            "corrects": orig.id,
+            "clear_range": true,
+            "reason": "not a normal range"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{out}");
+    assert_eq!(out["range_cleared"], json!(true), "{out}");
+    let cleared = fixpoint_row(&a, pid, "ALT Cleared").await?;
+    assert_ne!(cleared.id, orig.id);
+    assert_eq!(
+        (cleared.ref_low, cleared.ref_high, cleared.interpretation.as_deref()),
+        (None, None, None)
+    );
+    assert_eq!(
+        cleared.basis().and_then(|b| b.carried_ucum.as_deref()),
+        Some("[IU]/L"),
+        "a cleared range keeps the unit code the reading was sent with"
+    );
+    assert_eq!(cleared.unit_ucum, orig.unit_ucum);
+    assert_eq!(
+        cleared.fhir["valueQuantity"]["code"],
+        json!("[IU]/L"),
+        "{}",
+        cleared.fhir
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
     let a = app().await?;
