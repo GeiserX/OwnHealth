@@ -748,9 +748,11 @@ fn page_dates(folded: &str) -> PageDates {
         if m.get(4).is_some() {
             continue;
         }
+        // only a real calendar date in the order it proves counts: `14.0.2026` and `02/30/2026`
+        // prove nothing
         if let (Some(a), Some(b)) = (num(&m, 1), num(&m, 2)) {
-            day |= (13..=31).contains(&a) && b <= 12;
-            month |= (13..=31).contains(&b) && a <= 12;
+            day |= a > 12 && ymd(num(&m, 3), Some(b), Some(a)).is_some();
+            month |= b > 12 && ymd(num(&m, 3), Some(a), Some(b)).is_some();
         }
     }
     match (day, month) {
@@ -1160,8 +1162,9 @@ fn next_line_value(kind: &str, next: &str) -> Option<String> {
                 && words.peek().is_some()
                 && words.all(|w| !STAFF.contains(&w))
         }
-        "birth" => reads_as_date(v) && !opens_with_role(&f),
-        "collected" | "reported" => reads_as_date(v),
+        // a two-digit year comes back too, so `classify` flags it instead of passing the page
+        "birth" => (reads_as_date(v) || SHORT_YEAR_DATE.is_match(v)) && !opens_with_role(&f),
+        "collected" | "reported" => reads_as_date(v) || SHORT_YEAR_DATE.is_match(v),
         "sample" => v.split_whitespace().next().is_some_and(|t| DIGIT.is_match(t)),
         _ => false,
     };
@@ -1355,17 +1358,17 @@ pub struct HouseholdMember<'a> {
     pub birth_date: Option<NaiveDate>,
 }
 
-/// Every date on the folded page in any format `parse_date` reads.
+/// Every date on the folded page in any format `parse_date_in` reads, a numeric date in both orders.
 fn all_dates(folded: &str) -> BTreeSet<NaiveDate> {
     let mut out = BTreeSet::new();
     for m in DATE_NUM.captures_iter(folded) {
-        let d = if m.get(4).is_some() {
-            ymd(num(&m, 4), num(&m, 5), num(&m, 6))
+        if m.get(4).is_some() {
+            out.extend(ymd(num(&m, 4), num(&m, 5), num(&m, 6)));
         } else {
-            ymd(num(&m, 3), num(&m, 2), num(&m, 1))
-        };
-        if let Some(d) = d {
-            out.insert(d);
+            // both orders: a member's `09/25/2008` on a month-first page must still count, and an
+            // extra reading can only hold a page for a person, never pass it
+            out.extend(ymd(num(&m, 3), num(&m, 2), num(&m, 1)));
+            out.extend(ymd(num(&m, 3), num(&m, 1), num(&m, 2)));
         }
     }
     for m in DATE_WORD.captures_iter(folded) {
@@ -1635,6 +1638,48 @@ mod tests {
         c.settle_date_order(Some(d(1985, 4, 12)), Some("US"));
         assert_eq!((c.birth_date, c.collected_at), (None, None));
         assert!(!classify(&report_with(&["Collected: 11/03/2026 08:15"])).short_year_date);
+    }
+
+    /// #438: only a real calendar date proves an order. A zero part (`14.0.2026`) or an impossible
+    /// date (`02/30/2026`) leaves the page unproven, so a US profile still reads `11/03/2026` as
+    /// 3 November.
+    #[test]
+    fn test_only_a_real_date_proves_the_order() {
+        for footer in ["Printed 14.0.2026", "Printed 0.14.2026", "Printed 30/02/2026", "Printed 02/30/2026"] {
+            let mut c = classify(&report_with(&["DOB: 1985-04-12", "Collected: 11/03/2026 08:15", footer]));
+            assert_eq!(c.page_dates, PageDates::NoProof, "{footer}");
+            c.settle_date_order(Some(d(1985, 4, 12)), Some("US"));
+            assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 11, 3)), "{footer}");
+        }
+        let c = classify(&report_with(&["Collected: 11/03/2026 08:15", "Printed 13/02/2026"]));
+        assert_eq!(c.page_dates, PageDates::Proves(DateOrder::DayFirst));
+    }
+
+    /// #438: a two-digit year printed on the line after its label is flagged too, not dropped.
+    #[test]
+    fn test_a_two_digit_year_on_the_next_line_is_flagged() {
+        for lines in [
+            vec!["Collected: 2026-11-02 08:15", "Reported:", "11/03/26"],
+            vec!["Collected:", "11/03/26 08:15"],
+            vec!["DOB:", "04/12/85", "Collected: 2026-11-02 08:15"],
+        ] {
+            let c = classify(&report_with(&lines));
+            assert!(c.short_year_date, "{lines:?}");
+            let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
+            assert!(c.date_problems(None, now).contains(&"a date prints a two-digit year"), "{lines:?}");
+        }
+    }
+
+    /// #438: the household safety net reads a numeric date in both orders, so another member's
+    /// month-first birth date on the page still holds it for a person.
+    #[test]
+    fn test_a_household_member_birth_date_counts_in_either_order() {
+        let lines = report_with(&["DOB: 05/14/1979", "Collected: 11/25/2026 08:15", "Also: 09/25/2008"]);
+        let other = [HouseholdMember {
+            display_name: "Jamie Doe",
+            birth_date: Some(d(2008, 9, 25)),
+        }];
+        assert!(other_member_on_page(&lines, "Alex Rivera", Some(d(1979, 5, 14)), &other));
     }
 
     #[test]

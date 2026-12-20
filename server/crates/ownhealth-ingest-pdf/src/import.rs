@@ -613,22 +613,36 @@ async fn import_locked(
             }
             continue;
         }
+        // a stored copy was read under earlier date rules: link to it only when today's dates check
+        // passes too, else the row waits for a person like any other
+        let dates_ok = date_check.ok;
         if let Some(copy_rows) = &copy_rows {
             let bbox = cand.bbox.map(|coordinate| coordinate as f32);
-            if let Some((_, _, observation_id)) = copy_rows
+            let stored = copy_rows
                 .iter()
-                .find(|(page_no, bounds, _)| *page_no == cand.page_no && bounds.as_slice() == bbox)
+                .find(|(page_no, bounds, _)| *page_no == cand.page_no && bounds.as_slice() == bbox);
+            if let Some((_, _, observation_id)) = stored
+                && dates_ok
             {
                 link_confirmed_row(&mut *conn, run_id, document_id, &cand, *observation_id).await?;
                 summary.skipped += 1;
                 bump(&mut summary, "identical_in_earlier_edition");
                 continue;
             }
-            bump(&mut summary, "copy_row_unmatched");
+            if stored.is_none() {
+                bump(&mut summary, "copy_row_unmatched");
+            }
             cand.checks.push(Check {
                 name: "edition".into(),
                 ok: false,
-                detail: Some("the original report has no stored result for this row".into()),
+                detail: Some(
+                    if stored.is_some() {
+                        "the original report has a stored result for this row, but its dates need review"
+                    } else {
+                        "the original report has no stored result for this row"
+                    }
+                    .into(),
+                ),
                 reason: Some("duplicate".into()),
             });
         }
@@ -640,6 +654,7 @@ async fn import_locked(
             let unique_exact = exact.filter(|_| equivalent.next().is_none());
             if edition == EditionMatch::Sample
                 && trusted_for_edition
+                && dates_ok
                 && let Some(old) = unique_exact
             {
                 link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await?;

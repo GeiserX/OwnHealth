@@ -1541,6 +1541,40 @@ async fn a_copy_keeps_distinct_result_positions_in_the_same_analyte_group() -> a
     Ok(())
 }
 
+/// A stored copy was read under the date rules of its own import. When today's dates check fails
+/// (here the profile's birth date moved after the printed collection), the copy's row waits for a
+/// person instead of citing the stored result.
+#[tokio::test]
+async fn a_copy_whose_dates_now_fail_waits_instead_of_citing_the_stored_result() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("", &["86"], true);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    assert_eq!(obs(&mut c, original).await?.len(), 1);
+
+    sqlx::query("update profile set birth_date = '2026-07-01' where id = $1")
+        .bind(e.fam.profile("alex"))
+        .execute(&mut *c)
+        .await?;
+    let copy = e.store_pdf(&mut c, &reshared(&pdf, "later"), "later-copy.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert_eq!((summary.accepted, summary.skipped), (0, 0), "{summary:?}");
+    assert!(copy_citations(&mut c, copy).await?.is_empty());
+    let pending = items(&mut c, copy, Some("candidate_row")).await?;
+    assert_eq!(pending.len(), 1, "{summary:?}");
+    let checks = pending[0]["payload"]["checks"].as_array().expect("checks");
+    assert!(
+        checks.iter().any(|ch| ch["name"] == "dates" && ch["ok"] == false),
+        "{checks:?}"
+    );
+    assert!(
+        checks.iter().any(|ch| ch["name"] == "edition" && ch["reason"] == "duplicate"),
+        "{checks:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_copy_cites_inferred_rows_accepted_in_review() -> anyhow::Result<()> {
     let e = env().await?;
