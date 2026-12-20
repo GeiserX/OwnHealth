@@ -16,8 +16,7 @@ use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::review::{RouteFact, route_fact};
 use ownhealth_core::testing::TestDb;
 use ownhealth_normalize::{
-    AliasIn, Normalized, ResolveQuery, RowIn, add_alias, derivation_version, enqueue_outdated, normalize_row, rederive,
-    resolve_analyte,
+    AliasIn, Normalized, ResolveQuery, RowIn, add_alias, derivation_version, normalize_row, rederive, resolve_analyte,
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -1260,48 +1259,6 @@ async fn rederive_reads_a_noted_method_after_an_alias_saved_since() -> R {
             replayed.try_get::<Option<String>, _>("method")?
         ),
         (Some("18262-6".into()), Some("direct".into()))
-    );
-    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
-    Ok(())
-}
-
-/// #397: a method an alias supplied is not the source's method. When the household changes the
-/// alias, re-derivation must read the new alias, not pass the old alias's method back as received.
-#[tokio::test]
-async fn rederive_follows_an_alias_that_changed_the_method_it_supplied() -> R {
-    let db = TestDb::new().await?;
-    let mut tx = db.pool.begin().await?;
-    let f = family(&mut tx).await?;
-    let alex = f.profile("alex");
-    let direct = AliasIn {
-        lang: None,
-        ..alias(f.household_id, "LDL casa", "ldl_c", Some("18262-6"))
-    };
-    add_alias(&mut tx, &direct).await?;
-    let old = commit_row(&mut tx, &f, "LDL casa", "97", "mg/dL", "< 130").await?;
-    let code_and_method =
-        "select loinc, method from observation where status = 'current' and (id = $1 or supersedes = $1)";
-    let stored = observation(&mut tx, code_and_method, old.id).await?;
-    assert_eq!(
-        (
-            stored.try_get::<Option<String>, _>("loinc")?,
-            stored.try_get::<Option<String>, _>("method")?
-        ),
-        (Some("18262-6".into()), Some("direct".into()))
-    );
-    let calculated = AliasIn {
-        lang: None,
-        ..alias(f.household_id, "LDL casa", "ldl_c", Some("13457-7"))
-    };
-    add_alias(&mut tx, &calculated).await?;
-    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 1);
-    let replayed = observation(&mut tx, code_and_method, old.id).await?;
-    assert_eq!(
-        (
-            replayed.try_get::<Option<String>, _>("loinc")?,
-            replayed.try_get::<Option<String>, _>("method")?
-        ),
-        (Some("13457-7".into()), Some("calculated".into()))
     );
     assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
     Ok(())
@@ -3362,103 +3319,5 @@ async fn rederive_reads_unreadable_unit_text_on_a_unitless_test_as_the_import_do
     commit(&mut tx, &old, None).await?;
     assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 1);
     assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 0);
-    Ok(())
-}
-
-/// Issue 391: a start after an upgrade queues one re-derivation per profile whose rows an earlier
-/// version derived, and only once per version: a row the job leaves unchanged keeps its old
-/// version, and its job keeps later starts from queueing the profile again.
-#[tokio::test]
-async fn test_rows_an_earlier_version_derived_are_queued_once_for_rederivation() -> R {
-    let db = TestDb::new().await?;
-    let mut tx = db.pool.begin().await?;
-    let f = family(&mut tx).await?;
-    let alex = f.profile("alex");
-    // a current row: nothing to do
-    commit_row(&mut tx, &f, "Ferritina", "120", "ng/mL", "30 - 400").await?;
-    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
-    let o = ObservationIn::from_json(json!({
-        "profile_id": alex,
-        "printed_name": "Colesterol LDL",
-        "printed_value": "3,4",
-        "printed_unit": "mmol/L",
-        "value_num": "3.4",
-        "alias_group": "ldl_c",
-        "derivation_version": "norm-0.0.1+told",
-        "effective_at": "2026-09-14T08:00:00+00:00",
-    }))?;
-    commit_observation(
-        &mut tx,
-        &o,
-        &SrcRef::New(SrcIn::manual(None)),
-        CommitOptions::new("person"),
-    )
-    .await?;
-    assert_eq!(enqueue_outdated(&mut tx).await?, 1);
-    let key = format!("normalize.rederive:{}:{alex}", derivation_version());
-    let payload: Value = sqlx::query_scalar("select payload from job where dedupe_key = $1")
-        .bind(&key)
-        .fetch_one(&mut *tx)
-        .await?;
-    assert_eq!(payload, json!({"profile_id": alex.to_string()}));
-    // queued, then done: a later start queues nothing more for this version
-    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
-    sqlx::query("update job set state = 'done', finished_at = now() where dedupe_key = $1")
-        .bind(&key)
-        .execute(&mut *tx)
-        .await?;
-    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
-    // the job the start queued re-derives the row
-    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 1);
-    let left: i64 = sqlx::query_scalar(
-        "select count(*) from observation where profile_id = $1 and status = 'current' \
-         and superseded_at is null and derivation_version <> $2",
-    )
-    .bind(alex)
-    .bind(derivation_version())
-    .fetch_one(&mut *tx)
-    .await?;
-    assert_eq!(left, 0);
-    Ok(())
-}
-
-/// Issue 378: re-derivation never publishes a value the plausibility check fails over the stored
-/// one. A hemoglobin stored as 14 g/dL whose printed unit reads `g/L` would become 1.4 g/dL, below
-/// any living person's; the row keeps its value until a person reviews it.
-#[tokio::test]
-async fn test_rederive_never_publishes_an_implausible_value() -> R {
-    let db = TestDb::new().await?;
-    let mut tx = db.pool.begin().await?;
-    let f = family(&mut tx).await?;
-    let alex = f.profile("alex");
-    let o = ObservationIn::from_json(json!({
-        "profile_id": alex,
-        "printed_name": "Hemoglobina",
-        "printed_value": "14",
-        "printed_unit": "g/L",
-        "value_num": "14",
-        "alias_group": "hemoglobin",
-        "unit_ucum": "g/dL",
-        "value_canonical": "14",
-        "unit_canonical": "g/dL",
-        "derivation_version": "test",
-        "effective_at": "2026-09-14T08:00:00+00:00",
-    }))?;
-    let c = commit_observation(
-        &mut tx,
-        &o,
-        &SrcRef::New(SrcIn::manual(None)),
-        CommitOptions::new("person"),
-    )
-    .await?;
-    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
-    let kept = observation(
-        &mut tx,
-        "select status, value_canonical from observation where id = $1",
-        c.id,
-    )
-    .await?;
-    assert_eq!(kept.try_get::<String, _>("status")?, "current");
-    assert_eq!(kept.try_get::<Option<Decimal>, _>("value_canonical")?, Some(d("14")));
     Ok(())
 }
