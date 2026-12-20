@@ -290,7 +290,7 @@
 			{#if profile && profile.role !== 'viewer'}<button class="btn" onclick={() => (adding = !adding)} aria-expanded={adding}>{t('me_add_value')}</button>{/if}
 		</div>
 	</div>
-	{#if adding && profile}
+	{#if adding && profile && canWrite}
 		<div class="card" style="margin-bottom:12px">
 			<h3>{t('me_add_value')}</h3>
 			<!-- a form belongs to one profile: another profile gets a fresh one -->

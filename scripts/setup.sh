@@ -27,16 +27,23 @@ say() { printf '\033[1m%s\033[0m\n' "$*"; }
 
 # .env: a copy of .env.example, with each empty secret filled. A value already there is kept.
 if [ ! -f .env ]; then
-  cp .env.example .env
-  chmod 600 .env
+  (umask 077 && cp .env.example .env)
   say "Wrote .env from .env.example"
 fi
+# The secrets go into .env, so only its owner may read it, also when it was copied by hand.
+chmod 600 .env
 fill() { # fill KEY VALUE: set KEY=VALUE only when the line is there and empty
   local key=$1 value=$2 tmp
   if grep -q "^${key}=$" .env; then
-    tmp=$(mktemp)
-    awk -v k="$key" -v v="$value" 'BEGIN { FS = OFS = "=" } $1 == k && $2 == "" { print k "=" v; next } { print }' .env >"$tmp"
-    cat "$tmp" >.env && rm -f "$tmp"
+    # write the new file beside .env and move it over only once it is complete, so a failed write
+    # never leaves a truncated .env behind
+    tmp=$(umask 077 && mktemp .env.XXXXXX)
+    if ! awk -v k="$key" -v v="$value" 'BEGIN { FS = OFS = "=" } $1 == k && $2 == "" { print k "=" v; next } { print }' .env >"$tmp"; then
+      rm -f "$tmp"
+      echo "could not write $key into .env; .env is unchanged" >&2
+      exit 1
+    fi
+    mv -f "$tmp" .env
     say "Set $key in .env"
   fi
 }
@@ -53,7 +60,12 @@ if [ ! -s secrets/secrets_key ]; then
 fi
 
 # The keyring folder is named after the Compose project (compose.yaml mounts ./keyring/<project>).
-env_value() { grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2-; }
+env_value() { # the last KEY= line of .env; a key that is not there is an empty value, not an error
+  local lines
+  lines=$(grep -E "^$1=" .env) || [ $? -eq 1 ] || return
+  [ -n "$lines" ] || return 0
+  printf '%s\n' "$lines" | tail -1 | cut -d= -f2-
+}
 project=${COMPOSE_PROJECT_NAME:-$(env_value COMPOSE_PROJECT_NAME)}
 project=${project:-ownhealth}
 mkdir -p inbox "keyring/$project"
@@ -68,8 +80,9 @@ if ! out=$(docker compose run --rm --no-deps --user 0 --cap-add CHOWN --cap-add 
   exit 1
 fi
 
-port=$(env_value OWNHEALTH_HTTP_PORT); port=${port:-8080}
-url=$(env_value OWNHEALTH_BASE_URL); url=${url:-http://localhost:$port}
+# An exported value wins over .env, as it does for Compose itself.
+port=${OWNHEALTH_HTTP_PORT:-$(env_value OWNHEALTH_HTTP_PORT)}; port=${port:-8080}
+url=${OWNHEALTH_BASE_URL:-$(env_value OWNHEALTH_BASE_URL)}; url=${url:-http://localhost:$port}
 
 if [ -z "$start" ]; then
   say "Ready. Start it with: docker compose up -d"
