@@ -2231,6 +2231,7 @@ export const ca: Table = {
 	med_check: "Consultar un fàrmac",
 	med_pgx_open: "Farmacogenòmica d'aquest fàrmac, d'OwnGenome. Obre la consulta del fàrmac.",
 	med_pgx_na: "{gene}: no avaluat",
+	med_code_match: "Desar el codi de la taula de fàrmacs: {name} · RxNorm {code}",
 	med_codes: "Codis tal com els va enviar l'origen",
 	med_f_kind: "Tipus",
 	med_k_medication: "Medicament",

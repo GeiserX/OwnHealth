@@ -2231,6 +2231,7 @@ export const pt: Table = {
 	med_check: "Consultar um medicamento",
 	med_pgx_open: "Farmacogenómica deste medicamento, do OwnGenome. Abre a consulta do medicamento.",
 	med_pgx_na: "{gene}: não avaliado",
+	med_code_match: "Guardar o código da tabela de medicamentos: {name} · RxNorm {code}",
 	med_codes: "Códigos tal como a origem os enviou",
 	med_f_kind: "Tipo",
 	med_k_medication: "Medicamento",

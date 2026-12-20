@@ -335,6 +335,11 @@ pub async fn resolve_drug(_conn: &mut PgConnection, name: &str) -> Result<Option
     Ok(drugs::resolve(&*load_pack()?, cpic_snapshot()?, name))
 }
 
+/// `resolve_drug` without a connection: the table is the bundled pack and CPIC snapshot.
+pub fn lookup_drug(name: &str) -> Result<Option<Value>> {
+    Ok(drugs::resolve(&*load_pack()?, cpic_snapshot()?, name))
+}
+
 /// For a drug name the table does not know: how many drugs it covers and up to three close names
 /// (`drugs::unknown_drug_help`), so a person or an agent sees what to type instead.
 pub fn unknown_drug_help(name: &str) -> Result<(usize, Vec<String>)> {
