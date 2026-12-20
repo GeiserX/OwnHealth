@@ -812,7 +812,7 @@ async fn a_withdrawn_chip_finding_is_not_compared() -> R {
 async fn lct_events_to(c: &mut PgConnection, alex: Uuid, release_to: &str) -> anyhow::Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         "select kind from genome_event where profile_id = $1 and variation_id = 900020 \
-         and release_to = $2::date order by kind",
+         and release_to = $2 order by kind",
     )
     .bind(alex)
     .bind(release_to)
