@@ -530,6 +530,8 @@ fn a_chip_file_carries_no_structural_variant() {
     for assay in ["chip", "chip_imputed"] {
         let mut doc = synthetic::alex_facts();
         doc["assay"]["type"] = json!(assay);
+        // only the structural fact: the whole-genome facts would fill the capped error list from a chip
+        doc["facts"] = json!([]);
         doc["structural_facts"] = json!([sv_carrier()]);
         let e = errors(&doc);
         assert!(
