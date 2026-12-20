@@ -478,8 +478,6 @@ Antistreptolysin O titer	aso_titre		curated	2026-12-06
 Haptoglobin	haptoglobin		curated	2026-12-20
 Pancreatic amylase	amylase_pancreatic		curated	2026-12-20
 Amylase, pancreatic	amylase_pancreatic		curated	2026-12-20
-HOMA-IR	homa_ir		curated	2026-12-20
-HOMA index	homa_ir		curated	2026-12-20
 Hepatitis B surface antibody	anti_hbs		curated	2026-12-20
 Anti-HBs	anti_hbs		curated	2026-12-20
 HBsAb	anti_hbs		curated	2026-12-20
@@ -487,7 +485,6 @@ Hepatitis B core antibody	anti_hbc		curated	2026-12-20
 Hepatitis B core total antibody	anti_hbc		curated	2026-12-20
 Anti-HBc	anti_hbc		curated	2026-12-20
 HBcAb	anti_hbc		curated	2026-12-20
-Prothrombin activity	pt_activity		curated	2026-12-20
 aPTT ratio	aptt_ratio		curated	2026-12-20
 APTT ratio	aptt_ratio		curated	2026-12-20
 DHEA	dhea		curated	2026-12-20

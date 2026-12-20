@@ -29,7 +29,6 @@ pt	Prothrombinzeit	Temps de prothrombine	Temps de protrombina	Tempo di protrombi
 inr	INR	INR	INR	INR	INR
 aptt	aPTT	TCA	TTPa	aPTT	aPTT
 aptt_ratio	aPTT-Ratio	Ratio TCA	Ràtio TTPa	Rapporto aPTT	Razão aPTT
-pt_activity	Quick-Wert	Taux de prothrombine	Activitat de protrombina	Attività protrombinica	Atividade de protrombina
 fibrinogen	Fibrinogen	Fibrinogène	Fibrinogen	Fibrinogeno	Fibrinogénio
 d_dimer	D-Dimere	D-dimères	Dímer D	D-dimero	Dímeros D
 glucose	Glukose	Glucose	Glucosa	Glucosio	Glicose
@@ -132,7 +131,6 @@ dhea_s	DHEA-Sulfat	Sulfate de DHEA	DHEA sulfat	DHEA solfato	Sulfato de DHEA
 dhea	DHEA	DHEA	DHEA	DHEA	DHEA
 shbg	SHBG	SHBG	SHBG	SHBG	SHBG
 insulin	Insulin	Insuline	Insulina	Insulina	Insulina
-homa_ir	HOMA-IR-Index	Indice HOMA-IR	Índex HOMA-IR	Indice HOMA-IR	Índice HOMA-IR
 igf1	IGF-1	IGF-1	IGF-1	IGF-1	IGF-1
 pth	Parathormon (PTH)	Parathormone (PTH)	Parathormona (PTH)	Paratormone (PTH)	Paratormona (PTH)
 hydroxyprogesterone_17	17-OH-Progesteron	17-OH progestérone	17-OH progesterona	17-OH progesterone	17-OH progesterona
