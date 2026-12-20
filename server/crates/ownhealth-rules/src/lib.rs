@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 pub use engine::{comparable_unit, effective_group, has_prior_comparable_exact, is_point_unassessed, normalized_flag};
 pub use ownhealth_core::canonical::{canonical_json, state_hash};
-pub use pack::{Pack, PackError, cpic_snapshot, load_pack};
+pub use pack::{Pack, PackError, cpic_snapshot, cpic_snapshot_sha256, load_pack};
 pub use rendering::groups_of;
 
 pub const STATUS_WORDS: [&str; 5] = ["ok", "watch", "out", "stale", "nodata"];
@@ -377,7 +377,12 @@ pub fn rules_summary() -> Result<Value> {
         "sha256": pack.sha256,
         "systems": pack.systems.iter().map(|s| json!({"key": s.key, "file": s.file, "name": s.names, "source": s.source})).collect::<Vec<_>>(),
         "rules": rules,
-        "cpic": {"source": snap.get("source"), "license": snap.get("license"), "retrieved": snap.get("retrieved")},
+        "cpic": {
+            "source": snap.get("source"),
+            "license": snap.get("license"),
+            "retrieved": snap.get("retrieved"),
+            "sha256": cpic_snapshot_sha256(),
+        },
     }))
 }
 
