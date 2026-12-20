@@ -387,7 +387,8 @@ fn sv_errors(at: &str, fact: &Value) -> Vec<String> {
         if !has_end || int_of(v.get("end")) < int_of(v.get("pos")) {
             errors.push(format!("{at}.end: a structural variant ends at or after pos"));
         }
-        if let Some(n) = v.get("copy_number").and_then(Value::as_i64) {
+        // The schema takes a whole-valued float such as 3.0 as an integer, so read it as one.
+        if let Some(n) = v.get("copy_number").filter(|n| n.is_number()).map(|n| int_of(Some(n))) {
             let fits = match sv_type {
                 Some("DEL") => n < 2,
                 Some("DUP") => n > 2,
