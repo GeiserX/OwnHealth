@@ -99,11 +99,19 @@ pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem, per
             .map(EffectiveTiming::unspecified);
     }
     let timing = row.timing.ok_or_else(unavailable)?;
+    let basis: Option<normalize::RefBasis> =
+        serde_json::from_value(item.payload["observation"]["ref_basis"].clone()).map_err(|_| unavailable())?;
+    if basis.as_ref().is_some_and(|basis| basis.unit_cleared) {
+        // Do not fall back to the original display unit after an explicit clear.
+        row.printed_unit = None;
+    }
+    let source = normalize::ValueSource::new(true, Some(resource), Some(reference), row.loinc.as_deref())
+        .with_carried_ucum(basis.as_ref());
     let (_, normalized) = normalize_observation(
         conn,
         &permission.profile,
         document_id,
-        None,
+        source,
         &row,
         resource,
         Some(permission),
@@ -1618,7 +1626,10 @@ impl Run<'_> {
             return Ok(false);
         }
         let base_tail = tail.split('#').next().unwrap_or(tail);
-        let (obs, norm_checks) = self.normalize(&mut *conn, row, resource, base_tail).await?;
+        let source = normalize::ValueSource::new(true, Some(resource), Some(reference), row.loinc.as_deref());
+        let (mut obs, norm_checks) =
+            normalize_observation(conn, self.profile, self.document_id, source, row, resource, None).await?;
+        obs.report_key = self.report_keys.get(base_tail).cloned();
         let names: BTreeSet<String> = checks.iter().map(|c| c.name.clone()).collect();
         checks.extend(norm_checks.into_iter().filter(|check| {
             !names.contains(&check.name)
@@ -1652,25 +1663,6 @@ impl Run<'_> {
         .await?;
         self.summary.count(&result);
         Ok(true)
-    }
-
-    async fn normalize(
-        &self,
-        conn: &mut PgConnection,
-        row: &mapping::ObsRow,
-        resource: &Value,
-        tail: &str,
-    ) -> Result<(ObservationIn, Vec<Check>)> {
-        normalize_observation(
-            conn,
-            self.profile,
-            self.document_id,
-            self.report_keys.get(tail).cloned(),
-            row,
-            resource,
-            None,
-        )
-        .await
     }
 
     async fn record(
@@ -2860,7 +2852,7 @@ async fn normalize_observation(
     conn: &mut PgConnection,
     profile: &Profile,
     document_id: Uuid,
-    report_key: Option<String>,
+    source: normalize::ValueSource<'_>,
     row: &mapping::ObsRow,
     resource: &Value,
     permission: Option<&Permission>,
@@ -2878,7 +2870,7 @@ async fn normalize_observation(
             .map(str::to_string)
     };
     let received_loinc = nonempty(&row.loinc);
-    let received_ucum = nonempty(&row.unit_ucum);
+    let received_ucum = nonempty(&normalize::explicit_ucum(source, normalize::ReviewedUnit::Stored));
     let loinc_ok = mapping::loinc_valid(row.loinc.as_deref());
     // the resource's language, by the rule rederive reads it with
     let lang = normalize::resource_language(resource);
@@ -2947,7 +2939,6 @@ async fn normalize_observation(
     obs.ref_high = sent.high;
     obs.effective_at = when;
     obs.document_id = Some(document_id);
-    obs.report_key = report_key;
     obs.sensitivity = mapping::sensitivity(resource);
     obs.fhir = Some(ownhealth_core::fhir::Received::new(resource.clone()));
     if received_loinc.is_some() {

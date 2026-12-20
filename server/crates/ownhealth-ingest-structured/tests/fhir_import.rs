@@ -3680,6 +3680,34 @@ fn mmol_range() -> Value {
     json!([{"low": ucum(3.9, "mmol/L", "mmol/L"), "high": ucum(5.5, "mmol/L", "mmol/L")}])
 }
 
+#[tokio::test]
+async fn recheck_does_not_restore_a_cleared_fhir_unit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let sent = glucose("synthetic-cleared-unit", 90.0, json!([]));
+    let mut held = hold_reviewed_rows(&mut tx, &env, &fam, "cleared-unit", "urn:labnorte", &sent).await?;
+    let permission = ownhealth_core::access::effective_permission(
+        &mut tx,
+        &ownhealth_core::access::Principal::session(fam.user("alex"), fam.household_id),
+        fam.profile("alex"),
+    )
+    .await?;
+    let item = &mut held[0];
+    for cleared in [false, true] {
+        if cleared {
+            let obs = &mut item.payload["observation"];
+            obs["printed_unit"] = Value::Null;
+            obs["unit_ucum"] = Value::Null;
+            obs["ref_basis"]["unit_cleared"] = json!(true);
+        }
+        let result = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, item, &permission).await?;
+        let reasons = result["reasons"].as_array().expect("reasons");
+        assert_eq!(reasons.contains(&json!("unit_dimension_mismatch")), cleared, "{result}");
+    }
+    Ok(())
+}
+
 async fn bounds(
     conn: &mut PgConnection,
     id: Uuid,
