@@ -188,7 +188,7 @@ impl JudgingContext {
     /// The context a normalization judges with: the profile's facts, a recorded pregnancy included,
     /// unless a delegated reviewer normalizes the row, who learns none of them through the range
     /// picked ([`Self::for_normalization`]). Such a row says it assumed no pregnancy, and migration
-    /// 1850 re-derives it with the profile's facts when a recorded pregnancy covers its date.
+    /// 1880 re-derives it with the profile's facts when a recorded pregnancy covers its date.
     pub async fn for_review(
         conn: &mut PgConnection,
         profile_id: Uuid,
