@@ -962,6 +962,8 @@ export const pt: Table = {
 	i2_reason_identity_missing: "Não foi encontrado o nome do doente no documento",
 	i2_identity_hint: "Se o relatório for desta pessoa, as linhas aceites ficam neste perfil. Se for de outra pessoa, rejeita o documento.",
 	i2_select_all: "Escolher todas as linhas",
+	i2_sa_more_one: "«Escolher todas as linhas» abrange as linhas mostradas. Este documento tem mais 1 item aberto, que aparecerá aqui quando resolver estes.",
+	i2_sa_more: "«Escolher todas as linhas» abrange as linhas mostradas. Este documento tem mais {n} itens abertos, que aparecerão aqui quando resolver estes.",
 	i2_reason_date_invalid: "A data de colheita falta ou é estranha",
 	i2_reason_duplicate: "Já está no processo",
 	i2_reason_conflict: "Contradiz um valor já registado",
