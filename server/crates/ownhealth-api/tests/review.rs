@@ -359,6 +359,95 @@ async fn test_validation_answers_like_fastapi() -> R {
 }
 
 #[tokio::test]
+async fn test_bulk_accept_with_a_picked_date_takes_rows_held_for_their_dates() -> R {
+    use ownhealth_core::acceptance::Check;
+    use ownhealth_core::review::{self, CandidateIn};
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let (doc, boxes) = lab_document(&mut tx, &a, "alex").await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"dates\": {\"problems\": [\"date_order_unclear\"], \"readings\": \
+         [{\"order\": \"day_first\", \"date\": \"2026-09-03\"}, {\"order\": \"month_first\", \"date\": \"2026-03-09\"}]}}' \
+         where id = $1",
+    )
+    .bind(doc)
+    .execute(&mut *tx)
+    .await?;
+    let run = review::create_extraction_run(&mut tx, doc, "rules:test", "1", b"x", None, None).await?;
+    let mut queued = Vec::new();
+    for (value, checks) in [
+        ("97", vec![Check::pass("loinc"), Check::fail("dates", "date_invalid")]),
+        ("98", vec![Check::fail("loinc", "loinc_unknown"), Check::fail("dates", "date_invalid")]),
+    ] {
+        let r = review::submit_candidate(
+            &mut tx,
+            run,
+            &CandidateIn {
+                page_no: 1,
+                bbox: boxes[0],
+                cells: json!({}),
+                row_conf: 0.95,
+                observation: lane_i::obs(a.family.profile("alex"), value, json!({})),
+                effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
+                checks,
+            },
+            "rules_text",
+            "matched",
+            0.95,
+            false,
+        )
+        .await?;
+        queued.push(r.review_item_id);
+    }
+    tx.commit().await?;
+    // without a date, a row held for its dates stays in review
+    let (s, v) = a
+        .post("alex", "/review/bulk-accept", Some(json!({"document_id": doc})))
+        .await?;
+    assert_eq!((s, v), (StatusCode::OK, json!({"accepted": []})));
+    // a date in the future, or not a date, is refused
+    for bad in [json!("2999-01-01"), json!("03/09/2026"), json!(20260903)] {
+        let (s, v) = a
+            .post(
+                "alex",
+                "/review/bulk-accept",
+                Some(json!({"document_id": doc, "collected_on": bad})),
+            )
+            .await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert_eq!(v["detail"][0]["loc"], json!(["body", "collected_on"]), "{v}");
+    }
+    // the picked reading takes the date-held row; a row held for something else stays
+    let (s, v) = a
+        .post(
+            "alex",
+            "/review/bulk-accept",
+            Some(json!({"document_id": doc, "collected_on": "2026-09-03"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"accepted": [queued[0]]}));
+    let at: String = sqlx::query_scalar(
+        "select to_char(effective_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI') from observation \
+         where profile_id = $1 and printed_value = '97'",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(at, "2026-09-03 08:00");
+    let (on, flags): (String, Value) = sqlx::query_as(
+        "select to_char(collected_at at time zone 'UTC', 'YYYY-MM-DD'), flags from document where id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(on, "2026-09-03");
+    assert_eq!(flags["dates"]["chosen"], json!("2026-09-03"));
+    assert_eq!(flags["dates"]["problems"], json!(["date_order_unclear"]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_bulk_accept_takes_only_clean_rows_of_a_document() -> R {
     use ownhealth_core::acceptance::Check;
     use ownhealth_core::review::{self, CandidateIn};

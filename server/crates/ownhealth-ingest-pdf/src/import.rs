@@ -443,7 +443,13 @@ async fn import_locked(
         Some(ocr_in.map_or(ENGINE_VERSION, |o| o.engine_version.as_str())),
     )
     .await?;
-    let (effective_at, date_check) = effective_at(&ext, &profile);
+    let (effective_at, date_check, date_flags) = effective_at(&ext, &profile);
+    // what the dates check found, for the person who picks the date (#453); gone once it passes
+    sqlx::query("update document set flags = (flags - 'dates') || $1 where id = $2")
+        .bind(date_flags.map_or_else(|| json!({}), |d| json!({"dates": d})))
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
     let (effective_precision, timing) = printed_timing(&ext.cls);
@@ -1762,39 +1768,50 @@ fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision,
     }
 }
 
-fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check) {
+/// The stored date of the document's rows and its dates check. A failed check says each problem
+/// in English in `detail` (codes in [`crate::classify::Classification::date_problems`]); the codes,
+/// and both readings of a date whose order is unclear, go to the document's `flags.dates` (#453).
+fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check, Option<Value>) {
     let c = &ext.cls;
-    let Some(when) = c.collected_at.or(c.reported_at) else {
-        return (
-            Utc::now().fixed_offset(),
-            Check {
-                name: "dates".into(),
-                ok: false,
-                reason: Some("date_invalid".into()),
-                detail: Some(
-                    if c.short_year_date {
-                        "a date prints a two-digit year, so no collection date was read"
-                    } else {
-                        "no collection date found"
-                    }
-                    .into(),
-                ),
-            },
-        );
-    };
-    let eff = when.and_utc().fixed_offset();
     let problems = c.date_problems(profile.birth_date, Utc::now().naive_utc());
+    let eff = c
+        .collected_at
+        .or(c.reported_at)
+        .map_or_else(|| Utc::now().fixed_offset(), |when| when.and_utc().fixed_offset());
     if problems.is_empty() {
-        return (eff, Check::pass("dates"));
+        return (eff, Check::pass("dates"), None);
     }
+    let readings: Vec<Value> = c
+        .date_readings()
+        .into_iter()
+        .map(|(order, day)| json!({"order": order.code(), "date": day.format("%Y-%m-%d").to_string()}))
+        .collect();
+    let mut dates = json!({"problems": problems});
+    if !readings.is_empty() {
+        dates["readings"] = Value::Array(readings);
+    }
+    let detail = if problems == ["date_missing"] || (problems.contains(&"date_missing") && c.short_year_date) {
+        if c.short_year_date {
+            "a date prints a two-digit year, so no collection date was read".to_string()
+        } else {
+            crate::classify::date_problem_text("date_missing").to_string()
+        }
+    } else {
+        problems
+            .iter()
+            .map(|p| crate::classify::date_problem_text(p))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
     (
         eff,
         Check {
             name: "dates".into(),
             ok: false,
             reason: Some("date_invalid".into()),
-            detail: Some(problems.join("; ")),
+            detail: Some(detail),
         },
+        Some(dates),
     )
 }
 

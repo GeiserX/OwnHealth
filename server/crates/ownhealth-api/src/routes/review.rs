@@ -8,7 +8,7 @@
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
-//! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0}
+//! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0, "collected_on": "YYYY-MM-DD" | null}
 //! ```
 //!
 //! An item on a profile the caller cannot review, whose held values the caller's scopes would not
@@ -1235,6 +1235,18 @@ fn body_float(e: &mut Errors, body: &Map<String, Value>, key: &str, default: f64
     }
 }
 
+/// The row's stored instant moved to `day`, keeping its clock and offset (`2026-03-11T08:15:00+01:00`
+/// on 3 November is `2026-11-03T08:15:00+01:00`). A row with no readable instant takes midnight UTC.
+fn on_day(item: &ReviewItem, day: chrono::NaiveDate) -> String {
+    let at = item.payload["observation"]["effective_at"]
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+    match at.and_then(|at| day.and_time(at.time()).and_local_timezone(*at.offset()).single()) {
+        Some(moved) => moved.to_rfc3339(),
+        None => format!("{day}T00:00:00+00:00"),
+    }
+}
+
 async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
     let principal = &caller.0;
     let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
@@ -1257,6 +1269,44 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
         }
     };
     let min_row_conf = body_float(&mut e, &body, "min_row_conf", 0.0);
+    // the collection date the person picked for a document held for its dates (#453): every row
+    // accepted here takes that day, at the clock and offset it was read with
+    let collected_on = match body.get("collected_on") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            Ok(day) if day > Utc::now().date_naive() => {
+                e.push(
+                    "date_future",
+                    vec![json!("body"), json!("collected_on")],
+                    "Date should be in the past",
+                    json!(s),
+                    None,
+                );
+                None
+            }
+            Ok(day) => Some(day),
+            Err(_) => {
+                e.push(
+                    "date_from_datetime_parsing",
+                    vec![json!("body"), json!("collected_on")],
+                    "Input should be a valid date in the format YYYY-MM-DD",
+                    json!(s),
+                    None,
+                );
+                None
+            }
+        },
+        Some(other) => {
+            e.push(
+                "date_type",
+                vec![json!("body"), json!("collected_on")],
+                "Input should be a valid date",
+                other.clone(),
+                None,
+            );
+            None
+        }
+    };
     e.done()?;
     let document_id = document_id.unwrap_or_default();
 
@@ -1276,14 +1326,28 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
     // A clinical archive PDF row is reconciled in the archive preview only, never in bulk.
-    let items = review::lock_bulk_candidates(&mut tx, document_id, profile_id, min_row_conf, |item| {
+    let items = review::lock_bulk_candidates(&mut tx, document_id, profile_id, min_row_conf, collected_on.is_some(), |item| {
         visible(item, &own) && !review::archive_pdf(item)
     })
     .await?;
     let mut accepted = Vec::new();
     for item in items {
-        review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), None).await?;
+        let edits = collected_on.map(|day| json!({"effective_at": on_day(&item, day)}));
+        review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), edits.as_ref()).await?;
         accepted.push(item.id);
+    }
+    if let Some(day) = collected_on {
+        // the document follows the date picked for it
+        sqlx::query(
+            "update document set collected_at = ($1::date + coalesce((collected_at at time zone 'UTC')::time, \
+               time '00:00')) at time zone 'UTC', \
+             flags = flags || jsonb_build_object('dates', coalesce(flags->'dates', '{}'::jsonb) \
+               || jsonb_build_object('chosen', $1::text)) where id = $2",
+        )
+        .bind(day.format("%Y-%m-%d").to_string())
+        .bind(document_id)
+        .execute(&mut *tx)
+        .await?;
     }
     let mut a = AuditEvent::new(principal.actor_kind(), "ui", "review_bulk_accept");
     a.actor_id = principal.user_id;
