@@ -487,7 +487,8 @@ async fn normalize_with_previous(
             specimen: row.specimen,
             method: source_method,
             provider: row.provider,
-            loinc: row.loinc,
+            // an inherited code an alias gave is derived again, as its method is (issue 397)
+            loinc: given_code,
             household_id: prof.household_id,
             profile_id: Some(row.profile_id),
         },
@@ -818,7 +819,7 @@ fn json_of_str(v: &Option<String>) -> Value {
 }
 
 /// The derived columns (and any re-picked reference band columns) that changed, as `[old, new]` pairs.
-fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
+fn diff(o: &Observation, d: &Derived, r: &ResolvedRange, basis: &RefBasis) -> Map<String, Value> {
     let mut out = Map::new();
     let mut text = |k: &str, a: &Option<String>, b: &Option<String>| {
         if a != b {
@@ -857,11 +858,12 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
             json!([json_of_decimal(o.ref_high), json_of_decimal(r.ref_high())]),
         );
     }
-    // a stored basis rederive reads another way (a legacy row has none to compare)
+    // a stored basis rederive reads another way, its method's origin included (a legacy row has
+    // none to compare)
     if let Some(stored) = o.basis()
-        && stored != r.basis()
+        && stored != basis
     {
-        out.insert("ref_basis".into(), json!([stored, r.basis()]));
+        out.insert("ref_basis".into(), json!([stored, basis]));
     }
     let old_applies = o.ref_applies.as_ref().and_then(non_empty_applies);
     if old_applies != r.ref_applies() {
@@ -2927,7 +2929,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         };
         let mut basis_now = resolved.basis().clone();
         basis_now.method_derived = !basis_now.keep_method && method_derived;
-        let changed = diff(r, &derived, &resolved);
+        let changed = diff(r, &derived, &resolved, &basis_now);
         if changed.is_empty() {
             continue;
         }
