@@ -961,6 +961,8 @@ export const it: Table = {
 	i2_reason_identity_missing: "Nessun nome del paziente trovato nel documento",
 	i2_identity_hint: "Se il referto è di questa persona, le righe accettate restano in questo profilo. Se è di un'altra persona, rifiuta il documento.",
 	i2_select_all: "Seleziona tutte le righe",
+	i2_sa_more_one: "«Seleziona tutte le righe» copre le righe mostrate. Questo documento ha ancora 1 elemento aperto, che comparirà qui quando avrai gestito questi.",
+	i2_sa_more: "«Seleziona tutte le righe» copre le righe mostrate. Questo documento ha ancora {n} elementi aperti, che compariranno qui quando avrai gestito questi.",
 	i2_reason_date_invalid: "La data del prelievo manca o è strana",
 	i2_reason_duplicate: "Già nella cartella clinica",
 	i2_reason_conflict: "Contraddice un valore già registrato",

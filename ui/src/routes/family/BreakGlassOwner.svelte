@@ -15,11 +15,14 @@
 	import { canLogIn, contactChoices, endErrorKey, ownerStep, phase, statusLine, when } from '#lib/logic/breakglass';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 
-	let { profile, household, me }: { profile: ProfileSummary; household: Household | null; me: string } = $props();
+	// `refresh` changes when the household's members changed (a rename, a removal): the list is read again
+	// in place, so a form open on another contact keeps what was typed.
+	let { profile, household, me, refresh = 0 }: { profile: ProfileSummary; household: Household | null; me: string; refresh?: number } = $props();
 
 	const view = new Loader<BreakGlassOwnerView>();
 	const load = () => view.run(() => getBreakGlass(profile.slug), profile.slug);
 	$effect(() => {
+		void refresh;
 		load();
 	});
 	// The status lines move with the clock while the page stays open.
@@ -55,6 +58,13 @@
 	let error = $state<{ where: string; text: string; raw: string } | null>(null);
 	// The row whose second click waits: 'rm:<user>', 'cancel:<id>', 'revoke:<id>'.
 	let confirming = $state('');
+	// After a reload, an edit of a contact that is gone (the member was removed) closes, and a new
+	// contact's choice that is no longer offered is cleared; any other open edit stays as typed.
+	$effect(() => {
+		if (!v || editing === null) return;
+		if (editing && !v.contacts.some((c) => c.user_id === editing)) editing = null;
+		else if (!editing && who && !choices.some((c) => c.user_id === who)) who = '';
+	});
 
 	function openForm(c?: BreakGlassContact) {
 		if (!v) return;

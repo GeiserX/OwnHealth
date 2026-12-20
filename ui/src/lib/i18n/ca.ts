@@ -961,6 +961,8 @@ export const ca: Table = {
 	i2_reason_identity_missing: "No s'ha trobat el nom del pacient al document",
 	i2_identity_hint: "Si l'informe és d'aquesta persona, les files acceptades queden en aquest perfil. Si és d'una altra persona, rebutja el document.",
 	i2_select_all: "Triar totes les files",
+	i2_sa_more_one: "«Triar totes les files» cobreix les files que es veuen. Aquest document té 1 element obert més, que apareixerà aquí quan resolguis aquests.",
+	i2_sa_more: "«Triar totes les files» cobreix les files que es veuen. Aquest document té {n} elements oberts més, que apareixeran aquí quan resolguis aquests.",
 	i2_reason_date_invalid: "La data d'extracció falta o és estranya",
 	i2_reason_duplicate: "Ja és a l'historial",
 	i2_reason_conflict: "Contradiu un valor ja registrat",

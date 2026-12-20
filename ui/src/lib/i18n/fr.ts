@@ -961,6 +961,8 @@ export const fr: Table = {
 	i2_reason_identity_missing: "Aucun nom de patient trouvé dans le document",
 	i2_identity_hint: "Si le compte rendu est celui de cette personne, les lignes acceptées restent dans ce profil. S'il est celui de quelqu'un d'autre, rejetez le document.",
 	i2_select_all: "Sélectionner toutes les lignes",
+	i2_sa_more_one: "« Sélectionner toutes les lignes » couvre les lignes affichées. Ce document a encore {n} élément ouvert ; il s’affichera ici une fois celles-ci traitées.",
+	i2_sa_more: "« Sélectionner toutes les lignes » couvre les lignes affichées. Ce document a encore {n} éléments ouverts ; ils s’afficheront ici une fois celles-ci traitées.",
 	i2_reason_date_invalid: "La date de prélèvement manque ou est étrange",
 	i2_reason_duplicate: "Déjà dans le dossier",
 	i2_reason_conflict: "Contredit une valeur déjà enregistrée",
