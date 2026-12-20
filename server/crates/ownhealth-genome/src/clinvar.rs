@@ -608,6 +608,9 @@ struct FactSite {
     withdrawn: bool,
 }
 
+/// (fact id, category, sensitive, adult onset, carrier, fact, withdrawn) of one finding row.
+type FactSiteRow = (String, String, bool, bool, bool, sqlx::types::Json<Value>, bool);
+
 /// The dataset's finding sites, withdrawn ones included and marked: a withdrawn finding still supplies
 /// its carried allele to a facts-only comparison, so the dataset's baseline stays whole while the
 /// finding is withdrawn and a restore does not read as a ClinVar change. The comparison holds back the
@@ -619,11 +622,10 @@ async fn fact_sites(conn: &mut PgConnection, dataset_id: Uuid) -> Result<Vec<Fac
          where f.dataset_id = $1 and f.status in ('current', 'superseded') order by f.fact_id",
         crate::withdrawal::withdrawn_sql("f", "null", on_file)
     );
-    let rows: Vec<(String, String, bool, bool, bool, sqlx::types::Json<Value>, bool)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(dataset_id)
-            .fetch_all(conn)
-            .await?;
+    let rows: Vec<FactSiteRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(dataset_id)
+        .fetch_all(conn)
+        .await?;
     let mut out = Vec::new();
     for (fact_id, category, sensitive, adult_onset, carrier, fact, withdrawn) in rows {
         let fact = fact.0;
