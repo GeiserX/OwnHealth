@@ -1227,13 +1227,10 @@ fn the_quickstart_gives_the_app_its_folders_with_the_tested_command() -> R {
     let command = format!("docker compose {} '{script}'", args.join(" "));
     for doc in ["docs/quickstart.md", "scripts/setup.sh"] {
         let text = std::fs::read_to_string(root().join(doc))?;
-        // a shell line continuation and its indent read as one space
-        let flat = text
-            .replace("\\\n", " ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(flat.contains(&command), "{doc} lacks `{command}`");
+        assert!(
+            join_continued_lines(&text).contains(&command),
+            "{doc} lacks `{command}`"
+        );
     }
     for doc in ["docs/quickstart.md", "scripts/setup.sh", "README.md"] {
         let text = std::fs::read_to_string(root().join(doc))?;
@@ -1248,6 +1245,28 @@ fn the_quickstart_gives_the_app_its_folders_with_the_tested_command() -> R {
         "README.md does not send people to scripts/setup.sh"
     );
     Ok(())
+}
+
+/// A shell text with each backslash-newline continuation joined to the next line, less that line's
+/// indent. Every other newline stays, so a command broken inside its quoted script does not match.
+fn join_continued_lines(text: &str) -> String {
+    let mut out = String::new();
+    let mut continued = false;
+    for line in text.lines() {
+        let line = if continued { line.trim_start() } else { line };
+        match line.strip_suffix('\\') {
+            Some(head) => {
+                out.push_str(head);
+                continued = true;
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+                continued = false;
+            }
+        }
+    }
+    out
 }
 
 fn bring_up(case: &str, compose: &Path, env_file: &Path, extra: &str) -> R {

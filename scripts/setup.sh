@@ -25,6 +25,11 @@ docker compose version >/dev/null 2>&1 || { echo "Docker Compose v2 is needed: '
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 
+# A temporary file holds secrets until it is moved into place: remove it on any exit, also an
+# interrupted one (.gitignore covers the names too, for a kill that skips this).
+pending=""
+trap 'rm -f "$pending"' EXIT
+
 # .env: a copy of .env.example, with each empty secret filled. A value already there is kept.
 if [ ! -f .env ]; then
   (umask 077 && cp .env.example .env)
@@ -32,31 +37,42 @@ if [ ! -f .env ]; then
 fi
 # The secrets go into .env, so only its owner may read it, also when it was copied by hand.
 chmod 600 .env
-fill() { # fill KEY VALUE: set KEY=VALUE only when the line is there and empty
-  local key=$1 value=$2 tmp
+fill() { # fill KEY BYTES: set KEY to BYTES random bytes in hex, only when the line is there and empty
+  local key=$1 value
   if grep -q "^${key}=$" .env; then
+    value=$(openssl rand -hex "$2") && [ -n "$value" ] || { echo "openssl could not make $key" >&2; exit 1; }
     # write the new file beside .env and move it over only once it is complete, so a failed write
     # never leaves a truncated .env behind
-    tmp=$(umask 077 && mktemp .env.XXXXXX)
-    if ! awk -v k="$key" -v v="$value" 'BEGIN { FS = OFS = "=" } $1 == k && $2 == "" { print k "=" v; next } { print }' .env >"$tmp"; then
-      rm -f "$tmp"
+    pending=$(umask 077 && mktemp .env.XXXXXX)
+    if ! awk -v k="$key" -v v="$value" 'BEGIN { FS = OFS = "=" } $1 == k && $2 == "" { print k "=" v; next } { print }' .env >"$pending"; then
       echo "could not write $key into .env; .env is unchanged" >&2
       exit 1
     fi
-    mv -f "$tmp" .env
+    mv -f "$pending" .env
+    pending=""
     say "Set $key in .env"
   fi
 }
-fill OWNHEALTH_DB_PASSWORD "$(openssl rand -hex 32)"
-fill OWNHEALTH_APP_DB_PASSWORD "$(openssl rand -hex 32)"
-fill OWNHEALTH_SECRET_KEY "$(openssl rand -hex 48)"
+fill OWNHEALTH_DB_PASSWORD 32
+fill OWNHEALTH_APP_DB_PASSWORD 32
+fill OWNHEALTH_SECRET_KEY 48
 
-# The secrets key seals every profile's files: written once, never replaced.
+# The secrets key seals every profile's files: written once, never replaced. It is written beside its
+# place and moved there whole, so a failed write never leaves a short key behind.
+key_bytes() { openssl base64 -d -A <secrets/secrets_key 2>/dev/null | wc -c | tr -d ' '; }
 if [ ! -s secrets/secrets_key ]; then
   mkdir -p secrets && chmod 700 secrets
-  openssl rand -base64 32 | tr -d '\n' >secrets/secrets_key
-  chmod 644 secrets/secrets_key
+  pending=$(umask 077 && mktemp secrets/.secrets_key.XXXXXX)
+  openssl rand -base64 32 | tr -d '\n' >"$pending"
+  chmod 644 "$pending"
+  mv -f "$pending" secrets/secrets_key
+  pending=""
   say "Wrote secrets/secrets_key"
+fi
+# A key that does not read as 32 bytes is never replaced here: it may already seal files.
+if [ "$(key_bytes)" != 32 ]; then
+  echo "secrets/secrets_key does not hold a 32-byte base64 key. If no profile has used it yet, delete it and run this again; otherwise restore it from your backup." >&2
+  exit 1
 fi
 
 # The keyring folder is named after the Compose project (compose.yaml mounts ./keyring/<project>).
@@ -64,7 +80,16 @@ env_value() { # the last KEY= line of .env; a key that is not there is an empty 
   local lines
   lines=$(grep -E "^$1=" .env) || [ $? -eq 1 ] || return
   [ -n "$lines" ] || return 0
-  printf '%s\n' "$lines" | tail -1 | cut -d= -f2-
+  local v
+  v=$(printf '%s\n' "$lines" | tail -1 | cut -d= -f2-)
+  # as Compose reads an env file: a quoted value is what is inside the quotes; an unquoted one ends
+  # before a " #" comment and trailing blanks
+  case $v in
+    \"*) v=${v#\"}; v=${v%%\"*} ;;
+    \'*) v=${v#\'}; v=${v%%\'*} ;;
+    *) v=${v%%[[:space:]]#*}; v=${v%"${v##*[![:space:]]}"} ;;
+  esac
+  printf '%s\n' "$v"
 }
 project=${COMPOSE_PROJECT_NAME:-$(env_value COMPOSE_PROJECT_NAME)}
 project=${project:-ownhealth}
@@ -92,8 +117,10 @@ fi
 say "Starting OwnHealth"
 docker compose up -d
 printf 'Waiting for the app'
-for _ in $(seq 1 90); do
-  if curl -fsS "http://127.0.0.1:$port/readyz" >/dev/null 2>&1; then
+deadline=$((SECONDS + 180))
+while [ "$SECONDS" -lt "$deadline" ]; do
+  left=$((deadline - SECONDS))
+  if curl -fsS --max-time $((left < 5 ? left : 5)) "http://127.0.0.1:$port/readyz" >/dev/null 2>&1; then
     printf '\n'
     say "OwnHealth is running: open $url and create your account."
     cat <<EOT
