@@ -53,6 +53,29 @@ async fn profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<ProfileFac
     )
 }
 
+/// True when a current pregnancy episode of the profile covers `date`: from its start (or 280 days
+/// before its due date) to its end (or 42 days after its due date, or 300 days after its start when
+/// it states neither).
+/// A database not yet migrated to the pregnancy table (a demo seeded before an upgrade) records none.
+pub async fn pregnant_on(conn: &mut PgConnection, profile_id: Uuid, date: NaiveDate) -> Result<bool> {
+    let recorded: bool = sqlx::query_scalar("select to_regclass('pregnancy_episode') is not null")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !recorded {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from pregnancy_episode where profile_id = $1 and status = 'current' \
+         and superseded_at is null \
+         and coalesce(start_on, estimated_due_on - 280) <= $2 \
+         and $2 <= coalesce(ended_on, estimated_due_on + 42, start_on + 300))",
+    )
+    .bind(profile_id)
+    .bind(date)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Age in completed calendar years on the observation date.
 pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
     let b = birth?;
@@ -69,6 +92,33 @@ pub fn known_sex(sex_at_birth: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// The passing range check of a result judged on the general band while its report also gives a
+/// range for pregnancy and nothing records whether she is pregnant (issue 432): the assumption is
+/// said, never silent. The printed and the received range paths both carry it.
+pub fn assumed_not_pregnant_check() -> Check {
+    Check {
+        name: "range".into(),
+        ok: true,
+        reason: Some("assumed_not_pregnant".into()),
+        detail: Some(
+            "assessed as not pregnant: the report gives a range for pregnancy and no pregnancy is \
+             recorded; record a pregnancy to change this"
+                .into(),
+        ),
+    }
+}
+
+/// What is known about a pregnancy on the stored date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pregnancy {
+    /// A pregnancy the person recorded covers the date ([`pregnant_on`]). Its trimester is not known.
+    Recorded,
+    /// Known not pregnant: the profile's sex at birth is male.
+    No,
+    /// Nothing recorded either way.
+    Unknown,
+}
+
 /// Everything a reference band is picked by, derived once from the timing the row will be stored
 /// with: the calendar date readers will see, the known sex, and the age on that date. Fields are
 /// private and the only constructor takes the stored timing, so no writer can judge a result on
@@ -78,22 +128,76 @@ pub struct JudgingContext {
     timing: EffectiveTiming,
     sex: Option<&'static str>,
     age: Option<Age>,
+    pregnancy: Pregnancy,
 }
 
 impl JudgingContext {
     pub fn new(timing: EffectiveTiming, sex_at_birth: Option<&str>, birth_date: Option<NaiveDate>) -> Self {
+        let sex = known_sex(sex_at_birth);
         JudgingContext {
             timing,
-            sex: known_sex(sex_at_birth),
+            sex,
             // a birth date after the stored date is an unknown age, as a missing one is
             age: birth_date.and_then(|b| Age::on(b, timing.calendar_date())),
+            pregnancy: if sex == Some("male") {
+                Pregnancy::No
+            } else {
+                Pregnancy::Unknown
+            },
         }
+    }
+
+    /// This context for a person whose recorded pregnancy covers the stored date, or not.
+    #[must_use]
+    pub fn with_pregnancy(mut self, pregnant: bool) -> Self {
+        if pregnant {
+            self.pregnancy = Pregnancy::Recorded;
+        } else if self.pregnancy == Pregnancy::Recorded {
+            self.pregnancy = Pregnancy::Unknown;
+        }
+        self
+    }
+
+    /// The context for `timing` with the profile's facts, its recorded pregnancies included.
+    pub async fn of_profile(
+        conn: &mut PgConnection,
+        profile_id: Uuid,
+        timing: EffectiveTiming,
+        sex_at_birth: Option<&str>,
+        birth_date: Option<NaiveDate>,
+    ) -> Result<Self> {
+        let pregnant = pregnant_on(conn, profile_id, timing.calendar_date()).await?;
+        Ok(Self::new(timing, sex_at_birth, birth_date).with_pregnancy(pregnant))
+    }
+
+    /// True when a pregnancy the person recorded covers the stored date.
+    pub fn pregnant(&self) -> bool {
+        self.pregnancy == Pregnancy::Recorded
+    }
+
+    /// What is known about a pregnancy on the stored date.
+    pub fn pregnancy(&self) -> Pregnancy {
+        self.pregnancy
+    }
+
+    /// Whether `bands` cannot be judged for this person: the report prints a range for pregnancy and
+    /// a recorded pregnancy covers the date, but no trimester is known here, so neither a pregnancy
+    /// band nor the general band is valid evidence (issue 432). The result stays unassessed.
+    pub fn pregnancy_bands_unjudged(&self, bands: &[RefRange]) -> bool {
+        self.pregnant() && bands.iter().any(crate::text::is_pregnancy_band)
+    }
+
+    /// Whether picking from `bands` assumes this person is not pregnant: the report prints a range
+    /// for pregnancy and nothing records whether she is. The general band is picked, and the check
+    /// says so, so the reader can record a pregnancy to change it.
+    pub fn assumes_not_pregnant(&self, bands: &[RefRange]) -> bool {
+        self.pregnancy == Pregnancy::Unknown && bands.iter().any(crate::text::is_pregnancy_band)
     }
 
     /// The context for `timing` with the profile's facts read from the database.
     pub async fn load(conn: &mut PgConnection, profile_id: Uuid, timing: EffectiveTiming) -> Result<Self> {
         let prof = profile(conn, profile_id).await?;
-        Ok(Self::new(timing, prof.sex_at_birth.as_deref(), prof.birth_date))
+        Self::of_profile(conn, profile_id, timing, prof.sex_at_birth.as_deref(), prof.birth_date).await
     }
 
     /// The timing this context was derived from: commit with exactly this.
@@ -322,7 +426,14 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    let ctx = JudgingContext::new(row.timing, prof.sex_at_birth.as_deref(), prof.birth_date);
+    let ctx = JudgingContext::of_profile(
+        &mut *conn,
+        row.profile_id,
+        row.timing,
+        prof.sex_at_birth.as_deref(),
+        prof.birth_date,
+    )
+    .await?;
     let literal_result = pdf && is_literal_result(row.printed_value);
     // Even a replacement range is copied from the report. Only an unchanged range reuses
     // stored bounds and basis. Without a report, use the entry language.
@@ -1515,8 +1626,22 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
                     "range_parse",
                     format!("cannot read the range {}", py_repr(pr)),
                 ));
+            } else if ctx.pregnancy_bands_unjudged(&bands) {
+                check = Some(fail(
+                    "range",
+                    "range_parse",
+                    "the report prints a range for pregnancy and a recorded pregnancy covers this date, \
+                     but its trimester is not known: no range is picked"
+                        .into(),
+                ));
             } else if let Some(r) = pick_range_at(&bands, ctx.sex(), ctx.age_at_precision()).cloned() {
-                check = Some(inverted(&r).unwrap_or_else(|| Check::pass("range")));
+                check = Some(inverted(&r).unwrap_or_else(|| {
+                    if ctx.assumes_not_pregnant(&bands) {
+                        assumed_not_pregnant_check()
+                    } else {
+                        Check::pass("range")
+                    }
+                }));
                 picked = inverted(&r).is_none().then_some(r);
             } else {
                 check = Some(fail(
@@ -2741,7 +2866,14 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             }
         };
         // rederive stores the row's own timing again, so it judges on that timing's date
-        let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
+        let ctx = JudgingContext::of_profile(
+            &mut *conn,
+            r.profile_id,
+            r.timing(),
+            row.sex_at_birth.as_deref(),
+            row.birth_date,
+        )
+        .await?;
         let resolved = resolve_stored_range(&RangeInput::stored(r, &basis, source.as_deref()), &ctx)?;
         let received = received(&r.accepted_by, row.src_kind.as_deref());
         let derived = if basis.keep_identity {

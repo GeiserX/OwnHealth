@@ -1584,7 +1584,14 @@ impl Run<'_> {
         let lang = normalize::resource_language(resource);
         let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
         // judged on the value and bounds it stores: the received ones, of the range that applies
-        let ctx = normalize::JudgingContext::new(timing, self.profile.sex_at_birth.as_deref(), self.profile.birth_date);
+        let ctx = normalize::JudgingContext::of_profile(
+            &mut *conn,
+            self.profile.id,
+            timing,
+            self.profile.sex_at_birth.as_deref(),
+            self.profile.birth_date,
+        )
+        .await?;
         let value_unit = normalize::units::unit_of(received_ucum.as_deref(), row.printed_unit.as_deref());
         let sent = sent_range(row, &ctx, value_unit.as_deref(), lang);
         let received = normalize::Received {
@@ -1627,6 +1634,12 @@ impl Run<'_> {
         .await;
         let normalized = normalized?;
         let (mut obs, mut checks) = (normalized.observation, normalized.checks);
+        // judged on a general range the source sent beside one for pregnancy, with no pregnancy
+        // recorded: say the assumption, as the printed path does (issue 432)
+        if normalize::sent_assumes_not_pregnant(&row.ref_ranges, &sent, &ctx) {
+            checks.retain(|c| !(c.name == "range" && c.ok));
+            checks.push(normalize::assumed_not_pregnant_check());
+        }
         // the fields the importer owns, then the received codes
         obs.profile_id = self.profile.id;
         obs.category = row.category.clone();
