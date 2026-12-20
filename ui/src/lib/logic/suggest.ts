@@ -79,3 +79,11 @@ export const suggestKey = (slug: string, term: string): string => `${slug}\u0000
 export function boundRows(found: { key: string; rows: Suggestion[] } | null, key: string): Suggestion[] {
 	return found && found.key === key ? found.rows : [];
 }
+
+/**
+ * What stays on screen while a new answer is asked for: the last answer only when it was for this same
+ * profile and term (a refresh), so the list does not blink; anything else is dropped at once.
+ */
+export function keptWhileAsking<T extends { key: string }>(found: T | null, key: string | null): T | null {
+	return found && key !== null && found.key === key ? found : null;
+}
