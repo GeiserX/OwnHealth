@@ -1033,15 +1033,18 @@ pub fn procedure(p: &ProcedureIn) -> Value {
     ])
 }
 
-/// A visit as a FHIR R4 Encounter. R4 needs a class: a visit typed by hand is ambulatory (AMB).
-pub fn encounter(v: &VisitIn) -> Value {
-    let class = v.class.as_deref().filter(|c| !c.is_empty()).unwrap_or("AMB");
-    // a visit with no status took place, as every visit did before it could carry one
-    let status = match v.visit_status.as_deref() {
+pub(crate) fn encounter_status(v: &VisitIn) -> &'static str {
+    match v.visit_status.as_deref() {
         Some("planned") => "planned",
         Some("cancelled") => "cancelled",
         _ => "finished",
-    };
+    }
+}
+
+/// A visit as a FHIR R4 Encounter. R4 needs a class: a visit typed by hand is ambulatory (AMB).
+pub fn encounter(v: &VisitIn) -> Value {
+    let class = v.class.as_deref().filter(|c| !c.is_empty()).unwrap_or("AMB");
+    let status = encounter_status(v);
     drop_none(vec![
         ("resourceType", json!("Encounter")),
         ("status", json!(status)),

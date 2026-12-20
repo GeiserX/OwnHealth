@@ -261,6 +261,16 @@ fn model(
     {
         data.insert("decision_reason".into(), text);
     }
+    // A form from before visit plans omits these fields. An explicit null still clears one.
+    if kind == "visit"
+        && let Some(previous) = previous
+    {
+        for field in ["prep", "visit_status", "outcome"] {
+            if let Some(value) = previous.get(field) {
+                data.entry(field).or_insert_with(|| value.clone());
+            }
+        }
+    }
     let refused = |errors: Vec<Value>| Failure::Api(bad_input("Invalid record.").with("errors", json!(errors)));
     lax_record(kind, &mut data, previous).map_err(refused)?;
     RecordIn::from_json(kind, Value::Object(data)).map_err(|e| match e {

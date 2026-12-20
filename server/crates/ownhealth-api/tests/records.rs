@@ -12048,6 +12048,58 @@ async fn unreadable_received_code_beside_readable_display_never_silently_convert
     Ok(())
 }
 
+#[tokio::test]
+async fn only_a_planned_visit_can_start_on_a_future_day() -> R {
+    let a = app().await?;
+    let path = "/profiles/alex/records/visit";
+    let tomorrow = chrono::Utc::now().date_naive().succ_opt().expect("tomorrow");
+    let start = format!("{tomorrow}T12:00:00Z");
+    for status in [Value::Null, json!("completed"), json!("cancelled")] {
+        let body = json!({"period_start": start, "visit_status": status});
+        let (s, refused) = post(&a, "alex", path, body).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    }
+    let planned = json!({"period_start": start, "visit_status": "planned"});
+    let (s, saved) = post(&a, "alex", path, planned).await?;
+    assert_eq!(s, StatusCode::CREATED, "{saved}");
+    let uri = format!("{path}/{}/correct", saved["id"].as_str().expect("id"));
+    let (s, refused) = post(&a, "alex", &uri, json!({"period_start": start, "visit_status": null})).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_visit_correction_keeps_omitted_plan_fields_but_honours_explicit_nulls() -> R {
+    let a = app().await?;
+    let path = "/profiles/alex/records/visit";
+    let start = "2025-02-03T09:30:00Z";
+    let visit = json!({
+        "period_start": start, "prep": "Bring notes", "visit_status": "cancelled", "outcome": "Rescheduled"
+    });
+    let (s, first) = post(&a, "alex", path, visit).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let uri = format!("{path}/{}/correct", first["id"].as_str().expect("id"));
+    let correction = json!({"period_start": start, "provider_name": "Synthetic clinic"});
+    let (s, second) = post(&a, "alex", &uri, correction).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    for field in ["prep", "visit_status", "outcome"] {
+        assert_eq!(second["detail"][field], first["detail"][field], "{second}");
+    }
+    let id = second["id"].as_str().expect("id");
+    assert_eq!(encounter_status(&a, id).await?, "cancelled");
+    let clear = json!({"period_start": start, "prep": null, "visit_status": null, "outcome": null});
+    let (s, third) = post(&a, "alex", &format!("{path}/{id}/correct"), clear).await?;
+    assert_eq!(s, StatusCode::CREATED, "{third}");
+    for field in ["prep", "visit_status", "outcome"] {
+        assert!(third["detail"][field].is_null(), "{third}");
+    }
+    assert_eq!(
+        encounter_status(&a, third["id"].as_str().expect("id")).await?,
+        "finished"
+    );
+    Ok(())
+}
+
 /// A visit keeps what to prepare, whether it took place and what came of it (#419). A planned visit
 /// exports as a planned FHIR Encounter, a completed one as finished. A status outside planned,
 /// completed and cancelled is refused, and a visit with none of the three reads as before.
@@ -12055,7 +12107,7 @@ async fn unreadable_received_code_beside_readable_display_never_silently_convert
 async fn a_visit_holds_its_preparation_status_and_outcome() -> R {
     let a = app().await?;
     let planned = json!({
-        "period_start": "2027-02-03T09:30:00+01:00", "provider_name": "Synthetic clinic",
+        "period_start": "2025-02-03T09:30:00+01:00", "provider_name": "Synthetic clinic",
         "reason_text": "Yearly check", "prep": "Bring the last lab report", "visit_status": "planned"
     });
     let (s, first) = post(&a, "alex", "/profiles/alex/records/visit", planned.clone()).await?;

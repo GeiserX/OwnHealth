@@ -1702,6 +1702,12 @@ impl Run<'_> {
             self.skipped("duplicate");
             return Ok(false);
         }
+        // A future Encounter marked as finished needs review before it can be saved.
+        if let RecordIn::Visit(visit) = record
+            && visit.needs_planned_status()
+        {
+            checks.push(Check::fail("period_start", "date_invalid"));
+        }
         let allowance = if checks.iter().all(|c| c.ok) {
             "structured_valid"
         } else {

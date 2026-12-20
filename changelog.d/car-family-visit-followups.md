@@ -1,0 +1,1 @@
+- **Planned visits can have a future date.** Changing a visit’s status in review updates the saved FHIR Encounter too. Corrections keep preparation, status and outcome when an older form leaves them out. An older server refuses to replace a visit after a database upgrade it does not recognise.

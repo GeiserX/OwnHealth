@@ -15,7 +15,7 @@
 	import { cap, errText } from '#lib/components/pages1/util.svelte';
 	import { endMin, rangeError, rangeFields } from '#lib/logic/date_range';
 	import { t } from '#lib/i18n/index.svelte';
-	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleNoLonger, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleNoLonger, validateRefRange, visitDayMax, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 	import { stopDecision } from '#lib/logic/meds';
 
@@ -136,11 +136,10 @@
 		if (field === 'verification_choice' && value === 'doctor-confirmed') doctorConfirmedFor = identity;
 		if (field === 'clinical_status' && value === 'active') f.abatement = '';
 	}
-	// A day that cannot be in the future: a value's day, a visit's day, and the end of a medicine no longer taken.
 	const maxDate = (k: string) => {
+		if (kind === 'visit' && k === 'period_start') return visitDayMax(f.visit_status);
 		if (kind === 'condition' && k === 'abatement') return conditionEndMax(f.abatement, today, correcting?.detail.abatement);
 		if (((kind === 'observation' || kind === 'smoking') && k === 'date') ||
-			(kind === 'visit' && k === 'period_start') ||
 			(kind === 'medication' && k === 'stopped' && f.no_longer === '1')) return today;
 	};
 	// The end of a range starts at its start day: the browser's picker opens there and an earlier day is refused.

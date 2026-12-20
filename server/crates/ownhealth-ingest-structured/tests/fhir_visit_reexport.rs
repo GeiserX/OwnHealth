@@ -82,6 +82,69 @@ async fn held_visits(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<R
 }
 
 #[tokio::test]
+async fn accepting_a_held_visit_updates_the_status_in_the_received_encounter() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut enc = encounter(BAD_END)?;
+    assert_eq!(enc["status"], "finished");
+    enc["language"] = json!("es");
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "held", enc).await?;
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    let edits = json!({"visit_status": "cancelled"});
+    let id = review::accept(&mut tx, held[0].id, fam.user("alex"), Some(&edits)).await?[0];
+    let (status, fhir): (String, Value) = sqlx::query_as("select visit_status, fhir from encounter where id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(status, "cancelled");
+    assert_eq!(fhir["status"], status);
+    assert_eq!(fhir["language"], "es");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_encounter_in_the_future_waits_for_review_instead_of_failing_the_import() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut enc = encounter(BAD_END)?;
+    enc["period"] = json!({"start": "2099-05-12T12:00:00Z"});
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "future", enc).await?;
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    let edits = json!({"visit_status": "planned"});
+    let id = review::accept(&mut tx, held[0].id, fam.user("alex"), Some(&edits)).await?[0];
+    let status: String = sqlx::query_scalar("select fhir->>'status' from encounter where id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(status, "planned");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_visit_writer_started_before_a_schema_upgrade_refuses_the_correction() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let saved = manually_edited_visit(&mut tx, &env, &fam).await?;
+    sqlx::query("insert into schema_migrations (version, name, checksum) values (9999, 'future', 'synthetic')")
+        .execute(&mut *tx)
+        .await?;
+    let error = edit_visit_end(&mut tx, profile, fam.user("alex"), saved, "2026-05-12T08:00:00Z")
+        .await
+        .expect_err("an older writer cannot safely replace the visit");
+    assert!(error.to_string().contains("newer than the code"), "{error}");
+    let current = list_records(&mut tx, "visit", profile, None, true).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["id"], json!(saved));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_corrected_visit_end_survives_an_unchanged_reexport() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;

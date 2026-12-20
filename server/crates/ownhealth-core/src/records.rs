@@ -255,6 +255,16 @@ pub struct VisitIn {
     pub outcome: Option<String>,
 }
 
+impl VisitIn {
+    /// A visit later today is still today at the offset supplied with its start.
+    pub fn needs_planned_status(&self) -> bool {
+        self.visit_status.as_deref() != Some("planned")
+            && self
+                .period_start
+                .is_some_and(|start| start.date_naive() > Utc::now().with_timezone(start.offset()).date_naive())
+    }
+}
+
 /// The statuses a visit can carry: the words an appointment uses.
 pub const VISIT_STATUSES: [&str; 3] = ["planned", "completed", "cancelled"];
 
@@ -427,6 +437,11 @@ impl RecordIn {
                 start => {
                     if let Some(status) = &v.visit_status {
                         check("visit_status", status, &VISIT_STATUSES)?;
+                    }
+                    if v.needs_planned_status() {
+                        return Err(Error::Invalid(
+                            "period_start: only a planned visit can have a future day".into(),
+                        ));
                     }
                     date_range::check("visit", start, v.period_end)
                 }
@@ -687,8 +702,13 @@ async fn insert_record(
     };
     let src_id = ensure_src(&mut *conn, &src, Some(profile_id)).await?;
     let mut resource = record.common().fhir.clone().unwrap_or_else(|| record.build_fhir());
-    if let RecordIn::Medication(m) = record {
-        crate::fhir::set_medication_decision(&mut resource, m);
+    match record {
+        RecordIn::Medication(m) => crate::fhir::set_medication_decision(&mut resource, m),
+        // Review can change the status while keeping the rest of the received Encounter.
+        RecordIn::Visit(v) if v.visit_status.is_some() && v.common.fhir.is_some() && resource.is_object() => {
+            resource["status"] = Value::from(crate::fhir::encounter_status(v));
+        }
+        _ => {}
     }
     let cols = record.columns()?;
     // One jsonb parameter holds the typed columns; each is read back with its SQL type.
@@ -750,6 +770,11 @@ pub async fn supersede_record_with_decision(
         return Err(Error::Lifecycle(
             "a correction cannot move a record to another profile".into(),
         ));
+    }
+    // A migration can land after startup. Once the row is locked, a change to the
+    // encounter table must wait until this correction commits.
+    if matches!(new, RecordIn::Visit(_)) {
+        crate::migrate::check_schema_known_on(&mut tx).await?;
     }
     lifecycle::mark_superseded(&mut tx, table, old_id, Some(reason)).await?;
     // A new version that says nothing of the decision (a source update, a correction from a form

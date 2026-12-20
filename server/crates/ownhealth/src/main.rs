@@ -328,6 +328,7 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
         }
         Cmd::Worker => {
             let rt = Runtime::new(settings)?;
+            migrate::check_schema_known(&rt.pool).await?;
             app::check_profile_keys(&rt).await?;
             app::sweep_spools(&rt);
             app::sweep_unkeyed(&rt).await;

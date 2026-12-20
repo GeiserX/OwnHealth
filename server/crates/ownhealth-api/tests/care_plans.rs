@@ -72,8 +72,8 @@ async fn appointments_crud_history_and_visit_link() -> R {
         "alex",
         "/profiles/alex/records/visit",
         json!({
-            "period_start": "2027-02-12T10:30:00+01:00",
-            "period_end": "2027-02-12T11:15:00+01:00",
+            "period_start": "2025-02-12T10:30:00+01:00",
+            "period_end": "2025-02-12T11:15:00+01:00",
             "provider_name": "Dr. Rivera",
             "reason_text": "Annual review"
         }),
@@ -89,8 +89,8 @@ async fn appointments_crud_history_and_visit_link() -> R {
         "/profiles/alex/appointments",
         json!({
             "title": "Review with Dr. Rivera",
-            "starts_at": "2027-02-12T10:30:00+01:00",
-            "ends_at": "2027-02-12T11:15:00+01:00",
+            "starts_at": "2025-02-12T10:30:00+01:00",
+            "ends_at": "2025-02-12T11:15:00+01:00",
             "provider": "Dr. Rivera",
             "location": "North Clinic",
             "prep": "Bring the April report."
@@ -116,8 +116,8 @@ async fn appointments_crud_history_and_visit_link() -> R {
         &format!("/profiles/alex/appointments/{v1_id}/correct"),
         json!({
             "title": "Review with Dr. Rivera",
-            "starts_at": "2027-02-12T10:30:00+01:00",
-            "ends_at": "2027-02-12T11:15:00+01:00",
+            "starts_at": "2025-02-12T10:30:00+01:00",
+            "ends_at": "2025-02-12T11:15:00+01:00",
             "appointment_status": "completed",
             "provider": "Dr. Rivera",
             "location": "North Clinic",
@@ -414,7 +414,7 @@ async fn profile_deletion_cleans_up_linked_appointments_and_supplement_plans() -
         "sam",
         "/profiles/sam/records/visit",
         json!({
-            "period_start": "2027-04-01T09:00:00Z",
+            "period_start": "2025-04-01T09:00:00Z",
             "provider_name": "Dr. Vega",
             "reason_text": "Checkup"
         }),
@@ -445,7 +445,7 @@ async fn profile_deletion_cleans_up_linked_appointments_and_supplement_plans() -
         "/profiles/sam/appointments",
         json!({
             "title": "Checkup",
-            "starts_at": "2027-04-01T09:00:00Z",
+            "starts_at": "2025-04-01T09:00:00Z",
             "appointment_status": "completed",
             "visit_id": visit_id
         }),
@@ -622,14 +622,14 @@ fn care_plan_cases() -> [(&'static str, &'static str, &'static str, Value, Value
             "visit",
             "visit_id",
             json!({
-                "period_start": "2027-02-20T14:00:00Z", "reason_text": "Synthetic private visit",
+                "period_start": "2025-02-20T14:00:00Z", "reason_text": "Synthetic private visit",
             }),
             json!({
-                "title": "Synthetic appointment", "starts_at": "2027-02-20T14:00:00Z",
+                "title": "Synthetic appointment", "starts_at": "2025-02-20T14:00:00Z",
                 "appointment_status": "completed"
             }),
             json!({
-                "title": "Synthetic revised appointment", "starts_at": "2027-02-20T14:00:00Z",
+                "title": "Synthetic revised appointment", "starts_at": "2025-02-20T14:00:00Z",
                 "appointment_status": "completed"
             }),
         ),
