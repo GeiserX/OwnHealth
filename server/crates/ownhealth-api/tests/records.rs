@@ -3116,8 +3116,7 @@ async fn single_exact_lab_result_is_unassessed_on_both_chart_and_rules() -> R {
         &a,
         "alex",
         "/profiles/alex/manual-observations",
-        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "99", "date": "2026-03-02",
-               "ref_text": "< 130"}),
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "99", "date": "2026-03-02"}),
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -3137,18 +3136,19 @@ async fn single_exact_lab_result_is_unassessed_on_both_chart_and_rules() -> R {
         &a,
         "alex",
         "/profiles/alex/manual-observations",
-        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "101", "date": "2026-03-03",
-               "ref_text": "< 130"}),
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "101", "date": "2026-03-03"}),
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let day2 = chrono::NaiveDate::from_ymd_opt(2026, 3, 3).expect("date");
     let word2 = ownhealth_rules::status_word(&mut conn, a.family.profile("alex"), "ldl_c", day2).await?;
-    assert_eq!(word2, "ok", "second exact measurement should be assessed");
+    // with no range and no flag a second reading is not in range either (issue 402): chart and
+    // rules still agree
+    assert_eq!(word2, "nodata", "a value with nothing to judge it on stays unassessed");
     let (status, trend2) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
     assert_eq!(status, StatusCode::OK, "{trend2}");
     assert_eq!(trend2["points"][0].get("status"), Some(&Value::Null), "{trend2}");
-    assert_eq!(trend2["points"][1].get("status"), Some(&json!("ok")), "{trend2}");
+    assert_eq!(trend2["points"][1].get("status"), Some(&json!("nodata")), "{trend2}");
     Ok(())
 }
 
@@ -5158,8 +5158,7 @@ async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
     let sam_uid = a.family.user("sam");
     let mut conn = a.rt.pool.acquire().await?;
 
-    // Earlier vital-signs glucose (exact, mg/dL, range 70-110) + later laboratory glucose. A value
-    // with no range and no flag is never in range (issue 402), so both carry one.
+    // Earlier vital-signs glucose (exact, mg/dL, no bounds/flag) + later laboratory glucose.
     let make = |category: &str, at: &str, val: i64| -> anyhow::Result<ObservationIn> {
         Ok(ObservationIn {
             profile_id: pid,
@@ -5168,15 +5167,15 @@ async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
             printed_name: "Glucose".into(),
             printed_value: val.to_string(),
             printed_unit: Some("mg/dL".into()),
-            printed_ref_range: Some("70 - 110".into()),
+            printed_ref_range: None,
             printed_flag: None,
             value_num: Some(Decimal::from(val)),
             value_cmp: None,
             value_text: None,
             value_code: None,
             method: None,
-            ref_low: Some(Decimal::from(70)),
-            ref_high: Some(Decimal::from(110)),
+            ref_low: None,
+            ref_high: None,
             ref_applies: None,
             ref_basis: None,
             specimen: None,
@@ -5234,7 +5233,8 @@ async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
         "vital-signs prior must not turn lab point from unassessed to ok: {labs_trend}"
     );
 
-    // Full-access caller sees both readings and gets ok on the second point.
+    // Full-access caller sees both readings. With no range and no flag the second point is
+    // unassessed whatever its prior (issue 402), so status can leak nothing about the hidden one.
     let (status_full, full_trend) = get(&a, "alex", "/profiles/alex/trend?code=glucose").await?;
     assert_eq!(status_full, StatusCode::OK, "{full_trend}");
     let full_pts = full_trend["points"]
@@ -5242,8 +5242,8 @@ async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
         .ok_or_else(|| anyhow::anyhow!("full points array"))?;
     assert_eq!(full_pts.len(), 2, "full caller sees both points: {full_trend}");
     assert_eq!(
-        full_pts[1]["status"], "ok",
-        "authorized prior should qualify: {full_trend}"
+        full_pts[1]["status"], "nodata",
+        "a value with nothing to judge it on stays unassessed: {full_trend}"
     );
     Ok(())
 }
