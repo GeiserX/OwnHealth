@@ -1,0 +1,1 @@
+- **The top bar shows your own day and a calm empty queue.** "As of" is the local calendar day, so near midnight it no longer shows yesterday or tomorrow. "To review" is amber only while something waits.
