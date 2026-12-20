@@ -481,11 +481,13 @@ fn a_structural_variant_has_its_whole_shape() {
     // A VA id on a symbolic alt is refused; a CN id on a sequence change too.
     let e = broken("vrs_id", json!("ga4gh:VA.abc"));
     assert!(any(&e, |x| x.contains("ga4gh:CN.")), "{e:?}");
-    // An SV that starts before the carrier span but overlaps it is inside.
+    // An SV that starts before the padded SMN1 span (chr5:70925030) but reaches into it is inside; one
+    // that ends before it is outside.
+    let span_start = 70_925_030 - ownhealth_genome::sensitive::SPAN_PAD_BP;
     let mut d = doc.clone();
-    d["facts"][last]["variants"][0]["pos"] = json!(70924000);
-    d["facts"][last]["variants"][0]["end"] = json!(70926000);
+    d["facts"][last]["variants"][0]["pos"] = json!(span_start - 3_000);
+    d["facts"][last]["variants"][0]["end"] = json!(span_start + 1_000);
     assert_eq!(errors(&d), Vec::<String>::new());
-    d["facts"][last]["variants"][0]["end"] = json!(70924500);
+    d["facts"][last]["variants"][0]["end"] = json!(span_start - 1);
     assert!(any(&errors(&d), |x| x.contains("carrier-panel gene spans")));
 }
