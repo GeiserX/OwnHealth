@@ -227,21 +227,35 @@ pub async fn current_datasets(
     profile_id: Uuid,
     known_at: Option<DateTime<Utc>>,
 ) -> Result<Vec<DatasetRow>> {
-    Ok(sqlx::query_as::<_, DatasetRow>(
+    // A backup check builds each profile's state on the restored dump before any migration runs: a dump
+    // from before migration 0303, which adds both lists, reads as listing no files and no inputs.
+    let has_lists: bool = sqlx::query_scalar(
+        "select exists(select 1 from pg_attribute where attrelid = 'genome_dataset'::regclass \
+         and attname = 'files' and not attisdropped)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let lists = if has_lists {
+        "files, inputs"
+    } else {
+        "'[]'::jsonb as files, '[]'::jsonb as inputs"
+    };
+    let sql = format!(
         "select id, sample_id, assay, build, owngenome_version, db_versions, src_id, imported_at, assay_detail, \
          producer, encode(vcf_blob, 'hex') as vcf, encode(tbi_blob, 'hex') as tbi, encode(gvcf_blob, 'hex') as gvcf, \
          encode(gvcf_tbi_blob, 'hex') as gvcf_tbi, encode(sites_blob, 'hex') as sites, \
-         encode(sites_tbi_blob, 'hex') as sites_tbi, files, inputs from genome_dataset where profile_id = $1 and \
+         encode(sites_tbi_blob, 'hex') as sites_tbi, {lists} from genome_dataset where profile_id = $1 and \
          not exists (select 1 from document doc where doc.id = genome_dataset.document_id \
          and doc.status = 'retracted') and \
          (case when cast($2 as timestamptz) is null then status = 'current' else imported_at <= \
          cast($2 as timestamptz) and status <> 'retracted' and (superseded_at is null or superseded_at > \
-         cast($2 as timestamptz)) end) order by imported_at desc, id",
-    )
-    .bind(profile_id)
-    .bind(known_at)
-    .fetch_all(conn)
-    .await?)
+         cast($2 as timestamptz)) end) order by imported_at desc, id"
+    );
+    Ok(sqlx::query_as::<_, DatasetRow>(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(known_at)
+        .fetch_all(conn)
+        .await?)
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
