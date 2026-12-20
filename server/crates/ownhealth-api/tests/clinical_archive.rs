@@ -1337,17 +1337,23 @@ async fn rederive_keeps_a_queued_pdf_row_matching_the_reading_it_cites() -> R {
     let path = format!("/documents/{id}/archive");
     let (_, preview) = app.get("alex", &path).await?;
     assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    // saved rows are immutable: the test bypasses the trigger to plant the older derivation
+    let mut tx = app.rt.pool.begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("update observation set alias_group = 'glucose_legacy' where id = $1")
         .bind(saved)
-        .execute(&app.rt.pool)
+        .execute(&mut *tx)
         .await?;
     sqlx::query(
         "update review_item set payload = jsonb_set(payload, '{observation,alias_group}', '\"glucose_legacy\"') \
          where document_id = $1 and payload->'archive_pdf' = 'true'::jsonb",
     )
     .bind(id)
-    .execute(&app.rt.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     let mut tx = app.rt.pool.begin().await?;
     let changed = ownhealth_normalize::rederive(&mut tx, Some(app.family.profile("alex")), None).await?;
     tx.commit().await?;
