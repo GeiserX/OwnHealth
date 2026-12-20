@@ -376,10 +376,16 @@ pub fn all_facts(doc: &Value) -> impl Iterator<Item = (String, &Value, bool)> + 
 /// Rule 10: a structural variant or copy-number change is a variant with a symbolic `alt` (`<DEL>`,
 /// `<DUP>`, `<CN0>`…), its `end`, its `sv_type` and a VRS copy-number id (`ga4gh:CN.`) as its key. Any one
 /// of these brings the others: a sequence change keeps a `ga4gh:VA.` id and a spelled-out `alt`. Such a
-/// fact goes in `structural_facts`, and every variant there is a structural one.
-fn sv_errors(at: &str, fact: &Value, structural: bool) -> Vec<String> {
+/// fact goes in `structural_facts`, and every variant there is a structural one. A chip never reports one
+/// (genomics.md 4: SVs and copy number are invisible on arrays).
+fn sv_errors(at: &str, fact: &Value, structural: bool, chip: bool) -> Vec<String> {
     let mut errors = Vec::new();
     let variants = arr(fact, "variants");
+    if structural && chip {
+        errors.push(format!(
+            "{at}: a chip does not call structural variants or copy number, so a chip file carries none"
+        ));
+    }
     if structural && variants.is_empty() {
         errors.push(format!(
             "{at}.variants: a fact in structural_facts carries a structural variant"
@@ -387,12 +393,18 @@ fn sv_errors(at: &str, fact: &Value, structural: bool) -> Vec<String> {
     }
     for (j, v) in variants.iter().enumerate() {
         let alt = s(v, "alt").unwrap_or_default();
-        let symbolic = alt.len() > 2 && alt.starts_with('<') && alt.ends_with('>');
+        // Exactly one `<…>` pair around a name with no other angle bracket: `<<DEL>>` and `<DEL>>` are no
+        // alleles. Any angle bracket still marks the variant as meant to be structural.
+        let inner = alt
+            .strip_prefix('<')
+            .and_then(|a| a.strip_suffix('>'))
+            .filter(|i| !i.is_empty() && !i.contains(['<', '>']));
+        let symbolic = inner.is_some();
         let cn = s(v, "vrs_id").is_some_and(|id| id.starts_with("ga4gh:CN."));
         let sv_type = s(v, "sv_type");
         let has_end = v.get("end").is_some();
         let copy_number = v.get("copy_number");
-        if !(structural || symbolic || cn || sv_type.is_some() || has_end || copy_number.is_some()) {
+        if !(structural || alt.contains(['<', '>']) || cn || sv_type.is_some() || has_end || copy_number.is_some()) {
             continue;
         }
         let at = format!("{at}.variants[{j}]");
@@ -416,12 +428,7 @@ fn sv_errors(at: &str, fact: &Value, structural: bool) -> Vec<String> {
             errors.push(format!("{at}.end: a structural variant ends at or after pos"));
         }
         // `<DUP:TANDEM>` is a DUP: the type is the part before the first ':'. `<CNn>` is n copies.
-        let base = alt
-            .trim_start_matches('<')
-            .trim_end_matches('>')
-            .split(':')
-            .next()
-            .unwrap_or_default();
+        let base = inner.unwrap_or_default().split(':').next().unwrap_or_default();
         // Digits only: `<CN-1>` is no count, so it then fails the type check below.
         let copies: Option<i64> = base
             .strip_prefix("CN")
@@ -681,7 +688,7 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
         }
         errors.extend(id_errors(&at, fact));
         errors.extend(span_errors(&at, fact));
-        errors.extend(sv_errors(&at, fact, structural));
+        errors.extend(sv_errors(&at, fact, structural, chip));
         errors.extend(vocabulary_errors(&at, fact));
         let mut texts: Vec<(String, Option<&Value>)> = vec![("summary".into(), fact.get("summary"))];
         texts.push((
