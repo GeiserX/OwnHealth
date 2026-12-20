@@ -170,6 +170,16 @@ fn clinical_schema(kind: &str) -> Value {
             "criticality" => json!({"enum": ["low", "high", "unable-to-assess", null]}),
             "visit_status" => json!({"enum": ["planned", "completed", "cancelled", null]}),
             "dose_number" => json!({"type": ["integer", "null"]}),
+            "schedule" => json!({
+                "type": ["object", "null"],
+                "description": "When it is taken: days of the week and times of day (24-hour HH:MM). Give days, times or both.",
+                "additionalProperties": false,
+                "properties": {
+                    "days": {"type": "array", "uniqueItems": true, "items": {"enum": ownhealth_core::records::WEEKDAYS}},
+                    "times": {"type": "array", "uniqueItems": true, "maxItems": 12,
+                              "items": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"}},
+                },
+            }),
             "codes" => json!({
                 "type": ["array", "null"],
                 "items": {

@@ -137,10 +137,11 @@ pub struct MedicationIn {
     /// Every coding the source sent, as received. The primary code stays in `code_system`/`code`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codes: Option<Vec<MedCode>>,
-    // Migration 1819, left out the same way.
+    // Migration 1872, left out the same way.
     /// When it is taken, as structure: days of the week and times of day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schedule: Option<MedSchedule>,
+    // boxed: RecordIn holds every kind, and a schedule's two lists would make the medication variant too large
+    pub schedule: Option<Box<MedSchedule>>,
     // Migration 1101, left out the same way. The person's own choice, never advice; it stays out of
     // the state body.
     /// keep | stop | do_not_repurchase
