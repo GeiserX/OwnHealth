@@ -10,6 +10,8 @@
 		zygosity: string | null;
 		coverage: 'assessed' | 'partial' | 'not_stated' | 'not_assessed' | null;
 		src: string[];
+		/** The stored file holds findings an older OwnHealth did not read: importing it again reads them. */
+		hint?: 'import_again';
 	};
 	export type CoupleRow = {
 		kind: string;
@@ -30,6 +32,8 @@
 		rules: string;
 		rows: CoupleRow[];
 		withheld: { sensitive: number };
+		/** One text per partner whose stored genome file holds findings not read yet. */
+		import_again?: string[];
 		counsel: string;
 		notice: string;
 	};
@@ -153,6 +157,7 @@
 					{/each}
 				</ul>
 			{/if}
+			{#each v.import_again ?? [] as note (note)}<div class="note">{note}</div>{/each}
 			<div class="note counsel">{v.counsel}</div>
 		{/if}
 	</section>

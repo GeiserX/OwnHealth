@@ -743,6 +743,7 @@ async fn couple_carrier() -> anyhow::Result<Vec<Value>> {
         name: name.into(),
         carried: genes.into_iter().map(|(g, c)| (g.to_string(), c)).collect(),
         other: Default::default(),
+        unread: Default::default(),
         coverage: coverage
             .into_iter()
             .map(|(a, g)| {
@@ -797,17 +798,27 @@ async fn couple_carrier() -> anyhow::Result<Vec<Value>> {
         vec![("wgs", vec![("PAH", "assessed"), ("SMN1", "partial")])],
     );
     let carmen = person("Carmen", vec![], vec![]);
+    // A whole genome whose stored file holds a structural finding in PAH that an older reader skipped.
+    let mut ines = person("Ines", vec![], vec![("wgs", vec![("PAH", "assessed")])]);
+    ines.unread.insert("PAH".into(), false);
     let mut out = Vec::new();
+    let mut import_again = false;
     for lang in LANGS {
         for open in [true, false] {
             let gate = Gate::new(open, false);
-            for partner in [&sam, &rosa, &carmen] {
-                out.push(json!(join(&alex, partner, &gate, &gate, lang)?.rows));
+            for partner in [&sam, &rosa, &carmen, &ines] {
+                let joined = join(&alex, partner, &gate, &gate, lang)?;
+                import_again |= !joined.import_again.is_empty();
+                out.push(json!(joined.rows));
+                out.push(json!(joined.import_again));
             }
         }
     }
     // Every row and side template is reached, so a new one cannot slip past the lint.
     let mut used = std::collections::BTreeSet::new();
+    if import_again {
+        used.insert("import_again".to_string());
+    }
     for r in out.iter().filter_map(Value::as_array).flatten() {
         used.insert(format!("row.{}", r["kind"].as_str().unwrap_or_default()));
         for side in [&r["a"], &r["b"]] {
@@ -816,6 +827,9 @@ async fn couple_carrier() -> anyhow::Result<Vec<Value>> {
                 used.insert(format!("side.{state}{}", if partial { "_partial" } else { "" }));
                 if side["confirmed"] == false {
                     used.insert("side.carrier_unconfirmed".into());
+                }
+                if side["hint"] == "import_again" {
+                    used.insert("side.not_read".into());
                 }
             }
         }

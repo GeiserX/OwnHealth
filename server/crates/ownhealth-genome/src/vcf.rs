@@ -298,10 +298,11 @@ impl VcfFile {
                 if line.starts_with('#') {
                     continue;
                 }
+                // By reach: a structural variant sized by SVLEN ends past its own `end`.
                 if let Some(rec) = Record::parse(&line)
                     && rec.chrom == name
                     && rec.pos <= end
-                    && rec.end >= start
+                    && rec.reach >= start
                 {
                     out.push(rec);
                 }
@@ -310,14 +311,18 @@ impl VcfFile {
         Ok(Some(out))
     }
 
-    /// The first of `names` the index knows, fetched; empty when none is known.
+    /// Every one of `names` the index knows, fetched and merged in position order; empty when none is
+    /// known. A file may write one chromosome as both `17` and `chr17`: taking only the first spelling
+    /// it knows would let one record under that spelling hide every record under the other.
     pub fn fetch(&mut self, names: &[String], start: i64, end: i64) -> io::Result<Vec<Record>> {
+        let mut out = Vec::new();
         for name in names {
             if let Some(records) = self.fetch_contig(name, start, end)? {
-                return Ok(records);
+                out.extend(records);
             }
         }
-        Ok(Vec::new())
+        out.sort_by_key(|r| r.pos);
+        Ok(out)
     }
 }
 
