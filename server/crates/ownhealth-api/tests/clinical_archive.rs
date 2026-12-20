@@ -2487,3 +2487,78 @@ async fn archive_mode_refuses_to_read_a_removed_fhir_file_again() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_pdf_row_held_for_its_unit_can_still_cite_an_exact_saved_reading() -> R {
+    let app = app().await?;
+    let (file, _) = original(&app).await?;
+    let doc: Uuid = serde_json::from_value(file["document_id"].clone())?;
+    // the row is held for its unit (text the normalizer cannot read on a test with no unit of its own)
+    sqlx::query(
+        "update review_item set reasons = array_append(reasons, 'unit_dimension_mismatch') where document_id = $1",
+    )
+    .bind(doc)
+    .execute(&app.rt.pool)
+    .await?;
+    let path = format!("/documents/{doc}/archive");
+    // nothing saved to cite: it stays held, and is never saved as a new reading from here
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "skipped", "{preview}");
+    let key = preview["rows"][0]["key"].clone();
+    let (status, _) = app
+        .post("alex", &path, Some(json!({"version":preview["version"], "key":key})))
+        .await?;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(app.count("select count(*) from observation").await?, 0);
+
+    // a saved reading it matches exactly: the row is compared, and the match needs its own approval
+    let target = saved_lab(&app, "92").await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "identity", "{preview}");
+    assert_eq!(preview["rows"][0]["matches"][0]["id"], json!(target), "{preview}");
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":0}))
+    );
+    assert_eq!(
+        app.post(
+            "alex",
+            &path,
+            Some(json!({"version":preview["version"], "key":preview["rows"][0]["key"], "target":target}))
+        )
+        .await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    assert_eq!(app.count("select count(*) from observation_link").await?, 1);
+    assert_eq!(app.count("select count(*) from observation").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sidecar_row_reads_the_unit_code_it_states_as_the_structured_import_does() -> R {
+    let app = app().await?;
+    // a structured result kept its received code ({INR}) beside display text nobody can read
+    let saved = ObservationIn::from_json(json!({
+        "profile_id": app.family.profile("alex"),
+        "source_kind": "self_reported", "printed_name": "INR",
+        "printed_value": "1.1", "value_num": "1.1", "printed_unit": "xyz", "unit_ucum": "{INR}",
+        "loinc": "6301-6", "derivation_version": "test", "alias_group": "inr",
+        "effective_at": "2026-09-15T00:00:00Z",
+    }))?;
+    store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    let (file, _) = original(&app).await?;
+    let row = |code: Option<&str>| {
+        let mut lab = json!({"alias_group":"inr", "date":"2026-09-15", "name":"INR", "value":"1.1", "unit":"xyz"});
+        if let Some(code) = code {
+            lab["unit_code"] = json!(code);
+        }
+        json!({"source": {"sha256": file["sha256"], "page": 1}, "kind": "observation", "lab": lab})
+    };
+    let preview = sidecar_preview(&app, &[row(Some("{INR}")), row(None), row(Some("-"))]).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    // the printed text alone, or a placeholder code, still reads as no unit
+    assert_ne!(preview["rows"][1]["outcome"], "exact", "{preview}");
+    assert_ne!(preview["rows"][2]["outcome"], "exact", "{preview}");
+    Ok(())
+}
