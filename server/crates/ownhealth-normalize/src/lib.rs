@@ -1272,7 +1272,11 @@ mod tests {
         assert_eq!((picked.low, picked.high), (general.low, general.high));
         assert!(sent_assumes_not_pregnant(&both, &picked, &female));
         assert!(!sent_assumes_not_pregnant(&both, &SentRange::default(), &female));
-        assert!(!sent_assumes_not_pregnant(&[general.clone()], &general, &female));
+        assert!(!sent_assumes_not_pregnant(
+            std::slice::from_ref(&general),
+            &general,
+            &female
+        ));
         let male = JudgingContext::new(timing, Some("male"), None);
         assert!(!sent_assumes_not_pregnant(&both, &general, &male));
         assert!(!sent_assumes_not_pregnant(
