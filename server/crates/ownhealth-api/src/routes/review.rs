@@ -317,10 +317,17 @@ async fn enrich_rederive_diff(
         if let Some(c) = obj.get_mut("changed").and_then(Value::as_object_mut) {
             mask_group_pair(c.get_mut("alias_group"), &groups_shown);
         }
-        let obs = ["new", "old"]
+        let named: Vec<Uuid> = ["new", "old"]
             .into_iter()
             .filter_map(|k| obj.get(k).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()))
-            .find_map(|id| by_id.get(&id));
+            .collect();
+        // a pair shows only to a reader of both versions: a version the caller may not read (one a
+        // label made sensitive) must not be read through the other one's change list
+        let obs = if named.iter().all(|id| by_id.contains_key(id)) {
+            named.first().and_then(|id| by_id.get(id))
+        } else {
+            None
+        };
         let Some(obs) = obs else {
             obj.shift_remove("changed");
             continue;

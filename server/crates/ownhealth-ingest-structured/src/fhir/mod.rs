@@ -2949,6 +2949,12 @@ async fn normalize_observation(
     obs.effective_at = when;
     obs.document_id = Some(document_id);
     obs.sensitivity = mapping::sensitivity(resource);
+    // the source sent a range for pregnancy: the resource's fact, kept for every re-derivation
+    if normalize::sent_pregnancy_range(&row.ref_ranges)
+        && let Some(basis) = obs.ref_basis.as_mut()
+    {
+        basis.pregnancy_range_sent = true;
+    }
     // issue 432, as the printed path does: judged on a general range the source sent beside one
     // for pregnancy with no pregnancy recorded, the assumption is said and stored; a recorded
     // pregnancy leaves it unjudged, with the pregnancy record's label

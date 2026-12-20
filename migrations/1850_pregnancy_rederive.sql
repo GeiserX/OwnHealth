@@ -43,7 +43,13 @@ begin
   return null;
 end $$;
 
+-- rederive reads current rows only, so a provisional row is queued when it becomes current
 create trigger observation_assumed_not_pregnant_rederive after insert on observation
-  for each row when (new.status in ('current', 'provisional')
+  for each row when (new.status = 'current'
+                     and new.ref_basis ->> 'assumed_not_pregnant' = 'true')
+  execute function oh_assumed_not_pregnant_rederive();
+
+create trigger observation_assumed_not_pregnant_confirmed after update of status on observation
+  for each row when (old.status is distinct from 'current' and new.status = 'current'
                      and new.ref_basis ->> 'assumed_not_pregnant' = 'true')
   execute function oh_assumed_not_pregnant_rederive();

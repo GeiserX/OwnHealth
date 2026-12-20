@@ -4408,7 +4408,7 @@ async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_record
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
-    sqlx::query("update profile set sex_at_birth = 'female', birth_date = '1990-04-12' where id = $1")
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
         .bind(fam.profile("alex"))
         .execute(&mut *tx)
         .await?;
@@ -4429,6 +4429,7 @@ async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_record
         "{basis}"
     );
     assert_eq!(basis["assumed_not_pregnant"], true, "{basis}");
+    assert_eq!(basis["pregnancy_range_sent"], true, "{basis}");
 
     let jobs_before: i64 = sqlx::query_scalar("select count(*) from job where kind = 'normalize.rederive'")
         .fetch_one(&mut *tx)
@@ -4455,6 +4456,11 @@ async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_record
         (Some(70.0), Some(100.0)),
         "the received bounds stay as evidence"
     );
+    // the resource's bit survives the pass: a second one in the same pregnancy keeps it unjudged
+    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
+    let (again, flag, _, basis) = current_of(&mut tx, row).await?;
+    assert_eq!((again, flag), (now, None), "{basis}");
+    assert_eq!(basis["pregnancy_range_sent"], true, "{basis}");
     Ok(())
 }
 
@@ -4466,7 +4472,7 @@ async fn a_pregnancy_later_in_the_bundle_still_covers_an_earlier_observation() -
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
-    sqlx::query("update profile set sex_at_birth = 'female', birth_date = '1990-04-12' where id = $1")
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
         .bind(fam.profile("alex"))
         .execute(&mut *tx)
         .await?;
