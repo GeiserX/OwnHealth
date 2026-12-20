@@ -676,8 +676,9 @@ async fn test_a_chosen_date_order_dates_the_held_rows_again_and_releases_them() 
     let (s, v) = a
         .post("sam", path, Some(json!({"document_id": doc, "order": "month_first"})))
         .await?;
+    // sam only views alex's profile: the document's own scope check refuses before the review check
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
-    assert_eq!(v["detail"]["code"], "forbidden");
+    assert_eq!(v["detail"]["code"], "insufficient_scope");
     let (s, _) = a
         .post(
             "alex",
