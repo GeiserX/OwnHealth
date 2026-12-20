@@ -1011,7 +1011,7 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	// Verify Biomarkers list asserts the status/flag cell itself (td.nth(2)), not whole-row substring
 	const rfRow = page.locator('table.bml tbody tr', { hasText: 'Factor reumatoide sintético' });
 	await expect(rfRow.locator('td').nth(1)).toContainText('<10');
-	await expect(rfRow.locator('td').nth(2)).toHaveText('N');
+	await expect(rfRow.locator('td').nth(2)).toHaveText('En rango (marca del laboratorio)');
 
 	const anaQualRow = page.locator('table.bml tbody tr', { hasText: 'ANA sintético cualitativo' });
 	await expect(anaQualRow.locator('td').nth(1)).toHaveText('Negativo');
