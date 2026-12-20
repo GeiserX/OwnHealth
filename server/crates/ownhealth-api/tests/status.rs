@@ -158,7 +158,10 @@ async fn drug_check_owner_and_unknown_drug() -> R {
     assert_eq!(m["code_system"], "http://www.nlm.nih.gov/research/umls/rxnorm", "{m}");
     assert_eq!(m["code"], "32968", "{m}");
     let (code, m) = e.get("/api/drugs/lookup?name=notadrugzz").await?;
-    assert!(code == StatusCode::NOT_FOUND && m["detail"]["code"] == "drug_unknown", "{code} {m}");
+    assert!(
+        code == StatusCode::NOT_FOUND && m["detail"]["code"] == "drug_unknown",
+        "{code} {m}"
+    );
     let (code, m) = e.get("/api/drugs/lookup?name=").await?;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{m}");
     Ok(())

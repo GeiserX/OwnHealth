@@ -872,12 +872,22 @@ pub fn medication_statement(m: &MedicationIn) -> Value {
         (
             "timing",
             drop_none(vec![
-                ("code", text(m.schedule_text.as_deref()).map_or(Value::Null, |t| json!({"text": t}))),
+                (
+                    "code",
+                    text(m.schedule_text.as_deref()).map_or(Value::Null, |t| json!({"text": t})),
+                ),
                 (
                     "repeat",
                     m.schedule.as_ref().map_or(Value::Null, |sc| {
                         drop_none(vec![
-                            ("dayOfWeek", if sc.days.is_empty() { Value::Null } else { json!(sc.days) }),
+                            (
+                                "dayOfWeek",
+                                if sc.days.is_empty() {
+                                    Value::Null
+                                } else {
+                                    json!(sc.days)
+                                },
+                            ),
                             (
                                 "timeOfDay",
                                 if sc.times.is_empty() {
