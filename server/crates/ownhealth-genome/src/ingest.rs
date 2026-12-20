@@ -7,7 +7,7 @@
 //! back: nothing is half-imported.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 use chrono::{DateTime, Utc};
@@ -348,18 +348,54 @@ pub async fn import(
     let facts: Vec<&Value> = all_facts(&doc).map(|(_, fact, _)| fact).collect();
     let mut summary = ImportSummary::new(document_id.to_string());
     let sha_bytes = sha256_hex_to_bytes(&sha)?;
-    let same: Option<Uuid> = sqlx::query_scalar("select profile_id from genome_dataset where facts_sha256 = $1")
-        .bind(&sha_bytes)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if let Some(owner) = same {
+    let same: Option<(Uuid, Uuid, String, Option<Uuid>)> =
+        sqlx::query_as("select profile_id, id, status, document_id from genome_dataset where facts_sha256 = $1")
+            .bind(&sha_bytes)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some((owner, dataset_id, status, first_document)) = same {
         if owner != profile_id {
             return Err(import_error(format!(
                 "{filename}: this exact file is already imported for another profile"
             )));
         }
-        summary.skipped = facts.len() as i64;
-        summary.reasons.insert("duplicate_facts_file".into(), 1);
+        // A reader that predates `structural_facts` skips that key yet records the whole file's hash. Its
+        // structural findings were then never read: read them now into the same dataset, so the file is not
+        // taken as fully imported while part of it was not. A superseded dataset stays as it was.
+        let have: HashSet<String> = sqlx::query_scalar("select fact_id from genome_finding where dataset_id = $1")
+            .bind(dataset_id)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+        let unread: Vec<&Value> = all_facts(&doc)
+            .filter(|(_, fact, structural)| *structural && !have.contains(s(fact, "id").unwrap_or_default()))
+            .map(|(_, fact, _)| fact)
+            .collect();
+        if status != "current" || unread.is_empty() {
+            summary.skipped = facts.len() as i64;
+            summary.reasons.insert("duplicate_facts_file".into(), 1);
+            return Ok(summary);
+        }
+        let producer = doc.get("provenance").cloned().unwrap_or_else(|| json!({}));
+        let to = FactTarget {
+            dataset_id,
+            profile_id,
+            document_id: first_document.unwrap_or(document_id),
+            filename: &filename,
+            producer: &producer,
+            actor_user,
+            imported_at,
+        };
+        let raised = insert_facts(&mut *conn, &to, &unread, &HashMap::new()).await?;
+        summary.accepted = unread.len() as i64;
+        summary.skipped = (facts.len() - unread.len()) as i64;
+        summary
+            .reasons
+            .insert("structural_facts_read_late".into(), unread.len() as i64);
+        if raised > 0 {
+            summary.reasons.insert("sensitivity_raised_by_gene_list".into(), raised);
+        }
         return Ok(summary);
     }
 
@@ -543,9 +579,63 @@ pub async fn import(
         .await?;
     }
 
+    let to = FactTarget {
+        dataset_id,
+        profile_id,
+        document_id,
+        filename: &filename,
+        producer: &prov,
+        actor_user,
+        imported_at,
+    };
+    let raised = insert_facts(&mut *conn, &to, &facts, &previous).await?;
+    summary.accepted = facts.len() as i64;
+    if raised > 0 {
+        summary.reasons.insert("sensitivity_raised_by_gene_list".into(), raised);
+    }
+    Ok(summary)
+}
+
+/// Where [`insert_facts`] writes: the dataset, its profile and document, and the provenance its finding
+/// sources are labelled with.
+struct FactTarget<'a> {
+    dataset_id: Uuid,
+    profile_id: Uuid,
+    document_id: Uuid,
+    filename: &'a str,
+    producer: &'a Value,
+    actor_user: Option<Uuid>,
+    imported_at: Option<DateTime<Utc>>,
+}
+
+impl FactTarget<'_> {
+    fn src(&self, import_ref: String, label: String, id: String) -> SrcIn {
+        SrcIn {
+            profile_id: Some(self.profile_id),
+            document_id: Some(self.document_id),
+            import_ref: Some(import_ref),
+            label: Some(label),
+            actor_kind: if self.actor_user.is_some() { "user" } else { "system" }.into(),
+            actor_id: self.actor_user,
+            id: Some(id),
+            ..SrcIn::new("genome_facts")
+        }
+    }
+}
+
+/// One `genome_finding` row per fact, each with its own source. `previous` maps a fact id to the row it
+/// supersedes. Returns how many facts the gene list raised to sensitive.
+async fn insert_facts(
+    conn: &mut PgConnection,
+    to: &FactTarget<'_>,
+    facts: &[&Value],
+    previous: &HashMap<String, Uuid>,
+) -> Result<i64> {
+    let pipeline = s(to.producer, "pipeline").unwrap_or_default();
+    let version = s(to.producer, "version").unwrap_or_default();
     let mut raised = 0;
     let empty = json!({});
-    for &fact in &facts {
+    for &fact in facts {
         let (sensitive, adult_onset, carrier) = sensitivity_flags(fact);
         let level = fact.get("sensitivity").and_then(|x| s(x, "level")).unwrap_or("normal");
         if sensitive && level == "normal" {
@@ -564,8 +654,8 @@ pub async fn import(
         let src_id = finding_src_id(&mut *conn, fid).await?;
         let src = ensure_src(
             &mut *conn,
-            &SrcRef::New(new_src(
-                format!("{filename}#{fid}"),
+            &SrcRef::New(to.src(
+                format!("{}#{fid}", to.filename),
                 format!(
                     "{pipeline} {version} · {}",
                     gene.filter(|g| !g.is_empty()).unwrap_or(category)
@@ -583,8 +673,8 @@ pub async fn import(
              cast(cast($13 as float8) as numeric)), $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, \
              coalesce(cast($24 as timestamptz), now()))",
         )
-        .bind(dataset_id)
-        .bind(profile_id)
+        .bind(to.dataset_id)
+        .bind(to.profile_id)
         .bind(fid)
         .bind(category)
         .bind(gene)
@@ -606,15 +696,11 @@ pub async fn import(
         .bind(&src)
         .bind(previous.get(fid))
         .bind(Json(fact))
-        .bind(imported_at)
+        .bind(to.imported_at)
         .execute(&mut *conn)
         .await?;
     }
-    summary.accepted = facts.len() as i64;
-    if raised > 0 {
-        summary.reasons.insert("sensitivity_raised_by_gene_list".into(), raised);
-    }
-    Ok(summary)
+    Ok(raised)
 }
 
 #[cfg(test)]

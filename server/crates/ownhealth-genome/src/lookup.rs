@@ -312,7 +312,9 @@ fn call_at(
         (open, picked_withheld)
     };
     let (Some(vcf), Some(tbi)) = (ds.vcf.as_deref(), ds.tbi.as_deref()) else {
-        if let Some(v) = cited {
+        // A cited structural fact is gated on its whole span, as a record is (the caller already drops
+        // such facts; this keeps the fallback safe on its own).
+        if let Some(v) = cited.filter(|v| fact_open(gate, v)) {
             let g = v.get("genotype").cloned().unwrap_or_else(|| json!({}));
             let mut out = Map::new();
             for k in ["gt", "zygosity", "dp", "gq"] {
@@ -352,12 +354,18 @@ fn call_at(
     let (Some(gvcf), Some(gvcf_tbi)) = (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) else {
         return Ok(status("no_call", "absent", "variant_only_vcf_absence_unknown"));
     };
-    let (records, _) = open_to_gate(
+    let (records, withheld_here) = open_to_gate(
         fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, pos, pos)?,
         withheld_in_calls,
     );
     if let Some(rec) = pick(&records, pos, alt) {
         return Ok(from_record(rec, "gvcf"));
+    }
+    // The record the site asks for was withheld (in the calls VCF or here): no reference block speaks for
+    // the site either, or it would read ref where the person carries the variant. It reads as a gVCF
+    // without a block here, which is unknown.
+    if withheld_here {
+        return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
     }
     let Some(block) = records.iter().find(|r| is_block(r) && r.pos <= pos && pos <= r.end) else {
         return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
@@ -492,6 +500,15 @@ async fn resolve(
     )))
 }
 
+/// Whether a fact's variant stays clear of every span the gate withholds, over its whole extent: from
+/// `pos` to its `end` (a structural variant), else `pos` alone.
+fn fact_open(gate: &Gate, v: &Value) -> bool {
+    let chrom = norm_chrom(v.get("chrom").and_then(Value::as_str).unwrap_or_default());
+    let pos = int_of(v.get("pos"));
+    let end = v.get("end").map_or(pos, |e| int_of(Some(e)).max(pos));
+    gated_spans(gate, &chrom, pos, end).is_empty()
+}
+
 fn span_reason(gate: &Gate) -> Option<&'static str> {
     if gate.minor {
         return Some("minor");
@@ -562,11 +579,17 @@ pub async fn lookup(
         )));
     }
     let current: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    // findings the gate withholds never shape an answer: not the site resolution, not cited_by_findings
+    // findings the gate withholds never shape an answer: not the site resolution, not the calls, not
+    // cited_by_findings, not the ClinVar annotation. That covers a finding withheld by its flags and one
+    // with a variant that reaches into a withheld gene (a structural variant), wherever it starts.
     let rows: Vec<FindingRow> = visible_rows(&mut *conn, profile_id, None)
         .await?
         .into_iter()
-        .filter(|r| current.contains(&r.dataset_id) && withheld_reason(r, gate).is_none())
+        .filter(|r| {
+            current.contains(&r.dataset_id)
+                && withheld_reason(r, gate).is_none()
+                && variants(r).iter().all(|v| fact_open(gate, v))
+        })
         .collect();
     if let Some(region) = region {
         let (store, gate, region, cursor) = (
