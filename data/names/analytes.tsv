@@ -28,6 +28,8 @@ esr	Blutsenkungsgeschwindigkeit	Vitesse de sédimentation	Velocitat de sedimenta
 pt	Prothrombinzeit	Temps de prothrombine	Temps de protrombina	Tempo di protrombina	Tempo de protrombina
 inr	INR	INR	INR	INR	INR
 aptt	aPTT	TCA	TTPa	aPTT	aPTT
+aptt_ratio	aPTT-Ratio	Ratio TCA	Ràtio TTPa	Rapporto aPTT	Razão aPTT
+pt_activity	Quick-Wert	Taux de prothrombine	Activitat de protrombina	Attività protrombinica	Atividade de protrombina
 fibrinogen	Fibrinogen	Fibrinogène	Fibrinogen	Fibrinogeno	Fibrinogénio
 d_dimer	D-Dimere	D-dimères	Dímer D	D-dimero	Dímeros D
 glucose	Glukose	Glucose	Glucosa	Glucosio	Glicose
@@ -61,8 +63,10 @@ crp	C-reaktives Protein	Protéine C réactive	Proteïna C reactiva	Proteina C re
 crp_hs	Hochsensitives CRP	CRP ultrasensible	PCR ultrasensible	PCR ad alta sensibilità	PCR de alta sensibilidade
 ck	Kreatinkinase (CK)	Créatine kinase (CK)	Creatina cinasa (CK)	Creatinchinasi (CK)	Creatinacinase (CK)
 amylase	Amylase	Amylase	Amilasa	Amilasi	Amilase
+amylase_pancreatic	Pankreas-Amylase	Amylase pancréatique	Amilasa pancreàtica	Amilasi pancreatica	Amilase pancreática
 lipase	Lipase	Lipase	Lipasa	Lipasi	Lipase
 ferritin	Ferritin	Ferritine	Ferritina	Ferritina	Ferritina
+haptoglobin	Haptoglobin	Haptoglobine	Haptoglobina	Aptoglobina	Haptoglobina
 iron	Eisen	Fer	Ferro	Ferro	Ferro
 tibc	Totale Eisenbindungskapazität	Capacité totale de fixation du fer	Capacitat total de fixació del ferro	Capacità ferrolegante totale	Capacidade total de fixação do ferro
 transferrin_saturation	Transferrinsättigung	Coefficient de saturation de la transferrine	Índex de saturació de transferrina	Saturazione della transferrina	Saturação da transferrina
@@ -125,8 +129,10 @@ lh	LH	LH	LH	LH	LH
 prolactin	Prolaktin	Prolactine	Prolactina	Prolattina	Prolactina
 cortisol	Cortisol	Cortisol	Cortisol	Cortisolo	Cortisol
 dhea_s	DHEA-Sulfat	Sulfate de DHEA	DHEA sulfat	DHEA solfato	Sulfato de DHEA
+dhea	DHEA	DHEA	DHEA	DHEA	DHEA
 shbg	SHBG	SHBG	SHBG	SHBG	SHBG
 insulin	Insulin	Insuline	Insulina	Insulina	Insulina
+homa_ir	HOMA-IR-Index	Indice HOMA-IR	Índex HOMA-IR	Indice HOMA-IR	Índice HOMA-IR
 igf1	IGF-1	IGF-1	IGF-1	IGF-1	IGF-1
 pth	Parathormon (PTH)	Parathormone (PTH)	Parathormona (PTH)	Paratormone (PTH)	Paratormona (PTH)
 hydroxyprogesterone_17	17-OH-Progesteron	17-OH progestérone	17-OH progesterona	17-OH progesterone	17-OH progesterona
@@ -151,6 +157,8 @@ ca19_9	CA 19-9	CA 19-9	CA 19-9	CA 19-9	CA 19-9
 ca15_3	CA 15-3	CA 15-3	CA 15-3	CA 15-3	CA 15-3
 afp	Alpha-Fetoprotein	Alpha-fœtoprotéine	Alfafetoproteïna	Alfa-fetoproteina	Alfafetoproteína
 hbsag	Hepatitis-B-Oberflächenantigen (HBsAg)	Antigène HBs (AgHBs)	Antigen de superfície de l'hepatitis B (HBsAg)	Antigene di superficie dell'epatite B (HBsAg)	Antigénio de superfície da hepatite B (AgHBs)
+anti_hbs	Hepatitis-B-Oberflächen-Antikörper (Anti-HBs)	Anticorps anti-HBs	Anticossos anti-HBs	Anticorpi anti-HBs	Anticorpos anti-HBs
+anti_hbc	Hepatitis-B-Core-Antikörper (Anti-HBc)	Anticorps anti-HBc	Anticossos anti-HBc	Anticorpi anti-HBc	Anticorpos anti-HBc
 hcv_ab	Hepatitis-C-Antikörper	Anticorps anti-VHC	Anticossos contra l'hepatitis C	Anticorpi anti-HCV	Anticorpos contra a hepatite C
 ph_arterial	Arterieller pH	pH artériel	pH arterial	pH arterioso	pH arterial
 pco2_arterial	Arterieller pCO2	pCO2 artérielle	pCO2 arterial	pCO2 arteriosa	pCO2 arterial
