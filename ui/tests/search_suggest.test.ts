@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { boundRows, docSuggestions, markerSuggestions, matches, medSuggestions, moveActive, suggestKey, viewSuggestions } from '../src/lib/logic/suggest.ts';
+import { boundRows, docSuggestions, keptWhileAsking, markerSuggestions, matches, medSuggestions, moveActive, suggestKey, viewSuggestions } from '../src/lib/logic/suggest.ts';
 
 test('matching ignores case and accents, and an empty term matches nothing', () => {
 	assert.ok(matches('Hemoglobína glicada', 'hemoglobina'));
@@ -87,9 +87,23 @@ test('the box forgets the last profile, rereads medicines per session, keeps the
 	const src = readFileSync(new URL('../src/lib/components/SearchBox.svelte', import.meta.url), 'utf8');
 	assert.match(src, /\.\.\.boundRows\(found, key\)/);
 	assert.match(src, /\$effect\(\(\) => \{\n\t\tvoid slug;\n\t\tuntrack\(\(\) => \{\n\t\t\tmeds = null;\n\t\t\tactiveId = null;/);
-	assert.match(src, /function onfocus\(\) \{\n\t\t\/\/ a new search session reads the medicines again\n\t\tmeds = null;/);
+	// every focus with a term asks again, so a medicine saved since the last answer shows
+	assert.match(src, /function onfocus\(\) \{\n(?:\t\t\/\/[^\n]*\n)+\t\tmeds = null;\n\t\topen = term\.trim\(\)\.length > 0;\n\t\tif \(open\) fetchRows\(\);/);
+	assert.doesNotMatch(src, /found\?\.key !== key\) fetchRows/);
 	assert.match(src, /const active = \$derived\(activeId === null \? -1 : rows\.findIndex\(\(r\) => r\.id === activeId\)\);/);
 	assert.match(src, /scrollIntoView\(\{ block: 'nearest' \}\)/);
-	// a new term drops the last answers before the pause, so they are never chosen meanwhile
-	assert.match(src, /const s = slug;\n\t\tfound = null;/);
+	// a new term or profile drops the last answers before the pause, so they are never chosen meanwhile;
+	// a refresh of the same term keeps them until the new answer replaces them
+	assert.match(src, /const s = slug;\n\t\tfound = keptWhileAsking\(found, s \? suggestKey\(s, v\) : null\);/);
+});
+
+test('a refresh of the same profile and term keeps the rows shown; anything else drops them', () => {
+	const last = { key: suggestKey('alex', 'vitam'), rows: [{ id: 'med:vitamin k2', kind: 'med' as const, label: 'Vitamin K2', href: '/drug-check' }] };
+	// refocus with the same term: kept until the new answer (with the medicine saved meanwhile) arrives
+	assert.equal(keptWhileAsking(last, suggestKey('alex', ' vitam ')), last);
+	// another term, another profile, or no profile: dropped at once
+	assert.equal(keptWhileAsking(last, suggestKey('alex', 'vitami')), null);
+	assert.equal(keptWhileAsking(last, suggestKey('sam', 'vitam')), null);
+	assert.equal(keptWhileAsking(last, null), null);
+	assert.equal(keptWhileAsking(null, suggestKey('alex', 'vitam')), null);
 });

@@ -31,6 +31,9 @@ test('the select-all words are a label of the box, and the box says when it cove
 	assert.match(s, /<label class="sa-l" for="i2-select-all"/);
 	assert.doesNotMatch(s, /<span class="sa-l"/);
 	assert.match(s, /return d \? Math\.max\(0, d\.open_review - items\.filter\(\(i\) => i\.document_id === docId\)\.length\) : 0;/);
+	// a document not among the listed summaries counts from its own detail, read again after each decision
+	assert.match(s, /\.find\(\(x\) => x\.id === docId\) \?\? \(doc\.data && doc\.data\.id === docId \? doc\.data : null\);/);
+	assert.match(s, /if \(id && \(shcDoc \|\| doc\.data\?\.id !== id \|\| !listed\(id\)\)\) reloadDoc\(\);/);
 	assert.match(s, /\{#if tickable\.length && notLoaded\}<div class="note" role="note"[^>]*>\{tp\('i2_sa_more', notLoaded,/);
 });
 

@@ -320,8 +320,11 @@
 	}
 	// The queue brings the first page of open items, so a long document can have open items not loaded
 	// yet: the box then says it covers the rows shown, not the whole document.
+	// An older document opened from a link may not be in the summaries the queue lists (the newest ones):
+	// its own detail carries the same count, and is read again after each decision (act).
+	const listed = (id: string | null) => !!id && (queue.data?.docs ?? []).some((x) => x.id === id);
 	const notLoaded = $derived.by(() => {
-		const d = (queue.data?.docs ?? []).find((x) => x.id === docId);
+		const d = (queue.data?.docs ?? []).find((x) => x.id === docId) ?? (doc.data && doc.data.id === docId ? doc.data : null);
 		return d ? Math.max(0, d.open_review - items.filter((i) => i.document_id === docId).length) : 0;
 	});
 	// A reason every row of the document carries (the patient on the report is not this profile's) is said
@@ -365,9 +368,10 @@
 			});
 			// A card document's note counts its rows that wait for this reader (open_review). While the
 			// document's first load is still out it may be a card too, and that answer may predate this
-			// decision: the reload supersedes it (Loader ignores answers older than its newest call).
+			// decision: the reload supersedes it (Loader ignores answers older than its newest call). A
+			// document missing from the listed summaries counts its not-loaded rows from its detail too.
 			const id = docId;
-			if (id && (shcDoc || doc.data?.id !== id)) reloadDoc();
+			if (id && (shcDoc || doc.data?.id !== id || !listed(id))) reloadDoc();
 		}
 	}
 	// Focus after a decision (Accept, Dismiss, Reject…). The pressed button is disabled while the request
