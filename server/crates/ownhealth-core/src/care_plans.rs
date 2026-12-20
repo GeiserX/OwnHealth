@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::{AssertSqlSafe, PgConnection, Row};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -345,7 +345,26 @@ pub async fn visible_course_ids(
 
 // ------------------------------------------------------------- appointments --
 
+/// Save a version under the profile's record-writer lock of `appointment`, as [`crate::records::add_record`]
+/// does.
 pub async fn add_appointment(
+    conn: &mut PgConnection,
+    input: &AppointmentIn,
+    src: &SrcRef,
+    opts: CarePlanOptions,
+) -> Result<Committed> {
+    if conn.is_in_transaction() {
+        crate::lock_set::lock_record_writers(&mut *conn, input.profile_id, &["appointment"]).await?;
+        return insert_appointment(conn, input, src, opts).await;
+    }
+    let mut tx = conn.begin().await?;
+    crate::lock_set::lock_record_writers(&mut tx, input.profile_id, &["appointment"]).await?;
+    let committed = insert_appointment(&mut tx, input, src, opts).await?;
+    tx.commit().await?;
+    Ok(committed)
+}
+
+async fn insert_appointment(
     conn: &mut PgConnection,
     input: &AppointmentIn,
     src: &SrcRef,
@@ -481,7 +500,26 @@ pub async fn appointment_history(conn: &mut PgConnection, appointment_id: Uuid) 
 
 // -------------------------------------------------------- supplement plans --
 
+/// Save a version under the profile's record-writer lock of `supplement_plan`, as [`crate::records::add_record`]
+/// does.
 pub async fn add_supplement_plan(
+    conn: &mut PgConnection,
+    input: &SupplementPlanIn,
+    src: &SrcRef,
+    opts: CarePlanOptions,
+) -> Result<Committed> {
+    if conn.is_in_transaction() {
+        crate::lock_set::lock_record_writers(&mut *conn, input.profile_id, &["supplement_plan"]).await?;
+        return insert_supplement_plan(conn, input, src, opts).await;
+    }
+    let mut tx = conn.begin().await?;
+    crate::lock_set::lock_record_writers(&mut tx, input.profile_id, &["supplement_plan"]).await?;
+    let committed = insert_supplement_plan(&mut tx, input, src, opts).await?;
+    tx.commit().await?;
+    Ok(committed)
+}
+
+async fn insert_supplement_plan(
     conn: &mut PgConnection,
     input: &SupplementPlanIn,
     src: &SrcRef,

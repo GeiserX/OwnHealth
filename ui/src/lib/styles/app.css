@@ -45,6 +45,8 @@ button{font:inherit;color:inherit;cursor:pointer}
 .prof .rl{font-size:11px;color:var(--dim)}
 .prof .bdg{margin-left:auto;font-size:10.5px;padding:1px 6px;border-radius:9px;background:var(--watch-bg);color:var(--watch)}
 nav.menu{display:flex;flex-direction:column;gap:1px}
+nav.menu .ng{display:flex;flex-direction:column;gap:1px}
+nav.menu .ng+.ng{margin-top:6px}
 nav.menu a{display:flex;align-items:center;gap:10px;color:var(--muted);padding:7px 9px;border-radius:8px;font-size:13px}
 nav.menu a:hover{background:var(--hover);color:var(--text)}
 nav.menu a.on{background:var(--accent-bg);color:var(--text)}
@@ -329,6 +331,9 @@ pre.code{background:#091017;border:1px solid var(--line);border-radius:8px;paddi
 .side .prof .av{width:30px;height:30px}
 .brand{padding:0 4px}
 nav.menu{flex-direction:row}
+/* One row on a phone: the sections flow into it, split by a thin rule instead of their headings. */
+nav.menu .ng{display:contents}
+nav.menu .ng+.ng::before{content:'';flex:none;width:1px;align-self:stretch;margin:6px 4px;background:var(--line)}
 nav.menu a{white-space:nowrap}
 .main{height:auto;min-width:0}
 .top{height:auto;flex-wrap:wrap;gap:8px;padding:8px 10px}

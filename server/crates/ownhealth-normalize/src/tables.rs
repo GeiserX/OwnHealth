@@ -75,6 +75,8 @@ pub struct Group {
     pub conventional: String,
     pub plaus_low: Option<Decimal>,
     pub plaus_high: Option<Decimal>,
+    /// An exact 0 passes `plaus_low`: a count an analyser can report as none at all.
+    pub zero_ok: bool,
     pub name_en: String,
     pub name_es: String,
     pub local: bool,
@@ -310,6 +312,7 @@ fn load() -> Tables {
             conventional: cell(&r, "conventional").into(),
             plaus_low: opt_decimal(cell(&r, "plaus_low")),
             plaus_high: opt_decimal(cell(&r, "plaus_high")),
+            zero_ok: cell(&r, "zero_ok") == "yes",
             name_en: cell(&r, "name_en").into(),
             name_es: cell(&r, "name_es").into(),
             local: cell(&r, "loinc") == "local",

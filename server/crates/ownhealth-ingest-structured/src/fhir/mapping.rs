@@ -1185,6 +1185,9 @@ pub fn encounter(r: &Value, profile_id: Uuid) -> Mapped {
             period_start: Some(start),
             period_end: end,
             reason_text: first_text("reasonCode").or_else(|| first_text("type")),
+            prep: None,
+            visit_status: None,
+            outcome: None,
         }),
         checks,
     )

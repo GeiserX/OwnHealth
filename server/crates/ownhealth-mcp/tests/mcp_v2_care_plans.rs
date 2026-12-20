@@ -2221,3 +2221,151 @@ async fn supplement_plan_correction_retraction_and_history_use_distinct_versions
     }
     Ok(())
 }
+
+/// Copies a committed row of `table` as a new current row stamped a second ahead of the database's
+/// clock: what a write stamped just before the clock stepped back leaves once it commits.
+async fn copy_stamped_ahead(
+    conn: &mut sqlx::PgConnection,
+    table: &str,
+    id: Uuid,
+    patch: Value,
+) -> anyhow::Result<Uuid> {
+    let copy = Uuid::new_v4();
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "insert into {table} select * from jsonb_populate_record(null::{table}, \
+           (select to_jsonb(t) || $2::jsonb \
+                   || jsonb_build_object('id', $3::uuid, 'recorded_at', now() + interval '1 second') \
+              from {table} t where t.id = $1))"
+    )))
+    .bind(id)
+    .bind(patch)
+    .bind(copy)
+    .execute(&mut *conn)
+    .await?;
+    assert_eq!(inserted.rows_affected(), 1);
+    let ahead: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select recorded_at > now() from {table} where id = $1"
+    )))
+    .bind(copy)
+    .fetch_one(&mut *conn)
+    .await?;
+    assert!(ahead, "{table}: the copy must be stamped ahead of the clock");
+    Ok(copy)
+}
+
+#[tokio::test]
+async fn rows_stamped_ahead_of_the_database_clock_stay_in_the_current_view() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    for (kind, _, _, _) in CARE_LINKS {
+        let seed = seed_care_row(&mut conn, pid, kind, care_fields(kind), &SrcRef::New(manual(pid))).await?;
+        let ahead = copy_stamped_ahead(&mut conn, kind, seed.id, json!({})).await?;
+        let read = mcp
+            .call("list_records", json!({"profile": "alex", "kind": kind, "id": ahead}))
+            .await?;
+        assert_eq!(read.ok()["data"]["records"][0]["id"], json!(ahead), "{kind}");
+    }
+    // a clinical kind reads through the same pinned cutoff
+    let condition = add_record(
+        &mut conn,
+        &RecordIn::from_json("condition", json!({"profile_id": pid, "text": "Synthetic condition"}))?,
+        &SrcRef::New(manual(pid)),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let ahead = copy_stamped_ahead(&mut conn, "condition", condition.id, json!({})).await?;
+    let read = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "condition", "id": ahead}),
+        )
+        .await?;
+    assert_eq!(read.ok()["data"]["records"][0]["id"], json!(ahead));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pages_keep_rows_stamped_ahead_of_the_database_clock() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    let seed = seed_care_row(
+        &mut conn,
+        pid,
+        "appointment",
+        care_fields("appointment"),
+        &SrcRef::New(manual(pid)),
+    )
+    .await?;
+    let mut expected = Vec::new();
+    for starts_at in ["2027-03-10T09:00:00Z", "2027-04-10T09:00:00Z"] {
+        let copy = copy_stamped_ahead(&mut conn, "appointment", seed.id, json!({"starts_at": starts_at})).await?;
+        expected.push(json!(copy));
+    }
+    let page_args = json!({"profile": "alex", "kind": "appointment", "from": "2027-03-01", "limit": 1});
+    let page = mcp.call("list_records", page_args.clone()).await?.ok();
+    let mut seen: Vec<Value> = page["data"]["records"].as_array().context("records")?.clone();
+    let mut cursor = page["next_cursor"].clone();
+    assert!(cursor.is_string(), "two rows at limit 1 take two pages");
+    while cursor.is_string() {
+        let mut args = page_args.clone();
+        args["cursor"] = cursor;
+        let page = mcp.call("list_records", args).await?.ok();
+        seen.extend(page["data"]["records"].as_array().context("records")?.iter().cloned());
+        cursor = page["next_cursor"].clone();
+    }
+    let mut seen: Vec<Value> = seen.iter().map(|row| row["id"].clone()).collect();
+    seen.sort_by_key(Value::to_string);
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(seen, expected);
+    Ok(())
+}
+
+/// Every table with a record stamp, and each stamp, the trigger that feeds the current view's
+/// floor does not cover for inserts and for updates (migration 1840).
+async fn stamps_missing_from_the_floor(conn: &mut sqlx::PgConnection) -> anyhow::Result<(i64, Vec<String>)> {
+    Ok(sqlx::query_as::<_, (i64, Vec<String>)>(
+        "with stamp as ( \
+           select c.table_name::text as tab, c.column_name::text as col, e.event \
+             from information_schema.columns c \
+             join information_schema.tables t \
+               on t.table_schema = c.table_schema and t.table_name = c.table_name \
+            cross join (values ('INSERT'), ('UPDATE')) e(event) \
+            where c.table_schema = current_schema() and t.table_type = 'BASE TABLE' \
+              and c.column_name in ('recorded_at', 'superseded_at', 'linked_at')) \
+         select count(*), coalesce(array_agg(s.tab || '.' || s.col || ' ' || s.event order by s.tab, s.col, s.event) \
+                  filter (where not exists ( \
+                    select 1 from information_schema.triggers g \
+                     where g.event_object_schema = current_schema() and g.event_object_table = s.tab \
+                       and g.event_manipulation = s.event and g.action_orientation = 'STATEMENT' \
+                       and g.action_timing = 'AFTER' \
+                       and g.action_statement like '%oh_note_stamp_floor(%' || quote_literal(s.col) || '%')), \
+                  '{}') \
+           from stamp s",
+    )
+    .fetch_one(conn)
+    .await?)
+}
+
+#[tokio::test]
+async fn every_record_stamp_feeds_the_current_view_floor() -> R {
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    let (checked, missing) = stamps_missing_from_the_floor(&mut conn).await?;
+    assert!(checked > 20, "the scan found only {checked} stamps");
+    assert!(missing.is_empty(), "{missing:?}");
+
+    // the scan reports a stamp whose trigger is gone
+    sqlx::query("drop trigger appointment_stamp_floor_update on appointment")
+        .execute(&mut *conn)
+        .await?;
+    let (_, missing) = stamps_missing_from_the_floor(&mut conn).await?;
+    assert_eq!(
+        missing,
+        ["appointment.recorded_at UPDATE", "appointment.superseded_at UPDATE"]
+    );
+    Ok(())
+}

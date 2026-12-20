@@ -2387,6 +2387,67 @@ async fn batch_approval_rechecks_an_exact_record_saved_while_it_waited() -> R {
 }
 
 #[tokio::test]
+async fn batch_approval_waits_for_a_record_writer_and_sees_the_record_it_saved() -> R {
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+    use std::time::Duration;
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let condition = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": app.family.profile("alex"), "text": "Dermatitis", "onset": "2026-09-14"}),
+    )?;
+    let manual = || SrcRef::New(SrcIn::manual(Some(app.family.user("alex"))));
+    add_record(
+        &mut *app.rt.pool.acquire().await?,
+        &condition,
+        &manual(),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let (file, _) = original(&app).await?;
+    let row = json!({
+        "kind":"condition", "source":{"sha256": file["sha256"], "page":1},
+        "fields":{"text":"Dermatitis", "onset":"2026-09-14"}
+    });
+    let path = sidecar_path(&app, &[lab_row(&file["sha256"], "92"), row]).await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][1]["outcome"], "exact", "{preview}");
+    // A second identical condition is saved and not yet committed: its writer holds the profile's
+    // condition writer lock, so the batch's recheck waits for it and then sees two matches.
+    let mut writer = app.rt.pool.begin().await?;
+    add_record(&mut writer, &condition, &manual(), RecordOptions::new("person")).await?;
+    let (result, committed) = tokio::join!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]}))),
+        async {
+            let wait = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "select exists (select 1 from pg_locks waiting join pg_locks held using (database, classid, objid, objsubid)
+                         where waiting.locktype = 'advisory' and held.locktype = 'advisory'
+                         and held.pid = pg_backend_pid() and not waiting.granted)",
+                    ).fetch_one(&mut *writer).await?;
+                    if waiting {
+                        break Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            writer.commit().await?;
+            anyhow::ensure!(
+                matches!(wait, Ok(Ok(()))),
+                "Batch approval did not wait for the record writer"
+            );
+            anyhow::Ok(())
+        }
+    );
+    committed?;
+    assert_eq!(result?.0, StatusCode::CONFLICT);
+    assert_eq!(app.count("select count(*) from corroborated_fact").await?, 0);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn archive_mode_refuses_to_read_a_removed_fhir_file_again() -> R {
     use ownhealth_core::jobs::{JobContext, run_one};
     ownhealth_ingest_structured::register();

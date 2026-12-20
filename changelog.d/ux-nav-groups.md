@@ -1,0 +1,1 @@
+- **The menu is in sections.** The views sit under Add data, Records, Care and Sharing, with the dashboard alone at the top, so Import & review is the second item instead of the fifteenth. Screen readers announce each section as a labelled group; on a phone a thin rule splits the sections in the scrolling row.

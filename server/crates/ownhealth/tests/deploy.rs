@@ -1219,20 +1219,54 @@ const FOLDERS: [&str; 16] = [
     "chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring",
 ];
 
-/// The docs give the same command the live test runs.
+/// The setup script and the quickstart's steps by hand give the same command the live test runs, and
+/// the README sends people to the script.
 #[test]
 fn the_quickstart_gives_the_app_its_folders_with_the_tested_command() -> R {
     let (script, args) = FOLDERS.split_last().expect("FOLDERS is not empty");
     let command = format!("docker compose {} '{script}'", args.join(" "));
-    for doc in ["docs/quickstart.md", "README.md"] {
+    for doc in ["docs/quickstart.md", "scripts/setup.sh"] {
         let text = std::fs::read_to_string(root().join(doc))?;
-        assert!(text.contains(&command), "{doc} lacks `{command}`");
+        assert!(
+            join_continued_lines(&text).contains(&command),
+            "{doc} lacks `{command}`"
+        );
+    }
+    for doc in ["docs/quickstart.md", "scripts/setup.sh", "README.md"] {
+        let text = std::fs::read_to_string(root().join(doc))?;
         assert!(
             !text.contains("sudo chown 10001"),
             "{doc} still sends people to sudo chown"
         );
     }
+    let readme = std::fs::read_to_string(root().join("README.md"))?;
+    assert!(
+        readme.contains("bash scripts/setup.sh"),
+        "README.md does not send people to scripts/setup.sh"
+    );
     Ok(())
+}
+
+/// A shell text with each backslash-newline continuation joined to the next line, less that line's
+/// indent. Every other newline stays, so a command broken inside its quoted script does not match.
+fn join_continued_lines(text: &str) -> String {
+    let mut out = String::new();
+    let mut continued = false;
+    for line in text.lines() {
+        let line = if continued { line.trim_start() } else { line };
+        match line.strip_suffix('\\') {
+            Some(head) => {
+                out.push_str(head);
+                continued = true;
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+                continued = false;
+            }
+        }
+    }
+    out
 }
 
 fn bring_up(case: &str, compose: &Path, env_file: &Path, extra: &str) -> R {

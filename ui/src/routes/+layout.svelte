@@ -8,7 +8,7 @@
 	import { ApiError, getMe } from '#lib/api/core';
 	import { i18n, markPage, t } from '#lib/i18n/index.svelte';
 	import LangPicker from '#lib/components/LangPicker.svelte';
-	import { NAV, navFor } from '#lib/nav';
+	import { NAV, navFor, navGroups } from '#lib/nav';
 	import { sharesAny } from './links/logic';
 	import { isTypingTarget } from '#lib/logic/keys';
 	import SearchBox from '#lib/components/SearchBox.svelte';
@@ -18,6 +18,7 @@
 	import NotificationOutbox from '#lib/components/NotificationOutbox.svelte';
 	import { NOTICES_SHOWN } from '#lib/logic/breakglass';
 	import { saved } from '#lib/storage';
+	import { todayIso } from '#lib/logic/people';
 	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
 	let { children }: { children: Snippet } = $props();
@@ -26,7 +27,8 @@
 	let mainEl: HTMLElement | undefined = $state();
 	let sideFade = $state(false);
 	let loadError = $state<unknown>(null);
-	const today = new Date().toISOString().slice(0, 10);
+	// The person's own calendar day: the UTC day showed yesterday or tomorrow near midnight.
+	const today = todayIso();
 
 	async function load() {
 		app.loading = true;
@@ -161,13 +163,17 @@
 				</button>
 			{/each}
 		</div>
-		<div class="plabel">{t('views')}</div>
-		<nav class="menu">
-			{#each navFor(sharesAny(me?.profiles)) as n (n.path)}
-				<a href={n.path} class:on={active(n.path)} aria-current={active(n.path) ? 'page' : undefined}>
-					<svg viewBox="0 0 24 24" aria-hidden="true">{@html n.icon}</svg>{t(n.key)}
-					{#if n.countFromReview && me?.review_open}<span class="cnt num" title={t('toreview_hh')}>{me.review_open}</span>{/if}
-				</a>
+		<nav class="menu" aria-label={t('views')}>
+			{#each navGroups(navFor(sharesAny(me?.profiles))) as g (g.id)}
+				<div class="ng" role={g.key ? 'group' : undefined} aria-labelledby={g.key ? `ng-${g.id}` : undefined}>
+					{#if g.key}<div class="plabel" id="ng-{g.id}">{t(g.key)}</div>{/if}
+					{#each g.items as n (n.path)}
+						<a href={n.path} class:on={active(n.path)} aria-current={active(n.path) ? 'page' : undefined}>
+							<svg viewBox="0 0 24 24" aria-hidden="true">{@html n.icon}</svg>{t(n.key)}
+							{#if n.countFromReview && me?.review_open}<span class="cnt num" title={t('toreview_hh')}>{me.review_open}</span>{/if}
+						</a>
+					{/each}
+				</div>
 			{/each}
 		</nav>
 		<div class="foot">
@@ -183,9 +189,10 @@
 			</div>
 			<div class="sp"></div>
 			<a class="iconbtn" href="/import-review" title={t('toreview_hh')}>
-				<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#e0a84a" stroke-width="2" aria-hidden="true"><path d="M4 4h16v12H4zM4 16l4 4h8l4-4" /></svg>
+				<!-- amber only while something waits; an empty queue stays calm -->
+				<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke={me?.review_open ? '#e0a84a' : 'currentColor'} stroke-width="2" aria-hidden="true"><path d="M4 4h16v12H4zM4 16l4 4h8l4-4" /></svg>
 				<span>{t('toreview')}</span>
-				{#if me}<b class="num" style="color:var(--watch)">{me.review_open}</b>{:else}<b class="dim">—</b>{/if}
+				{#if me}<b class="num" style:color={me.review_open ? 'var(--watch)' : undefined}>{me.review_open}</b>{:else}<b class="dim">—</b>{/if}
 			</a>
 			<NotificationOutbox />
 			<LangPicker />

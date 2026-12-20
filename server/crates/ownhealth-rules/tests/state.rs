@@ -506,3 +506,55 @@ async fn as_of_in_the_past_ignores_later_values() -> R {
     assert_eq!(srcs, [&json!("src_m01")]);
     Ok(())
 }
+
+/// Issue 402: a value with no reference range and no lab flag is never "In range", even when
+/// earlier readings of the series had a range. It stays unassessed, and a range or a flag on the
+/// same value still judges it.
+#[tokio::test]
+async fn a_value_with_no_range_and_no_flag_is_never_in_range() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("sam");
+    for (value, day) in [("480", "2026-08-01"), ("520", "2026-09-01"), ("560", "2026-10-01")] {
+        let o = obs(
+            pid,
+            "ferritin",
+            "2276-4",
+            value,
+            day,
+            "ng/mL",
+            ("30 - 400", "30", "400"),
+            Some("H"),
+        )?;
+        commit(&mut tx, &o).await?;
+    }
+    assert_eq!(status_word(&mut tx, pid, "ferritin", as_of()).await?, "out");
+    // the same value again, typed by hand with no range: no change rule fires, and nothing can call it
+    // in range
+    let bare = obs(
+        pid,
+        "ferritin",
+        "2276-4",
+        "560",
+        "2026-10-20",
+        "ng/mL",
+        ("", "", ""),
+        None,
+    )?;
+    commit(&mut tx, &bare).await?;
+    assert_eq!(status_word(&mut tx, pid, "ferritin", as_of()).await?, "nodata");
+    // a flag the lab printed still judges a value with no range
+    let flagged = obs(
+        pid,
+        "ferritin",
+        "2276-4",
+        "560",
+        "2026-10-25",
+        "ng/mL",
+        ("", "", ""),
+        Some("N"),
+    )?;
+    commit(&mut tx, &flagged).await?;
+    assert_eq!(status_word(&mut tx, pid, "ferritin", as_of()).await?, "ok");
+    Ok(())
+}

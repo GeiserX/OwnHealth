@@ -17,6 +17,7 @@
 	import { t } from '#lib/i18n/index.svelte';
 	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleNoLonger, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
+	import { stopDecision } from '#lib/logic/meds';
 
 	let {
 		profile,
@@ -85,6 +86,11 @@
 	// turns the form to the next kind still holding a draft, so closing never drops one unseen
 	const drafts: Partial<Record<EntryKind, Fields>> = {};
 	let reason = $state(untrack(() => (stopping ? t('me_no_longer') : '')));
+	// A supplement being stopped can also be marked "not buying it again" here, so the person need not find
+	// the decision on the Supplements card further down.
+	const supplementStop = $derived(stopping && correcting?.detail.kind === 'supplement');
+	let noRebuy = $state(false);
+	let noRebuyWhy = $state('');
 	let busy = $state(false);
 	// the end date the "no longer taken" box filled in, so unchecking it takes back only that day
 	let autoStopped: string | null = null;
@@ -238,7 +244,12 @@
 		let id: string | undefined;
 		try {
 			if (correcting) {
-				await correctRecord(profile, correcting.kind, correcting.id, { ...correcting.detail, ...body(), reason: reason.trim() });
+				await correctRecord(profile, correcting.kind, correcting.id, {
+					...correcting.detail,
+					...body(),
+					...(supplementStop ? stopDecision(correcting.detail.kind, noRebuy, noRebuyWhy, today) : {}),
+					reason: reason.trim()
+				});
 			} else if (kind === 'smoking') {
 				// the code is what counts; the words are the answer as the person saw it
 				const answer = SMOKING.find(([c]) => c === f.code)!;
@@ -386,6 +397,10 @@
 			{/if}
 		</div>
 		<label>{t('me_f_note')}<input autocomplete="off" class="p2in" bind:value={f.note} maxlength="4000" /></label>
+	{/if}
+	{#if supplementStop}
+		<label class="mecheck"><input type="checkbox" bind:checked={noRebuy} disabled={busy} />{t('med_stop_no_rebuy')}</label>
+		{#if noRebuy}<label>{t('med_stop_no_rebuy_why')}<input autocomplete="off" class="p2in" bind:value={noRebuyWhy} maxlength="500" /></label>{/if}
 	{/if}
 	{#if correcting}
 		<label>{t('me_reason')}<input autocomplete="off" class="p2in" bind:value={reason} required maxlength="500" /></label>

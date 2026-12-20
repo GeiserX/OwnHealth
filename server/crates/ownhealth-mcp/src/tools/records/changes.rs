@@ -168,6 +168,7 @@ fn clinical_schema(kind: &str) -> Value {
             "med_status" => json!({"enum": ["active", "stopped", "on_hold"]}),
             "decision" => json!({"enum": ["keep", "stop", "do_not_repurchase", null]}),
             "criticality" => json!({"enum": ["low", "high", "unable-to-assess", null]}),
+            "visit_status" => json!({"enum": ["planned", "completed", "cancelled", null]}),
             "dose_number" => json!({"type": ["integer", "null"]}),
             "codes" => json!({
                 "type": ["array", "null"],

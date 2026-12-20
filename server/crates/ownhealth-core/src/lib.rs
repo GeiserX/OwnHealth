@@ -28,6 +28,7 @@ pub mod family;
 pub mod features;
 pub mod fhir;
 pub mod gedcom;
+pub mod genome_raw;
 pub mod health_log;
 pub mod ids;
 pub mod ingest;
