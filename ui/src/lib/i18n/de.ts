@@ -2,6 +2,14 @@
 import type { Table } from './langs.ts';
 
 export const de: Table = {
+	i2_recheck_unavailable: "Der gespeicherte FHIR-Inhalt reicht für eine erneute Prüfung nicht aus.",
+	i2_recheck_button: "Neue Prüfung",
+	i2_recheck_results: "Aktuelle Prüfungen",
+	i2_recheck_manual: "Der Eintrag bleibt offen. Die Freigabe erfolgt manuell.",
+	i2_recheck_clear: "Keine fehlgeschlagenen Prüfungen.",
+	i2_recheck_exact: "Genaue Uhrzeit",
+	i2_recheck_date: "Nur Datum",
+	i2_recheck_unspecified: "Uhrzeit nicht angegeben",
 	// ---- Health log: pregnancy_episode ----
 	hl_sensitive_only: "Dein Zugriff umfasst keine sensiblen Einträge, und jeder Eintrag hier ist einer.",
 	hl_pregnancy_episode_title: "Schwangerschaften",

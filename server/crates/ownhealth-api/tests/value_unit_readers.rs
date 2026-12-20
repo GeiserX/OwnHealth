@@ -320,7 +320,6 @@ const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("ownhealth-ingest-pdf/src/import.rs", "same_value", "old"),
     ("ownhealth-ingest-pdf/src/import.rs", "same_value", "new"),
     // FHIR import mapping in `ownhealth-ingest-structured`.
-    ("ownhealth-ingest-structured/src/fhir/mod.rs", "normalize", "row"),
     ("ownhealth-ingest-structured/src/fhir/mapping.rs", "obs_row", "val"),
     // Display/chart unit conversion in `ownhealth-api/src/routes/observations.rs`.
     ("ownhealth-api/src/routes/observations.rs", "shown", "r"),
