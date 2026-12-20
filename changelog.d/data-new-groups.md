@@ -1,2 +1,2 @@
 ### Added
-- Lab analytes that had no group of their own now join one, so a household can alias a lab's name for them and their results form a series: haptoglobin, pancreatic amylase, HOMA-IR, hepatitis B surface and core antibodies (anti-HBs, anti-HBc), prothrombin activity (Quick %), aPTT ratio and DHEA (distinct from DHEA-S). Each has its LOINC code where the shipped terminology has one that fits; HOMA-IR and prothrombin activity stay local (#404).
+- Lab analytes that had no group of their own now join one, so a household can alias a lab's name for them and their results form a series: haptoglobin, pancreatic amylase, hepatitis B surface and core antibodies (anti-HBs, anti-HBc), aPTT ratio and DHEA (distinct from DHEA-S), each with its LOINC code (#404).

@@ -1679,16 +1679,14 @@ async fn test_another_labs_name_for_an_analyte_joins_its_series() {
 }
 
 /// Issue 404: analytes labs print that had no group of their own now join one, with the LOINC code
-/// the shipped subset has for them (blank: a local group with no code), and DHEA is not DHEA-S.
+/// the shipped subset has for them, and DHEA is not DHEA-S.
 #[tokio::test]
 async fn test_analytes_without_a_group_now_have_one() {
     for (name, lang, unit, group, loinc) in [
         ("Haptoglobina", "es", Some("mg/dL"), "haptoglobin", "4542-7"),
         ("Haptoglobin", "en", Some("g/L"), "haptoglobin", "4542-7"),
         ("Amilasa pancreática", "es", Some("U/L"), "amylase_pancreatic", "1805-1"),
-        ("Índice HOMA-IR", "es", None, "homa_ir", ""),
         ("Anti-HBs", "es", Some("mUI/mL"), "anti_hbs", "16935-9"),
-        ("Actividad de protrombina", "es", Some("%"), "pt_activity", ""),
         ("Ratio TTPA", "es", None, "aptt_ratio", "63561-5"),
         ("DHEA", "en", Some("ng/mL"), "dhea", "2193-1"),
         ("DHEA-S", "en", Some("ug/dL"), "dhea_s", "2191-5"),
