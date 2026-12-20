@@ -184,6 +184,16 @@ export type Decision = (typeof DECISIONS)[number];
  */
 export const DECISION_RECORDED = 'decision recorded';
 
+/**
+ * What the "no longer taken" form adds to a supplement when the person also ticks "not buying it again":
+ * the same decision the Supplements card records, dated today, with its optional reason. Unticked, or on a
+ * medicine, it adds nothing, so the decision already stored stays as it was.
+ */
+export function stopDecision(kind: unknown, noRebuy: boolean, why: string, today: string): Record<string, unknown> {
+	if (kind !== 'supplement' || !noRebuy) return {};
+	return { decision: 'do_not_repurchase' satisfies Decision, decision_reason: why.trim() || null, decision_on: today };
+}
+
 /** The decision a version carries, or null when none was recorded (or the value is not one we know). */
 export function decisionOf(detail: Record<string, unknown>): Decision | null {
 	const d = detail.decision;

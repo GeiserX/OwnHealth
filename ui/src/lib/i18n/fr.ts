@@ -2346,6 +2346,8 @@ export const fr: Table = {
 	med_sup_dec_keep: "continuer",
 	med_sup_dec_stop: "arrêter",
 	med_sup_dec_do_not_repurchase: "ne pas racheter",
+	med_stop_no_rebuy: "Ne plus l'acheter",
+	med_stop_no_rebuy_why: "Pourquoi ne plus l'acheter (facultatif)",
 	med_sup_no_decision: "Aucune décision enregistrée",
 	med_sup_on: "le {date}",
 	med_sup_seg: "Enregistrer une décision",
