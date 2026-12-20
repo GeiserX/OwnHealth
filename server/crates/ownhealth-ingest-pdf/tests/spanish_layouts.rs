@@ -1285,6 +1285,10 @@ fn glucose_report(sample: &str, values: &[&str], labelled: bool) -> Vec<u8> {
 }
 
 fn glucose_report_with_status(sample: &str, values: &[&str], labelled: bool, status: &str) -> Vec<u8> {
+    glucose_report_collected(sample, values, labelled, status, "18/06/2026 08:15")
+}
+
+fn glucose_report_collected(sample: &str, values: &[&str], labelled: bool, status: &str, collected: &str) -> Vec<u8> {
     let mut w = Writer::new();
     spanish_lab_heading(&mut w);
     if !status.is_empty() {
@@ -1295,11 +1299,8 @@ fn glucose_report_with_status(sample: &str, values: &[&str], labelled: bool, sta
         696.0,
         &[(56.0, "Paciente: Alex Rivera   Fecha de nacimiento: 14/05/1979")],
     );
-    line(
-        &mut w,
-        678.0,
-        &[(56.0, "Fecha de toma: 18/06/2026 08:15"), (350.0, sample)],
-    );
+    let collected = format!("Fecha de toma: {collected}");
+    line(&mut w, 678.0, &[(56.0, &collected), (350.0, sample)]);
     if labelled {
         line(
             &mut w,
@@ -1541,22 +1542,21 @@ async fn a_copy_keeps_distinct_result_positions_in_the_same_analyte_group() -> a
     Ok(())
 }
 
-/// A stored copy was read under the date rules of its own import. When today's dates check fails
-/// (here the profile's birth date moved after the printed collection), the copy's row waits for a
-/// person instead of citing the stored result.
+/// A stored result whose report fails the dates check (here a collection date in the future that
+/// a person accepted anyway) is no evidence for a copy whose own dates fail the same way: the
+/// copy's row waits for a person instead of citing the stored result.
 #[tokio::test]
 async fn a_copy_whose_dates_now_fail_waits_instead_of_citing_the_stored_result() -> anyhow::Result<()> {
     let e = env().await?;
     let mut c = e.conn().await?;
-    let pdf = glucose_report("", &["86"], true);
+    let pdf = glucose_report_collected("", &["86"], true, "", "18/06/2099 08:15");
     let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
     ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    let held = items(&mut c, original, Some("candidate_row")).await?;
+    assert_eq!(held.len(), 1, "a future collection date waits for review");
+    accept(&mut c, uuid(&held[0]["id"]), e.fam.user("alex"), None).await?;
     assert_eq!(obs(&mut c, original).await?.len(), 1);
 
-    sqlx::query("update profile set birth_date = '2026-07-01' where id = $1")
-        .bind(e.fam.profile("alex"))
-        .execute(&mut *c)
-        .await?;
     let copy = e.store_pdf(&mut c, &reshared(&pdf, "later"), "later-copy.pdf").await?;
     let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
     assert_eq!((summary.accepted, summary.skipped), (0, 0), "{summary:?}");
