@@ -152,7 +152,7 @@ self.src.insert("label".into(), Value::String(shown));
 == ownhealth-core/src/records.rs
 -- a visit's own provider field
 pub provider_name: Option<String>,
-"visit" => &["class", "provider_name", "period_start", "period_end", "reason_text"],
+"provider_name",
 
 == ownhealth-core/src/review.rs
 -- writes the extraction run

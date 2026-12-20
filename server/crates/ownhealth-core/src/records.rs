@@ -242,7 +242,21 @@ pub struct VisitIn {
     /// Why the visit happened, as written ("Knee pain").
     #[serde(default)]
     pub reason_text: Option<String>,
+    // Migration 1830. Left out of the column list when absent, so a row without them is written as
+    // before and reads them as null.
+    /// What to prepare, as written ("bring the last lab report").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prep: Option<String>,
+    /// planned | completed | cancelled
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit_status: Option<String>,
+    /// What came of the visit, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
+
+/// The statuses a visit can carry: the words an appointment uses.
+pub const VISIT_STATUSES: [&str; 3] = ["planned", "completed", "cancelled"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordIn {
@@ -410,7 +424,12 @@ impl RecordIn {
             },
             RecordIn::Visit(v) => match v.period_start {
                 None => Err(Error::Invalid("period_start: a visit needs the day it happened".into())),
-                start => date_range::check("visit", start, v.period_end),
+                start => {
+                    if let Some(status) = &v.visit_status {
+                        check("visit_status", status, &VISIT_STATUSES)?;
+                    }
+                    date_range::check("visit", start, v.period_end)
+                }
             },
             _ => Ok(()),
         }
@@ -502,7 +521,16 @@ pub fn editable_fields(kind: &str) -> Result<impl Iterator<Item = &'static str>>
         ],
         "immunization" => &["vaccine", "code_system", "code", "occurred", "dose_number", "lot"],
         "procedure" => &["text", "code_system", "code", "performed"],
-        "visit" => &["class", "provider_name", "period_start", "period_end", "reason_text"],
+        "visit" => &[
+            "class",
+            "provider_name",
+            "period_start",
+            "period_end",
+            "reason_text",
+            "prep",
+            "visit_status",
+            "outcome",
+        ],
         _ => return Err(Error::Invalid("Unknown record kind.".into())),
     };
     Ok(specific.iter().copied().chain(["effective_at", "sensitivity"]))
@@ -551,6 +579,7 @@ pub fn prepare_record_patch(
             ("verification_status", Value::String(status)) if kind == "allergy" => {
                 crate::fhir::ALLERGY_VERIFICATION.contains(&status.as_str()) || stored(field) == Some(value)
             }
+            ("visit_status", Value::String(status)) => VISIT_STATUSES.contains(&status.as_str()),
             ("dose_number", _) => value.as_i64().is_some_and(valid_dose_number),
             ("codes", Value::Array(codes)) => codes.iter().all(valid_med_code),
             (_, Value::String(text)) => valid_patch_text(text),
