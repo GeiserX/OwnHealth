@@ -1219,19 +1219,34 @@ const FOLDERS: [&str; 16] = [
     "chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring",
 ];
 
-/// The docs give the same command the live test runs.
+/// The setup script and the quickstart's steps by hand give the same command the live test runs, and
+/// the README sends people to the script.
 #[test]
 fn the_quickstart_gives_the_app_its_folders_with_the_tested_command() -> R {
     let (script, args) = FOLDERS.split_last().expect("FOLDERS is not empty");
     let command = format!("docker compose {} '{script}'", args.join(" "));
-    for doc in ["docs/quickstart.md", "README.md"] {
+    for doc in ["docs/quickstart.md", "scripts/setup.sh"] {
         let text = std::fs::read_to_string(root().join(doc))?;
-        assert!(text.contains(&command), "{doc} lacks `{command}`");
+        // a shell line continuation and its indent read as one space
+        let flat = text
+            .replace("\\\n", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(flat.contains(&command), "{doc} lacks `{command}`");
+    }
+    for doc in ["docs/quickstart.md", "scripts/setup.sh", "README.md"] {
+        let text = std::fs::read_to_string(root().join(doc))?;
         assert!(
             !text.contains("sudo chown 10001"),
             "{doc} still sends people to sudo chown"
         );
     }
+    let readme = std::fs::read_to_string(root().join("README.md"))?;
+    assert!(
+        readme.contains("bash scripts/setup.sh"),
+        "README.md does not send people to scripts/setup.sh"
+    );
     Ok(())
 }
 
