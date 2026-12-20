@@ -1,0 +1,1 @@
+- **One command to install.** `bash scripts/setup.sh` writes `.env` with fresh secrets, the key file, the `inbox` and `keyring` folders, starts the app and waits until it answers. It never replaces a secret that is already set, so it is safe to run again. The README and the quick start point at it, and the steps by hand stay documented.
