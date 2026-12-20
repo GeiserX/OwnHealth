@@ -451,14 +451,11 @@ fn sv_carrier() -> Value {
 #[test]
 fn a_structural_variant_has_its_whole_shape() {
     let mut doc = synthetic::alex_facts();
-    if let Some(f) = doc["facts"].as_array_mut() {
-        f.push(sv_carrier());
-    }
+    doc["structural_facts"] = json!([sv_carrier()]);
     assert_eq!(errors(&doc), Vec::<String>::new());
-    let last = doc["facts"].as_array().map_or(0, Vec::len) - 1;
     let broken = |field: &str, value: Value| {
         let mut d = doc.clone();
-        let v = &mut d["facts"][last]["variants"][0];
+        let v = &mut d["structural_facts"][0]["variants"][0];
         if value.is_null() {
             if let Some(o) = v.as_object_mut() {
                 o.shift_remove(field);
@@ -469,16 +466,44 @@ fn a_structural_variant_has_its_whole_shape() {
         errors(&d)
     };
     for (field, value, want) in [
-        ("end", Value::Null, "variants[0].end"),
+        ("end", Value::Null, "structural_facts[0].variants[0].end"),
         ("end", json!(70951000), "variants[0].end"),
         ("sv_type", Value::Null, "variants[0].sv_type"),
         ("alt", json!("A"), "variants[0].alt"),
         ("copy_number", json!(3), "variants[0].copy_number"),
         ("copy_number", json!(3.0), "variants[0].copy_number"),
+        // The symbolic alt and the type agree.
+        ("sv_type", json!("DUP"), "variants[0].sv_type"),
+        ("alt", json!("<INV>"), "variants[0].sv_type"),
+        // <CN1> is one copy: a loss, so DEL or CNV, and copy_number 1 when given.
+        ("alt", json!("<CN3>"), "variants[0].sv_type"),
     ] {
         let e = broken(field, value.clone());
         assert!(any(&e, |x| x.contains(want)), "{field}={value}: {e:?}");
     }
+    for (alt, sv_type, copies) in [
+        ("<CN1>", "DEL", json!(1)),
+        ("<CN1>", "CNV", json!(1)),
+        ("<CN0>", "DEL", json!(0)),
+        ("<DEL:ME:ALU>", "DEL", Value::Null),
+    ] {
+        let mut d = doc.clone();
+        let v = &mut d["structural_facts"][0]["variants"][0];
+        v["alt"] = json!(alt);
+        v["sv_type"] = json!(sv_type);
+        if copies.is_null() {
+            if let Some(o) = v.as_object_mut() {
+                o.shift_remove("copy_number");
+            }
+        } else {
+            v["copy_number"] = copies;
+        }
+        assert_eq!(errors(&d), Vec::<String>::new(), "{alt} {sv_type}");
+    }
+    let mut d = doc.clone();
+    d["structural_facts"][0]["variants"][0]["alt"] = json!("<CN1>");
+    d["structural_facts"][0]["variants"][0]["copy_number"] = json!(0);
+    assert!(any(&errors(&d), |x| x.contains("variants[0].copy_number")));
     // A VA id on a symbolic alt is refused; a CN id on a sequence change too.
     let e = broken("vrs_id", json!("ga4gh:VA.abc"));
     assert!(any(&e, |x| x.contains("ga4gh:CN.")), "{e:?}");
@@ -486,9 +511,32 @@ fn a_structural_variant_has_its_whole_shape() {
     // that ends before it is outside.
     let span_start = 70_925_030 - ownhealth_genome::sensitive::SPAN_PAD_BP;
     let mut d = doc.clone();
-    d["facts"][last]["variants"][0]["pos"] = json!(span_start - 3_000);
-    d["facts"][last]["variants"][0]["end"] = json!(span_start + 1_000);
+    d["structural_facts"][0]["variants"][0]["pos"] = json!(span_start - 3_000);
+    d["structural_facts"][0]["variants"][0]["end"] = json!(span_start + 1_000);
     assert_eq!(errors(&d), Vec::<String>::new());
-    d["facts"][last]["variants"][0]["end"] = json!(span_start - 1);
+    d["structural_facts"][0]["variants"][0]["end"] = json!(span_start - 1);
     assert!(any(&errors(&d), |x| x.contains("carrier-panel gene spans")));
+}
+
+/// A structural variant lives in `structural_facts`, which a v1 reader that predates it skips; in `facts`
+/// it would make such a reader reject the whole file. A sequence change does not go there.
+#[test]
+fn structural_facts_hold_structural_variants_only() {
+    let mut doc = synthetic::alex_facts();
+    if let Some(f) = doc["facts"].as_array_mut() {
+        f.push(sv_carrier());
+    }
+    let e = errors(&doc);
+    assert!(
+        any(&e, |x| x.starts_with("$.facts[") && x.contains("structural_facts")),
+        "{e:?}"
+    );
+
+    let mut doc = synthetic::alex_facts();
+    let plain = doc["facts"][0].clone();
+    doc["structural_facts"] = json!([plain]);
+    let e = errors(&doc);
+    assert!(any(&e, |x| x.contains("$.structural_facts[0]")), "{e:?}");
+    // One id per fact across both arrays.
+    assert!(any(&e, |x| x.contains("duplicate fact id")), "{e:?}");
 }

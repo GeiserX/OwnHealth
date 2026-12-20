@@ -298,10 +298,14 @@ fn call_at(
     // A call that starts here but reaches into a withheld gene (a structural variant, a long deletion)
     // is dropped before any record is picked, as in a region answer: the site then reads as the file
     // without it, which for a deletion is not covered or unknown, and nothing says it was there.
+    // When the record this site would pick is the one withheld, no other allele at the position stands
+    // in for it: the answer names the requested variant, so it reads as if nothing was called there.
     let open_to_gate = |records: Vec<Record>| -> Vec<Record> {
+        let withheld = |r: &Record| !is_block(r) && !gated_spans(gate, chrom, r.pos, r.reach).is_empty();
+        let picked_withheld = pick(&records, pos, alt).is_some_and(withheld);
         records
             .into_iter()
-            .filter(|r| is_block(r) || gated_spans(gate, chrom, r.pos, r.end.max(r.pos)).is_empty())
+            .filter(|r| !withheld(r) && !(picked_withheld && r.pos == pos && !is_block(r)))
             .collect()
     };
     let (Some(vcf), Some(tbi)) = (ds.vcf.as_deref(), ds.tbi.as_deref()) else {
@@ -788,7 +792,7 @@ fn region_answer(
                 }
                 // A structural variant or a long deletion can start outside every withheld span and
                 // still reach into one: the whole record is withheld, and nothing says it was there.
-                if !gated_spans(gate, &chrom, rec.pos, rec.end.max(rec.pos)).is_empty() {
+                if !gated_spans(gate, &chrom, rec.pos, rec.reach).is_empty() {
                     continue;
                 }
                 let mut entry = Map::new();
