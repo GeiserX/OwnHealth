@@ -31,6 +31,7 @@
 	import SharedRelative from '#lib/components/inbox/SharedRelative.svelte';
 	import { familyTitle, isFamilyKind } from '#lib/logic/sharedFamily';
 	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -76,6 +77,7 @@
 	);
 	const transfer = new Loader<Awaited<ReturnType<typeof getImportReview>>>();
 	let inspectingTransfer = $state<string | null>(null);
+	let openDiff = $state<string | null>(null);
 	function inspectTransfer(id: string) {
 		if (inspectingTransfer === id && transfer.data?.proposal_id === id && !transfer.error) {
 			inspectingTransfer = null;
@@ -523,6 +525,13 @@
 		if (i.kind === 'pending_document' && i.document_id && docName(i.document_id)) return docName(i.document_id);
 		const hold = birthDateHold(i, i18n.lang);
 		if (hold) return t(hold.confirmable ? 'i2_bd_t' : 'i2_bd_far_t');
+		const rdiff = rederiveDiff(i);
+		if (rdiff) {
+			const preview = rdiff.names.slice(0, 3).join(', ');
+			const extra = rdiff.names.length > 3 ? ` +${rdiff.names.length - 3}` : '';
+			const base = tp('i2_rd_t', rdiff.rows.length, { n: fmtNum(rdiff.rows.length) });
+			return preview ? `${base} · ${preview}${extra}` : base;
+		}
 		return t('i2_kind_' + i.kind);
 	}
 	function otherText(i: ReviewItem): string {
@@ -832,6 +841,7 @@
 					{@const transferFormat = isTransfer && change?.draft.record_kind === 'wearable_derived_import' ? t('wd_file') : transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
 					{@const hold = birthDateHold(it, i18n.lang)}
+					{@const rdiff = rederiveDiff(it)}
 					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change || it.id === itemParam ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
 						<td class="mtxt">
@@ -946,6 +956,9 @@
 								<!-- a patient who is not the profile's, or one of several on the disc, can still be added; a UID that another record or patient holds cannot -->
 								{#if imagingAcceptable(it)}<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>{/if}
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
+							{:else if rdiff}
+								<button class="btn sm" onclick={() => (openDiff = openDiff === it.id ? null : it.id)} aria-expanded={openDiff === it.id}>{t(openDiff === it.id ? 'i2_rd_hide' : 'i2_rd_open')}</button>
+								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
 							{:else}
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
 							{/if}
@@ -956,6 +969,44 @@
 						<tr class="sub" data-row-of={it.id}><td colspan="4">
 							<!-- retracting the export closes its open items, this one with it -->
 							<ConfirmRow text={t('i2_bd_discard_d')} confirmLabel={t('i2_bd_discard')} {busy} onconfirm={() => act(async () => { await retractDocument(held, 'Apple Health export discarded: its birth date differs from the profile'); confirmDiscard = null; })} oncancel={() => (confirmDiscard = null)} />
+						</td></tr>
+					{/if}
+					{#if openDiff === it.id && rdiff}
+						<tr class="sub" data-row-of={it.id}><td colspan="4">
+							<div class="rdiff">
+								{#each rdiff.groups as g (g.key)}
+									<div class="rdiff-g">
+										<div class="rdiff-doc dim">
+											{#if g.document_name || (g.document_id && docName(g.document_id))}
+												{plain(g.document_name || docName(g.document_id))}
+											{:else if g.src}
+												<span class="mono">{g.src}</span>
+											{:else}
+												{t('i2_rd_nodoc')}
+											{/if}
+										</div>
+										{#each g.rows as r (r.id)}
+											<div class="rdiff-r">
+												<div class="rdiff-h">
+													<b>{r.name}</b>
+													{#if r.effective_at}<span class="dim num">{day(r.effective_at)}</span>{/if}
+													{#if r.trendHref}<a class="btn sm" href={r.trendHref}>{t('i2_rd_trend')}</a>{/if}
+												</div>
+												<dl class="mcp-change-fields">
+													{#each r.changes as c (c.field)}
+														<dt>{kindWord('i2_rd_f_', c.field)}</dt>
+														<dd>
+															<span class="dim">{c.before ?? '—'}</span>
+															{' → '}
+															<span>{c.after ?? '—'}</span>
+														</dd>
+													{/each}
+												</dl>
+											</div>
+										{/each}
+									</div>
+								{/each}
+							</div>
 						</td></tr>
 					{/if}
 					{#if confirmDismiss === it.id}
@@ -1190,5 +1241,36 @@
 	}
 	a.lnkt:hover {
 		border-color: var(--line2);
+	}
+	.rdiff {
+		display: grid;
+		gap: 10px;
+		padding: 6px 4px;
+	}
+	.rdiff-g {
+		display: grid;
+		gap: 6px;
+		padding-top: 6px;
+		border-top: 1px solid var(--line);
+	}
+	.rdiff-g:first-child {
+		padding-top: 0;
+		border-top: 0;
+	}
+	.rdiff-doc {
+		font-size: 11.5px;
+		font-weight: 560;
+	}
+	.rdiff-r {
+		display: grid;
+		gap: 4px;
+		padding-left: 8px;
+	}
+	.rdiff-h {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		font-size: 12.5px;
 	}
 </style>
