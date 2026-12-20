@@ -32,6 +32,7 @@
 	import { familyTitle, isFamilyKind } from '#lib/logic/sharedFamily';
 	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
+	import { settleDecision } from '#lib/logic/review_reload';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -362,16 +363,22 @@
 			busy = false;
 			refreshReviewTotal();
 			// Also after a failure: a batch that failed at row N already accepted rows 1 to N-1.
-			load().then(async () => {
-				await tick();
-				refocus(plan);
-			});
 			// A card document's note counts its rows that wait for this reader (open_review). While the
 			// document's first load is still out it may be a card too, and that answer may predate this
 			// decision: the reload supersedes it (Loader ignores answers older than its newest call). A
-			// document missing from the listed summaries counts its not-loaded rows from its detail too.
+			// document missing from the summaries the refresh lists counts its not-loaded rows from its
+			// detail too, read again once that refresh settles (logic/review_reload.ts).
 			const id = docId;
-			if (id && (shcDoc || doc.data?.id !== id || !listed(id))) reloadDoc();
+			settleDecision(id, {
+				readNow: !!id && (!!shcDoc || doc.data?.id !== id),
+				refresh: load,
+				listed,
+				open: () => docId,
+				reloadDoc
+			}).then(async () => {
+				await tick();
+				refocus(plan);
+			});
 		}
 	}
 	// Focus after a decision (Accept, Dismiss, Reject…). The pressed button is disabled while the request
