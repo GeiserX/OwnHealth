@@ -422,6 +422,96 @@ async fn a_document_value_keeps_its_page_and_bbox() -> R {
     Ok(())
 }
 
+/// A successor keeps the pages cited for the version it replaces (#424): every path that supersedes
+/// a value (a correction, an amended report, re-derivation) goes through one writer, so a cited
+/// page stays evidence for the current row, and a page with another sample still marks it as one.
+#[tokio::test]
+async fn a_superseded_value_passes_its_cited_pages_to_its_successor() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let p = f.profile("alex");
+    let glucose = |v: &str| obs_with(p, v, "glucose", "2345-7", "2026-09-14");
+    let first = commit_observation(
+        &mut c,
+        &glucose("95"),
+        &manual_src().into(),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    // a page of another sample, cited for the first version
+    let (doc, _) = lab_document(&mut c, &blobs, &f, "alex").await?;
+    sqlx::query("update document set flags = flags || '{\"sample_hash\": \"sample-b\"}' where id = $1")
+        .bind(doc)
+        .execute(&mut *c)
+        .await?;
+    let cited = ownhealth_core::provenance::create_src(
+        &mut c,
+        &SrcIn {
+            profile_id: Some(p),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.1, 0.4, 0.2]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    ownhealth_core::dedup::link_observation(&mut c, first.id, &cited, Some(doc)).await?;
+    let linked_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("select linked_at from observation_link where observation_id = $1")
+            .bind(first.id)
+            .fetch_one(&mut *c)
+            .await?;
+
+    let next = supersede_observation(
+        &mut c,
+        first.id,
+        &glucose("95.0"),
+        &manual_src().into(),
+        "auto",
+        "rederive",
+        None,
+    )
+    .await?;
+    let links: Vec<(String, Option<Uuid>, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as("select src_id, document_id, linked_at from observation_link where observation_id = $1")
+            .bind(next.id)
+            .fetch_all(&mut *c)
+            .await?;
+    assert_eq!(links, vec![(cited.clone(), Some(doc), linked_at)]);
+    // the sample check a PDF import runs (ingest-pdf `has_different_sample`) still sees sample-b
+    let other_sample: bool = sqlx::query_scalar(
+        "select exists (select 1 from document d join ( \
+             select document_id from observation where id = $1 \
+             union select document_id from observation_link where observation_id = $1 \
+         ) s on s.document_id = d.id where d.flags->>'sample_hash' <> $2)",
+    )
+    .bind(next.id)
+    .bind("sample-a")
+    .fetch_one(&mut *c)
+    .await?;
+    assert!(other_sample, "the successor lost the cited page of another sample");
+    // and a chain keeps them: the next version gets them from this one
+    let third = supersede_observation(
+        &mut c,
+        next.id,
+        &glucose("96"),
+        &manual_src().into(),
+        "person",
+        "typo",
+        None,
+    )
+    .await?;
+    let n: i64 = sqlx::query_scalar("select count(*) from observation_link where observation_id = $1")
+        .bind(third.id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(n, 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn rows_are_immutable_and_corrections_supersede() -> R {
     let db = TestDb::new().await?;
