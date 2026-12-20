@@ -3,7 +3,10 @@
 # limits in the canonical unit (ingestion.md 9: outside them a value is "implausible"); blank = no check.
 # Reviewed 2026-11-08, lane A. Limits are deliberately wide: they catch parse errors, not disease.
 # loinc: local for a group without a matching code in the shipped terminology.
-alias_group	canonical	si	conventional	plaus_low	plaus_high	name_en	name_es	loinc
+# zero_ok: yes for a count an analyser can report as exactly 0 (an absolute differential count).
+# Such a count is reported to 0.01 x10^3/uL, so plaus_low is 0.01: an exact 0 passes, and a value
+# between 0 and 0.01 (4.2 cells/uL read as 0.0042) is a scale error, not a count.
+alias_group	canonical	si	conventional	plaus_low	plaus_high	name_en	name_es	loinc	zero_ok
 wbc	10*3/uL	10*9/L	10*3/uL	0.1	500	Leukocytes	Leucocitos
 rbc	10*6/uL	10*12/L	10*6/uL	0.5	10	Erythrocytes	Hematíes
 hemoglobin	g/dL	g/L	g/dL	2	25	Hemoglobin	Hemoglobina
@@ -15,15 +18,15 @@ rdw	%	%	%	5	40	RDW	ADE
 platelets	10*3/uL	10*9/L	10*3/uL	1	3000	Platelets	Plaquetas
 mpv	fL	fL	fL	4	20	Mean platelet volume	Volumen plaquetar medio
 neutrophils_pct	%	%	%	0	100	Neutrophils %	Neutrófilos %
-neutrophils_abs	10*3/uL	10*9/L	10*3/uL	0	300	Neutrophils	Neutrófilos
+neutrophils_abs	10*3/uL	10*9/L	10*3/uL	0.01	300	Neutrophils	Neutrófilos		yes
 lymphocytes_pct	%	%	%	0	100	Lymphocytes %	Linfocitos %
-lymphocytes_abs	10*3/uL	10*9/L	10*3/uL	0	300	Lymphocytes	Linfocitos
+lymphocytes_abs	10*3/uL	10*9/L	10*3/uL	0.01	300	Lymphocytes	Linfocitos		yes
 monocytes_pct	%	%	%	0	100	Monocytes %	Monocitos %
-monocytes_abs	10*3/uL	10*9/L	10*3/uL	0	100	Monocytes	Monocitos
+monocytes_abs	10*3/uL	10*9/L	10*3/uL	0.01	100	Monocytes	Monocitos		yes
 eosinophils_pct	%	%	%	0	100	Eosinophils %	Eosinófilos %
-eosinophils_abs	10*3/uL	10*9/L	10*3/uL	0	100	Eosinophils	Eosinófilos
+eosinophils_abs	10*3/uL	10*9/L	10*3/uL	0.01	100	Eosinophils	Eosinófilos		yes
 basophils_pct	%	%	%	0	100	Basophils %	Basófilos %
-basophils_abs	10*3/uL	10*9/L	10*3/uL	0	50	Basophils	Basófilos
+basophils_abs	10*3/uL	10*9/L	10*3/uL	0.01	50	Basophils	Basófilos		yes
 reticulocytes_pct	%	%	%	0	50	Reticulocytes %	Reticulocitos %
 reticulocytes_abs	10*3/uL	10*9/L	10*3/uL	0	1000	Reticulocytes	Reticulocitos
 esr	mm/h	mm/h	mm/h	0	200	Erythrocyte sedimentation rate	Velocidad de sedimentación

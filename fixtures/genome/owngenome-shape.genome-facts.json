@@ -1,0 +1,452 @@
+{
+ "schema": "ownhealth.genome-facts/v1",
+ "subject": {
+  "sample_id": "OG-SHAPE-01",
+  "declared_sex": "female"
+ },
+ "assay": {
+  "type": "wgs",
+  "build": "GRCh38",
+  "mean_depth": 31.2
+ },
+ "provenance": {
+  "pipeline": "OwnGenome",
+  "version": "1.0.0",
+  "commit": "f66aa4ed",
+  "generated_utc": "2026-12-01T10:00:00Z",
+  "db_versions": {
+   "clinvar": "2026-11-24",
+   "pharmcat": "3.4.0",
+   "cpic": "2026-11",
+   "ipd_imgt_hla": "3.66.0",
+   "pgs_catalog": "2026-11"
+  }
+ },
+ "files": [
+  {
+   "role": "calls_vcf",
+   "path": "vcf/OG-SHAPE-01.vcf.gz",
+   "sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+   "index_path": "vcf/OG-SHAPE-01.vcf.gz.tbi",
+   "index_sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+   "bytes": 1048576
+  }
+ ],
+ "coverage": [
+  {
+   "scope": "gene",
+   "id": "CYP2C19",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "CYP2D6",
+   "panel": "cpic",
+   "state": "partial",
+   "reason": "paralog",
+   "fraction_callable": 0.93,
+   "note": "Exon 9 was not read (88% callable)"
+  },
+  {
+   "scope": "gene",
+   "id": "CYP2C9",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "CYP3A5",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "SLCO1B1",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "DPYD",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "TPMT",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "NUDT15",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "VKORC1",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "HLA-B",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "UGT1A1",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "CACNA1S",
+   "panel": "cpic",
+   "state": "assessed",
+   "fraction_callable": 0.999
+  },
+  {
+   "scope": "gene",
+   "id": "PMS2",
+   "panel": "acmg_sf_v3.3",
+   "state": "partial",
+   "reason": "paralog",
+   "fraction_callable": 0.81,
+   "note": "a paralog; read by a dedicated caller only"
+  },
+  {
+   "scope": "gene",
+   "id": "LPA",
+   "panel": "other",
+   "state": "not_assessed",
+   "reason": "not_run",
+   "note": "the Lp(a) step did not run"
+  }
+ ],
+ "facts": [
+  {
+   "id": "f_e858c75190b70c32",
+   "category": "pgx",
+   "gene": "CACNA1S",
+   "value": {
+    "diplotype": "Reference/Reference",
+    "call_state": "ref"
+   },
+   "summary": "CACNA1S Reference/Reference.",
+   "evidence": {
+    "level": "E1",
+    "native": "CPIC guideline gene",
+    "tools": [
+     "PharmCAT"
+    ]
+   },
+   "confidence": {
+    "level": "high",
+    "basis": "PharmCAT 3.4.0 on the genome's calls"
+   },
+   "sensitivity": {
+    "level": "normal"
+   },
+   "origin": {
+    "step": "27",
+    "file": "OG-SHAPE-01_pgx_report.html"
+   }
+  },
+  {
+   "id": "f_ea014b238101d928",
+   "category": "pgx",
+   "gene": "CYP2C19",
+   "value": {
+    "diplotype": "*38/*38",
+    "phenotype": "Normal Metabolizer",
+    "call_state": "ref"
+   },
+   "summary": "CYP2C19 *38/*38: Normal Metabolizer.",
+   "drug_guidance": [
+    {
+     "drug": "clopidogrel",
+     "source": "CPIC",
+     "level": "A",
+     "phenotype": "Normal Metabolizer",
+     "recommendation": "Synthetic stand-in text, not a guideline quote."
+    }
+   ],
+   "evidence": {
+    "level": "E1",
+    "native": "CPIC guideline gene",
+    "tools": [
+     "PharmCAT"
+    ]
+   },
+   "confidence": {
+    "level": "high",
+    "basis": "PharmCAT 3.4.0 on the genome's calls"
+   },
+   "sensitivity": {
+    "level": "normal"
+   },
+   "origin": {
+    "step": "27",
+    "file": "OG-SHAPE-01_pgx_report.html"
+   }
+  },
+  {
+   "id": "f_fb979c3a30101ed0",
+   "category": "pgx",
+   "gene": "CYP2C9",
+   "value": {
+    "diplotype": "*1/*3",
+    "phenotype": "Intermediate Metabolizer",
+    "call_state": "alt"
+   },
+   "summary": "CYP2C9 *1/*3: Intermediate Metabolizer.",
+   "evidence": {
+    "level": "E1",
+    "native": "CPIC guideline gene",
+    "tools": [
+     "PharmCAT"
+    ]
+   },
+   "confidence": {
+    "level": "high",
+    "basis": "PharmCAT 3.4.0 on the genome's calls"
+   },
+   "sensitivity": {
+    "level": "normal"
+   },
+   "origin": {
+    "step": "27",
+    "file": "OG-SHAPE-01_pgx_report.html"
+   }
+  },
+  {
+   "id": "f_82d40df5307709f2",
+   "category": "pgx",
+   "gene": "CYP2D6",
+   "value": {
+    "diplotype": "*1/Unknown",
+    "call_state": "no_call"
+   },
+   "summary": "CYP2D6 *1/Unknown.",
+   "evidence": {
+    "level": "E1",
+    "native": "CPIC guideline gene",
+    "tools": [
+     "pypgx"
+    ]
+   },
+   "confidence": {
+    "level": "medium",
+    "basis": "pypgx from reads"
+   },
+   "sensitivity": {
+    "level": "normal"
+   },
+   "origin": {
+    "step": "27",
+    "file": "OG-SHAPE-01_pgx_report.html"
+   }
+  },
+  {
+   "id": "f_f2d412235bc84e37",
+   "category": "hla",
+   "gene": "HLA-B",
+   "value": {
+    "alleles": [
+     "B*07:02",
+     "B*44:03"
+    ],
+    "marker": "HLA-B*15:02",
+    "present": false,
+    "call_state": "ref"
+   },
+   "summary": "HLA-B*15:02 not detected. Linked to a made-up drug reaction (synthetic citation).",
+   "evidence": {
+    "level": "E1",
+    "native": "CPIC guideline allele",
+    "pmids": [
+     10000001
+    ],
+    "tools": [
+     "T1K",
+     "OptiType"
+    ]
+   },
+   "confidence": {
+    "level": "medium",
+    "basis": "T1K typing corroborated by OptiType and accepted by step 36"
+   },
+   "sensitivity": {
+    "level": "normal"
+   },
+   "origin": {
+    "step": "08",
+    "file": "OG-SHAPE-01_hla_summary.tsv"
+   }
+  },
+  {
+   "id": "f_6581640cf4e98bf6",
+   "category": "hla",
+   "gene": "HLA-B",
+   "value": {
+    "alleles": [
+     "B*07:02",
+     "B*44:03"
+    ],
+    "marker": "HLA-B*57:01",
+    "present": false,
+    "call_state": "ref"
+   },
+   "summary": "HLA-B*57:01 not detected. Linked to a made-up drug reaction (synthetic citation).",
+   "evidence": {
+    "level": "E1",
+    "native": "CPIC guideline allele",
+    "pmids": [
+     10000001
+    ],
+    "tools": [
+     "T1K",
+     "OptiType"
+    ]
+   },
+   "confidence": {
+    "level": "medium",
+    "basis": "T1K typing corroborated by OptiType and accepted by step 36"
+   },
+   "sensitivity": {
+    "level": "normal"
+   },
+   "origin": {
+    "step": "08",
+    "file": "OG-SHAPE-01_hla_summary.tsv"
+   }
+  },
+  {
+   "id": "f_725f101b73a48577",
+   "category": "hla",
+   "gene": "HLA-B",
+   "value": {
+    "alleles": [
+     "B*07:02",
+     "B*44:03"
+    ],
+    "marker": "HLA-B*58:01",
+    "present": false,
+    "call_state": "ref"
+   },
+   "summary": "HLA-B*58:01 not detected. Linked to a made-up drug reaction (synthetic citation).",
+   "evidence": {
+    "level": "E1",
+    "native": "CPIC guideline allele",
+    "pmids": [
+     10000001
+    ],
+    "tools": [
+     "T1K",
+     "OptiType"
+    ]
+   },
+   "confidence": {
+    "level": "medium",
+    "basis": "T1K typing corroborated by OptiType and accepted by step 36"
+   },
+   "sensitivity": {
+    "level": "normal"
+   },
+   "origin": {
+    "step": "08",
+    "file": "OG-SHAPE-01_hla_summary.tsv"
+   }
+  },
+  {
+   "id": "f_cfb744a1cb1393c8",
+   "category": "hla",
+   "gene": "HLA-A",
+   "value": {
+    "alleles": [
+     "A*02:01",
+     "A*31:01"
+    ],
+    "marker": "HLA-A*31:01",
+    "present": true,
+    "call_state": "alt"
+   },
+   "summary": "HLA-A*31:01 detected. Linked to a made-up drug reaction (synthetic citation).",
+   "evidence": {
+    "level": "E1",
+    "native": "CPIC guideline allele",
+    "pmids": [
+     10000001
+    ],
+    "tools": [
+     "T1K",
+     "OptiType"
+    ]
+   },
+   "confidence": {
+    "level": "medium",
+    "basis": "T1K typing corroborated by OptiType and accepted by step 36"
+   },
+   "sensitivity": {
+    "level": "normal"
+   },
+   "origin": {
+    "step": "08",
+    "file": "OG-SHAPE-01_hla_summary.tsv"
+   }
+  },
+  {
+   "id": "f_11a825768770a6e4",
+   "category": "prs",
+   "value": {
+    "condition": "Coronary artery disease",
+    "pgs_id": "PGS999901",
+    "percentile": 61.5,
+    "most_similar_pop": "EUR",
+    "effect_evaluated_in": [
+     "EUR"
+    ],
+    "evaluated_in": [
+     "EUR"
+    ],
+    "matched_pct": 98.4
+   },
+   "summary": "Coronary artery disease: higher than 61.5% of the EUR reference group for this score.",
+   "evidence": {
+    "level": "E3",
+    "native": "PGS Catalog score PGS999901",
+    "tools": [
+     "pgsc_calc"
+    ]
+   },
+   "confidence": {
+    "level": "medium",
+    "basis": "98.4% of the score's variants matched"
+   },
+   "limitations": [
+    "A percentile within the EUR reference group, not an absolute risk."
+   ],
+   "sensitivity": {
+    "level": "normal"
+   },
+   "origin": {
+    "step": "25",
+    "file": "OG-SHAPE-01_prs_summary.tsv"
+   }
+  }
+ ]
+}
