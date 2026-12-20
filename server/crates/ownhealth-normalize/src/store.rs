@@ -188,7 +188,7 @@ impl JudgingContext {
     /// The context a normalization judges with: the profile's facts, a recorded pregnancy included,
     /// unless a delegated reviewer normalizes the row, who learns none of them through the range
     /// picked ([`Self::for_normalization`]). Such a row says it assumed no pregnancy, and migration
-    /// 1850 re-derives it with the profile's facts when a recorded pregnancy covers its date.
+    /// 1880 re-derives it with the profile's facts when a recorded pregnancy covers its date.
     pub async fn for_review(
         conn: &mut PgConnection,
         profile_id: Uuid,
@@ -490,6 +490,17 @@ async fn normalize_with_previous(
             || row.loinc.is_some_and(|l| old.loinc.as_deref() != Some(l))
     });
     let keep_prev_identity = prev_basis.as_ref().is_some_and(|b| b.keep_identity) && !identity_changed;
+    // a correction passes the stored method back: one an alias, a name word or a unit note gave is
+    // derived again from the corrected inputs, never taken as the source's (issue 397)
+    let inherited_derived = prev_basis.as_ref().is_some_and(|b| b.method_derived)
+        && previous.is_some_and(|old| old.method.as_deref() == row.method);
+    let source_method = if inherited_derived { None } else { row.method };
+    // the code passed back with an inherited method is the stored one, not a code someone gave now
+    let given_code = if inherited_derived && !loinc_edited {
+        None
+    } else {
+        row.loinc
+    };
     let prev_reexpressed = prev_basis.as_ref().is_some_and(|b| b.reexpressed);
     let prev_unit_cleared = prev_basis.as_ref().is_some_and(|b| b.unit_cleared);
     let kept_with_basis = match (kept_range, prev_basis) {
@@ -604,9 +615,10 @@ async fn normalize_with_previous(
             printed_flag: row.printed_flag,
             lang: row.lang,
             specimen: row.specimen,
-            method: row.method,
+            method: source_method,
             provider: row.provider,
-            loinc: row.loinc,
+            // an inherited code an alias gave is derived again, as its method is (issue 397)
+            loinc: given_code,
             household_id: prof.household_id,
             profile_id: Some(row.profile_id),
         },
@@ -655,6 +667,9 @@ async fn normalize_with_previous(
     if keep_prev_identity {
         basis.keep_identity = true;
     }
+    // the method's origin: the source's, or one an alias, a name word or a unit note gave (issue 397)
+    basis.method_derived =
+        !basis.keep_method && method_was_derived(derived.method.as_deref(), source_method, given_code);
     let interpretation = stored_flag(derived.interpretation, &basis, row.printed_flag);
     let mut observation = ObservationIn {
         profile_id: row.profile_id,
@@ -935,7 +950,7 @@ fn json_of_str(v: &Option<String>) -> Value {
 }
 
 /// The derived columns (and any re-picked reference band columns) that changed, as `[old, new]` pairs.
-fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
+fn diff(o: &Observation, d: &Derived, r: &ResolvedRange, basis: &RefBasis) -> Map<String, Value> {
     let mut out = Map::new();
     let mut text = |k: &str, a: &Option<String>, b: &Option<String>| {
         if a != b {
@@ -974,11 +989,12 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
             json!([json_of_decimal(o.ref_high), json_of_decimal(r.ref_high())]),
         );
     }
-    // a stored basis rederive reads another way (a legacy row has none to compare)
+    // a stored basis rederive reads another way, its method's origin included (a legacy row has
+    // none to compare)
     if let Some(stored) = o.basis()
-        && stored != r.basis()
+        && stored != basis
     {
-        out.insert("ref_basis".into(), json!([stored, r.basis()]));
+        out.insert("ref_basis".into(), json!([stored, basis]));
     }
     let old_applies = o.ref_applies.as_ref().and_then(non_empty_applies);
     if old_applies != r.ref_applies() {
@@ -1251,6 +1267,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         unit_cleared: false,
         unit_display_only,
         keep_method: false,
+        method_derived: false,
     }
 }
 
@@ -1667,6 +1684,7 @@ fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(Re
     let mut moved = read_basis(row.basis.source, UnitInput::from_stored(row.unit.as_deref()), lang);
     moved.keep_identity = row.basis.keep_identity;
     moved.keep_method = row.basis.keep_method;
+    moved.method_derived = row.basis.method_derived;
     moved.carried_ucum.clone_from(&row.basis.carried_ucum);
     moved.reexpressed = row.basis.reexpressed;
     moved.unit_cleared = row.basis.unit_cleared;
@@ -2001,6 +2019,8 @@ struct LayerIn<'a> {
     /// True when the reviewer explicitly supplied `method` in `ObservationEdit`, so `derived_layer`
     /// keeps it rather than stripping it via `source_method` when it matches a unit note.
     method_edited: bool,
+    /// The stored method was not the source's (`RefBasis::method_derived`): derive it again.
+    method_derived: bool,
     loinc: Option<&'a str>,
     /// the row's LOINC is received truth: committed by an import, or sent by a FHIR source
     received: bool,
@@ -2016,7 +2036,14 @@ struct LayerIn<'a> {
 /// that `rederive` stores for a row judged by `resolved`. The review-queue judge stores it too, so
 /// an accepted edit of the value, unit or name stores what rederive would. None when the row would
 /// lose the LOINC it has: rederive then leaves the row alone.
-async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &ResolvedRange) -> Result<Option<Derived>> {
+/// The derived layer of a stored row, whether its value fails the plausibility check, and whether
+/// its method came from an alias, a name word or a unit note rather than the source; None
+/// when the row keeps a code the derivation would lose.
+async fn derived_layer(
+    conn: &mut PgConnection,
+    x: &LayerIn<'_>,
+    resolved: &ResolvedRange,
+) -> Result<Option<(Derived, bool, bool)>> {
     // A supplied code outside the cut is still evidence. Never replace it by guessing from the name
     // when an unrelated alias triggers re-derivation.
     let keep_code = x
@@ -2032,6 +2059,9 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
     // reviewer explicitly edited `method`.
     let method = if x.method_edited {
         x.method.filter(|m| matches!(*m, "direct" | "calculated"))
+    } else if x.method_derived {
+        // an alias, a name word or a unit note gave it: those decide again, as on a fresh import
+        None
     } else {
         crate::units::source_method(
             x.method.filter(|m| matches!(*m, "direct" | "calculated")),
@@ -2039,7 +2069,7 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
             x.received,
         )
     };
-    let (mut derived, _res, _) = derive(
+    let (mut derived, _res, checks) = derive(
         Some(&mut *conn),
         &DeriveIn {
             printed_name: x.printed_name,
@@ -2071,7 +2101,24 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
         derived.unit_ucum = Some(code.to_string());
     }
     derived.interpretation = stored_flag(derived.interpretation.take(), resolved.basis(), x.printed_flag);
-    Ok(Some(derived))
+    let implausible = checks.iter().any(|c| c.name == "plausibility" && !c.ok);
+    let method_derived = method_was_derived(derived.method.as_deref(), method, keep_code);
+    Ok(Some((derived, implausible, method_derived)))
+}
+
+/// Whether `method`, the method a derivation stored, came from an alias, a method word in the name
+/// or a note in the unit (issue 397): not the source's (`source`), and not the method of the LOINC
+/// the source or a person gave (`loinc`), which is as explicit as a printed method.
+fn method_was_derived(method: Option<&str>, source: Option<&str>, loinc: Option<&str>) -> bool {
+    let Some(m) = method else {
+        return false;
+    };
+    let code_method = loinc
+        .filter(|l| !l.is_empty())
+        .and_then(|l| tables::loinc_codes().get(l))
+        .map(|c| c.method.as_str())
+        .filter(|cm| !cm.is_empty());
+    source != Some(m) && code_method != Some(m)
 }
 
 /// The reader of the `referenceRange`s of an Observation or one of its components, as the FHIR
@@ -2413,6 +2460,7 @@ fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edite
             if let Some(prev) = obs.ref_basis.as_ref() {
                 b.keep_identity = prev.keep_identity;
                 b.keep_method = prev.keep_method;
+                b.method_derived = prev.method_derived;
                 b.carried_ucum.clone_from(&prev.carried_ucum);
                 b.reexpressed = prev.reexpressed;
                 b.unit_cleared = prev.unit_cleared;
@@ -2627,6 +2675,7 @@ pub fn judge<'c>(
             if let Some(prev) = obs.ref_basis.as_ref() {
                 basis.keep_identity = prev.keep_identity;
                 basis.keep_method = prev.keep_method;
+                basis.method_derived = prev.method_derived;
                 basis.carried_ucum.clone_from(&prev.carried_ucum);
                 basis.reexpressed = prev.reexpressed;
             }
@@ -2718,6 +2767,7 @@ pub fn judge<'c>(
                     b.inactive = basis.inactive;
                     b.keep_identity = basis.keep_identity;
                     b.keep_method = basis.keep_method;
+                    b.method_derived = basis.method_derived;
                     b.carried_ucum = basis.carried_ucum;
                     b.reexpressed = basis.reexpressed;
                     b.unit_cleared = basis.unit_cleared;
@@ -2888,6 +2938,10 @@ pub fn judge<'c>(
                 specimen: obs.specimen.as_deref(),
                 method: obs.method.as_deref(),
                 method_edited: keep_method,
+                // an edit of the range, bounds or unit may have cleared the basis: its origin
+                // before the edit still holds
+                method_derived: edited.previous_method_derived
+                    || obs.ref_basis.as_ref().is_some_and(|b| b.method_derived),
                 loinc: obs.loinc.as_deref(),
                 received,
                 lang: doc_lang,
@@ -2898,8 +2952,11 @@ pub fn judge<'c>(
             &resolved,
         )
         .await?;
-        match derived {
-            Some(d) => {
+        match derived.map(|(d, _, method_derived)| (d, method_derived)) {
+            Some((d, method_derived)) => {
+                if let Some(b) = obs.ref_basis.as_mut() {
+                    b.method_derived = !keep_method && method_derived;
+                }
                 if !edited.archive_reexpression {
                     let loinc_overridden = edited.loinc && d.loinc != obs.loinc;
                     let group_overridden = edited.alias_group && d.alias_group != obs.alias_group;
@@ -3001,6 +3058,25 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         .fetch_all(&mut *conn)
         .await?;
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
+    // rows whose re-derived value the plausibility check refused: kept, and left for a person
+    let mut held: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
+    let hold = |held: &mut indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)>,
+                r: &Observation,
+                household_id: Uuid,
+                value: Option<Decimal>| {
+        held.entry(r.profile_id)
+            .or_insert_with(|| (household_id, Vec::new()))
+            .1
+            .push(json!({
+                "old": r.id.to_string(),
+                "src": r.src_id,
+                "reason": "implausible",
+                "changed": {"value_canonical": [
+                    r.value_canonical.map(|v| v.to_string()),
+                    value.map(|v| v.to_string()),
+                ]},
+            }));
+    };
     for row in rows {
         let r = &row.o;
         let lang = known_lang(row.doc_lang.as_deref());
@@ -3032,7 +3108,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         .await?;
         let resolved = resolve_stored_range(&RangeInput::stored(r, &basis, source.as_deref()), &ctx)?;
         let received = received(&r.accepted_by, row.src_kind.as_deref());
-        let derived = if basis.keep_identity {
+        let (derived, method_derived) = if basis.keep_identity {
             // Reviewer-chosen analyte identity (e.g. archive approval or proposal accept): keep
             // `loinc` and `alias_group` intact and recompute canonical value + interpretation.
             let unit_ucum =
@@ -3042,6 +3118,13 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 (Some(value), Some(from), Some(to)) => crate::convert(value, from, to, &r.alias_group)?,
                 _ => None,
             };
+            // a pinned analyte keeps its identity, never an unchecked value (issue 378)
+            if value_canonical != r.value_canonical
+                && value_canonical.is_some_and(|v| crate::implausible_in(&r.alias_group, v))
+            {
+                hold(&mut held, r, row.household_id, value_canonical);
+                continue;
+            }
             let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
                 value: r.value_num,
                 comparator: r.value_cmp.as_deref(),
@@ -3050,7 +3133,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 range: resolved.range(),
                 printed_flag: r.printed_flag.as_deref(),
             });
-            Derived {
+            let derived = Derived {
                 loinc: r.loinc.clone(),
                 alias_group: r.alias_group.clone(),
                 method: r.method.clone(),
@@ -3059,9 +3142,10 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 unit_canonical: canonical,
                 interpretation: stored_flag(interpretation, resolved.basis(), r.printed_flag.as_deref()),
                 specimen: r.specimen.clone(),
-            }
+            };
+            (derived, basis.method_derived)
         } else {
-            let Some(mut derived) = derived_layer(
+            let Some((mut derived, implausible, method_derived)) = derived_layer(
                 &mut *conn,
                 &LayerIn {
                     printed_name: &r.printed_name,
@@ -3074,6 +3158,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                     specimen: r.specimen.as_deref(),
                     method: r.method.as_deref(),
                     method_edited: basis.keep_method,
+                    method_derived: basis.method_derived,
                     loinc: r.loinc.as_deref(),
                     received,
                     lang,
@@ -3087,12 +3172,21 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             else {
                 continue; // never lose a code a row already had
             };
+            // A value the tables in force call implausible is never published over the stored one
+            // (issue 378): a unit read on another scale would replace a sound value with one a
+            // thousand times off. The row keeps its stored value until a person reviews it.
+            if implausible && derived.value_canonical != r.value_canonical {
+                hold(&mut held, r, row.household_id, derived.value_canonical);
+                continue;
+            }
             if fhir_import && derived.unit_ucum.is_none() {
                 derived.unit_ucum = source.clone();
             }
-            derived
+            (derived, method_derived)
         };
-        let changed = diff(r, &derived, &resolved);
+        let mut basis_now = resolved.basis().clone();
+        basis_now.method_derived = !basis_now.keep_method && method_derived;
+        let changed = diff(r, &derived, &resolved, &basis_now);
         // a recorded pregnancy that leaves the row unjudged brings its label (issue 432). The new
         // label rewrites the row but is never listed as a change: the list would say why
         let mut sensitivity = r.sensitivity.clone();
@@ -3117,7 +3211,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             ref_low: resolved.ref_low(),
             ref_high: resolved.ref_high(),
             ref_applies: resolved.ref_applies(),
-            ref_basis: Some(resolved.basis().clone()),
+            ref_basis: Some(basis_now),
             specimen: r.specimen.clone(),
             loinc: derived.loinc,
             alias_group: derived.alias_group,
@@ -3163,15 +3257,23 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             }));
     }
     let mut total = 0i64;
+    // a profile whose only rows were refused still gets its item: the refusal waits for a person
+    for (pid, (household_id, _)) in &held {
+        changes.entry(*pid).or_insert_with(|| (*household_id, Vec::new()));
+    }
     for (pid, (household_id, items)) in changes {
         total += items.len() as i64;
+        let mut payload = json!({"derivation_version": version, "rows": items});
+        if let Some((_, kept)) = held.shift_remove(&pid) {
+            payload["held"] = Value::Array(kept);
+        }
         create_item(
             &mut *conn,
             &ReviewItemIn {
                 kind: "rederive_diff".into(),
                 household_id: Some(household_id),
                 profile_id: Some(pid),
-                payload: json!({"derivation_version": version, "rows": items}),
+                payload,
                 ..Default::default()
             },
         )
@@ -3232,8 +3334,55 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
         let mut tx = ctx.pool.begin().await?;
         let changed = rederive(&mut tx, profile_id, None).await?;
         tx.commit().await?;
-        Ok(Some(json!({"changed": changed})))
+        // the version these rules applied: a start queues a profile again until a worker of this
+        // version has run it (`enqueue_outdated`)
+        Ok(Some(
+            json!({"changed": changed, "derivation_version": derivation_version()}),
+        ))
     })
+}
+
+/// The `normalize.rederive` jobs that bring stored rows to the tables in force after an upgrade
+/// (issue 391): one per profile that has a current lab row derived under another
+/// `derivation_version`. A profile is queued once per version: a row a re-derivation leaves
+/// unchanged keeps its old version (rows are immutable), and its job, done or still waiting, keeps
+/// the next start from queueing that profile again. Returns how many jobs it queued.
+pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
+    let version = derivation_version();
+    // Two starts at once: the lock holds the check and the inserts in one transaction, so the second
+    // start sees the first one's jobs, whatever state they reached.
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtext('normalize.rederive:' || $1))")
+        .bind(&version)
+        .execute(&mut *tx)
+        .await?;
+    // A finished job counts only when a worker of this version ran it and says so: an older worker
+    // that claimed it applied its own rules.
+    let profiles: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct o.profile_id from observation o \
+         where o.status = 'current' and o.superseded_at is null and o.category = 'laboratory' \
+         and o.derivation_version <> $1 \
+         and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
+           and j.dedupe_key = 'normalize.rederive:' || $1 || ':' || o.profile_id::text \
+           and (j.state in ('queued', 'running') \
+             or (j.state = 'done' and j.result->>'derivation_version' = $1)))",
+    )
+    .bind(&version)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut queued = 0;
+    for pid in profiles {
+        let key = format!("normalize.rederive:{version}:{pid}");
+        let payload = json!({"profile_id": pid.to_string()});
+        if jobs::enqueue(&mut tx, "normalize.rederive", &payload, EnqueueOptions::dedupe(&key))
+            .await?
+            .is_some()
+        {
+            queued += 1;
+        }
+    }
+    tx.commit().await?;
+    Ok(queued)
 }
 
 /// Register lane A's job handler (`normalize.rederive`) and the judge core runs a row through before
@@ -3267,6 +3416,7 @@ mod tests {
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
+            method_derived: false,
         });
         value_ucum(
             ValueSource::new(true, Some(resource), Some("b/Observation/x"), None).with_carried_ucum(basis.as_ref()),
@@ -3721,6 +3871,7 @@ mod tests {
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
+            method_derived: false,
         };
         let row = RangeInput {
             printed_ref_range: Some("< 100"),

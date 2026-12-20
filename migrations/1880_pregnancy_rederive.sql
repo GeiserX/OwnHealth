@@ -1,4 +1,4 @@
--- 1850 pregnancy re-derive: a recorded pregnancy decides which reference range judges a lab result
+-- 1880 pregnancy re-derive: a recorded pregnancy decides which reference range judges a lab result
 -- taken during it (issue 432). Adding, correcting or retracting a pregnancy episode therefore
 -- queues `normalize.rederive` for its profile in the same transaction, so stored results follow the
 -- episode whichever writer changed it (the Health log, MCP, a FHIR import).

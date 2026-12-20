@@ -257,9 +257,22 @@ async fn enrich_rederive_diff(
     profile_id: Uuid,
     payload: &mut Value,
 ) -> R<()> {
-    let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut) else {
-        return Ok(());
-    };
+    // the rows rederive rewrote, and the rows it held for review (issue 378): both carry stored
+    // values, shown under the same reader rules
+    for key in ["rows", "held"] {
+        if let Some(rows) = payload.get_mut(key).and_then(Value::as_array_mut) {
+            enrich_rederive_rows(&mut *conn, perms, profile_id, rows).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn enrich_rederive_rows(
+    conn: &mut PgConnection,
+    perms: &[Permission],
+    profile_id: Uuid,
+    rows: &mut [Value],
+) -> R<()> {
     // the saved before-and-after pairs are lab values: they show only with the scopes that would show
     // the row itself, while the item and its Dismiss stay for every reviewer
     let Some(perm) = perms.iter().find(|p| p.profile.id == profile_id && p.has("read:labs")) else {
