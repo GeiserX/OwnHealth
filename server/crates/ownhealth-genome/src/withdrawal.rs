@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::findings::{FindingRow, rows_withdrawn, visible_rows};
+use crate::findings::{FindingRow, finding_out, rows_withdrawn, visible_rows};
 
 /// The longest reason kept, in characters (the cap of every free-text field of the facts file).
 pub const REASON_MAX: usize = 2000;
@@ -83,7 +83,8 @@ fn check_fact_id(fact_id: &str) -> Result<()> {
 }
 
 /// Withdraw the profile's finding `fact_id` with `reason`. The finding must be on file now and not
-/// withdrawn already (409). Returns the withdrawal as the page lists it.
+/// withdrawn already (409, also when a concurrent withdrawal wins). Returns the withdrawal with its id,
+/// which a restore names.
 pub async fn withdraw(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -107,43 +108,77 @@ pub async fn withdraw(
             None => Error::NotFound(format!("{fact_id}: not a genome finding of this profile")),
         });
     }
-    let at: DateTime<Utc> = sqlx::query_scalar(
+    let (id, at): (Uuid, DateTime<Utc>) = sqlx::query_as(
         "insert into genome_finding_withdrawal (profile_id, fact_id, reason, withdrawn_by) \
-         values ($1, $2, $3, $4) returning withdrawn_at",
+         values ($1, $2, $3, $4) returning id, withdrawn_at",
     )
     .bind(profile_id)
     .bind(fact_id)
     .bind(&reason)
     .bind(actor)
     .fetch_one(&mut *conn)
-    .await?;
-    Ok(json!({"fact_id": fact_id, "reason": reason, "withdrawn_at": at.to_rfc3339()}))
+    .await
+    .map_err(|e| {
+        // Two withdrawals raced past the check above; the open-withdrawal index kept the first.
+        let raced = matches!(&e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23505"));
+        if raced {
+            Error::Lifecycle(format!("{fact_id}: this finding is already withdrawn"))
+        } else {
+            e.into()
+        }
+    })?;
+    Ok(json!({"fact_id": fact_id, "withdrawal_id": id, "reason": reason, "withdrawn_at": at.to_rfc3339()}))
 }
 
-/// Restore the profile's withdrawn finding `fact_id`: it shows again everywhere. 404 when it is not
-/// withdrawn now.
-pub async fn restore(conn: &mut PgConnection, profile_id: Uuid, fact_id: &str, actor: Option<Uuid>) -> Result<Value> {
+/// Restore the profile's withdrawn finding `fact_id`: it shows again everywhere. `withdrawal_id` names
+/// the withdrawal the person reviewed; when it is no longer the open one (restored meanwhile, perhaps
+/// withdrawn again with another reason) nothing changes and the answer is 409, so a restore never ends a
+/// withdrawal nobody reviewed. 404 when the finding is not withdrawn now.
+pub async fn restore(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    fact_id: &str,
+    withdrawal_id: Uuid,
+    actor: Option<Uuid>,
+) -> Result<Value> {
     check_fact_id(fact_id)?;
     let at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "update genome_finding_withdrawal set restored_at = greatest(now(), withdrawn_at), restored_by = $3 \
-         where profile_id = $1 and fact_id = $2 and restored_at is null returning restored_at",
+        "update genome_finding_withdrawal set restored_at = greatest(now(), withdrawn_at), restored_by = $4 \
+         where id = $3 and profile_id = $1 and fact_id = $2 and restored_at is null returning restored_at",
     )
     .bind(profile_id)
     .bind(fact_id)
+    .bind(withdrawal_id)
     .bind(actor)
     .fetch_optional(&mut *conn)
     .await?;
-    match at {
-        Some(at) => Ok(json!({"fact_id": fact_id, "restored_at": at.to_rfc3339()})),
-        None => Err(Error::NotFound(format!("{fact_id}: this finding is not withdrawn"))),
+    if let Some(at) = at {
+        return Ok(json!({"fact_id": fact_id, "withdrawal_id": withdrawal_id, "restored_at": at.to_rfc3339()}));
     }
+    let open: Option<i32> = sqlx::query_scalar(
+        "select 1 from genome_finding_withdrawal where profile_id = $1 and fact_id = $2 and restored_at is null",
+    )
+    .bind(profile_id)
+    .bind(fact_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Err(match open {
+        Some(_) => Error::Lifecycle(format!(
+            "{fact_id}: this finding was withdrawn again since you looked; reload to see why"
+        )),
+        None => Error::NotFound(format!("{fact_id}: this finding is not withdrawn")),
+    })
 }
 
-/// One withdrawn finding as the page lists it: what it said and why it was withdrawn.
-fn listed(r: &FindingRow, reason: &str, at: &DateTime<Utc>) -> Value {
+/// One withdrawn finding as the page lists it: what it said and why it was withdrawn. Its value and
+/// PRS status are those of [`finding_out`], so a PRS outside its validated coverage stays refused here too.
+fn listed(r: &FindingRow, id: Uuid, reason: &str, at: &DateTime<Utc>) -> Value {
     let fact = &r.fact.0;
-    let value = fact.get("value").cloned().unwrap_or(Value::Null);
+    let out = finding_out(r);
+    let value = out.get("value").cloned().unwrap_or(Value::Null);
     json!({
+        "withdrawal_id": id,
+        "prs": out.get("prs").cloned().unwrap_or(Value::Null),
         "fact_id": r.fact_id,
         "category": r.category,
         "gene": r.gene,
@@ -169,8 +204,8 @@ pub async fn list_withdrawn(
     profile_id: Uuid,
     withheld: impl Fn(&FindingRow) -> bool,
 ) -> Result<(Vec<Value>, usize)> {
-    let reasons: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
-        "select fact_id, reason, withdrawn_at from genome_finding_withdrawal \
+    let reasons: Vec<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "select id, fact_id, reason, withdrawn_at from genome_finding_withdrawal \
          where profile_id = $1 and restored_at is null order by withdrawn_at desc, fact_id",
     )
     .bind(profile_id)
@@ -179,7 +214,7 @@ pub async fn list_withdrawn(
     let rows = rows_withdrawn(&mut *conn, profile_id).await?;
     let mut out = Vec::new();
     let mut hidden = 0;
-    for (fact_id, reason, at) in &reasons {
+    for (id, fact_id, reason, at) in &reasons {
         // The newest source of the finding speaks for it, as on the page.
         let Some(row) = rows
             .iter()
@@ -191,7 +226,7 @@ pub async fn list_withdrawn(
         if withheld(row) {
             hidden += 1;
         } else {
-            out.push(listed(row, reason, at));
+            out.push(listed(row, *id, reason, at));
         }
     }
     Ok((out, hidden))

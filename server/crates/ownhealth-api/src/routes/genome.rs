@@ -6,7 +6,7 @@
 //! POST /api/profiles/{p}/genome/consent {ui?, agents?}   owner (or guardian of a minor), step-up
 //! GET  /api/profiles/{p}/genome/withdrawn               read:genome
 //! POST /api/profiles/{p}/genome/findings/{fact_id}/withdraw {reason}   read:genome + write, never a token
-//! POST /api/profiles/{p}/genome/findings/{fact_id}/restore             read:genome + write, never a token
+//! POST /api/profiles/{p}/genome/findings/{fact_id}/restore {withdrawal_id} read:genome + write, never a token
 //! ```
 //!
 //! A browser session is gated by the profile's UI switch, a token by the agents switch (mcp.md 9.7).
@@ -29,11 +29,12 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind, majority, set_genome_switches};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::{Error, Result as CoreResult};
-use ownhealth_genome::findings::visible_rows;
+use ownhealth_genome::findings::{current_rows_of, visible_rows};
 use ownhealth_genome::{EVIDENCE, FindingsQuery, Gate, NOTICE, VariantQuery, gate_for, withheld_reason};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use std::collections::HashMap;
+use uuid::Uuid;
 
 use super::auth::{Body, Check, Fail, R, detail, ok};
 use crate::extract::Caller;
@@ -405,17 +406,12 @@ async fn finding_writer(
         .require(&mut *tx, p, Some("read:genome"), Some("write"))
         .await?;
     let gate = gate(rt, &mut *tx, &perm, principal).await?;
-    let withheld = sqlx::query_as::<_, (bool, bool, bool)>(
-        "select f.sensitive, f.adult_onset, f.carrier from genome_finding f where f.profile_id = $1 and f.fact_id = $2",
-    )
-    .bind(perm.profile.id)
-    .bind(fact_id)
-    .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .any(|(sensitive, adult_onset, carrier)| {
-        (gate.minor && (sensitive || adult_onset || carrier)) || (sensitive && !gate.sensitive)
-    });
+    // Only the finding's current rows count: an older sensitive row superseded by a normal one does not
+    // hide the finding the page shows.
+    let withheld = current_rows_of(&mut *tx, perm.profile.id, fact_id)
+        .await?
+        .iter()
+        .any(|r| withheld_reason(r, &gate).is_some());
     if withheld {
         return Err(Error::NotFound(format!("{fact_id}: not a genome finding of this profile")).into());
     }
@@ -441,11 +437,20 @@ pub async fn withdraw_finding(rt: &Runtime, principal: &Principal, p: &str, fact
     Ok(out)
 }
 
-/// `POST /profiles/{p}/genome/findings/{fact_id}/restore` for one principal.
-pub async fn restore_finding(rt: &Runtime, principal: &Principal, p: &str, fact_id: &str) -> R<Value> {
+/// `POST /profiles/{p}/genome/findings/{fact_id}/restore` for one principal. `withdrawal_id` names the
+/// withdrawal the person reviewed; 409 when it is no longer the open one.
+pub async fn restore_finding(
+    rt: &Runtime,
+    principal: &Principal,
+    p: &str,
+    fact_id: &str,
+    withdrawal_id: Uuid,
+) -> R<Value> {
     let mut tx = rt.pool.begin().await?;
     let perm = finding_writer(&mut tx, rt, principal, p, fact_id).await?;
-    let out = ownhealth_genome::withdrawal::restore(&mut tx, perm.profile.id, fact_id, principal.user_id).await?;
+    let out =
+        ownhealth_genome::withdrawal::restore(&mut tx, perm.profile.id, fact_id, withdrawal_id, principal.user_id)
+            .await?;
     let mut e = event(
         principal,
         &perm,
@@ -502,8 +507,16 @@ async fn genome_restore(
     State(rt): State<Runtime>,
     Caller(c): Caller,
     Path((p, fact_id)): Path<(String, String)>,
+    Body(body): Body<Map<String, Value>>,
 ) -> Result<Response, Fail> {
-    ok(restore_finding(&rt, &c, &p, &fact_id).await?)
+    let Some(withdrawal_id) = body
+        .get("withdrawal_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Err(Error::Invalid("withdrawal_id: name the withdrawal you reviewed".into()).into());
+    };
+    ok(restore_finding(&rt, &c, &p, &fact_id, withdrawal_id).await?)
 }
 
 async fn genome_overview(State(rt): State<Runtime>, Caller(c): Caller, Path(p): Path<String>, Query(q): Params) -> R {

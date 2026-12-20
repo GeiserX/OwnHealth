@@ -178,6 +178,18 @@ pub async fn visible_rows(
         .await?)
 }
 
+/// The current rows of the profile's finding `fact_id`, withdrawn or not, ungated: what a withdrawal or a
+/// restore acts on. A superseded row, or one of a retracted dataset, is not among them.
+pub async fn current_rows_of(conn: &mut PgConnection, profile_id: Uuid, fact_id: &str) -> Result<Vec<FindingRow>> {
+    let sql = format!("{FINDING_COLUMNS} and {} and f.fact_id = $3", visible_sql("f", "$2"));
+    Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(None::<DateTime<Utc>>)
+        .bind(fact_id)
+        .fetch_all(conn)
+        .await?)
+}
+
 /// The current finding rows of the profile that are withdrawn now, ungated: what the Genome page lists
 /// apart, with the reason.
 pub async fn rows_withdrawn(conn: &mut PgConnection, profile_id: Uuid) -> Result<Vec<FindingRow>> {

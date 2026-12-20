@@ -493,6 +493,8 @@ async fn a_finding_is_withdrawn_with_a_reason_audited_and_restored() -> R {
         .await?;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["fact_id"], cyp.as_str());
+    let wid = body["withdrawal_id"].as_str().unwrap_or_default().to_string();
+    assert!(uuid::Uuid::parse_str(&wid).is_ok(), "{body}");
     let (s, _) = env.post(&alex, &uri, json!({"reason": "twice"})).await?;
     assert_eq!(s, StatusCode::CONFLICT);
 
@@ -502,6 +504,7 @@ async fn a_finding_is_withdrawn_with_a_reason_audited_and_restored() -> R {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(body["items"][0]["gene"], "CYP2C19");
     assert_eq!(body["items"][0]["reason"], "a clinical test did not confirm it");
+    assert_eq!(body["items"][0]["withdrawal_id"], wid.as_str());
     assert_eq!(body["withheld"], 0);
 
     // An agent never sees it, and never withdraws or restores.
@@ -510,7 +513,7 @@ async fn a_finding_is_withdrawn_with_a_reason_audited_and_restored() -> R {
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     assert!(!genes(&seen).iter().any(|g| g == "CYP2C19"));
-    let refused = genome::restore_finding(&env.rt, &agent, "alex", &cyp).await;
+    let refused = genome::restore_finding(&env.rt, &agent, "alex", &cyp, uuid::Uuid::nil()).await;
     let res = axum::response::IntoResponse::into_response(refused.err().ok_or_else(|| anyhow::anyhow!("allowed"))?);
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
@@ -540,13 +543,16 @@ async fn a_finding_is_withdrawn_with_a_reason_audited_and_restored() -> R {
         .await?;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    let (s, body) = env
-        .post(
-            &alex,
-            &format!("/api/profiles/alex/genome/findings/{cyp}/restore"),
-            json!({}),
-        )
-        .await?;
+    // A restore names the withdrawal the person reviewed; another one, or none, changes nothing.
+    let restore = format!("/api/profiles/alex/genome/findings/{cyp}/restore");
+    let (s, body) = env.post(&alex, &restore, json!({})).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let other = uuid::Uuid::new_v4().to_string();
+    let (s, body) = env.post(&alex, &restore, json!({"withdrawal_id": other})).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    let (_, body) = env.get(&alex, "/api/profiles/alex/genome").await?;
+    assert!(!genes(&body).iter().any(|g| g == "CYP2C19"), "still withdrawn");
+    let (s, body) = env.post(&alex, &restore, json!({"withdrawal_id": wid})).await?;
     assert_eq!(s, StatusCode::OK, "{body}");
     let (_, body) = env.get(&alex, "/api/profiles/alex/genome").await?;
     assert!(genes(&body).iter().any(|g| g == "CYP2C19"), "back on the page");

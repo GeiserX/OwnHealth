@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import { dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
 import assert from 'node:assert/strict';
-import { groupHla, hlaMoreInOwnGenome, hlaResult } from '../src/lib/logic/genome.ts';
+import { groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
 import { COVERAGE_REASONS, genomeEmpty, gridCall, limitLines, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
 
@@ -137,6 +137,27 @@ test('one HLA row per gene: the typing once, every tested allele, the lowest con
 	assert.equal(input[1].call_state, 'ref');
 	assert.equal(hlaResult(b.value?.alleles as string[], b.hla_markers ?? [], en), 'HLA-B*07:02 · HLA-B*44:02 · B*58:01 ' + en('i2_absent') + ' · B*57:01 ' + en('i2_present') + ' · B*15:02 ' + en('i2_absent'));
 	assert.equal(rows[2].hla_markers?.length, 1);
+});
+
+test('an HLA row keeps each marker source and every typing whole', () => {
+	const hla = (id: string, src: string, marker: string, alleles: string[]) => ({
+		id,
+		src,
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'medium',
+		call_state: 'ref',
+		value: { alleles, marker, present: false }
+	});
+	const homozygous = ['HLA-B*07:02', 'HLA-B*07:02'];
+	const same = groupHla([hla('f_1', 'src_a', 'HLA-B*58:01', homozygous), hla('f_2', 'src_b', 'HLA-B*57:01', homozygous)]);
+	assert.deepEqual(same[0].hla_markers?.map((m) => m.src), ['src_a', 'src_b']);
+	assert.deepEqual(same[0].value?.alleles, homozygous, 'a repeated allele is kept');
+	assert.equal(hlaTyping(same[0].value?.alleles as string[], same[0].hla_markers ?? []), 'HLA-B*07:02 · HLA-B*07:02');
+	const other = ['HLA-B*44:02', 'HLA-B*08:01'];
+	const differ = groupHla([hla('f_1', 'src_a', 'HLA-B*58:01', homozygous), hla('f_2', 'src_b', 'HLA-B*57:01', other)]);
+	assert.deepEqual(differ[0].value?.alleles, homozygous, 'never a union neither file reported');
+	assert.equal(hlaTyping(differ[0].value?.alleles as string[], differ[0].hla_markers ?? []), 'HLA-B*07:02 · HLA-B*07:02 / HLA-B*44:02 · HLA-B*08:01');
 });
 
 test('the page says where HLA-C and class II are until the file carries them', () => {
