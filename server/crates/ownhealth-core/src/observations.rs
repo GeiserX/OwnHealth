@@ -625,6 +625,9 @@ pub struct Edited {
     pub pin_identity: bool,
     /// The reviewer explicitly supplied `method` in the edit.
     pub method: bool,
+    /// The row's method was derived (`RefBasis::method_derived`) before this edit, which may clear
+    /// `ref_basis`: the judge carries the origin through range, bound and unit edits (issue 397).
+    pub previous_method_derived: bool,
     /// Optional language override for analyte/range resolution (e.g. an MCP proposal's language).
     pub lang: Option<String>,
 }
@@ -910,6 +913,7 @@ impl ObservationEdit {
         // Capture the reviewer-pinned analyte flag BEFORE `clear_reference_range()` clears
         // `ref_basis` when `printed_ref_range` is set to null.
         let had_keep_identity = obs.ref_basis.as_ref().is_some_and(|b| b.keep_identity);
+        edited.previous_method_derived = obs.ref_basis.as_ref().is_some_and(|b| b.method_derived);
         let range = changed(&self.printed_ref_range, &obs.printed_ref_range);
         let low = changed(&self.ref_low, &obs.ref_low);
         let high = changed(&self.ref_high, &obs.ref_high);

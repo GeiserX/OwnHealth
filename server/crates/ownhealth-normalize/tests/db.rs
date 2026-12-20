@@ -3365,6 +3365,40 @@ async fn rederive_reads_unreadable_unit_text_on_a_unitless_test_as_the_import_do
     Ok(())
 }
 
+/// #397: a method the LOINC the source sent implies is as explicit as a printed method, never
+/// alias-derived; the same method an alias gave is.
+#[tokio::test]
+async fn a_method_from_an_explicit_code_is_not_alias_derived() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let direct = AliasIn {
+        lang: None,
+        ..alias(f.household_id, "LDL casa", "ldl_c", Some("18262-6"))
+    };
+    add_alias(&mut tx, &direct).await?;
+    let derived = |n: &Normalized| n.observation.ref_basis.as_ref().map(|b| b.method_derived);
+    let coded = row_with(
+        &mut tx,
+        &f,
+        "LDL colesterol",
+        "97",
+        Some("mg/dL"),
+        Some("< 130"),
+        Opt {
+            loinc: Some("18262-6"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(coded.observation.method.as_deref(), Some("direct"));
+    assert_eq!(derived(&coded), Some(false));
+    let aliased = row_with(&mut tx, &f, "LDL casa", "97", Some("mg/dL"), Some("< 130"), Opt::default()).await?;
+    assert_eq!(aliased.observation.method.as_deref(), Some("direct"));
+    assert_eq!(derived(&aliased), Some(true));
+    Ok(())
+}
+
 /// Issue 391: a start after an upgrade queues one re-derivation per profile whose rows an earlier
 /// version derived, and only once per version: a row the job leaves unchanged keeps its old
 /// version, and its job keeps later starts from queueing the profile again.
@@ -3401,12 +3435,23 @@ async fn test_rows_an_earlier_version_derived_are_queued_once_for_rederivation()
         .fetch_one(&mut *tx)
         .await?;
     assert_eq!(payload, json!({"profile_id": alex.to_string()}));
-    // queued, then done: a later start queues nothing more for this version
+    // queued: a later start queues nothing more for this version
     assert_eq!(enqueue_outdated(&mut tx).await?, 0);
+    // done by a worker that does not say it applied this version (an older one): queued again
     sqlx::query("update job set state = 'done', finished_at = now() where dedupe_key = $1")
         .bind(&key)
         .execute(&mut *tx)
         .await?;
+    assert_eq!(enqueue_outdated(&mut tx).await?, 1);
+    // done by a worker of this version: a later start queues nothing more
+    sqlx::query(
+        "update job set state = 'done', finished_at = now(), \
+         result = jsonb_build_object('changed', 0, 'derivation_version', $2::text) where dedupe_key = $1",
+    )
+    .bind(&key)
+    .bind(derivation_version())
+    .execute(&mut *tx)
+    .await?;
     assert_eq!(enqueue_outdated(&mut tx).await?, 0);
     // the job the start queued re-derives the row
     assert_eq!(rederive(&mut tx, Some(alex), None).await?, 1);
@@ -3456,6 +3501,39 @@ async fn test_rederive_never_publishes_an_implausible_value() -> R {
         &mut tx,
         "select status, value_canonical from observation where id = $1",
         c.id,
+    )
+    .await?;
+    assert_eq!(kept.try_get::<String, _>("status")?, "current");
+    assert_eq!(kept.try_get::<Option<Decimal>, _>("value_canonical")?, Some(d("14")));
+    // the refusal waits for a person: the profile's re-derivation item lists the kept row
+    let held: Value = sqlx::query_scalar(
+        "select payload->'held' from review_item where kind = 'rederive_diff' and profile_id = $1",
+    )
+    .bind(alex)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(held[0]["old"], json!(c.id.to_string()), "{held}");
+    assert_eq!(held[0]["reason"], "implausible", "{held}");
+    assert_eq!(held[0]["changed"]["value_canonical"], json!(["14", "1.4"]), "{held}");
+
+    // a row whose analyte a reviewer pinned keeps its identity, never an unchecked value
+    let mut pinned = o.clone();
+    pinned.printed_name = "Hb pinned".into();
+    pinned.ref_basis = Some(serde_json::from_value(
+        json!({"source": "printed", "lang": "es", "keep_identity": true}),
+    )?);
+    let p = commit_observation(
+        &mut tx,
+        &pinned,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
+    let kept = observation(
+        &mut tx,
+        "select status, value_canonical from observation where id = $1",
+        p.id,
     )
     .await?;
     assert_eq!(kept.try_get::<String, _>("status")?, "current");

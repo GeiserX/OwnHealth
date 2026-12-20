@@ -341,6 +341,13 @@ async fn normalize_with_previous(
             || row.loinc.is_some_and(|l| old.loinc.as_deref() != Some(l))
     });
     let keep_prev_identity = prev_basis.as_ref().is_some_and(|b| b.keep_identity) && !identity_changed;
+    // a correction passes the stored method back: one an alias, a name word or a unit note gave is
+    // derived again from the corrected inputs, never taken as the source's (issue 397)
+    let inherited_derived = prev_basis.as_ref().is_some_and(|b| b.method_derived)
+        && previous.is_some_and(|old| old.method.as_deref() == row.method);
+    let source_method = if inherited_derived { None } else { row.method };
+    // the code passed back with an inherited method is the stored one, not a code someone gave now
+    let given_code = if inherited_derived && !loinc_edited { None } else { row.loinc };
     let prev_reexpressed = prev_basis.as_ref().is_some_and(|b| b.reexpressed);
     let prev_unit_cleared = prev_basis.as_ref().is_some_and(|b| b.unit_cleared);
     let kept_with_basis = match (kept_range, prev_basis) {
@@ -455,7 +462,7 @@ async fn normalize_with_previous(
             printed_flag: row.printed_flag,
             lang: row.lang,
             specimen: row.specimen,
-            method: row.method,
+            method: source_method,
             provider: row.provider,
             loinc: row.loinc,
             household_id: prof.household_id,
@@ -507,7 +514,7 @@ async fn normalize_with_previous(
         basis.keep_identity = true;
     }
     // the method's origin: the source's, or one an alias, a name word or a unit note gave (issue 397)
-    basis.method_derived = !basis.keep_method && derived.method.is_some() && derived.method.as_deref() != row.method;
+    basis.method_derived = !basis.keep_method && method_was_derived(derived.method.as_deref(), source_method, given_code);
     let interpretation = stored_flag(derived.interpretation, &basis, row.printed_flag);
     let mut observation = ObservationIn {
         profile_id: row.profile_id,
@@ -1807,8 +1814,23 @@ async fn derived_layer(
     }
     derived.interpretation = stored_flag(derived.interpretation.take(), resolved.basis(), x.printed_flag);
     let implausible = checks.iter().any(|c| c.name == "plausibility" && !c.ok);
-    let method_derived = derived.method.is_some() && derived.method.as_deref() != method;
+    let method_derived = method_was_derived(derived.method.as_deref(), method, keep_code);
     Ok(Some((derived, implausible, method_derived)))
+}
+
+/// Whether `method`, the method a derivation stored, came from an alias, a method word in the name
+/// or a note in the unit (issue 397): not the source's (`source`), and not the method of the LOINC
+/// the source or a person gave (`loinc`), which is as explicit as a printed method.
+fn method_was_derived(method: Option<&str>, source: Option<&str>, loinc: Option<&str>) -> bool {
+    let Some(m) = method else {
+        return false;
+    };
+    let code_method = loinc
+        .filter(|l| !l.is_empty())
+        .and_then(|l| tables::loinc_codes().get(l))
+        .map(|c| c.method.as_str())
+        .filter(|cm| !cm.is_empty());
+    source != Some(m) && code_method != Some(m)
 }
 
 /// The reader of the `referenceRange`s of an Observation or one of its components, as the FHIR
@@ -2628,7 +2650,10 @@ pub fn judge<'c>(
                 specimen: obs.specimen.as_deref(),
                 method: obs.method.as_deref(),
                 method_edited: keep_method,
-                method_derived: obs.ref_basis.as_ref().is_some_and(|b| b.method_derived),
+                // an edit of the range, bounds or unit may have cleared the basis: its origin
+                // before the edit still holds
+                method_derived: edited.previous_method_derived
+                    || obs.ref_basis.as_ref().is_some_and(|b| b.method_derived),
                 loinc: obs.loinc.as_deref(),
                 received,
                 lang: doc_lang,
@@ -2745,6 +2770,25 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         .fetch_all(&mut *conn)
         .await?;
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
+    // rows whose re-derived value the plausibility check refused: kept, and left for a person
+    let mut held: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
+    let hold = |held: &mut indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)>,
+                r: &Observation,
+                household_id: Uuid,
+                value: Option<Decimal>| {
+        held.entry(r.profile_id)
+            .or_insert_with(|| (household_id, Vec::new()))
+            .1
+            .push(json!({
+                "old": r.id.to_string(),
+                "src": r.src_id,
+                "reason": "implausible",
+                "changed": {"value_canonical": [
+                    r.value_canonical.map(|v| v.to_string()),
+                    value.map(|v| v.to_string()),
+                ]},
+            }));
+    };
     for row in rows {
         let r = &row.o;
         let lang = known_lang(row.doc_lang.as_deref());
@@ -2779,6 +2823,13 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 (Some(value), Some(from), Some(to)) => crate::convert(value, from, to, &r.alias_group)?,
                 _ => None,
             };
+            // a pinned analyte keeps its identity, never an unchecked value (issue 378)
+            if value_canonical != r.value_canonical
+                && value_canonical.is_some_and(|v| crate::implausible_in(&r.alias_group, v))
+            {
+                hold(&mut held, r, row.household_id, value_canonical);
+                continue;
+            }
             let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
                 value: r.value_num,
                 comparator: r.value_cmp.as_deref(),
@@ -2830,6 +2881,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             // (issue 378): a unit read on another scale would replace a sound value with one a
             // thousand times off. The row keeps its stored value until a person reviews it.
             if implausible && derived.value_canonical != r.value_canonical {
+                hold(&mut held, r, row.household_id, derived.value_canonical);
                 continue;
             }
             if fhir_import && derived.unit_ucum.is_none() {
@@ -2906,15 +2958,23 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             }));
     }
     let mut total = 0i64;
+    // a profile whose only rows were refused still gets its item: the refusal waits for a person
+    for (pid, (household_id, _)) in &held {
+        changes.entry(*pid).or_insert_with(|| (*household_id, Vec::new()));
+    }
     for (pid, (household_id, items)) in changes {
         total += items.len() as i64;
+        let mut payload = json!({"derivation_version": version, "rows": items});
+        if let Some((_, kept)) = held.shift_remove(&pid) {
+            payload["held"] = Value::Array(kept);
+        }
         create_item(
             &mut *conn,
             &ReviewItemIn {
                 kind: "rederive_diff".into(),
                 household_id: Some(household_id),
                 profile_id: Some(pid),
-                payload: json!({"derivation_version": version, "rows": items}),
+                payload,
                 ..Default::default()
             },
         )
@@ -2975,7 +3035,9 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
         let mut tx = ctx.pool.begin().await?;
         let changed = rederive(&mut tx, profile_id, None).await?;
         tx.commit().await?;
-        Ok(Some(json!({"changed": changed})))
+        // the version these rules applied: a start queues a profile again until a worker of this
+        // version has run it (`enqueue_outdated`)
+        Ok(Some(json!({"changed": changed, "derivation_version": derivation_version()})))
     })
 }
 
@@ -2986,28 +3048,39 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
 /// the next start from queueing that profile again. Returns how many jobs it queued.
 pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     let version = derivation_version();
+    // Two starts at once: the lock holds the check and the inserts in one transaction, so the second
+    // start sees the first one's jobs, whatever state they reached.
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtext('normalize.rederive:' || $1))")
+        .bind(&version)
+        .execute(&mut *tx)
+        .await?;
+    // A finished job counts only when a worker of this version ran it and says so: an older worker
+    // that claimed it applied its own rules.
     let profiles: Vec<Uuid> = sqlx::query_scalar(
         "select distinct o.profile_id from observation o \
          where o.status = 'current' and o.superseded_at is null and o.category = 'laboratory' \
          and o.derivation_version <> $1 \
          and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
            and j.dedupe_key = 'normalize.rederive:' || $1 || ':' || o.profile_id::text \
-           and j.state in ('queued', 'running', 'done'))",
+           and (j.state in ('queued', 'running') \
+             or (j.state = 'done' and j.result->>'derivation_version' = $1)))",
     )
     .bind(&version)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut *tx)
     .await?;
     let mut queued = 0;
     for pid in profiles {
         let key = format!("normalize.rederive:{version}:{pid}");
         let payload = json!({"profile_id": pid.to_string()});
-        if jobs::enqueue(&mut *conn, "normalize.rederive", &payload, EnqueueOptions::dedupe(&key))
+        if jobs::enqueue(&mut tx, "normalize.rederive", &payload, EnqueueOptions::dedupe(&key))
             .await?
             .is_some()
         {
             queued += 1;
         }
     }
+    tx.commit().await?;
     Ok(queued)
 }
 

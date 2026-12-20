@@ -53,7 +53,7 @@ pub use store::{
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.7";
+pub const NORMALIZER_VERSION: &str = "0.1.8";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -1044,6 +1044,14 @@ pub fn interpretation(x: &JudgeIn<'_>) -> (Option<String>, Vec<Check>) {
         checks.push(ok("flag"));
     }
     (interp.map(String::from), checks)
+}
+
+/// True when `value`, in the canonical unit of `alias_group`, is outside that group's plausibility
+/// limits (the `plausibility` check a derivation runs). An unknown group checks nothing.
+pub(crate) fn implausible_in(alias_group: &str, value: Decimal) -> bool {
+    tables::groups()
+        .get(alias_group)
+        .is_some_and(|g| plausibility(value, g, "").iter().any(|c| !c.ok))
 }
 
 fn plausibility(v: Decimal, g: &tables::Group, unit: &str) -> Vec<Check> {
