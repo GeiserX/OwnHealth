@@ -2771,6 +2771,9 @@ pub fn judge<'c>(
                     b.carried_ucum = basis.carried_ucum;
                     b.reexpressed = basis.reexpressed;
                     b.unit_cleared = basis.unit_cleared;
+                    // the resource's fact, never the last judgement's (issue 432): the judge decides
+                    // again on this edit whether it is assumed away or leaves the row unjudged
+                    b.pregnancy_range_sent = basis.pregnancy_range_sent_beside();
                     b
                 }
                 None => {
