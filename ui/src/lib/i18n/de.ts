@@ -2219,6 +2219,7 @@ export const de: Table = {
 	med_check: "Arzneimittel prüfen",
 	med_pgx_open: "Pharmakogenomik zu diesem Arzneimittel, aus OwnGenome. Öffnet die Arzneimittelprüfung.",
 	med_pgx_na: "{gene}: nicht bewertet",
+	med_code_match: "Code aus der Arzneimitteltabelle speichern: {name} · RxNorm {code}",
 	med_codes: "Codes, wie die Quelle sie gesendet hat",
 	med_f_kind: "Art",
 	med_k_medication: "Arzneimittel",
