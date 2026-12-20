@@ -479,7 +479,10 @@ fn lax_record(
             Field::OptSchedule => {
                 // the shape here; the days and times themselves are checked by the record's model
                 let parsed: Result<ownhealth_core::records::MedSchedule, _> = serde_json::from_value(v.clone());
-                match parsed.map_err(|e| e.to_string()).and_then(|sc| sc.validate().map_err(|e| e.to_string())) {
+                match parsed
+                    .map_err(|e| e.to_string())
+                    .and_then(|sc| sc.validate().map_err(|e| e.to_string()))
+                {
                     Ok(()) => {}
                     Err(msg) => fail(loc, "value_error", &msg),
                 }

@@ -186,7 +186,9 @@ impl MedSchedule {
             .iter()
             .map(|d| WEEKDAYS.iter().position(|w| w == d))
             .collect::<Option<_>>()
-            .ok_or_else(|| Error::Invalid("schedule.days: each day is one of mon, tue, wed, thu, fri, sat, sun".into()))?;
+            .ok_or_else(|| {
+                Error::Invalid("schedule.days: each day is one of mon, tue, wed, thu, fri, sat, sun".into())
+            })?;
         if order.windows(2).any(|w| w[0] >= w[1]) {
             return Err(Error::Invalid("schedule.days: each day once, in week order".into()));
         }
@@ -194,8 +196,12 @@ impl MedSchedule {
             let b = t.as_bytes();
             b.len() == 5
                 && b[2] == b':'
-                && t[..2].parse::<u8>().is_ok_and(|h| h < 24 && b[0].is_ascii_digit() && b[1].is_ascii_digit())
-                && t[3..].parse::<u8>().is_ok_and(|m| m < 60 && b[3].is_ascii_digit() && b[4].is_ascii_digit())
+                && t[..2]
+                    .parse::<u8>()
+                    .is_ok_and(|h| h < 24 && b[0].is_ascii_digit() && b[1].is_ascii_digit())
+                && t[3..]
+                    .parse::<u8>()
+                    .is_ok_and(|m| m < 60 && b[3].is_ascii_digit() && b[4].is_ascii_digit())
         };
         if self.times.len() > 12 || !self.times.iter().all(|t| clock(t)) {
             return Err(Error::Invalid("schedule.times: up to 12 times of day as HH:MM".into()));
@@ -1053,7 +1059,10 @@ mod schedule_tests {
     use super::MedSchedule;
 
     fn sched(days: &[&str], times: &[&str]) -> MedSchedule {
-        MedSchedule { days: days.iter().map(|d| d.to_string()).collect(), times: times.iter().map(|t| t.to_string()).collect() }
+        MedSchedule {
+            days: days.iter().map(|d| d.to_string()).collect(),
+            times: times.iter().map(|t| t.to_string()).collect(),
+        }
     }
 
     #[test]
