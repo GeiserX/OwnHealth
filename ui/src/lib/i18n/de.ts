@@ -485,6 +485,7 @@ export const de: Table = {
 	household: "Haushalt",
 	views: "Ansichten",
 	search: "Werte, Dokumente, Gene, Arzneimittel suchen…",
+	sg_all: "Nach „{q}“ suchen",
 	asof: "Stand",
 	toreview: "Zu prüfen",
 	nav_dash: "Gesundheit auf einen Blick",

@@ -485,6 +485,7 @@ export const pt: Table = {
 	household: "Agregado familiar",
 	views: "Vistas",
 	search: "Pesquisar valores, documentos, genes, medicamentos…",
+	sg_all: "Pesquisar «{q}»",
 	asof: "À data de",
 	toreview: "Por rever",
 	nav_dash: "Saúde num relance",
