@@ -511,7 +511,8 @@
   "cpic": {
    "source": "CPIC API https://api.cpicpgx.org/v1",
    "license": "CC0-1.0 (https://github.com/cpicpgx/cpic-data/blob/main/LICENSE.md)",
-   "retrieved": "2026-11-07"
+   "retrieved": "2026-11-07",
+   "sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
   }
  },
  "bodies": {
