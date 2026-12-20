@@ -44,7 +44,8 @@
 	// v0.3 calculators: published formulas on this profile's labs (read:labs), computed on read.
 	const calcs = new Loader<Calculators>();
 	let unitIdx = $state(0);
-	let adding = $state(false);
+	// ?add=1 (the first-run card's "Add a value by hand") opens the form at once
+	let adding = $state(page.url.searchParams.get('add') === '1');
 	// the value being corrected or withdrawn from the table, and what the last change did
 	let fixing = $state<{ id: string; mode: 'correct' | 'retract' } | null>(null);
 	let fixed = $state('');
@@ -289,7 +290,7 @@
 			{#if profile && profile.role !== 'viewer'}<button class="btn" onclick={() => (adding = !adding)} aria-expanded={adding}>{t('me_add_value')}</button>{/if}
 		</div>
 	</div>
-	{#if adding && profile}
+	{#if adding && profile && canWrite}
 		<div class="card" style="margin-bottom:12px">
 			<h3>{t('me_add_value')}</h3>
 			<!-- a form belongs to one profile: another profile gets a fresh one -->
