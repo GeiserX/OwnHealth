@@ -1247,6 +1247,30 @@ fn the_quickstart_gives_the_app_its_folders_with_the_tested_command() -> R {
     Ok(())
 }
 
+/// The setup script takes the project name, base URL and published port from Compose itself, so a
+/// `.env` that interpolates (`OWNHEALTH_HTTP_PORT=${PORT:-8080}`) names the same keyring folder and
+/// waits on the same port as `docker compose up`, instead of a hand parse of `.env`.
+#[test]
+fn the_setup_script_reads_its_values_from_compose_not_from_env_text() -> R {
+    let script = std::fs::read_to_string(root().join("scripts/setup.sh"))?;
+    for needle in [
+        "config=$(docker compose config",
+        "sed -n 's/^name: //p'",
+        "OWNHEALTH_BASE_URL: ",
+        "docker compose port app 8080",
+        "http://$host:$port/readyz",
+    ] {
+        assert!(script.contains(needle), "scripts/setup.sh lacks `{needle}`");
+    }
+    for needle in ["env_value", "^$1=\" .env", "127.0.0.1:$port/readyz"] {
+        assert!(
+            !script.contains(needle),
+            "scripts/setup.sh still parses .env by hand: `{needle}`"
+        );
+    }
+    Ok(())
+}
+
 /// A shell text with each backslash-newline continuation joined to the next line, less that line's
 /// indent. Every other newline stays, so a command broken inside its quoted script does not match.
 fn join_continued_lines(text: &str) -> String {
