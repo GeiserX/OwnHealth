@@ -248,6 +248,7 @@ async fn supplement_plan_lifecycle_links_course_without_mutating_medications() -
             schedule_text: Some("daily".into()),
             prescriber: None,
             codes: None,
+            schedule: None,
             decision: None,
             decision_reason: None,
             decision_on: None,
