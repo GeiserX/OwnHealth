@@ -101,6 +101,17 @@ impl Record {
         })
     }
 
+    /// A gVCF reference block: no ALT, or only `<NON_REF>` / `<*>`.
+    pub fn is_block(&self) -> bool {
+        self.alts.is_empty() || self.alts.iter().all(|a| a == "<NON_REF>" || a == "<*>")
+    }
+
+    /// Whether the record reaches past its REF bases (SVLEN, END or a symbolic allele of unknown length)
+    /// and is no reference block: the records a tabix index may not place by their reach.
+    pub fn reaches_past_ref(&self) -> bool {
+        !self.is_block() && self.reach > self.pos.saturating_add(self.reference.len().max(1) as i64 - 1)
+    }
+
     /// REF then ALT (pysam's `alleles`).
     pub fn alleles(&self) -> Vec<&str> {
         std::iter::once(self.reference.as_str())

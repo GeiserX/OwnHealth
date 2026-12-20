@@ -302,7 +302,7 @@ fn open_text(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
 
 /// [`open_text`] over any reader read front to back, such as a stored blob: the gzip magic is
 /// peeked from the buffer, so nothing is read twice and no copy goes to disk.
-fn text_reader(r: impl Read + Send + 'static) -> io::Result<Box<dyn BufRead + Send>> {
+pub(crate) fn text_reader(r: impl Read + Send + 'static) -> io::Result<Box<dyn BufRead + Send>> {
     let mut r = io::BufReader::new(r);
     let head = r.fill_buf()?;
     Ok(if head.len() >= 2 && head[..2] == [0x1f, 0x8b] {
@@ -313,7 +313,7 @@ fn text_reader(r: impl Read + Send + 'static) -> io::Result<Box<dyn BufRead + Se
 }
 
 /// One line into `buf`; false at the end. A line longer than 1 MiB is refused.
-fn next_line(r: &mut dyn BufRead, buf: &mut String) -> io::Result<bool> {
+pub(crate) fn next_line(r: &mut dyn BufRead, buf: &mut String) -> io::Result<bool> {
     buf.clear();
     let n = r.take(MAX_LINE + 1).read_line(buf)?;
     if n as u64 > MAX_LINE {

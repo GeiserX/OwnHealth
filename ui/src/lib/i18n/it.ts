@@ -1756,7 +1756,7 @@ export const it: Table = {
 	g_lim_unknown_not_negative: "not_on_array e not_covered significano sconosciuto, non negativo.",
 	g_lim_one_position: "Questa ricerca copre una sola posizione; non verifica altre varianti del gene.",
 	g_lim_withheld_minor: "Trattenuto: la regola dei minori riserva questo sito finché la persona non è maggiorenne.",
-	g_lim_withheld_sensitive: "Trattenuto: questo sito è in un gene sensibile e questo profilo non mostra risultati sensibili.",
+	g_lim_withheld_sensitive: "Trattenuto: questo sito è in un gene sensibile o vicino a uno, e questo profilo non mostra risultati sensibili.",
 	err_not_found: "Non esiste più. Ricarica la pagina.",
 	err_blob_missing: "Manca un file salvato, quindi non si può fare. Chi gestisce il server può ripristinare il file da un backup.",
 	err_upload_removed: "Questo caricamento è stato rimosso, quindi il suo esame non si può aggiungere. Carica di nuovo il disco per aggiungerlo.",

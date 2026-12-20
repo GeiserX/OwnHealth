@@ -1756,7 +1756,7 @@ export const de: Table = {
 	g_lim_unknown_not_negative: "not_on_array und not_covered bedeuten unbekannt, nicht negativ.",
 	g_lim_one_position: "Diese Suche umfasst eine Position; andere Varianten des Gens prüft sie nicht.",
 	g_lim_withheld_minor: "Zurückgehalten: Die Regel für Minderjährige hält diese Stelle zurück, bis die Person volljährig ist.",
-	g_lim_withheld_sensitive: "Zurückgehalten: Diese Stelle liegt in einem sensiblen Gen, und dieses Profil zeigt keine sensiblen Befunde.",
+	g_lim_withheld_sensitive: "Zurückgehalten: Diese Stelle liegt in oder nahe einem sensiblen Gen, und dieses Profil zeigt keine sensiblen Befunde.",
 	err_not_found: "Das gibt es nicht mehr. Lade die Seite neu.",
 	err_blob_missing: "Eine gespeicherte Datei fehlt, daher geht das nicht. Wer den Server betreibt, kann die Datei aus einer Sicherung wiederherstellen.",
 	err_upload_removed: "Dieser Upload wurde entfernt, daher lässt sich seine Untersuchung nicht hinzufügen. Lade die Disc erneut hoch, um sie hinzuzufügen.",
