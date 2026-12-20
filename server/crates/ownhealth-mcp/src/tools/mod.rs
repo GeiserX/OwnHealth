@@ -594,6 +594,20 @@ pub async fn db_now(conn: &mut PgConnection) -> ToolResult<DateTime<FixedOffset>
     Ok(now.fixed_offset())
 }
 
+/// The cutoff of the current view: the database's clock, or the newest `recorded_at`,
+/// `superseded_at` or `linked_at` already committed when that is later (`stamp_floor`, migration
+/// 1840). The clock alone is not enough. It can step back: an NTP correction, or a VM guest agent
+/// that resyncs a drifting clock. A write stamped just before the step and committed then carries a
+/// stamp later than every `now()` read for a while after it, so a cutoff of `now()` drops a row
+/// this read can already see. The floor is read before the data, so every row it counts is
+/// visible to the read; a write that commits after it is a later write, as it was before.
+pub async fn current_cutoff(conn: &mut PgConnection) -> ToolResult<DateTime<FixedOffset>> {
+    let at: DateTime<Utc> = sqlx::query_scalar("select greatest(now(), (select max(newest) from stamp_floor))")
+        .fetch_one(conn)
+        .await?;
+    Ok(at.fixed_offset())
+}
+
 /// The latest cutoff `at` or earlier that no cycle write still in flight on `profile_id` can fall
 /// before: just before the start of the oldest transaction of this database holding the shared
 /// per-profile cycle-write advisory lock, when that is earlier. Every cycle writer takes that lock
@@ -1230,7 +1244,7 @@ async fn run(
     };
     if as_of.at.is_none() {
         // pin "now", so every page of a paginated answer sees the same store
-        as_of.at = Some(db_now(&mut *conn).await?);
+        as_of.at = Some(current_cutoff(&mut *conn).await?);
     }
     let secret = rt.settings.secret_key.clone();
     let mut family_history = None;
@@ -1565,7 +1579,7 @@ async fn finish_envelope(
     };
     let pin = match call.as_of.at {
         Some(a) => a,
-        None => db_now(&mut *call.conn).await?,
+        None => current_cutoff(&mut *call.conn).await?,
     };
     // every page carries the family history the first page captured (section 5.3)
     let seal = |after: Value| {

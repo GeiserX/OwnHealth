@@ -34,7 +34,7 @@ use crate::envelope::{ToolError, collect_src_ids, count_facts, dumps, py_float, 
 use crate::limits::{self, Limits, Usage};
 use crate::redact;
 use crate::services::Services;
-use crate::tools::{AsOf, Call, Fail, Meta, db_now, finish, parse_as_of, token_event};
+use crate::tools::{AsOf, Call, Fail, Meta, current_cutoff, finish, parse_as_of, token_event};
 use crate::v2_contract;
 
 pub const MINUTE: u64 = 60_000;
@@ -203,7 +203,7 @@ async fn make_call<'c>(
     lim: Limits,
 ) -> Result<Call<'c>, Fail> {
     let as_of = parse_as_of(None)?;
-    let at = db_now(&mut *conn).await?;
+    let at = current_cutoff(&mut *conn).await?;
     let majority = crate::tools::majority_of(&mut *conn, perm.as_ref()).await?;
     Ok(Call {
         conn,

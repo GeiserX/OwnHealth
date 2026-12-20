@@ -159,12 +159,20 @@
 {:else if dash.data}
 	{@const d = dash.data}
 	{#if blank}
-		<div class="card" style="margin-bottom:12px">
-			<b>{t('h1_start_t')}</b>
-			<div class="muted" style="font-size:12px;margin-top:4px">
-				{t('h1_start_d')} <a href="/import-review">{t('nav_imp')}</a> · <a href="/inbox">{t('fu_inbox')}</a>
-			</div>
-		</div>
+		<!-- A new profile: the ways data comes in, as buttons, above the empty cards. A viewer adds nothing. -->
+		<section class="card start" aria-labelledby="start-t">
+			<h2 id="start-t">{t('h1_start_t')}</h2>
+			<p class="muted">{t('h1_go_d')}</p>
+			{#if profile.role !== 'viewer'}
+				<div class="go">
+					<a class="btn pri" href="/import-review">{t('h1_go_upload')}</a>
+					<a class="btn" href="/biomarkers?add=1">{t('h1_go_manual')}</a>
+					<a class="btn" href="/inbox">{t('h1_go_inbox')}</a>
+					<a class="btn" href="/genome">{t('h1_go_genome')}</a>
+					{#if profile.can_manage}<a class="btn" href="/family">{t('h1_go_family')}</a>{/if}
+				</div>
+			{/if}
+		</section>
 	{/if}
 	<div class="meds">
 		<b style="font-size:12px;color:var(--muted);white-space:nowrap">{t('meds')}</b>
@@ -315,6 +323,25 @@
 <SourcePanel />
 
 <style>
+	.start {
+		margin-bottom: 12px;
+		padding: 16px 18px;
+		border-color: rgba(60, 186, 221, 0.45);
+	}
+	.start h2 {
+		margin: 0;
+		font-size: 15px;
+		font-weight: 620;
+	}
+	.start p {
+		margin: 4px 0 12px;
+		font-size: 12.5px;
+	}
+	.go {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
 	.hh {
 		margin-bottom: 12px;
 	}

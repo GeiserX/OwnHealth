@@ -365,6 +365,9 @@ fn record_fields(kind: &str) -> &'static [(&'static str, Field, bool)] {
             ("period_start", OptDatetime, true),
             ("period_end", OptDatetime, false),
             ("reason_text", OptStr, false),
+            ("prep", OptStr, false),
+            ("visit_status", OptLiteral(&rec::VISIT_STATUSES), false),
+            ("outcome", OptStr, false),
         ],
         _ => &[],
     }

@@ -3239,3 +3239,97 @@ async fn an_older_note_change_without_its_note_is_refused_at_approval() -> R {
     }
     Ok(())
 }
+
+/// Wait until another backend of this test's database waits on a lock.
+async fn until_a_backend_waits_on_a_lock(pool: &sqlx::PgPool) -> R {
+    for _ in 0..600 {
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where datname = current_database() \
+             and pid <> pg_backend_pid() and wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if waiting > 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("no backend waited on a lock")
+}
+
+/// An approval of a medication whose label names a document waits while a move or a retraction of
+/// that document holds its locks, and then refuses: the label it was proposed with no longer names a
+/// document of the profile, so no label is applied (#325).
+#[tokio::test]
+async fn a_label_approval_waits_for_a_move_or_retraction_of_its_document_and_applies_no_stale_label() -> R {
+    use ownhealth_ingest_structured::retract::{WithdrawOp, retract_locked_document_facts};
+    for change in ["move", "retract"] {
+        let w = world().await?;
+        let mcp = w.connect(&w.tok().await?).await?;
+        let name = format!("Synthetic labelled medicine {change}");
+        let queued = mcp
+            .call(
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "medication", "op": "add",
+                    "fields": {"name": name, "label_document_id": w.doc_id}
+                }),
+            )
+            .await?
+            .ok();
+        assert_eq!(queued["data"]["status"], "queued_for_review", "{change}: {queued}");
+        let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
+
+        // the change of the document holds its locks: the source profile, the destination and the row
+        let mut mover = w.db.pool.begin().await?;
+        let to = (change == "move").then(|| w.pid("sam"));
+        let locked = ownhealth_core::review_locks::lock_document_for_change(&mut mover, w.doc_id, to).await?;
+
+        let (rt, pool) = (w.rt.clone(), w.db.pool.clone());
+        let reviewer = Principal::session(w.user("alex"), w.family.household_id);
+        let approval = tokio::spawn(async move {
+            let mut tx = pool.begin().await?;
+            let ids = change::accept_queued(&mut tx, &rt, &reviewer, proposal, None)
+                .await
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+            tx.commit().await?;
+            anyhow::Ok(ids)
+        });
+        until_a_backend_waits_on_a_lock(&w.db.pool).await?;
+        assert!(
+            !approval.is_finished(),
+            "{change}: the approval did not wait for the document's change"
+        );
+
+        let (op, reason) = match change {
+            "move" => (WithdrawOp::Move, "document moved to another profile"),
+            _ => (WithdrawOp::Retract, "entered in error"),
+        };
+        retract_locked_document_facts(&mut mover, w.doc_id, reason, &locked, true, op).await?;
+        let sql = match change {
+            "move" => "update document set profile_id = $2 where id = $1",
+            _ => {
+                "update document set status = 'retracted', status_reason = 'entered in error' where id = $1 and $2::uuid is null"
+            }
+        };
+        sqlx::query(sql).bind(w.doc_id).bind(to).execute(&mut *mover).await?;
+        mover.commit().await?;
+
+        let outcome = approval.await?;
+        assert!(outcome.is_err(), "{change}: a stale label applied: {outcome:?}");
+        let labels: i64 = sqlx::query_scalar("select count(*) from medication_label where document_id = $1")
+            .bind(w.doc_id)
+            .fetch_one(&w.db.pool)
+            .await?;
+        assert_eq!(labels, 0, "{change}");
+        let added: i64 = sqlx::query_scalar("select count(*) from medication_statement where name = $1")
+            .bind(&name)
+            .fetch_one(&w.db.pool)
+            .await?;
+        assert_eq!(
+            added, 0,
+            "{change}: the medication was added with a label it can no longer name"
+        );
+    }
+    Ok(())
+}

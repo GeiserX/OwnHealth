@@ -1036,9 +1036,15 @@ pub fn procedure(p: &ProcedureIn) -> Value {
 /// A visit as a FHIR R4 Encounter. R4 needs a class: a visit typed by hand is ambulatory (AMB).
 pub fn encounter(v: &VisitIn) -> Value {
     let class = v.class.as_deref().filter(|c| !c.is_empty()).unwrap_or("AMB");
+    // a visit with no status took place, as every visit did before it could carry one
+    let status = match v.visit_status.as_deref() {
+        Some("planned") => "planned",
+        Some("cancelled") => "cancelled",
+        _ => "finished",
+    };
     drop_none(vec![
         ("resourceType", json!("Encounter")),
-        ("status", json!("finished")),
+        ("status", json!(status)),
         (
             "class",
             json!({"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": class}),

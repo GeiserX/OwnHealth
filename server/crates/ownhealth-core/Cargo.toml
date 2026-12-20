@@ -56,4 +56,6 @@ zip.workspace = true
 axum.workspace = true
 # the family gate scan reads Rust as tokens, with each token's line (tests/family_gate_scan.rs)
 proc-macro2 = { version = "1", features = ["span-locations"] }
+# and SQL with PostgreSQL's own parser (libpg_query)
+pg_query.workspace = true
 ownhealth-core = { path = ".", features = ["testing"] }

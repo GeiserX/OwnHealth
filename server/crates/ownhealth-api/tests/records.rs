@@ -3142,11 +3142,13 @@ async fn single_exact_lab_result_is_unassessed_on_both_chart_and_rules() -> R {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let day2 = chrono::NaiveDate::from_ymd_opt(2026, 3, 3).expect("date");
     let word2 = ownhealth_rules::status_word(&mut conn, a.family.profile("alex"), "ldl_c", day2).await?;
-    assert_eq!(word2, "ok", "second exact measurement should be assessed");
+    // with no range and no flag a second reading is not in range either (issue 402): chart and
+    // rules still agree
+    assert_eq!(word2, "nodata", "a value with nothing to judge it on stays unassessed");
     let (status, trend2) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
     assert_eq!(status, StatusCode::OK, "{trend2}");
     assert_eq!(trend2["points"][0].get("status"), Some(&Value::Null), "{trend2}");
-    assert_eq!(trend2["points"][1].get("status"), Some(&json!("ok")), "{trend2}");
+    assert_eq!(trend2["points"][1].get("status"), Some(&json!("nodata")), "{trend2}");
     Ok(())
 }
 
@@ -5231,7 +5233,8 @@ async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
         "vital-signs prior must not turn lab point from unassessed to ok: {labs_trend}"
     );
 
-    // Full-access caller sees both readings and gets ok on the second point.
+    // Full-access caller sees both readings. With no range and no flag the second point is
+    // unassessed whatever its prior (issue 402), so status can leak nothing about the hidden one.
     let (status_full, full_trend) = get(&a, "alex", "/profiles/alex/trend?code=glucose").await?;
     assert_eq!(status_full, StatusCode::OK, "{full_trend}");
     let full_pts = full_trend["points"]
@@ -5239,8 +5242,8 @@ async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
         .ok_or_else(|| anyhow::anyhow!("full points array"))?;
     assert_eq!(full_pts.len(), 2, "full caller sees both points: {full_trend}");
     assert_eq!(
-        full_pts[1]["status"], "ok",
-        "authorized prior should qualify: {full_trend}"
+        full_pts[1]["status"], "nodata",
+        "a value with nothing to judge it on stays unassessed: {full_trend}"
     );
     Ok(())
 }
@@ -12043,4 +12046,64 @@ async fn unreadable_received_code_beside_readable_display_never_silently_convert
         );
     }
     Ok(())
+}
+
+/// A visit keeps what to prepare, whether it took place and what came of it (#419). A planned visit
+/// exports as a planned FHIR Encounter, a completed one as finished. A status outside planned,
+/// completed and cancelled is refused, and a visit with none of the three reads as before.
+#[tokio::test]
+async fn a_visit_holds_its_preparation_status_and_outcome() -> R {
+    let a = app().await?;
+    let planned = json!({
+        "period_start": "2027-02-03T09:30:00+01:00", "provider_name": "Synthetic clinic",
+        "reason_text": "Yearly check", "prep": "Bring the last lab report", "visit_status": "planned"
+    });
+    let (s, first) = post(&a, "alex", "/profiles/alex/records/visit", planned.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    assert_eq!(first["detail"]["prep"], "Bring the last lab report", "{first}");
+    assert_eq!(first["detail"]["visit_status"], "planned");
+    assert_eq!(first["detail"]["outcome"], Value::Null);
+    let id = first["id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(encounter_status(&a, &id).await?, "planned");
+
+    let mut done = planned.clone();
+    done["visit_status"] = json!("completed");
+    done["outcome"] = json!("Repeat the blood test in six months");
+    done["reason"] = json!("the visit took place");
+    let uri = format!("/profiles/alex/records/visit/{id}/correct");
+    let (s, second) = post(&a, "alex", &uri, done).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    assert_eq!(second["detail"]["visit_status"], "completed");
+    assert_eq!(second["detail"]["outcome"], "Repeat the blood test in six months");
+    assert_eq!(second["detail"]["prep"], "Bring the last lab report");
+    assert_eq!(
+        encounter_status(&a, second["id"].as_str().unwrap_or_default()).await?,
+        "finished"
+    );
+
+    let mut wrong = planned.clone();
+    wrong["visit_status"] = json!("missed");
+    let (s, refused) = post(&a, "alex", "/profiles/alex/records/visit", wrong).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+
+    let plain = json!({"period_start": "2026-05-12T10:00:00+00:00", "reason_text": "Knee pain"});
+    let (s, old) = post(&a, "alex", "/profiles/alex/records/visit", plain).await?;
+    assert_eq!(s, StatusCode::CREATED, "{old}");
+    assert_eq!(old["detail"]["visit_status"], Value::Null);
+    assert_eq!(
+        encounter_status(&a, old["id"].as_str().unwrap_or_default()).await?,
+        "finished"
+    );
+    Ok(())
+}
+
+/// The status of the FHIR Encounter stored with visit `id`.
+async fn encounter_status(a: &App, id: &str) -> anyhow::Result<String> {
+    let id: uuid::Uuid = id.parse()?;
+    Ok(
+        sqlx::query_scalar("select fhir->>'status' from encounter where id = $1")
+            .bind(id)
+            .fetch_one(&a.rt.pool)
+            .await?,
+    )
 }

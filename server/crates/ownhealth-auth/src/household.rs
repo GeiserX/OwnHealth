@@ -273,8 +273,41 @@ fn invite_invalid(message: &str) -> AuthError {
     AuthError::refused("invite_invalid", message)
 }
 
+/// Lock the invited user's `app_user` row `FOR UPDATE` before enrollment consumes any challenge of
+/// theirs. Removing an invitee locks that row first and then deletes their challenges, so enrollment
+/// takes the same order: whichever comes second waits for the other instead of deadlocking with it. An
+/// invite whose user was removed meanwhile answers `invite_invalid`. A code that names no live invite
+/// is left to the consumption that follows, which refuses it.
+pub async fn lock_invitee(conn: &mut PgConnection, code: &str) -> AuthResult<()> {
+    let Some(user_id) = peek_invite(&mut *conn, code).await?.and_then(|ch| ch.user_id) else {
+        return Ok(());
+    };
+    let active: Option<bool> = sqlx::query_scalar("select disabled_at is null from app_user where id = $1 for update")
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if active != Some(true) {
+        return Err(invite_invalid("This invite link expired or was already used."));
+    }
+    Ok(())
+}
+
+/// Whether another password login already uses `name`, compared without case: on an install that
+/// enrolls with a password, the name is the login identifier.
+pub async fn password_name_taken(conn: &mut PgConnection, name: &str, user_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from app_user where lower(display_name) = lower($1) and id <> $2 \
+         and password_hash is not null)",
+    )
+    .bind(name)
+    .bind(user_id)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Consume the invite; claim its profile if it names one. Returns the invited user's id.
 pub async fn redeem_invite(conn: &mut PgConnection, code: &str) -> AuthResult<Uuid> {
+    lock_invitee(&mut *conn, code).await?;
     let ch = match challenges::consume(&mut *conn, &sha256(code), &["invite"]).await {
         Ok(ch) => ch,
         Err(AuthError::Refused { .. }) => {
