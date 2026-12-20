@@ -1,8 +1,10 @@
 <script lang="ts">
 	// The top-bar search. While the person types it suggests the views, biomarkers, medicines and
 	// documents that match (an ARIA combobox: arrows move, Enter opens, Escape closes). Enter with no row
-	// chosen runs the search as before (searchTarget). The server is asked after a short pause, and an
-	// answer that arrives after a newer keystroke is dropped.
+	// chosen runs the search as before (searchTarget). The server is asked after a short pause.
+	// Answers are bound to the profile and term they were asked for (suggestKey): a switch of profile or
+	// a new term hides the old rows at once, and a late answer never shows under another profile.
+	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { listDocuments, listRecords, searchObservations } from '#lib/api';
 	import type { RecordOut } from '#lib/api/types';
@@ -10,7 +12,7 @@
 	import { tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { searchTarget } from '#lib/logic/search';
-	import { SUGGEST_MIN, docSuggestions, markerSuggestions, medSuggestions, moveActive, viewSuggestions, type Suggestion, type SuggestKind } from '#lib/logic/suggest';
+	import { SUGGEST_MIN, boundRows, docSuggestions, markerSuggestions, medSuggestions, moveActive, suggestKey, viewSuggestions, type Suggestion, type SuggestKind } from '#lib/logic/suggest';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	let { el = $bindable(), views }: { el?: HTMLInputElement; views: { path: string; label: string }[] } = $props();
@@ -19,56 +21,95 @@
 
 	let term = $state('');
 	let open = $state(false);
-	let active = $state(-1);
-	let found = $state<Suggestion[]>([]);
+	// the chosen row by its id, so it stays chosen when answers arrive and the rows move
+	let activeId = $state<string | null>(null);
+	let found = $state<{ key: string; rows: Suggestion[] } | null>(null);
 	let busy = $state(false);
-	const prof = $derived(currentProfile());
+	const slug = $derived(currentProfile()?.slug ?? null);
+	const key = $derived(slug ? suggestKey(slug, term) : '');
 	let seq = 0;
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	// The medicines on record, read once per profile while the box is in use.
+	// The medicines on record, read once per search session (from focus to blur) and per profile, so a
+	// medicine saved since the last search is found.
 	let meds: { slug: string; items: RecordOut[] } | null = null;
 
 	const rows = $derived.by((): Suggestion[] => {
 		const v = term.trim();
 		const to = searchTarget(v);
-		return to ? [...viewSuggestions(views, v), ...found, { kind: 'all', label: tf('sg_all', { q: v }), href: to }] : [];
+		return to ? [...viewSuggestions(views, v), ...boundRows(found, key), { id: 'all', kind: 'all', label: tf('sg_all', { q: v }), href: to }] : [];
 	});
+	const active = $derived(activeId === null ? -1 : rows.findIndex((r) => r.id === activeId));
 	const shown = $derived(open && rows.length > 0);
 
-	function oninput() {
-		open = true;
-		active = -1;
+	// Ask for the current profile and term; an older request still on its way is dropped.
+	function fetchRows() {
 		clearTimeout(timer);
-		const v = term.trim();
-		const slug = prof?.slug;
 		const mine = ++seq;
-		if (v.length < SUGGEST_MIN || !slug) {
-			found = [];
+		const v = term.trim();
+		const s = slug;
+		found = null;
+		if (v.length < SUGGEST_MIN || !s) {
 			busy = false;
 			return;
 		}
 		busy = true;
 		timer = setTimeout(async () => {
 			const [obs, docs, recs] = await Promise.all([
-				searchObservations(slug, { q: v, category: 'laboratory', lang: i18n.lang }).then((r) => r.items, () => []),
-				listDocuments(slug, { q: v, limit: 3 }).then((r) => r.items, () => []),
-				meds?.slug === slug
-					? meds.items
-					: listRecords(slug, 'medication').then((r) => (meds = { slug, items: r.items }).items, () => [])
+				searchObservations(s, { q: v, category: 'laboratory', lang: i18n.lang }).then((r) => r.items, () => []),
+				listDocuments(s, { q: v, limit: 3 }).then((r) => r.items, () => []),
+				meds?.slug === s ? meds.items : listRecords(s, 'medication').then((r) => (meds = { slug: s, items: r.items }).items, () => [])
 			]);
 			if (mine !== seq) return;
-			found = [
-				...markerSuggestions(obs),
-				...medSuggestions(recs, v),
-				...docSuggestions(docs.map((d) => ({ id: d.id, name: plain(d.filename), day: d.evidence_day ?? (d.collected_at ? day(d.collected_at) : null) })), v)
-			];
+			found = {
+				key: suggestKey(s, v),
+				rows: [
+					...markerSuggestions(obs),
+					...medSuggestions(recs, v),
+					...docSuggestions(docs.map((d) => ({ id: d.id, name: plain(d.filename), day: d.evidence_day ?? (d.collected_at ? day(d.collected_at) : null) })), v)
+				]
+			};
 			busy = false;
 		}, 200);
 	}
 
+	// Another profile: drop what was found and the medicines read for the last one, and ask again
+	// while the list is open.
+	$effect(() => {
+		void slug;
+		untrack(() => {
+			meds = null;
+			activeId = null;
+			if (open) fetchRows();
+			else {
+				clearTimeout(timer);
+				seq++;
+				found = null;
+				busy = false;
+			}
+		});
+	});
+
+	// The chosen row stays in sight when the list scrolls; focus stays in the box.
+	$effect(() => {
+		if (shown && active >= 0) document.getElementById(`${uid}-o${active}`)?.scrollIntoView({ block: 'nearest' });
+	});
+
+	function oninput() {
+		open = true;
+		activeId = null;
+		fetchRows();
+	}
+
+	function onfocus() {
+		// a new search session reads the medicines again
+		meds = null;
+		open = term.trim().length > 0;
+		if (open && found?.key !== key) fetchRows();
+	}
+
 	function pick(s: Suggestion) {
 		open = false;
-		active = -1;
+		activeId = null;
 		goto(s.href);
 	}
 
@@ -77,12 +118,12 @@
 			if (!rows.length) return;
 			e.preventDefault();
 			open = true;
-			active = moveActive(active, rows.length, e.key === 'ArrowDown');
+			activeId = rows[moveActive(active, rows.length, e.key === 'ArrowDown')]?.id ?? null;
 		} else if (e.key === 'Escape') {
 			if (!shown) return;
 			e.preventDefault();
 			open = false;
-			active = -1;
+			activeId = null;
 		} else if (e.key === 'Enter') {
 			// no row chosen: the last row, the search Enter always ran
 			const s = rows[active] ?? rows.at(-1);
@@ -99,8 +140,8 @@
 		bind:value={term}
 		{oninput}
 		{onkeydown}
-		onfocus={() => (open = term.trim().length > 0)}
-		onblur={() => ((open = false), (active = -1))}
+		{onfocus}
+		onblur={() => ((open = false), (activeId = null))}
 		role="combobox"
 		aria-autocomplete="list"
 		aria-expanded={shown}
@@ -112,7 +153,7 @@
 	<span class="kbd">/</span>
 	<ul class="suggest" id="{uid}-list" role="listbox" aria-label={t('search')} hidden={!shown} aria-busy={busy}>
 		{#if shown}
-			{#each rows as s, i (i)}
+			{#each rows as s, i (s.id)}
 				<!-- The keyboard reaches each row through the combobox input (aria-activedescendant); a click is the pointer's way. -->
 				<!-- svelte-ignore a11y_click_events_have_key_events -->
 				<li id="{uid}-o{i}" role="option" aria-selected={i === active} class:on={i === active} class:all={s.kind === 'all'} onmousedown={(e) => e.preventDefault()} onclick={() => pick(s)}>

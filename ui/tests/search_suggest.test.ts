@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { docSuggestions, markerSuggestions, matches, medSuggestions, moveActive, viewSuggestions } from '../src/lib/logic/suggest.ts';
+import { boundRows, docSuggestions, markerSuggestions, matches, medSuggestions, moveActive, suggestKey, viewSuggestions } from '../src/lib/logic/suggest.ts';
 
 test('matching ignores case and accents, and an empty term matches nothing', () => {
 	assert.ok(matches('Hemoglobína glicada', 'hemoglobina'));
@@ -33,7 +33,7 @@ test('medicines match by name or ingredient, once each, and open the drug check'
 		],
 		'clopi'
 	);
-	assert.deepEqual(rows, [{ kind: 'med', label: 'Plavix', href: '/drug-check?drug=clopidogrel' }]);
+	assert.deepEqual(rows, [{ id: 'med:plavix', kind: 'med', label: 'Plavix', href: '/drug-check?drug=clopidogrel' }]);
 });
 
 test('views match by their label; documents open the list searched for the term', () => {
@@ -56,8 +56,40 @@ test('the box is a combobox, drops stale answers, and Enter with no row runs the
 	assert.match(src, /role="combobox"/);
 	assert.match(src, /aria-activedescendant=\{shown && active >= 0 \? `\$\{uid\}-o\$\{active\}` : undefined\}/);
 	assert.match(src, /if \(mine !== seq\) return;/);
-	assert.match(src, /\{ kind: 'all', label: tf\('sg_all', \{ q: v \}\), href: to \}/);
+	assert.match(src, /\{ id: 'all', kind: 'all', label: tf\('sg_all', \{ q: v \}\), href: to \}/);
 	assert.match(src, /const s = rows\[active\] \?\? rows\.at\(-1\);/);
 	const layout = readFileSync(new URL('../src/routes/+layout.svelte', import.meta.url), 'utf8');
 	assert.match(layout, /<SearchBox bind:el=\{searchEl\}/);
+});
+
+test('answers show only for the profile and term they were asked for', () => {
+	const rows = [{ id: 'marker:ldl', kind: 'marker' as const, label: 'LDL cholesterol', href: '/biomarkers?code=ldl' }];
+	const found = { key: suggestKey('alex', ' ldl '), rows };
+	assert.deepEqual(boundRows(found, suggestKey('alex', 'ldl')), rows);
+	// another profile, or a newer term, hides them at once
+	assert.deepEqual(boundRows(found, suggestKey('sam', 'ldl')), []);
+	assert.deepEqual(boundRows(found, suggestKey('alex', 'ferr')), []);
+	assert.deepEqual(boundRows(null, suggestKey('alex', 'ldl')), []);
+	// a slug and a term never run together into another key
+	assert.notEqual(suggestKey('al', 'exldl'), suggestKey('alex', 'ldl'));
+});
+
+test('every row has a stable id, so the chosen row survives new answers', () => {
+	const ids = [
+		...viewSuggestions([{ path: '/genome', label: 'Genome' }], 'gen'),
+		...markerSuggestions([{ name: 'LDL', alias_group: 'ldl', date: '2026-01-01' }]),
+		...docSuggestions([{ id: 'd1', name: 'a.pdf', day: null }], 'a')
+	].map((r) => r.id);
+	assert.deepEqual(ids, ['view:/genome', 'marker:ldl', 'doc:d1']);
+});
+
+test('the box forgets the last profile, rereads medicines per session, keeps the choice by id and scrolls it into view', () => {
+	const src = readFileSync(new URL('../src/lib/components/SearchBox.svelte', import.meta.url), 'utf8');
+	assert.match(src, /\.\.\.boundRows\(found, key\)/);
+	assert.match(src, /\$effect\(\(\) => \{\n\t\tvoid slug;\n\t\tuntrack\(\(\) => \{\n\t\t\tmeds = null;\n\t\t\tactiveId = null;/);
+	assert.match(src, /function onfocus\(\) \{\n\t\t\/\/ a new search session reads the medicines again\n\t\tmeds = null;/);
+	assert.match(src, /const active = \$derived\(activeId === null \? -1 : rows\.findIndex\(\(r\) => r\.id === activeId\)\);/);
+	assert.match(src, /scrollIntoView\(\{ block: 'nearest' \}\)/);
+	// a new term drops the last answers before the pause, so they are never chosen meanwhile
+	assert.match(src, /const s = slug;\n\t\tfound = null;/);
 });
