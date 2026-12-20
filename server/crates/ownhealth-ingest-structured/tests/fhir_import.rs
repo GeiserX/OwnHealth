@@ -4552,3 +4552,85 @@ async fn fhir_uncertain_times_and_implausible_pressures_still_wait() -> R {
     }
     Ok(())
 }
+
+async fn import_diastolic(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &ownhealth_core::demo::Family,
+    id: &str,
+    at: &str,
+    value: u32,
+) -> anyhow::Result<ownhealth_core::ingest::ImportSummary> {
+    let bundle = lab_bundle(id, &[(id, "8462-4", value, "mm[Hg]", at)])?;
+    let doc = store_doc(conn, &env.blobs, fam, "alex", &serde_json::to_vec(&bundle)?, id, JSON).await?;
+    Ok(import_fhir(conn, &env.blobs, doc).await?)
+}
+
+/// Correct only the value of a stored reading, keeping its time, as the correction screen does.
+async fn correct_value(conn: &mut PgConnection, fam: &ownhealth_core::demo::Family, id: Uuid, value: &str) -> R {
+    use ownhealth_core::observations::{correct_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let old = get_observation(&mut *conn, id).await?.expect("the stored reading");
+    let row = ownhealth_normalize::RowIn {
+        profile_id: old.profile_id,
+        printed_name: &old.printed_name,
+        printed_value: value,
+        printed_unit: old.printed_unit.as_deref(),
+        printed_range: old.printed_ref_range.as_deref(),
+        printed_flag: None,
+        timing: old.timing(),
+        lang: "en",
+        specimen: old.specimen.as_deref(),
+        provider: None,
+        loinc: old.loinc.as_deref(),
+        method: old.method.as_deref(),
+        document_id: old.document_id,
+    };
+    let fixed = ownhealth_normalize::normalize_correction(&mut *conn, &row, &old, None).await?;
+    // the other reading is another measurement, never this correction's duplicate or conflict
+    let held: Vec<_> = fixed
+        .checks
+        .iter()
+        .filter(|c| !c.ok && ["conflict", "duplicate"].contains(&c.name.as_str()))
+        .collect();
+    assert!(held.is_empty(), "the correction is held: {held:?}");
+    let user = fam.user("alex");
+    let src = SrcRef::New(SrcIn::manual(Some(user)));
+    correct_observation(&mut *conn, &old, fixed.observation, &src, "typo", user, &old.timing()).await?;
+    Ok(())
+}
+
+/// A value-only correction keeps a FHIR reading's instant, and its FHIR timing with it (#433): a
+/// reading at the same wall-clock time but another instant stays a separate measurement, whether
+/// it arrives after the correction or was already stored when the correction is made.
+#[tokio::test]
+async fn a_value_only_correction_keeps_the_fhir_instant_for_the_duplicate_check() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let diastolic = |rows: Vec<Obs>| {
+        rows.into_iter()
+            .filter(|o| o.loinc.as_deref() == Some("8462-4"))
+            .collect::<Vec<_>>()
+    };
+    for corrected_first in [true, false] {
+        let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+        let first = import_diastolic(&mut sp, &env, &fam, "first", "2026-02-01T09:00:00+01:00", 77).await?;
+        assert_eq!((first.accepted, first.queued), (1, 0), "{first:?}");
+        let stored = diastolic(obs(&mut sp, fam.profile("alex")).await?);
+        if corrected_first {
+            correct_value(&mut sp, &fam, stored[0].id, "78").await?;
+        }
+        let second = import_diastolic(&mut sp, &env, &fam, "second", "2026-02-01T09:00:00Z", 83).await?;
+        assert_eq!(
+            (second.accepted, second.queued),
+            (1, 0),
+            "corrected first: {corrected_first}: {second:?}"
+        );
+        if !corrected_first {
+            correct_value(&mut sp, &fam, stored[0].id, "78").await?;
+        }
+        sp.rollback().await?;
+    }
+    Ok(())
+}
