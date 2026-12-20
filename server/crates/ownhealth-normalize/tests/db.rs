@@ -3411,6 +3411,29 @@ async fn a_method_from_an_explicit_code_is_not_alias_derived() -> R {
     .await?;
     assert_eq!(aliased.observation.method.as_deref(), Some("direct"));
     assert_eq!(derived(&aliased), Some(true));
+    // a row stored with the origin read the old way is rewritten for its origin alone: nothing
+    // else about it changes, and a later alias change must not find its method pinned wrong.
+    // It is stored as the import it is: its code is the source's (`received`), which is what
+    // tells it apart from the same code an alias gave.
+    let mut stale = coded.clone();
+    if let Some(b) = stale.observation.ref_basis.as_mut() {
+        b.method_derived = true;
+    }
+    let stored = commit_observation(
+        &mut tx,
+        &stale.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 1);
+    let now: Option<bool> = sqlx::query_scalar(
+        "select (ref_basis->>'method_derived')::boolean from observation where supersedes = $1 and status = 'current'",
+    )
+    .bind(stored.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_ne!(now, Some(true), "the explicit code's method is not alias-derived");
     Ok(())
 }
 
