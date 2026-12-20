@@ -2466,7 +2466,6 @@ async fn clearing_the_range_of_a_fhir_reading_keeps_its_carried_unit_code() -> R
         Some("[IU]/L"),
         "a cleared range keeps the unit code the reading was sent with"
     );
-    assert_eq!(cleared.unit_ucum, orig.unit_ucum);
     assert_eq!(
         cleared.fhir["valueQuantity"]["code"],
         json!("[IU]/L"),
