@@ -17,14 +17,33 @@ use crate::findings::{FindingRow, rows_withdrawn, visible_rows};
 /// The longest reason kept, in characters (the cap of every free-text field of the facts file).
 pub const REASON_MAX: usize = 2000;
 
-/// SQL that is true when the finding row `alias` is not withdrawn at the instant `param` (a bind such
-/// as `$2`; null reads now). A withdrawal counts from its `withdrawn_at` until its `restored_at`.
-pub fn not_withdrawn_sql(alias: &str, param: &str) -> String {
-    format!("not {}", withdrawn_sql(alias, param))
+/// Whether this database holds the withdrawal table. A backup check builds each profile's state on the
+/// restored dump before any migration runs, so a dump from before migration 0302 has no such table; in
+/// it nothing is withdrawn. Pass the answer to [`not_withdrawn_sql`] and [`withdrawn_sql`].
+pub async fn on_file(conn: &mut PgConnection) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("select to_regclass('genome_finding_withdrawal') is not null")
+            .fetch_one(conn)
+            .await?,
+    )
 }
 
-/// SQL that is true when the finding row `alias` is withdrawn at the instant `param`.
-pub fn withdrawn_sql(alias: &str, param: &str) -> String {
+/// SQL that is true when the finding row `alias` is not withdrawn at the instant `param` (a bind such
+/// as `$2`; null reads now). A withdrawal counts from its `withdrawn_at` until its `restored_at`.
+/// `on_file` is [`on_file`]: without the table every row is not withdrawn.
+pub fn not_withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
+    if !on_file {
+        return "true".into();
+    }
+    format!("not {}", withdrawn_sql(alias, param, on_file))
+}
+
+/// SQL that is true when the finding row `alias` is withdrawn at the instant `param`. `on_file` is
+/// [`on_file`]: without the table no row is withdrawn.
+pub fn withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
+    if !on_file {
+        return "false".into();
+    }
     format!(
         "exists (select 1 from genome_finding_withdrawal w where w.profile_id = {alias}.profile_id \
          and w.fact_id = {alias}.fact_id and w.withdrawn_at <= coalesce(cast({param} as timestamptz), now()) \
@@ -211,9 +230,12 @@ mod tests {
 
     #[test]
     fn the_sql_reads_the_withdrawal_at_the_instant_asked() {
-        let sql = not_withdrawn_sql("f", "$2");
+        let sql = not_withdrawn_sql("f", "$2", true);
         assert!(sql.starts_with("not exists"));
         assert!(sql.contains("w.fact_id = f.fact_id"));
         assert!(sql.contains("coalesce(cast($2 as timestamptz), now())"));
+        // A dump from before the table: nothing is withdrawn, and the table is not named.
+        assert_eq!(not_withdrawn_sql("f", "$2", false), "true");
+        assert_eq!(withdrawn_sql("f", "$2", false), "false");
     }
 }
