@@ -1,0 +1,1 @@
+- **MCP current views keep their stamp floor across upgrades and pages.** Existing stamps seed the floor, only its triggers can write it, and later pages carry the first page's cutoff and day.
