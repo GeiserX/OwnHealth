@@ -12044,3 +12044,63 @@ async fn unreadable_received_code_beside_readable_display_never_silently_convert
     }
     Ok(())
 }
+
+/// A visit keeps what to prepare, whether it took place and what came of it (#419). A planned visit
+/// exports as a planned FHIR Encounter, a completed one as finished. A status outside planned,
+/// completed and cancelled is refused, and a visit with none of the three reads as before.
+#[tokio::test]
+async fn a_visit_holds_its_preparation_status_and_outcome() -> R {
+    let a = app().await?;
+    let planned = json!({
+        "period_start": "2027-02-03T09:30:00+01:00", "provider_name": "Synthetic clinic",
+        "reason_text": "Yearly check", "prep": "Bring the last lab report", "visit_status": "planned"
+    });
+    let (s, first) = post(&a, "alex", "/profiles/alex/records/visit", planned.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    assert_eq!(first["detail"]["prep"], "Bring the last lab report", "{first}");
+    assert_eq!(first["detail"]["visit_status"], "planned");
+    assert_eq!(first["detail"]["outcome"], Value::Null);
+    let id = first["id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(encounter_status(&a, &id).await?, "planned");
+
+    let mut done = planned.clone();
+    done["visit_status"] = json!("completed");
+    done["outcome"] = json!("Repeat the blood test in six months");
+    done["reason"] = json!("the visit took place");
+    let uri = format!("/profiles/alex/records/visit/{id}/correct");
+    let (s, second) = post(&a, "alex", &uri, done).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    assert_eq!(second["detail"]["visit_status"], "completed");
+    assert_eq!(second["detail"]["outcome"], "Repeat the blood test in six months");
+    assert_eq!(second["detail"]["prep"], "Bring the last lab report");
+    assert_eq!(
+        encounter_status(&a, second["id"].as_str().unwrap_or_default()).await?,
+        "finished"
+    );
+
+    let mut wrong = planned.clone();
+    wrong["visit_status"] = json!("missed");
+    let (s, refused) = post(&a, "alex", "/profiles/alex/records/visit", wrong).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+
+    let plain = json!({"period_start": "2026-05-12T10:00:00+00:00", "reason_text": "Knee pain"});
+    let (s, old) = post(&a, "alex", "/profiles/alex/records/visit", plain).await?;
+    assert_eq!(s, StatusCode::CREATED, "{old}");
+    assert_eq!(old["detail"]["visit_status"], Value::Null);
+    assert_eq!(
+        encounter_status(&a, old["id"].as_str().unwrap_or_default()).await?,
+        "finished"
+    );
+    Ok(())
+}
+
+/// The status of the FHIR Encounter stored with visit `id`.
+async fn encounter_status(a: &App, id: &str) -> anyhow::Result<String> {
+    let id: uuid::Uuid = id.parse()?;
+    Ok(
+        sqlx::query_scalar("select fhir->>'status' from encounter where id = $1")
+            .bind(id)
+            .fetch_one(&a.rt.pool)
+            .await?,
+    )
+}

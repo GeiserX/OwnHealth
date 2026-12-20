@@ -28,8 +28,15 @@ export const FIELDS: Record<EntryKind, Field[]> = {
 	condition: [['text', 'me_f_cond', 'text', true], ['onset', 'me_f_onset', 'date', false], ['abatement', 'me_f_abate', 'date', false]],
 	allergy: [['substance', 'me_f_subst', 'text', true], ['reaction_text', 'me_f_reaction', 'text', false]],
 	immunization: [['vaccine', 'me_f_vaccine', 'text', true], ['occurred', 'me_f_occurred', 'date', false], ['dose_number', 'me_f_dosen', 'number', false]],
-	// visit (slice 6): the day it happened, why, and where; it goes on the timeline on that day
-	visit: [['period_start', 'tl_f_day', 'date', true], ['reason_text', 'tl_f_reason', 'text', false], ['provider_name', 'tl_f_provider', 'text', false]],
+	// visit (slice 6): the day it happened, why, and where; it goes on the timeline on that day. What to
+	// prepare and what came of it are optional, beside its status (#419).
+	visit: [
+		['period_start', 'tl_f_day', 'date', true],
+		['reason_text', 'tl_f_reason', 'text', false],
+		['provider_name', 'tl_f_provider', 'text', false],
+		['prep', 'tl_f_prep', 'text', false],
+		['outcome', 'tl_f_outcome', 'text', false]
+	],
 	// a procedure or an operation: what was done, and the day when it is known
 	procedure: [['text', 'me_f_proc', 'text', true], ['performed', 'me_f_occurred', 'date', false]],
 	// smoking status (slice 20): one answer and the day it was true; the risk calculators read it
@@ -49,6 +56,10 @@ export const CHOICES: Partial<Record<EntryKind, { field: string; label: string; 
 	allergy: [
 		{ field: 'verification_choice', label: 'me_f_verif', options: [['confirmed', 'me_vs_allergy_generic'], ['doctor-confirmed', 'me_vs_allergy_confirmed'], ['unconfirmed', 'me_vs_suspected']] },
 		{ field: 'criticality', label: 'me_f_crit', options: [['low', 'me_crit_low'], ['high', 'me_crit_high'], ['unable-to-assess', 'me_crit_unknown']], optional: true }
+	],
+	// a visit is planned, took place or was cancelled; not said when no button is pressed
+	visit: [
+		{ field: 'visit_status', label: 'tl_f_status', options: [['planned', 'tl_vs_planned'], ['completed', 'tl_vs_completed'], ['cancelled', 'tl_vs_cancelled']], optional: true }
 	]
 };
 /** The form starts with generic confirmation. A doctor confirmation requires an explicit choice. */
@@ -177,7 +188,10 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 		}
 	}
 	if (kind === 'allergy') out.criticality = val(f, 'criticality');
-	if (kind === 'visit') Object.assign(out, visitPeriod(val(f, 'period_start'), stored));
+	if (kind === 'visit') {
+		Object.assign(out, visitPeriod(val(f, 'period_start'), stored));
+		out.visit_status = val(f, 'visit_status');
+	}
 	return out;
 }
 

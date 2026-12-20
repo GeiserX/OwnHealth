@@ -171,6 +171,7 @@ fn clinical_fields(kind: &str, row: &Map<String, Value>, origin: &str) -> ToolRe
             | "med_status"
             | "criticality"
             | "decision"
+            | "visit_status"
             | "sensitivity"
             | "dose_number"
             | "period_start"
