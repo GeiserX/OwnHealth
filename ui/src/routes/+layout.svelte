@@ -8,7 +8,7 @@
 	import { ApiError, getMe } from '#lib/api/core';
 	import { i18n, markPage, t } from '#lib/i18n/index.svelte';
 	import LangPicker from '#lib/components/LangPicker.svelte';
-	import { NAV, navFor } from '#lib/nav';
+	import { NAV, navFor, navGroups } from '#lib/nav';
 	import { sharesAny } from './links/logic';
 	import { isTypingTarget } from '#lib/logic/keys';
 	import { searchTarget } from '#lib/logic/search';
@@ -169,13 +169,17 @@
 				</button>
 			{/each}
 		</div>
-		<div class="plabel">{t('views')}</div>
-		<nav class="menu">
-			{#each navFor(sharesAny(me?.profiles)) as n (n.path)}
-				<a href={n.path} class:on={active(n.path)} aria-current={active(n.path) ? 'page' : undefined}>
-					<svg viewBox="0 0 24 24" aria-hidden="true">{@html n.icon}</svg>{t(n.key)}
-					{#if n.countFromReview && me?.review_open}<span class="cnt num" title={t('toreview_hh')}>{me.review_open}</span>{/if}
-				</a>
+		<nav class="menu" aria-label={t('views')}>
+			{#each navGroups(navFor(sharesAny(me?.profiles))) as g (g.id)}
+				<div class="ng" role={g.key ? 'group' : undefined} aria-labelledby={g.key ? `ng-${g.id}` : undefined}>
+					{#if g.key}<div class="plabel" id="ng-{g.id}">{t(g.key)}</div>{/if}
+					{#each g.items as n (n.path)}
+						<a href={n.path} class:on={active(n.path)} aria-current={active(n.path) ? 'page' : undefined}>
+							<svg viewBox="0 0 24 24" aria-hidden="true">{@html n.icon}</svg>{t(n.key)}
+							{#if n.countFromReview && me?.review_open}<span class="cnt num" title={t('toreview_hh')}>{me.review_open}</span>{/if}
+						</a>
+					{/each}
+				</div>
 			{/each}
 		</nav>
 		<div class="foot">
