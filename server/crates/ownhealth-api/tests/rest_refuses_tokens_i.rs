@@ -9,7 +9,7 @@ use http::{Request, StatusCode, header};
 use lane_i::{R, app};
 use serde_json::json;
 
-const ROUTES: [(&str, &str); 12] = [
+const ROUTES: [(&str, &str); 13] = [
     ("GET", "/review"),
     ("GET", "/review/00000000-0000-0000-0000-000000000000"),
     ("POST", "/review/00000000-0000-0000-0000-000000000000/accept"),
@@ -17,6 +17,7 @@ const ROUTES: [(&str, &str); 12] = [
     ("POST", "/review/00000000-0000-0000-0000-000000000000/reopen"),
     ("POST", "/review/00000000-0000-0000-0000-000000000000/dismiss"),
     ("POST", "/review/bulk-accept"),
+    ("POST", "/review/date-order"),
     ("POST", "/imports"),
     ("GET", "/jobs"),
     ("GET", "/sources/src_00000000"),

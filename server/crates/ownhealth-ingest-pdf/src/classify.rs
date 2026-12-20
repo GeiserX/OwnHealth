@@ -639,6 +639,25 @@ pub enum DateOrder {
     MonthFirst,
 }
 
+impl DateOrder {
+    /// The order's name in the API and the stored flags: `day_first` or `month_first`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DateOrder::DayFirst => "day_first",
+            DateOrder::MonthFirst => "month_first",
+        }
+    }
+
+    /// The order named `day_first` or `month_first`; None for any other text.
+    pub fn parse(s: &str) -> Option<DateOrder> {
+        match s {
+            "day_first" => Some(DateOrder::DayFirst),
+            "month_first" => Some(DateOrder::MonthFirst),
+            _ => None,
+        }
+    }
+}
+
 /// Regions whose short numeric date prints the month first (Unicode CLDR short date pattern
 /// `M/d/y`: en-US and the US territories, en-PH, en-FM, en-MH, en-PW).
 const MONTH_FIRST_COUNTRIES: [&str; 11] = ["US", "PR", "GU", "VI", "AS", "MP", "UM", "PH", "FM", "MH", "PW"];
