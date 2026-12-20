@@ -197,6 +197,12 @@ pub struct RefBasis {
     /// note such as `(calc)`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_method: bool,
+    /// When true, the row's `method` was not the source's: an alias, a method word in the printed
+    /// name or a note in the printed unit gave it. Replay and corrections then derive it again from
+    /// the alias, name and unit in force instead of passing it back as the source's (issue 397).
+    /// False (omitted) for a method the source sent, a reviewer chose, or a row stored before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub method_derived: bool,
 }
 
 fn laboratory() -> String {
