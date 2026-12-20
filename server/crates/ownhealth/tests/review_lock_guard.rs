@@ -191,6 +191,7 @@ const GUARDED: &[&str] = &[
 const ADVISORY_KEYS: &[&str] = &[
     "ownhealth.blob:",
     "ownhealth:exports:",
+    "ownhealth:records:",
     "ownhealth.blob_copy",
     "ownhealth.mail_move",
     "ownhealth.blob_plain",
@@ -1055,6 +1056,7 @@ fn an_advisory_key_of_the_lock_order_outside_the_primitive_needs_review() -> any
         let _ = "select pg_advisory_xact_lock(hashtext('ownhealth.blob_copy'))";
         let _ = format!("ownhealth:exports:{kind}:{profile}");
         let _ = "select pg_advisory_xact_lock(hashtext('ownhealth.mail_move'), hashtext($1))";
+        let _ = format!("ownhealth:records:{table}:{profile}");
         let _ = "ownhealth.import.staging:";
     "#;
     let keys: Vec<_> = scan.advisory_keys(source).into_iter().map(|(_, key)| key).collect();
@@ -1064,7 +1066,8 @@ fn an_advisory_key_of_the_lock_order_outside_the_primitive_needs_review() -> any
             "ownhealth.blob:",
             "ownhealth.blob_copy",
             "ownhealth:exports:",
-            "ownhealth.mail_move"
+            "ownhealth.mail_move",
+            "ownhealth:records:"
         ]
     );
     Ok(())

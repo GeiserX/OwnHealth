@@ -508,8 +508,10 @@ struct Decision {
 }
 
 /// A batch links each exact row to its one match. Hold the manual-entry turn of every analyte it links,
-/// in name order, then compare every exact row again, lab or not: a record saved after the preview, or
-/// while the batch waited for a turn, can make a row ambiguous.
+/// in name order, and the record-writer lock of every other kind of record it links, then compare every
+/// exact row again, lab or not: a record saved after the preview, or while the batch waited for a turn,
+/// can make a row ambiguous. Both kinds of lock stay held until the batch commits, so no writer can save
+/// a version between this check and the links.
 async fn recheck_exact(conn: &mut PgConnection, perm: &Permission, doc: &Doc, entries: &[Entry]) -> R<()> {
     let exact: Vec<(&Entry, RecordKind)> = entries
         .iter()
@@ -523,6 +525,13 @@ async fn recheck_exact(conn: &mut PgConnection, perm: &Permission, doc: &Doc, en
     for group in groups {
         ownhealth_core::dedup::lock_manual_entry(&mut *conn, perm.profile.id, group).await?;
     }
+    let tables: BTreeSet<&str> = exact
+        .iter()
+        .filter(|(_, kind)| *kind != RecordKind::Observation)
+        .map(|(_, kind)| kind.table())
+        .collect();
+    let tables: Vec<&str> = tables.into_iter().collect();
+    ownhealth_core::lock_set::lock_record_writers(&mut *conn, perm.profile.id, &tables).await?;
     let inputs: Vec<_> = exact
         .iter()
         .map(|(entry, kind)| ComparisonInput {

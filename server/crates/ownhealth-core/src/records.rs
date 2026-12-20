@@ -9,7 +9,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx::AssertSqlSafe;
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::access::Permission;
@@ -642,6 +642,10 @@ impl<'a> RecordOptions<'a> {
     }
 }
 
+/// Save a record version under the profile's record-writer lock of its table
+/// ([`crate::lock_set::lock_record_writers`]), held until the caller's transaction ends: a check that
+/// compares saved records (an archive batch's citation links) and holds that lock sees no new version
+/// appear before it commits. Outside a transaction the save runs in its own.
 pub async fn add_record(
     conn: &mut PgConnection,
     record: &RecordIn,
@@ -655,6 +659,24 @@ pub async fn add_record(
             opts.accepted_by
         )));
     }
+    let profile_id = record.common().profile_id;
+    if conn.is_in_transaction() {
+        crate::lock_set::lock_record_writers(&mut *conn, profile_id, &[record.table()]).await?;
+        return insert_record(conn, record, src, opts).await;
+    }
+    let mut tx = conn.begin().await?;
+    crate::lock_set::lock_record_writers(&mut tx, profile_id, &[record.table()]).await?;
+    let committed = insert_record(&mut tx, record, src, opts).await?;
+    tx.commit().await?;
+    Ok(committed)
+}
+
+async fn insert_record(
+    conn: &mut PgConnection,
+    record: &RecordIn,
+    src: &SrcRef,
+    opts: RecordOptions<'_>,
+) -> Result<Committed> {
     let profile_id = record.common().profile_id;
     let src = match src {
         SrcRef::New(s) if s.profile_id.is_none() => SrcRef::New(SrcIn {
