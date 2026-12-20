@@ -4651,6 +4651,56 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
     Ok(())
 }
 
+/// Issue 378: the values rederive held for review (`payload.held`) are lab values like the rows it
+/// rewrote: a reviewer without read:labs keeps the item but not the old and proposed values.
+#[tokio::test]
+async fn rederive_held_values_show_only_with_the_scopes_of_the_row() -> R {
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let src = ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")));
+    let stored = ownhealth_core::observations::commit_observation(
+        &mut tx,
+        &lane_i::obs(profile_id, "97", json!({})),
+        &ownhealth_core::provenance::SrcRef::New(src),
+        ownhealth_core::observations::CommitOptions::new("person"),
+    )
+    .await?;
+    tx.commit().await?;
+    let held = json!({"old": stored.id.to_string(), "src": stored.src_id, "reason": "implausible",
+                      "changed": {"value_canonical": ["97", "97000"]}});
+    let id = item(
+        &a,
+        "alex",
+        "rederive_diff",
+        Some(json!({"rows": [], "held": [held]})),
+        json!({}),
+    )
+    .await?;
+    let (s, full) = a.get("alex", &format!("/review/{id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{full}");
+    assert_eq!(
+        full["payload"]["held"][0]["changed"]["value_canonical"],
+        json!(["97", "97000"]),
+        "{full}"
+    );
+    sqlx::query("update profile_grant set role = 'guardian', categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(profile_id)
+        .bind(&["read:summary"][..])
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, limited) = a.get("sam", &format!("/review/{id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{limited}");
+    let row = &limited["payload"]["held"][0];
+    assert!(row.is_object(), "{limited}");
+    assert!(
+        row.get("changed").is_none(),
+        "held lab values shown without read:labs: {row}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn rederive_diff_items_include_observation_and_document_detail() -> R {
     let a = app().await?;

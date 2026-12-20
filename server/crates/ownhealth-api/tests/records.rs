@@ -578,6 +578,56 @@ async fn a_withdrawn_lab_value_leaves_the_rules_the_export_and_mcp() -> R {
     Ok(())
 }
 
+/// Issue 397: a code a person types is the row's own. A later correction that only changes the unit
+/// keeps it and the method it names, where a method the unit note gave would be read again.
+#[tokio::test]
+async fn a_typed_code_survives_a_unit_only_correction() -> R {
+    let a = app().await?;
+    let (s, first) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "LDL", "value": "100", "unit": "mg/dL (calc)", "loinc": "13457-7", "date": "2026-03-02"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let entry = get_observation(
+        &mut *a.rt.pool.acquire().await?,
+        Uuid::parse_str(first["id"].as_str().unwrap_or_default())?,
+    )
+    .await?
+    .expect("the entry");
+    assert_eq!(
+        (entry.loinc.as_deref(), entry.method.as_deref()),
+        (Some("13457-7"), Some("calculated"))
+    );
+    assert!(
+        entry.ref_basis.as_ref().is_some_and(|b| b.keep_identity),
+        "{:?}",
+        entry.ref_basis
+    );
+    let (s, fixed) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "LDL", "value": "100", "unit": "mg/dL", "date": "2026-03-02",
+               "corrects": first["id"], "reason": "unit"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{fixed}");
+    let row = get_observation(
+        &mut *a.rt.pool.acquire().await?,
+        Uuid::parse_str(fixed["id"].as_str().unwrap_or_default())?,
+    )
+    .await?
+    .expect("the correction");
+    assert_eq!(
+        (row.loinc.as_deref(), row.method.as_deref()),
+        (Some("13457-7"), Some("calculated"))
+    );
+    Ok(())
+}
+
 /// A correction from the biomarker screen names only the day it shows: the corrected value keeps the
 /// time it was drawn, so two draws on one day keep their order. A correction to another day is dated
 /// that day.
@@ -10750,6 +10800,7 @@ async fn archive_reexpression_of_pdf_ca_125_to_ku_per_l_keeps_converted_bounds()
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
+            method_derived: false,
         },
         "alias_group": "ca125",
         "derivation_version": "r9",
@@ -11306,6 +11357,7 @@ async fn archive_reexpression_range_text_correction_keeps_reexpressed_display_an
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
+            method_derived: false,
         },
         "alias_group": "glucose",
         "loinc": "2345-7",
