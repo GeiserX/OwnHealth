@@ -479,6 +479,9 @@ fn a_structural_variant_has_its_whole_shape() {
         ("alt", json!("<CN3>"), "variants[0].sv_type"),
         // A negative count is no count.
         ("alt", json!("<CN-1>"), "variants[0].sv_type"),
+        // Exactly one bracket pair.
+        ("alt", json!("<<DEL>>"), "variants[0].alt"),
+        ("alt", json!("<DEL>>"), "variants[0].alt"),
     ] {
         let e = broken(field, value.clone());
         assert!(any(&e, |x| x.contains(want)), "{field}={value}: {e:?}");
@@ -518,6 +521,23 @@ fn a_structural_variant_has_its_whole_shape() {
     assert_eq!(errors(&d), Vec::<String>::new());
     d["structural_facts"][0]["variants"][0]["end"] = json!(span_start - 1);
     assert!(any(&errors(&d), |x| x.contains("carrier-panel gene spans")));
+}
+
+/// A chip never reports a structural variant or a copy number (genomics.md section 4), so a chip file
+/// that carries one is refused.
+#[test]
+fn a_chip_file_carries_no_structural_variant() {
+    for assay in ["chip", "chip_imputed"] {
+        let mut doc = synthetic::alex_facts();
+        doc["assay"]["type"] = json!(assay);
+        doc["structural_facts"] = json!([sv_carrier()]);
+        let e = errors(&doc);
+        assert!(
+            any(&e, |x| x.contains("structural_facts[0]")
+                && x.contains("a chip does not call")),
+            "{assay}: {e:?}"
+        );
+    }
 }
 
 /// A structural variant lives in `structural_facts`, which a v1 reader that predates it skips; in `facts`

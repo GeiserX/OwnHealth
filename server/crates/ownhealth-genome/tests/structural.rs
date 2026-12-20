@@ -65,3 +65,42 @@ async fn two_smn1_deletion_carriers_show_on_the_couple_screen() -> R {
     assert_eq!(row["risk"], Value::Null);
     Ok(())
 }
+
+/// An OwnHealth that predates `structural_facts` skips them but records the whole file's hash. Once
+/// upgraded, importing the same file again reads the structural findings it never read, instead of
+/// answering that the file is already imported. Simulated by removing the structural row.
+#[tokio::test]
+async fn a_file_read_before_structural_facts_existed_is_read_again_for_them() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let cn = "ga4gh:CN.synthetic-smn1-exon7-del";
+    let doc = with(synthetic::alex_facts(), smn1_deletion(cn));
+    let fid = doc["structural_facts"][0]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    e.seed(&mut c, "alex", &doc, &[]).await?;
+    let gone = sqlx::query("delete from genome_finding where profile_id = $1 and fact_id = $2")
+        .bind(e.profile("alex"))
+        .bind(&fid)
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(gone.rows_affected(), 1);
+    let before = load_person(&mut c, e.profile("alex"), "Alex").await?;
+    assert!(!before.carried.contains_key("SMN1"));
+
+    let (_, summary) = e.seed(&mut c, "alex", &doc, &[]).await?;
+    assert_eq!(summary.accepted, 1, "{summary:?}");
+    assert_eq!(
+        summary.reasons.get("structural_facts_read_late"),
+        Some(&1),
+        "{summary:?}"
+    );
+    assert!(!summary.reasons.contains_key("duplicate_facts_file"), "{summary:?}");
+    let alex = load_person(&mut c, e.profile("alex"), "Alex").await?;
+    assert!(alex.carried.get("SMN1").is_some_and(|s| s.variants.contains(cn)));
+    // Read once: the next import of the same bytes is a plain duplicate again.
+    let (_, again) = e.seed(&mut c, "alex", &doc, &[]).await?;
+    assert_eq!(again.reasons.get("duplicate_facts_file"), Some(&1), "{again:?}");
+    Ok(())
+}

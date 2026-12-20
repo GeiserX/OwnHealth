@@ -629,3 +629,147 @@ async fn a_deletion_sized_by_svlen_is_withheld_and_no_other_allele_stands_in() -
     assert_eq!(state(&opened), "alt", "{opened}");
     Ok(())
 }
+
+/// The padded BRCA1 span start, for the made-up records below.
+fn brca1_span() -> i64 {
+    spans_overlapping("chr17", 43_080_000, 43_080_000)
+        .into_iter()
+        .find(|s| s.gene == "BRCA1")
+        .map_or(0, |s| s.start)
+}
+
+/// A made-up SNV far from BRCA1, so a calls VCF is not empty.
+fn far_snv(span: i64) -> VcfRow {
+    VcfRow::new("chr17", span - 50_000, "A", "G", "0/1")
+}
+
+/// A site whose own record is withheld answers unknown, never ref from a gVCF reference block that
+/// covers it: whether the calls VCF or the gVCF itself withheld the record.
+#[tokio::test]
+async fn a_withheld_site_never_reads_ref_from_a_reference_block() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let span = brca1_span();
+    assert!(span > 3_000, "BRCA1 is a sensitive span");
+    let del = span - 1_000;
+    load_ref_sites(
+        &mut c,
+        &[RefSite {
+            alts: vec!["<DEL>".into()],
+            ..site("rs999000080", "chr17", i32::try_from(del)?, "N")
+        }],
+        "test",
+    )
+    .await?;
+    let block = VcfRow::new("chr17", del - 100, "N", "<NON_REF>", "0/0").block_end(del + 100);
+    let deletion = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-1_500);
+    for (slug, sample, fp, calls, gvcf) in [
+        // The calls VCF holds the deletion; the gVCF only a block over it.
+        ("carmen", "DL-01", "2", vec![deletion.clone()], vec![block.clone()]),
+        // The calls VCF has nothing there; the gVCF holds the block and the deletion.
+        (
+            "lucia",
+            "DL-02",
+            "1",
+            vec![far_snv(span)],
+            vec![block.clone(), deletion.clone()],
+        ),
+    ] {
+        let raw = vec![
+            (
+                "calls_vcf".to_string(),
+                write_vcf(&format!("{slug}.vcf.gz"), &calls, "SAMPLE")?,
+            ),
+            (
+                "gvcf".to_string(),
+                write_vcf(&format!("{slug}.g.vcf.gz"), &gvcf, "SAMPLE")?,
+            ),
+        ];
+        let (doc, att) = synthetic::with_files(
+            &facts(sample, "wgs", &fp.repeat(37)),
+            &e.blobs,
+            ownhealth_core::blobs::BlobOwner::Reference,
+            &raw,
+        )?;
+        e.seed(&mut c, slug, &doc, &att).await?;
+        let p = e.profile(slug);
+        let shut = look(&e, &mut c, p, &closed(), rsid("rs999000080")).await?;
+        assert_ne!(
+            state(&shut),
+            "ref",
+            "{slug}: a block must not speak for a withheld record: {shut}"
+        );
+        assert_ne!(state(&shut), "alt", "{slug}: {shut}");
+        let opened = look(&e, &mut c, p, &open(), rsid("rs999000080")).await?;
+        assert_eq!(state(&opened), "alt", "{slug}: {opened}");
+    }
+    Ok(())
+}
+
+/// A made-up deletion of a gene next to BRCA1 that reaches into its padded span. Not sensitive by its
+/// gene, so only its span shows that it reaches a withheld gene.
+fn reaching_fact(span: i64) -> Value {
+    let cn = "ga4gh:CN.synthetic-nbr2-del";
+    json!({
+        "id": ownhealth_genome::fact_id("trait", "NBR2", cn),
+        "category": "trait",
+        "gene": "NBR2",
+        "variants": [{"chrom": "chr17", "pos": span - 1_000, "end": span + 500, "ref": "N", "alt": "<DEL>",
+                      "sv_type": "DEL", "copy_number": 1, "vrs_id": cn, "rsid": "rs999000081",
+                      "clinvar_variation_id": 999081,
+                      "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+        "value": {"trait": "synthetic marker", "call": "present"},
+        "summary": "A synthetic deletion next to BRCA1.",
+        "evidence": {"level": "E3", "native": "synthetic"},
+        "confidence": {"level": "low", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    })
+}
+
+/// A fact whose variant reaches into a withheld gene shapes nothing in a raw lookup, with or without a
+/// calls VCF: not the call (the facts-only fallback), not the site's alt or gene, not
+/// cited_by_findings, not the ClinVar annotation.
+#[tokio::test]
+async fn a_fact_reaching_into_a_withheld_gene_shapes_no_lookup() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let span = brca1_span();
+    assert!(span > 3_000, "BRCA1 is a sensitive span");
+    let fact = reaching_fact(span);
+    let fid = fact["id"].as_str().unwrap_or_default().to_string();
+    load_ref_sites(
+        &mut c,
+        &[site("rs999000081", "chr17", i32::try_from(span - 1_000)?, "N")],
+        "test",
+    )
+    .await?;
+    // Carmen: facts only. Lucia: a calls VCF without the deletion.
+    let mut only = facts("DL-01", "wgs", &"2".repeat(37));
+    only["structural_facts"] = json!([fact.clone()]);
+    e.seed(&mut c, "carmen", &only, &[]).await?;
+    let raw = vec![(
+        "calls_vcf".to_string(),
+        write_vcf("lucia.vcf.gz", &[far_snv(span)], "SAMPLE")?,
+    )];
+    let mut base = facts("DL-02", "wgs", &"1".repeat(37));
+    base["structural_facts"] = json!([fact.clone()]);
+    let (with_vcf, att) = synthetic::with_files(&base, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+    e.seed(&mut c, "lucia", &with_vcf, &att).await?;
+
+    for slug in ["carmen", "lucia"] {
+        let p = e.profile(slug);
+        let shut = look(&e, &mut c, p, &closed(), rsid("rs999000081")).await?;
+        let text = shut.to_string();
+        assert_ne!(state(&shut), "alt", "{slug}: {shut}");
+        assert_eq!(shut["cited_by_findings"], json!([]), "{slug}: {shut}");
+        assert_eq!(shut["annotations"], json!({}), "{slug}: {shut}");
+        assert!(
+            !text.contains(&fid) && !text.contains("<DEL>") && !text.contains("NBR2"),
+            "{slug}: {shut}"
+        );
+        let opened = look(&e, &mut c, p, &open(), rsid("rs999000081")).await?;
+        assert_eq!(opened["cited_by_findings"], json!([fid.as_str()]), "{slug}: {opened}");
+        assert!(opened["annotations"].get("clinvar").is_some(), "{slug}: {opened}");
+    }
+    Ok(())
+}
