@@ -377,7 +377,13 @@ async fn test_bulk_accept_with_a_picked_date_takes_rows_held_for_their_dates() -
     let mut queued = Vec::new();
     for (value, checks) in [
         ("97", vec![Check::pass("loinc"), Check::fail("dates", "date_invalid")]),
-        ("98", vec![Check::fail("loinc", "loinc_unknown"), Check::fail("dates", "date_invalid")]),
+        (
+            "98",
+            vec![
+                Check::fail("loinc", "loinc_unknown"),
+                Check::fail("dates", "date_invalid"),
+            ],
+        ),
     ] {
         let r = review::submit_candidate(
             &mut tx,

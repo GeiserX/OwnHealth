@@ -1569,7 +1569,9 @@ async fn a_copy_whose_dates_now_fail_waits_instead_of_citing_the_stored_result()
         "{checks:?}"
     );
     assert!(
-        checks.iter().any(|ch| ch["name"] == "edition" && ch["reason"] == "duplicate"),
+        checks
+            .iter()
+            .any(|ch| ch["name"] == "edition" && ch["reason"] == "duplicate"),
         "{checks:?}"
     );
     Ok(())

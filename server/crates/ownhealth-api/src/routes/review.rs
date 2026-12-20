@@ -1348,9 +1348,14 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
     // A clinical archive PDF row is reconciled in the archive preview only, never in bulk.
-    let items = review::lock_bulk_candidates(&mut tx, document_id, profile_id, min_row_conf, collected_on.is_some(), |item| {
-        visible(item, &own) && !review::archive_pdf(item)
-    })
+    let items = review::lock_bulk_candidates(
+        &mut tx,
+        document_id,
+        profile_id,
+        min_row_conf,
+        collected_on.is_some(),
+        |item| visible(item, &own) && !review::archive_pdf(item),
+    )
     .await?;
     let mut accepted = Vec::new();
     for item in items {
