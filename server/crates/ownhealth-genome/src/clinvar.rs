@@ -606,14 +606,20 @@ struct FactSite {
     carrier: bool,
 }
 
+/// The dataset's finding sites. A finding the person withdrew (`withdrawal.rs`) is not one: it neither
+/// supplies a carried allele of a facts-only comparison nor links an event to its fact id.
 async fn fact_sites(conn: &mut PgConnection, dataset_id: Uuid) -> Result<Vec<FactSite>> {
-    let rows: Vec<(String, String, bool, bool, bool, sqlx::types::Json<Value>)> = sqlx::query_as(
-        "select fact_id, category, sensitive, adult_onset, carrier, fact from genome_finding \
-         where dataset_id = $1 and status in ('current', 'superseded') order by fact_id",
-    )
-    .bind(dataset_id)
-    .fetch_all(conn)
-    .await?;
+    let on_file = crate::withdrawal::on_file(&mut *conn).await?;
+    let sql = format!(
+        "select f.fact_id, f.category, f.sensitive, f.adult_onset, f.carrier, f.fact from genome_finding f \
+         where f.dataset_id = $1 and f.status in ('current', 'superseded') and {} order by f.fact_id",
+        crate::withdrawal::not_withdrawn_sql("f", "null", on_file)
+    );
+    let rows: Vec<(String, String, bool, bool, bool, sqlx::types::Json<Value>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(dataset_id)
+            .fetch_all(conn)
+            .await?;
     let mut out = Vec::new();
     for (fact_id, category, sensitive, adult_onset, carrier, fact) in rows {
         let fact = fact.0;
