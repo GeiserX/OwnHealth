@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionValue, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionValue, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
@@ -499,4 +499,21 @@ test('a visit can hold what to prepare, its status and its outcome, all optional
 			assert.ok(table[key], `${lang} ${key}`);
 		}
 	}
+});
+
+test('a medicine form sends its days and times as a structured schedule and reads it back', () => {
+	const f: Fields = { name: 'Methotrexate' };
+	assert.equal(recordBody('medication', f, '2026-05-01').schedule, null);
+	toggleDay(f, 'fri');
+	toggleDay(f, 'mon');
+	toggleDay(f, 'wed');
+	toggleDay(f, 'wed');
+	f.sched_times = '20:00, 8:00 20:00';
+	assert.deepEqual(scheduleOf(f), { days: ['mon', 'fri'], times: ['08:00', '20:00'] });
+	assert.deepEqual(recordBody('medication', f, '2026-05-01').schedule, { days: ['mon', 'fri'], times: ['08:00', '20:00'] });
+	const back = fieldsOf('medication', { name: 'Methotrexate', schedule: { days: ['mon', 'fri'], times: ['08:00', '20:00'] } });
+	assert.equal(back.sched_days, 'mon,fri');
+	assert.deepEqual(scheduleOf(back), { days: ['mon', 'fri'], times: ['08:00', '20:00'] });
+	assert.equal(scheduleLine({ days: ['mon', 'fri'], times: ['08:00'] }, (k) => k.slice(-3)), 'mon, fri · 08:00');
+	assert.equal(scheduleLine(null, (k) => k), null);
 });

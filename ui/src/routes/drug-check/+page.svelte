@@ -15,6 +15,7 @@
 	import { Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { phenotypeText } from '#lib/logic/genome';
+	import { scheduleLine } from '#lib/logic/manual_entry';
 	import { isActionable } from '#lib/logic/health';
 	import { DECISION_RECORDED, codeChips, courseDates, decisionOf, decisionReasonOf, historyGroups, medicationState, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
@@ -66,6 +67,8 @@
 	);
 	const groups = $derived(historyGroups(meds.data ?? [], today));
 	const s = (r: RecordOut, k: string) => (typeof r.detail[k] === 'string' && (r.detail[k] as string).trim() ? (r.detail[k] as string) : null);
+	// the structured days and times (a medicine's schedule) read beside the free-text schedule
+	const sched = (r: RecordOut) => scheduleLine(r.detail.schedule, t);
 	// The name the drug check resolves: the ingredient when the record has one.
 	const drugOf = (r: RecordOut) => s(r, 'ingredient') ?? s(r, 'name') ?? r.title;
 
@@ -125,8 +128,8 @@
 								{#if s(r, 'kind') === 'supplement'}<span class="chip" style="margin-left:4px">{t('med_supplement')}</span>{/if}
 							</div>
 							<div class="muted line">
-								{#each [s(r, 'dose_text'), s(r, 'schedule_text')].filter(Boolean) as x, i (i)}{i ? ' · ' : ''}{x}{/each}
-								{s(r, 'dose_text') || s(r, 'schedule_text') ? ' · ' : ''}{#if s(r, 'started')}<span style="white-space:nowrap">{t('med_since')} <span class="num">{s(r, 'started')}</span></span>{:else}<span style="white-space:nowrap">{t('med_start_unknown')}</span>{/if}
+								{#each [s(r, 'dose_text'), s(r, 'schedule_text'), sched(r)].filter(Boolean) as x, i (i)}{i ? ' · ' : ''}{x}{/each}
+								{s(r, 'dose_text') || s(r, 'schedule_text') || sched(r) ? ' · ' : ''}{#if s(r, 'started')}<span style="white-space:nowrap">{t('med_since')} <span class="num">{s(r, 'started')}</span></span>{:else}<span style="white-space:nowrap">{t('med_start_unknown')}</span>{/if}
 								{#if !badges(r).length && !chips.length}<SourceChip label="" name={r.title} src={r.src} onopen={openSource} />{/if}
 							</div>
 							{#if s(r, 'reason_text') || s(r, 'prescriber')}
@@ -185,7 +188,7 @@
 								<!-- a replaced version's end is the version that replaced it, so it shows only its start -->
 								<span class="num" style="white-space:nowrap">{c.start ?? t('med_start_unknown')}{#if c.end}{' '}→ {c.end === 'ongoing' ? t('med_ongoing') : c.end === 'unknown' ? t('med_end_unknown') : c.end}{/if}</span>
 								{#if state !== 'active'}<span class="muted">· {t('med_st_' + state)}</span>{/if}
-								{#if s(e, 'strength') || s(e, 'dose_text') || s(e, 'schedule_text')}<span class="muted">· {[s(e, 'strength'), s(e, 'dose_text'), s(e, 'schedule_text')].filter(Boolean).join(' · ')}</span>{/if}
+								{#if s(e, 'strength') || s(e, 'dose_text') || s(e, 'schedule_text') || sched(e)}<span class="muted">· {[s(e, 'strength'), s(e, 'dose_text'), s(e, 'schedule_text'), sched(e)].filter(Boolean).join(' · ')}</span>{/if}
 								{#if s(e, 'reason_text')}<span class="muted">· {t('med_reason')}: {s(e, 'reason_text')}</span>{/if}
 								{#if decisionOf(e.detail)}<span class="muted"
 										>· {t('med_sup_decision')}: {t('med_sup_dec_' + decisionOf(e.detail))}{#if s(e, 'decision_on')}{' '}{tf('med_sup_on', { date: s(e, 'decision_on') ?? '' })}{/if}{#if decisionReasonOf(e.detail)}{' '}· {t('med_reason')}: {decisionReasonOf(e.detail)}{/if}</span

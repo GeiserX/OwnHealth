@@ -15,7 +15,7 @@
 	import { cap, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { endMin, rangeError, rangeFields } from '#lib/logic/date_range';
 	import { t } from '#lib/i18n/index.svelte';
-	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleNoLonger, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleDay, toggleNoLonger, validateRefRange, WEEKDAYS, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 	import { stopDecision, stopPrefill } from '#lib/logic/meds';
 
@@ -373,6 +373,15 @@
 		{/each}
 	</div>
 	{#if kind === 'medication' && !stopping}
+		<div class="mechoice">
+			<span aria-hidden="true">{t('med_f_days')}</span>
+			<div class="seg" role="group" aria-label={t('med_f_days')}>
+				{#each WEEKDAYS as d (d)}{@const on = String(f.sched_days ?? '').split(',').includes(d)}<button type="button" class:on aria-pressed={on} disabled={busy} onclick={() => toggleDay(f, d)}>{t('med_day_' + d)}</button>{/each}
+			</div>
+		</div>
+		<label class="mechoice"
+			>{t('med_f_times')}<input autocomplete="off" class="p2in" type="text" inputmode="numeric" placeholder="08:00, 20:00" bind:value={f.sched_times} disabled={busy} /></label
+		>
 		<label class="mecheck"
 			><input type="checkbox" checked={f.no_longer === '1'} disabled={busy} onchange={(e) => {
 				// no longer taken ends today unless another day is given; unchecked, that day goes again
