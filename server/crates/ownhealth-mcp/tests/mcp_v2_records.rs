@@ -2293,6 +2293,61 @@ async fn a_printed_range_and_flag_can_be_added_corrected_and_cleared() -> R {
     Ok(())
 }
 
+/// A printed flag belongs to the value printed beside it (#370): a correction of the value or the
+/// unit that leaves `flag` out drops it, as hand entry and structured corrections do, so 5.1 mmol/L
+/// never shows the "N" printed beside 95 mg/dL. A flag sent with the correction wins, and an edit
+/// that keeps the value and unit keeps the flag.
+#[tokio::test]
+async fn a_value_or_unit_correction_drops_the_flag_printed_beside_the_old_value() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let queued = add_observation(
+        &mcp,
+        json!({"name": "Synthetic count", "value": "95", "unit": "mg/dL", "range": "70 - 100", "flag": "N",
+               "category": "lab", "timing": {"date": "2024-03-03"}}),
+    )
+    .await?
+    .ok();
+    let first = accept_correction(&w, queued).await?;
+    let flag = async |id| -> anyhow::Result<Option<String>> {
+        let saved = get_observation(&mut *w.conn().await?, id).await?;
+        Ok(saved.ok_or_else(|| anyhow::anyhow!("observation {id}"))?.printed_flag)
+    };
+    assert_eq!(flag(first).await?.as_deref(), Some("N"));
+
+    // only the printed range changes, the value and unit stay: the flag stays
+    let queued = propose_correction(&mcp, first, json!({"range": "70 - 110"}))
+        .await?
+        .ok();
+    let kept = accept_correction(&w, queued).await?;
+    assert_eq!(flag(kept).await?.as_deref(), Some("N"));
+
+    // a new value and unit with no flag: the old flag goes
+    let queued = propose_correction(&mcp, kept, json!({"value": "5.1", "unit": "mmol/L"}))
+        .await?
+        .ok();
+    let second = accept_correction(&w, queued).await?;
+    let corrected = get_observation(&mut *w.conn().await?, second)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected"))?;
+    assert_eq!(corrected.printed_flag, None);
+    assert_ne!(
+        corrected.interpretation.as_deref(),
+        Some("N"),
+        "{:?}",
+        corrected.interpretation
+    );
+
+    // a new value with a flag sent: the sent flag is stored
+    let queued = propose_correction(&mcp, second, json!({"value": "6.2", "flag": "H"}))
+        .await?
+        .ok();
+    let third = accept_correction(&w, queued).await?;
+    assert_eq!(flag(third).await?.as_deref(), Some("H"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn printed_range_and_flag_reject_blank_edits() -> R {
     let w = world().await?;
