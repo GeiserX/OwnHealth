@@ -498,6 +498,10 @@ async fn observations(
         if let Some(cmp) = &r.value_cmp {
             item["comparator"] = json!(cmp);
         }
+        let assumed = r.assumptions();
+        if !assumed.is_empty() {
+            item["assumptions"] = json!(assumed);
+        }
         items.push(item);
     }
     let action = if text_q.is_some() { "search" } else { "read" };
@@ -1005,6 +1009,10 @@ async fn trend(
                 if let Some(cmp) = &r.value_cmp {
                     point["comparator"] = json!(cmp);
                 }
+                let assumed = r.assumptions();
+                if !assumed.is_empty() {
+                    point["assumptions"] = json!(assumed);
+                }
                 if let Value::Object(m) = point {
                     points.push(m);
                     drawn.push(r);
@@ -1132,6 +1140,10 @@ async fn trend(
         let mut point = point;
         if let Some(cmp) = &r.value_cmp {
             point["comparator"] = json!(cmp);
+        }
+        let assumed = r.assumptions();
+        if !assumed.is_empty() {
+            point["assumptions"] = json!(assumed);
         }
         if let Value::Object(m) = point {
             points.push(m);

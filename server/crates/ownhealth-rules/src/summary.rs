@@ -1089,6 +1089,7 @@ mod tests {
             src: "src_x".into(),
             src_kind: "lab".into(),
             derivation: "printed".into(),
+            assumed_not_pregnant: false,
         };
         let r = |pt: Point, lang: &str| range(&pt, lang, None, None);
         // the PDF font is WinAnsi, which has no '≤' or '≥': the sheet writes '<=' and '>='
@@ -1128,6 +1129,7 @@ mod tests {
             src: "src_x".into(),
             src_kind: "lab".into(),
             derivation: "printed".into(),
+            assumed_not_pregnant: false,
         };
         let r = |pt: Point, lang: &str| range(&pt, lang, None, None);
         assert_eq!(r(p(None, Some("40"), "Hasta 40"), "es").as_deref(), Some("<= 40"));
@@ -1259,6 +1261,7 @@ mod tests {
             src: "src_1".into(),
             src_kind: "manual".into(),
             derivation: String::new(),
+            assumed_not_pregnant: false,
         };
         assert_eq!(p.shown(), "<10.5");
         assert_eq!(point(&p, "es")["value"], json!("<10,5"));

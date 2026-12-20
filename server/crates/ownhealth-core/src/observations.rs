@@ -408,6 +408,18 @@ pub struct Observation {
 }
 
 impl Observation {
+    /// What the stored judgement of the value assumed about the person (#452): `not_pregnant` when
+    /// the report printed a range for pregnancy and no pregnancy was recorded, so the general range
+    /// judged it. Readers show it beside the verdict; empty when nothing was assumed.
+    pub fn assumptions(&self) -> Vec<&'static str> {
+        let basis = self.ref_basis.as_ref().map(|b| &b.0);
+        if basis.is_some_and(|b| b.assumed_not_pregnant) {
+            vec!["not_pregnant"]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Start a correction with the stored measurement, including its parsed and derived values.
     /// The writer builds a new FHIR resource from the corrected columns.
     pub fn correction_input(&self, effective_at: DateTime<FixedOffset>) -> ObservationIn {

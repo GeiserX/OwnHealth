@@ -183,6 +183,8 @@ pub struct Point {
     /// src.kind: 'manual' for a value typed by hand, which is not a lab draw of its own
     pub src_kind: String,
     pub derivation: String,
+    /// The stored judgement assumed the person is not pregnant (#452)
+    pub assumed_not_pregnant: bool,
 }
 
 impl Point {
@@ -542,6 +544,7 @@ async fn load_points(
             src: r.try_get("src_id")?,
             src_kind: r.try_get("src_kind")?,
             derivation: r.try_get("derivation_version")?,
+            assumed_not_pregnant: basis.as_deref().is_some_and(|b| b.assumed_not_pregnant),
         });
     }
     Ok((series, sensitive))

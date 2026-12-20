@@ -398,6 +398,10 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
     insert_some(&mut out, "lab", lab);
     insert_some(&mut out, "draw_id", draw_id);
     insert_some(&mut out, "src", json!(r.src_id));
+    let assumed = r.assumptions();
+    if !assumed.is_empty() {
+        insert_some(&mut out, "assumptions", json!(assumed));
+    }
     if full {
         insert_some(&mut out, "category", json!(r.category));
         insert_some(&mut out, "printed_range", wrap(r.printed_ref_range.as_deref(), origin));
