@@ -68,7 +68,7 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
         .await?;
     let gate = gate(rt, &mut tx, &perm, principal).await?;
     // An event that rests on a finding the person withdrew leaves this list until a restore, as on MCP.
-    let on_file = ownhealth_genome::withdrawal::on_file(&mut *tx).await?;
+    let on_file = ownhealth_genome::withdrawal::on_file(&mut tx).await?;
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id, e.dataset_id, e.variation_id, e.kind, e.gene, e.sensitive, e.adult_onset, e.carrier, e.old, e.new, \
          e.release_from, e.release_to, e.alerted, e.created_at, d.assay from genome_event e \
