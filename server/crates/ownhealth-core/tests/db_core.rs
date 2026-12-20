@@ -357,6 +357,39 @@ async fn migration_1801_updates_the_rule_after_1800_was_applied() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn migration_1850_seeds_and_closes_the_stamp_floor() -> R {
+    let db = TestDb::empty().await?;
+    let all = migrate::embedded()?;
+    let before: Vec<_> = all.iter().filter(|m| m.version <= 1830).cloned().collect();
+    migrate::migrate(&db.pool, &before).await?;
+    sqlx::query("create table stamp_seed_probe (id integer primary key, recorded_at timestamptz not null)")
+        .execute(&db.pool)
+        .await?;
+    let to_1840: Vec<_> = all.iter().filter(|m| m.version <= 1840).cloned().collect();
+    migrate::migrate(&db.pool, &to_1840).await?;
+    sqlx::raw_sql(
+        "alter table stamp_seed_probe disable trigger user;
+         insert into stamp_seed_probe values (1, '2099-02-03T04:05:06Z');
+         alter table stamp_seed_probe enable trigger user;",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert!(migrate::migrate(&db.pool, &all).await?.contains(&1850));
+    let seeded: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select max(newest) from stamp_floor")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(seeded.to_rfc3339(), "2099-02-03T04:05:06+00:00");
+    let (security_definer, config): (bool, Option<Vec<String>>) = sqlx::query_as(
+        "select prosecdef, proconfig from pg_proc where oid = 'public.oh_note_stamp_floor()'::regprocedure",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(security_definer);
+    assert_eq!(config, Some(vec!["search_path=pg_catalog, pg_temp".into()]));
+    Ok(())
+}
+
 // ------------------------------------------------------------ observations ----
 
 #[tokio::test]

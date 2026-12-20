@@ -1242,10 +1242,6 @@ async fn run(
     } else {
         parse_as_of(requested_as_of)?
     };
-    if as_of.at.is_none() {
-        // pin "now", so every page of a paginated answer sees the same store
-        as_of.at = Some(current_cutoff(&mut *conn).await?);
-    }
     let secret = rt.settings.secret_key.clone();
     let mut family_history = None;
     // Every cursor is sealed: its sort key can hold a raw id or date that a pseudonymous or minimal
@@ -1257,16 +1253,25 @@ async fn run(
     {
         let page = v2_contract::decode_page(&secret, &qhash, cursor)?;
         as_of.at = Some(page.cutoff);
+        as_of.day = page.cutoff.date_naive();
+        as_of.label = as_of.day.to_string();
         // later pages read shared relatives at the history the first page captured
         family_history = page.family_history;
         if v2 {
-            as_of.day = page.cutoff.date_naive();
-            as_of.label = as_of.day.to_string();
             inner = Some(page.after);
         } else {
             offset = page.after.get("off").and_then(Value::as_u64).unwrap_or(0) as usize;
             inner = page.after.get("inner").cloned().filter(|v| !v.is_null());
         }
+    }
+
+    if as_of.at.is_none() {
+        // Pin the cutoff and its day together, so every page of a paginated answer reports the
+        // same store even when the floor is ahead of the current clock.
+        let cutoff = current_cutoff(&mut *conn).await?;
+        as_of.day = cutoff.date_naive();
+        as_of.label = as_of.day.to_string();
+        as_of.at = Some(cutoff);
     }
 
     if v2
