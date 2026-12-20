@@ -58,6 +58,11 @@
     "files": { "type": "array", "items": { "$ref": "#/$defs/file" } },
     "coverage": { "type": "array", "items": { "$ref": "#/$defs/coverage" } },
     "facts": { "type": "array", "items": { "$ref": "#/$defs/fact" } },
+    "structural_facts": {
+      "description": "Facts whose variants are structural or copy-number changes (genomics.md rule 10). Optional, and kept apart from facts so a v1 reader that predates them skips them.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/fact" }
+    },
     "qc": {
       "type": "object",
       "properties": {

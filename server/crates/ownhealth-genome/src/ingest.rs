@@ -23,7 +23,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::blocking;
-use crate::schema::{ChipSites, chip_site_errors, validate_facts};
+use crate::schema::{ChipSites, all_facts, chip_site_errors, validate_facts};
 use crate::sensitive::{is_sensitive_gene, norm_chrom};
 use crate::vcf::VcfFile;
 
@@ -345,7 +345,7 @@ pub async fn import(
     if !errors.is_empty() {
         return Err(invalid(&filename, &errors));
     }
-    let facts = arr(&doc, "facts");
+    let facts: Vec<&Value> = all_facts(&doc).map(|(_, fact, _)| fact).collect();
     let mut summary = ImportSummary::new(document_id.to_string());
     let sha_bytes = sha256_hex_to_bytes(&sha)?;
     let same: Option<Uuid> = sqlx::query_scalar("select profile_id from genome_dataset where facts_sha256 = $1")
@@ -545,7 +545,7 @@ pub async fn import(
 
     let mut raised = 0;
     let empty = json!({});
-    for fact in facts {
+    for &fact in &facts {
         let (sensitive, adult_onset, carrier) = sensitivity_flags(fact);
         let level = fact.get("sensitivity").and_then(|x| s(x, "level")).unwrap_or("normal");
         if sensitive && level == "normal" {
