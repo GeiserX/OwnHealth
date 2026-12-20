@@ -443,12 +443,9 @@ struct RenameMemberIn {
     display_name: String,
 }
 
-/// Verify the caller may manage an invited member, lock the target's `app_user` row `FOR UPDATE`
-/// (serializing with invite redemption and concurrent grant/break-glass writes), and verify the
-/// target is an active, unenrolled member of the same household. Returns the caller's managed
-/// profile ids.
-async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, target_id: Uuid) -> R<Vec<Uuid>> {
-    let household_id = p.household_id.ok_or_else(ApiError::unauthenticated)?;
+/// The caller's managed profile ids, when the caller may manage the invited member `target_id`: an
+/// owner, or a manager of a profile the member was invited to claim.
+async fn invitee_manager(tx: &mut sqlx::PgConnection, p: &Principal, target_id: Uuid) -> R<Vec<Uuid>> {
     let perms = accessible_profiles(&mut *tx, p).await?;
     let managed_ids: Vec<Uuid> = perms
         .iter()
@@ -464,6 +461,17 @@ async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, ta
             "Only an owner can manage an invited member.",
         ));
     }
+    Ok(managed_ids)
+}
+
+/// Verify the caller may manage an invited member, lock the target's `app_user` row `FOR UPDATE`
+/// (serializing with invite redemption and concurrent grant/break-glass writes), and verify the
+/// target is an active, unenrolled member of the same household. Returns the caller's managed
+/// profile ids, as read once the target is locked.
+async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, target_id: Uuid) -> R<Vec<Uuid>> {
+    let household_id = p.household_id.ok_or_else(ApiError::unauthenticated)?;
+    // refuse a caller with no authority before waiting for the target's lock
+    invitee_manager(&mut *tx, p, target_id).await?;
     // Lock only the target app_user row (serializing with redeem_invite and grant/break-glass
     // writers) before reading passkey and profile ownership.
     let row: Option<(bool, bool)> = sqlx::query_as(
@@ -478,6 +486,9 @@ async fn check_unenrolled_invitee(tx: &mut sqlx::PgConnection, p: &Principal, ta
     let Some((oidc, password)) = row else {
         return Err(detail(StatusCode::NOT_FOUND, "not_found", "Member not found."));
     };
+    // A grant can be revoked or expire while this waited for the lock: decide, and clean up, on the
+    // caller's authority as it is now.
+    let managed_ids = invitee_manager(&mut *tx, p, target_id).await?;
     let (passkeys, has_profile): (i64, bool) = sqlx::query_as(
         "select (select count(*) from passkey k where k.user_id = $1), \
                 exists (select 1 from profile p where p.user_id = $1)",
@@ -508,6 +519,17 @@ async fn rename_member(
     Check::body().len("display_name", Some(name), 1, 80).done()?;
     let mut tx = rt.pool.begin().await?;
     check_unenrolled_invitee(&mut tx, &p, target_id).await?;
+    // Where a password is the login, the name is the login identifier: refuse one that enrollment
+    // would refuse, so the invite stays redeemable.
+    if !ownhealth_auth::password::passkeys_possible(&rt.settings.base_url)
+        && household::password_name_taken(&mut tx, name, target_id).await?
+    {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "name_taken",
+            "Another login uses this name.",
+        ));
+    }
     sqlx::query("update app_user set display_name = $1 where id = $2")
         .bind(name)
         .bind(target_id)

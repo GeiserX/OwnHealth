@@ -1382,6 +1382,8 @@ async fn enroll_finish(
     body.credential.check(&mut c);
     c.len("code", Some(&body.code), 10, 80).done().map_err(hide_code)?;
     let mut tx = rt.pool.begin().await?;
+    // the invitee's row before any of their challenges, as an invitee removal takes them
+    household::lock_invitee(&mut tx, &body.code).await?;
     let reg =
         passkeys::verify_registration(&mut tx, &body.credential.credential(), &rp(&rt.settings), &["enroll"]).await?;
     let user_id = household::redeem_invite(&mut tx, &body.code).await?;
@@ -1409,15 +1411,7 @@ async fn enroll_password(
     let mut tx = rt.pool.begin().await?;
     let user_id = household::redeem_invite(&mut tx, &body.code).await?;
     let name = display_name(&mut tx, user_id).await?;
-    let taken: bool = sqlx::query_scalar(
-        "select exists (select 1 from app_user where lower(display_name) = lower($1) and id <> $2 \
-         and password_hash is not null)",
-    )
-    .bind(&name)
-    .bind(user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if taken {
+    if household::password_name_taken(&mut tx, &name, user_id).await? {
         return Err(detail(
             StatusCode::CONFLICT,
             "name_taken",
