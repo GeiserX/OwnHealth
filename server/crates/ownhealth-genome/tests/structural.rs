@@ -56,7 +56,14 @@ async fn two_smn1_deletion_carriers_show_on_the_couple_screen() -> R {
         .find(|r| r["gene"] == "SMN1")
         .cloned()
         .unwrap_or_default();
-    assert_eq!(row["kind"], "ar_both", "{row}");
-    assert_eq!(row["risk"], "1/4");
+    // Both partners carry the deletion. Sam's file is a clinical exome VCF, which the couple screen does
+    // not count as confirming (a WGS, WES or long-read call, or a reviewed finding, does), so the row names
+    // both carriers without the 1 in 4 figure.
+    assert_eq!(row["kind"], "ar_both_unconfirmed", "{row}");
+    assert_eq!(row["a"]["state"], "carrier");
+    assert_eq!(row["a"]["confirmed"], true);
+    assert_eq!(row["b"]["state"], "carrier");
+    assert_eq!(row["b"]["confirmed"], false);
+    assert_eq!(row["risk"], Value::Null);
     Ok(())
 }
