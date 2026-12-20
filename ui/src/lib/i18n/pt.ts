@@ -943,7 +943,7 @@ export const pt: Table = {
 	i2_reason_name_not_on_line: "Nome e valor estão em linhas diferentes",
 	i2_reason_identity_mismatch: "O doente do documento não coincide com o perfil",
 	i2_reason_identity_missing: "Não foi encontrado o nome do doente no documento",
-	i2_identity_hint: "Se o relatório for desta pessoa, as linhas aceites ficam neste perfil. Se for de outra pessoa, rejeite o documento.",
+	i2_identity_hint: "Se o relatório for desta pessoa, as linhas aceites ficam neste perfil. Se for de outra pessoa, rejeita o documento.",
 	i2_select_all: "Escolher todas as linhas",
 	i2_reason_date_invalid: "A data de colheita falta ou é estranha",
 	i2_reason_duplicate: "Já está no processo",
