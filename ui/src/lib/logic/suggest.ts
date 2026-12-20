@@ -3,6 +3,8 @@
 // search as Enter always did. Each row is a link, so a suggestion never changes data.
 export type SuggestKind = 'view' | 'marker' | 'med' | 'doc' | 'all';
 export interface Suggestion {
+	/** Stable across answers, so the chosen row stays chosen when results arrive or reorder. */
+	id: string;
 	kind: SuggestKind;
 	label: string;
 	hint?: string;
@@ -21,7 +23,7 @@ export const matches = (text: string, term: string): boolean => {
 };
 
 export function viewSuggestions(views: { path: string; label: string }[], term: string): Suggestion[] {
-	return views.filter((v) => matches(v.label, term)).slice(0, PER_KIND).map((v) => ({ kind: 'view', label: v.label, href: v.path }));
+	return views.filter((v) => matches(v.label, term)).slice(0, PER_KIND).map((v) => ({ id: `view:${v.path}`, kind: 'view', label: v.label, href: v.path }));
 }
 
 /**
@@ -37,7 +39,7 @@ export function markerSuggestions(items: { name: string; alias_group: string; da
 	return [...newest.entries()]
 		.sort(([, a], [, b]) => a.name.localeCompare(b.name))
 		.slice(0, PER_KIND)
-		.map(([group, o]) => ({ kind: 'marker', label: o.name, hint: o.date, href: `/biomarkers?code=${encodeURIComponent(group)}` }));
+		.map(([group, o]) => ({ id: `marker:${group}`, kind: 'marker', label: o.name, hint: o.date, href: `/biomarkers?code=${encodeURIComponent(group)}` }));
 }
 
 /** The medicines and supplements on record whose name matches; each opens the drug check for it. */
@@ -49,7 +51,7 @@ export function medSuggestions(records: { title: string; detail: Record<string, 
 		const name = text(r.detail.name) ?? r.title;
 		if (!(matches(name, term) || matches(text(r.detail.ingredient) ?? '', term)) || seen.has(norm(name))) continue;
 		seen.add(norm(name));
-		out.push({ kind: 'med', label: name, href: `/drug-check?drug=${encodeURIComponent(text(r.detail.ingredient) ?? name)}` });
+		out.push({ id: `med:${norm(name)}`, kind: 'med', label: name, href: `/drug-check?drug=${encodeURIComponent(text(r.detail.ingredient) ?? name)}` });
 	}
 	return out.sort((a, b) => a.label.localeCompare(b.label)).slice(0, PER_KIND);
 }
@@ -57,7 +59,7 @@ export function medSuggestions(records: { title: string; detail: Record<string, 
 /** The documents the server's search returned; each opens the document list searched for the term. */
 export function docSuggestions(docs: { id: string; name: string; day: string | null }[], term: string): Suggestion[] {
 	const href = `/documents?q=${encodeURIComponent(term.trim())}`;
-	return docs.slice(0, 3).map((d) => ({ kind: 'doc', label: d.name || d.id.slice(0, 8), hint: d.day ?? undefined, href }));
+	return docs.slice(0, 3).map((d) => ({ id: `doc:${d.id}`, kind: 'doc', label: d.name || d.id.slice(0, 8), hint: d.day ?? undefined, href }));
 }
 
 /** The row the keyboard lands on after an arrow key, wrapping at both ends; -1 is "none yet". */
@@ -65,4 +67,15 @@ export function moveActive(active: number, count: number, down: boolean): number
 	if (count <= 0) return -1;
 	if (down) return active + 1 >= count ? 0 : active + 1;
 	return active <= 0 ? count - 1 : active - 1;
+}
+
+/**
+ * What a set of answers was asked for: the profile and the term. Answers are shown only under the same
+ * key, so a late answer for another profile or an older term never shows, and a profile switch hides
+ * the last profile's rows at once.
+ */
+export const suggestKey = (slug: string, term: string): string => `${slug}\u0000${term.trim()}`;
+
+export function boundRows(found: { key: string; rows: Suggestion[] } | null, key: string): Suggestion[] {
+	return found && found.key === key ? found.rows : [];
 }
