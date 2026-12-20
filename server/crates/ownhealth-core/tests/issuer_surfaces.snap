@@ -329,6 +329,9 @@ provider: row.provider_name.as_deref(),
 -- the accept judge reads the document's lab for the derived layer, as rederive does; nothing is shown
 "select d.language, d.provider_name, p.household_id from profile p \
 
+-- the timing comparison reads only src.kind; it reads and emits no source label or issuer
+"select id, value_canonical, unit_canonical, value_num, unit_ucum, printed_unit, value_code, value_cmp, \
+
 == ownhealth-normalize/src/tables.rs
 -- the catalog's own groups
 alias_group: cell(&r, "alias_group").into(),

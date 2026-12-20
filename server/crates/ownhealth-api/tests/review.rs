@@ -3819,6 +3819,437 @@ async fn mcp_change_result_filter_fails_closed_without_perm_or_record_kind() -> 
     Ok(())
 }
 
+/// A synthetic item from the old importer: it has saved FHIR but no timing precision.
+async fn held_pressure(a: &App, id: &str, value: i32, at: &str) -> anyhow::Result<Uuid> {
+    use ownhealth_core::acceptance::Check;
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::observations::EffectivePrecision;
+    use ownhealth_core::provenance::SrcIn;
+    let profile = a.family.profile("alex");
+    let resource = json!({"resourceType": "Observation", "id": id, "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4", "display": "Diastolic"}]},
+        "effectiveDateTime": at,
+        "valueQuantity": {"value": value, "unit": "mmHg", "code": "mm[Hg]", "system": "http://unitsofmeasure.org"}});
+    let bytes = serde_json::to_vec(&resource)?;
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+    let mut conn = a.conn().await?;
+    let doc = create_document(
+        &mut conn,
+        &NewDocument::upload(
+            a.family.household_id,
+            Some(profile),
+            &sha,
+            "application/fhir+json",
+            bytes.len() as i64,
+        ),
+    )
+    .await?;
+    let printed = value.to_string();
+    let normalized = ownhealth_normalize::normalize_row(
+        &mut conn,
+        &ownhealth_normalize::RowIn {
+            profile_id: profile,
+            printed_name: "Diastolic",
+            printed_value: &printed,
+            printed_unit: Some("mm[Hg]"),
+            printed_range: None,
+            printed_flag: None,
+            timing: ownhealth_core::observations::EffectiveTiming::new(
+                chrono::DateTime::parse_from_rfc3339(at)?,
+                EffectivePrecision::Exact,
+            ),
+            lang: "en",
+            specimen: None,
+            provider: None,
+            loinc: Some("8462-4"),
+            method: None,
+            document_id: Some(doc.id),
+        },
+    )
+    .await?;
+    let mut observation = normalized.observation;
+    // The FHIR importer keeps the received code even without a local mapping.
+    observation.loinc = Some("8462-4".into());
+    observation.fhir = Some(ownhealth_core::fhir::Received::new(resource));
+    observation.document_id = Some(doc.id);
+    let src = SrcIn {
+        profile_id: Some(profile),
+        document_id: Some(doc.id),
+        import_ref: Some(format!("old/Observation/{id}")),
+        ..SrcIn::new("fhir_import")
+    };
+    Ok(create_item(
+        &mut conn,
+        &ReviewItemIn {
+            kind: "candidate_row".into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(profile),
+            document_id: Some(doc.id),
+            reasons: vec!["conflict".into()],
+            payload: json!({"observation": observation, "src": src, "checks": [
+                Check::fail("conflict", "conflict"),
+                Check::fail("factor_1000", "suspect_separator"),
+                Check::fail("plausibility", "implausible")
+            ]}),
+            ..Default::default()
+        },
+    )
+    .await?)
+}
+
+#[tokio::test]
+async fn fhir_recheck_is_a_preview_and_manual_accept_recovers_legacy_timing() -> R {
+    let a = app().await?;
+    let first = held_pressure(&a, "first", 77, "2026-02-01T09:00:00Z").await?;
+    let accepted = a
+        .post("alex", &format!("/review/{first}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(accepted.0, StatusCode::OK, "{accepted:?}");
+    let id = held_pressure(&a, "second", 83, "2026-02-01T09:00:53Z").await?;
+    let before = ownhealth_core::review::get_item(&mut *a.conn().await?, id)
+        .await?
+        .expect("item");
+    let ledger: i64 = sqlx::query_scalar("select count(*) from source_item")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    for _ in 0..2 {
+        let (status, checked) = a.post("alex", &format!("/review/{id}/recheck"), None).await?;
+        assert_eq!(status, StatusCode::OK, "{checked}");
+        assert_eq!(checked["reasons"], json!([]), "{checked}");
+        assert_eq!(checked["effective_precision"], "exact");
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(checked["effective_at"].as_str().expect("time"))?,
+            chrono::DateTime::parse_from_rfc3339("2026-02-01T09:00:53Z")?
+        );
+    }
+    let after = ownhealth_core::review::get_item(&mut *a.conn().await?, id)
+        .await?
+        .expect("item");
+    assert_eq!(serde_json::to_value(&before)?, serde_json::to_value(&after)?);
+    assert_eq!(count(&a, "observation", a.family.profile("alex")).await?, 1);
+    let after_ledger: i64 = sqlx::query_scalar("select count(*) from source_item")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(ledger, after_ledger);
+    // Another measurement can arrive after the preview. The next check must see it.
+    let other = held_pressure(&a, "other", 89, "2026-02-01T09:00:53Z").await?;
+    assert_eq!(
+        a.post("alex", &format!("/review/{other}/accept"), Some(json!({})))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    let (_, checked) = a.post("alex", &format!("/review/{id}/recheck"), None).await?;
+    assert!(
+        checked["reasons"]
+            .as_array()
+            .expect("reasons")
+            .contains(&json!("conflict")),
+        "{checked}"
+    );
+    assert!(
+        checked["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .filter(|check| check["name"] == "conflict")
+            .all(|check| check["detail"].is_null())
+    );
+    // Manual edits remain possible; approval uses the saved resource's measurement time.
+    let (status, result) = a
+        .post(
+            "alex",
+            &format!("/review/{id}/accept"),
+            Some(json!({"edits": {"printed_value": "84", "value_num": "84"}})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let stored: (String, String, chrono::DateTime<chrono::Utc>, Option<i16>) = sqlx::query_as(
+        "select printed_value, effective_precision, effective_at, effective_offset_minutes from observation where id = $1")
+        .bind(Uuid::parse_str(result["result_ids"][0].as_str().expect("result id"))?).fetch_one(&a.rt.pool).await?;
+    assert_eq!(
+        (&stored.0, stored.1.as_str(), stored.3),
+        (&"84".to_string(), "exact", Some(0))
+    );
+    assert_eq!(
+        stored.2,
+        chrono::DateTime::parse_from_rfc3339("2026-02-01T09:00:53Z")?.to_utc()
+    );
+    let audit: Vec<String> =
+        sqlx::query_scalar("select coalesce(args_summary, '') from audit_event where resource_type = 'review_item'")
+            .fetch_all(&a.rt.pool)
+            .await?;
+    assert!(
+        audit
+            .iter()
+            .all(|entry| !entry.contains("Diastolic") && !entry.contains("09:00:53"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_recheck_keeps_revisions_implausibility_and_unrelated_checks() -> R {
+    let a = app().await?;
+    let id = held_pressure(&a, "implausible", 1, "2026-02-01T10:00:00Z").await?;
+    sqlx::query("update review_item set payload = payload || $2::jsonb where id = $1")
+        .bind(id)
+        .bind(json!({"supersedes": Uuid::new_v4(), "checks": [
+            {"name": "conflict", "ok": false, "reason": "conflict"},
+            {"name": "upstream_version", "ok": false, "reason": "conflict"},
+            {"name": "identity", "ok": false, "reason": "identity_mismatch"}
+        ]}))
+        .execute(&a.rt.pool)
+        .await?;
+    let (status, result) = a.post("alex", &format!("/review/{id}/recheck"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    for reason in ["conflict", "implausible", "identity_mismatch"] {
+        assert!(
+            result["reasons"].as_array().expect("reasons").contains(&json!(reason)),
+            "{result}"
+        );
+    }
+    assert_eq!(status_of(&a, id).await?, "open");
+    assert_eq!(count(&a, "observation", a.family.profile("alex")).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_recheck_refuses_denied_closed_unsupported_and_incomplete_items() -> R {
+    let a = app().await?;
+    let id = held_pressure(&a, "held", 83, "2026-02-01T10:00:00Z").await?;
+    sqlx::query("delete from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+    assert_eq!(
+        a.post("sam", &format!("/review/{id}/recheck"), None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    let unsupported = item(&a, "alex", "candidate_row", None, json!({})).await?;
+    assert_eq!(
+        a.post("alex", &format!("/review/{unsupported}/recheck"), None).await?.0,
+        StatusCode::CONFLICT
+    );
+    sqlx::query("update review_item set payload = payload #- '{observation,fhir}' where id = $1")
+        .bind(id)
+        .execute(&a.rt.pool)
+        .await?;
+    let (status, result) = a.post("alex", &format!("/review/{id}/recheck"), None).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(
+        result["detail"]["message"],
+        ownhealth_ingest_structured::fhir::RECHECK_UNAVAILABLE
+    );
+    let closed = held_pressure(&a, "closed", 84, "2026-02-01T11:00:00Z").await?;
+    assert_eq!(
+        a.post("alex", &format!("/review/{closed}/dismiss"), None).await?.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        a.post("alex", &format!("/review/{closed}/recheck"), None).await?.0,
+        StatusCode::CONFLICT
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_recheck_preserves_identity_failures_from_real_imports() -> R {
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    for identity in ["missing", "mismatch"] {
+        let mut patient = json!({"resourceType": "Patient", "id": "person"});
+        if identity == "mismatch" {
+            patient["name"] = json!([{"family": "Rivera", "given": ["Sam"]}]);
+            patient["birthDate"] = json!("1981-03-22");
+        }
+        let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": identity, "entry": [
+            {"resource": patient}, {"resource": {"resourceType": "Observation", "id": identity, "status": "final",
+                "subject": {"reference": "Patient/person"},
+                "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4", "display": "Diastolic"}]},
+                "effectiveDateTime": "2026-02-01T09:00:00Z",
+                "valueQuantity": {"value": 83, "code": "mm[Hg]", "system": "http://unitsofmeasure.org"}}}
+        ]});
+        let bytes = serde_json::to_vec(&bundle)?;
+        let sha =
+            a.rt.blobs
+                .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile), &bytes)?;
+        let mut conn = a.conn().await?;
+        let doc = create_document(
+            &mut conn,
+            &NewDocument::upload(
+                a.family.household_id,
+                Some(profile),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            ),
+        )
+        .await?;
+        let imported = ownhealth_ingest_structured::fhir::import_fhir(&mut conn, &a.rt.blobs, doc.id).await?;
+        let reason = format!("identity_{identity}");
+        assert_eq!((imported.accepted, imported.queued), (0, 1), "{imported:?}");
+        let held = ownhealth_core::review::list_items(
+            &mut conn,
+            &ItemQuery {
+                document_id: Some(doc.id),
+                status: Some("open".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(held.len(), 1);
+        assert!(held[0].reasons.contains(&reason));
+        assert!(
+            !held[0].payload["checks"]
+                .as_array()
+                .expect("checks")
+                .iter()
+                .any(|check| check["reason"] == reason)
+        );
+        let id = held[0].id;
+        drop(conn);
+        let (status, result) = a.post("alex", &format!("/review/{id}/recheck"), None).await?;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert!(
+            result["reasons"].as_array().expect("reasons").contains(&json!(reason)),
+            "{result}"
+        );
+        assert!(
+            result["checks"]
+                .as_array()
+                .expect("checks")
+                .iter()
+                .any(|check| check["name"] == "identity" && check["ok"] == false)
+        );
+        assert_eq!(status_of(&a, id).await?, "open");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_recheck_hides_demographic_changes_from_caregivers() -> R {
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    ownhealth_core::access::set_grant(
+        &mut *a.conn().await?,
+        a.family.user("sam"),
+        profile,
+        "caregiver",
+        None,
+        Some(a.family.user("alex")),
+        None,
+    )
+    .await?;
+    for (id, mut range) in [
+        (
+            "age",
+            json!({"age":{"low":{"value":18,"system":"http://unitsofmeasure.org","code":"a"}}}),
+        ),
+        ("sex", json!({"appliesTo":[{"text":"male"}]})),
+    ] {
+        let held = held_pressure(&a, id, 83, "2026-02-01T09:00:00Z").await?;
+        range["high"] = json!({"value":90,"system":"http://unitsofmeasure.org","code":"mm[Hg]"});
+        sqlx::query("update review_item set payload = jsonb_set(payload, '{observation,fhir,referenceRange}', $2) where id = $1")
+            .bind(held).bind(json!([range])).execute(&a.rt.pool).await?;
+        let path = format!("/review/{held}/recheck");
+        let mut previews = Vec::new();
+        for (birth, sex) in [("1980-01-01", "male"), ("2015-01-01", "female")] {
+            sqlx::query("update profile set birth_date = $2::text::date, sex_at_birth = $3 where id = $1")
+                .bind(profile)
+                .bind(birth)
+                .bind(sex)
+                .execute(&a.rt.pool)
+                .await?;
+            for user in ["alex", "sam"] {
+                let (status, result) = a.post(user, &path, None).await?;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                previews.push(result);
+            }
+        }
+        assert_ne!(previews[0], previews[2], "owner should see the {id} range change");
+        assert_eq!(previews[1], previews[3], "caregiver saw the {id} range change");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_recheck_compares_only_observations_the_reviewer_can_read() -> R {
+    for (category, sensitive, added_scope) in [
+        ("vital-signs", false, "read:vitals"),
+        ("laboratory", true, "read:sensitive"),
+    ] {
+        for value in [83, 89] {
+            let a = app().await?;
+            let profile = a.family.profile("alex");
+            let scopes: ownhealth_core::access::Scopes = ["read:summary", "read:labs", "read:records"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            ownhealth_core::access::set_grant(
+                &mut *a.conn().await?,
+                a.family.user("sam"),
+                profile,
+                "caregiver",
+                Some(&scopes),
+                Some(a.family.user("alex")),
+                None,
+            )
+            .await?;
+            let held = held_pressure(&a, "visible", 83, "2026-02-01T09:00:00Z").await?;
+            let path = format!("/review/{held}/recheck");
+            let (status, before) = a.post("sam", &path, None).await?;
+            assert_eq!(status, StatusCode::OK, "{before}");
+            assert_eq!(before["reasons"], json!([]), "{before}");
+            // A new accepted measurement must not change the preview for a reader who cannot see it.
+            let hidden = held_pressure(&a, "hidden", value, "2026-02-01T09:00:00Z").await?;
+            let mut conn = a.conn().await?;
+            let item = ownhealth_core::review::get_item(&mut conn, hidden)
+                .await?
+                .expect("hidden item");
+            let mut observation = item.payload["observation"].clone();
+            observation["category"] = json!(category);
+            observation["sensitivity"] = if sensitive { json!(["mental_health"]) } else { json!([]) };
+            observation["fhir"]["category"] = json!([{"coding": [{"code": category}]}]);
+            sqlx::query("update review_item set payload = jsonb_set(payload, '{observation}', $2) where id = $1")
+                .bind(hidden)
+                .bind(observation)
+                .execute(&mut *conn)
+                .await?;
+            drop(conn);
+            let accepted = a
+                .post("alex", &format!("/review/{hidden}/accept"), Some(json!({})))
+                .await?;
+            assert_eq!(accepted.0, StatusCode::OK, "{accepted:?}");
+            let (status, after) = a.post("sam", &path, None).await?;
+            assert_eq!(status, StatusCode::OK, "{after}");
+            assert_eq!(before, after, "{category} sensitive={sensitive} value={value}");
+            // Granting the missing scope makes the same comparison visible, including its classification.
+            let mut scopes = scopes;
+            scopes.insert(added_scope.into());
+            ownhealth_core::access::set_grant(
+                &mut *a.conn().await?,
+                a.family.user("sam"),
+                profile,
+                "caregiver",
+                Some(&scopes),
+                Some(a.family.user("alex")),
+                None,
+            )
+            .await?;
+            let (status, shown) = a.post("sam", &path, None).await?;
+            assert_eq!(status, StatusCode::OK, "{shown}");
+            let reason = if value == 83 { "duplicate" } else { "conflict" };
+            assert!(
+                shown["reasons"].as_array().expect("reasons").contains(&json!(reason)),
+                "{shown}"
+            );
+            assert_eq!(status_of(&a, held).await?, "open");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn cycle_373_review_list_batches_accepted_cycle_results_and_shares_visibility_rule() -> R {
     use anyhow::Context;
