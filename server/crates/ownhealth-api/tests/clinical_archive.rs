@@ -2493,13 +2493,19 @@ async fn a_pdf_row_held_for_its_unit_can_still_cite_an_exact_saved_reading() -> 
     let app = app().await?;
     let (file, _) = original(&app).await?;
     let doc: Uuid = serde_json::from_value(file["document_id"].clone())?;
-    // the row is held for its unit (text the normalizer cannot read on a test with no unit of its own)
+    // the row is held for its unit (text the normalizer cannot read on a test with no unit of its own),
+    // on a page whose identity is confirmed: only the unit holds it
     sqlx::query(
-        "update review_item set reasons = array_append(reasons, 'unit_dimension_mismatch') where document_id = $1",
+        "update review_item set reasons = array_append(reasons, 'unit_dimension_mismatch'), row_conf = 0.99 \
+         where document_id = $1",
     )
     .bind(doc)
     .execute(&app.rt.pool)
     .await?;
+    sqlx::query("update document set identity_match = 'matched' where id = $1")
+        .bind(doc)
+        .execute(&app.rt.pool)
+        .await?;
     let path = format!("/documents/{doc}/archive");
     // nothing saved to cite: it stays held, and is never saved as a new reading from here
     let (_, preview) = app.get("alex", &path).await?;
