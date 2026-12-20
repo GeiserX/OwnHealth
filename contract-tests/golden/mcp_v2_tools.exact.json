@@ -3585,6 +3585,30 @@
                     "minLength": 1,
                     "maxLength": 500
                   },
+                  "prep": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "visit_status": {
+                    "enum": [
+                      "planned",
+                      "completed",
+                      "cancelled",
+                      null
+                    ]
+                  },
+                  "outcome": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
                   "effective_at": {
                     "type": [
                       "string",

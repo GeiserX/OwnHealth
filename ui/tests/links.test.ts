@@ -35,7 +35,7 @@ test('only an owner or a guardian may share, and the menu shows Share links only
 	assert.ok(navFor(true).some((n) => n.path === '/links'));
 	assert.equal(navFor(false).length, NAV.length - 1);
 	const layout = readFileSync(new URL('../src/routes/+layout.svelte', import.meta.url), 'utf8');
-	assert.match(layout, /\{#each navFor\(sharesAny\(me\?\.profiles\)\) as n \(n\.path\)\}/);
+	assert.match(layout, /\{#each navGroups\(navFor\(sharesAny\(me\?\.profiles\)\)\) as g \(g\.id\)\}/);
 	const links = NAV.filter((n) => n.path === '/links');
 	assert.equal(links.length, 1);
 	assert.equal(links[0].sharers, true);

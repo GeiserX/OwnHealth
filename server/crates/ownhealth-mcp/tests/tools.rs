@@ -1867,3 +1867,151 @@ async fn get_trend_auto_keeps_bounds_separate_from_monthly_averages() -> R {
     assert!(arr(&env["limitations"]).contains(&json!("Bound results are listed separately from averages.")));
     Ok(())
 }
+
+/// Move the world's lab report from alex to `to` the way a move does: lock the change, withdraw the
+/// facts read from it, then hand the row to the new owner.
+async fn move_lab_report(w: &World, to: Uuid) -> R {
+    use ownhealth_ingest_structured::retract::{WithdrawOp, retract_locked_document_facts};
+    let mut tx = w.db.pool.begin().await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, w.doc_id, Some(to)).await?;
+    retract_locked_document_facts(
+        &mut tx,
+        w.doc_id,
+        "document moved to another profile",
+        &locked,
+        true,
+        WithdrawOp::Move,
+    )
+    .await?;
+    sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
+        .bind(to)
+        .bind(w.doc_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn page_refusal_for(
+    w: &World,
+    who: &str,
+    scopes: ownhealth_core::access::Scopes,
+) -> anyhow::Result<Option<ownhealth_mcp::gate::PageRefusal>> {
+    use ownhealth_core::access::{Principal, effective_permission, today};
+    let mut conn = w.conn().await?;
+    let mut principal = Principal::session(w.family.user(who), w.family.household_id);
+    principal.scopes = scopes;
+    let perm = effective_permission(&mut conn, &principal, w.pid(who)).await?;
+    let gate = ownhealth_mcp::gate::genome_gate(&perm, today(), 18);
+    Ok(ownhealth_mcp::gate::page_refusal(&mut conn, &perm, gate, w.doc_id, 1).await?)
+}
+
+#[tokio::test]
+async fn a_moved_documents_page_reads_for_its_new_owner_and_not_its_former_one() -> R {
+    use ownhealth_mcp::gate::PageRefusal;
+    let w = world().await?;
+    let sam = w.pid("sam");
+    // before the move the page is alex's, and sam is refused it
+    assert_eq!(page_refusal_for(&w, "sam", all()).await?, Some(PageRefusal::Foreign));
+    assert_eq!(page_refusal_for(&w, "alex", all()).await?, None);
+    move_lab_report(&w, sam).await?;
+    // the former owner's sources stay, for provenance
+    let kept: i64 =
+        sqlx::query_scalar("select count(*) from src where document_id = $1 and page_no = 1 and profile_id = $2")
+            .bind(w.doc_id)
+            .bind(w.pid("alex"))
+            .fetch_one(&w.db.pool)
+            .await?;
+    assert_eq!(kept, 2);
+    // the former owner cannot read the page any more
+    assert_eq!(page_refusal_for(&w, "alex", all()).await?, Some(PageRefusal::Foreign));
+    // until the new owner's import reads it, the page is unread: it needs every category and the
+    // switch that lets agents read sensitive data
+    assert_eq!(page_refusal_for(&w, "sam", all()).await?, Some(PageRefusal::Sensitive));
+    w.set_switch("sam", true).await?;
+    assert_eq!(page_refusal_for(&w, "sam", all()).await?, None);
+    assert_eq!(
+        page_refusal_for(&w, "sam", without(&["read:genome"])).await?,
+        Some(PageRefusal::Scope(vec!["genome".into()]))
+    );
+    // once the new owner's import grounds its own rows there, the labs scope is enough
+    let mut c = w.conn().await?;
+    let o = obs(
+        "Vitamina D",
+        "24",
+        Some("ng/mL"),
+        "vitamin_d_25oh",
+        Some("62292-8"),
+        "2026-09-14",
+    )
+    .doc(w.doc_id);
+    add_obs(&mut c, sam, o, Some(region(sam, w.doc_id, w.boxes[1]))).await?;
+    drop(c);
+    assert_eq!(page_refusal_for(&w, "sam", without(&["read:genome"])).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_former_owners_source_that_still_backs_a_live_fact_keeps_the_page_refused() -> R {
+    use ownhealth_mcp::gate::PageRefusal;
+    let w = world().await?;
+    let sam = w.pid("sam");
+    move_lab_report(&w, sam).await?;
+    w.set_switch("sam", true).await?;
+    assert_eq!(page_refusal_for(&w, "sam", all()).await?, None);
+    // a live fact of alex's still cites the page: the page is not sam's alone to read. A retracted
+    // fact cannot come back, so the live one is a fresh copy of it on the same source.
+    let cols: Vec<String> = sqlx::query_scalar(
+        "select column_name::text from information_schema.columns \
+         where table_schema = current_schema() and table_name = 'observation' and is_generated = 'NEVER' \
+         and column_name not in ('id', 'status', 'status_reason', 'supersedes', 'superseded_at') \
+         order by ordinal_position",
+    )
+    .fetch_all(&w.db.pool)
+    .await?;
+    let cols = cols.join(", ");
+    let copied = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "insert into observation ({cols}) select {cols} from observation where src_id = $1 and profile_id = $2 limit 1"
+    )))
+    .bind(w.s("vitd"))
+    .bind(w.pid("alex"))
+    .execute(&w.db.pool)
+    .await?;
+    assert_eq!(copied.rows_affected(), 1);
+    assert_eq!(page_refusal_for(&w, "sam", all()).await?, Some(PageRefusal::Foreign));
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_table_of_facts_with_a_source_and_a_status_counts_as_a_live_fact() -> R {
+    let w = world().await?;
+    let schema: BTreeSet<String> = sqlx::query_scalar(
+        "select c.table_name::text from information_schema.columns c \
+         where c.table_schema = current_schema() and c.column_name = 'src_id' \
+         and exists (select 1 from information_schema.columns s where s.table_schema = c.table_schema \
+                     and s.table_name = c.table_name and s.column_name = 'status')",
+    )
+    .fetch_all(&w.db.pool)
+    .await?
+    .into_iter()
+    .collect();
+    let listed: BTreeSet<String> = ownhealth_mcp::gate::FACT_TABLES.iter().map(|t| t.to_string()).collect();
+    // views that expose a table's facts again (the access views of relatives) are covered by their table
+    let views: BTreeSet<String> = sqlx::query_scalar(
+        "select table_name::text from information_schema.views where table_schema = current_schema()",
+    )
+    .fetch_all(&w.db.pool)
+    .await?
+    .into_iter()
+    .collect();
+    let missing: Vec<_> = schema.difference(&listed).filter(|t| !views.contains(*t)).collect();
+    assert!(
+        missing.is_empty(),
+        "tables of facts gate::FACT_TABLES leaves out: {missing:?}"
+    );
+    assert!(
+        listed.is_subset(&schema),
+        "gate::FACT_TABLES names a relation without src_id and status"
+    );
+    Ok(())
+}
