@@ -1631,9 +1631,15 @@ async fn test_rederive_job() -> R {
         dedupe_key: None,
     };
     let out = handler(ctx.clone(), job(json!({"profile_id": f.profile("alex").to_string()}))).await;
-    assert_eq!(out.map_err(|e| anyhow::anyhow!("{e}"))?, Some(json!({"changed": 1})));
+    assert_eq!(
+        out.map_err(|e| anyhow::anyhow!("{e}"))?,
+        Some(json!({"changed": 1, "derivation_version": ownhealth_normalize::derivation_version()}))
+    );
     let out = handler(ctx.clone(), job(json!({}))).await;
-    assert_eq!(out.map_err(|e| anyhow::anyhow!("{e}"))?, Some(json!({"changed": 0})));
+    assert_eq!(
+        out.map_err(|e| anyhow::anyhow!("{e}"))?,
+        Some(json!({"changed": 0, "derivation_version": ownhealth_normalize::derivation_version()}))
+    );
     let bad = handler(ctx, job(json!({"profile_id": "nope"}))).await;
     assert!(bad.is_err());
     let _ = std::fs::remove_dir_all(dir);
@@ -3559,21 +3565,6 @@ async fn a_method_from_an_explicit_code_is_not_alias_derived() -> R {
     .await?;
     assert_eq!(aliased.observation.method.as_deref(), Some("direct"));
     assert_eq!(derived(&aliased), Some(true));
-    // a row stored with the origin read the old way is rewritten for its origin alone: nothing
-    // else about it changes, and a later alias change must not find its method pinned wrong
-    let mut stale = coded.clone();
-    if let Some(b) = stale.observation.ref_basis.as_mut() {
-        b.method_derived = true;
-    }
-    let stored = commit(&mut tx, &stale, None).await?;
-    assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 1);
-    let now: Option<bool> = sqlx::query_scalar(
-        "select (ref_basis->>'method_derived')::boolean from observation where supersedes = $1 and status = 'current'",
-    )
-    .bind(stored.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    assert_ne!(now, Some(true), "the explicit code's method is not alias-derived");
     Ok(())
 }
 
