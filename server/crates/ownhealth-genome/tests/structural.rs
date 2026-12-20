@@ -41,11 +41,11 @@ async fn two_smn1_deletion_carriers_show_on_the_couple_screen() -> R {
     e.seed(&mut c, "sam", &with(synthetic::sam_facts(), smn1_deletion(cn)), &[])
         .await?;
 
-    let alex = load_person(&mut c, e.profile("alex"), "Alex").await?;
+    let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
     let carried = alex.carried.get("SMN1").cloned().unwrap_or_default();
     assert!(carried.variants.contains(cn), "{:?}", carried.variants);
     assert_eq!(carried.inheritance, "AR");
-    let sam = load_person(&mut c, e.profile("sam"), "Sam").await?;
+    let sam = load_person(&mut c, &e.blobs, e.profile("sam"), "Sam").await?;
     let open = Gate::new(true, false);
     let couple = join(&alex, &sam, &open, &open, "en")?;
     let row = couple
@@ -86,7 +86,7 @@ async fn a_file_read_before_structural_facts_existed_is_read_again_for_them() ->
         .execute(&mut *c)
         .await?;
     assert_eq!(gone.rows_affected(), 1);
-    let before = load_person(&mut c, e.profile("alex"), "Alex").await?;
+    let before = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
     assert!(!before.carried.contains_key("SMN1"));
 
     let (_, summary) = e.seed(&mut c, "alex", &doc, &[]).await?;
@@ -97,7 +97,7 @@ async fn a_file_read_before_structural_facts_existed_is_read_again_for_them() ->
         "{summary:?}"
     );
     assert!(!summary.reasons.contains_key("duplicate_facts_file"), "{summary:?}");
-    let alex = load_person(&mut c, e.profile("alex"), "Alex").await?;
+    let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
     assert!(alex.carried.get("SMN1").is_some_and(|s| s.variants.contains(cn)));
     // Read once: the next import of the same bytes is a plain duplicate again.
     let (_, again) = e.seed(&mut c, "alex", &doc, &[]).await?;
@@ -136,15 +136,17 @@ async fn an_unread_structural_finding_is_never_read_as_not_detected() -> R {
     let open = Gate::new(true, false);
 
     // Sam has no genome yet: no row names SMN1, and the view still says Alex's file holds unread findings.
-    let alex = load_person(&mut c, e.profile("alex"), "Alex").await?;
-    let sam = load_person(&mut c, e.profile("sam"), "Sam").await?;
+    let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
+    let sam = load_person(&mut c, &e.blobs, e.profile("sam"), "Sam").await?;
     let couple = join(&alex, &sam, &open, &open, "en")?;
     assert!(couple.rows.iter().all(|r| r["gene"] != "SMN1"), "{:?}", couple.rows);
+    assert_eq!(couple.import_again.len(), 1, "{:?}", couple.import_again);
+    assert!(couple.import_again[0].contains("Alex"));
 
     // Sam carries the deletion: Alex's side is not assessed, never not detected.
     e.seed(&mut c, "sam", &with(synthetic::sam_facts(), smn1_deletion(cn)), &[])
         .await?;
-    let sam = load_person(&mut c, e.profile("sam"), "Sam").await?;
+    let sam = load_person(&mut c, &e.blobs, e.profile("sam"), "Sam").await?;
     let couple = join(&alex, &sam, &open, &open, "en")?;
     let row = couple
         .rows
@@ -159,7 +161,7 @@ async fn an_unread_structural_finding_is_never_read_as_not_detected() -> R {
 
     // Imported again: the deletion is read, and both carry it.
     e.seed(&mut c, "alex", &alex_doc, &[]).await?;
-    let alex = load_person(&mut c, e.profile("alex"), "Alex").await?;
+    let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
     let couple = join(&alex, &sam, &open, &open, "en")?;
     let row = couple
         .rows
@@ -168,5 +170,6 @@ async fn an_unread_structural_finding_is_never_read_as_not_detected() -> R {
         .cloned()
         .unwrap_or_default();
     assert!(matches!(row["a"]["state"].as_str(), Some("carrier")), "{row}");
+    assert!(couple.import_again.is_empty(), "{:?}", couple.import_again);
     Ok(())
 }

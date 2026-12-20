@@ -343,8 +343,8 @@ fn span_errors(at: &str, fact: &Value) -> Vec<String> {
     for (j, v) in arr(fact, "variants").iter().enumerate() {
         let chrom = s(v, "chrom").unwrap_or_default();
         let pos = int_of(v.get("pos"));
-        // A structural variant reaches from pos to its end: it is in a span when it overlaps it.
-        let end = v.get("end").map_or(pos, |e| int_of(Some(e)).max(pos));
+        // A variant reaches from pos to its end, or over its REF bases: it is in a span when it overlaps it.
+        let (_, end) = variant_extent(v);
         for (label, overlap) in &checks {
             if overlap(chrom, pos, end).is_empty() {
                 errors.push(format!(
@@ -356,6 +356,15 @@ fn span_errors(at: &str, fact: &Value) -> Vec<String> {
         }
     }
     errors
+}
+
+/// The bases a fact's variant covers: from `pos` to its `end` (a structural variant), and at least over
+/// its REF bases (a sequence deletion such as `AC>A` covers both). Gating and validation both use it.
+pub(crate) fn variant_extent(v: &Value) -> (i64, i64) {
+    let pos = int_of(v.get("pos"));
+    let over_ref = pos + s(v, "ref").map_or(1, |r| r.len().max(1) as i64) - 1;
+    let end = v.get("end").map_or(pos, |e| int_of(Some(e)));
+    (pos, end.max(over_ref).max(pos))
 }
 
 /// Every fact with its path and whether it sits in `structural_facts`: first `facts`, then
