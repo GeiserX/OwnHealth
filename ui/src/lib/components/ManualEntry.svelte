@@ -272,8 +272,9 @@
 			if (correcting) {
 				await correctRecord(profile, correcting.kind, correcting.id, {
 					...correcting.detail,
-					...body(),
+					// the drug table's code replaces the stored one; the form's own fields come after
 					...medCode(),
+					...body(),
 					...(supplementStop ? stopDecision(correcting.detail, noRebuy, noRebuyWhy, todayIso()) : {}),
 					reason: reason.trim()
 				});
