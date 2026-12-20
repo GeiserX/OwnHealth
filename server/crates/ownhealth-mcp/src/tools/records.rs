@@ -404,7 +404,7 @@ async fn record_source_refusals(
     ids: Vec<String>,
 ) -> ToolResult<HashMap<String, Why>> {
     let policy = call.gate()?;
-    Ok(gate::hidden_v2_reasons(call.conn, perm, policy, &ids, None).await?)
+    Ok(gate::hidden_v2_reasons(call.conn, perm, policy, &ids, None, None).await?)
 }
 
 async fn clinical_views(
@@ -885,7 +885,7 @@ async fn visible_note_source_ids(
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let hidden = crate::gate::hidden_v2_reasons(conn, perm, policy, ids, None).await?;
+    let hidden = crate::gate::hidden_v2_reasons(conn, perm, policy, ids, None, None).await?;
     let allowed: Vec<_> = ids.iter().filter(|id| !hidden.contains_key(*id)).cloned().collect();
     let sources = sources(conn, &allowed).await?;
     visible_source_ids(conn, perm, &allowed, &sources, SourceDocumentGate::File).await
