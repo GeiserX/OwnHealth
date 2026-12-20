@@ -4,6 +4,7 @@
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
+use ownhealth_core::access::Permission;
 use ownhealth_core::fhir::{Received, ValuePart, sent_ucum};
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
 pub use ownhealth_core::observations::{BoundsSource, RefBasis};
@@ -132,6 +133,20 @@ pub struct JudgingContext {
 }
 
 impl JudgingContext {
+    /// A delegated review must not reveal changes to private profile facts through range selection.
+    pub fn for_normalization(
+        timing: EffectiveTiming,
+        sex: Option<&str>,
+        birth: Option<NaiveDate>,
+        reviewer: Option<&Permission>,
+    ) -> Self {
+        if reviewer.is_some_and(|permission| !permission.can_manage()) {
+            Self::new(timing, None, None)
+        } else {
+            Self::new(timing, sex, birth)
+        }
+    }
+
     pub fn new(timing: EffectiveTiming, sex_at_birth: Option<&str>, birth_date: Option<NaiveDate>) -> Self {
         let sex = known_sex(sex_at_birth);
         JudgingContext {
@@ -168,6 +183,24 @@ impl JudgingContext {
     ) -> Result<Self> {
         let pregnant = pregnant_on(conn, profile_id, timing.calendar_date()).await?;
         Ok(Self::new(timing, sex_at_birth, birth_date).with_pregnancy(pregnant))
+    }
+
+    /// The context a normalization judges with: the profile's facts, a recorded pregnancy included,
+    /// unless a delegated reviewer normalizes the row, who learns none of them through the range
+    /// picked ([`Self::for_normalization`]). Such a row says it assumed no pregnancy, and migration
+    /// 1850 re-derives it with the profile's facts when a recorded pregnancy covers its date.
+    pub async fn for_review(
+        conn: &mut PgConnection,
+        profile_id: Uuid,
+        timing: EffectiveTiming,
+        sex_at_birth: Option<&str>,
+        birth_date: Option<NaiveDate>,
+        reviewer: Option<&Permission>,
+    ) -> Result<Self> {
+        if reviewer.is_some_and(|permission| !permission.can_manage()) {
+            return Ok(Self::for_normalization(timing, sex_at_birth, birth_date, reviewer));
+        }
+        Self::of_profile(conn, profile_id, timing, sex_at_birth, birth_date).await
     }
 
     /// True when a pregnancy the person recorded covers the stored date.
@@ -230,12 +263,12 @@ impl JudgingContext {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, false, false, None).await
+    normalize_with_previous(conn, row, None, None, None, false, false, None, None).await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, true, false, None).await
+    normalize_with_previous(conn, row, None, None, None, true, false, None, None).await
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -327,6 +360,7 @@ pub async fn normalize_correction_edited(
         false,
         loinc_edited,
         None,
+        None,
     )
     .await
 }
@@ -337,6 +371,7 @@ pub async fn normalize_received_row(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
     received: &crate::Received,
+    reviewer: Option<&Permission>,
 ) -> Result<Normalized> {
     // the printed text still says whether it reads two ways ("1.200" in a Spanish resource)
     let printed = parse_value(row.printed_value, known_lang(Some(row.lang)), row.printed_unit)?;
@@ -356,6 +391,7 @@ pub async fn normalize_received_row(
         false,
         false,
         received.value_ucum.as_deref(),
+        reviewer,
     )
     .await
 }
@@ -370,6 +406,7 @@ async fn normalize_with_previous(
     pdf: bool,
     loinc_edited: bool,
     unit_ucum: Option<&str>,
+    reviewer: Option<&Permission>,
 ) -> Result<Normalized> {
     // a regional tag (`es-ES`, `es-419`) reads as its language, as the judge and rederive read it
     let row = &RowIn {
@@ -426,12 +463,13 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    let ctx = JudgingContext::of_profile(
+    let ctx = JudgingContext::for_review(
         &mut *conn,
         row.profile_id,
         row.timing,
         prof.sex_at_birth.as_deref(),
         prof.birth_date,
+        reviewer,
     )
     .await?;
     let literal_result = pdf && is_literal_result(row.printed_value);
@@ -612,7 +650,7 @@ async fn normalize_with_previous(
         derived.alias_group.clone_from(&old.alias_group);
         derived.method.clone_from(&old.method);
     }
-    checks.extend(duplicates(&mut *conn, row, &derived, &pv).await?);
+    checks.extend(duplicates(&mut *conn, row, &derived, &pv, received.is_some(), reviewer).await?);
     let mut basis = resolved.basis().clone();
     if keep_prev_identity {
         basis.keep_identity = true;
@@ -672,6 +710,8 @@ struct Accepted {
     value_cmp: Option<String>,
     method: Option<String>,
     document_id: Option<Uuid>,
+    category: String,
+    sensitivity: Vec<String>,
 }
 
 /// True when two units read on one scale: the same UCUM code, or codes of one dimension that convert
@@ -699,9 +739,11 @@ async fn duplicates(
     row: &RowIn<'_>,
     derived: &Derived,
     pv: &ParsedValue,
+    fhir: bool,
+    reviewer: Option<&Permission>,
 ) -> Result<Vec<Check>> {
     let (profile_id, effective_at, document_id) = (row.profile_id, row.timing.at(), row.document_id);
-    // When both sides state their timing, exact times match by instant, or by the same wall-clock
+    // Two exact FHIR times match only by instant. Other sources also match by the same wall-clock
     // time when at least one side is stored at +00:00 (a PDF prints its time without a zone and is
     // stored there); two times with real, different zones never match by wall clock. Any other
     // pair matches by calendar day. A legacy row ('unspecified', on either side) has no zone, so no
@@ -709,12 +751,13 @@ async fn duplicates(
     // instant, bound as fixed instants so the session's time zone never changes the window.
     let rows: Vec<Accepted> = sqlx::query_as(
         "select id, value_canonical, unit_canonical, value_num, unit_ucum, printed_unit, value_code, value_cmp, \
-         method, document_id from observation \
+         method, document_id, category, sensitivity from observation \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
          and superseded_at is null and case \
            when effective_precision = 'unspecified' or $4 = 'unspecified' then effective_at between $5 and $6 \
            when effective_precision = 'exact' and $4 = 'exact' then effective_at = $3 \
-             or ((effective_offset_minutes = 0 or $9 = 0) \
+             or ((not $10 or not exists (select 1 from src where src.id = observation.src_id and src.kind = 'fhir_import')) \
+               and (effective_offset_minutes = 0 or $9 = 0) \
                and (effective_at at time zone 'UTC') + effective_offset_minutes * interval '1 minute' = $7) \
            else effective_date = $8 end \
          order by effective_at, id",
@@ -729,6 +772,7 @@ async fn duplicates(
     // the calendar date the row is stored with (a date-only row keeps its own)
     .bind(row.timing.calendar_date())
     .bind(effective_at.offset().local_minus_utc() / 60)
+    .bind(fhir)
     .fetch_all(conn)
     .await?;
     if rows.is_empty() {
@@ -738,6 +782,12 @@ async fn duplicates(
     let mut conflict: Option<Uuid> = None;
     let mut uncertain: Option<Uuid> = None;
     for r in &rows {
+        if let Some(permission) = reviewer {
+            let scope = ownhealth_core::observations::category_scope(&r.category);
+            if !permission.has(scope) || (!r.sensitivity.is_empty() && !permission.may_read_sensitive(scope)) {
+                continue;
+            }
+        }
         if blank(&r.method) != blank(&derived.method) {
             continue;
         }
