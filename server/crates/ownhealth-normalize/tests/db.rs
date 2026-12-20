@@ -2025,6 +2025,76 @@ async fn no_recorded_pregnancy_judges_on_the_general_band_and_says_so() -> R {
     Ok(())
 }
 
+/// Issue 432: a stored result judged on the general band follows the pregnancy record. Recording a
+/// pregnancy re-derives it unjudged, with no stored, received or historical range judging it (a fresh
+/// import of the same result stays unassessed), and with the pregnancy record's `reproductive`
+/// label, so a reader without reproductive access cannot see that a pregnancy changed it.
+/// Retracting the pregnancy judges it on the general band again, with the assumption said.
+#[tokio::test]
+async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged_and_labelled() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let sam = f.profile("sam");
+    let n = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"),
+        Opt {
+            profile: Some("sam"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(n.observation.ref_basis.as_ref().map(|b| b.assumed_not_pregnant), Some(true));
+    commit(&mut tx, &n, None).await?;
+    async fn current(
+        c: &mut PgConnection,
+        sam: Uuid,
+    ) -> sqlx::Result<(Option<String>, Option<Decimal>, Vec<String>, Option<Value>)> {
+        sqlx::query_as(
+            "select interpretation, ref_low, sensitivity, ref_basis from observation \
+             where profile_id = $1 and status = 'current' and category = 'laboratory'",
+        )
+        .bind(sam)
+        .fetch_one(c)
+        .await
+    }
+    let (flag, low, labels, _) = current(&mut tx, sam).await?;
+    assert_eq!((flag.as_deref(), low, labels.len()), (Some("L"), Some(d("12.0")), 0));
+
+    let episode = log::add(
+        &mut tx,
+        kinds::PREGNANCY_EPISODE,
+        sam,
+        json!({"start_on": "2026-04-01", "start_precision": "day", "estimated_due_on": "2027-01-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    assert_eq!(rederive(&mut tx, Some(sam), None).await?, 1);
+    let (flag, low, labels, basis) = current(&mut tx, sam).await?;
+    assert_eq!((flag, low), (None, None), "{basis:?}");
+    assert_eq!(labels, ["reproductive"]);
+    assert_eq!(basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")), None);
+
+    log::retract(&mut tx, kinds::PREGNANCY_EPISODE, sam, episode.id, "synthetic").await?;
+    assert_eq!(rederive(&mut tx, Some(sam), None).await?, 1);
+    let (flag, _, labels, basis) = current(&mut tx, sam).await?;
+    assert_eq!(flag.as_deref(), Some("L"));
+    assert_eq!(basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")), Some(&json!(true)));
+    // the label stays: removing one is never automatic
+    assert_eq!(labels, ["reproductive"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn titre_on_shipped_titr_code_is_accepted_without_review() -> R {
     let db = TestDb::new().await?;

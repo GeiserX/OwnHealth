@@ -168,6 +168,11 @@ pub struct RefBasis {
     /// analyte change or a FHIR endpoint scale conflict) and never judges the row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inactive: bool,
+    /// When true, the row was judged on the general band of a range that also has a band for
+    /// pregnancy, with no pregnancy recorded: the judgment assumes the person is not pregnant
+    /// (issue 432). A pregnancy recorded later makes `rederive` drop that judgment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assumed_not_pregnant: bool,
     /// When true, the row's `loinc` and `alias_group` were explicitly chosen by a reviewer (e.g.
     /// archive approval identity edit or proposal accept) and are preserved across `rederive`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1257,7 +1262,14 @@ pub async fn correct_observation(
     replacement.candidate_row_id = previous.candidate_row_id;
     replacement.report_key.clone_from(&previous.report_key);
     replacement.source_kind.clone_from(&previous.source_kind);
-    replacement.sensitivity.clone_from(&previous.sensitivity);
+    // the previous labels stay; a label the judgment added (a recorded pregnancy, issue 432) joins them
+    let mut labels = previous.sensitivity.clone();
+    for label in std::mem::take(&mut replacement.sensitivity) {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    replacement.sensitivity = labels;
 
     let mut tx = sqlx::Connection::begin(conn).await?;
     let saved = supersede_observation_with_options(

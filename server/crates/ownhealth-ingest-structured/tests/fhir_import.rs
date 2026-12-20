@@ -4324,3 +4324,151 @@ async fn a_lab_carrying_only_the_relative_restriction_is_held_not_stored_unlabel
     assert!(items(&mut tx, docs[1], Some("fhir_unmapped")).await?.is_empty());
     Ok(())
 }
+
+/// Issue 432: a glucose range sent for everyone beside one for pregnancy (`appliesTo` SNOMED
+/// pregnant), on a woman's profile.
+fn glucose_with_pregnancy_range(id: &str, value: f64) -> Value {
+    glucose(
+        id,
+        value,
+        json!([
+            {"low": ucum(70.0, "mg/dL", "mg/dL"), "high": ucum(100.0, "mg/dL", "mg/dL"),
+             "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": "248152002"}]}]},
+            {"high": ucum(92.0, "mg/dL", "mg/dL"),
+             "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": "77386006"}],
+                            "text": "Pregnancy"}]},
+        ]),
+    )
+}
+
+async fn record_pregnancy(conn: &mut PgConnection, fam: &ownhealth_core::demo::Family) -> anyhow::Result<Uuid> {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let raw = json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"});
+    let written = log::add(
+        conn,
+        kinds::PREGNANCY_EPISODE,
+        fam.profile("alex"),
+        raw.as_object().expect("object"),
+        &[],
+        &SrcRef::New(SrcIn::manual(Some(fam.user("alex")))),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    Ok(written.id)
+}
+
+async fn current_of(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<(Uuid, Option<String>, Vec<String>, Value)> {
+    let row: (Uuid, Option<String>, Vec<String>, Option<Value>) = sqlx::query_as(
+        "with recursive chain(id) as (select $1::uuid union all \
+           select o.id from observation o join chain c on o.supersedes = c.id) \
+         select o.id, o.interpretation, o.sensitivity, o.ref_basis from observation o join chain c on o.id = c.id \
+         where o.status = 'current'",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await?;
+    Ok((row.0, row.1, row.2, row.3.unwrap_or(Value::Null)))
+}
+
+/// Issue 432 through the importer: a range sent for pregnancy is read as one, so with no pregnancy
+/// recorded the general range judges and the assumption is said and stored. Recording a pregnancy
+/// queues a re-derive in the same transaction, and the re-derived row is unjudged and carries the
+/// pregnancy record's label, so a lab-only reader cannot tell it apart from an untouched row.
+#[tokio::test]
+async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_recorded() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    sqlx::query("update profile set sex_at_birth = 'female', birth_date = '1990-04-12' where id = $1")
+        .bind(fam.profile("alex"))
+        .execute(&mut *tx)
+        .await?;
+    let sent = glucose_with_pregnancy_range("synthetic-pregnancy-range", 95.0);
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "pregnancy-range", "urn:labnorte", &sent).await?;
+    let checks = held[0].payload["checks"].as_array().cloned().unwrap_or_default();
+    assert!(
+        checks.iter().any(|c| c["reason"] == "assumed_not_pregnant" && c["ok"] == true),
+        "{checks:?}"
+    );
+    let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+    let (flag, low, high, basis) = bounds(&mut tx, row).await?;
+    assert_eq!((flag.as_deref(), low, high), (Some("N"), Some(70.0), Some(100.0)), "{basis}");
+    assert_eq!(basis["assumed_not_pregnant"], true, "{basis}");
+
+    let jobs_before: i64 = sqlx::query_scalar("select count(*) from job where kind = 'normalize.rederive'")
+        .fetch_one(&mut *tx)
+        .await?;
+    record_pregnancy(&mut tx, &fam).await?;
+    let jobs_after: i64 = sqlx::query_scalar("select count(*) from job where kind = 'normalize.rederive'")
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(jobs_after, jobs_before + 1, "recording a pregnancy queues one re-derive");
+
+    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
+    let (now, flag, labels, basis) = current_of(&mut tx, row).await?;
+    assert_ne!(now, row, "the row was re-derived");
+    assert_eq!(flag, None, "{basis}");
+    assert!(labels.contains(&"reproductive".to_string()), "{labels:?}");
+    assert_eq!(basis.get("assumed_not_pregnant"), None, "{basis}");
+    let (_, low, high, _) = bounds(&mut tx, now).await?;
+    assert_eq!((low, high), (Some(70.0), Some(100.0)), "the received bounds stay as evidence");
+    Ok(())
+}
+
+/// Issue 432: a pregnancy that a bundle sends after an observation still covers it, because the
+/// importer records pregnancies before it routes observations.
+#[tokio::test]
+async fn a_pregnancy_later_in_the_bundle_still_covers_an_earlier_observation() -> R {
+    use ownhealth_core::health_log::RECORD_KIND_SYSTEM;
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    sqlx::query("update profile set sex_at_birth = 'female', birth_date = '1990-04-12' where id = $1")
+        .bind(fam.profile("alex"))
+        .execute(&mut *tx)
+        .await?;
+    let pregnancy = json!({"resourceType": "EpisodeOfCare", "id": "synthetic-preg-order", "status": "active",
+        "type": [{"coding": [{"system": RECORD_KIND_SYSTEM, "code": "pregnancy_episode"}]}],
+        "period": {"start": "2026-03-01"}, "patient": {"reference": "Patient/alex-rivera"}});
+    let mut patient = ips_resource("alex-rivera")?;
+    patient["identifier"] = json!([{"system": "urn:labnorte", "value": "synthetic-alex"}]);
+    let bundle = json!({
+        "resourceType": "Bundle", "id": "pregnancy-order", "type": "collection",
+        "entry": [{"resource": patient},
+                  {"resource": glucose_with_pregnancy_range("synthetic-pregnancy-order", 95.0)},
+                  {"resource": pregnancy}],
+    });
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &serde_json::to_vec(&bundle)?, "order.json", JSON).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    let current: i64 = sqlx::query_scalar(
+        "select count(*) from pregnancy_episode where profile_id = $1 and status = 'current'",
+    )
+    .bind(fam.profile("alex"))
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(current, 1, "the bundle's pregnancy was recorded: {summary:?}");
+    let stored: Vec<(Option<String>, Vec<String>)> = sqlx::query_as(
+        "select interpretation, sensitivity from observation where document_id = $1 and status = 'current'",
+    )
+    .bind(doc)
+    .fetch_all(&mut *tx)
+    .await?;
+    let held = items(&mut tx, doc, Some("candidate_row")).await?;
+    if let [(flag, labels)] = stored.as_slice() {
+        assert_eq!(flag, &None, "judged although pregnant");
+        assert!(labels.contains(&"reproductive".to_string()), "{labels:?}");
+    } else {
+        assert_eq!(held.len(), 1, "{summary:?} {held:?}");
+        let checks = held[0].payload["checks"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !checks.iter().any(|c| c["reason"] == "assumed_not_pregnant"),
+            "judged as not pregnant: {checks:?}"
+        );
+        assert!(
+            checks.iter().any(|c| c["name"] == "range" && c["ok"] == false),
+            "{checks:?}"
+        );
+    }
+    Ok(())
+}

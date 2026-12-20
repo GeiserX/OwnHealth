@@ -44,8 +44,9 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, BoundsSource, JudgingContext, Pregnancy, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
-    ValueSource, add_alias, age_at, assumed_not_pregnant_check, carried_ucum_for, derive_canonical_fields,
+    AliasIn, BoundsSource, JudgingContext, Pregnancy, PregnancyEffect, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
+    ValueSource, add_alias, age_at, assumed_not_pregnant_check, carried_ucum_for, label_pregnancy,
+    pregnancy_unjudged_check, derive_canonical_fields,
     explicit_ucum, has_fhir_bounds, judge, known_sex, normalize_correction, normalize_correction_edited,
     normalize_pdf_row, normalize_received_row, normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text,
     range_language, read_basis, received, rederive, register, register_sent_ranges, report_provider,
@@ -279,14 +280,29 @@ pub fn pick_sent_range(sent: &[SentRange], ctx: &JudgingContext) -> SentRange {
 /// for pregnancy, and nothing records whether she is (issue 432). The importer then carries
 /// [`assumed_not_pregnant_check`], as the printed path does.
 pub fn sent_assumes_not_pregnant(sent: &[SentRange], picked: &SentRange, ctx: &JudgingContext) -> bool {
-    *picked != SentRange::default()
-        && ctx.pregnancy() == Pregnancy::Unknown
-        && sent.iter().any(|r| {
-            r.applies
-                .as_ref()
-                .and_then(|a| a.get("pregnancy"))
-                .is_some_and(|v| v.as_bool() == Some(true))
-        })
+    sent_pregnancy_effect(sent, picked, ctx) == PregnancyEffect::Assumed
+}
+
+/// What a recorded or unknown pregnancy did to the range [`pick_sent_range_in`] picked from `sent`:
+/// [`PregnancyEffect::Unjudged`] when a recorded pregnancy covers the date and the source sent a
+/// range for pregnancy (no range judges, and the row takes the `reproductive` label),
+/// [`PregnancyEffect::Assumed`] when nothing is recorded and a general range was picked beside one.
+pub fn sent_pregnancy_effect(sent: &[SentRange], picked: &SentRange, ctx: &JudgingContext) -> PregnancyEffect {
+    let pregnancy_sent = sent.iter().any(|r| {
+        r.applies
+            .as_ref()
+            .and_then(|a| a.get("pregnancy"))
+            .is_some_and(|v| v.as_bool() == Some(true))
+    });
+    if !pregnancy_sent {
+        PregnancyEffect::None
+    } else if ctx.pregnant() {
+        PregnancyEffect::Unjudged
+    } else if *picked != SentRange::default() && ctx.pregnancy() == Pregnancy::Unknown {
+        PregnancyEffect::Assumed
+    } else {
+        PregnancyEffect::None
+    }
 }
 
 /// [`pick_sent_range`] with the original FHIR value unit (`value_unit`) and resource language
@@ -1335,6 +1351,7 @@ mod tests {
             unit: unit.map(str::to_string),
             lang: "en".into(),
             inactive: false,
+            assumed_not_pregnant: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
