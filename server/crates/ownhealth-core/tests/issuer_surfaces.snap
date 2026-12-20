@@ -78,7 +78,7 @@ json!({"id": alias_id, "alias_group": alias_group, "rederived": changed}),
 
 == ownhealth-api/src/routes/records.rs
 -- the lab a person types beside a value they enter by hand: their own words, stored on their own source
-let lab = text("lab", false, 0, 120, true).filter(|l| !l.is_empty());
+let lab = text("lab", true, 0, 120, false).filter(|l| !l.is_empty());
 -- a visit's own provider, read under the visit's own scope; not a document's issuer
 "visit" => json!(s("reason_text").or(s("provider_name")).unwrap_or_default()),
 ("provider_name", OptStr, false),

@@ -1173,7 +1173,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
     let loinc = text("loinc", false, 0, usize::MAX, false);
     let value_code = text("value_code", true, 1, 40, false);
     let corrects = text("corrects", false, 0, usize::MAX, false);
-    let lab = text("lab", false, 0, 120, true).filter(|l| !l.is_empty());
+    let lab = text("lab", true, 0, 120, false).filter(|l| !l.is_empty());
     let precision_raw = text("effective_precision", true, 1, 20, false);
     let value_cmp = match value_cmp_raw.as_deref().filter(|s| !s.is_empty()) {
         None => None,
