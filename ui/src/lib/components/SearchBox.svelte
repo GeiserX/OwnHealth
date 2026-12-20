@@ -41,6 +41,13 @@
 	const active = $derived(activeId === null ? -1 : rows.findIndex((r) => r.id === activeId));
 	const shown = $derived(open && rows.length > 0);
 
+	// When the box leaves the page, the pending pause is cancelled and an answer still on its way is
+	// dropped, so nothing is asked or written after it is gone.
+	$effect(() => () => {
+		clearTimeout(timer);
+		seq++;
+	});
+
 	// Ask for the current profile and term; an older request still on its way is dropped.
 	function fetchRows() {
 		clearTimeout(timer);

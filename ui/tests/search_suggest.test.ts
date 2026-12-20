@@ -94,6 +94,8 @@ test('the box forgets the last profile, rereads medicines per session, keeps the
 	assert.match(src, /scrollIntoView\(\{ block: 'nearest' \}\)/);
 	// a new term or profile drops the last answers before the pause, so they are never chosen meanwhile;
 	// a refresh of the same term keeps them until the new answer replaces them
+	// leaving the page cancels the pause and drops an answer still on its way
+	assert.match(src, /\$effect\(\(\) => \(\) => \{\n\t\tclearTimeout\(timer\);\n\t\tseq\+\+;\n\t\}\);/);
 	assert.match(src, /const s = slug;\n\t\tfound = keptWhileAsking\(found, s \? suggestKey\(s, v\) : null\);/);
 });
 
