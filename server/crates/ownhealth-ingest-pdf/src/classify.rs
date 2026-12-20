@@ -1645,8 +1645,17 @@ mod tests {
     /// 3 November.
     #[test]
     fn test_only_a_real_date_proves_the_order() {
-        for footer in ["Printed 14.0.2026", "Printed 0.14.2026", "Printed 30/02/2026", "Printed 02/30/2026"] {
-            let mut c = classify(&report_with(&["DOB: 1985-04-12", "Collected: 11/03/2026 08:15", footer]));
+        for footer in [
+            "Printed 14.0.2026",
+            "Printed 0.14.2026",
+            "Printed 30/02/2026",
+            "Printed 02/30/2026",
+        ] {
+            let mut c = classify(&report_with(&[
+                "DOB: 1985-04-12",
+                "Collected: 11/03/2026 08:15",
+                footer,
+            ]));
             assert_eq!(c.page_dates, PageDates::NoProof, "{footer}");
             c.settle_date_order(Some(d(1985, 4, 12)), Some("US"));
             assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 11, 3)), "{footer}");
@@ -1666,7 +1675,10 @@ mod tests {
             let c = classify(&report_with(&lines));
             assert!(c.short_year_date, "{lines:?}");
             let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
-            assert!(c.date_problems(None, now).contains(&"a date prints a two-digit year"), "{lines:?}");
+            assert!(
+                c.date_problems(None, now).contains(&"a date prints a two-digit year"),
+                "{lines:?}"
+            );
         }
     }
 
@@ -1679,7 +1691,12 @@ mod tests {
             display_name: "Jamie Doe",
             birth_date: Some(d(2008, 9, 25)),
         }];
-        assert!(other_member_on_page(&lines, "Alex Rivera", Some(d(1979, 5, 14)), &other));
+        assert!(other_member_on_page(
+            &lines,
+            "Alex Rivera",
+            Some(d(1979, 5, 14)),
+            &other
+        ));
     }
 
     #[test]
