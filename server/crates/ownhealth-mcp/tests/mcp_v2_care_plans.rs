@@ -2324,6 +2324,81 @@ async fn pages_keep_rows_stamped_ahead_of_the_database_clock() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn later_pages_exclude_a_row_written_after_the_pinned_cutoff() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    let mut newer_fields = care_fields("appointment");
+    newer_fields["starts_at"] = json!("2027-02-10T09:00:00Z");
+    let newer = seed_care_row(&mut conn, pid, "appointment", newer_fields, &SrcRef::New(manual(pid))).await?;
+    let later = seed_care_row(
+        &mut conn,
+        pid,
+        "appointment",
+        care_fields("appointment"),
+        &SrcRef::New(manual(pid)),
+    )
+    .await?;
+    let args = json!({"profile": "alex", "kind": "appointment", "from": "2027-01-01", "limit": 1});
+    let first = mcp.call("list_records", args.clone()).await?.ok();
+    assert_eq!(first["data"]["records"][0]["id"], json!(newer.id));
+    let cursor = first["next_cursor"].clone();
+    assert!(cursor.is_string(), "the second row leaves a cursor");
+
+    let page1_done: DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
+    w.exec(&format!(
+        "alter table appointment disable trigger user;
+         update appointment
+            set recorded_at = greatest(recorded_at, '{}'::timestamptz) + interval '1 microsecond'
+          where id = '{}';
+         alter table appointment enable trigger user;",
+        page1_done.to_rfc3339(),
+        later.id
+    ))
+    .await?;
+    let moved_at: DateTime<chrono::Utc> = sqlx::query_scalar("select recorded_at from appointment where id = $1")
+        .bind(later.id)
+        .fetch_one(&mut *conn)
+        .await?;
+    while sqlx::query_scalar::<_, DateTime<chrono::Utc>>("select now()")
+        .fetch_one(&mut *conn)
+        .await?
+        < moved_at
+    {
+        tokio::task::yield_now().await;
+    }
+
+    let mut next = args;
+    next["cursor"] = cursor;
+    let second = mcp.call("list_records", next).await?.ok();
+    assert_eq!(second["data"]["records"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_first_page_day_uses_the_pinned_stamp_floor() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    w.exec(
+        "insert into stamp_floor (backend, newest) values (pg_backend_pid(), '2099-02-03T04:05:06Z') \
+         on conflict (backend) do update set newest = greatest(stamp_floor.newest, excluded.newest)",
+    )
+    .await?;
+    let page = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "condition", "limit": 1}),
+        )
+        .await?
+        .ok();
+    assert_eq!(page["as_of"], "2099-02-03");
+    Ok(())
+}
+
 /// Every table with a record stamp, and each stamp, the trigger that feeds the current view's
 /// floor does not cover for inserts and for updates (migration 1840).
 async fn stamps_missing_from_the_floor(conn: &mut sqlx::PgConnection) -> anyhow::Result<(i64, Vec<String>)> {
