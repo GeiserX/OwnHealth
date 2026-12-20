@@ -28,7 +28,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
-use crate::withdrawal::{not_withdrawn_sql, withdrawn_sql};
+use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
 
 const CPIC_SNAPSHOT: &str = include_str!("../../../../data/rules/cpic/snapshot.json");
@@ -165,10 +165,11 @@ pub async fn visible_rows(
     profile_id: Uuid,
     known_at: Option<DateTime<Utc>>,
 ) -> Result<Vec<FindingRow>> {
+    let on_file = withdrawal::on_file(&mut *conn).await?;
     let sql = format!(
         "{FINDING_COLUMNS} and {} and {}",
         visible_sql("f", "$2"),
-        not_withdrawn_sql("f", "$2")
+        not_withdrawn_sql("f", "$2", on_file)
     );
     Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
         .bind(profile_id)
@@ -180,10 +181,11 @@ pub async fn visible_rows(
 /// The current finding rows of the profile that are withdrawn now, ungated: what the Genome page lists
 /// apart, with the reason.
 pub async fn rows_withdrawn(conn: &mut PgConnection, profile_id: Uuid) -> Result<Vec<FindingRow>> {
+    let on_file = withdrawal::on_file(&mut *conn).await?;
     let sql = format!(
         "{FINDING_COLUMNS} and {} and {}",
         visible_sql("f", "$2"),
-        withdrawn_sql("f", "$2")
+        withdrawn_sql("f", "$2", on_file)
     );
     Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
         .bind(profile_id)
