@@ -1427,6 +1427,7 @@ export const de: Table = {
 	me_f_name: "Name wie gedruckt",
 	me_f_value: "Wert",
 	me_f_unit: "Einheit",
+	me_f_lab: "Labor",
 	me_f_date: "Datum",
 	me_f_med: "Arzneimittel",
 	me_f_strength: "Stärke",
