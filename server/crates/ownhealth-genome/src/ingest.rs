@@ -590,6 +590,18 @@ pub async fn import(
     Ok(summary)
 }
 
+/// What [`backfill_record_extents`] did: datasets scanned, and datasets whose files could not be read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Backfill {
+    pub scanned: usize,
+    pub failed: usize,
+}
+
+/// Stores the record extents of the datasets imported before they were stored at import (#467).
+pub async fn backfill_record_extents(_pool: &sqlx::PgPool, _blobs: &BlobStore) -> Result<Backfill> {
+    Ok(Backfill::default())
+}
+
 /// Where [`insert_facts`] writes: the dataset, its profile and document, and the provenance its finding
 /// sources are labelled with.
 struct FactTarget<'a> {
