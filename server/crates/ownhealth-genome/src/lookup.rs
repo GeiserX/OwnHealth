@@ -300,13 +300,16 @@ fn call_at(
     // without it, which for a deletion is not covered or unknown, and nothing says it was there.
     // When the record this site would pick is the one withheld, no other allele at the position stands
     // in for it: the answer names the requested variant, so it reads as if nothing was called there.
-    let open_to_gate = |records: Vec<Record>| -> Vec<Record> {
+    // `before`: the calls VCF already withheld the record this site would pick, so the gVCF's alleles at
+    // the position do not stand in for it either. Returns the records left and whether it withheld.
+    let open_to_gate = |records: Vec<Record>, before: bool| -> (Vec<Record>, bool) {
         let withheld = |r: &Record| !is_block(r) && !gated_spans(gate, chrom, r.pos, r.reach).is_empty();
-        let picked_withheld = pick(&records, pos, alt).is_some_and(withheld);
-        records
+        let picked_withheld = before || pick(&records, pos, alt).is_some_and(withheld);
+        let open = records
             .into_iter()
             .filter(|r| !withheld(r) && !(picked_withheld && r.pos == pos && !is_block(r)))
-            .collect()
+            .collect();
+        (open, picked_withheld)
     };
     let (Some(vcf), Some(tbi)) = (ds.vcf.as_deref(), ds.tbi.as_deref()) else {
         if let Some(v) = cited {
@@ -325,7 +328,8 @@ fn call_at(
         }
         return Ok(status("not_covered", "absent", "raw_genome_not_on_file"));
     };
-    let calls = open_to_gate(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, pos, pos)?);
+    let (calls, withheld_in_calls) =
+        open_to_gate(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, pos, pos)?, false);
     if let Some(rec) = pick(&calls, pos, alt) {
         return Ok(from_record(rec, "vcf"));
     }
@@ -348,7 +352,10 @@ fn call_at(
     let (Some(gvcf), Some(gvcf_tbi)) = (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) else {
         return Ok(status("no_call", "absent", "variant_only_vcf_absence_unknown"));
     };
-    let records = open_to_gate(fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, pos, pos)?);
+    let (records, _) = open_to_gate(
+        fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, pos, pos)?,
+        withheld_in_calls,
+    );
     if let Some(rec) = pick(&records, pos, alt) {
         return Ok(from_record(rec, "gvcf"));
     }

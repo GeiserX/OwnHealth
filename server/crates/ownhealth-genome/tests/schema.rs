@@ -477,6 +477,8 @@ fn a_structural_variant_has_its_whole_shape() {
         ("alt", json!("<INV>"), "variants[0].sv_type"),
         // <CN1> is one copy: a loss, so DEL or CNV, and copy_number 1 when given.
         ("alt", json!("<CN3>"), "variants[0].sv_type"),
+        // A negative count is no count.
+        ("alt", json!("<CN-1>"), "variants[0].sv_type"),
     ] {
         let e = broken(field, value.clone());
         assert!(any(&e, |x| x.contains(want)), "{field}={value}: {e:?}");
