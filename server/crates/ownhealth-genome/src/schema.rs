@@ -422,7 +422,11 @@ fn sv_errors(at: &str, fact: &Value, structural: bool) -> Vec<String> {
             .split(':')
             .next()
             .unwrap_or_default();
-        let copies: Option<i64> = base.strip_prefix("CN").and_then(|n| n.parse().ok());
+        // Digits only: `<CN-1>` is no count, so it then fails the type check below.
+        let copies: Option<i64> = base
+            .strip_prefix("CN")
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse().ok());
         if symbolic && let Some(t) = sv_type {
             let fits = match copies {
                 Some(n) => t == "CNV" || (t == "DEL" && n < 2) || (t == "DUP" && n > 2),

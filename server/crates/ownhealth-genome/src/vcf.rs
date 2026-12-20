@@ -60,16 +60,29 @@ impl Record {
         let info = |key: &str| cols[7].split(';').find_map(|kv| kv.strip_prefix(key));
         let info_end = info("END=").and_then(|v| v.parse::<i64>().ok());
         let end = info_end.unwrap_or(pos + reference.len().max(1) as i64 - 1);
-        // SVLEN has one value per allele and is negative for a deletion; the longest reach counts.
-        let svlen = info("SVLEN=").and_then(|v| v.split(',').filter_map(|n| n.parse::<i64>().ok()).map(i64::abs).max());
-        let symbolic = alts
-            .iter()
-            .any(|a| a.starts_with('<') && a != "<NON_REF>" && a != "<*>");
-        let reach = match (info_end, svlen) {
-            (Some(e), _) => e.max(pos),
-            (None, Some(len)) if symbolic => pos.saturating_add(len),
-            (None, None) if symbolic => UNKNOWN_REACH,
-            _ => end,
+        // SVLEN has one value per allele (Number=A) and is negative for a deletion. A symbolic allele
+        // whose length is missing (`.`), unparsable or unrepresentable has an unknown reach; a file that
+        // writes one SVLEN for several alleles applies it to each. The longest reach counts.
+        let lens: Vec<&str> = info("SVLEN=").map_or_else(Vec::new, |v| v.split(',').collect());
+        let reach_of = |i: usize| -> i64 {
+            let raw = match lens.len() {
+                n if n == alts.len() => lens.get(i),
+                1 => lens.first(),
+                _ => None,
+            };
+            raw.and_then(|n| n.parse::<i64>().ok())
+                .and_then(i64::checked_abs)
+                .map_or(UNKNOWN_REACH, |len| pos.saturating_add(len))
+        };
+        let reach = match info_end {
+            Some(e) => e.max(pos),
+            None => alts
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.starts_with('<') && *a != "<NON_REF>" && *a != "<*>")
+                .map(|(i, _)| reach_of(i))
+                .max()
+                .map_or(end, |r| r.max(end)),
         };
         let format = cols
             .get(8)
@@ -360,6 +373,15 @@ mod tests {
         assert_eq!(reach("<DEL>", "SVTYPE=DEL"), Some((1000, UNKNOWN_REACH)));
         assert_eq!(reach("A", "SVLEN=-1500"), Some((1000, 1000)));
         assert_eq!(reach("<NON_REF>", "."), Some((1000, 1000)));
+        // A missing or unrepresentable length of a symbolic allele leaves its reach unknown; a sequence
+        // allele's `.` does not.
+        assert_eq!(reach("<DUP>,<DEL>", "SVLEN=100,."), Some((1000, UNKNOWN_REACH)));
+        assert_eq!(reach("A,<DEL>", "SVLEN=.,-1500"), Some((1000, 2500)));
+        assert_eq!(
+            reach("<DEL>", "SVLEN=-9223372036854775808"),
+            Some((1000, UNKNOWN_REACH))
+        );
+        assert_eq!(reach("<DUP>,<DEL>", "SVLEN=-1500"), Some((1000, 2500)));
     }
 
     #[test]

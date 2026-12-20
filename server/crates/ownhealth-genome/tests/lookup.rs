@@ -567,7 +567,8 @@ async fn a_record_reaching_into_a_withheld_gene_is_withheld_wherever_it_starts()
 }
 
 /// A symbolic deletion that gives only SVLEN (no END) reaches as far as SVLEN says. When the record a
-/// site asks for is withheld, another allele at the same position does not answer in its place.
+/// site asks for is withheld, another allele at the same position, in the calls VCF or in the gVCF, does
+/// not answer in its place.
 #[tokio::test]
 async fn a_deletion_sized_by_svlen_is_withheld_and_no_other_allele_stands_in() -> R {
     let e = env().await?;
@@ -584,7 +585,12 @@ async fn a_deletion_sized_by_svlen_is_withheld_and_no_other_allele_stands_in() -
         VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-1_500),
         VcfRow::new("chr17", del, "N", "A", "0/1"),
     ];
-    let raw = vec![("calls_vcf".to_string(), write_vcf("svlen.vcf.gz", &rows, "SAMPLE")?)];
+    // The gVCF holds another made-up SNV at the same position: it does not answer for the deletion either.
+    let gvcf_rows = [VcfRow::new("chr17", del, "N", "C", "0/1")];
+    let raw = vec![
+        ("calls_vcf".to_string(), write_vcf("svlen.vcf.gz", &rows, "SAMPLE")?),
+        ("gvcf".to_string(), write_vcf("svlen.g.vcf.gz", &gvcf_rows, "SAMPLE")?),
+    ];
     let (doc, att) = synthetic::with_files(
         &facts("DL-01", "wgs", &"2".repeat(37)),
         &e.blobs,
