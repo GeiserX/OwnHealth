@@ -2435,7 +2435,7 @@ mod tests {
         assert!(refuse_uploads(["f.json", "s.vcf.gz"], &["genome_facts", "vcf"]).is_ok());
     }
 
-    fn zip_of(name: &str, body: &[u8]) -> zip::result::ZipResult<std::io::Cursor<Vec<u8>>> {
+    fn one_member_zip(name: &str, body: &[u8]) -> zip::result::ZipResult<std::io::Cursor<Vec<u8>>> {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         zip.start_file(name, zip::write::SimpleFileOptions::default())?;
         std::io::Write::write_all(&mut zip, body)?;
@@ -2447,8 +2447,8 @@ mod tests {
     #[test]
     fn a_vendor_zip_of_a_chip_export_is_a_chip_file() -> zip::result::ZipResult<()> {
         let chip = b"#AncestryDNA raw data download\nrsid\tchromosome\tposition\tallele1\tallele2\nrs100000001\t1\t10001\tA\tA\n";
-        assert_eq!(classify_zip(zip_of("AncestryDNA.txt", chip)?), "genome_chip");
-        assert_eq!(classify_zip(zip_of("notes.txt", b"hello")?), "unknown");
+        assert_eq!(classify_zip(one_member_zip("AncestryDNA.txt", chip)?), "genome_chip");
+        assert_eq!(classify_zip(one_member_zip("notes.txt", b"hello")?), "unknown");
         Ok(())
     }
 
