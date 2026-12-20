@@ -46,6 +46,7 @@ const WITHHELD_SENSITIVE_NOTE: &str =
 const REGION_RECORDS_NOTE: &str =
     "Region answers list the records in the VCF; a position with no record is not listed.";
 const REGION_NO_VCF_NOTE: &str = "A source without a VCF on file is not part of region answers.";
+const REGION_SPANNING_NOTE: &str = "A record that reaches into a withheld gene is withheld too, wherever it starts.";
 
 /// The code of a lookup's limitation sentence, so the UI can say it in its language; "" for a
 /// sentence with none. MCP keeps sending the English sentence.
@@ -57,6 +58,7 @@ pub fn limitation_code(text: &str) -> &'static str {
         (WITHHELD_SENSITIVE_NOTE, "withheld_sensitive"),
         (REGION_RECORDS_NOTE, "region_records"),
         (REGION_NO_VCF_NOTE, "region_no_vcf"),
+        (REGION_SPANNING_NOTE, "region_spanning"),
     ]
     .into_iter()
     .find(|(t, _)| *t == text)
@@ -290,8 +292,18 @@ fn call_at(
     site: &Site,
     cited: Option<&Value>,
     cov: Option<&CoverageRow>,
+    gate: &Gate,
 ) -> Result<Map<String, Value>> {
     let (chrom, pos, alt) = (site.chrom.as_str(), site.pos, site.alt_str());
+    // A call that starts here but reaches into a withheld gene (a structural variant, a long deletion)
+    // is dropped before any record is picked, as in a region answer: the site then reads as the file
+    // without it, which for a deletion is not covered or unknown, and nothing says it was there.
+    let open_to_gate = |records: Vec<Record>| -> Vec<Record> {
+        records
+            .into_iter()
+            .filter(|r| is_block(r) || gated_spans(gate, chrom, r.pos, r.end.max(r.pos)).is_empty())
+            .collect()
+    };
     let (Some(vcf), Some(tbi)) = (ds.vcf.as_deref(), ds.tbi.as_deref()) else {
         if let Some(v) = cited {
             let g = v.get("genotype").cloned().unwrap_or_else(|| json!({}));
@@ -309,7 +321,7 @@ fn call_at(
         }
         return Ok(status("not_covered", "absent", "raw_genome_not_on_file"));
     };
-    let calls = fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, pos, pos)?;
+    let calls = open_to_gate(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, pos, pos)?);
     if let Some(rec) = pick(&calls, pos, alt) {
         return Ok(from_record(rec, "vcf"));
     }
@@ -332,7 +344,7 @@ fn call_at(
     let (Some(gvcf), Some(gvcf_tbi)) = (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) else {
         return Ok(status("no_call", "absent", "variant_only_vcf_absence_unknown"));
     };
-    let records = fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, pos, pos)?;
+    let records = open_to_gate(fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, pos, pos)?);
     if let Some(rec) = pick(&records, pos, alt) {
         return Ok(from_record(rec, "gvcf"));
     }
@@ -616,11 +628,11 @@ pub async fn lookup(
             (ds.clone(), cited, cov_by_ds.get(&ds.id).cloned())
         })
         .collect();
-    let (store, at) = (blobs.clone(), site.clone());
+    let (store, at, gate) = (blobs.clone(), site.clone(), gate.clone());
     let answers = blocking(move || {
         per_source
             .iter()
-            .map(|(ds, cited, cov)| call_at(&store, owner, ds, &at, cited.as_ref(), cov.as_ref()))
+            .map(|(ds, cited, cov)| call_at(&store, owner, ds, &at, cited.as_ref(), cov.as_ref(), &gate))
             .collect::<Result<Vec<_>>>()
     })
     .await?;
@@ -774,6 +786,11 @@ fn region_answer(
                 if is_block(&rec) || !(*s <= rec.pos && rec.pos <= *e) {
                     continue;
                 }
+                // A structural variant or a long deletion can start outside every withheld span and
+                // still reach into one: the whole record is withheld, and nothing says it was there.
+                if !gated_spans(gate, &chrom, rec.pos, rec.end.max(rec.pos)).is_empty() {
+                    continue;
+                }
                 let mut entry = Map::new();
                 insert(&mut entry, "chrom", json!(chrom));
                 insert(&mut entry, "pos", json!(rec.pos));
@@ -795,6 +812,10 @@ fn region_answer(
     let mut limitations = vec![REGION_RECORDS_NOTE.to_string()];
     if datasets.iter().any(|d| d.vcf.is_none()) {
         limitations.push(REGION_NO_VCF_NOTE.into());
+    }
+    // Said whenever spans are withheld, whether or not a record was left out, so it reveals none.
+    if span_reason(gate).is_some() {
+        limitations.push(REGION_SPANNING_NOTE.into());
     }
     Ok(Ok(json!({
         "query": region,

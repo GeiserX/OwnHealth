@@ -474,6 +474,7 @@ fn a_structural_variant_has_its_whole_shape() {
         ("sv_type", Value::Null, "variants[0].sv_type"),
         ("alt", json!("A"), "variants[0].alt"),
         ("copy_number", json!(3), "variants[0].copy_number"),
+        ("copy_number", json!(3.0), "variants[0].copy_number"),
     ] {
         let e = broken(field, value.clone());
         assert!(any(&e, |x| x.contains(want)), "{field}={value}: {e:?}");

@@ -504,3 +504,64 @@ async fn htslib_made_files_answer_the_same() -> R {
     assert_eq!(pos, vec![&json!(44908684)]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_record_reaching_into_a_withheld_gene_is_withheld_wherever_it_starts() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    // The padded BRCA1 span. A made-up deletion starts 1 kb before it and ends inside it; a made-up
+    // SNV 2 kb before it stays outside.
+    let span = spans_overlapping("chr17", 43_080_000, 43_080_000)
+        .into_iter()
+        .find(|s| s.gene == "BRCA1")
+        .map_or(0, |s| s.start);
+    assert!(span > 3_000, "BRCA1 is a sensitive span");
+    let (snv, del) = (span - 2_000, span - 1_000);
+    let rows = [
+        VcfRow::new("chr17", snv, "A", "G", "0/1"),
+        VcfRow::new("chr17", del, "N", "<DEL>", "0/1").block_end(span + 500),
+    ];
+    let raw = vec![("calls_vcf".to_string(), write_vcf("del.vcf.gz", &rows, "SAMPLE")?)];
+    let (doc, att) = synthetic::with_files(
+        &facts("DL-01", "wgs", &"2".repeat(37)),
+        &e.blobs,
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &raw,
+    )?;
+    e.seed(&mut c, "carmen", &doc, &att).await?;
+    let carmen = e.profile("carmen");
+    let query = format!("chr17:{}-{}", snv - 10, del + 10);
+    let positions = |out: &Value| -> Vec<i64> {
+        out["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["pos"].as_i64())
+            .collect()
+    };
+
+    // The query overlaps no withheld span, yet the deletion reaches into one.
+    let shut = look(&e, &mut c, carmen, &closed(), region(&query)).await?;
+    assert_eq!(positions(&shut), vec![snv], "{shut}");
+    assert_eq!(shut["clipped"], json!([]), "nothing says the deletion was there");
+    assert!(
+        shut["limitations"].to_string().contains("reaches into a withheld gene"),
+        "{shut}"
+    );
+    let opened = look(&e, &mut c, carmen, &open(), region(&query)).await?;
+    assert_eq!(positions(&opened), vec![snv, del], "{opened}");
+
+    // The same rule by rsID: a site where the deletion starts does not show its call.
+    load_ref_sites(
+        &mut c,
+        &[site("rs999000077", "chr17", i32::try_from(del)?, "N")],
+        "test",
+    )
+    .await?;
+    let shut = look(&e, &mut c, carmen, &closed(), rsid("rs999000077")).await?;
+    assert_ne!(state(&shut), "alt", "{shut}");
+    assert!(!shut.to_string().contains("<DEL>"), "{shut}");
+    let opened = look(&e, &mut c, carmen, &open(), rsid("rs999000077")).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    Ok(())
+}
