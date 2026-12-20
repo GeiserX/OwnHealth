@@ -126,8 +126,8 @@ async fn a_rebuild_that_read_before_a_change_never_outlasts_an_unchanged_follow_
     let hash_of = |out: Option<Value>| out.unwrap_or_default()["hashes"][&key].clone();
     let before = hash_of(handler(ctx.clone(), one.clone()).await?);
 
-    // a rebuild reads the profile before the change and keeps its snapshot open
-    let mut stale = s.pool().begin_with("begin isolation level repeatable read").await?;
+    // a rebuild reads the profile before the change, the way the job does, and keeps that read open
+    let mut stale = ownhealth_rules::begin_profile_read(s.pool()).await?;
     let (old, _) = ownhealth_rules::evaluate_state(&mut stale, pid, as_of, None).await?;
     assert_eq!(old["state_hash"], before);
 
