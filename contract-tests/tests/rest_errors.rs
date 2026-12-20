@@ -100,7 +100,10 @@ async fn error_bodies_of_the_reads() -> anyhow::Result<()> {
 
     // an ungranted profile names what the caller can use
     let (s, v) = body(&c, "/api/profiles/nobody/status").await?;
-    assert_eq!((s, v["detail"]["code"].clone()), (404, json!("profile_not_granted")));
+    assert_eq!(
+        (s, v["detail"]["code"].clone()),
+        (404, json!("profile_not_granted"))
+    );
     assert_eq!(v["detail"]["message"], "Profile 'nobody' is not available.");
     let allowed = ownhealth_contract_tests::strings(&v["detail"]["allowed"]);
     for slug in ["alex", "carmen", "lucia", "sam"] {
@@ -135,7 +138,11 @@ async fn filters_of_the_list_reads() -> anyhow::Result<()> {
     assert_eq!(status, 200);
     assert_eq!(v["items"].as_array().map(Vec::len), Some(1));
     assert_eq!(v["items"][0]["alias_group"], "bp_systolic");
-    let (_, v) = body(&c, "/api/profiles/alex/observations?from=2026-09-01&to=2026-09-30").await?;
+    let (_, v) = body(
+        &c,
+        "/api/profiles/alex/observations?from=2026-09-01&to=2026-09-30",
+    )
+    .await?;
     let items = v["items"].as_array().cloned().unwrap_or_default();
     assert!(!items.is_empty());
     assert!(items.iter().all(|o| {
@@ -153,7 +160,11 @@ async fn filters_of_the_list_reads() -> anyhow::Result<()> {
     assert!(dates.windows(2).all(|w| w[0] >= w[1]), "newest first");
     let (_, v) = body(&c, "/api/profiles/alex/documents?type=lab_report&limit=2").await?;
     assert_eq!(v["items"].as_array().map(Vec::len), Some(2));
-    let (_, v) = body(&c, "/api/profiles/alex/timeline?types=lab,genome&from=2026-01-01").await?;
+    let (_, v) = body(
+        &c,
+        "/api/profiles/alex/timeline?types=lab,genome&from=2026-01-01",
+    )
+    .await?;
     let ev = v["events"].as_array().cloned().unwrap_or_default();
     assert!(!ev.is_empty());
     assert!(
