@@ -1,0 +1,1 @@
+- **A lab result proposed over MCP or imported from a SMART Health Card keeps its lab.** An unmapped test name from these two paths now gets the same lab-scoped series as the PDF import, corrections and re-derivation give it, so one test no longer lands in two trends until the next re-derivation.

@@ -4650,3 +4650,136 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn rederive_diff_items_include_observation_and_document_detail() -> R {
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let doc_id = Uuid::new_v4();
+    let blob_hash: Vec<u8> = vec![0x42; 32];
+    sqlx::query(
+        "insert into document (id, household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type) \
+         select $1, household_id, id, $2, 'synthetic_panel_alpha.pdf', 'application/pdf', 128, 'lab_report' \
+         from profile where id = $3",
+    )
+    .bind(doc_id)
+    .bind(&blob_hash)
+    .bind(profile_id)
+    .execute(&a.rt.pool)
+    .await?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let obs = ownhealth_core::observations::ObservationIn {
+        profile_id,
+        category: "laboratory".into(),
+        source_kind: "clinical".into(),
+        printed_name: "Colesterol LDL sintético".into(),
+        printed_value: "112".into(),
+        printed_unit: Some("mg/dL".into()),
+        printed_ref_range: Some("0 - 130".into()),
+        printed_flag: None,
+        value_num: Some(rust_decimal::Decimal::from(112)),
+        value_cmp: None,
+        value_text: None,
+        value_code: None,
+        method: None,
+        ref_low: Some(rust_decimal::Decimal::ZERO),
+        ref_high: Some(rust_decimal::Decimal::from(130)),
+        ref_applies: None,
+        ref_basis: None,
+        specimen: None,
+        loinc: None,
+        alias_group: "unmapped:colesterol_ldl_sintetico".into(),
+        unit_ucum: Some("mg/dL".into()),
+        value_canonical: None,
+        unit_canonical: None,
+        interpretation: None,
+        derivation_version: "test@0".into(),
+        effective_at: chrono::DateTime::parse_from_rfc3339("2025-02-10T09:00:00Z")?,
+        document_id: Some(doc_id),
+        candidate_row_id: None,
+        report_key: None,
+        sensitivity: vec![],
+        fhir: None,
+    };
+    let src = ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")));
+    let mut opts = ownhealth_core::observations::CommitOptions::new("person");
+    opts.reviewed_by = Some(a.family.user("alex"));
+    ownhealth_core::observations::commit_observation(
+        &mut tx,
+        &obs,
+        &ownhealth_core::provenance::SrcRef::New(src),
+        opts,
+    )
+    .await?;
+    tx.commit().await?;
+
+    let (s, r) = a
+        .post(
+            "alex",
+            "/aliases",
+            Some(json!({
+                "profile": "alex",
+                "alias": "Colesterol LDL sintético",
+                "alias_group": "ldl_c",
+                "loinc": "13457-7",
+            })),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["rederived"], 1, "{r}");
+
+    let (s, listed) = a
+        .get("alex", "/review?status=open&profile=alex&kind=rederive_diff")
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    let items = listed["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1, "{listed}");
+    let rows = items[0]["payload"]["rows"].as_array().expect("rows array");
+    assert_eq!(rows.len(), 1, "{listed}");
+    let row = &rows[0];
+    assert_eq!(row["printed_name"], "Colesterol LDL sintético", "{row}");
+    assert_eq!(row["alias_group"], "ldl_c", "{row}");
+    assert_eq!(row["document_id"], doc_id.to_string(), "{row}");
+    assert_eq!(row["document_name"], "synthetic_panel_alpha.pdf", "{row}");
+    assert_eq!(row["effective_at"], "2025-02-10T09:00:00Z", "{row}");
+    assert_eq!(
+        row["changed"]["alias_group"],
+        json!(["unmapped:colesterol_ldl_sintetico", "ldl_c"]),
+        "{row}"
+    );
+    assert_eq!(row["changed"]["loinc"], json!([null, "13457-7"]), "{row}");
+
+    // GET /review/{id} must return the same enriched detail
+    let item_id = items[0]["id"].as_str().expect("item id");
+    let (s, single) = a.get("alex", &format!("/review/{item_id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{single}");
+    assert_eq!(
+        single["payload"]["rows"][0]["printed_name"], "Colesterol LDL sintético",
+        "{single}"
+    );
+    assert_eq!(
+        single["payload"]["rows"][0]["document_name"], "synthetic_panel_alpha.pdf",
+        "{single}"
+    );
+
+    // a reviewer without read:labs keeps the item and its Dismiss, but not the saved lab values
+    sqlx::query("update profile_grant set role = 'guardian', categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(profile_id)
+        .bind(&["read:summary"][..])
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, limited) = a.get("sam", &format!("/review/{item_id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{limited}");
+    let row = &limited["payload"]["rows"][0];
+    assert!(row.is_object(), "{limited}");
+    assert!(
+        row.get("changed").is_none(),
+        "saved lab values shown without read:labs: {row}"
+    );
+    assert!(row.get("printed_name").is_none(), "{row}");
+    assert!(row.get("document_id").is_none(), "{row}");
+
+    Ok(())
+}

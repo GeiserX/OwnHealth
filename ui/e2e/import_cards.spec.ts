@@ -45,8 +45,8 @@ async function openAs(page: Page, path: string, lang: string) {
 }
 
 const WORDS = {
-	en: { counted: ['Lab reports', 'FHIR / IPS', 'OwnGenome', 'Agent proposals'], apple: 'Apple Health', genome: 'OwnGenome', agent: 'Agent proposals', agentSub: 'sent by agents over MCP', review: 'to review', held: 'in quarantine', cvFailing: 'ClinVar check failing', unavailable: 'Counts unavailable: the server did not report them', fhirNone: 'No standalone FHIR import yet' },
-	es: { counted: ['Informes de laboratorio', 'FHIR / IPS', 'OwnGenome', 'Propuestas de agentes'], apple: 'Apple Health', genome: 'OwnGenome', agent: 'Propuestas de agentes', agentSub: 'enviadas por agentes vía MCP', review: 'por revisar', held: 'en cuarentena', cvFailing: 'la revisión de ClinVar falla', unavailable: 'Recuentos no disponibles: el servidor no los proporcionó', fhirNone: 'Aún no hay ninguna importación FHIR independiente' }
+	en: { counted: ['Lab reports', 'FHIR / IPS', 'OwnGenome', 'Agent proposals'], apple: 'Apple Health', genome: 'OwnGenome', agent: 'Agent proposals', agentSub: 'sent by agents over MCP', review: 'to review', held: 'in quarantine', cvFailing: 'ClinVar check failing', unavailable: 'Counts unavailable: the server did not report them', fhirNone: 'No FHIR / IPS bundle imported yet' },
+	es: { counted: ['Informes de laboratorio', 'FHIR / IPS', 'OwnGenome', 'Propuestas de agentes'], apple: 'Apple Health', genome: 'OwnGenome', agent: 'Propuestas de agentes', agentSub: 'enviadas por agentes vía MCP', review: 'por revisar', held: 'en cuarentena', cvFailing: 'la revisión de ClinVar falla', unavailable: 'Recuentos no disponibles: el servidor no los proporcionó', fhirNone: 'Aún no se ha importado ningún paquete FHIR / IPS' }
 } as const;
 
 const card = (page: Page, title: string) => page.locator('.inbox .ib').filter({ has: page.getByText(title, { exact: true }) });
@@ -162,8 +162,8 @@ for (const lang of ['en', 'es'] as const) {
 }
 
 // Apple Health clinical records wait as fhir_unmapped, but latest=fhir excludes the export that made
-// them. With no standalone FHIR job or document, the card must not call that state "nothing imported".
-test('the FHIR card distinguishes Apple Health review items from a standalone FHIR import', async ({ page }) => {
+// them. With no FHIR / IPS bundle job or document, the card must not call that state "nothing imported".
+test('the FHIR card distinguishes Apple Health review items from a FHIR / IPS bundle import', async ({ page }) => {
 	const errors = collectPageErrors(page);
 	await page.route((u) => u.pathname === '/api/review', async (route) => {
 		const res = await route.fetch();

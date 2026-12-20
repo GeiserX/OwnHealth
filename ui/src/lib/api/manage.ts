@@ -107,6 +107,10 @@ export const putIdentity = (profile: string, body: IdentityIn) =>
 	put<{ ok: true; slug: string; changed: (keyof IdentityIn | 'account_name' | 'household_name')[] }>(`${p(profile)}/identity`, body);
 export const inviteMember = (body: { display_name: string; locale: Lang; claim_profile?: string | null }) =>
 	post<{ user_id: Uuid; code: string; url: string; expires_in_days: number }>('/household/invites', body);
+export const renameMember = (userId: Uuid, display_name: string) =>
+	put<{ user_id: Uuid; display_name: string }>(`/household/members/${encodeURIComponent(userId)}`, { display_name });
+export const removeMember = (userId: Uuid) =>
+	request<{ user_id: Uuid; removed: boolean }>('DELETE', `/household/members/${encodeURIComponent(userId)}`);
 /** Needs a fresh step-up; `confirm` repeats the slug. */
 export const deleteProfile = (slug: string) =>
 	request<{ deleted: string; rows: number; blobs: number; blobs_pending: number; folders_pending: number; keyring_pending?: boolean }>('DELETE', p(slug), { query: { confirm: slug } });

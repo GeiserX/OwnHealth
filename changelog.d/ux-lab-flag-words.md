@@ -1,0 +1,1 @@
+- **Lab flags in words.** On Biomarkers, a result the rules do not judge showed the lab's bare flag letter (N, H) as its status. It now reads "High (lab's flag)", "Low", "Abnormal" or "In range" in the status colours, with the printed code in the tooltip (#441).

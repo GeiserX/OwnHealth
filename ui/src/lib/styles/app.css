@@ -220,6 +220,7 @@ blockquote{margin:8px 0;padding:8px 12px;border-left:3px solid var(--accent);bac
 .bb-x{outline:2px solid rgba(239,107,115,.95);background:rgba(239,107,115,.14)}
 .xr{display:grid;grid-template-columns:20px minmax(0,1.1fr) minmax(0,1.25fr) minmax(0,1.2fr) 88px 118px;gap:4px 8px;align-items:center;padding:6px 10px;border-bottom:1px solid #1c2632;font-size:12.3px}
 .xr.h{font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--dim);padding:6px 10px}
+.xr.h .sa-l{display:none}
 .xr.low{background:rgba(224,168,74,.07)}
 .xr.agent{background:rgba(60,186,221,.07)}
 .xr.bad{background:rgba(239,107,115,.08)}
@@ -354,7 +355,10 @@ table.stack td.acts-cell{display:flex;flex-wrap:wrap;gap:6px;justify-content:fle
 /* The header row is hidden, so a bare detail says what it is: <td data-label="caduca">. */
 table.stack td[data-label]::before{content:attr(data-label) ': ';color:var(--dim)}
 table.stack tr:hover td{background:none}
-.xr.h{display:none}
+/* The column names are hidden; the select-all box stays, with its words. */
+.xr.h{display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-size:12px}
+.xr.h>span{display:none}
+.xr.h .sa-l{display:inline}
 }
 /* A field's validation message (src/lib/actions/appForm.ts): under the field, in the app's language,
    in place of the browser's bubble. A popover, so no card or dialog clips it. */

@@ -444,6 +444,34 @@ export function reviewChecks(
 	return [...out.values()];
 }
 
+/** Reasons about the whole document: when every row of a document carries one, it is said once above the rows. */
+export const DOCUMENT_REASONS = ['identity_mismatch', 'identity_missing'] as const;
+
+/**
+ * The reasons a row waits that no failed check already names: the server files some only in the item's
+ * `reasons` (a patient identity that does not match), and a row held for nothing visible reads as a bug.
+ * `skip` holds the reasons that have a line of their own (grounding, quarantine, a document-wide reason).
+ */
+export function heldReasons(
+	reasons: readonly string[],
+	checks: { ok: boolean; reason: string | null }[],
+	skip: readonly string[] = []
+): string[] {
+	const named = new Set(checks.filter((c) => !c.ok).map((c) => c.reason ?? ''));
+	return [...new Set(reasons)].filter((r) => !named.has(r) && !skip.includes(r));
+}
+
+/** The document-wide reasons every given row carries (none when there are no rows). */
+export function documentReasons(rows: { reasons: readonly string[] }[]): string[] {
+	if (!rows.length) return [];
+	return DOCUMENT_REASONS.filter((r) => rows.every((row) => row.reasons.includes(r)));
+}
+
+/** The ids a header "select all" box ticks: every row but the quarantined ones, whose boxes are disabled. */
+export function selectableRows(rows: { id: string; reasons: readonly string[] }[]): string[] {
+	return rows.filter((r) => !r.reasons.includes('possible_injection')).map((r) => r.id);
+}
+
 /** Whether a check's detail only says again what its translated label says. */
 export function repeatsLabel(detail: string | null | undefined, label: string | null | undefined): boolean {
 	const n = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
