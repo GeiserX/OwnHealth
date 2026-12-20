@@ -4,9 +4,6 @@
 //! GET  /api/profiles/{p}/genome?min_evidence=E3      read:genome
 //! GET  /api/profiles/{p}/genome/variant?rsid=|hgvs=|region=&cursor=   read:genome_raw
 //! POST /api/profiles/{p}/genome/consent {ui?, agents?}   owner (or guardian of a minor), step-up
-//! GET  /api/profiles/{p}/genome/withdrawn               read:genome
-//! POST /api/profiles/{p}/genome/findings/{fact_id}/withdraw {reason}   read:genome + write, never a token
-//! POST /api/profiles/{p}/genome/findings/{fact_id}/restore             read:genome + write, never a token
 //! ```
 //!
 //! A browser session is gated by the profile's UI switch, a token by the agents switch (mcp.md 9.7).
@@ -384,127 +381,7 @@ pub async fn consent(rt: &Runtime, principal: &Principal, p: &str, ui: Option<bo
     }))
 }
 
-/// The profile for a withdrawal or a restore: read:genome and the right to write on the profile, in the
-/// app only (an agent never changes genome data, genomics.md 6). The finding must be one the caller
-/// may see on this surface, so a withheld finding cannot be named by its id.
-async fn finding_writer(
-    tx: &mut PgConnection,
-    rt: &Runtime,
-    principal: &Principal,
-    p: &str,
-    fact_id: &str,
-) -> R<Permission> {
-    if principal.kind == PrincipalKind::Token {
-        return Err(Error::access_denied(
-            "forbidden",
-            "A genome finding is withdrawn only in the app, never with a token.",
-        )
-        .into());
-    }
-    let perm = Caller(principal.clone())
-        .require(&mut *tx, p, Some("read:genome"), Some("write"))
-        .await?;
-    let gate = gate(rt, &mut *tx, &perm, principal).await?;
-    let withheld = sqlx::query_as::<_, (bool, bool, bool)>(
-        "select f.sensitive, f.adult_onset, f.carrier from genome_finding f where f.profile_id = $1 and f.fact_id = $2",
-    )
-    .bind(perm.profile.id)
-    .bind(fact_id)
-    .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .any(|(sensitive, adult_onset, carrier)| {
-        (gate.minor && (sensitive || adult_onset || carrier)) || (sensitive && !gate.sensitive)
-    });
-    if withheld {
-        return Err(Error::NotFound(format!("{fact_id}: not a genome finding of this profile")).into());
-    }
-    Ok(perm)
-}
-
-/// `POST /profiles/{p}/genome/findings/{fact_id}/withdraw` for one principal.
-pub async fn withdraw_finding(rt: &Runtime, principal: &Principal, p: &str, fact_id: &str, reason: &str) -> R<Value> {
-    let mut tx = rt.pool.begin().await?;
-    let perm = finding_writer(&mut tx, rt, principal, p, fact_id).await?;
-    let out =
-        ownhealth_genome::withdrawal::withdraw(&mut tx, perm.profile.id, fact_id, reason, principal.user_id).await?;
-    let mut e = event(
-        principal,
-        &perm,
-        "genome_withdraw",
-        "POST /api/profiles/{p}/genome/findings/{fact_id}/withdraw",
-    );
-    e.resource_type = Some("genome_finding".into());
-    e.resource_ids = Some(vec![fact_id.to_string()]);
-    write_audit(&mut tx, &e).await?;
-    tx.commit().await?;
-    Ok(out)
-}
-
-/// `POST /profiles/{p}/genome/findings/{fact_id}/restore` for one principal.
-pub async fn restore_finding(rt: &Runtime, principal: &Principal, p: &str, fact_id: &str) -> R<Value> {
-    let mut tx = rt.pool.begin().await?;
-    let perm = finding_writer(&mut tx, rt, principal, p, fact_id).await?;
-    let out = ownhealth_genome::withdrawal::restore(&mut tx, perm.profile.id, fact_id, principal.user_id).await?;
-    let mut e = event(
-        principal,
-        &perm,
-        "genome_restore",
-        "POST /api/profiles/{p}/genome/findings/{fact_id}/restore",
-    );
-    e.resource_type = Some("genome_finding".into());
-    e.resource_ids = Some(vec![fact_id.to_string()]);
-    write_audit(&mut tx, &e).await?;
-    tx.commit().await?;
-    Ok(out)
-}
-
-/// `GET /profiles/{p}/genome/withdrawn` for one principal: the findings withdrawn now, with their
-/// reasons, behind the same gate as the overview; withheld ones are only counted.
-pub async fn withdrawn(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
-    let mut tx = rt.pool.begin().await?;
-    let perm = Caller(principal.clone())
-        .require(&mut tx, p, Some("read:genome"), None)
-        .await?;
-    let gate = gate(rt, &mut tx, &perm, principal).await?;
-    let (items, hidden) =
-        ownhealth_genome::withdrawal::list_withdrawn(&mut tx, perm.profile.id, |r| withheld_reason(r, &gate).is_some())
-            .await?;
-    let mut e = event(principal, &perm, "read", "GET /api/profiles/{p}/genome/withdrawn");
-    e.resource_type = Some("genome_finding".into());
-    e.resource_ids = Some(items.iter().map(|f| py_str(&f["fact_id"])).collect());
-    e.rows_out = i32::try_from(items.len()).ok();
-    write_audit(&mut tx, &e).await?;
-    tx.commit().await?;
-    Ok(json!({"items": items, "withheld": hidden}))
-}
-
 type Params = Query<HashMap<String, String>>;
-
-async fn genome_withdrawn(State(rt): State<Runtime>, Caller(c): Caller, Path(p): Path<String>) -> R {
-    ok(withdrawn(&rt, &c, &p).await?)
-}
-
-async fn genome_withdraw(
-    State(rt): State<Runtime>,
-    Caller(c): Caller,
-    Path((p, fact_id)): Path<(String, String)>,
-    Body(body): Body<Map<String, Value>>,
-) -> Result<Response, Fail> {
-    let reason = match body.get("reason") {
-        Some(Value::String(r)) => r.clone(),
-        _ => return Err(Error::Invalid("reason: say why the finding is wrong".into()).into()),
-    };
-    ok(withdraw_finding(&rt, &c, &p, &fact_id, &reason).await?)
-}
-
-async fn genome_restore(
-    State(rt): State<Runtime>,
-    Caller(c): Caller,
-    Path((p, fact_id)): Path<(String, String)>,
-) -> Result<Response, Fail> {
-    ok(restore_finding(&rt, &c, &p, &fact_id).await?)
-}
 
 async fn genome_overview(State(rt): State<Runtime>, Caller(c): Caller, Path(p): Path<String>, Query(q): Params) -> R {
     ok(overview(&rt, &c, &p, q.get("min_evidence").map(String::as_str)).await?)
@@ -539,12 +416,6 @@ pub fn router() -> Router<Runtime> {
         .route("/profiles/{p}/genome", get(genome_overview))
         .route("/profiles/{p}/genome/variant", get(genome_variant))
         .route("/profiles/{p}/genome/consent", post(genome_consent))
-        .route("/profiles/{p}/genome/withdrawn", get(genome_withdrawn))
-        .route(
-            "/profiles/{p}/genome/findings/{fact_id}/withdraw",
-            post(genome_withdraw),
-        )
-        .route("/profiles/{p}/genome/findings/{fact_id}/restore", post(genome_restore))
 }
 
 /// The ClinVar diff's history, a submodule router (merged in routes.rs).

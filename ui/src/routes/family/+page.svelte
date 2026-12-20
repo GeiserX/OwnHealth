@@ -12,7 +12,7 @@
 	import { Loader, cap, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { copyText } from '#lib/logic/inbox';
-	import { RELATIONSHIPS, foreignOrigin, matrixHeads, matrixRowLabel, nameTaken, todayIso } from '#lib/logic/people';
+	import { type InviteCard, RELATIONSHIPS, foreignOrigin, inviteCardAfter, matrixHeads, matrixRowLabel, nameTaken, todayIso } from '#lib/logic/people';
 	import Pedigree from '#lib/components/Pedigree.svelte';
 	import GedcomImport from '#lib/components/GedcomImport.svelte';
 	import FamilyConsent from '#lib/components/FamilyConsent.svelte';
@@ -23,6 +23,8 @@
 	import { roleCell } from '#lib/logic/grants';
 	import { backSummary, giveBackGrant, lapsed, localDay, type FormerAccess } from '#lib/logic/transfer';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
+	import CountrySelect from '#lib/components/CountrySelect.svelte';
+	import { browserCountry } from '#lib/logic/country';
 	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
 	const me = $derived(app.me);
@@ -53,9 +55,11 @@
 	let error = $state<{ where: string; text: string; raw: string } | null>(null);
 	// The person fields start empty for each new relative; the relationship starts at its default again too.
 	const blankRelative = { display_name: '', relationship: 'child', birth_date: '', sex_at_birth: '' };
-	let nr = $state({ ...blankRelative, role: 'guardian', country: 'ES' });
+	// A relative most often lives where the person adding them does: their own profile's country, else the browser's.
+	const homeCountry = () => app.me?.profiles.find((p) => p.is_self)?.country ?? browserCountry(navigator.languages);
+	let nr = $state({ ...blankRelative, role: 'guardian', country: homeCountry() });
 	let inv = $state({ display_name: '', locale: i18n.lang, claim_profile: '' });
-	let invited = $state<{ name: string; url: string; code: string; days: number } | null>(null);
+	let invited = $state<InviteCard | null>(null);
 	// null: not tried yet; false: the browser refused the clipboard and the link is selected instead.
 	let copied = $state<boolean | null>(null);
 	let urlEl: HTMLElement | undefined = $state();
@@ -97,7 +101,7 @@
 		act('invite', async () => {
 			const name = inv.display_name.trim();
 			const r = await inviteMember({ display_name: name, locale: inv.locale, claim_profile: inv.claim_profile || null });
-			invited = { name, url: r.url, code: r.code, days: r.expires_in_days };
+			invited = { user_id: r.user_id, name, url: r.url, code: r.code, days: r.expires_in_days };
 			copied = null;
 			load();
 			form = '';
@@ -135,6 +139,9 @@
 	// Unenrolled invitee inline rename / remove state.
 	let renaming = $state<{ id: string; name: string } | null>(null);
 	let removing = $state<string | null>(null);
+	// Bumped after a rename or a removal, so the emergency contacts read their list again: a removed
+	// invitee drops out of it and a renamed one shows the new name.
+	let membersChanged = $state(0);
 	function saveMemberName(e: SubmitEvent) {
 		e.preventDefault();
 		if (!renaming) return;
@@ -142,8 +149,10 @@
 		const trimmed = name.trim();
 		if (!trimmed) return;
 		act('member', async () => {
-			await renameMember(id, trimmed);
+			const done = await renameMember(id, trimmed);
 			renaming = null;
+			invited = inviteCardAfter(invited, { user_id: id, name: done.display_name });
+			membersChanged++;
 			load();
 		});
 	}
@@ -152,6 +161,8 @@
 			await removeMember(id);
 			removing = null;
 			if (renaming?.id === id) renaming = null;
+			invited = inviteCardAfter(invited, { user_id: id, name: null });
+			membersChanged++;
 			load();
 		});
 	}
@@ -220,7 +231,7 @@
 					<option value="">—</option><option value="female">{t('i2_sex_f')}</option><option value="male">{t('i2_sex_m')}</option><option value="unknown">{t('i2_sex_u')}</option>
 				</select>
 			</label>
-			<label>{t('i2_country')}<input autocomplete="off" class="p2in" bind:value={nr.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
+			<label>{t('i2_country')}<CountrySelect bind:value={nr.country} /></label>
 		</div>
 		<div class="note">{t('fm_role_d')}</div>
 		{#if error?.where === 'relative'}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
@@ -396,7 +407,7 @@
 			<div class="note" style="margin-top:6px">{t('h1_grants_note')}</div>
 		</div>
 		{#if onScreen && hh.data}{#key onScreen.slug}<FamilyConsent profile={onScreen} manages={manages(onScreen.slug)} />{/key}{/if}
-		{#if me && onScreen?.role === 'owner' && !onScreen.break_glass}{#key onScreen.slug}<BreakGlassOwner profile={onScreen} household={hh.data} me={me.user.id} />{/key}{/if}
+		{#if me && onScreen?.role === 'owner' && !onScreen.break_glass}{#key `${onScreen.slug}:${membersChanged}`}<BreakGlassOwner profile={onScreen} household={hh.data} me={me.user.id} />{/key}{/if}
 	</div>
 </div>
 

@@ -809,31 +809,6 @@ export interface GenomeEvents {
 	rerun?: Localized;
 }
 
-/** One genome finding the person withdrew (GET /profiles/{p}/genome/withdrawn). */
-export interface GenomeWithdrawnItem {
-	fact_id: string;
-	category: string;
-	gene: string | null;
-	rsid: string | null;
-	hgvs: string | null;
-	diplotype: string | null;
-	phenotype: string | null;
-	zygosity: string | null;
-	condition: { name?: string | null } | null;
-	value: Record<string, unknown> | null;
-	evidence: string;
-	confidence: string;
-	src: string;
-	reason: string;
-	withdrawn_at: IsoDateTime;
-}
-
-export interface GenomeWithdrawn {
-	items: GenomeWithdrawnItem[];
-	/** Withdrawn findings the gate withholds (sensitive, or the minor rule): counted, not listed. */
-	withheld: number;
-}
-
 export interface GenomeView {
 	dataset: {
 		assay: string;

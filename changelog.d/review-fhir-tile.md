@@ -1,0 +1,1 @@
+- **Import & review no longer contradicts itself on FHIR.** The FHIR / IPS card said "No standalone FHIR import yet" while the upload box lists FHIR / IPS bundles as accepted. With no bundle imported, the card now says "No FHIR / IPS bundle imported yet".

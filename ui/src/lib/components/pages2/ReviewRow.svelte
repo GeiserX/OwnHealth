@@ -7,7 +7,7 @@
 	import { errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import AgentContext from '#lib/components/inbox/AgentContext.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { repeatsLabel, reviewChecks, rowGrounding } from '#lib/logic/inbox';
+	import { heldReasons, repeatsLabel, reviewChecks, rowGrounding } from '#lib/logic/inbox';
 	import { sameNumber, unitLabel } from '#lib/logic/format';
 	import { dict } from '#lib/i18n/dict';
 	import { day } from './fmt';
@@ -26,7 +26,8 @@
 		onreject,
 		ondiscard,
 		onalias,
-		docName = () => ''
+		docName = () => '',
+		docReasons = []
 	}: {
 		item: ReviewItem;
 		selected?: boolean;
@@ -41,6 +42,8 @@
 		ondiscard: () => Promise<unknown>;
 		onalias: (body: { alias_group: string; loinc: string | null }) => Promise<unknown>;
 		docName?: (id: string) => string;
+		/** Reasons the page says once above the rows (every row of the document carries them). */
+		docReasons?: readonly string[];
 	} = $props();
 
 	const pl = $derived(item.payload as { observation?: Obs; checks?: Check[]; cells?: Record<string, { text?: string }> });
@@ -50,6 +53,9 @@
 	// One line per reason: the server can file the same reason twice (a conflict from two places).
 	const failed = $derived(reviewChecks(pl.checks ?? [], GROUNDING_REASONS));
 	const quarantined = $derived(item.reasons.includes('possible_injection'));
+	// Reasons in `reasons` that no failed check names, such as a patient identity that does not match: without
+	// them a row with every check passed waits for no visible reason. The ones with a line of their own stay out.
+	const held = $derived(heldReasons(item.reasons, pl.checks ?? [], [...GROUNDING_REASONS, 'possible_injection', 'loinc_unknown', 'unmapped', ...docReasons]));
 	const unknownName = $derived(item.reasons.some((r) => r === 'loinc_unknown' || r === 'unmapped'));
 	// A value not found on the page has confidence 0, whatever the extractor scored: the bar says so too.
 	const conf = $derived(rowGrounding(item) === 'ungrounded' ? 0 : (item.row_conf ?? 0));
@@ -147,6 +153,9 @@
 	</div>
 	{#each failed as c, i (i)}
 		<div class="why" style="color:{quarantined ? 'var(--out)' : 'var(--watch)'}" title={c.detail ?? undefined}>{quarantined ? '⚠' : '●'} {msg(c)}{#if extra(c)}<span class="dim"> · {extra(c)}</span>{/if}</div>
+	{/each}
+	{#each held as r (r)}
+		<div class="why" style="color:var(--watch)">● {label({ reason: r }) ?? t('i2_reason_other')}</div>
 	{/each}
 	{#if grounding === 'ungrounded'}
 		<div class="why" style="color:var(--out)" role="note">✕ {t('fu_ungrounded')}</div>

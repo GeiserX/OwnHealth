@@ -3,8 +3,8 @@
 	// Mockup screen #genome: findings imported from OwnGenome, with evidence levels, call_state, and
 	// sensitive findings behind the profile's consent switch. OwnHealth runs no genome engine.
 	import '#lib/components/pages2/pages2.css';
-	import { dismissReview, getGenomeView, getGenomeWithdrawn, listReview, lookupVariant, restoreGenomeFinding, setGenomeConsent, withdrawGenomeFinding } from '#lib/api';
-	import type { GenomeFindingFull, GenomeView, GenomeWithdrawn, PgxStale, ReviewItem } from '#lib/api/types';
+	import { dismissReview, getGenomeView, listReview, lookupVariant, setGenomeConsent } from '#lib/api';
+	import type { GenomeFindingFull, GenomeView, PgxStale, ReviewItem } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
@@ -17,9 +17,9 @@
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
-	import { genomeEmpty, gridCall, groupHla, hlaMoreInOwnGenome, hlaResult, limitLines, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
+	import { genomeEmpty, gridCall, limitLines, releaseParts, resultCell as resultCellOf, svNote } from '#lib/logic/genome';
 	import { reinterpText } from '#lib/logic/inbox';
-	import { app, currentProfile } from '#lib/state/app.svelte';
+	import { currentProfile } from '#lib/state/app.svelte';
 
 	const OWNGENOME = 'https://github.com/GeiserX/OwnGenome';
 
@@ -31,11 +31,6 @@
 	const prof = $derived(currentProfile());
 	const gen = new Loader<GenomeView>();
 	const alerts = new Loader<ReviewItem[]>();
-	// Findings the person withdrew as known to be wrong: listed apart, with the reason, and restorable.
-	const wd = new Loader<GenomeWithdrawn>();
-	let withdrawing = $state<string | null>(null);
-	let wdReason = $state('');
-	let wdBusy = $state(false);
 	let actionError = $state<string | null>(null);
 	let lookupOpen = $state(false);
 	let rsid = $state('');
@@ -67,41 +62,6 @@
 		if (!slug) return;
 		gen.run(() => getGenomeView(slug, i18n.lang), slug);
 		alerts.run(async () => (await listReview({ status: 'open', profile: slug, kind: 'genome_reinterpretation' })).items, slug);
-		wd.run(() => getGenomeWithdrawn(slug), slug);
-	}
-
-	function openWithdraw(id: string) {
-		withdrawing = id;
-		wdReason = '';
-		actionError = null;
-	}
-
-	async function withdraw(id: string) {
-		const slug = prof?.slug;
-		if (!slug || !wdReason.trim()) return;
-		actionError = null;
-		wdBusy = true;
-		try {
-			await withdrawGenomeFinding(slug, id, wdReason.trim());
-			withdrawing = null;
-			load();
-		} catch (e) {
-			actionError = errText(e);
-		} finally {
-			wdBusy = false;
-		}
-	}
-
-	async function restore(id: string) {
-		const slug = prof?.slug;
-		if (!slug) return;
-		actionError = null;
-		try {
-			await restoreGenomeFinding(slug, id);
-			load();
-		} catch (e) {
-			actionError = errText(e);
-		}
 	}
 	$effect(() => {
 		void prof?.slug;
@@ -135,22 +95,13 @@
 	const g = $derived(gen.data);
 	const ds = $derived(g?.dataset ?? null);
 	const v = (f: GenomeFindingFull, k: string) => f.value?.[k] as string | number | boolean | string[] | undefined;
-	function variantCell(f: GenomeFindingFull & { hla_markers?: HlaMarker[] }): string {
+	function variantCell(f: GenomeFindingFull): string {
 		if (f.category === 'prs') return String(v(f, 'pgs_id') ?? '');
-		if (f.hla_markers) return f.hla_markers.map((m) => m.marker).join(', ');
 		if (f.category === 'hla') return String(v(f, 'marker') ?? '');
 		const ids = f.variants?.length ? f.variants.map((x) => x.rsid).filter(Boolean) : [f.rsid];
 		return [ids.join(', '), f.hgvs].filter(Boolean).join(' · ');
 	}
 	const resultCell = (f: GenomeFindingFull) => resultCellOf(f, t, tf);
-	// One table row per HLA gene: OwnGenome writes one finding per tested allele with the same typing.
-	const rows = $derived(groupHla(g?.findings ?? []));
-	const rowResult = (f: GenomeFindingFull & { hla_markers?: HlaMarker[] }) =>
-		f.hla_markers ? hlaResult(v(f, 'alleles') as string[] | undefined, f.hla_markers, t) : resultCell(f);
-	// The finding a withdraw button acts on: each tested allele of an HLA row is its own finding.
-	const wdTargets = (f: GenomeFindingFull & { hla_markers?: HlaMarker[] }) =>
-		f.hla_markers && f.hla_markers.length > 1 ? f.hla_markers.map((m) => ({ id: m.id, label: m.marker.replace(/^HLA-/, '') })) : [{ id: f.id, label: '' }];
-	const hlaMore = $derived(hlaMoreInOwnGenome(g?.findings ?? []));
 	function noteCell(f: GenomeFindingFull): string {
 		const parts = [f.evidence_native, f.clinvar ? `VariationID ${f.clinvar.variation_id}` : null, f.drugs?.length ? f.drugs.join(', ') : null];
 		return parts.filter(Boolean).join(' · ');
@@ -172,8 +123,6 @@
 	const empty = $derived(!!g && genomeEmpty(g, !!ds));
 	const denied = $derived(gen.error instanceof ApiError && gen.error.status === 403);
 	const canRaw = $derived(prof?.scopes.includes('read:genome_raw') ?? false);
-	// Withdrawing a finding changes the record: not for a viewer, never from a token session.
-	const canWrite = $derived(!!prof && prof.role !== 'viewer' && app.me?.auth.kind !== 'token');
 	const catLabel = (c: string) => (t('i2_cat_' + c) === 'i2_cat_' + c ? c : t('i2_cat_' + c));
 	const findingById = (id: string) => g?.findings.find((f) => f.id === id) ?? null;
 	// The PGx gene grid: one box per CPIC gene, with its call or why there is none.
@@ -320,13 +269,13 @@
 				<tr><th>{t('i2_g_cat')}</th><th>{t('i2_g_gene')}</th><th>{t('i2_g_var')}</th><th>{t('i2_g_res')}</th><th>{t('i2_g_ev')}</th><th>{t('i2_g_conf')}</th><th>{t('i2_g_cs')}</th><th>{t('i2_g_note')}</th></tr>
 			</thead>
 			<tbody>
-				{#each rows as f (f.id)}
+				{#each g.findings as f (f.id)}
 					<tr id="f-{f.id}" class:sens={f.sensitive}>
-						<td><span class="chip" title={f.category}>{catLabel(f.category)}</span>{#each (f.hla_markers ?? []).slice(1) as m (m.id)}<span id="f-{m.id}"></span>{/each}</td>
+						<td><span class="chip" title={f.category}>{catLabel(f.category)}</span></td>
 						<td><b>{f.gene ?? '—'}</b></td>
 						<td class="mono muted">{variantCell(f)}</td>
 						<td>
-							<button class="lnk" onclick={() => openSource(f.src)} title={t('open_src')}>{rowResult(f)}</button>
+							<button class="lnk" onclick={() => openSource(f.src)} title={t('open_src')}>{resultCell(f)}</button>
 							{#if f.stale}<span class="pill p-stale" style="margin-left:6px" title={staleTitle(f.stale)}><i aria-hidden="true"></i>{t('gen_stale')}</span>{/if}
 							{#if f.prs?.reason_code}<div class="dim" style="font-size:11px">{t('gen_prs_' + f.prs.reason_code)}</div>{/if}
 							{#if f.confirm_clinically || f.chip_note}<div class="dim" style="font-size:11px">{t('i2_confirm_clin')}</div>{/if}
@@ -344,21 +293,6 @@
 									<button class="btn sm" onclick={() => consent(false)}>{t('i2_hide_btn')}</button>
 								</div>
 							{/if}
-							{#each wdTargets(f) as w (w.id)}
-								{#if canWrite && withdrawing !== w.id}
-									<div style="margin-top:4px"><button class="btn sm" onclick={() => openWithdraw(w.id)}>{t('gen_wd_btn')}{w.label ? ' ' + w.label : ''}</button></div>
-								{/if}
-								{#if withdrawing === w.id}
-									<form use:appForm class="wdform" onsubmit={(e) => { e.preventDefault(); withdraw(w.id); }} use:focusOnOpen={{ oncancel: () => (withdrawing = null) }}>
-										<label for="wd-{w.id}" class="dim">{t('gen_wd_q')}{w.label ? ' (' + w.label + ')' : ''}</label>
-										<textarea id="wd-{w.id}" class="p2in" rows="2" maxlength="2000" required autocomplete="off" bind:value={wdReason}></textarea>
-										<div class="p2row">
-											<button class="btn sm pri" type="submit" disabled={wdBusy || !wdReason.trim()}>{t('gen_wd_go')}</button>
-											<button class="btn sm" type="button" onclick={() => (withdrawing = null)}>{t('i2_cancel')}</button>
-										</div>
-									</form>
-								{/if}
-							{/each}
 						</td>
 					</tr>
 				{/each}
@@ -387,24 +321,6 @@
 	</div>
 	{#if sensitiveShown.length}<div class="sr-only" role="status">{t('i2_sens_shown')}</div>{/if}
 {/if}
-{#if !gen.error && (wd.data?.items.length || wd.data?.withheld)}
-	<section class="card wdlist" aria-labelledby="wd-h">
-		<div class="gh"><h2 id="wd-h">{t('gen_wd_t')}</h2><span class="dim">{t('gen_wd_d')}</span></div>
-		<ul>
-			{#each wd.data?.items ?? [] as w (w.fact_id)}
-				<li>
-					<span class="chip" title={w.category}>{catLabel(w.category)}</span>
-					<b>{w.gene ?? '—'}</b>
-					<span class="muted">{resultCellOf(w, t, tf)}</span>
-					<span class="dim">· {tf('gen_wd_on', { date: day(w.withdrawn_at) })}</span>
-					<div class="wdreason">{w.reason}</div>
-					{#if canWrite}<button class="btn sm" onclick={() => restore(w.fact_id)}>{t('gen_wd_restore')}</button>{/if}
-				</li>
-			{/each}
-		</ul>
-		{#if wd.data?.withheld}<div class="dim" style="font-size:11.5px">{tf('gen_wd_hidden', { n: String(wd.data.withheld) })}</div>{/if}
-	</section>
-{/if}
 <!-- Outside the findings branch: a genome with nothing to report can still carry a reclassified variant. -->
 {#if !gen.error && g && prof}
 	{#key prof.slug}
@@ -427,7 +343,6 @@
 		</span>
 		<span style="margin-left:auto">{t('i2_ev_legend')}</span>
 	</div>
-	{#if hlaMore}<div class="note" style="margin-top:6px">{t('gen_hla_more')} <a href={OWNGENOME} target="_blank" rel="noopener">OwnGenome</a></div>{/if}
 	<div class="note" style="margin-top:6px">{g.notice_code ? t('i2_gen_notice') : plain(g.notice)}</div>
 {/if}
 
@@ -586,41 +501,6 @@
 		margin-top: 3px;
 		font-size: 11.5px;
 		color: var(--watch);
-	}
-	.wdform {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		margin-top: 6px;
-	}
-	.wdform textarea {
-		width: 100%;
-		min-width: 180px;
-	}
-	.wdlist {
-		margin-top: 12px;
-	}
-	.wdlist ul {
-		list-style: none;
-		margin: 0;
-		padding: 0;
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-		font-size: 12.5px;
-	}
-	.wdlist li {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		gap: 4px 8px;
-		padding-bottom: 8px;
-		border-bottom: 1px solid var(--line);
-	}
-	.wdreason {
-		flex-basis: 100%;
-		white-space: pre-wrap;
-		overflow-wrap: anywhere;
 	}
 	.promo {
 		border-color: rgba(60, 186, 221, 0.35);

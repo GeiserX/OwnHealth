@@ -1169,16 +1169,14 @@ async fn load_hint_sources(
                 }
                 HintTest::Finding { categories } => {
                     // a carried variant only, as the couple view counts one (ownhealth-genome couple.rs
-                    // `is_present`): an `alt` call (or none) that no confirmation test refuted, and that the
-                    // person did not withdraw
+                    // `is_present`): an `alt` call (or none) that no confirmation test refuted
                     let sql = format!(
                         "select distinct f.gene, f.sensitive from genome_finding f \
                          join genome_dataset d on d.id = f.dataset_id where f.profile_id = $1 \
                          and d.status <> 'retracted' and f.category = any($2) and f.confidence <> 'unconfirmed' \
                          and (f.call_state is null or f.call_state = 'alt') and f.verification_status <> 'refuted' \
-                         and f.gene is not null and {} and {} order by f.gene",
-                        ownhealth_core::lifecycle::visible_sql("f", "$3"),
-                        ownhealth_genome::withdrawal::not_withdrawn_sql("f", "$3")
+                         and f.gene is not null and {} order by f.gene",
+                        ownhealth_core::lifecycle::visible_sql("f", "$3")
                     );
                     let rows: Vec<(String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                         .bind(source_id)

@@ -28,7 +28,6 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
-use crate::withdrawal::{not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
 
 const CPIC_SNAPSHOT: &str = include_str!("../../../../data/rules/cpic/snapshot.json");
@@ -150,14 +149,7 @@ pub fn withheld_reason(row: &FindingRow, gate: &Gate) -> Option<&'static str> {
     None
 }
 
-const FINDING_COLUMNS: &str = "select f.id, f.dataset_id, f.fact_id, f.category, f.gene, f.rsid, f.hgvs, \
-     f.diplotype, f.phenotype, cast(f.activity_score as float8) as activity_score, f.zygosity, f.evidence, \
-     f.confidence, f.call_state, f.verification_status, f.sensitive, f.adult_onset, f.carrier, f.status, f.src_id, \
-     f.fact, d.assay, d.owngenome_version, d.db_versions, d.sample_id, d.imported_at from genome_finding f \
-     join genome_dataset d on d.id = f.dataset_id where f.profile_id = $1 and d.status <> 'retracted'";
-
-/// Every finding row of the profile visible at as_of, with its dataset's columns, ungated. A finding
-/// the person withdrew (`withdrawal.rs`) is not visible from its withdrawal on.
+/// Every finding row of the profile visible at as_of, with its dataset's columns, ungated.
 /// `known_at` is the instant the answer reads the store as of ([`as_of_bound`] for a whole day);
 /// None reads the current rows.
 pub async fn visible_rows(
@@ -166,28 +158,16 @@ pub async fn visible_rows(
     known_at: Option<DateTime<Utc>>,
 ) -> Result<Vec<FindingRow>> {
     let sql = format!(
-        "{FINDING_COLUMNS} and {} and {}",
-        visible_sql("f", "$2"),
-        not_withdrawn_sql("f", "$2")
+        "select f.id, f.dataset_id, f.fact_id, f.category, f.gene, f.rsid, f.hgvs, f.diplotype, f.phenotype, \
+         cast(f.activity_score as float8) as activity_score, f.zygosity, f.evidence, f.confidence, f.call_state, \
+         f.verification_status, f.sensitive, f.adult_onset, f.carrier, f.status, f.src_id, f.fact, d.assay, \
+         d.owngenome_version, d.db_versions, d.sample_id, d.imported_at from genome_finding f \
+         join genome_dataset d on d.id = f.dataset_id where f.profile_id = $1 and d.status <> 'retracted' and {}",
+        visible_sql("f", "$2")
     );
     Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(known_at)
-        .fetch_all(conn)
-        .await?)
-}
-
-/// The current finding rows of the profile that are withdrawn now, ungated: what the Genome page lists
-/// apart, with the reason.
-pub async fn rows_withdrawn(conn: &mut PgConnection, profile_id: Uuid) -> Result<Vec<FindingRow>> {
-    let sql = format!(
-        "{FINDING_COLUMNS} and {} and {}",
-        visible_sql("f", "$2"),
-        withdrawn_sql("f", "$2")
-    );
-    Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
-        .bind(profile_id)
-        .bind(None::<DateTime<Utc>>)
         .fetch_all(conn)
         .await?)
 }
