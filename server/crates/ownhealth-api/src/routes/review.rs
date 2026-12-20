@@ -1358,19 +1358,26 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     )
     .await?;
     let mut accepted = Vec::new();
+    // the instant the first accepted row moved to: the document takes it, so its collection date
+    // is the day picked where the row was taken, whatever the offset (`00:30+02:00` stays that day)
+    let mut moved_to: Option<String> = None;
     for item in items {
-        let edits = collected_on.map(|day| json!({"effective_at": on_day(&item, day)}));
+        let moved = collected_on.map(|day| on_day(&item, day));
+        let edits = moved.as_ref().map(|at| json!({"effective_at": at}));
         review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), edits.as_ref()).await?;
+        if moved_to.is_none() {
+            moved_to = moved;
+        }
         accepted.push(item.id);
     }
-    if let Some(day) = collected_on {
-        // the document follows the date picked for it
+    if let (Some(day), Some(at)) = (collected_on, moved_to) {
+        // the document follows the date picked for it, once a row took it
         sqlx::query(
-            "update document set collected_at = ($1::date + coalesce((collected_at at time zone 'UTC')::time, \
-               time '00:00')) at time zone 'UTC', \
+            "update document set collected_at = $1::timestamptz, \
              flags = flags || jsonb_build_object('dates', coalesce(flags->'dates', '{}'::jsonb) \
-               || jsonb_build_object('chosen', $1::text)) where id = $2",
+               || jsonb_build_object('chosen', $2::text)) where id = $3",
         )
+        .bind(at)
         .bind(day.format("%Y-%m-%d").to_string())
         .bind(document_id)
         .execute(&mut *tx)

@@ -450,6 +450,23 @@ async fn test_bulk_accept_with_a_picked_date_takes_rows_held_for_their_dates() -
     assert_eq!(on, "2026-09-03");
     assert_eq!(flags["dates"]["chosen"], json!("2026-09-03"));
     assert_eq!(flags["dates"]["problems"], json!(["date_order_unclear"]));
+    // a date with no row left to take it changes nothing on the document
+    let (s, v) = a
+        .post(
+            "alex",
+            "/review/bulk-accept",
+            Some(json!({"document_id": doc, "collected_on": "2026-03-09"})),
+        )
+        .await?;
+    assert_eq!((s, v), (StatusCode::OK, json!({"accepted": []})));
+    let (on, chosen): (String, Value) = sqlx::query_as(
+        "select to_char(collected_at at time zone 'UTC', 'YYYY-MM-DD'), flags->'dates'->'chosen' from document \
+         where id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!((on.as_str(), chosen), ("2026-09-03", json!("2026-09-03")));
     Ok(())
 }
 
