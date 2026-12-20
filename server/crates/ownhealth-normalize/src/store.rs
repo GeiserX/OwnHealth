@@ -2780,6 +2780,8 @@ pub fn judge<'c>(
 /// review item lists what changed, and each touched profile gets a `state.rebuild` job. Returns
 /// the changed count.
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {
+    // the queued archive rows first: an accept locks its review item before the observations it writes
+    refresh_archive_rows(&mut *conn, profile_id).await?;
     let version = derivation_version();
     let since = since.and_then(|d| {
         let midnight = d.and_hms_opt(0, 0, 0)?;
@@ -2951,7 +2953,6 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 "changed": Value::Object(changed),
             }));
     }
-    refresh_archive_rows(&mut *conn, profile_id).await?;
     let mut total = 0i64;
     for (pid, (household_id, items)) in changes {
         total += items.len() as i64;
@@ -2984,12 +2985,27 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
 /// queued row by the derived layer in its review payload: left on the old tables, it no longer
 /// matches the saved reading it cites once rederive has moved that reading on (#424).
 async fn refresh_archive_rows(conn: &mut PgConnection, profile_id: Option<Uuid>) -> Result<()> {
-    let items: Vec<(Uuid, Value)> = sqlx::query_as(
-        "select id, payload from review_item where kind = 'candidate_row' and status = 'open' \
-         and payload->'archive_pdf' = 'true'::jsonb and ($1::uuid is null or profile_id = $1) \
-         order by id for update",
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select id from review_item where kind = 'candidate_row' and status = 'open' \
+         and payload->'archive_pdf' = 'true'::jsonb and ($1::uuid is null or profile_id = $1) order by id",
     )
     .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut set = ownhealth_core::lock_set::LockSet::new();
+    for &id in &ids {
+        set.review_item(id);
+    }
+    ownhealth_core::lock_set::lock_rows(&mut *conn, &set).await?;
+    // read again under the locks: a row decided meanwhile is no longer queued, so it is left alone
+    let items: Vec<(Uuid, Value)> = sqlx::query_as(
+        "select id, payload from review_item where id = any($1) and status = 'open' \
+         and payload->'archive_pdf' = 'true'::jsonb order by id",
+    )
+    .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
     for (id, payload) in items {
