@@ -461,7 +461,7 @@ fn a_structural_variant_has_its_whole_shape() {
         let v = &mut d["facts"][last]["variants"][0];
         if value.is_null() {
             if let Some(o) = v.as_object_mut() {
-                o.remove(field);
+                o.shift_remove(field);
             }
         } else {
             v[field] = value;
