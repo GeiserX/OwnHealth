@@ -349,7 +349,7 @@ async fn a_lab_value_can_be_withdrawn_with_a_reason() -> R {
     assert_eq!(s, StatusCode::CREATED, "{first}");
     let id = first["id"].as_str().unwrap_or_default().to_string();
     let group = first["alias_group"].as_str().unwrap_or_default().to_string();
-    let (s, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}&window=all")).await?;
+    let (s, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
     assert_eq!(s, StatusCode::OK, "{trend}");
     // each point names its observation, so the screen can correct or withdraw that row
     assert_eq!(trend["points"][0]["id"], json!(id), "{trend}");
@@ -383,7 +383,7 @@ async fn a_lab_value_can_be_withdrawn_with_a_reason() -> R {
         .await?
         .expect("kept");
     assert_eq!(row.status, "retracted");
-    let (_, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}&window=all")).await?;
+    let (_, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
     assert!(trend["points"].as_array().is_none_or(Vec::is_empty), "{trend}");
     // a second withdrawal of the same row is a conflict, not a second change
     let (s, _) = post(&a, "alex", &uri, json!({"reason": "again"})).await?;
@@ -1599,7 +1599,7 @@ async fn manual_observation_comparators_and_numeric_reference_flags() -> R {
     );
 
     let group = items[0]["alias_group"].as_str().expect("group");
-    let (s, tr) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}&window=all")).await?;
+    let (s, tr) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
     assert_eq!(s, StatusCode::OK, "{tr}");
     let pts = tr["points"].as_array().expect("points");
     assert_eq!(pts.len(), 2, "{tr}");
