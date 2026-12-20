@@ -4566,8 +4566,15 @@ async fn import_diastolic(
     Ok(import_fhir(conn, &env.blobs, doc).await?)
 }
 
-/// Correct only the value of a stored reading, keeping its time, as the correction screen does.
-async fn correct_value(conn: &mut PgConnection, fam: &ownhealth_core::demo::Family, id: Uuid, value: &str) -> R {
+/// Correct only the value of a stored reading, keeping its time, as the correction screen does. The
+/// readings in `others` are other measurements: no duplicate or conflict check may name one.
+async fn correct_value(
+    conn: &mut PgConnection,
+    fam: &ownhealth_core::demo::Family,
+    id: Uuid,
+    value: &str,
+    others: &[Uuid],
+) -> R {
     use ownhealth_core::observations::{correct_observation, get_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     let old = get_observation(&mut *conn, id).await?.expect("the stored reading");
@@ -4587,11 +4594,15 @@ async fn correct_value(conn: &mut PgConnection, fam: &ownhealth_core::demo::Fami
         document_id: old.document_id,
     };
     let fixed = ownhealth_normalize::normalize_correction(&mut *conn, &row, &old, None).await?;
-    // the other reading is another measurement, never this correction's duplicate or conflict
+    // a correction is always checked against the row it replaces too; only the others matter here
     let held: Vec<_> = fixed
         .checks
         .iter()
         .filter(|c| !c.ok && ["conflict", "duplicate"].contains(&c.name.as_str()))
+        .filter(|c| {
+            let detail = c.detail.as_deref().unwrap_or_default();
+            others.iter().any(|other| detail.contains(&other.to_string()))
+        })
         .collect();
     assert!(held.is_empty(), "the correction is held: {held:?}");
     let user = fam.user("alex");
@@ -4602,7 +4613,9 @@ async fn correct_value(conn: &mut PgConnection, fam: &ownhealth_core::demo::Fami
 
 /// A value-only correction keeps a FHIR reading's instant, and its FHIR timing with it (#433): a
 /// reading at the same wall-clock time but another instant stays a separate measurement, whether
-/// it arrives after the correction or was already stored when the correction is made.
+/// it arrives after the correction or was already stored when the correction is made. The corrected
+/// reading is stored at +00:00, where a reading of another source also matches by wall clock; the
+/// other reading is an hour earlier, so a conflict with it is the one a check names first.
 #[tokio::test]
 async fn a_value_only_correction_keeps_the_fhir_instant_for_the_duplicate_check() -> R {
     let env = Env::new().await?;
@@ -4615,20 +4628,26 @@ async fn a_value_only_correction_keeps_the_fhir_instant_for_the_duplicate_check(
     };
     for corrected_first in [true, false] {
         let mut sp = sqlx::Connection::begin(&mut *tx).await?;
-        let first = import_diastolic(&mut sp, &env, &fam, "first", "2026-02-01T09:00:00+01:00", 77).await?;
+        let first = import_diastolic(&mut sp, &env, &fam, "first", "2026-02-01T09:00:00Z", 77).await?;
         assert_eq!((first.accepted, first.queued), (1, 0), "{first:?}");
         let stored = diastolic(obs(&mut sp, fam.profile("alex")).await?);
         if corrected_first {
-            correct_value(&mut sp, &fam, stored[0].id, "78").await?;
+            correct_value(&mut sp, &fam, stored[0].id, "78", &[]).await?;
         }
-        let second = import_diastolic(&mut sp, &env, &fam, "second", "2026-02-01T09:00:00Z", 83).await?;
+        let second = import_diastolic(&mut sp, &env, &fam, "second", "2026-02-01T09:00:00+01:00", 83).await?;
         assert_eq!(
             (second.accepted, second.queued),
             (1, 0),
             "corrected first: {corrected_first}: {second:?}"
         );
         if !corrected_first {
-            correct_value(&mut sp, &fam, stored[0].id, "78").await?;
+            let others: Vec<Uuid> = diastolic(obs(&mut sp, fam.profile("alex")).await?)
+                .into_iter()
+                .map(|o| o.id)
+                .filter(|id| *id != stored[0].id)
+                .collect();
+            assert_eq!(others.len(), 1, "{others:?}");
+            correct_value(&mut sp, &fam, stored[0].id, "78", &others).await?;
         }
         sp.rollback().await?;
     }
