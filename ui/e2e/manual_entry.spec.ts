@@ -1011,15 +1011,15 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	// Verify Biomarkers list asserts the status/flag cell itself (td.nth(2)), not whole-row substring
 	const rfRow = page.locator('table.bml tbody tr', { hasText: 'Factor reumatoide sintético' });
 	await expect(rfRow.locator('td').nth(1)).toContainText('<10');
-	await expect(rfRow.locator('td').nth(2)).toHaveText('N');
+	await expect(rfRow.locator('td').nth(2)).toHaveText('En rango (marca del laboratorio)');
 
 	const anaQualRow = page.locator('table.bml tbody tr', { hasText: 'ANA sintético cualitativo' });
 	await expect(anaQualRow.locator('td').nth(1)).toHaveText('Negativo');
-	await expect(anaQualRow.locator('td').nth(2)).toHaveText('N');
+	await expect(anaQualRow.locator('td').nth(2)).toHaveText('En rango (marca del laboratorio)');
 
 	const anaTitreRow = page.locator('table.bml tbody tr', { hasText: 'ANA sintético título' });
 	await expect(anaTitreRow.locator('td').nth(1)).toHaveText('1/160');
-	await expect(anaTitreRow.locator('td').nth(2)).toHaveText('A');
+	await expect(anaTitreRow.locator('td').nth(2)).toHaveText('Anormal (marca del laboratorio)');
 
 	// Verify stored qualitative units and the printed and numeric forms of the decimal.
 	const obsApi = await page.request.get('/api/profiles/lucia/observations?limit=500');
@@ -1065,15 +1065,15 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	await expect(page.locator('.kv .big')).toHaveText('Negativo');
 	await expect(page.locator('main svg[role="group"]')).toHaveCount(0);
 	await expect(page.locator('table tbody tr').first()).toContainText('Negativo');
-	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('N');
+	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('En rango (marca del laboratorio)');
 
-	// Open trend view for titre "1/160" -> shows 1/160, range <1/80, flag A, NO numeric svg chart
+	// Open trend view for titre "1/160" -> shows 1/160, range <1/80, the abnormal lab flag in words, NO numeric svg chart
 	await page.locator('a.btn[href="/biomarkers"]').click();
 	await page.locator('table.bml tbody tr', { hasText: 'ANA sintético título' }).getByRole('link').click();
 	await expect(page.locator('.kv .big')).toHaveText('1/160');
 	await expect(page.locator('main svg[role="group"]')).toHaveCount(0);
 	await expect(page.locator('table tbody tr').first()).toContainText('<1/80');
-	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('A');
+	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('Anormal (marca del laboratorio)');
 });
 
 test('the comparator controls follow a labelled titre', async ({ page }) => {
