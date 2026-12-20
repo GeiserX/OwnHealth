@@ -1416,6 +1416,7 @@ export const it: Table = {
 	me_f_name: "Nome come stampato",
 	me_f_value: "Valore",
 	me_f_unit: "Unità",
+	me_f_lab: "Laboratorio",
 	me_f_date: "Data",
 	me_f_med: "Farmaco",
 	me_f_strength: "Dosaggio",
