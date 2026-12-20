@@ -44,7 +44,8 @@
 	// v0.3 calculators: published formulas on this profile's labs (read:labs), computed on read.
 	const calcs = new Loader<Calculators>();
 	let unitIdx = $state(0);
-	let adding = $state(false);
+	// ?add=1 (the first-run card's "Add a value by hand") opens the form at once
+	let adding = $state(page.url.searchParams.get('add') === '1');
 	// the value being corrected or withdrawn from the table, and what the last change did
 	let fixing = $state<{ id: string; mode: 'correct' | 'retract' } | null>(null);
 	let fixed = $state('');
