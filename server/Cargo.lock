@@ -4288,6 +4288,7 @@ dependencies = [
  "libc",
  "ownhealth-core",
  "p256",
+ "pg_query",
  "proc-macro2",
  "rand 0.10.3",
  "regex",
