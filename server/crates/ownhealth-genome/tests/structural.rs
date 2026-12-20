@@ -1,4 +1,4 @@
-//! A structural-variant carrier finding (rule 10) imports, keeps its copy-number key, and reaches the
+//! A structural-variant carrier finding (rule 10), sent in `structural_facts`, imports, keeps its copy-number key, and reaches the
 //! couple carrier screen like any other carrier finding. Made-up positions and ids.
 
 mod common;
@@ -25,9 +25,7 @@ fn smn1_deletion(cn: &str) -> Value {
 }
 
 fn with(mut doc: Value, fact: Value) -> Value {
-    if let Some(f) = doc["facts"].as_array_mut() {
-        f.push(fact);
-    }
+    doc["structural_facts"] = json!([fact]);
     doc
 }
 

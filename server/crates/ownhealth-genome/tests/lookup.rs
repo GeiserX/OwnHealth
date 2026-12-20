@@ -565,3 +565,61 @@ async fn a_record_reaching_into_a_withheld_gene_is_withheld_wherever_it_starts()
     assert_eq!(state(&opened), "alt", "{opened}");
     Ok(())
 }
+
+/// A symbolic deletion that gives only SVLEN (no END) reaches as far as SVLEN says. When the record a
+/// site asks for is withheld, another allele at the same position does not answer in its place.
+#[tokio::test]
+async fn a_deletion_sized_by_svlen_is_withheld_and_no_other_allele_stands_in() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let span = spans_overlapping("chr17", 43_080_000, 43_080_000)
+        .into_iter()
+        .find(|s| s.gene == "BRCA1")
+        .map_or(0, |s| s.start);
+    assert!(span > 3_000, "BRCA1 is a sensitive span");
+    // A made-up deletion 1 kb before the padded span, 1.5 kb long by SVLEN, and a made-up SNV at the same
+    // position.
+    let del = span - 1_000;
+    let rows = [
+        VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-1_500),
+        VcfRow::new("chr17", del, "N", "A", "0/1"),
+    ];
+    let raw = vec![("calls_vcf".to_string(), write_vcf("svlen.vcf.gz", &rows, "SAMPLE")?)];
+    let (doc, att) = synthetic::with_files(
+        &facts("DL-01", "wgs", &"2".repeat(37)),
+        &e.blobs,
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &raw,
+    )?;
+    e.seed(&mut c, "carmen", &doc, &att).await?;
+    let carmen = e.profile("carmen");
+    let query = format!("chr17:{}-{}", del - 10, del + 10);
+    let alts = |out: &Value| -> Vec<String> {
+        out["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| r["alts"].to_string())
+            .collect()
+    };
+
+    let shut = look(&e, &mut c, carmen, &closed(), region(&query)).await?;
+    assert_eq!(alts(&shut), vec![r#"["A"]"#.to_string()], "{shut}");
+    let opened = look(&e, &mut c, carmen, &open(), region(&query)).await?;
+    assert_eq!(alts(&opened).len(), 2, "{opened}");
+
+    load_ref_sites(
+        &mut c,
+        &[RefSite {
+            alts: vec!["<DEL>".into()],
+            ..site("rs999000078", "chr17", i32::try_from(del)?, "N")
+        }],
+        "test",
+    )
+    .await?;
+    let shut = look(&e, &mut c, carmen, &closed(), rsid("rs999000078")).await?;
+    assert_ne!(state(&shut), "alt", "the SNV does not answer for the deletion: {shut}");
+    let opened = look(&e, &mut c, carmen, &open(), rsid("rs999000078")).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    Ok(())
+}
