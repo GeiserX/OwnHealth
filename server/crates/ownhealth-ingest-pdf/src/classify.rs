@@ -907,6 +907,15 @@ impl Classification {
     /// `11/14/2026`) usually fails one of them.
     pub fn date_problems(&self, profile_birth: Option<NaiveDate>, now: NaiveDateTime) -> Vec<&'static str> {
         let mut problems = Vec::new();
+        if self.date_order_unclear && self.page_dates == PageDates::Conflict {
+            // the page proves both orders, so no date read from it is evidence of anything else
+            // (a missing, future or out-of-order date there only follows from the order forced)
+            problems.push("mixed_date_formats");
+            if self.short_year_date {
+                problems.push("short_year_date");
+            }
+            return problems;
+        }
         let when = self.collected_at.or(self.reported_at);
         if when.is_none() {
             problems.push("date_missing");
@@ -931,11 +940,7 @@ impl Classification {
             problems.push("report_only");
         }
         if self.date_order_unclear {
-            problems.push(if self.page_dates == PageDates::Conflict {
-                "mixed_date_formats"
-            } else {
-                "date_order_unclear"
-            });
+            problems.push("date_order_unclear");
         }
         if self.short_year_date {
             problems.push("short_year_date");
