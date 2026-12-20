@@ -44,17 +44,16 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, BoundsSource, JudgingContext, Pregnancy, PregnancyEffect, RangeInput, RangeOutcome, RefBasis,
-    ResolvedRange, ReviewedUnit, ValueSource, add_alias, age_at, assumed_not_pregnant_check, carried_ucum_for,
-    derive_canonical_fields, enqueue_outdated, explicit_ucum, has_fhir_bounds, judge, known_sex, label_pregnancy,
-    normalize_correction, normalize_correction_edited, normalize_pdf_row, normalize_received_row, normalize_row,
-    parse_typed_bounds_candidates, parse_typed_bounds_text, pregnancy_unjudged_check, range_language, read_basis,
-    received, rederive, register, register_sent_ranges, report_provider, resolve_stored_range, resource_language,
-    row_received, stored_basis, stored_value_ucum, value_ucum,
+    AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
+    ValueSource, add_alias, age_at, carried_ucum_for, derive_canonical_fields, explicit_ucum, has_fhir_bounds, judge,
+    known_sex, normalize_correction, normalize_correction_edited, normalize_pdf_row, normalize_received_row,
+    normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text, range_language, read_basis, received,
+    rederive, register, register_sent_ranges, report_provider, resolve_stored_range, resource_language, row_received,
+    stored_basis, stored_value_ucum, value_ucum,
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.8";
+pub const NORMALIZER_VERSION: &str = "0.1.7";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -275,41 +274,6 @@ pub fn pick_sent_range(sent: &[SentRange], ctx: &JudgingContext) -> SentRange {
     pick_sent_range_in(sent, ctx, None, "en")
 }
 
-/// Whether judging on `picked`, the range [`pick_sent_range_in`] picked from `sent`, assumes the
-/// person is not pregnant: a range applies (with bounds or as text only), the source also sent one
-/// for pregnancy, and nothing records whether she is (issue 432). The importer then carries
-/// [`assumed_not_pregnant_check`], as the printed path does.
-pub fn sent_assumes_not_pregnant(sent: &[SentRange], picked: &SentRange, ctx: &JudgingContext) -> bool {
-    sent_pregnancy_effect(sent, picked, ctx) == PregnancyEffect::Assumed
-}
-
-/// What a recorded or unknown pregnancy did to the range [`pick_sent_range_in`] picked from `sent`:
-/// [`PregnancyEffect::Unjudged`] when a recorded pregnancy covers the date and the source sent a
-/// range for pregnancy (no range judges, and the row takes the `reproductive` label),
-/// [`PregnancyEffect::Assumed`] when nothing is recorded and a general range was picked beside one.
-pub fn sent_pregnancy_effect(sent: &[SentRange], picked: &SentRange, ctx: &JudgingContext) -> PregnancyEffect {
-    if !sent_pregnancy_range(sent) {
-        PregnancyEffect::None
-    } else if ctx.pregnant() {
-        PregnancyEffect::Unjudged
-    } else if *picked != SentRange::default() && ctx.pregnancy() == Pregnancy::Unknown {
-        PregnancyEffect::Assumed
-    } else {
-        PregnancyEffect::None
-    }
-}
-
-/// Whether the source sent a range for pregnancy among `sent` (`appliesTo` pregnant or a trimester,
-/// read by `fhir::mapping::sent_applies`). Stored as `RefBasis::pregnancy_range_sent`.
-pub fn sent_pregnancy_range(sent: &[SentRange]) -> bool {
-    sent.iter().any(|r| {
-        r.applies
-            .as_ref()
-            .and_then(|a| a.get("pregnancy"))
-            .is_some_and(|v| v.as_bool() == Some(true))
-    })
-}
-
 /// [`pick_sent_range`] with the original FHIR value unit (`value_unit`) and resource language
 /// (`lang`) so tied ranges compare their effective units (`unit.or(value_unit)`) and parse
 /// text-only ranges with the same language and unit that will judge them.
@@ -326,16 +290,6 @@ pub fn pick_sent_range_in(sent: &[SentRange], ctx: &JudgingContext, value_unit: 
         return (*only).clone();
     }
     if candidates.iter().any(|r| r.applies.is_none()) {
-        return SentRange::default();
-    }
-    let pregnancy = |r: &&SentRange| {
-        r.applies
-            .as_ref()
-            .and_then(|a| a.get("pregnancy"))
-            .is_some_and(|v| v.as_bool() == Some(true))
-    };
-    // a pregnancy band beside a recorded pregnancy of unknown trimester: no range judges (issue 432)
-    if ctx.pregnant() && candidates.iter().any(pregnancy) {
         return SentRange::default();
     }
     let bands: Vec<RefRange> = candidates
@@ -1092,14 +1046,6 @@ pub fn interpretation(x: &JudgeIn<'_>) -> (Option<String>, Vec<Check>) {
     (interp.map(String::from), checks)
 }
 
-/// True when `value`, in the canonical unit of `alias_group`, is outside that group's plausibility
-/// limits (the `plausibility` check a derivation runs). An unknown group checks nothing.
-pub(crate) fn implausible_in(alias_group: &str, value: Decimal) -> bool {
-    tables::groups()
-        .get(alias_group)
-        .is_some_and(|g| plausibility(value, g, "").iter().any(|c| !c.ok))
-}
-
 fn plausibility(v: Decimal, g: &tables::Group, unit: &str) -> Vec<Check> {
     let inside = |x: Decimal| {
         (g.plaus_low.is_none_or(|lo| x >= lo) || (g.zero_ok && x.is_zero())) && g.plaus_high.is_none_or(|hi| x <= hi)
@@ -1285,52 +1231,6 @@ mod tests {
         assert_eq!(pick_sent_range(&[mgdl.clone(), mgdl.clone()], &ctx), mgdl);
     }
 
-    /// Issue 432: a range sent for pregnancy beside the general one, with no pregnancy recorded,
-    /// assumes she is not pregnant; a man is known not pregnant, and a recorded pregnancy assumes
-    /// nothing.
-    #[test]
-    fn a_sent_pregnancy_range_without_a_record_assumes_not_pregnant() {
-        let at = chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00").expect("instant");
-        let timing = ownhealth_core::observations::EffectiveTiming::exact(at);
-        let general = sent(12, 16, "g/dL");
-        let mut pregnancy = sent(11, 14, "g/dL");
-        pregnancy.applies = Some(serde_json::Map::from_iter([("pregnancy".into(), true.into())]));
-        let both = [general.clone(), pregnancy.clone()];
-        let female = JudgingContext::new(timing, Some("female"), None);
-        let picked = pick_sent_range(&both, &female);
-        assert_eq!((picked.low, picked.high), (general.low, general.high));
-        assert!(sent_assumes_not_pregnant(&both, &picked, &female));
-        assert!(!sent_assumes_not_pregnant(&both, &SentRange::default(), &female));
-        assert!(!sent_assumes_not_pregnant(
-            std::slice::from_ref(&general),
-            &general,
-            &female
-        ));
-        let male = JudgingContext::new(timing, Some("male"), None);
-        assert!(!sent_assumes_not_pregnant(&both, &general, &male));
-        assert!(!sent_assumes_not_pregnant(
-            &both,
-            &general,
-            &female.with_pregnancy(true)
-        ));
-        // a general range sent as text only, with no numeric bounds, still carries the note
-        let text_only = SentRange {
-            text: Some("12 - 16 g/dL".into()),
-            applies: Some(serde_json::Map::new()),
-            normal: true,
-            ..SentRange::default()
-        };
-        let both = [text_only.clone(), pregnancy];
-        let picked = pick_sent_range(&both, &female);
-        assert_ne!(picked, SentRange::default(), "{both:?}");
-        assert!(sent_assumes_not_pregnant(&both, &picked, &female));
-        assert!(sent_assumes_not_pregnant(&both, &text_only, &female));
-        assert_eq!(
-            store::assumed_not_pregnant_check().reason.as_deref(),
-            Some("assumed_not_pregnant")
-        );
-    }
-
     /// Two equally specific titre bands with one reading are one band, however the dilution is
     /// written beside its method (`1/80` and `1:80`); two readings still disagree.
     #[test]
@@ -1364,15 +1264,12 @@ mod tests {
             unit: unit.map(str::to_string),
             lang: "en".into(),
             inactive: false,
-            assumed_not_pregnant: false,
-            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
-            method_derived: false,
         };
         let (low, high) = (Some(Decimal::from(70)), Some(Decimal::from(100)));
         let mg = basis(Some("mg/dL"));

@@ -16,8 +16,7 @@ use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::review::{RouteFact, route_fact};
 use ownhealth_core::testing::TestDb;
 use ownhealth_normalize::{
-    AliasIn, Normalized, ResolveQuery, RowIn, add_alias, derivation_version, enqueue_outdated, normalize_row, rederive,
-    resolve_analyte,
+    AliasIn, Normalized, ResolveQuery, RowIn, add_alias, derivation_version, normalize_row, rederive, resolve_analyte,
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -1265,48 +1264,6 @@ async fn rederive_reads_a_noted_method_after_an_alias_saved_since() -> R {
     Ok(())
 }
 
-/// #397: a method an alias supplied is not the source's method. When the household changes the
-/// alias, re-derivation must read the new alias, not pass the old alias's method back as received.
-#[tokio::test]
-async fn rederive_follows_an_alias_that_changed_the_method_it_supplied() -> R {
-    let db = TestDb::new().await?;
-    let mut tx = db.pool.begin().await?;
-    let f = family(&mut tx).await?;
-    let alex = f.profile("alex");
-    let direct = AliasIn {
-        lang: None,
-        ..alias(f.household_id, "LDL casa", "ldl_c", Some("18262-6"))
-    };
-    add_alias(&mut tx, &direct).await?;
-    let old = commit_row(&mut tx, &f, "LDL casa", "97", "mg/dL", "< 130").await?;
-    let code_and_method =
-        "select loinc, method from observation where status = 'current' and (id = $1 or supersedes = $1)";
-    let stored = observation(&mut tx, code_and_method, old.id).await?;
-    assert_eq!(
-        (
-            stored.try_get::<Option<String>, _>("loinc")?,
-            stored.try_get::<Option<String>, _>("method")?
-        ),
-        (Some("18262-6".into()), Some("direct".into()))
-    );
-    let calculated = AliasIn {
-        lang: None,
-        ..alias(f.household_id, "LDL casa", "ldl_c", Some("13457-7"))
-    };
-    add_alias(&mut tx, &calculated).await?;
-    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 1);
-    let replayed = observation(&mut tx, code_and_method, old.id).await?;
-    assert_eq!(
-        (
-            replayed.try_get::<Option<String>, _>("loinc")?,
-            replayed.try_get::<Option<String>, _>("method")?
-        ),
-        (Some("13457-7".into()), Some("calculated".into()))
-    );
-    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
-    Ok(())
-}
-
 /// core-data-10: an alias saved for a unit or a specimen applies only to rows on that unit and
 /// specimen, whatever order the aliases were saved in.
 #[tokio::test]
@@ -1631,15 +1588,9 @@ async fn test_rederive_job() -> R {
         dedupe_key: None,
     };
     let out = handler(ctx.clone(), job(json!({"profile_id": f.profile("alex").to_string()}))).await;
-    assert_eq!(
-        out.map_err(|e| anyhow::anyhow!("{e}"))?,
-        Some(json!({"changed": 1, "derivation_version": ownhealth_normalize::derivation_version()}))
-    );
+    assert_eq!(out.map_err(|e| anyhow::anyhow!("{e}"))?, Some(json!({"changed": 1})));
     let out = handler(ctx.clone(), job(json!({}))).await;
-    assert_eq!(
-        out.map_err(|e| anyhow::anyhow!("{e}"))?,
-        Some(json!({"changed": 0, "derivation_version": ownhealth_normalize::derivation_version()}))
-    );
+    assert_eq!(out.map_err(|e| anyhow::anyhow!("{e}"))?, Some(json!({"changed": 0})));
     let bad = handler(ctx, job(json!({"profile_id": "nope"}))).await;
     assert!(bad.is_err());
     let _ = std::fs::remove_dir_all(dir);
@@ -1935,12 +1886,11 @@ async fn rederive_preserves_the_interpretation_of_annotated_pdf_results() -> R {
     Ok(())
 }
 
-/// Issue 432: with a recorded pregnancy covering the draw, a report that prints a band for pregnancy
-/// says the general band does not apply, and no trimester is known here, so no band judges the
-/// value: it stays unassessed instead of being judged on the band for her sex. A report that prints
-/// no pregnancy band is judged as before.
+/// core-data-30: a recorded pregnancy is never read to choose a range. With a current pregnancy
+/// covering the draw, a report that prints a pregnancy band still gets the band for her sex, and a
+/// report that prints only a pregnancy band gets no range at all.
 #[tokio::test]
-async fn a_recorded_pregnancy_leaves_a_report_with_pregnancy_bands_unassessed() -> R {
+async fn a_recorded_pregnancy_never_selects_a_pregnancy_range() -> R {
     use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
@@ -1975,26 +1925,8 @@ async fn a_recorded_pregnancy_leaves_a_report_with_pregnancy_bands_unassessed() 
     .await?
     .observation;
     assert_eq!(
-        (banded.ref_low, banded.ref_high, banded.interpretation.as_deref()),
-        (None, None, None),
-        "{:?}",
-        banded.ref_applies
-    );
-    // the control: a report with no pregnancy band is judged on the band for her sex
-    let general = row_with(
-        &mut tx,
-        &f,
-        "Hemoglobina",
-        "11,5",
-        Some("g/dL"),
-        Some("Mujeres: 12,0-16,0"),
-        sams(),
-    )
-    .await?
-    .observation;
-    assert_eq!(
-        (general.ref_low, general.interpretation.as_deref()),
-        (Some(d("12.0")), Some("L"))
+        (banded.ref_low, banded.interpretation.as_deref(), banded.ref_applies),
+        (Some(d("12.0")), Some("L"), Some(json!({"sex": "female"})))
     );
     let only = row_with(
         &mut tx,
@@ -2014,141 +1946,6 @@ async fn a_recorded_pregnancy_leaves_a_report_with_pregnancy_bands_unassessed() 
         printed.iter().any(|r| r.applies_to["pregnancy"] == json!(true)),
         "{printed:?}"
     );
-    Ok(())
-}
-
-/// Issue 432, science review: with no pregnancy recorded, a report that prints a pregnancy band
-/// beside the general one is judged on the general band, and the check says it assumed she is not
-/// pregnant. A man is known not pregnant: nothing is assumed. A recorded pregnancy still leaves it
-/// unassessed (above).
-#[tokio::test]
-async fn no_recorded_pregnancy_judges_on_the_general_band_and_says_so() -> R {
-    let db = TestDb::new().await?;
-    let mut tx = db.pool.begin().await?;
-    let f = family(&mut tx).await?;
-    let banded = "Mujeres: 12,0-16,0; Hombres: 13,5-17,5; 3er trimestre: 11,0-14,0";
-    let range_check = |n: &Normalized| n.checks.iter().find(|c| c.name == "range").cloned();
-    let sam = row_with(
-        &mut tx,
-        &f,
-        "Hemoglobina",
-        "11,5",
-        Some("g/dL"),
-        Some(banded),
-        Opt {
-            profile: Some("sam"),
-            ..Default::default()
-        },
-    )
-    .await?;
-    assert_eq!(
-        (sam.observation.ref_low, sam.observation.interpretation.as_deref()),
-        (Some(d("12.0")), Some("L"))
-    );
-    let check = range_check(&sam).unwrap_or_else(|| panic!("a range check"));
-    assert!(check.ok, "{check:?}");
-    assert_eq!(check.reason.as_deref(), Some("assumed_not_pregnant"));
-    assert!(
-        check
-            .detail
-            .as_deref()
-            .is_some_and(|d| d.contains("record a pregnancy")),
-        "{check:?}"
-    );
-
-    let alex = row_with(
-        &mut tx,
-        &f,
-        "Hemoglobina",
-        "13,0",
-        Some("g/dL"),
-        Some(banded),
-        Opt::default(),
-    )
-    .await?;
-    assert_eq!(
-        (alex.observation.ref_low, alex.observation.interpretation.as_deref()),
-        (Some(d("13.5")), Some("L"))
-    );
-    assert_eq!(range_check(&alex).and_then(|c| c.reason), None);
-    Ok(())
-}
-
-/// Issue 432: a stored result judged on the general band follows the pregnancy record. Recording a
-/// pregnancy re-derives it unjudged, with no stored, received or historical range judging it (a fresh
-/// import of the same result stays unassessed), and with the pregnancy record's `reproductive`
-/// label, so a reader without reproductive access cannot see that a pregnancy changed it.
-/// Retracting the pregnancy judges it on the general band again, with the assumption said.
-#[tokio::test]
-async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged_and_labelled() -> R {
-    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
-    let db = TestDb::new().await?;
-    let mut tx = db.pool.begin().await?;
-    let f = family(&mut tx).await?;
-    let sam = f.profile("sam");
-    let n = row_with(
-        &mut tx,
-        &f,
-        "Hemoglobina",
-        "11,5",
-        Some("g/dL"),
-        Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"),
-        Opt {
-            profile: Some("sam"),
-            ..Default::default()
-        },
-    )
-    .await?;
-    assert_eq!(
-        n.observation.ref_basis.as_ref().map(|b| b.assumed_not_pregnant),
-        Some(true)
-    );
-    commit(&mut tx, &n, None).await?;
-    async fn current(
-        c: &mut PgConnection,
-        sam: Uuid,
-    ) -> sqlx::Result<(Option<String>, Option<Decimal>, Vec<String>, Option<Value>)> {
-        sqlx::query_as(
-            "select interpretation, ref_low, sensitivity, ref_basis from observation \
-             where profile_id = $1 and status = 'current' and category = 'laboratory'",
-        )
-        .bind(sam)
-        .fetch_one(c)
-        .await
-    }
-    let (flag, low, labels, _) = current(&mut tx, sam).await?;
-    assert_eq!((flag.as_deref(), low, labels.len()), (Some("L"), Some(d("12.0")), 0));
-
-    let episode = log::add(
-        &mut tx,
-        kinds::PREGNANCY_EPISODE,
-        sam,
-        json!({"start_on": "2026-04-01", "start_precision": "day", "estimated_due_on": "2027-01-06"})
-            .as_object()
-            .unwrap_or_else(|| panic!("object")),
-        &[],
-        &SrcRef::New(SrcIn::manual(None)),
-        &WriteOptions::new("person", true),
-    )
-    .await?;
-    assert_eq!(rederive(&mut tx, Some(sam), None).await?, 1);
-    let (flag, low, labels, basis) = current(&mut tx, sam).await?;
-    assert_eq!((flag, low), (None, None), "{basis:?}");
-    assert_eq!(labels, ["reproductive"]);
-    assert_eq!(basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")), None);
-    // a second pass during the same pregnancy finds nothing to change
-    assert_eq!(rederive(&mut tx, Some(sam), None).await?, 0);
-
-    log::retract(&mut tx, kinds::PREGNANCY_EPISODE, sam, episode.id, "synthetic").await?;
-    assert_eq!(rederive(&mut tx, Some(sam), None).await?, 1);
-    let (flag, _, labels, basis) = current(&mut tx, sam).await?;
-    assert_eq!(flag.as_deref(), Some("L"));
-    assert_eq!(
-        basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")),
-        Some(&json!(true))
-    );
-    // the label stays: removing one is never automatic
-    assert_eq!(labels, ["reproductive"]);
     Ok(())
 }
 
@@ -3522,212 +3319,5 @@ async fn rederive_reads_unreadable_unit_text_on_a_unitless_test_as_the_import_do
     commit(&mut tx, &old, None).await?;
     assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 1);
     assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 0);
-    Ok(())
-}
-
-/// #397: a method the LOINC the source sent implies is as explicit as a printed method, never
-/// alias-derived; the same method an alias gave is.
-#[tokio::test]
-async fn a_method_from_an_explicit_code_is_not_alias_derived() -> R {
-    let db = TestDb::new().await?;
-    let mut tx = db.pool.begin().await?;
-    let f = family(&mut tx).await?;
-    let direct = AliasIn {
-        lang: None,
-        ..alias(f.household_id, "LDL casa", "ldl_c", Some("18262-6"))
-    };
-    add_alias(&mut tx, &direct).await?;
-    let derived = |n: &Normalized| n.observation.ref_basis.as_ref().map(|b| b.method_derived);
-    let coded = row_with(
-        &mut tx,
-        &f,
-        "LDL colesterol",
-        "97",
-        Some("mg/dL"),
-        Some("< 130"),
-        Opt {
-            loinc: Some("18262-6"),
-            ..Default::default()
-        },
-    )
-    .await?;
-    assert_eq!(coded.observation.method.as_deref(), Some("direct"));
-    assert_eq!(derived(&coded), Some(false));
-    let aliased = row_with(
-        &mut tx,
-        &f,
-        "LDL casa",
-        "97",
-        Some("mg/dL"),
-        Some("< 130"),
-        Opt::default(),
-    )
-    .await?;
-    assert_eq!(aliased.observation.method.as_deref(), Some("direct"));
-    assert_eq!(derived(&aliased), Some(true));
-    // a row stored with the origin read the old way is rewritten for its origin alone: nothing
-    // else about it changes, and a later alias change must not find its method pinned wrong.
-    // It is stored as the import it is: its code is the source's (`received`), which is what
-    // tells it apart from the same code an alias gave.
-    let mut stale = coded.clone();
-    if let Some(b) = stale.observation.ref_basis.as_mut() {
-        b.method_derived = true;
-    }
-    let stored = commit_observation(
-        &mut tx,
-        &stale.observation,
-        &SrcRef::New(SrcIn::manual(None)),
-        CommitOptions::new("import"),
-    )
-    .await?;
-    assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 1);
-    let now: Option<bool> = sqlx::query_scalar(
-        "select (ref_basis->>'method_derived')::boolean from observation where supersedes = $1 and status = 'current'",
-    )
-    .bind(stored.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    assert_ne!(now, Some(true), "the explicit code's method is not alias-derived");
-    Ok(())
-}
-
-/// Issue 391: a start after an upgrade queues one re-derivation per profile whose rows an earlier
-/// version derived, and only once per version: a row the job leaves unchanged keeps its old
-/// version, and its job keeps later starts from queueing the profile again.
-#[tokio::test]
-async fn test_rows_an_earlier_version_derived_are_queued_once_for_rederivation() -> R {
-    let db = TestDb::new().await?;
-    let mut tx = db.pool.begin().await?;
-    let f = family(&mut tx).await?;
-    let alex = f.profile("alex");
-    // a current row: nothing to do
-    commit_row(&mut tx, &f, "Ferritina", "120", "ng/mL", "30 - 400").await?;
-    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
-    let o = ObservationIn::from_json(json!({
-        "profile_id": alex,
-        "printed_name": "Colesterol LDL",
-        "printed_value": "3,4",
-        "printed_unit": "mmol/L",
-        "value_num": "3.4",
-        "alias_group": "ldl_c",
-        "derivation_version": "norm-0.0.1+told",
-        "effective_at": "2026-09-14T08:00:00+00:00",
-    }))?;
-    commit_observation(
-        &mut tx,
-        &o,
-        &SrcRef::New(SrcIn::manual(None)),
-        CommitOptions::new("person"),
-    )
-    .await?;
-    assert_eq!(enqueue_outdated(&mut tx).await?, 1);
-    let key = format!("normalize.rederive:{}:{alex}", derivation_version());
-    let payload: Value = sqlx::query_scalar("select payload from job where dedupe_key = $1")
-        .bind(&key)
-        .fetch_one(&mut *tx)
-        .await?;
-    assert_eq!(payload, json!({"profile_id": alex.to_string()}));
-    // queued: a later start queues nothing more for this version
-    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
-    // done by a worker that does not say it applied this version (an older one): queued again
-    sqlx::query("update job set state = 'done', finished_at = now() where dedupe_key = $1")
-        .bind(&key)
-        .execute(&mut *tx)
-        .await?;
-    assert_eq!(enqueue_outdated(&mut tx).await?, 1);
-    // done by a worker of this version: a later start queues nothing more
-    sqlx::query(
-        "update job set state = 'done', finished_at = now(), \
-         result = jsonb_build_object('changed', 0, 'derivation_version', $2::text) where dedupe_key = $1",
-    )
-    .bind(&key)
-    .bind(derivation_version())
-    .execute(&mut *tx)
-    .await?;
-    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
-    // the job the start queued re-derives the row
-    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 1);
-    let left: i64 = sqlx::query_scalar(
-        "select count(*) from observation where profile_id = $1 and status = 'current' \
-         and superseded_at is null and derivation_version <> $2",
-    )
-    .bind(alex)
-    .bind(derivation_version())
-    .fetch_one(&mut *tx)
-    .await?;
-    assert_eq!(left, 0);
-    Ok(())
-}
-
-/// Issue 378: re-derivation never publishes a value the plausibility check fails over the stored
-/// one. A hemoglobin stored as 14 g/dL whose printed unit reads `g/L` would become 1.4 g/dL, below
-/// any living person's; the row keeps its value until a person reviews it.
-#[tokio::test]
-async fn test_rederive_never_publishes_an_implausible_value() -> R {
-    let db = TestDb::new().await?;
-    let mut tx = db.pool.begin().await?;
-    let f = family(&mut tx).await?;
-    let alex = f.profile("alex");
-    let o = ObservationIn::from_json(json!({
-        "profile_id": alex,
-        "printed_name": "Hemoglobina",
-        "printed_value": "14",
-        "printed_unit": "g/L",
-        "value_num": "14",
-        "alias_group": "hemoglobin",
-        "unit_ucum": "g/dL",
-        "value_canonical": "14",
-        "unit_canonical": "g/dL",
-        "derivation_version": "test",
-        "effective_at": "2026-09-14T08:00:00+00:00",
-    }))?;
-    let c = commit_observation(
-        &mut tx,
-        &o,
-        &SrcRef::New(SrcIn::manual(None)),
-        CommitOptions::new("person"),
-    )
-    .await?;
-    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
-    let kept = observation(
-        &mut tx,
-        "select status, value_canonical from observation where id = $1",
-        c.id,
-    )
-    .await?;
-    assert_eq!(kept.try_get::<String, _>("status")?, "current");
-    assert_eq!(kept.try_get::<Option<Decimal>, _>("value_canonical")?, Some(d("14")));
-    // the refusal waits for a person: the profile's re-derivation item lists the kept row
-    let held: Value =
-        sqlx::query_scalar("select payload->'held' from review_item where kind = 'rederive_diff' and profile_id = $1")
-            .bind(alex)
-            .fetch_one(&mut *tx)
-            .await?;
-    assert_eq!(held[0]["old"], json!(c.id.to_string()), "{held}");
-    assert_eq!(held[0]["reason"], "implausible", "{held}");
-    assert_eq!(held[0]["changed"]["value_canonical"], json!(["14", "1.4"]), "{held}");
-
-    // a row whose analyte a reviewer pinned keeps its identity, never an unchecked value
-    let mut pinned = o.clone();
-    pinned.printed_name = "Hb pinned".into();
-    pinned.ref_basis = Some(serde_json::from_value(
-        json!({"source": "printed", "lang": "es", "keep_identity": true}),
-    )?);
-    let p = commit_observation(
-        &mut tx,
-        &pinned,
-        &SrcRef::New(SrcIn::manual(None)),
-        CommitOptions::new("person"),
-    )
-    .await?;
-    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
-    let kept = observation(
-        &mut tx,
-        "select status, value_canonical from observation where id = $1",
-        p.id,
-    )
-    .await?;
-    assert_eq!(kept.try_get::<String, _>("status")?, "current");
-    assert_eq!(kept.try_get::<Option<Decimal>, _>("value_canonical")?, Some(d("14")));
     Ok(())
 }

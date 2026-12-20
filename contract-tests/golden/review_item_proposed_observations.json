@@ -120,12 +120,6 @@
           "ref_applies": "null",
           "ref_basis": {
             "lang": "=es",
-            "method_derived": {
-              "|": [
-                "absent",
-                "bool"
-              ]
-            },
             "source": "string",
             "unit": "string"
           },

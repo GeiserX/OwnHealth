@@ -23,8 +23,7 @@ async fn error_bodies_of_the_reads() -> anyhow::Result<()> {
             "/api/profiles/alex/drug-check?drug=notadrug",
             404,
             json!({"detail": {"code": "drug_unknown", "message": "This drug name is not in the drug table.",
-                              "drug_count": 80, "suggestions": [],
-                              "db_versions": {"cpic": "2026-11-07"}}}),
+                              "drug_count": 80, "suggestions": []}}),
         ),
         (
             "/api/profiles/alex/genome/variant",

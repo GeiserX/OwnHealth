@@ -54,29 +54,6 @@ async fn profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<ProfileFac
     )
 }
 
-/// True when a current pregnancy episode of the profile covers `date`: from its start (or 280 days
-/// before its due date) to its end (or 42 days after its due date, or 300 days after its start when
-/// it states neither).
-/// A database not yet migrated to the pregnancy table (a demo seeded before an upgrade) records none.
-pub async fn pregnant_on(conn: &mut PgConnection, profile_id: Uuid, date: NaiveDate) -> Result<bool> {
-    let recorded: bool = sqlx::query_scalar("select to_regclass('pregnancy_episode') is not null")
-        .fetch_one(&mut *conn)
-        .await?;
-    if !recorded {
-        return Ok(false);
-    }
-    Ok(sqlx::query_scalar(
-        "select exists (select 1 from pregnancy_episode where profile_id = $1 and status = 'current' \
-         and superseded_at is null \
-         and coalesce(start_on, estimated_due_on - 280) <= $2 \
-         and $2 <= coalesce(ended_on, estimated_due_on + 42, start_on + 300))",
-    )
-    .bind(profile_id)
-    .bind(date)
-    .fetch_one(conn)
-    .await?)
-}
-
 /// Age in completed calendar years on the observation date.
 pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
     let b = birth?;
@@ -93,33 +70,6 @@ pub fn known_sex(sex_at_birth: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// The passing range check of a result judged on the general band while its report also gives a
-/// range for pregnancy and nothing records whether she is pregnant (issue 432): the assumption is
-/// said, never silent. The printed and the received range paths both carry it.
-pub fn assumed_not_pregnant_check() -> Check {
-    Check {
-        name: "range".into(),
-        ok: true,
-        reason: Some("assumed_not_pregnant".into()),
-        detail: Some(
-            "assessed as not pregnant: the report gives a range for pregnancy and no pregnancy is \
-             recorded; record a pregnancy to change this"
-                .into(),
-        ),
-    }
-}
-
-/// What is known about a pregnancy on the stored date.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pregnancy {
-    /// A pregnancy the person recorded covers the date ([`pregnant_on`]). Its trimester is not known.
-    Recorded,
-    /// Known not pregnant: the profile's sex at birth is male.
-    No,
-    /// Nothing recorded either way.
-    Unknown,
-}
-
 /// Everything a reference band is picked by, derived once from the timing the row will be stored
 /// with: the calendar date readers will see, the known sex, and the age on that date. Fields are
 /// private and the only constructor takes the stored timing, so no writer can judge a result on
@@ -129,7 +79,6 @@ pub struct JudgingContext {
     timing: EffectiveTiming,
     sex: Option<&'static str>,
     age: Option<Age>,
-    pregnancy: Pregnancy,
 }
 
 impl JudgingContext {
@@ -148,89 +97,18 @@ impl JudgingContext {
     }
 
     pub fn new(timing: EffectiveTiming, sex_at_birth: Option<&str>, birth_date: Option<NaiveDate>) -> Self {
-        let sex = known_sex(sex_at_birth);
         JudgingContext {
             timing,
-            sex,
+            sex: known_sex(sex_at_birth),
             // a birth date after the stored date is an unknown age, as a missing one is
             age: birth_date.and_then(|b| Age::on(b, timing.calendar_date())),
-            pregnancy: if sex == Some("male") {
-                Pregnancy::No
-            } else {
-                Pregnancy::Unknown
-            },
         }
-    }
-
-    /// This context for a person whose recorded pregnancy covers the stored date, or not.
-    #[must_use]
-    pub fn with_pregnancy(mut self, pregnant: bool) -> Self {
-        if pregnant {
-            self.pregnancy = Pregnancy::Recorded;
-        } else if self.pregnancy == Pregnancy::Recorded {
-            self.pregnancy = Pregnancy::Unknown;
-        }
-        self
-    }
-
-    /// The context for `timing` with the profile's facts, its recorded pregnancies included.
-    pub async fn of_profile(
-        conn: &mut PgConnection,
-        profile_id: Uuid,
-        timing: EffectiveTiming,
-        sex_at_birth: Option<&str>,
-        birth_date: Option<NaiveDate>,
-    ) -> Result<Self> {
-        let pregnant = pregnant_on(conn, profile_id, timing.calendar_date()).await?;
-        Ok(Self::new(timing, sex_at_birth, birth_date).with_pregnancy(pregnant))
-    }
-
-    /// The context a normalization judges with: the profile's facts, a recorded pregnancy included,
-    /// unless a delegated reviewer normalizes the row, who learns none of them through the range
-    /// picked ([`Self::for_normalization`]). Such a row says it assumed no pregnancy, and migration
-    /// 1880 re-derives it with the profile's facts when a recorded pregnancy covers its date.
-    pub async fn for_review(
-        conn: &mut PgConnection,
-        profile_id: Uuid,
-        timing: EffectiveTiming,
-        sex_at_birth: Option<&str>,
-        birth_date: Option<NaiveDate>,
-        reviewer: Option<&Permission>,
-    ) -> Result<Self> {
-        if reviewer.is_some_and(|permission| !permission.can_manage()) {
-            return Ok(Self::for_normalization(timing, sex_at_birth, birth_date, reviewer));
-        }
-        Self::of_profile(conn, profile_id, timing, sex_at_birth, birth_date).await
-    }
-
-    /// True when a pregnancy the person recorded covers the stored date.
-    pub fn pregnant(&self) -> bool {
-        self.pregnancy == Pregnancy::Recorded
-    }
-
-    /// What is known about a pregnancy on the stored date.
-    pub fn pregnancy(&self) -> Pregnancy {
-        self.pregnancy
-    }
-
-    /// Whether `bands` cannot be judged for this person: the report prints a range for pregnancy and
-    /// a recorded pregnancy covers the date, but no trimester is known here, so neither a pregnancy
-    /// band nor the general band is valid evidence (issue 432). The result stays unassessed.
-    pub fn pregnancy_bands_unjudged(&self, bands: &[RefRange]) -> bool {
-        self.pregnant() && bands.iter().any(crate::text::is_pregnancy_band)
-    }
-
-    /// Whether picking from `bands` assumes this person is not pregnant: the report prints a range
-    /// for pregnancy and nothing records whether she is. The general band is picked, and the check
-    /// says so, so the reader can record a pregnancy to change it.
-    pub fn assumes_not_pregnant(&self, bands: &[RefRange]) -> bool {
-        self.pregnancy == Pregnancy::Unknown && bands.iter().any(crate::text::is_pregnancy_band)
     }
 
     /// The context for `timing` with the profile's facts read from the database.
     pub async fn load(conn: &mut PgConnection, profile_id: Uuid, timing: EffectiveTiming) -> Result<Self> {
         let prof = profile(conn, profile_id).await?;
-        Self::of_profile(conn, profile_id, timing, prof.sex_at_birth.as_deref(), prof.birth_date).await
+        Ok(Self::new(timing, prof.sex_at_birth.as_deref(), prof.birth_date))
     }
 
     /// The timing this context was derived from: commit with exactly this.
@@ -497,15 +375,7 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    let ctx = JudgingContext::for_review(
-        &mut *conn,
-        row.profile_id,
-        row.timing,
-        prof.sex_at_birth.as_deref(),
-        prof.birth_date,
-        reviewer,
-    )
-    .await?;
+    let ctx = JudgingContext::for_normalization(row.timing, prof.sex_at_birth.as_deref(), prof.birth_date, reviewer);
     let literal_result = pdf && is_literal_result(row.printed_value);
     // Even a replacement range is copied from the report. Only an unchanged range reuses
     // stored bounds and basis. Without a report, use the entry language.
@@ -524,17 +394,6 @@ async fn normalize_with_previous(
             || row.loinc.is_some_and(|l| old.loinc.as_deref() != Some(l))
     });
     let keep_prev_identity = prev_basis.as_ref().is_some_and(|b| b.keep_identity) && !identity_changed;
-    // a correction passes the stored method back: one an alias, a name word or a unit note gave is
-    // derived again from the corrected inputs, never taken as the source's (issue 397)
-    let inherited_derived = prev_basis.as_ref().is_some_and(|b| b.method_derived)
-        && previous.is_some_and(|old| old.method.as_deref() == row.method);
-    let source_method = if inherited_derived { None } else { row.method };
-    // the code passed back with an inherited method is the stored one, not a code someone gave now
-    let given_code = if inherited_derived && !loinc_edited {
-        None
-    } else {
-        row.loinc
-    };
     let prev_reexpressed = prev_basis.as_ref().is_some_and(|b| b.reexpressed);
     let prev_unit_cleared = prev_basis.as_ref().is_some_and(|b| b.unit_cleared);
     let kept_with_basis = match (kept_range, prev_basis) {
@@ -649,10 +508,9 @@ async fn normalize_with_previous(
             printed_flag: row.printed_flag,
             lang: row.lang,
             specimen: row.specimen,
-            method: source_method,
+            method: row.method,
             provider: row.provider,
-            // an inherited code an alias gave is derived again, as its method is (issue 397)
-            loinc: given_code,
+            loinc: row.loinc,
             household_id: prof.household_id,
             profile_id: Some(row.profile_id),
         },
@@ -707,9 +565,6 @@ async fn normalize_with_previous(
     if keep_prev_identity {
         basis.keep_identity = true;
     }
-    // the method's origin: the source's, or one an alias, a name word or a unit note gave (issue 397)
-    basis.method_derived =
-        !basis.keep_method && method_was_derived(derived.method.as_deref(), source_method, given_code);
     let interpretation = stored_flag(derived.interpretation, &basis, row.printed_flag);
     let mut observation = ObservationIn {
         profile_id: row.profile_id,
@@ -745,7 +600,6 @@ async fn normalize_with_previous(
         sensitivity: Vec::new(),
         fhir: None,
     };
-    resolved.label_sensitivity(&mut observation.sensitivity);
     if keep_prev_identity {
         let value_unit = crate::units::unit_of(prev_source_ucum.as_deref(), row.printed_unit);
         derive_canonical_fields(&mut observation, value_unit)?;
@@ -1000,7 +854,7 @@ fn json_of_str(v: &Option<String>) -> Value {
 }
 
 /// The derived columns (and any re-picked reference band columns) that changed, as `[old, new]` pairs.
-fn diff(o: &Observation, d: &Derived, r: &ResolvedRange, basis: &RefBasis) -> Map<String, Value> {
+fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
     let mut out = Map::new();
     let mut text = |k: &str, a: &Option<String>, b: &Option<String>| {
         if a != b {
@@ -1039,12 +893,11 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange, basis: &RefBasis) -> Ma
             json!([json_of_decimal(o.ref_high), json_of_decimal(r.ref_high())]),
         );
     }
-    // a stored basis rederive reads another way, its method's origin included (a legacy row has
-    // none to compare)
+    // a stored basis rederive reads another way (a legacy row has none to compare)
     if let Some(stored) = o.basis()
-        && stored != basis
+        && stored != r.basis()
     {
-        out.insert("ref_basis".into(), json!([stored, basis]));
+        out.insert("ref_basis".into(), json!([stored, r.basis()]));
     }
     let old_applies = o.ref_applies.as_ref().and_then(non_empty_applies);
     if old_applies != r.ref_applies() {
@@ -1070,21 +923,6 @@ pub struct ResolvedRange {
     outcome: RangeOutcome,
     check: Option<Check>,
     basis: RefBasis,
-    pregnancy: PregnancyEffect,
-}
-
-/// What a recorded or unknown pregnancy did to a row's range (issue 432).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PregnancyEffect {
-    /// The range would be picked the same whatever the pregnancy.
-    #[default]
-    None,
-    /// Judged on the general band beside a band for pregnancy, with no pregnancy recorded.
-    Assumed,
-    /// A recorded pregnancy covers the date and the range has a band for pregnancy: nothing judges
-    /// the value. The row then carries the pregnancy record's `reproductive` label, so a reader
-    /// without reproductive access cannot tell it from a row a pregnancy did not touch.
-    Unjudged,
 }
 
 /// What the resolver decided for a stored row. Each variant fixes both the range that judges the
@@ -1172,47 +1010,10 @@ impl ResolvedRange {
         &self.basis
     }
 
-    /// Failed checks only: the non-blocking warnings a correction shows, and the passing note of a
-    /// judgment that assumed the person is not pregnant (informational, never blocking).
+    /// Failed checks only: the non-blocking warnings a correction shows.
     pub fn warnings(&self) -> Vec<Check> {
-        self.check
-            .iter()
-            .filter(|c| !c.ok || c.reason.as_deref() == Some("assumed_not_pregnant"))
-            .cloned()
-            .collect()
+        self.check.iter().filter(|c| !c.ok).cloned().collect()
     }
-
-    /// What a recorded or unknown pregnancy did to this range.
-    pub fn pregnancy(&self) -> PregnancyEffect {
-        self.pregnancy
-    }
-
-    /// Add the `reproductive` label to `sensitivity` when a recorded pregnancy left the row
-    /// unjudged (issue 432): its interpretation then depends on the pregnancy record, which always
-    /// carries that label. Returns true when the label was added. A label is never removed here.
-    pub fn label_sensitivity(&self, sensitivity: &mut Vec<String>) -> bool {
-        label_pregnancy(self.pregnancy, sensitivity)
-    }
-
-    fn finish(outcome: RangeOutcome, check: Option<Check>, mut basis: RefBasis, pregnancy: PregnancyEffect) -> Self {
-        basis.assumed_not_pregnant = pregnancy == PregnancyEffect::Assumed;
-        ResolvedRange {
-            outcome,
-            check,
-            basis,
-            pregnancy,
-        }
-    }
-}
-
-/// See [`ResolvedRange::label_sensitivity`].
-pub fn label_pregnancy(effect: PregnancyEffect, sensitivity: &mut Vec<String>) -> bool {
-    if effect != PregnancyEffect::Unjudged || sensitivity.iter().any(|s| s == "reproductive") {
-        return false;
-    }
-    sensitivity.push("reproductive".into());
-    sensitivity.sort();
-    true
 }
 
 /// True when the row's printed range originated from a hand-entry / agent form rather than a
@@ -1309,15 +1110,12 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         unit: canonical,
         lang: known_lang(Some(lang)).into(),
         inactive: false,
-        assumed_not_pregnant: false,
-        pregnancy_range_sent: false,
         keep_identity: false,
         carried_ucum: None,
         reexpressed: false,
         unit_cleared: false,
         unit_display_only,
         keep_method: false,
-        method_derived: false,
     }
 }
 
@@ -1662,12 +1460,11 @@ pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Resul
         } else {
             RangeOutcome::None
         };
-        return Ok(ResolvedRange::finish(
+        return Ok(ResolvedRange {
             outcome,
-            None,
-            basis.clone(),
-            PregnancyEffect::None,
-        ));
+            check: None,
+            basis: basis.clone(),
+        });
     }
     let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
     if row.numeric_value
@@ -1692,11 +1489,19 @@ pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Resul
             fresh: replace,
             ..row.clone()
         };
-        let (outcome, check, pregnancy) = decide_with(&again, ctx)?;
-        return Ok(ResolvedRange::finish(outcome, check, moved, pregnancy));
+        let (outcome, check) = decide(&again, ctx)?;
+        return Ok(ResolvedRange {
+            outcome,
+            check,
+            basis: moved,
+        });
     }
-    let (outcome, check, pregnancy) = decide_with(row, ctx)?;
-    Ok(ResolvedRange::finish(outcome, check, basis.clone(), pregnancy))
+    let (outcome, check) = decide(row, ctx)?;
+    Ok(ResolvedRange {
+        outcome,
+        check,
+        basis: basis.clone(),
+    })
 }
 
 /// The basis to read `row`'s printed range in the unit of the value it stores, with the band that
@@ -1734,51 +1539,13 @@ fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(Re
     let mut moved = read_basis(row.basis.source, UnitInput::from_stored(row.unit.as_deref()), lang);
     moved.keep_identity = row.basis.keep_identity;
     moved.keep_method = row.basis.keep_method;
-    moved.method_derived = row.basis.method_derived;
     moved.carried_ucum.clone_from(&row.basis.carried_ucum);
     moved.reexpressed = row.basis.reexpressed;
     moved.unit_cleared = row.basis.unit_cleared;
-    moved.pregnancy_range_sent = row.basis.pregnancy_range_sent;
     Ok(Some((moved, again_pick.cloned())))
 }
 
-#[cfg(test)]
 fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>)> {
-    decide_with(row, ctx).map(|(outcome, check, _)| (outcome, check))
-}
-
-/// The failed range check of a result left unjudged by a recorded pregnancy (issue 432).
-pub fn pregnancy_unjudged_check() -> Check {
-    fail(
-        "range",
-        "range_parse",
-        "the report prints a range for pregnancy and a recorded pregnancy covers this date, but its \
-         trimester is not known: no range is picked"
-            .into(),
-    )
-}
-
-fn decide_with(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>, PregnancyEffect)> {
-    let (outcome, check, unjudged) = decide_outcome(row, ctx)?;
-    let pregnancy = if unjudged {
-        PregnancyEffect::Unjudged
-    } else if check
-        .as_ref()
-        .is_some_and(|c| c.reason.as_deref() == Some("assumed_not_pregnant"))
-        || (row.basis.pregnancy_range_sent_beside()
-            && row.basis.source == BoundsSource::Received
-            && ctx.pregnancy() == Pregnancy::Unknown
-            && !matches!(outcome, RangeOutcome::None))
-    {
-        // a printed range read again, or a received range the source sent beside one for pregnancy
-        PregnancyEffect::Assumed
-    } else {
-        PregnancyEffect::None
-    };
-    Ok((outcome, check, pregnancy))
-}
-
-fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>, bool)> {
     let basis = row.basis;
     let lang = basis.lang.as_str();
     let range_unit = basis.unit.as_deref();
@@ -1787,7 +1554,6 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
     let mut picked: Option<RefRange> = None;
     let mut operator_hint: Option<RefRange> = None;
     let mut bands: Vec<RefRange> = Vec::new();
-    let mut unjudged = false;
 
     if let Some(pr) = printed {
         if basis.source == BoundsSource::Typed {
@@ -1830,17 +1596,8 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
                     "range_parse",
                     format!("cannot read the range {}", py_repr(pr)),
                 ));
-            } else if ctx.pregnancy_bands_unjudged(&bands) {
-                unjudged = true;
-                check = Some(pregnancy_unjudged_check());
             } else if let Some(r) = pick_range_at(&bands, ctx.sex(), ctx.age_at_precision()).cloned() {
-                check = Some(inverted(&r).unwrap_or_else(|| {
-                    if ctx.assumes_not_pregnant(&bands) {
-                        assumed_not_pregnant_check()
-                    } else {
-                        Check::pass("range")
-                    }
-                }));
+                check = Some(inverted(&r).unwrap_or_else(|| Check::pass("range")));
                 picked = inverted(&r).is_none().then_some(r);
             } else {
                 check = Some(fail(
@@ -1857,29 +1614,6 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
     let received = basis.source == BoundsSource::Received;
     let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
 
-    // received bounds the source sent beside a range for pregnancy: a pregnancy recorded on the
-    // row's date leaves them unjudged, on every re-derivation (the bit is the resource's, never the
-    // last judgement's)
-    if received && basis.pregnancy_range_sent_beside() && ctx.pregnant() && !unjudged {
-        unjudged = true;
-        check = Some(pregnancy_unjudged_check());
-    }
-    if unjudged {
-        // no stored, received or historical range may judge it (a fresh import of the same result
-        // stays unassessed); received bounds stay as evidence
-        let outcome = if received && stored_bounds {
-            RangeOutcome::Received {
-                low: row.ref_low,
-                high: row.ref_high,
-                applies: row_applies,
-                band: None,
-            }
-        } else {
-            RangeOutcome::None
-        };
-        return Ok((outcome, check, true));
-    }
-
     if numeric_value && !crate::units::same_scale(range_unit, row.unit.as_deref()) {
         // a number on another scale, and the range text reads the same in its unit: no cutoff of
         // this range judges it
@@ -1893,7 +1627,7 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
         } else {
             RangeOutcome::None
         };
-        return Ok((outcome, check, false));
+        return Ok((outcome, check));
     }
 
     if row.fresh {
@@ -1903,13 +1637,13 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
             Some(band) => RangeOutcome::PrintedBand(band),
             None => RangeOutcome::None,
         };
-        return Ok((outcome, check, false));
+        return Ok((outcome, check));
     }
 
     if stored_bounds && received {
         let kept = received_range(row);
         if numeric_value && inverted(&kept).is_none() {
-            return Ok((RangeOutcome::KeptStored(kept), check, false));
+            return Ok((RangeOutcome::KeptStored(kept), check));
         }
         // stored as received; the printed band judges a number, only a text band a text value
         let band = picked.filter(|b| numeric_value || (b.low.is_none() && b.high.is_none()));
@@ -1926,7 +1660,6 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
                 band,
             },
             check,
-            false,
         ));
     }
 
@@ -1951,11 +1684,11 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
                 }
             };
             if band_derived && (new_band.low.is_some() || new_band.high.is_some()) {
-                return Ok((RangeOutcome::Band(new_band.clone()), check, false));
+                return Ok((RangeOutcome::Band(new_band.clone()), check));
             }
         }
         let r = stored_numeric_range(row, picked.or(operator_hint))?;
-        return Ok((RangeOutcome::KeptStored(r), check, false));
+        return Ok((RangeOutcome::KeptStored(r), check));
     }
 
     // no numeric bounds to keep: none stored, or printed or typed bounds of a text value
@@ -1981,13 +1714,12 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
                 band,
             },
             check,
-            false,
         ));
     }
 
     // a row that stores no numeric bounds never gains them: the band judges it
     let outcome = picked.map_or(RangeOutcome::None, RangeOutcome::PrintedBand);
-    Ok((outcome, check, false))
+    Ok((outcome, check))
 }
 
 /// Received bounds as they judge: both endpoints inclusive, as FHIR defines them (a synthesized
@@ -2069,8 +1801,6 @@ struct LayerIn<'a> {
     /// True when the reviewer explicitly supplied `method` in `ObservationEdit`, so `derived_layer`
     /// keeps it rather than stripping it via `source_method` when it matches a unit note.
     method_edited: bool,
-    /// The stored method was not the source's (`RefBasis::method_derived`): derive it again.
-    method_derived: bool,
     loinc: Option<&'a str>,
     /// the row's LOINC is received truth: committed by an import, or sent by a FHIR source
     received: bool,
@@ -2086,14 +1816,7 @@ struct LayerIn<'a> {
 /// that `rederive` stores for a row judged by `resolved`. The review-queue judge stores it too, so
 /// an accepted edit of the value, unit or name stores what rederive would. None when the row would
 /// lose the LOINC it has: rederive then leaves the row alone.
-/// The derived layer of a stored row, whether its value fails the plausibility check, and whether
-/// its method came from an alias, a name word or a unit note rather than the source; None
-/// when the row keeps a code the derivation would lose.
-async fn derived_layer(
-    conn: &mut PgConnection,
-    x: &LayerIn<'_>,
-    resolved: &ResolvedRange,
-) -> Result<Option<(Derived, bool, bool)>> {
+async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &ResolvedRange) -> Result<Option<Derived>> {
     // A supplied code outside the cut is still evidence. Never replace it by guessing from the name
     // when an unrelated alias triggers re-derivation.
     let keep_code = x
@@ -2109,9 +1832,6 @@ async fn derived_layer(
     // reviewer explicitly edited `method`.
     let method = if x.method_edited {
         x.method.filter(|m| matches!(*m, "direct" | "calculated"))
-    } else if x.method_derived {
-        // an alias, a name word or a unit note gave it: those decide again, as on a fresh import
-        None
     } else {
         crate::units::source_method(
             x.method.filter(|m| matches!(*m, "direct" | "calculated")),
@@ -2119,7 +1839,7 @@ async fn derived_layer(
             x.received,
         )
     };
-    let (mut derived, _res, checks) = derive(
+    let (mut derived, _res, _) = derive(
         Some(&mut *conn),
         &DeriveIn {
             printed_name: x.printed_name,
@@ -2151,24 +1871,7 @@ async fn derived_layer(
         derived.unit_ucum = Some(code.to_string());
     }
     derived.interpretation = stored_flag(derived.interpretation.take(), resolved.basis(), x.printed_flag);
-    let implausible = checks.iter().any(|c| c.name == "plausibility" && !c.ok);
-    let method_derived = method_was_derived(derived.method.as_deref(), method, keep_code);
-    Ok(Some((derived, implausible, method_derived)))
-}
-
-/// Whether `method`, the method a derivation stored, came from an alias, a method word in the name
-/// or a note in the unit (issue 397): not the source's (`source`), and not the method of the LOINC
-/// the source or a person gave (`loinc`), which is as explicit as a printed method.
-fn method_was_derived(method: Option<&str>, source: Option<&str>, loinc: Option<&str>) -> bool {
-    let Some(m) = method else {
-        return false;
-    };
-    let code_method = loinc
-        .filter(|l| !l.is_empty())
-        .and_then(|l| tables::loinc_codes().get(l))
-        .map(|c| c.method.as_str())
-        .filter(|cm| !cm.is_empty());
-    source != Some(m) && code_method != Some(m)
+    Ok(Some(derived))
 }
 
 /// The reader of the `referenceRange`s of an Observation or one of its components, as the FHIR
@@ -2510,7 +2213,6 @@ fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edite
             if let Some(prev) = obs.ref_basis.as_ref() {
                 b.keep_identity = prev.keep_identity;
                 b.keep_method = prev.keep_method;
-                b.method_derived = prev.method_derived;
                 b.carried_ucum.clone_from(&prev.carried_ucum);
                 b.reexpressed = prev.reexpressed;
                 b.unit_cleared = prev.unit_cleared;
@@ -2694,8 +2396,12 @@ pub fn judge<'c>(
                 .as_ref()
                 .is_none_or(|b| b.source == BoundsSource::Received)
         {
-            let ranges = sent_ranges(resource, part, obs.loinc.as_deref())?;
-            let picked = crate::pick_sent_range_in(&ranges, &ctx, orig_fhir_unit.as_deref(), lang);
+            let picked = crate::pick_sent_range_in(
+                &sent_ranges(resource, part, obs.loinc.as_deref())?,
+                &ctx,
+                orig_fhir_unit.as_deref(),
+                lang,
+            );
             let bounds = picked.low.is_some() || picked.high.is_some();
             // received bounds are on the scale of the unit sent with them, else on the original
             // FHIR value's unit (never the reviewer's edited unit, and None if marked unitless);
@@ -2725,13 +2431,9 @@ pub fn judge<'c>(
             if let Some(prev) = obs.ref_basis.as_ref() {
                 basis.keep_identity = prev.keep_identity;
                 basis.keep_method = prev.keep_method;
-                basis.method_derived = prev.method_derived;
                 basis.carried_ucum.clone_from(&prev.carried_ucum);
                 basis.reexpressed = prev.reexpressed;
             }
-            // the resource sent a range for pregnancy: the judge decides on the new date whether
-            // it is assumed away or leaves the row unjudged (issue 432)
-            basis.pregnancy_range_sent = crate::sent_pregnancy_range(&ranges);
             obs.ref_low = picked.low;
             obs.ref_high = picked.high;
             obs.printed_ref_range = picked.text;
@@ -2817,10 +2519,6 @@ pub fn judge<'c>(
                     b.inactive = basis.inactive;
                     b.keep_identity = basis.keep_identity;
                     b.keep_method = basis.keep_method;
-                    b.method_derived = basis.method_derived;
-                    // the resource's fact, never the last judgement's (issue 432): the judge decides
-                    // again on this edit whether it is assumed away or leaves the row unjudged
-                    b.pregnancy_range_sent = basis.pregnancy_range_sent_beside();
                     b.carried_ucum = basis.carried_ucum;
                     b.reexpressed = basis.reexpressed;
                     b.unit_cleared = basis.unit_cleared;
@@ -2935,7 +2633,6 @@ pub fn judge<'c>(
             obs.ref_high = resolved.ref_high();
             obs.ref_applies = resolved.ref_applies();
             obs.ref_basis = Some(resolved.basis().clone());
-            resolved.label_sensitivity(&mut obs.sensitivity);
             Some(resolved)
         };
         if let Some(b) = obs.ref_basis.as_mut() {
@@ -2991,10 +2688,6 @@ pub fn judge<'c>(
                 specimen: obs.specimen.as_deref(),
                 method: obs.method.as_deref(),
                 method_edited: keep_method,
-                // an edit of the range, bounds or unit may have cleared the basis: its origin
-                // before the edit still holds
-                method_derived: edited.previous_method_derived
-                    || obs.ref_basis.as_ref().is_some_and(|b| b.method_derived),
                 loinc: obs.loinc.as_deref(),
                 received,
                 lang: doc_lang,
@@ -3005,11 +2698,8 @@ pub fn judge<'c>(
             &resolved,
         )
         .await?;
-        match derived.map(|(d, _, method_derived)| (d, method_derived)) {
-            Some((d, method_derived)) => {
-                if let Some(b) = obs.ref_basis.as_mut() {
-                    b.method_derived = !keep_method && method_derived;
-                }
+        match derived {
+            Some(d) => {
                 if !edited.archive_reexpression {
                     let loinc_overridden = edited.loinc && d.loinc != obs.loinc;
                     let group_overridden = edited.alias_group && d.alias_group != obs.alias_group;
@@ -3059,17 +2749,6 @@ pub fn judge<'c>(
                     obs.value_canonical = d.value_canonical;
                     obs.unit_canonical = d.unit_canonical;
                     obs.interpretation = d.interpretation;
-                }
-                // a code the reviewer chose is the row's own: pinned, a later edit of the unit keeps
-                // it and the method it names instead of reading the note again (issue 397). A row whose
-                // unit the reviewer cleared stays unpinned: the pinned rederive path would judge it on
-                // bounds in a unit the row no longer has.
-                if edited.loinc
-                    && obs.loinc.is_some()
-                    && let Some(b) = obs.ref_basis.as_mut()
-                    && !b.unit_cleared
-                {
-                    b.keep_identity = true;
                 }
             }
             None => {
@@ -3122,25 +2801,6 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         .fetch_all(&mut *conn)
         .await?;
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
-    // rows whose re-derived value the plausibility check refused: kept, and left for a person
-    let mut held: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
-    let hold = |held: &mut indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)>,
-                r: &Observation,
-                household_id: Uuid,
-                value: Option<Decimal>| {
-        held.entry(r.profile_id)
-            .or_insert_with(|| (household_id, Vec::new()))
-            .1
-            .push(json!({
-                "old": r.id.to_string(),
-                "src": r.src_id,
-                "reason": "implausible",
-                "changed": {"value_canonical": [
-                    r.value_canonical.map(|v| v.to_string()),
-                    value.map(|v| v.to_string()),
-                ]},
-            }));
-    };
     for row in rows {
         let r = &row.o;
         let lang = known_lang(row.doc_lang.as_deref());
@@ -3162,17 +2822,10 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             }
         };
         // rederive stores the row's own timing again, so it judges on that timing's date
-        let ctx = JudgingContext::of_profile(
-            &mut *conn,
-            r.profile_id,
-            r.timing(),
-            row.sex_at_birth.as_deref(),
-            row.birth_date,
-        )
-        .await?;
+        let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
         let resolved = resolve_stored_range(&RangeInput::stored(r, &basis, source.as_deref()), &ctx)?;
         let received = received(&r.accepted_by, row.src_kind.as_deref());
-        let (derived, method_derived) = if basis.keep_identity {
+        let derived = if basis.keep_identity {
             // Reviewer-chosen analyte identity (e.g. archive approval or proposal accept): keep
             // `loinc` and `alias_group` intact and recompute canonical value + interpretation.
             let unit_ucum =
@@ -3182,13 +2835,6 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 (Some(value), Some(from), Some(to)) => crate::convert(value, from, to, &r.alias_group)?,
                 _ => None,
             };
-            // a pinned analyte keeps its identity, never an unchecked value (issue 378)
-            if value_canonical != r.value_canonical
-                && value_canonical.is_some_and(|v| crate::implausible_in(&r.alias_group, v))
-            {
-                hold(&mut held, r, row.household_id, value_canonical);
-                continue;
-            }
             let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
                 value: r.value_num,
                 comparator: r.value_cmp.as_deref(),
@@ -3197,7 +2843,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 range: resolved.range(),
                 printed_flag: r.printed_flag.as_deref(),
             });
-            let derived = Derived {
+            Derived {
                 loinc: r.loinc.clone(),
                 alias_group: r.alias_group.clone(),
                 method: r.method.clone(),
@@ -3206,10 +2852,9 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 unit_canonical: canonical,
                 interpretation: stored_flag(interpretation, resolved.basis(), r.printed_flag.as_deref()),
                 specimen: r.specimen.clone(),
-            };
-            (derived, basis.method_derived)
+            }
         } else {
-            let Some((mut derived, implausible, method_derived)) = derived_layer(
+            let Some(mut derived) = derived_layer(
                 &mut *conn,
                 &LayerIn {
                     printed_name: &r.printed_name,
@@ -3222,7 +2867,6 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                     specimen: r.specimen.as_deref(),
                     method: r.method.as_deref(),
                     method_edited: basis.keep_method,
-                    method_derived: basis.method_derived,
                     loinc: r.loinc.as_deref(),
                     received,
                     lang,
@@ -3236,26 +2880,13 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             else {
                 continue; // never lose a code a row already had
             };
-            // A value the tables in force call implausible is never published over the stored one
-            // (issue 378): a unit read on another scale would replace a sound value with one a
-            // thousand times off. The row keeps its stored value until a person reviews it.
-            if implausible && derived.value_canonical != r.value_canonical {
-                hold(&mut held, r, row.household_id, derived.value_canonical);
-                continue;
-            }
             if fhir_import && derived.unit_ucum.is_none() {
                 derived.unit_ucum = source.clone();
             }
-            (derived, method_derived)
+            derived
         };
-        let mut basis_now = resolved.basis().clone();
-        basis_now.method_derived = !basis_now.keep_method && method_derived;
-        let changed = diff(r, &derived, &resolved, &basis_now);
-        // a recorded pregnancy that leaves the row unjudged brings its label (issue 432). The new
-        // label rewrites the row but is never listed as a change: the list would say why
-        let mut sensitivity = r.sensitivity.clone();
-        let relabelled = resolved.label_sensitivity(&mut sensitivity);
-        if changed.is_empty() && !relabelled {
+        let changed = diff(r, &derived, &resolved);
+        if changed.is_empty() {
             continue;
         }
         let new = ObservationIn {
@@ -3275,7 +2906,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             ref_low: resolved.ref_low(),
             ref_high: resolved.ref_high(),
             ref_applies: resolved.ref_applies(),
-            ref_basis: Some(basis_now),
+            ref_basis: Some(resolved.basis().clone()),
             specimen: r.specimen.clone(),
             loinc: derived.loinc,
             alias_group: derived.alias_group,
@@ -3288,7 +2919,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             document_id: r.document_id,
             candidate_row_id: r.candidate_row_id,
             report_key: r.report_key.clone(),
-            sensitivity,
+            sensitivity: r.sensitivity.clone(),
             // the resource its source sent; the stored one is built from it and this row
             fhir: if received {
                 Some(Received::of_row(r, legacy_sent(&mut *conn, r).await?))
@@ -3321,23 +2952,15 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             }));
     }
     let mut total = 0i64;
-    // a profile whose only rows were refused still gets its item: the refusal waits for a person
-    for (pid, (household_id, _)) in &held {
-        changes.entry(*pid).or_insert_with(|| (*household_id, Vec::new()));
-    }
     for (pid, (household_id, items)) in changes {
         total += items.len() as i64;
-        let mut payload = json!({"derivation_version": version, "rows": items});
-        if let Some((_, kept)) = held.shift_remove(&pid) {
-            payload["held"] = Value::Array(kept);
-        }
         create_item(
             &mut *conn,
             &ReviewItemIn {
                 kind: "rederive_diff".into(),
                 household_id: Some(household_id),
                 profile_id: Some(pid),
-                payload,
+                payload: json!({"derivation_version": version, "rows": items}),
                 ..Default::default()
             },
         )
@@ -3399,55 +3022,8 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
         let mut tx = ctx.pool.begin().await?;
         let changed = rederive(&mut tx, profile_id, None).await?;
         tx.commit().await?;
-        // the version these rules applied: a start queues a profile again until a worker of this
-        // version has run it (`enqueue_outdated`)
-        Ok(Some(
-            json!({"changed": changed, "derivation_version": derivation_version()}),
-        ))
+        Ok(Some(json!({"changed": changed})))
     })
-}
-
-/// The `normalize.rederive` jobs that bring stored rows to the tables in force after an upgrade
-/// (issue 391): one per profile that has a current lab row derived under another
-/// `derivation_version`. A profile is queued once per version: a row a re-derivation leaves
-/// unchanged keeps its old version (rows are immutable), and its job, done or still waiting, keeps
-/// the next start from queueing that profile again. Returns how many jobs it queued.
-pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
-    let version = derivation_version();
-    // Two starts at once: the lock holds the check and the inserts in one transaction, so the second
-    // start sees the first one's jobs, whatever state they reached.
-    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query("select pg_advisory_xact_lock(hashtext('normalize.rederive:' || $1))")
-        .bind(&version)
-        .execute(&mut *tx)
-        .await?;
-    // A finished job counts only when a worker of this version ran it and says so: an older worker
-    // that claimed it applied its own rules.
-    let profiles: Vec<Uuid> = sqlx::query_scalar(
-        "select distinct o.profile_id from observation o \
-         where o.status = 'current' and o.superseded_at is null and o.category = 'laboratory' \
-         and o.derivation_version <> $1 \
-         and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
-           and j.dedupe_key = 'normalize.rederive:' || $1 || ':' || o.profile_id::text \
-           and (j.state in ('queued', 'running') \
-             or (j.state = 'done' and j.result->>'derivation_version' = $1)))",
-    )
-    .bind(&version)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut queued = 0;
-    for pid in profiles {
-        let key = format!("normalize.rederive:{version}:{pid}");
-        let payload = json!({"profile_id": pid.to_string()});
-        if jobs::enqueue(&mut tx, "normalize.rederive", &payload, EnqueueOptions::dedupe(&key))
-            .await?
-            .is_some()
-        {
-            queued += 1;
-        }
-    }
-    tx.commit().await?;
-    Ok(queued)
 }
 
 /// Register lane A's job handler (`normalize.rederive`) and the judge core runs a row through before
@@ -3473,15 +3049,12 @@ mod tests {
             unit: None,
             lang: "en".into(),
             inactive: false,
-            assumed_not_pregnant: false,
-            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: Some(c.into()),
             reexpressed: false,
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
-            method_derived: false,
         });
         value_ucum(
             ValueSource::new(true, Some(resource), Some("b/Observation/x"), None).with_carried_ucum(basis.as_ref()),
@@ -3928,15 +3501,12 @@ mod tests {
             unit: Some("mg/dL".into()),
             lang: "en".into(),
             inactive: false,
-            assumed_not_pregnant: false,
-            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
-            method_derived: false,
         };
         let row = RangeInput {
             printed_ref_range: Some("< 100"),

@@ -257,22 +257,9 @@ async fn enrich_rederive_diff(
     profile_id: Uuid,
     payload: &mut Value,
 ) -> R<()> {
-    // the rows rederive rewrote, and the rows it held for review (issue 378): both carry stored
-    // values, shown under the same reader rules
-    for key in ["rows", "held"] {
-        if let Some(rows) = payload.get_mut(key).and_then(Value::as_array_mut) {
-            enrich_rederive_rows(&mut *conn, perms, profile_id, rows).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn enrich_rederive_rows(
-    conn: &mut PgConnection,
-    perms: &[Permission],
-    profile_id: Uuid,
-    rows: &mut [Value],
-) -> R<()> {
+    let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
     // the saved before-and-after pairs are lab values: they show only with the scopes that would show
     // the row itself, while the item and its Dismiss stay for every reviewer
     let Some(perm) = perms.iter().find(|p| p.profile.id == profile_id && p.has("read:labs")) else {
@@ -330,17 +317,10 @@ async fn enrich_rederive_rows(
         if let Some(c) = obj.get_mut("changed").and_then(Value::as_object_mut) {
             mask_group_pair(c.get_mut("alias_group"), &groups_shown);
         }
-        let named: Vec<Uuid> = ["new", "old"]
+        let obs = ["new", "old"]
             .into_iter()
             .filter_map(|k| obj.get(k).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()))
-            .collect();
-        // a pair shows only to a reader of both versions: a version the caller may not read (one a
-        // label made sensitive) must not be read through the other one's change list
-        let obs = if named.iter().all(|id| by_id.contains_key(id)) {
-            named.first().and_then(|id| by_id.get(id))
-        } else {
-            None
-        };
+            .find_map(|id| by_id.get(&id));
         let Some(obs) = obs else {
             obj.shift_remove("changed");
             continue;

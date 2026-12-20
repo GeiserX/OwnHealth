@@ -1481,15 +1481,12 @@ mod tests {
             unit: Some("mg/dL".into()),
             lang: "en".into(),
             inactive: true,
-            assumed_not_pregnant: false,
-            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
-            method_derived: false,
         });
         let rr_inactive = Judged::of_new(&inactive_obs, timing).reference_range();
         assert!(
@@ -1605,15 +1602,12 @@ mod tests {
             unit: Some("mmol/L".into()),
             lang: "en".into(),
             inactive: false,
-            assumed_not_pregnant: false,
-            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: Some("mmol/L".into()),
             reexpressed: true,
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
-            method_derived: false,
         });
         let exported = stored_observation(&obs, "final", timing, ValuePart::Resource);
         assert_eq!(

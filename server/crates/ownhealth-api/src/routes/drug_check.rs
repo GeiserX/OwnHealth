@@ -48,8 +48,7 @@ pub async fn drug_check(rt: &Runtime, principal: &Principal, p: &str, drug: &str
                     "This drug name is not in the drug table.",
                 )
                 .with("drug_count", json!(drug_count))
-                .with("suggestions", json!(suggestions))
-                .with("db_versions", ownhealth_rules::drug_db_versions()?),
+                .with("suggestions", json!(suggestions)),
             ));
         }
         other => other?,

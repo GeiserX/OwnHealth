@@ -728,9 +728,7 @@ async fn observation_input(
         Some(row) => ownhealth_normalize::row_received(&mut *conn, row).await?,
         None => false,
     };
-    // so does a method an alias or a name word gave, with the code that came with it (issue 397)
-    let alias_chose = old.is_some_and(|row| row.basis().is_some_and(|b| b.method_derived && !b.keep_method));
-    let method = old.filter(|_| !alias_chose).and_then(|row| {
+    let method = old.and_then(|row| {
         ownhealth_normalize::units::source_method(row.method.as_deref(), row.printed_unit.as_deref(), received)
     });
     let note_chose_code = old.is_some_and(|row| row.method.is_some()) && method.is_none() && !edited("loinc");
@@ -885,14 +883,6 @@ async fn observation_input(
                 observation.ref_applies = judged.ref_applies;
                 observation.interpretation = judged.interpretation;
                 observation.ref_basis = judged.ref_basis;
-                // a label the judgement added (a recorded pregnancy that leaves the row unjudged,
-                // issue 432) goes with it; labels are only ever added here
-                for label in judged.sensitivity {
-                    if !observation.sensitivity.contains(&label) {
-                        observation.sensitivity.push(label);
-                    }
-                }
-                observation.sensitivity.sort();
             }
             observation
         } else {

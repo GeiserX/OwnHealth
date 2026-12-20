@@ -159,31 +159,10 @@ export function replacedReason(reason: string | null): { action: 'start' | 'stop
 	return { action: null, text: str(reason) };
 }
 
-/**
- * The drug-check answers asked for one profile, keyed by the drug name the check resolves. A null view
- * is a check that failed; a name in `missing` is one the drug table does not know. `cpic` is the date
- * of the CPIC data the answers name, when one did.
- */
+/** The drug-check answers asked for one profile, keyed by the drug name the check resolves. */
 export interface PgxViews<V> {
 	slug: string;
 	views: Record<string, V | null>;
-	missing?: string[];
-	cpic?: string | null;
-}
-
-/**
- * What the gene check says about one current row, so no row is ever left blank: `checked` (an answer
- * came back), `missing` (no CPIC entry: not assessed), `failed` (the check did not run), `supplement`
- * (supplements are not in CPIC: not assessed), or `pending` while the answers load. A check that found
- * nothing is never shown the same as a check that did not run.
- */
-export type GeneCheck = 'checked' | 'missing' | 'failed' | 'supplement' | 'pending';
-export function geneCheck<V>(cache: PgxViews<V> | null, slug: string | undefined, drug: string, kind: unknown): GeneCheck {
-	if (kind === 'supplement') return 'supplement';
-	if (!cache || cache.slug !== slug) return 'pending';
-	if (cache.missing?.includes(drug)) return 'missing';
-	if (!(drug in cache.views)) return 'pending';
-	return cache.views[drug] ? 'checked' : 'failed';
 }
 
 /**

@@ -629,9 +629,6 @@ fn quantity_unit(q: Option<&Value>) -> Option<String> {
     normalize::units::unit_of(code.as_deref(), display.as_deref())
 }
 
-/// SNOMED CT findings for a pregnancy: pregnant, and the first, second and third trimester.
-const PREGNANCY_CODES: [&str; 4] = ["77386006", "255246003", "255247007", "255248004"];
-
 fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
     let mut applies = serde_json::Map::new();
     if let Some(age) = rr.get("age").filter(|a| truthy(Some(a))) {
@@ -650,27 +647,6 @@ fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
             .map(str::to_lowercase)
             .chain(get_truthy(Some(cc), "text").map(|t| text_of(t).to_lowercase()))
             .collect();
-        // a range for pregnancy (SNOMED pregnant or a trimester, or said in its text); one for
-        // people who are not pregnant is the general range (issue 432)
-        let negated = |c: &str| {
-            ["non-pregnan", "non pregnan", "nonpregnan", "not pregnan", "no embaraz"]
-                .iter()
-                .any(|n| c.contains(n))
-        };
-        if codes.iter().any(|c| c == "60001007" || negated(c)) {
-            continue;
-        }
-        if codes.iter().any(|c| {
-            PREGNANCY_CODES.contains(&c.as_str())
-                || ["pregnan", "trimester", "embaraz", "gestaci"]
-                    .iter()
-                    .any(|w| c.contains(w))
-        }) {
-            if applies.insert("pregnancy".into(), serde_json::json!(true)).is_some() {
-                return None;
-            }
-            continue;
-        }
         let sex = if codes.iter().any(|c| c == "248153007" || c == "male") {
             "male"
         } else if codes.iter().any(|c| c == "248152002" || c == "female") {

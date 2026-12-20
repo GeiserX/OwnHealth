@@ -168,16 +168,6 @@ pub struct RefBasis {
     /// analyte change or a FHIR endpoint scale conflict) and never judges the row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inactive: bool,
-    /// When true, the row was judged on the general band of a range that also has a band for
-    /// pregnancy, with no pregnancy recorded: the judgment assumes the person is not pregnant
-    /// (issue 432). A pregnancy recorded later makes `rederive` drop that judgment.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub assumed_not_pregnant: bool,
-    /// When true, the source sent a range for pregnancy beside the received bounds (issue 432). It
-    /// belongs to the resource, so it survives every re-derivation: whatever the pregnancy record
-    /// says on the row's date decides each time whether the bounds judge, assume, or stay unjudged.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pregnancy_range_sent: bool,
     /// When true, the row's `loinc` and `alias_group` were explicitly chosen by a reviewer (e.g.
     /// archive approval identity edit or proposal accept) and are preserved across `rederive`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -207,20 +197,6 @@ pub struct RefBasis {
     /// note such as `(calc)`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_method: bool,
-    /// When true, the row's `method` was not the source's: an alias, a method word in the printed
-    /// name or a note in the printed unit gave it. Replay and corrections then derive it again from
-    /// the alias, name and unit in force instead of passing it back as the source's (issue 397).
-    /// False (omitted) for a method the source sent, a reviewer chose, or a row stored before.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub method_derived: bool,
-}
-
-impl RefBasis {
-    /// Whether the source sent a range for pregnancy beside these received bounds: the resource's
-    /// bit, or a judgement stored before the bit existed that assumed no pregnancy (issue 432).
-    pub fn pregnancy_range_sent_beside(&self) -> bool {
-        self.pregnancy_range_sent || self.assumed_not_pregnant
-    }
 }
 
 fn laboratory() -> String {
@@ -643,9 +619,6 @@ pub struct Edited {
     pub pin_identity: bool,
     /// The reviewer explicitly supplied `method` in the edit.
     pub method: bool,
-    /// The row's method was derived (`RefBasis::method_derived`) before this edit, which may clear
-    /// `ref_basis`: the judge carries the origin through range, bound and unit edits (issue 397).
-    pub previous_method_derived: bool,
     /// Optional language override for analyte/range resolution (e.g. an MCP proposal's language).
     pub lang: Option<String>,
 }
@@ -931,7 +904,6 @@ impl ObservationEdit {
         // Capture the reviewer-pinned analyte flag BEFORE `clear_reference_range()` clears
         // `ref_basis` when `printed_ref_range` is set to null.
         let had_keep_identity = obs.ref_basis.as_ref().is_some_and(|b| b.keep_identity);
-        edited.previous_method_derived = obs.ref_basis.as_ref().is_some_and(|b| b.method_derived);
         let range = changed(&self.printed_ref_range, &obs.printed_ref_range);
         let low = changed(&self.ref_low, &obs.ref_low);
         let high = changed(&self.ref_high, &obs.ref_high);
@@ -1288,14 +1260,7 @@ pub async fn correct_observation(
     replacement.candidate_row_id = previous.candidate_row_id;
     replacement.report_key.clone_from(&previous.report_key);
     replacement.source_kind.clone_from(&previous.source_kind);
-    // the previous labels stay; a label the judgment added (a recorded pregnancy, issue 432) joins them
-    let mut labels = previous.sensitivity.clone();
-    for label in std::mem::take(&mut replacement.sensitivity) {
-        if !labels.contains(&label) {
-            labels.push(label);
-        }
-    }
-    replacement.sensitivity = labels;
+    replacement.sensitivity.clone_from(&previous.sensitivity);
 
     let mut tx = sqlx::Connection::begin(conn).await?;
     let saved = supersede_observation_with_options(
