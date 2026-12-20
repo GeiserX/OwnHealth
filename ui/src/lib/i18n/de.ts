@@ -471,6 +471,7 @@ export const de: Table = {
 	bio_th_change: "Ändern",
 	bio_fix_t: "Den Wert vom {date} korrigieren",
 	bio_fix_d: "Der korrigierte Wert ersetzt ihn im Diagramm. Der frühere bleibt mit deinem Grund im Verlauf.",
+	bio_fix_clear_range: "Dieser Wert hat keinen Referenzbereich: Bereich und die Markierung daraus entfernen",
 	bio_done_retract: "Zurückgezogen. Er erscheint nicht mehr im Diagramm und in der Tabelle.",
 	bio_done_correct: "Korrigiert. Der frühere Wert bleibt im Verlauf.",
 	bio_fix_reason_required: "Zum Korrigieren dieses Werts ist ein Grund nötig.",
