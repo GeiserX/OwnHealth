@@ -104,3 +104,69 @@ async fn a_file_read_before_structural_facts_existed_is_read_again_for_them() ->
     assert_eq!(again.reasons.get("duplicate_facts_file"), Some(&1), "{again:?}");
     Ok(())
 }
+
+/// Before any re-import, a structural finding that an older OwnHealth left unread never reads as "not
+/// detected" on the couple screen, even where the file's coverage says the gene was assessed: that side
+/// is "not assessed" with a hint to import the file again, and the view says so when no row names the
+/// gene. Once the file is imported again, the finding counts.
+#[tokio::test]
+async fn an_unread_structural_finding_is_never_read_as_not_detected() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let cn = "ga4gh:CN.synthetic-smn1-exon7-del";
+    let mut alex_doc = with(synthetic::alex_facts(), smn1_deletion(cn));
+    for row in alex_doc["coverage"].as_array_mut().into_iter().flatten() {
+        if row["id"] == "SMN1" {
+            row["state"] = json!("assessed");
+            if let Some(o) = row.as_object_mut() {
+                o.shift_remove("reason");
+            }
+        }
+    }
+    let fid = alex_doc["structural_facts"][0]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    e.seed(&mut c, "alex", &alex_doc, &[]).await?;
+    sqlx::query("delete from genome_finding where profile_id = $1 and fact_id = $2")
+        .bind(e.profile("alex"))
+        .bind(&fid)
+        .execute(&mut *c)
+        .await?;
+    let open = Gate::new(true, false);
+
+    // Sam has no genome yet: no row names SMN1, and the view still says Alex's file holds unread findings.
+    let alex = load_person(&mut c, e.profile("alex"), "Alex").await?;
+    let sam = load_person(&mut c, e.profile("sam"), "Sam").await?;
+    let couple = join(&alex, &sam, &open, &open, "en")?;
+    assert!(couple.rows.iter().all(|r| r["gene"] != "SMN1"), "{:?}", couple.rows);
+
+    // Sam carries the deletion: Alex's side is not assessed, never not detected.
+    e.seed(&mut c, "sam", &with(synthetic::sam_facts(), smn1_deletion(cn)), &[])
+        .await?;
+    let sam = load_person(&mut c, e.profile("sam"), "Sam").await?;
+    let couple = join(&alex, &sam, &open, &open, "en")?;
+    let row = couple
+        .rows
+        .iter()
+        .find(|r| r["gene"] == "SMN1")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(row["kind"], "ar_one_not_assessed", "{row}");
+    assert_eq!(row["a"]["state"], "not_assessed", "{row}");
+    assert_eq!(row["a"]["hint"], "import_again", "{row}");
+    assert!(!row.to_string().contains("not_detected"), "{row}");
+
+    // Imported again: the deletion is read, and both carry it.
+    e.seed(&mut c, "alex", &alex_doc, &[]).await?;
+    let alex = load_person(&mut c, e.profile("alex"), "Alex").await?;
+    let couple = join(&alex, &sam, &open, &open, "en")?;
+    let row = couple
+        .rows
+        .iter()
+        .find(|r| r["gene"] == "SMN1")
+        .cloned()
+        .unwrap_or_default();
+    assert!(matches!(row["a"]["state"].as_str(), Some("carrier")), "{row}");
+    Ok(())
+}
