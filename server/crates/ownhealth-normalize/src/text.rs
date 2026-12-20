@@ -762,11 +762,6 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
     Some(r)
 }
 
-/// True when a band applies to pregnancy (`1er trimestre`, `pregnancy`): its `applies_to` says so.
-pub fn is_pregnancy_band(r: &RefRange) -> bool {
-    truthy(r.applies_to.get("pregnancy"))
-}
-
 fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,

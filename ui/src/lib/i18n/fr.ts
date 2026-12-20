@@ -476,7 +476,6 @@ export const fr: Table = {
 	household: "Foyer",
 	views: "Vues",
 	search: "Rechercher valeurs, documents, gènes, médicaments…",
-	sg_all: "Rechercher « {q} »",
 	asof: "Au",
 	toreview: "À vérifier",
 	nav_dash: "Santé en un coup d'œil",

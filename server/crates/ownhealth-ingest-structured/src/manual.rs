@@ -277,9 +277,7 @@ pub async fn prepare_manual_observation(
             .fetch_optional(&mut *conn)
             .await?
             .unwrap_or_default();
-    let ctx =
-        normalize::JudgingContext::of_profile(&mut *conn, input.profile_id, input.timing, sex.as_deref(), birth_date)
-            .await?;
+    let ctx = normalize::JudgingContext::new(input.timing, sex.as_deref(), birth_date);
 
     let (printed_value, value_num, value_cmp, text_code, value_text) = match &parsed_value {
         Some(ManualValueKind::Numeric {

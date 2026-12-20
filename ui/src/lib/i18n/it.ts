@@ -476,7 +476,6 @@ export const it: Table = {
 	household: "Nucleo familiare",
 	views: "Viste",
 	search: "Cerca valori, documenti, geni, farmaci…",
-	sg_all: "Cerca «{q}»",
 	asof: "Al",
 	toreview: "Da rivedere",
 	nav_dash: "Salute a colpo d'occhio",

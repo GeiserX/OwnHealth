@@ -130,10 +130,8 @@ Versioning: within v1, producers may add optional fields and new `db_versions` k
       "chrom": { "type": "string" }, "pos": { "type": "integer" },
       "ref": { "type": "string" }, "alt": { "type": "string" },
       "rsid": { "type": "string", "pattern": "^rs[0-9]+$" }, "hgvs_c": { "type": "string" }, "hgvs_p": { "type": "string" },
-      "vrs_id": { "type": "string", "pattern": "^ga4gh:(VA|CN)\\." },
-      "clinvar_variation_id": { "type": "integer" },
-      "end": { "type": "integer", "minimum": 1 }, "copy_number": { "type": "integer", "minimum": 0 },
-      "sv_type": { "enum": ["DEL", "DUP", "CNV", "INV", "INS"] } } },
+      "vrs_id": { "type": "string", "pattern": "^ga4gh:VA\\." },
+      "clinvar_variation_id": { "type": "integer" } } },
     "genotype": { "type": "object", "required": ["call_state"], "properties": {
       "call_state": { "enum": ["ref", "alt", "no_call", "not_on_array", "not_covered"] },
       "gt": { "type": "string" }, "zygosity": { "enum": ["het", "hom", "hemi", "ref", "unknown"] },
@@ -186,8 +184,7 @@ Rules the schema cannot express, enforced by the importer (a file that breaks on
 6. No `confidence.level` exceeds the cap of the table in section 4 for the file's assay: from `chip`, a common PGx call is at most `medium` and CYP2D6 or HLA at most `low`; from `chip_imputed`, a PGx call that rests on an imputed site is at most `low`, or `medium` when every imputed site has R2 >= 0.9, and one that rests only on typed sites follows the `chip` cap.
 7. From `chip_imputed`, every variant carries `genotype.imputed` (true or false); an omitted value is not read as a typed call. A site marked `imputed: false` must be in the `chip_sites` list. Without that list on hand, a `monogenic_pathogenic`, `acmg_sf` or `carrier` fact from `chip_imputed` is rejected, because nothing proves the array typed it.
 8. `value.phenotype`, `value.diplotype` and `drug_guidance[].phenotype` reach agents and templates as bare strings, so they must be vocabulary terms: at most 6 words and 60 characters, each word a known phenotype word (`poor`, `intermediate`, `metabolizer`, `decreased`, `function` and the like), the fact's gene, or an allele-shaped token holding a digit, `*`, `/`, `>` or `:`. `gene` must be an HGNC-shaped symbol and `drug_guidance[].drug` a lower-case drug name. A sentence in any of these fields rejects the file.
-9. A `sensitive` or `adult_onset` fact may cite only positions inside the sensitive gene spans (a structural variant counts when its `pos` to `end` overlaps a span), and a `carrier` fact only positions inside the carrier-panel gene spans (section 7). Lookups are gated by those fixed spans alone (section 6), so a fact outside them would leave its genotype open to a raw lookup. Such a file is rejected with the gene named; the fix is a list update in OwnHealth, which CI keeps in step with the producer's tags.
-10. A structural variant or copy-number change (a carrier deletion of SMN1 exon 7, a large deletion in a carrier-panel gene) is a variant with a symbolic `alt` (`<DEL>`, `<DUP>`, `<CN0>`, `<CN1>`), an `end` at or after `pos`, an `sv_type`, an optional `copy_number` that fits the type (a deletion below 2, a duplication above 2), and a VRS copy-number id (`ga4gh:CN.…`) as the fact's id key. Any one of these brings the others; a sequence change keeps a `ga4gh:VA.` id and a spelled-out `alt`. OwnHealth accepts this shape before OwnGenome writes it, so the producer's first SV file imports.
+9. A `sensitive` or `adult_onset` fact may cite only positions inside the sensitive gene spans, and a `carrier` fact only positions inside the carrier-panel gene spans (section 7). Lookups are gated by those fixed spans alone (section 6), so a fact outside them would leave its genotype open to a raw lookup. Such a file is rejected with the gene named; the fix is a list update in OwnHealth, which CI keeps in step with the producer's tags.
 
 ### 2.3 Synthetic example
 

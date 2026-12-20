@@ -55,16 +55,8 @@ nav.menu .cnt{margin-left:auto;font-size:10.5px;background:var(--watch-bg);color
 /* top bar */
 .main{display:flex;flex-direction:column;min-width:0;height:100vh}
 .top{height:52px;flex:none;display:flex;align-items:center;gap:14px;padding:0 20px;border-bottom:1px solid var(--line);background:rgba(12,20,28,.9)}
-.search{position:relative;flex:1;max-width:520px;display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:0 10px;height:34px}
+.search{flex:1;max-width:520px;display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:0 10px;height:34px}
 .search input{flex:1;background:none;border:0;outline:0;color:var(--text);font:inherit}
-/* Suggestions while typing: a list under the box, over the page, scrolling when long. */
-.suggest{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:60;margin:0;padding:4px;list-style:none;background:var(--surface);border:1px solid var(--line);border-radius:9px;box-shadow:0 10px 28px rgba(0,0,0,.45);max-height:min(60vh,420px);overflow:auto}
-.suggest li{display:flex;align-items:baseline;gap:10px;padding:6px 8px;border-radius:6px;cursor:pointer;font-size:13px;color:var(--text)}
-.suggest li.on,.suggest li:hover{background:var(--accent-bg)}
-.suggest li.all{color:var(--accent)}
-.suggest .k{flex:none;width:104px;font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.suggest .l{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.suggest .h{flex:none;font-size:11px;color:var(--dim)}
 .kbd{font-size:10.5px;border:1px solid var(--line2);border-radius:4px;padding:0 5px;color:var(--dim)}
 .asof{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px;background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:6px 10px}
 .asof b{color:var(--text);font-weight:550}

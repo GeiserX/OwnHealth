@@ -1,1 +1,0 @@
-- **The search suggests while you type.** From two letters, the top-bar search lists the matching views, biomarkers (with the day of the newest value), medicines and documents of the open profile. Arrow keys move, Enter opens, Escape closes. Enter with no row chosen runs the search as before.

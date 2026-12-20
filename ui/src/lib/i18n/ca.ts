@@ -476,7 +476,6 @@ export const ca: Table = {
 	household: "Llar",
 	views: "Vistes",
 	search: "Cerca valors, documents, gens, fàrmacs…",
-	sg_all: "Cercar «{q}»",
 	asof: "A data de",
 	toreview: "Per revisar",
 	nav_dash: "Salut d'un cop d'ull",
