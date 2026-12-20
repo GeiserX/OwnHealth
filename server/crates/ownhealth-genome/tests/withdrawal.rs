@@ -59,6 +59,10 @@ async fn a_withdrawn_finding_leaves_every_read_and_comes_back_on_restore() -> R 
 
     let out = withdraw(&mut c, alex, &cyp, "  Sanger sequencing did not confirm it ", None).await?;
     assert_eq!(out["reason"], "Sanger sequencing did not confirm it");
+    let first = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        .unwrap_or_default();
     assert!(!fact_ids(&mut c, alex).await?.contains(&cyp), "the table and MCP");
     assert!(
         !visible_rows(&mut c, alex, None).await?.iter().any(|r| r.fact_id == cyp),
@@ -104,15 +108,23 @@ async fn a_withdrawn_finding_leaves_every_read_and_comes_back_on_restore() -> R 
         Err(Error::NotFound(_))
     ));
 
-    restore(&mut c, alex, &cyp, None).await?;
+    assert_eq!(listed[0]["withdrawal_id"], first.to_string().as_str());
+
+    restore(&mut c, alex, &cyp, first, None).await?;
     assert!(fact_ids(&mut c, alex).await?.contains(&cyp));
     assert!(list_withdrawn(&mut c, alex, |_| false).await?.0.is_empty());
     assert!(matches!(
-        restore(&mut c, alex, &cyp, None).await,
+        restore(&mut c, alex, &cyp, first, None).await,
         Err(Error::NotFound(_))
     ));
-    // It can be withdrawn again after a restore; the history keeps both.
+    // It can be withdrawn again after a restore; the history keeps both. A restore that names the
+    // first withdrawal, reviewed before, does not end the second.
     withdraw(&mut c, alex, &cyp, "withdrawn again", None).await?;
+    assert!(matches!(
+        restore(&mut c, alex, &cyp, first, None).await,
+        Err(Error::Lifecycle(_))
+    ));
+    assert!(!fact_ids(&mut c, alex).await?.contains(&cyp), "still withdrawn");
     let n: i64 =
         sqlx::query_scalar("select count(*) from genome_finding_withdrawal where profile_id = $1 and fact_id = $2")
             .bind(alex)

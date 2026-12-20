@@ -4,7 +4,7 @@
 	// sensitive findings behind the profile's consent switch. OwnHealth runs no genome engine.
 	import '#lib/components/pages2/pages2.css';
 	import { dismissReview, getGenomeView, getGenomeWithdrawn, listReview, lookupVariant, restoreGenomeFinding, setGenomeConsent, withdrawGenomeFinding } from '#lib/api';
-	import type { GenomeFindingFull, GenomeView, GenomeWithdrawn, PgxStale, ReviewItem } from '#lib/api/types';
+	import type { GenomeFindingFull, GenomeView, GenomeWithdrawn, GenomeWithdrawnItem, PgxStale, ReviewItem } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
@@ -33,7 +33,9 @@
 	const alerts = new Loader<ReviewItem[]>();
 	// Findings the person withdrew as known to be wrong: listed apart, with the reason, and restorable.
 	const wd = new Loader<GenomeWithdrawn>();
-	let withdrawing = $state<string | null>(null);
+	// The open withdrawal form, kept with the profile it was opened for: a profile switch closes it, so a
+	// reason written about one person's finding is never submitted on another's with the same fact id.
+	let withdrawing = $state<{ slug: string; id: string } | null>(null);
 	let wdReason = $state('');
 	let wdBusy = $state(false);
 	let actionError = $state<string | null>(null);
@@ -65,20 +67,28 @@
 	function load() {
 		const slug = prof?.slug;
 		if (!slug) return;
+		if (withdrawing && withdrawing.slug !== slug) {
+			withdrawing = null;
+			wdReason = '';
+		}
 		gen.run(() => getGenomeView(slug, i18n.lang), slug);
 		alerts.run(async () => (await listReview({ status: 'open', profile: slug, kind: 'genome_reinterpretation' })).items, slug);
 		wd.run(() => getGenomeWithdrawn(slug), slug);
 	}
 
+	const drafting = (id: string) => !!withdrawing && withdrawing.slug === prof?.slug && withdrawing.id === id;
+
 	function openWithdraw(id: string) {
-		withdrawing = id;
+		const slug = prof?.slug;
+		if (!slug) return;
+		withdrawing = { slug, id };
 		wdReason = '';
 		actionError = null;
 	}
 
 	async function withdraw(id: string) {
 		const slug = prof?.slug;
-		if (!slug || !wdReason.trim()) return;
+		if (!slug || !wdReason.trim() || !canWrite || !drafting(id)) return;
 		actionError = null;
 		wdBusy = true;
 		try {
@@ -92,12 +102,13 @@
 		}
 	}
 
-	async function restore(id: string) {
+	// Names the withdrawal on screen: if someone has since withdrawn the finding again, the server refuses.
+	async function restore(w: GenomeWithdrawnItem) {
 		const slug = prof?.slug;
 		if (!slug) return;
 		actionError = null;
 		try {
-			await restoreGenomeFinding(slug, id);
+			await restoreGenomeFinding(slug, w.fact_id, w.withdrawal_id);
 			load();
 		} catch (e) {
 			actionError = errText(e);
@@ -335,10 +346,10 @@
 									<button class="btn sm" onclick={() => consent(false)}>{t('i2_hide_btn')}</button>
 								</div>
 							{/if}
-							{#if canWrite && withdrawing !== f.id}
+							{#if canWrite && !drafting(f.id)}
 								<div style="margin-top:4px"><button class="btn sm" onclick={() => openWithdraw(f.id)}>{t('gen_wd_btn')}</button></div>
 							{/if}
-							{#if withdrawing === f.id}
+							{#if canWrite && drafting(f.id)}
 								<form use:appForm class="wdform" onsubmit={(e) => { e.preventDefault(); withdraw(f.id); }} use:focusOnOpen={{ oncancel: () => (withdrawing = null) }}>
 									<label for="wd-{f.id}" class="dim">{t('gen_wd_q')}</label>
 									<textarea id="wd-{f.id}" class="p2in" rows="2" maxlength="2000" required autocomplete="off" bind:value={wdReason}></textarea>
@@ -376,9 +387,12 @@
 	</div>
 	{#if sensitiveShown.length}<div class="sr-only" role="status">{t('i2_sens_shown')}</div>{/if}
 {/if}
-{#if !gen.error && (wd.data?.items.length || wd.data?.withheld)}
+{#if !gen.error && (wd.error || wd.data?.items.length || wd.data?.withheld)}
 	<section class="card wdlist" aria-labelledby="wd-h">
 		<div class="gh"><h2 id="wd-h">{t('gen_wd_t')}</h2><span class="dim">{t('gen_wd_d')}</span></div>
+		{#if wd.error}
+			<div class="p2row" role="alert"><span class="p2err">{errText(wd.error)}</span><button class="btn sm" onclick={() => prof?.slug && wd.run(() => getGenomeWithdrawn(prof.slug), prof.slug)}>{t('retry')}</button></div>
+		{/if}
 		<ul>
 			{#each wd.data?.items ?? [] as w (w.fact_id)}
 				<li>
@@ -387,7 +401,7 @@
 					<span class="muted">{resultCellOf(w, t, tf)}</span>
 					<span class="dim">· {tf('gen_wd_on', { date: day(w.withdrawn_at) })}</span>
 					<div class="wdreason">{w.reason}</div>
-					{#if canWrite}<button class="btn sm" onclick={() => restore(w.fact_id)}>{t('gen_wd_restore')}</button>{/if}
+					{#if canWrite}<button class="btn sm" onclick={() => restore(w)}>{t('gen_wd_restore')}</button>{/if}
 				</li>
 			{/each}
 		</ul>

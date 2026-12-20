@@ -140,9 +140,13 @@ export const lookupVariant = (profile: string, rsid: string) => get<Record<strin
 export const getGenomeWithdrawn = (profile: string) => get<GenomeWithdrawn>(`${p(profile)}/genome/withdrawn`);
 /** Withdraw one genome finding known to be wrong. It leaves the page, the drug check, the summary and MCP. */
 export const withdrawGenomeFinding = (profile: string, factId: string, reason: string) =>
-	post<{ fact_id: string; reason: string; withdrawn_at: IsoDateTime }>(`${p(profile)}/genome/findings/${encodeURIComponent(factId)}/withdraw`, { reason });
-export const restoreGenomeFinding = (profile: string, factId: string) =>
-	post<{ fact_id: string; restored_at: IsoDateTime }>(`${p(profile)}/genome/findings/${encodeURIComponent(factId)}/restore`, {});
+	post<{ fact_id: string; withdrawal_id: string; reason: string; withdrawn_at: IsoDateTime }>(`${p(profile)}/genome/findings/${encodeURIComponent(factId)}/withdraw`, { reason });
+/** Restore a withdrawn finding. `withdrawalId` names the withdrawal reviewed; a newer one answers 409. */
+export const restoreGenomeFinding = (profile: string, factId: string, withdrawalId: string) =>
+	post<{ fact_id: string; withdrawal_id: string; restored_at: IsoDateTime }>(
+		`${p(profile)}/genome/findings/${encodeURIComponent(factId)}/restore`,
+		{ withdrawal_id: withdrawalId }
+	);
 
 export const getDrugCheckView = (profile: string, drug: string, lang?: string) =>
 	get<DrugCheckView>(`${p(profile)}/drug-check`, { drug, lang });

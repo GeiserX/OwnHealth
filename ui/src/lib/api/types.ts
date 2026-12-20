@@ -812,6 +812,8 @@ export interface GenomeEvents {
 /** One genome finding the person withdrew (GET /profiles/{p}/genome/withdrawn). */
 export interface GenomeWithdrawnItem {
 	fact_id: string;
+	/** The withdrawal shown; a restore names it. */
+	withdrawal_id: string;
 	category: string;
 	gene: string | null;
 	rsid: string | null;
@@ -824,6 +826,8 @@ export interface GenomeWithdrawnItem {
 	evidence: string;
 	confidence: string;
 	src: string;
+	/** A PRS outside its validated coverage is refused here as on the page. */
+	prs?: { status: string; reason_code: string | null } | null;
 	reason: string;
 	withdrawn_at: IsoDateTime;
 }
