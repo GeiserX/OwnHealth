@@ -3,7 +3,7 @@ import { filenameFromDisposition } from '#lib/logic/download';
 import { validationDetail } from '#lib/logic/errors';
 import { jobQueries } from '#lib/logic/poll';
 import { app } from '#lib/state/app.svelte';
-import type { FamilyPreview, ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, SourceDetail, Uuid } from './types';
+import type { FamilyPreview, ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, ReviewRecheck, SourceDetail, Uuid } from './types';
 
 export class ApiError extends Error {
 	constructor(
@@ -94,6 +94,7 @@ export const getSource = (srcId: string, includeText = false) =>
 export const listReview = (q: { status?: string; profile?: string; kind?: string; document_id?: Uuid } = {}) =>
 	get<{ items: ReviewItem[]; open: number; open_by_kind?: Record<string, number> }>('/review', q);
 export const getReviewItem = (id: Uuid) => get<ReviewItem>(`/review/${id}`);
+export const recheckReview = (id: Uuid) => post<ReviewRecheck>(`/review/${id}/recheck`);
 /** A shared-relative item (#305): the fields it would change, or the values a conflict asks to choose between. */
 export const getFamilyPreview = (id: Uuid, ancestorId?: Uuid) =>
 	get<FamilyPreview>(`/review/${id}/family-preview${ancestorId ? `?ancestor_id=${encodeURIComponent(ancestorId)}` : ''}`);
