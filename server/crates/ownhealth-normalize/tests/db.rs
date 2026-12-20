@@ -3393,7 +3393,16 @@ async fn a_method_from_an_explicit_code_is_not_alias_derived() -> R {
     .await?;
     assert_eq!(coded.observation.method.as_deref(), Some("direct"));
     assert_eq!(derived(&coded), Some(false));
-    let aliased = row_with(&mut tx, &f, "LDL casa", "97", Some("mg/dL"), Some("< 130"), Opt::default()).await?;
+    let aliased = row_with(
+        &mut tx,
+        &f,
+        "LDL casa",
+        "97",
+        Some("mg/dL"),
+        Some("< 130"),
+        Opt::default(),
+    )
+    .await?;
     assert_eq!(aliased.observation.method.as_deref(), Some("direct"));
     assert_eq!(derived(&aliased), Some(true));
     Ok(())
@@ -3506,12 +3515,11 @@ async fn test_rederive_never_publishes_an_implausible_value() -> R {
     assert_eq!(kept.try_get::<String, _>("status")?, "current");
     assert_eq!(kept.try_get::<Option<Decimal>, _>("value_canonical")?, Some(d("14")));
     // the refusal waits for a person: the profile's re-derivation item lists the kept row
-    let held: Value = sqlx::query_scalar(
-        "select payload->'held' from review_item where kind = 'rederive_diff' and profile_id = $1",
-    )
-    .bind(alex)
-    .fetch_one(&mut *tx)
-    .await?;
+    let held: Value =
+        sqlx::query_scalar("select payload->'held' from review_item where kind = 'rederive_diff' and profile_id = $1")
+            .bind(alex)
+            .fetch_one(&mut *tx)
+            .await?;
     assert_eq!(held[0]["old"], json!(c.id.to_string()), "{held}");
     assert_eq!(held[0]["reason"], "implausible", "{held}");
     assert_eq!(held[0]["changed"]["value_canonical"], json!(["14", "1.4"]), "{held}");

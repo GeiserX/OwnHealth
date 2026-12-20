@@ -366,7 +366,11 @@ async fn normalize_with_previous(
         && previous.is_some_and(|old| old.method.as_deref() == row.method);
     let source_method = if inherited_derived { None } else { row.method };
     // the code passed back with an inherited method is the stored one, not a code someone gave now
-    let given_code = if inherited_derived && !loinc_edited { None } else { row.loinc };
+    let given_code = if inherited_derived && !loinc_edited {
+        None
+    } else {
+        row.loinc
+    };
     let prev_reexpressed = prev_basis.as_ref().is_some_and(|b| b.reexpressed);
     let prev_unit_cleared = prev_basis.as_ref().is_some_and(|b| b.unit_cleared);
     let kept_with_basis = match (kept_range, prev_basis) {
@@ -533,7 +537,8 @@ async fn normalize_with_previous(
         basis.keep_identity = true;
     }
     // the method's origin: the source's, or one an alias, a name word or a unit note gave (issue 397)
-    basis.method_derived = !basis.keep_method && method_was_derived(derived.method.as_deref(), source_method, given_code);
+    basis.method_derived =
+        !basis.keep_method && method_was_derived(derived.method.as_deref(), source_method, given_code);
     let interpretation = stored_flag(derived.interpretation, &basis, row.printed_flag);
     let mut observation = ObservationIn {
         profile_id: row.profile_id,
@@ -3068,7 +3073,9 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
         tx.commit().await?;
         // the version these rules applied: a start queues a profile again until a worker of this
         // version has run it (`enqueue_outdated`)
-        Ok(Some(json!({"changed": changed, "derivation_version": derivation_version()})))
+        Ok(Some(
+            json!({"changed": changed, "derivation_version": derivation_version()}),
+        ))
     })
 }
 
