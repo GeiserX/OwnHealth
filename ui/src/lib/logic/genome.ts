@@ -158,13 +158,19 @@ export interface HlaLike {
 	confidence?: string | null;
 	call_state?: string | null;
 	value?: Record<string, unknown> | null;
+	src?: string;
 }
 
-/** One tested allele of a grouped HLA row: its own finding id, so it can still be linked and withdrawn. */
+/**
+ * One tested allele of a grouped HLA row: its own finding id, so it can still be linked and withdrawn, its own
+ * source (each fact id may come from a different genome file), and the typing its finding reported.
+ */
 export interface HlaMarker {
 	id: string;
 	marker: string;
 	present: boolean | null;
+	src?: string;
+	alleles: string[];
 }
 
 const CONFIDENCE_RANK: Record<string, number> = { unconfirmed: 0, low: 1, medium: 2, high: 3 };
@@ -172,8 +178,8 @@ const CONFIDENCE_RANK: Record<string, number> = { unconfirmed: 0, low: 1, medium
 /**
  * OwnGenome writes one HLA finding per tested allele (HLA-B*58:01, *57:01, *15:02), each with the same typing.
  * The table shows one row per HLA gene: the typing once, then every tested allele. The row keeps the lowest
- * confidence of its markers and reads `alt` when any marker is present. Every other finding passes unchanged,
- * in its place.
+ * confidence of its markers and reads `alt` when any marker is present. Each marker keeps its own source and
+ * typing; the row's own `value` is its first finding's. Every other finding passes unchanged, in its place.
  */
 export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?: HlaMarker[] })[] {
 	const out: (F & { hla_markers?: HlaMarker[] })[] = [];
@@ -187,7 +193,9 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 		const marker: HlaMarker = {
 			id: f.id,
 			marker: String(v.marker ?? f.gene),
-			present: typeof v.present === 'boolean' ? v.present : null
+			present: typeof v.present === 'boolean' ? v.present : null,
+			src: f.src,
+			alleles: Array.isArray(v.alleles) ? v.alleles.map(String) : []
 		};
 		const key = `${f.gene}|${f.sensitive ? 1 : 0}`;
 		const row = rows.get(key);
@@ -198,21 +206,34 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 			continue;
 		}
 		row.hla_markers.push(marker);
-		// The row is our own copy: widen its typing, confidence and call state, never the finding's.
+		// The row is our own copy: lower its confidence and raise its call state, never the finding's.
 		const r: HlaLike = row;
-		const alleles = new Set([...((r.value?.alleles as string[] | undefined) ?? []), ...((v.alleles as string[] | undefined) ?? [])]);
-		r.value = { ...(r.value ?? {}), alleles: [...alleles] };
 		if ((CONFIDENCE_RANK[f.confidence ?? ''] ?? 9) < (CONFIDENCE_RANK[r.confidence ?? ''] ?? 9)) r.confidence = f.confidence;
 		if (marker.present === true) r.call_state = 'alt';
 	}
 	return out;
 }
 
+/**
+ * The typing of a grouped HLA row: each distinct complete typing its markers reported, in order, kept whole
+ * (a homozygous `B*07:02 · B*07:02` stays two alleles). Two files that disagree show both, split by ` / `,
+ * never a mix neither reported. `fallback` is the row's own typing when no marker carries one.
+ */
+export function hlaTyping(fallback: string[] | undefined, markers: HlaMarker[]): string {
+	const seen = new Map<string, string[]>();
+	for (const m of markers) if (m.alleles.length && !seen.has(JSON.stringify(m.alleles))) seen.set(JSON.stringify(m.alleles), m.alleles);
+	const typings = seen.size ? [...seen.values()] : fallback?.length ? [fallback] : [];
+	return typings.map((a) => a.join(' · ')).join(' / ');
+}
+
+/** One tested allele of a grouped HLA row and whether it is there. */
+export function hlaMarkerText(m: HlaMarker, t: T): string {
+	return `${m.marker.replace(/^HLA-/, '')} ${markerWord(m.present, t)}`;
+}
+
 /** The result cell of a grouped HLA row: the typing once, then each tested allele and whether it is there. */
 export function hlaResult(alleles: string[] | undefined, markers: HlaMarker[], t: T): string {
-	const typing = (alleles ?? []).join(' · ');
-	const tested = markers.map((m) => `${m.marker.replace(/^HLA-/, '')} ${markerWord(m.present, t)}`).join(' · ');
-	return [typing, tested].filter(Boolean).join(' · ');
+	return [hlaTyping(alleles, markers), ...markers.map((m) => hlaMarkerText(m, t))].filter(Boolean).join(' · ');
 }
 
 /** HLA genes OwnGenome types whose results its facts file does not carry yet (HLA-C, class II, coeliac DQ). */
