@@ -1703,6 +1703,48 @@ async fn test_analytes_without_a_group_now_have_one() {
     assert_eq!(core.alias_group, "anti_hbc", "{core:?}");
 }
 
+/// Issue 448: a placeholder received code beside a display that carries a method note reads the
+/// note, so a calculated LDL keeps the calculated code (13457-7), not the method-agnostic 2089-1.
+#[tokio::test]
+async fn test_a_placeholder_code_does_not_hide_the_method_note_in_the_display() {
+    for code in [None, Some("-"), Some("--"), Some(".")] {
+        let x = n::DeriveIn {
+            printed_name: "LDL Cholesterol",
+            printed_unit: Some("mg/dL (calc)"),
+            unit_ucum: code,
+            value: Some(d("100")),
+            comparator: None,
+            text_code: None,
+            printed_value: Some("100"),
+            range: None,
+            printed_flag: None,
+            lang: "en",
+            specimen: None,
+            method: None,
+            provider: None,
+            loinc: None,
+            household_id: None,
+            profile_id: None,
+        };
+        let (derived, _, checks) = n::derive(None, &x).await.unwrap_or_else(|e| panic!("{e}"));
+        let failed: Vec<String> = checks
+            .iter()
+            .filter(|c| !c.ok)
+            .filter_map(|c| c.reason.clone())
+            .collect();
+        assert_eq!(
+            (
+                derived.loinc.as_deref(),
+                derived.method.as_deref(),
+                derived.unit_ucum.as_deref(),
+                failed
+            ),
+            (Some("13457-7"), Some("calculated"), Some("mg/dL"), vec![]),
+            "{code:?}"
+        );
+    }
+}
+
 /// Issue 431: a placeholder received code (`-`, `--`, `.`) is no code on import, as replay reads it,
 /// so an INR of 1.1 with display `INR` reads `{INR}` on both paths.
 #[tokio::test]
