@@ -1316,6 +1316,53 @@ async fn batch_approval_counts_every_pdf_row_with_only_one_citation() -> R {
     Ok(())
 }
 
+/// Re-derivation moves a queued PDF row on with the saved reading it matches (#424). Both carry
+/// the derived layer of an older normalizer, here an older analyte group. Rederive derives the
+/// saved reading again; the queued row must follow, or it no longer matches and cannot cite it.
+#[tokio::test]
+async fn rederive_keeps_a_queued_pdf_row_matching_the_reading_it_cites() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    let app = app().await?;
+    let saved = saved_lab(&app, "92").await?;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected: "14/09/2026",
+        report_id: "LN-REDERIVE",
+        pages: vec![vec![LabRow::new("Glucosa", "92", "mg/dL", "")]],
+    });
+    let id = upload_archive_pdf(&app, &pdf).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    sqlx::query("update observation set alias_group = 'glucose_legacy' where id = $1")
+        .bind(saved)
+        .execute(&app.rt.pool)
+        .await?;
+    sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{observation,alias_group}', '\"glucose_legacy\"') \
+         where document_id = $1 and payload->'archive_pdf' = 'true'::jsonb",
+    )
+    .bind(id)
+    .execute(&app.rt.pool)
+    .await?;
+    let mut tx = app.rt.pool.begin().await?;
+    let changed = ownhealth_normalize::rederive(&mut tx, Some(app.family.profile("alex")), None).await?;
+    tx.commit().await?;
+    assert_eq!(changed, 1, "rederive moves the saved reading back to its group");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    assert_eq!(app.count("select count(*) from observation_link").await?, 1);
+    Ok(())
+}
+
 async fn sidecar_path(app: &App, rows: &[Value]) -> anyhow::Result<String> {
     let (status, sidecar) = sidecar_upload(app, rows).await?;
     assert_eq!(status, StatusCode::OK, "{sidecar}");

@@ -357,7 +357,7 @@ const DATE_KEY: &str = "effective_date";
 
 /// The timing an accepted candidate is committed with: the one it was routed with, unless the
 /// reviewer edited the instant, which keeps the precision and dates the row by the new instant.
-fn payload_timing(
+pub fn payload_timing(
     payload: &Value,
     obs: &ObservationIn,
     precision: EffectivePrecision,
