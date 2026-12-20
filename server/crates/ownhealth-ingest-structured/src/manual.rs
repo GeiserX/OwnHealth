@@ -277,7 +277,9 @@ pub async fn prepare_manual_observation(
             .fetch_optional(&mut *conn)
             .await?
             .unwrap_or_default();
-    let ctx = normalize::JudgingContext::new(input.timing, sex.as_deref(), birth_date);
+    let ctx =
+        normalize::JudgingContext::of_profile(&mut *conn, input.profile_id, input.timing, sex.as_deref(), birth_date)
+            .await?;
 
     let (printed_value, value_num, value_cmp, text_code, value_text) = match &parsed_value {
         Some(ManualValueKind::Numeric {
@@ -466,6 +468,9 @@ pub async fn prepare_manual_observation(
         sensitivity: input.previous.map(|p| p.sensitivity.clone()).unwrap_or_default(),
         fhir: None,
     };
+    if let Some(r) = &resolved {
+        r.label_sensitivity(&mut obs.sensitivity);
+    }
     normalize::apply_derived_identity(&mut obs, &derived_identity, input.loinc, is_text_result, input.previous);
     // A code the person typed, or one the source sent that this correction keeps, is the row's own.
     // A later correction cannot tell it from one an alias or a unit note gave, so it is pinned: the

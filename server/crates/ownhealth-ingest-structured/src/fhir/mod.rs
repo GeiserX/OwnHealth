@@ -970,7 +970,10 @@ async fn import_with(
         .execute(&mut *conn)
         .await?;
     }
-    for e in entries {
+    // episodes of care (a pregnancy) first: an observation the same file sends is judged with the
+    // pregnancy it records, whatever order the file lists them in (issue 432)
+    let (episodes, rest): (Vec<&Entry>, Vec<&Entry>) = entries.iter().partition(|e| e.rtype() == "EpisodeOfCare");
+    for e in episodes.into_iter().chain(rest) {
         run.one(conn, e).await?;
     }
     run.queue_grouped(conn).await?;
@@ -2876,12 +2879,15 @@ async fn normalize_observation(
     let lang = normalize::resource_language(resource);
     let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
     // judged on the value and bounds it stores: the received ones, of the range that applies
-    let ctx = normalize::JudgingContext::for_normalization(
+    let ctx = normalize::JudgingContext::for_review(
+        &mut *conn,
+        profile.id,
         timing,
         profile.sex_at_birth.as_deref(),
         profile.birth_date,
         permission,
-    );
+    )
+    .await?;
     let value_unit = normalize::units::unit_of(received_ucum.as_deref(), row.printed_unit.as_deref());
     let sent = sent_range(row, &ctx, value_unit.as_deref(), lang);
     let received = normalize::Received {
@@ -2925,6 +2931,7 @@ async fn normalize_observation(
     .await;
     let normalized = normalized?;
     let (mut obs, mut checks) = (normalized.observation, normalized.checks);
+    let pregnancy = normalize::sent_pregnancy_effect(&row.ref_ranges, &sent, &ctx);
     // the fields the importer owns, then the received codes
     obs.profile_id = profile.id;
     obs.category = row.category.clone();
@@ -2942,6 +2949,30 @@ async fn normalize_observation(
     obs.effective_at = when;
     obs.document_id = Some(document_id);
     obs.sensitivity = mapping::sensitivity(resource);
+    // the source sent a range for pregnancy: the resource's fact, kept for every re-derivation
+    if normalize::sent_pregnancy_range(&row.ref_ranges)
+        && let Some(basis) = obs.ref_basis.as_mut()
+    {
+        basis.pregnancy_range_sent = true;
+    }
+    // issue 432, as the printed path does: judged on a general range the source sent beside one
+    // for pregnancy with no pregnancy recorded, the assumption is said and stored; a recorded
+    // pregnancy leaves it unjudged, with the pregnancy record's label
+    match pregnancy {
+        normalize::PregnancyEffect::Assumed => {
+            checks.retain(|c| !(c.name == "range" && c.ok));
+            checks.push(normalize::assumed_not_pregnant_check());
+            if let Some(basis) = obs.ref_basis.as_mut() {
+                basis.assumed_not_pregnant = true;
+            }
+        }
+        normalize::PregnancyEffect::Unjudged => {
+            checks.retain(|c| c.name != "range");
+            checks.push(normalize::pregnancy_unjudged_check());
+            normalize::label_pregnancy(pregnancy, &mut obs.sensitivity);
+        }
+        normalize::PregnancyEffect::None => {}
+    }
     obs.fhir = Some(ownhealth_core::fhir::Received::new(resource.clone()));
     if received_loinc.is_some() {
         obs.loinc = received_loinc;
