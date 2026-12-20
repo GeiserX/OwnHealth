@@ -207,10 +207,11 @@ const SAME_TIMING_CHAIN: &str = "with recursive chain (id, src_id, supersedes, e
 /// moving that time, came from `fhir_import`. A value-only correction keeps the instant it was sent
 /// with, so duplicates are still matched by instant, never by wall clock (#433).
 pub async fn fhir_timing(conn: &mut PgConnection, obs_id: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar(&format!(
+    // only constant text is formatted in: the id is bound
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
         "{SAME_TIMING_CHAIN} select exists (select 1 from chain c join src s on s.id = c.src_id \
          where s.kind = 'fhir_import')"
-    ))
+    )))
     .bind(obs_id)
     .fetch_one(&mut *conn)
     .await?)
