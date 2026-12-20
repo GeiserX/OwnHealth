@@ -894,8 +894,22 @@ async fn share_ancestor(
         }
     };
     let target = target
-        .filter(|target| target.household_id == perm.profile.household_id && target.user_id.is_some())
+        .filter(|target| target.household_id == perm.profile.household_id)
         .ok_or_else(unknown)?;
+    // A profile with a login holds the link for its person. A profile without one is held by whoever
+    // manages it, so the caller must manage it: an owner or guardian grant of their own (#413).
+    if target.user_id.is_none() {
+        if !manages(&mut tx, &caller.0, target.id).await? {
+            return Err(unknown());
+        }
+        // editing a shared relative goes to an account; a profile without a login has none
+        if input.editor == Some(true) {
+            return Err(ownhealth_core::Error::Invalid(
+                "Only a profile with its own login can edit a shared relative.".into(),
+            )
+            .into());
+        }
+    }
     ancestors::link_descendant(
         &mut tx,
         &member,
@@ -910,12 +924,26 @@ async fn share_ancestor(
         ownhealth_core::Error::NotFound(_) => unknown(),
         other => other.into(),
     })?;
-    if let Some(edit) = input.editor {
+    if let Some(edit) = input.editor
+        && target.user_id.is_some()
+    {
         ancestors::set_editor(&mut tx, ancestor, user, target.id, edit).await?;
     }
     audit(&mut tx, &caller.0, &perm, "share", &[member.id.to_string()]).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The caller manages `profile` on a grant of their own: owner or guardian, never an emergency grant.
+async fn manages(conn: &mut PgConnection, principal: &Principal, profile: Uuid) -> Result<bool, ApiError> {
+    match ownhealth_core::access::effective_permission(conn, principal, profile).await {
+        Ok(p) => Ok(p.has_ordinary_grant
+            && !p.break_glass
+            && matches!(p.role.as_str(), "owner" | "guardian")
+            && p.can("write")),
+        Err(ownhealth_core::Error::AccessDenied { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn shared_for(conn: &mut PgConnection, perm: &Permission, raw: &str) -> Result<Member, ApiError> {

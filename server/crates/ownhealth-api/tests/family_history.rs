@@ -5071,3 +5071,72 @@ async fn an_unassigned_identity_item_takes_the_history_head_before_its_move() ->
     assert_eq!(owner, Some(lucia));
     Ok(())
 }
+
+/// A shared relative reaches a child's profile that has no login, when the caller is its guardian, so
+/// one copy of the relative serves every descendant (#413). A profile the caller only cares for stays
+/// out of reach, and a profile with no login cannot become an editor.
+#[tokio::test]
+async fn a_guardian_shares_a_relative_with_a_managed_profile_without_a_login() -> R {
+    let a = app().await?;
+    let body = json!({
+        "relationship": "FTH", "shared": true, "display_name": "Ansel Valegrove",
+        "born_date": "1950-03", "death_date": "2020"
+    });
+    let (status, created) = send(&a, "alex", "POST", "/profiles/alex/family", Some(body)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("created link id");
+    let share = format!("/profiles/alex/family/{id}/descendants");
+
+    // carmen has no login and alex only cares for her: no share
+    let (status, reply) = send(
+        &a,
+        "alex",
+        "POST",
+        &share,
+        Some(json!({"profile": "carmen", "relationship": "HUSB"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(
+        send(&a, "alex", "GET", "/profiles/carmen/family", None).await?.1["items"],
+        json!([])
+    );
+
+    // lucia has no login and alex is her guardian: no editor for her, but the link goes through
+    let editor = json!({"profile": "lucia", "relationship": "PGRFTH", "editor": true});
+    let (status, reply) = send(&a, "alex", "POST", &share, Some(editor)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(
+        send(&a, "alex", "GET", "/profiles/lucia/family", None).await?.1["items"],
+        json!([])
+    );
+    let (status, reply) = send(
+        &a,
+        "alex",
+        "POST",
+        &share,
+        Some(json!({"profile": "lucia", "relationship": "PGRFTH"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (status, lucia) = send(&a, "alex", "GET", "/profiles/lucia/family", None).await?;
+    assert_eq!(status, StatusCode::OK, "{lucia}");
+    let row = &lucia["items"][0];
+    assert_eq!(row["relationship"], "PGRFTH");
+    assert_eq!(row["display_name"], "Ansel Valegrove");
+    assert_ne!(row["id"], created["id"]);
+    // sam, lucia's other guardian, reads the same one relative there
+    let (_, from_sam) = send(&a, "sam", "GET", "/profiles/lucia/family", None).await?;
+    assert_eq!(from_sam["items"][0]["id"], row["id"]);
+
+    // a correction from alex's link reaches lucia's: one copy, not two
+    let change = json!({
+        "relationship": "FTH", "shared_revision": created["shared_revision"],
+        "display_name": "Ansel Valegrove", "deceased": true, "notes": "Corrected once for everyone."
+    });
+    let (status, edited) = send(&a, "alex", "PUT", &format!("/profiles/alex/family/{id}"), Some(change)).await?;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let (_, lucia) = send(&a, "alex", "GET", "/profiles/lucia/family", None).await?;
+    assert_eq!(lucia["items"][0]["notes"], "Corrected once for everyone.");
+    Ok(())
+}
