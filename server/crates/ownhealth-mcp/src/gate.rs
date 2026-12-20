@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
 use serde_json::{Map, Value, json};
@@ -227,15 +227,18 @@ pub async fn hidden_reasons(
     gate: GenomeGate,
     src_ids: &[String],
 ) -> Result<HashMap<String, Why>> {
-    hidden_reasons_for(conn, perm, gate, src_ids, false).await
+    hidden_reasons_for(conn, perm, gate, src_ids, false, None).await
 }
 
+/// `at` is the instant the read answers for (None: now). A genome finding is withdrawn or not as of
+/// that instant, so a historical read sees the findings that were then on file.
 pub(crate) async fn hidden_reasons_for(
     conn: &mut PgConnection,
     perm: &Permission,
     gate: GenomeGate,
     src_ids: &[String],
     v2: bool,
+    at: Option<DateTime<Utc>>,
 ) -> Result<HashMap<String, Why>> {
     let mut out: HashMap<String, Why> = HashMap::new();
     if src_ids.is_empty() {
@@ -402,14 +405,16 @@ pub(crate) async fn hidden_reasons_for(
     }
 
     // A finding the person withdrew is unknown to an agent, even by a source handle it kept from before.
+    // Withdrawn as of the read's instant: a read as of a day before the withdrawal still cites it.
     let on_file = ownhealth_genome::withdrawal::on_file(&mut *conn).await?;
     let sql = format!(
         "select f.src_id, f.profile_id, f.sensitive, f.adult_onset, f.carrier, {} from genome_finding f \
          where f.src_id = any($1)",
-        ownhealth_genome::withdrawal::withdrawn_sql("f", "null", on_file)
+        ownhealth_genome::withdrawal::withdrawn_sql("f", "$2", on_file)
     );
     let rows: Vec<(String, Uuid, bool, bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(sql))
         .bind(&ids)
+        .bind(at)
         .fetch_all(&mut *conn)
         .await?;
     for (sid, profile_id, sensitive, adult_onset, carrier, withdrawn) in rows {
@@ -479,8 +484,9 @@ pub(crate) async fn hidden_v2_reasons(
     policy: GenomeGate,
     src_ids: &[String],
     profile_source: Option<&str>,
+    at: Option<DateTime<Utc>>,
 ) -> Result<HashMap<String, Why>> {
-    let mut hidden = hidden_reasons_for(&mut *conn, perm, policy, src_ids, true).await?;
+    let mut hidden = hidden_reasons_for(&mut *conn, perm, policy, src_ids, true, at).await?;
     if !src_ids.is_empty() {
         let found: std::collections::HashSet<String> = sqlx::query_scalar("select id from src where id = any($1)")
             .bind(src_ids)
@@ -522,7 +528,7 @@ pub(crate) async fn hidden_v2_record_sources(
         .cloned()
         .collect();
     let sources: Vec<_> = sources.into_iter().collect();
-    let mut hidden = hidden_v2_reasons(&mut *conn, perm, policy, &sources, None).await?;
+    let mut hidden = hidden_v2_reasons(&mut *conn, perm, policy, &sources, None, None).await?;
     let visible = crate::tools::records::visible_record_source_ids(conn, perm, &sources).await?;
     for id in sources {
         if !visible.contains(&id) {

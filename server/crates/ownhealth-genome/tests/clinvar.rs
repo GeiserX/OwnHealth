@@ -808,6 +808,78 @@ async fn a_withdrawn_chip_finding_is_not_compared() -> R {
     Ok(())
 }
 
+/// LCT events of Alex filed against `release_to`.
+async fn lct_events_to(c: &mut PgConnection, alex: Uuid, release_to: &str) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "select kind from genome_event where profile_id = $1 and variation_id = 900020 \
+         and release_to = $2::date order by kind",
+    )
+    .bind(alex)
+    .bind(release_to)
+    .fetch_all(c)
+    .await?)
+}
+
+/// Withdraw the chip's LCT finding, compare `middle`, restore it, compare `last`.
+async fn withdraw_across(e: &Env, c: &mut PgConnection, alex: Uuid, middle: &[Cv<'_>], last: &[Cv<'_>]) -> R {
+    let chip = alex_chip();
+    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+    let out = ownhealth_genome::withdrawal::withdraw(&mut *c, alex, &lct, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", middle, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    ownhealth_genome::withdrawal::restore(&mut *c, alex, &lct, wid, None).await?;
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", last, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+    Ok(())
+}
+
+/// A finding withdrawn and then restored on a facts-only chip keeps its place in the ClinVar
+/// baseline: a release that did not change its record raises no event or alert after the restore.
+#[tokio::test]
+async fn a_restored_finding_keeps_its_clinvar_baseline() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    e.seed(&mut c, "alex", &alex_chip(), &[]).await?;
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+    withdraw_across(&e, &mut c, alex, &release_two(), &release_two()).await?;
+    assert_eq!(lct_events_to(&mut c, alex, "2026-10-12").await?, Vec::<String>::new());
+    assert_eq!(lct_events_to(&mut c, alex, "2026-10-19").await?, Vec::<String>::new());
+    let items: i64 = sqlx::query_scalar(
+        "select count(*) from review_item r join genome_event g on g.id = r.ref_id \
+         where r.profile_id = $1 and g.variation_id = 900020 and g.release_to > '2026-10-05'",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(items, 0);
+    Ok(())
+}
+
+/// A ClinVar change made while the finding was withdrawn is told after the restore, against the
+/// baseline from before the withdrawal.
+#[tokio::test]
+async fn a_change_made_while_withdrawn_is_told_after_the_restore() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    e.seed(&mut c, "alex", &alex_chip(), &[]).await?;
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+    withdraw_across(&e, &mut c, alex, &release_two(), &release_two()).await?;
+    assert_eq!(lct_events_to(&mut c, alex, "2026-10-12").await?, Vec::<String>::new());
+    assert_eq!(
+        lct_events_to(&mut c, alex, "2026-10-19").await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+    Ok(())
+}
+
 /// Retract Alex's genome file of `assay` the way the retract route does: the open items of the file
 /// are handed over or dismissed, then the file is retracted.
 /// A retraction of the assay's genome file, in one transaction as the route runs it.

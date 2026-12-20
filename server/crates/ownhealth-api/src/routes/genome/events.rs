@@ -67,14 +67,18 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
         .require(&mut tx, p, Some("read:genome"), None)
         .await?;
     let gate = gate(rt, &mut tx, &perm, principal).await?;
-    let rows: Vec<Row> = sqlx::query_as(
+    // An event that rests on a finding the person withdrew leaves this list until a restore, as on MCP.
+    let on_file = ownhealth_genome::withdrawal::on_file(&mut *tx).await?;
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id, e.dataset_id, e.variation_id, e.kind, e.gene, e.sensitive, e.adult_onset, e.carrier, e.old, e.new, \
          e.release_from, e.release_to, e.alerted, e.created_at, d.assay from genome_event e \
          join genome_dataset d on d.id = e.dataset_id and d.profile_id = e.profile_id \
          where e.profile_id = $1 and d.status in ('current', 'superseded') \
          and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
+         and not {} \
          order by e.created_at desc, e.release_to desc, e.variation_id, e.id",
-    )
+        ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", on_file)
+    )))
     .bind(perm.profile.id)
     .fetch_all(&mut *tx)
     .await?;

@@ -327,7 +327,7 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
              ) f on true \
              where e.profile_id = $1 and ($2::timestamptz is null or e.created_at <= $2) and e.dataset_id = any($3) \
              and not {}",
-            withdrawn_event_sql(on_file)
+            ownhealth_genome::withdrawal::withdrawn_event_sql("e", "$2", on_file)
         )))
         .bind(profile_id)
         .bind(cutoff)
@@ -398,17 +398,4 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
     answer.withheld = Some(Value::Object(withheld.as_map()));
     answer.prune = false;
     Ok(answer)
-}
-
-/// SQL true when the event `e` rests on a finding the person withdrew, as of the cutoff `$2` (null:
-/// now): the finding its `old.fact_id` names, or one of its dataset whose variant carries the event's
-/// ClinVar variation. Such an event leaves the answer, as the finding left every other read.
-fn withdrawn_event_sql(on_file: bool) -> String {
-    format!(
-        "exists (select 1 from genome_finding gw where gw.dataset_id = e.dataset_id and gw.profile_id = e.profile_id \
-         and (gw.fact_id = e.old ->> 'fact_id' or exists (select 1 from jsonb_array_elements( \
-         case when jsonb_typeof(gw.fact -> 'variants') = 'array' then gw.fact -> 'variants' else '[]'::jsonb end) v \
-         where v ->> 'clinvar_variation_id' = e.variation_id::text)) and {})",
-        ownhealth_genome::withdrawal::withdrawn_sql("gw", "$2", on_file)
-    )
 }

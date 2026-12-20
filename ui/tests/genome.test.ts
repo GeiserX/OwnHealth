@@ -4,7 +4,7 @@ import { dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
 import assert from 'node:assert/strict';
 import { groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { COVERAGE_REASONS, genomeEmpty, gridCall, limitLines, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
+import { COVERAGE_REASONS, draftAfterSubmit, genomeEmpty, gridCall, limitLines, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
 
 const tr = (lang: 'en' | 'es') => (k: string) => (dict[lang] as Record<string, string>)[k] ?? k;
 const en = tr('en');
@@ -178,4 +178,15 @@ test('two datasets with the same limitation show it once, so the keyed list neve
 	assert.equal(lines.length, 2);
 	assert.equal(new Set(lines).size, lines.length);
 	assert.equal(lines[1], 'Free text');
+});
+
+test('a withdrawal closes only the draft it submitted', () => {
+	const submitted = { slug: 'alex', id: 'f_0000000000000001' };
+	assert.equal(draftAfterSubmit(submitted, submitted), null);
+	const opened = { slug: 'alex', id: 'f_0000000000000002' };
+	assert.equal(draftAfterSubmit(opened, submitted), opened);
+	// the same finding opened again is a new draft, with its own reason
+	const again = { slug: 'alex', id: 'f_0000000000000001' };
+	assert.equal(draftAfterSubmit(again, submitted), again);
+	assert.equal(draftAfterSubmit(null, submitted), null);
 });

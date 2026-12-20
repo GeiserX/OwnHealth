@@ -51,6 +51,40 @@ pub fn withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
     )
 }
 
+/// SQL that is true when the ClinVar event `event` (a `genome_event` alias) rests on a finding the person
+/// withdrew at the instant `param` (null: now): the finding its `old.fact_id` names, or one of its dataset
+/// whose variant carries the event's ClinVar variation. Such an event leaves every reader, REST and MCP,
+/// as the finding left every other read, and comes back with a restore.
+pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
+    if !on_file {
+        return "false".into();
+    }
+    format!(
+        "exists (select 1 from genome_finding gw where gw.dataset_id = {event}.dataset_id \
+         and gw.profile_id = {event}.profile_id and (gw.fact_id = {event}.old ->> 'fact_id' \
+         or exists (select 1 from jsonb_array_elements(case when jsonb_typeof(gw.fact -> 'variants') = 'array' \
+         then gw.fact -> 'variants' else '[]'::jsonb end) v where v ->> 'clinvar_variation_id' = {event}.variation_id::text)) \
+         and {})",
+        withdrawn_sql("gw", param, on_file)
+    )
+}
+
+/// Whether a withdrawal of the profile began or ended after `at`. A paged read pinned at `at` then no
+/// longer holds the findings the person allows now: its next page is refused rather than resumed.
+pub async fn changed_since(conn: &mut PgConnection, profile_id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+    if !on_file(&mut *conn).await? {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from genome_finding_withdrawal where profile_id = $1 \
+         and (withdrawn_at > $2 or restored_at > $2))",
+    )
+    .bind(profile_id)
+    .bind(at)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// The reason as stored: trimmed, 1 to [`REASON_MAX`] characters, no control characters other than a
 /// line break or a tab.
 pub fn clean_reason(raw: &str) -> Result<String> {

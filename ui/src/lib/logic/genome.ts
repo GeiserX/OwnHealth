@@ -269,3 +269,9 @@ export function releaseParts(dbVersions: Record<string, string>, clinvarNow: str
 		.map(([k, v]) => (k === 'clinvar' ? `ClinVar ${clinvarNow ?? v}` : `CPIC ${v}`));
 	return clinvarNow && !('clinvar' in dbVersions) ? [...parts, `ClinVar ${clinvarNow}`] : parts;
 }
+
+/** The withdrawal draft once a submission ends: the submitted draft closes, a draft opened meanwhile
+ * (another finding, another profile) stays open. Drafts are compared by identity. */
+export function draftAfterSubmit<D>(current: D | null, submitted: D): D | null {
+	return current === submitted ? null : current;
+}

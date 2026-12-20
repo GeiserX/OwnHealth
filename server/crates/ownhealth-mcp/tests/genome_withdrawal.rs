@@ -51,3 +51,80 @@ async fn a_withdrawn_finding_leaves_comparison_events_and_its_source() -> R {
     assert_eq!(e["code"], "unknown", "{e}");
     Ok(())
 }
+
+/// The genes of a get_genome_findings answer.
+fn genes(page: &serde_json::Value) -> Vec<String> {
+    page["data"]["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["gene"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// A read as of an instant before the withdrawal answers for that instant: it still cites the finding,
+/// as the app's own history does. A read for now leaves it out.
+#[tokio::test]
+async fn a_read_as_of_before_the_withdrawal_still_cites_the_finding() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    let fact_id: String = sqlx::query_scalar("select fact_id from genome_finding where src_id = $1")
+        .bind(w.s("slco1b1"))
+        .fetch_one(&mut *c)
+        .await?;
+    let before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *c).await?;
+    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &fact_id, "a lab artefact", None).await?;
+    let cl = w.connect(&w.tok().await?).await?;
+    let now = cl
+        .call_tool("get_genome_findings", json!({"profile": "alex"}))
+        .await?
+        .ok();
+    assert!(!genes(&now).contains(&"SLCO1B1".to_string()), "{now}");
+    let as_of = before.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let then = cl
+        .call_tool("get_genome_findings", json!({"profile": "alex", "as_of": as_of}))
+        .await?
+        .ok();
+    assert!(genes(&then).contains(&"SLCO1B1".to_string()), "{then}");
+    Ok(())
+}
+
+/// A cursor taken before a withdrawal (or a restore) of the profile is refused: its pages read the
+/// store as of the first page, which would still show the finding. The agent starts over.
+#[tokio::test]
+async fn a_cursor_from_before_a_withdrawal_is_refused() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    for i in 0..300 {
+        let o = obs(
+            &format!("Analito {i} de prueba"),
+            "50",
+            Some("mg/dL"),
+            &format!("analyte_{i:03}"),
+            None,
+            &format!("2026-03-1{}", i % 9),
+        );
+        add_obs(&mut c, alex, o, None).await?;
+    }
+    let fact_id: String = sqlx::query_scalar("select fact_id from genome_finding where src_id = $1")
+        .bind(w.s("slco1b1"))
+        .fetch_one(&mut *c)
+        .await?;
+    let cl = w.connect(&w.tok().await?).await?;
+    let args = json!({"profile": "alex", "query": "Analito"});
+    let first = cl.call_tool("search_observations", args.clone()).await?.ok();
+    let cursor = first["next_cursor"].as_str().map(str::to_string);
+    assert!(cursor.is_some(), "{first}");
+    let mut next = args.clone();
+    next["cursor"] = json!(cursor);
+    // Unchanged, the cursor works.
+    cl.call_tool("search_observations", next.clone()).await?.ok();
+    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &fact_id, "a lab artefact", None).await?;
+    let e = cl.call_tool("search_observations", next).await?.err();
+    assert_eq!(e["code"], "bad_input", "{e}");
+    // A fresh call works.
+    cl.call_tool("search_observations", args).await?.ok();
+    Ok(())
+}
