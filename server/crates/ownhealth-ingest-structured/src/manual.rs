@@ -53,9 +53,6 @@ pub struct ManualBuildIn<'a> {
     pub loinc: Option<&'a str>,
     pub value_code: Option<&'a str>,
     pub previous: Option<&'a Observation>,
-    /// A correction that says the value has no reference range: the previous range, its bounds and
-    /// the flag they gave are not carried over.
-    pub clear_range: bool,
 }
 
 /// What kind of value a person typed by hand.
@@ -363,7 +360,7 @@ pub async fn prepare_manual_observation(
         let typed = normalize::RangeInput::fresh(Some(&text), value_num, source_ucum.as_deref(), unit, &basis);
         let resolved = normalize::resolve_stored_range(&typed, &ctx)?;
         (basis, Some(resolved), Some(text))
-    } else if let Some((prev, mut basis)) = prev_with_basis.filter(|_| !input.clear_range) {
+    } else if let Some((prev, mut basis)) = prev_with_basis {
         if identity_changed {
             basis.keep_identity = false;
         }
@@ -541,7 +538,6 @@ pub async fn add_manual_observation_with_warnings(
             loinc: m.loinc,
             value_code: m.value_code,
             previous: previous.as_ref(),
-            clear_range: false,
         },
     )
     .await?;

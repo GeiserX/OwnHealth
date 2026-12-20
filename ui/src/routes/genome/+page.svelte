@@ -3,8 +3,8 @@
 	// Mockup screen #genome: findings imported from OwnGenome, with evidence levels, call_state, and
 	// sensitive findings behind the profile's consent switch. OwnHealth runs no genome engine.
 	import '#lib/components/pages2/pages2.css';
-	import { dismissReview, getGenomeView, getGenomeWithdrawn, listReview, lookupVariant, restoreGenomeFinding, setGenomeConsent, withdrawGenomeFinding } from '#lib/api';
-	import type { GenomeFindingFull, GenomeView, GenomeWithdrawn, GenomeWithdrawnItem, PgxStale, ReviewItem } from '#lib/api/types';
+	import { dismissReview, getGenomeView, listReview, lookupVariant, setGenomeConsent } from '#lib/api';
+	import type { GenomeFindingFull, GenomeView, PgxStale, ReviewItem } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
@@ -19,7 +19,7 @@
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
 	import { genomeEmpty, gridCall, limitLines, releaseParts, resultCell as resultCellOf, svNote } from '#lib/logic/genome';
 	import { reinterpText } from '#lib/logic/inbox';
-	import { app, currentProfile } from '#lib/state/app.svelte';
+	import { currentProfile } from '#lib/state/app.svelte';
 
 	const OWNGENOME = 'https://github.com/GeiserX/OwnGenome';
 
@@ -31,13 +31,6 @@
 	const prof = $derived(currentProfile());
 	const gen = new Loader<GenomeView>();
 	const alerts = new Loader<ReviewItem[]>();
-	// Findings the person withdrew as known to be wrong: listed apart, with the reason, and restorable.
-	const wd = new Loader<GenomeWithdrawn>();
-	// The open withdrawal form, kept with the profile it was opened for: a profile switch closes it, so a
-	// reason written about one person's finding is never submitted on another's with the same fact id.
-	let withdrawing = $state<{ slug: string; id: string } | null>(null);
-	let wdReason = $state('');
-	let wdBusy = $state(false);
 	let actionError = $state<string | null>(null);
 	let lookupOpen = $state(false);
 	let rsid = $state('');
@@ -67,52 +60,8 @@
 	function load() {
 		const slug = prof?.slug;
 		if (!slug) return;
-		if (withdrawing && withdrawing.slug !== slug) {
-			withdrawing = null;
-			wdReason = '';
-		}
 		gen.run(() => getGenomeView(slug, i18n.lang), slug);
 		alerts.run(async () => (await listReview({ status: 'open', profile: slug, kind: 'genome_reinterpretation' })).items, slug);
-		wd.run(() => getGenomeWithdrawn(slug), slug);
-	}
-
-	const drafting = (id: string) => !!withdrawing && withdrawing.slug === prof?.slug && withdrawing.id === id;
-
-	function openWithdraw(id: string) {
-		const slug = prof?.slug;
-		if (!slug) return;
-		withdrawing = { slug, id };
-		wdReason = '';
-		actionError = null;
-	}
-
-	async function withdraw(id: string) {
-		const slug = prof?.slug;
-		if (!slug || !wdReason.trim() || !canWrite || !drafting(id)) return;
-		actionError = null;
-		wdBusy = true;
-		try {
-			await withdrawGenomeFinding(slug, id, wdReason.trim());
-			withdrawing = null;
-			load();
-		} catch (e) {
-			actionError = errText(e);
-		} finally {
-			wdBusy = false;
-		}
-	}
-
-	// Names the withdrawal on screen: if someone has since withdrawn the finding again, the server refuses.
-	async function restore(w: GenomeWithdrawnItem) {
-		const slug = prof?.slug;
-		if (!slug) return;
-		actionError = null;
-		try {
-			await restoreGenomeFinding(slug, w.fact_id, w.withdrawal_id);
-			load();
-		} catch (e) {
-			actionError = errText(e);
-		}
 	}
 	$effect(() => {
 		void prof?.slug;
@@ -174,8 +123,6 @@
 	const empty = $derived(!!g && genomeEmpty(g, !!ds));
 	const denied = $derived(gen.error instanceof ApiError && gen.error.status === 403);
 	const canRaw = $derived(prof?.scopes.includes('read:genome_raw') ?? false);
-	// Withdrawing a finding changes the record: not for a viewer, never from a token session.
-	const canWrite = $derived(!!prof && prof.role !== 'viewer' && app.me?.auth.kind !== 'token');
 	const catLabel = (c: string) => (t('i2_cat_' + c) === 'i2_cat_' + c ? c : t('i2_cat_' + c));
 	const findingById = (id: string) => g?.findings.find((f) => f.id === id) ?? null;
 	// The PGx gene grid: one box per CPIC gene, with its call or why there is none.
@@ -346,19 +293,6 @@
 									<button class="btn sm" onclick={() => consent(false)}>{t('i2_hide_btn')}</button>
 								</div>
 							{/if}
-							{#if canWrite && !drafting(f.id)}
-								<div style="margin-top:4px"><button class="btn sm" onclick={() => openWithdraw(f.id)}>{t('gen_wd_btn')}</button></div>
-							{/if}
-							{#if canWrite && drafting(f.id)}
-								<form use:appForm class="wdform" onsubmit={(e) => { e.preventDefault(); withdraw(f.id); }} use:focusOnOpen={{ oncancel: () => (withdrawing = null) }}>
-									<label for="wd-{f.id}" class="dim">{t('gen_wd_q')}</label>
-									<textarea id="wd-{f.id}" class="p2in" rows="2" maxlength="2000" required autocomplete="off" bind:value={wdReason}></textarea>
-									<div class="p2row">
-										<button class="btn sm pri" type="submit" disabled={wdBusy || !wdReason.trim()}>{t('gen_wd_go')}</button>
-										<button class="btn sm" type="button" onclick={() => (withdrawing = null)}>{t('i2_cancel')}</button>
-									</div>
-								</form>
-							{/if}
 						</td>
 					</tr>
 				{/each}
@@ -386,27 +320,6 @@
 		{/if}
 	</div>
 	{#if sensitiveShown.length}<div class="sr-only" role="status">{t('i2_sens_shown')}</div>{/if}
-{/if}
-{#if !gen.error && (wd.error || wd.data?.items.length || wd.data?.withheld)}
-	<section class="card wdlist" aria-labelledby="wd-h">
-		<div class="gh"><h2 id="wd-h">{t('gen_wd_t')}</h2><span class="dim">{t('gen_wd_d')}</span></div>
-		{#if wd.error}
-			<div class="p2row" role="alert"><span class="p2err">{errText(wd.error)}</span><button class="btn sm" onclick={() => prof?.slug && wd.run(() => getGenomeWithdrawn(prof.slug), prof.slug)}>{t('retry')}</button></div>
-		{/if}
-		<ul>
-			{#each wd.data?.items ?? [] as w (w.fact_id)}
-				<li>
-					<span class="chip" title={w.category}>{catLabel(w.category)}</span>
-					<b>{w.gene ?? '—'}</b>
-					<span class="muted">{resultCellOf(w, t, tf)}</span>
-					<span class="dim">· {tf('gen_wd_on', { date: day(w.withdrawn_at) })}</span>
-					<div class="wdreason">{w.reason}</div>
-					{#if canWrite}<button class="btn sm" onclick={() => restore(w)}>{t('gen_wd_restore')}</button>{/if}
-				</li>
-			{/each}
-		</ul>
-		{#if wd.data?.withheld}<div class="dim" style="font-size:11.5px">{tf('gen_wd_hidden', { n: String(wd.data.withheld) })}</div>{/if}
-	</section>
 {/if}
 <!-- Outside the findings branch: a genome with nothing to report can still carry a reclassified variant. -->
 {#if !gen.error && g && prof}
@@ -588,41 +501,6 @@
 		margin-top: 3px;
 		font-size: 11.5px;
 		color: var(--watch);
-	}
-	.wdform {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		margin-top: 6px;
-	}
-	.wdform textarea {
-		width: 100%;
-		min-width: 180px;
-	}
-	.wdlist {
-		margin-top: 12px;
-	}
-	.wdlist ul {
-		list-style: none;
-		margin: 0;
-		padding: 0;
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-		font-size: 12.5px;
-	}
-	.wdlist li {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		gap: 4px 8px;
-		padding-bottom: 8px;
-		border-bottom: 1px solid var(--line);
-	}
-	.wdreason {
-		flex-basis: 100%;
-		white-space: pre-wrap;
-		overflow-wrap: anywhere;
 	}
 	.promo {
 		border-color: rgba(60, 186, 221, 0.35);

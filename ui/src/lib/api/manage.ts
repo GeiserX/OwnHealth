@@ -14,9 +14,7 @@ import type {
 	DrugCheckView,
 	GenomeEvents,
 	GenomeView,
-	GenomeWithdrawn,
 	Household,
-	IsoDateTime,
 	PasskeyOut,
 	RecordOut,
 	Role,
@@ -49,7 +47,7 @@ export const listRecords = (profile: string, kind: RecordOut['kind'], history = 
 	get<{ items: RecordOut[] }>(`${p(profile)}/records/${kind}`, history ? { history: true } : undefined);
 
 // Manual entry and corrections (backend api/records.py). A correction is a new version; the old one stays.
-export type ManualObservationIn = { name: string; value: string; value_cmp?: '<' | '<=' | '>' | '>=' | null; unit?: string | null; ref_low?: string | number | null; ref_high?: string | number | null; ref_text?: string | null; effective_at: string; note?: string | null; loinc?: string | null; category?: string | null; value_code?: string | null; corrects?: Uuid; clear_range?: boolean; reason?: string };
+export type ManualObservationIn = { name: string; value: string; value_cmp?: '<' | '<=' | '>' | '>=' | null; unit?: string | null; ref_low?: string | number | null; ref_high?: string | number | null; ref_text?: string | null; effective_at: string; note?: string | null; loinc?: string | null; category?: string | null; value_code?: string | null; corrects?: Uuid; reason?: string };
 export const addManualObservation = (profile: string, body: ManualObservationIn) =>
 	post<{ id: Uuid; src: string; status: string }>(`${p(profile)}/manual-observations`, body);
 /** Withdraw a lab value (typed in error, or read wrongly): it turns retracted with the reason; nothing is deleted. */
@@ -136,17 +134,6 @@ export const getGenomeEvents = (profile: string) => get<GenomeEvents>(`${p(profi
 export const setGenomeConsent = (profile: string, body: { ui?: boolean; agents?: boolean }) =>
 	post<{ ui: boolean; agents: boolean }>(`${p(profile)}/genome/consent`, body);
 export const lookupVariant = (profile: string, rsid: string) => get<Record<string, unknown>>(`${p(profile)}/genome/variant`, { rsid });
-/** The findings withdrawn now, with their reasons; findings the gate withholds are only counted. */
-export const getGenomeWithdrawn = (profile: string) => get<GenomeWithdrawn>(`${p(profile)}/genome/withdrawn`);
-/** Withdraw one genome finding known to be wrong. It leaves the page, the drug check, the summary and MCP. */
-export const withdrawGenomeFinding = (profile: string, factId: string, reason: string) =>
-	post<{ fact_id: string; withdrawal_id: string; reason: string; withdrawn_at: IsoDateTime }>(`${p(profile)}/genome/findings/${encodeURIComponent(factId)}/withdraw`, { reason });
-/** Restore a withdrawn finding. `withdrawalId` names the withdrawal reviewed; a newer one answers 409. */
-export const restoreGenomeFinding = (profile: string, factId: string, withdrawalId: string) =>
-	post<{ fact_id: string; withdrawal_id: string; restored_at: IsoDateTime }>(
-		`${p(profile)}/genome/findings/${encodeURIComponent(factId)}/restore`,
-		{ withdrawal_id: withdrawalId }
-	);
 
 export const getDrugCheckView = (profile: string, drug: string, lang?: string) =>
 	get<DrugCheckView>(`${p(profile)}/drug-check`, { drug, lang });

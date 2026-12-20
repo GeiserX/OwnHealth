@@ -14,7 +14,6 @@ pub mod schema;
 pub mod sensitive;
 pub mod synthetic;
 pub mod vcf;
-pub mod withdrawal;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;

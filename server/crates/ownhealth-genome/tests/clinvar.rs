@@ -783,31 +783,6 @@ async fn a_later_genome_file_confirms_an_open_chip_alert() -> R {
     Ok(())
 }
 
-/// A finding the person withdrew supplies no carried allele to a facts-only comparison: a later ClinVar
-/// change at its site stores no event and raises no alert (genomics.md 9; `withdrawal.rs`).
-#[tokio::test]
-async fn a_withdrawn_chip_finding_is_not_compared() -> R {
-    let e = env().await?;
-    let mut c = e.conn().await?;
-    let alex = e.profile("alex");
-    let chip = alex_chip();
-    e.seed(&mut c, "alex", &chip, &[]).await?;
-    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
-    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
-    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
-    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
-    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
-    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
-    let lct_events: i64 =
-        sqlx::query_scalar("select count(*) from genome_event where profile_id = $1 and variation_id = 900020")
-            .bind(alex)
-            .fetch_one(&mut *c)
-            .await?;
-    assert_eq!(lct_events, 0);
-    assert_eq!(lct_items(&mut c, alex).await?, vec![]);
-    Ok(())
-}
-
 /// Retract Alex's genome file of `assay` the way the retract route does: the open items of the file
 /// are handed over or dismissed, then the file is retracted.
 /// A retraction of the assay's genome file, in one transaction as the route runs it.

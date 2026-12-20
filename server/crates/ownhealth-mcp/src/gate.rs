@@ -442,19 +442,14 @@ pub(crate) async fn hidden_reasons_for(
         }
     }
 
-    // A finding the person withdrew is unknown to an agent, even by a source handle it kept from before.
-    let on_file = ownhealth_genome::withdrawal::on_file(&mut *conn).await?;
-    let sql = format!(
-        "select f.src_id, f.profile_id, f.sensitive, f.adult_onset, f.carrier, {} from genome_finding f \
-         where f.src_id = any($1)",
-        ownhealth_genome::withdrawal::withdrawn_sql("f", "null", on_file)
-    );
-    let rows: Vec<(String, Uuid, bool, bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(sql))
-        .bind(&ids)
-        .fetch_all(&mut *conn)
-        .await?;
-    for (sid, profile_id, sensitive, adult_onset, carrier, withdrawn) in rows {
-        if profile_id != pid || withdrawn {
+    let rows: Vec<(String, Uuid, bool, bool, bool)> = sqlx::query_as(
+        "select src_id, profile_id, sensitive, adult_onset, carrier from genome_finding where src_id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (sid, profile_id, sensitive, adult_onset, carrier) in rows {
+        if profile_id != pid {
             hide(&mut out, &sid, Why::Foreign);
         }
         need(&mut out, &sid, "read:genome");
