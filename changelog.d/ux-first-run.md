@@ -1,0 +1,1 @@
+- **A first step on a new dashboard.** A profile with no data shows a get-started card with buttons: upload a lab report, add a value by hand (it opens the form on Biomarkers), set up an inbox, import genome results and add a family member. A viewer sees no buttons (#443).
