@@ -1244,6 +1244,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         lang: known_lang(Some(lang)).into(),
         inactive: false,
         assumed_not_pregnant: false,
+        pregnancy_range_sent: false,
         keep_identity: false,
         carried_ucum: None,
         reexpressed: false,
@@ -1669,6 +1670,7 @@ fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(Re
     moved.carried_ucum.clone_from(&row.basis.carried_ucum);
     moved.reexpressed = row.basis.reexpressed;
     moved.unit_cleared = row.basis.unit_cleared;
+    moved.pregnancy_range_sent = row.basis.pregnancy_range_sent;
     Ok(Some((moved, again_pick.cloned())))
 }
 
@@ -1695,7 +1697,7 @@ fn decide_with(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutco
     } else if check
         .as_ref()
         .is_some_and(|c| c.reason.as_deref() == Some("assumed_not_pregnant"))
-        || (row.basis.assumed_not_pregnant
+        || (row.basis.pregnancy_range_sent_beside()
             && row.basis.source == BoundsSource::Received
             && ctx.pregnancy() == Pregnancy::Unknown
             && !matches!(outcome, RangeOutcome::None))
@@ -1787,9 +1789,10 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
     let received = basis.source == BoundsSource::Received;
     let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
 
-    // received bounds the source sent beside a range for pregnancy, judged on the assumption she
-    // was not pregnant: a pregnancy recorded since leaves them unjudged too
-    if received && basis.assumed_not_pregnant && ctx.pregnant() && !unjudged {
+    // received bounds the source sent beside a range for pregnancy: a pregnancy recorded on the
+    // row's date leaves them unjudged, on every re-derivation (the bit is the resource's, never the
+    // last judgement's)
+    if received && basis.pregnancy_range_sent_beside() && ctx.pregnant() && !unjudged {
         unjudged = true;
         check = Some(pregnancy_unjudged_check());
     }
@@ -2593,12 +2596,8 @@ pub fn judge<'c>(
                 .as_ref()
                 .is_none_or(|b| b.source == BoundsSource::Received)
         {
-            let picked = crate::pick_sent_range_in(
-                &sent_ranges(resource, part, obs.loinc.as_deref())?,
-                &ctx,
-                orig_fhir_unit.as_deref(),
-                lang,
-            );
+            let ranges = sent_ranges(resource, part, obs.loinc.as_deref())?;
+            let picked = crate::pick_sent_range_in(&ranges, &ctx, orig_fhir_unit.as_deref(), lang);
             let bounds = picked.low.is_some() || picked.high.is_some();
             // received bounds are on the scale of the unit sent with them, else on the original
             // FHIR value's unit (never the reviewer's edited unit, and None if marked unitless);
@@ -2631,6 +2630,9 @@ pub fn judge<'c>(
                 basis.carried_ucum.clone_from(&prev.carried_ucum);
                 basis.reexpressed = prev.reexpressed;
             }
+            // the resource sent a range for pregnancy: the judge decides on the new date whether
+            // it is assumed away or leaves the row unjudged (issue 432)
+            basis.pregnancy_range_sent = crate::sent_pregnancy_range(&ranges);
             obs.ref_low = picked.low;
             obs.ref_high = picked.high;
             obs.printed_ref_range = picked.text;
@@ -3090,13 +3092,12 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             }
             derived
         };
-        let mut changed = diff(r, &derived, &resolved);
-        // a recorded pregnancy that leaves the row unjudged brings its label (issue 432)
+        let changed = diff(r, &derived, &resolved);
+        // a recorded pregnancy that leaves the row unjudged brings its label (issue 432). The new
+        // label rewrites the row but is never listed as a change: the list would say why
         let mut sensitivity = r.sensitivity.clone();
-        if resolved.label_sensitivity(&mut sensitivity) {
-            changed.insert("sensitivity".into(), json!([r.sensitivity, sensitivity]));
-        }
-        if changed.is_empty() {
+        let relabelled = resolved.label_sensitivity(&mut sensitivity);
+        if changed.is_empty() && !relabelled {
             continue;
         }
         let new = ObservationIn {
@@ -3259,6 +3260,7 @@ mod tests {
             lang: "en".into(),
             inactive: false,
             assumed_not_pregnant: false,
+            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: Some(c.into()),
             reexpressed: false,
@@ -3712,6 +3714,7 @@ mod tests {
             lang: "en".into(),
             inactive: false,
             assumed_not_pregnant: false,
+            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,

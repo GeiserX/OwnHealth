@@ -173,6 +173,11 @@ pub struct RefBasis {
     /// (issue 432). A pregnancy recorded later makes `rederive` drop that judgment.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub assumed_not_pregnant: bool,
+    /// When true, the source sent a range for pregnancy beside the received bounds (issue 432). It
+    /// belongs to the resource, so it survives every re-derivation: whatever the pregnancy record
+    /// says on the row's date decides each time whether the bounds judge, assume, or stay unjudged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pregnancy_range_sent: bool,
     /// When true, the row's `loinc` and `alias_group` were explicitly chosen by a reviewer (e.g.
     /// archive approval identity edit or proposal accept) and are preserved across `rederive`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -202,6 +207,14 @@ pub struct RefBasis {
     /// note such as `(calc)`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_method: bool,
+}
+
+impl RefBasis {
+    /// Whether the source sent a range for pregnancy beside these received bounds: the resource's
+    /// bit, or a judgement stored before the bit existed that assumed no pregnancy (issue 432).
+    pub fn pregnancy_range_sent_beside(&self) -> bool {
+        self.pregnancy_range_sent || self.assumed_not_pregnant
+    }
 }
 
 fn laboratory() -> String {

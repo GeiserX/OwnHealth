@@ -876,6 +876,14 @@ async fn observation_input(
                 observation.ref_applies = judged.ref_applies;
                 observation.interpretation = judged.interpretation;
                 observation.ref_basis = judged.ref_basis;
+                // a label the judgement added (a recorded pregnancy that leaves the row unjudged,
+                // issue 432) goes with it; labels are only ever added here
+                for label in judged.sensitivity {
+                    if !observation.sensitivity.contains(&label) {
+                        observation.sensitivity.push(label);
+                    }
+                }
+                observation.sensitivity.sort();
             }
             observation
         } else {

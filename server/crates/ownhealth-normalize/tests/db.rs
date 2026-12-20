@@ -2087,6 +2087,8 @@ async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged_and_labelle
     assert_eq!((flag, low), (None, None), "{basis:?}");
     assert_eq!(labels, ["reproductive"]);
     assert_eq!(basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")), None);
+    // a second pass during the same pregnancy finds nothing to change
+    assert_eq!(rederive(&mut tx, Some(sam), None).await?, 0);
 
     log::retract(&mut tx, kinds::PREGNANCY_EPISODE, sam, episode.id, "synthetic").await?;
     assert_eq!(rederive(&mut tx, Some(sam), None).await?, 1);

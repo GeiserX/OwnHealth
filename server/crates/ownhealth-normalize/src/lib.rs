@@ -288,13 +288,7 @@ pub fn sent_assumes_not_pregnant(sent: &[SentRange], picked: &SentRange, ctx: &J
 /// range for pregnancy (no range judges, and the row takes the `reproductive` label),
 /// [`PregnancyEffect::Assumed`] when nothing is recorded and a general range was picked beside one.
 pub fn sent_pregnancy_effect(sent: &[SentRange], picked: &SentRange, ctx: &JudgingContext) -> PregnancyEffect {
-    let pregnancy_sent = sent.iter().any(|r| {
-        r.applies
-            .as_ref()
-            .and_then(|a| a.get("pregnancy"))
-            .is_some_and(|v| v.as_bool() == Some(true))
-    });
-    if !pregnancy_sent {
+    if !sent_pregnancy_range(sent) {
         PregnancyEffect::None
     } else if ctx.pregnant() {
         PregnancyEffect::Unjudged
@@ -303,6 +297,17 @@ pub fn sent_pregnancy_effect(sent: &[SentRange], picked: &SentRange, ctx: &Judgi
     } else {
         PregnancyEffect::None
     }
+}
+
+/// Whether the source sent a range for pregnancy among `sent` (`appliesTo` pregnant or a trimester,
+/// read by `fhir::mapping::sent_applies`). Stored as `RefBasis::pregnancy_range_sent`.
+pub fn sent_pregnancy_range(sent: &[SentRange]) -> bool {
+    sent.iter().any(|r| {
+        r.applies
+            .as_ref()
+            .and_then(|a| a.get("pregnancy"))
+            .is_some_and(|v| v.as_bool() == Some(true))
+    })
 }
 
 /// [`pick_sent_range`] with the original FHIR value unit (`value_unit`) and resource language
@@ -1352,6 +1357,7 @@ mod tests {
             lang: "en".into(),
             inactive: false,
             assumed_not_pregnant: false,
+            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
