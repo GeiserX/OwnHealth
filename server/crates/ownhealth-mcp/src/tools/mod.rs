@@ -1242,6 +1242,21 @@ async fn run(
         .filter(|c| v2 || !c.is_empty())
     {
         let page = v2_contract::decode_page(&secret, &qhash, cursor)?;
+        // A later page reads the store as of the first page's instant, so a finding withdrawn (or
+        // restored) since then would still show (or stay hidden) on it: such a cursor is refused and
+        // the agent starts over. A read with an explicit as_of answers for that instant and keeps paging.
+        if requested_as_of.is_none()
+            && let Some(p) = perm.as_ref()
+            && ownhealth_genome::withdrawal::changed_since(&mut *conn, p.profile.id, page.cutoff.with_timezone(&Utc))
+                .await?
+        {
+            return Err(ToolError::fix(
+                "bad_input",
+                "A genome finding was withdrawn or restored after the first page, so this cursor is out of date.",
+                "Repeat the call without cursor.",
+            )
+            .into());
+        }
         as_of.at = Some(page.cutoff);
         // later pages read shared relatives at the history the first page captured
         family_history = page.family_history;
@@ -1508,7 +1523,15 @@ async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) -> 
         .has("read:summary")
         .then(|| v2_contract::profile_source(&call.rt.settings.secret_key, call.principal, perm.profile.id));
     let ids = envelope::collect_v2_src_ids(&data);
-    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, profile_source.as_deref()).await?;
+    let hidden = gate::hidden_v2_reasons(
+        &mut *call.conn,
+        &perm,
+        policy,
+        &ids,
+        profile_source.as_deref(),
+        call.as_of.at_utc(),
+    )
+    .await?;
     Ok(gate::prune_v2(data, &hidden, withheld))
 }
 
@@ -1534,7 +1557,8 @@ async fn finish_envelope(
     {
         let g = gate::genome_gate(perm, access::today(), call.majority);
         let ids = collect_src_ids(&data);
-        let hidden = gate::hidden_reasons(&mut *call.conn, perm, g, &ids).await?;
+        // withdrawn as of the instant the answer reads the store, as its rows were read
+        let hidden = gate::hidden_reasons_for(&mut *call.conn, perm, g, &ids, false, call.as_of.at_utc()).await?;
         data = gate::prune(data, &hidden, &mut withheld);
     }
     let page_keys: Option<Vec<_>> = answer.keyset.as_ref().map(|page| {

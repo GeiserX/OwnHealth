@@ -237,7 +237,7 @@ async fn authorize_source(
     let hidden = if v2_inheriting {
         gate::hidden_v2_record_sources(conn, &perm, g, &citations).await?
     } else {
-        gate::hidden_reasons_for(conn, &perm, g, &citations, true).await?
+        gate::hidden_reasons_for(conn, &perm, g, &citations, true, None).await?
     };
     if let Some(why) = hidden.get(src_id) {
         if let Why::Scope(label) = why

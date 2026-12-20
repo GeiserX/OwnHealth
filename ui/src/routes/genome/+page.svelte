@@ -17,7 +17,7 @@
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
-	import { genomeEmpty, gridCall, limitLines, releaseParts, resultCell as resultCellOf, svNote } from '#lib/logic/genome';
+	import { draftAfterSubmit, genomeEmpty, gridCall, limitLines, releaseParts, resultCell as resultCellOf, svNote } from '#lib/logic/genome';
 	import { reinterpText } from '#lib/logic/inbox';
 	import { app, currentProfile } from '#lib/state/app.svelte';
 
@@ -91,9 +91,11 @@
 		if (!slug || !wdReason.trim() || !canWrite || !drafting(id)) return;
 		actionError = null;
 		wdBusy = true;
+		// this submission owns only the draft open now; one opened while it runs stays open
+		const draft = withdrawing;
 		try {
 			await withdrawGenomeFinding(slug, id, wdReason.trim());
-			withdrawing = null;
+			if (draft) withdrawing = draftAfterSubmit(withdrawing, draft);
 			load();
 		} catch (e) {
 			actionError = errText(e);
