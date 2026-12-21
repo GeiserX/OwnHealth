@@ -380,7 +380,7 @@ fn checked_variant_extent(v: &Value) -> Option<(i64, i64)> {
     if !(1..=GRCH38_MAX_POS).contains(&pos) {
         return None;
     }
-    let ref_len = s(v, "ref").map_or(1, |r| r.len().max(1)).try_into().ok()?;
+    let ref_len: i64 = s(v, "ref").map_or(1, |r| r.len().max(1)).try_into().ok()?;
     let over_ref = pos.checked_add(ref_len.checked_sub(1)?)?;
     if over_ref > GRCH38_MAX_POS {
         return None;
@@ -396,7 +396,7 @@ fn checked_variant_extent(v: &Value) -> Option<(i64, i64)> {
 /// its REF bases (a sequence deletion such as `AC>A` covers both). Gating and validation both use it.
 pub(crate) fn variant_extent(v: &Value) -> (i64, i64) {
     let pos = int_of(v.get("pos"));
-    let ref_len = s(v, "ref").map_or(1, |r| r.len().max(1)).try_into().unwrap_or(i64::MAX);
+    let ref_len: i64 = s(v, "ref").map_or(1, |r| r.len().max(1)).try_into().unwrap_or(i64::MAX);
     let over_ref = pos.saturating_add(ref_len.saturating_sub(1));
     let end = v.get("end").map_or(pos, |e| int_of(Some(e)));
     (pos, end.max(over_ref).max(pos))
