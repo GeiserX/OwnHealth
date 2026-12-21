@@ -119,6 +119,13 @@
 		form = '';
 		error = null;
 	};
+	// Each opening of the relative form takes the home country as it is now (the self profile's country
+	// may have changed, or the last relative was saved with another one); a name already typed keeps its draft.
+	const openRelative = () => {
+		form = 'relative';
+		error = null;
+		if (!nr.display_name.trim()) nr.country = homeCountry();
+	};
 	const canInvite = $derived(isOwner || unclaimed.length > 0);
 	const hasUnknown = $derived(!!hh.data && hh.data.members.some((m) => cols.some((c) => roleCell(hh.data!.grants, m, c.slug, manages(c.slug)) === '?')));
 	const manages = (slug: string) => !!hh.data?.profiles.find((p) => p.slug === slug)?.can_manage;
@@ -139,8 +146,8 @@
 	// Unenrolled invitee inline rename / remove state.
 	let renaming = $state<{ id: string; name: string } | null>(null);
 	let removing = $state<string | null>(null);
-	// Bumped after a rename or a removal, so the emergency contacts read their list again: a removed
-	// invitee drops out of it and a renamed one shows the new name.
+	// Bumped after a rename or a removal, so the emergency contacts read their list again in place: a
+	// removed invitee drops out of it, a renamed one shows the new name, and an open edit of another stays.
 	let membersChanged = $state(0);
 	function saveMemberName(e: SubmitEvent) {
 		e.preventDefault();
@@ -196,7 +203,7 @@
 		{#if me}<div class="sub">{tp('h1_fam_sub', cols.length, { hh: me.household.name })}</div>{/if}
 	</div>
 	<div class="right">
-		<button class="btn" onclick={() => (form === 'relative' ? closeForm() : ((form = 'relative'), (error = null)))} aria-expanded={form === 'relative'}>{t('fm_add')}</button>
+		<button class="btn" onclick={() => (form === 'relative' ? closeForm() : openRelative())} aria-expanded={form === 'relative'}>{t('fm_add')}</button>
 		<button class="btn pri" onclick={() => (form === 'invite' ? closeForm() : ((form = 'invite'), (error = null)))} aria-expanded={form === 'invite'} disabled={!canInvite} aria-describedby={canInvite ? undefined : 'fm-inv-why'}>{t('fm_invite')}</button>
 		{#if !canInvite && me}<span class="dim" id="fm-inv-why" style="font-size:11.5px;flex-basis:100%;text-align:right">{t('fm_inv_owner')}</span>{/if}
 	</div>
@@ -363,8 +370,8 @@
 										{#if renaming?.id === m.user_id}
 											<form class="p2row" style="gap:4px;align-items:center" use:appForm onsubmit={saveMemberName}>
 												<input type="text" required maxlength="80" autocomplete="off" aria-label={t('fm_member_rename')} bind:value={renaming.name} style="min-width:120px;max-width:180px" />
-												<button class="btn sm pri" type="submit" disabled={busy || !renaming.name.trim()}>{t('save')}</button>
-												<button class="btn sm" type="button" onclick={() => (renaming = null)}>{t('cancel')}</button>
+												<button class="btn sm pri" type="submit" disabled={busy || !renaming.name.trim()}>{t('fam_save')}</button>
+												<button class="btn sm" type="button" onclick={() => (renaming = null)}>{t('i2_cancel')}</button>
 											</form>
 										{:else}
 											{matrixRowLabel(m, hh.data.members, cols, t('h1_you'))}{#if m.invite_pending}<span class="dim">{' · ' + t('h1_invite_pending')}</span>{:else if m.enrolled === false}<span class="dim">{' · ' + t('h1_invite_expired')}</span>{/if}
@@ -373,7 +380,7 @@
 													{#if removing === m.user_id && m.can_remove}
 														<span class="dim" style="font-size:11px">{tf('fm_member_remove_confirm', { name: m.display_name })}</span>
 														<button class="btn sm danger" type="button" disabled={busy} onclick={() => confirmRemoveMember(m.user_id)}>{t('fm_member_remove')}</button>
-														<button class="btn sm" type="button" onclick={() => (removing = null)}>{t('cancel')}</button>
+														<button class="btn sm" type="button" onclick={() => (removing = null)}>{t('i2_cancel')}</button>
 													{:else}
 														{#if m.can_manage}<button class="btn sm" type="button" disabled={busy} onclick={() => { removing = null; renaming = { id: m.user_id, name: m.display_name }; }}>{t('fm_member_rename')}</button>{/if}
 														{#if m.can_remove}<button class="btn sm" type="button" disabled={busy} onclick={() => { renaming = null; removing = m.user_id; }}>{t('fm_member_remove')}</button>{/if}
@@ -407,7 +414,7 @@
 			<div class="note" style="margin-top:6px">{t('h1_grants_note')}</div>
 		</div>
 		{#if onScreen && hh.data}{#key onScreen.slug}<FamilyConsent profile={onScreen} manages={manages(onScreen.slug)} />{/key}{/if}
-		{#if me && onScreen?.role === 'owner' && !onScreen.break_glass}{#key `${onScreen.slug}:${membersChanged}`}<BreakGlassOwner profile={onScreen} household={hh.data} me={me.user.id} />{/key}{/if}
+		{#if me && onScreen?.role === 'owner' && !onScreen.break_glass}{#key onScreen.slug}<BreakGlassOwner profile={onScreen} household={hh.data} me={me.user.id} refresh={membersChanged} />{/key}{/if}
 	</div>
 </div>
 

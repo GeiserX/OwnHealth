@@ -10,7 +10,8 @@
     }
   },
   "db_versions": {
-    "cpic": "date"
+    "cpic": "date",
+    "cpic_sha256": "sha256_hex"
   },
   "drug": {
     "codes_as_received": {

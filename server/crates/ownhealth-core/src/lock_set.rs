@@ -14,6 +14,7 @@
 //! | 6 | Review items by id; a staged transfer after its proposal (`documents::import_transfer`) |
 //! | 7 | A held mail's `quarantine_item` row, for its release (`quarantine::lock_held`) |
 //! | 8 | Record-writer advisory locks, by profile and record table ([`lock_record_writers`]) |
+//! | 9 | Saved record versions (`observation`, `condition`, `appointment` and the other record tables): an archive batch's citation links (`archive::link_many`), a correction's old version (`lifecycle::lock_current`) |
 //!
 //! A path never waits for a lock of a lower step while it holds one of a higher step, and within a
 //! step it takes rows in key order. The order a path writes in, or answers in, is its own: a bulk
@@ -94,7 +95,9 @@
 //! [`own_rows_only`] for the demo seed. Rows of one table that two plans take one after the other are not
 //! refused: each plan sorts its own, and a ClinVar diff locks the earlier alerts of each variant in turn
 //! under its dataset lock. Source, dataset, study and review-item rows do not close the order (see
-//! `Rank::closes_the_order`).
+//! `Rank::closes_the_order`). Step 9 rows are taken outside this file and not recorded: a path that
+//! saves a version of a record it locked (a correction) takes the writer lock of its table first, so
+//! it never waits for that lock while it holds a row an archive batch waits for.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1311,8 +1314,8 @@ pub async fn lock_exports(conn: &mut PgConnection, profile: Uuid, kind: &str) ->
 /// Take `profile`'s record-writer lock of each record table in `tables`, in name order: the turn of every
 /// path that saves a new version of a record of that table (`records::add_record` and the care-plan
 /// writers), and of a check that compares saved records and must see none appear before it commits (an
-/// archive batch's citation links). The locks are the last of the review order and are held until the
-/// transaction ends. Outside a transaction the caller opens one: an advisory transaction lock taken
+/// archive batch's citation links). The locks are the last advisory locks of the review order, before
+/// only the saved record rows of step 9, and are held until the transaction ends. Outside a transaction the caller opens one: an advisory transaction lock taken
 /// there would end with its own statement.
 pub async fn lock_record_writers(conn: &mut PgConnection, profile: Uuid, tables: &[&str]) -> Result<()> {
     if tables.is_empty() {

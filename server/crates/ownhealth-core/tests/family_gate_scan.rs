@@ -1610,7 +1610,8 @@ impl Walk {
                 }
             }
             "AIndirection" => {
-                // `(m).sensitivity`: a field of a row is that relation's column
+                // `(m).sensitivity`: a field of a row is that relation's column. A row no relation in
+                // scope names (a trigger's `(new)`) is read as `new.sensitivity` is.
                 let rest = self.expr(n.get("arg"), scope) | self.expr(n.get("indirection"), scope);
                 let row = match present(n.get("arg")).and_then(kind) {
                     Some(("ColumnRef", c)) => items(c.get("fields")).iter().map(text).collect::<Vec<_>>(),
@@ -1619,6 +1620,7 @@ impl Walk {
                 let field = items(n.get("indirection")).iter().find_map(text);
                 match (row.as_slice(), field) {
                     ([Some(q)], Some(field)) if scope.rel(q).is_some() => qualified(scope, q, field),
+                    ([Some(q)], Some(field)) => rest || qualified(scope, q, field),
                     _ => rest,
                 }
             }
@@ -1650,6 +1652,32 @@ impl Walk {
                 }
                 args
             }
+            "AExpr" if concatenation(n) => {
+                // a string built with `||` (one a statement may `EXECUTE`) is read whole: its
+                // constant parts joined, as the `AConst` rule reads one string. When a part is not
+                // a constant the SQL cannot be read, so naming the table and its labels fails.
+                let mut parts = Vec::new();
+                operands(n, &mut parts);
+                let (mut carries, mut joined, mut constant) = (false, String::new(), true);
+                for part in parts {
+                    carries |= self.value(part, scope);
+                    match string_constant(part) {
+                        Some(s) => joined.push_str(s),
+                        None => {
+                            constant = false;
+                            joined.push(' ');
+                        }
+                    }
+                }
+                if names_labels().is_match(&joined) && names_family_member().is_match(&joined) {
+                    if constant {
+                        self.embedded(&joined);
+                    } else {
+                        self.unreadable = true;
+                    }
+                }
+                carries
+            }
             "AExpr" => {
                 let (left, right) = (self.expr(n.get("lexpr"), scope), self.expr(n.get("rexpr"), scope));
                 let op = items(n.get("name")).iter().rev().find_map(text).unwrap_or_default();
@@ -1673,6 +1701,35 @@ impl Walk {
             }
             _ => self.value(n, scope),
         }
+    }
+}
+
+/// Whether an `AExpr` is a binary `||`.
+fn concatenation(e: &Value) -> bool {
+    e["kind"].as_i64() == Some(1)
+        && present(e.get("lexpr")).is_some()
+        && items(e.get("name")).iter().rev().find_map(text) == Some("||")
+}
+
+/// The operands of a run of `||` in order: `'a' || x || 'b'` is `'a'`, `x`, `'b'`.
+fn operands<'v>(e: &'v Value, out: &mut Vec<&'v Value>) {
+    for side in ["lexpr", "rexpr"] {
+        let Some(operand) = present(e.get(side)) else {
+            continue;
+        };
+        match kind(operand) {
+            Some(("AExpr", inner)) if concatenation(inner) => operands(inner, out),
+            _ => out.push(operand),
+        }
+    }
+}
+
+/// A string constant's text, cast or not (`'a'`, `'a'::text`).
+fn string_constant(v: &Value) -> Option<&str> {
+    match kind(v)? {
+        ("AConst", c) => c.pointer("/val/Sval/sval").and_then(Value::as_str),
+        ("TypeCast", c) => present(c.get("arg")).and_then(string_constant),
+        _ => None,
     }
 }
 
@@ -3956,6 +4013,41 @@ fn sql_on_labels_the_parser_cannot_read_fails() {
     let found = migration_label_filters(&[("1.sql".to_string(), trigger.to_string())]);
     assert_eq!(found.len(), 1, "{found:#?}");
     assert!(found[0].contains("filters relatives"), "{found:#?}");
+    // #458: a trigger's row in parentheses is the same row
+    let found = migration_label_filters(&[(
+        "1.sql".to_string(),
+        trigger.replace("new.sensitivity", "(new).sensitivity"),
+    )]);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("filters relatives"), "{found:#?}");
+    // #458: SQL built from constant strings is read joined; with a part that is not a constant it
+    // cannot be read. No single part names both the table and its labels.
+    let dynamic = |sql: &str| {
+        format!(
+            "create function run(filter text) returns void language plpgsql as $$\n\
+             begin\n  execute {sql};\nend;\n$$;\n"
+        )
+    };
+    let joined = dynamic("'select id from family_member ' || 'where cardinality(sensitivity) = 0'");
+    let found = migration_label_filters(&[("1.sql".to_string(), joined)]);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("filters relatives"), "{found:#?}");
+    let cast = dynamic("'select id from family_member '::text || 'where ' || 'sensitivity = ''{}'''");
+    let found = migration_label_filters(&[("1.sql".to_string(), cast)]);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("filters relatives"), "{found:#?}");
+    let open = dynamic("'select id from family_member where ' || filter || ' and cardinality(sensitivity) = 0'");
+    let found = migration_label_filters(&[("1.sql".to_string(), open)]);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("cannot read"), "{found:#?}");
+    // a joined string that does not filter on the labels, and one that never names them, pass
+    for sql in [
+        "'select id from family_member ' || 'where sensitivity is not null'",
+        "'select id from family_member where ' || filter",
+    ] {
+        let found = migration_label_filters(&[("1.sql".to_string(), dynamic(sql))]);
+        assert!(found.is_empty(), "{sql}: {found:#?}");
+    }
 }
 
 /// The whole scan can go red: a violating file beside the real crates, and a violating migration after

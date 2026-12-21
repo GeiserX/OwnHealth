@@ -908,6 +908,9 @@ pub async fn land_held(
         }
         Ok(out)
     })?;
+    // Yield once so a cancellation that arrived while `in_place` blocked on disk I/O takes effect
+    // before `hold.release` or the caller's transaction commit can write to Postgres.
+    tokio::task::yield_now().await;
     hold.release(conn).await?;
     Ok(Some(landed))
 }

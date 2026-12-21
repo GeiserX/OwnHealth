@@ -271,6 +271,73 @@ async fn an_end_before_the_start_is_refused_for_every_record_kind() -> R {
     Ok(())
 }
 
+/// A value typed by hand can name its lab (#416): the trend shows it as it shows an imported value's,
+/// a correction that names none keeps it, and one that names another changes it. A lab longer than
+/// 120 characters is refused.
+#[tokio::test]
+async fn a_hand_entered_value_shows_the_lab_it_names() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/manual-observations";
+    let body = json!({"name": "Ácido úrico", "value": "5.0", "unit": "mg/dL", "date": "2021-03-01", "lab": "  Synthetic Lab North  "});
+    let (s, first) = post(&a, "alex", uri, body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let group = first["alias_group"].as_str().unwrap_or_default().to_string();
+    let trend_labs = async || -> anyhow::Result<Vec<Value>> {
+        let (s, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}&window=all")).await?;
+        anyhow::ensure!(s == StatusCode::OK, "{trend}");
+        Ok(trend["points"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|p| p["lab"].clone())
+            .collect())
+    };
+    assert_eq!(trend_labs().await?, [json!("Synthetic Lab North")]);
+
+    let fix = |extra: Value, id: &Value| {
+        let mut b = json!({"name": "Ácido úrico", "value": "5.1", "unit": "mg/dL", "date": "2021-03-01", "corrects": id, "reason": "typo"});
+        b.as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        b
+    };
+    let (s, kept) = post(&a, "alex", uri, fix(json!({}), &first["id"])).await?;
+    assert_eq!(s, StatusCode::CREATED, "{kept}");
+    assert_eq!(trend_labs().await?, [json!("Synthetic Lab North")]);
+    let (s, moved) = post(
+        &a,
+        "alex",
+        uri,
+        fix(json!({"value": "5.2", "lab": "Synthetic Lab South"}), &kept["id"]),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{moved}");
+    assert_eq!(trend_labs().await?, [json!("Synthetic Lab South")]);
+
+    // no lab: none shown
+    let (s, plain) = post(
+        &a,
+        "alex",
+        uri,
+        json!({"name": "Ácido úrico", "value": "4.8", "unit": "mg/dL", "date": "2021-04-01"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{plain}");
+    assert_eq!(trend_labs().await?, [json!("Synthetic Lab South"), Value::Null]);
+
+    let long = "L".repeat(121);
+    let (s, refused) = post(
+        &a,
+        "alex",
+        uri,
+        json!({"name": "Ácido úrico", "value": "4.9", "date": "2021-05-01", "lab": long}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    Ok(())
+}
+
 /// A value typed in error is withdrawn from the biomarker screen: the row turns retracted with its
 /// reason and leaves the trend; nothing is deleted. A reason is required, another profile's value or
 /// one the writer may not read is unknown, and a viewer cannot withdraw.
@@ -5433,8 +5500,6 @@ struct Fix {
     ref_high: Option<i64>,
     /// the stored flag and high bound after this step, when the case pins them
     want_flag: Option<Option<&'static str>>,
-    /// override `want_flag` on `Fixer::Mcp` only (for pre-existing MCP `printed_flag` inheritance)
-    mcp_want_flag: Option<Option<&'static str>>,
     want_high: Option<Option<i64>>,
 }
 
@@ -5446,7 +5511,6 @@ const FIX: Fix = Fix {
     at: None,
     ref_high: None,
     want_flag: None,
-    mcp_want_flag: None,
     want_high: None,
 };
 
@@ -6359,11 +6423,8 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 Fix {
                     value: "5.1",
                     unit: Some("mmol/L"),
-                    // Assert None for Http and Structured, and Some("N") for MCP which
-                    // pre-existingly inherits `old.printed_flag` when `fields.flag` is omitted
-                    // (#370; ownhealth-mcp/src/tools/records/changes.rs:215-221, :741; :732 on main).
+                    // every writer drops the flag printed beside the old value, MCP too (#370)
                     want_flag: Some(None),
-                    mcp_want_flag: Some(Some("N")),
                     want_high: Some(None),
                     ..FIX
                 },
@@ -7726,12 +7787,7 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
                     break;
                 }
                 let row = fixpoint_row(&a, pid, tc.printed_name()).await?;
-                let expected_flag = if matches!(actual_fixer, Fixer::Mcp) {
-                    fix.mcp_want_flag.or(fix.want_flag)
-                } else {
-                    fix.want_flag
-                };
-                if let Some(flag) = expected_flag
+                if let Some(flag) = fix.want_flag
                     && row.interpretation.as_deref() != flag
                 {
                     failures.push(format!("{what} fix {n}: flag {:?}, want {flag:?}", row.interpretation));

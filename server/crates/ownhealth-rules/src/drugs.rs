@@ -818,7 +818,7 @@ pub async fn check_drug(
         "not_assessed": not_assessed,
         "limitations": limitations,
         "withheld": {"by_scope": by_scope},
-        "db_versions": {"cpic": retrieved},
+        "db_versions": {"cpic": retrieved, "cpic_sha256": crate::pack::cpic_snapshot_sha256()},
         "notice": t("drug.notice", &[])?,
     }))
 }

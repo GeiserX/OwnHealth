@@ -13,7 +13,7 @@ export type Field = [string, string, string, boolean];
 // The fields each kind asks for, in order. Only what names the record is required: a person who does not
 // know a date leaves it empty, so no date is ever made up.
 export const FIELDS: Record<EntryKind, Field[]> = {
-	observation: [['name', 'me_f_name', 'text', true], ['value', 'me_f_value', 'text', true], ['unit', 'me_f_unit', 'text', false], ['date', 'me_f_date', 'date', true], ['time', 'i2_a_time', 'time', false]],
+	observation: [['name', 'me_f_name', 'text', true], ['value', 'me_f_value', 'text', true], ['unit', 'me_f_unit', 'text', false], ['date', 'me_f_date', 'date', true], ['time', 'i2_a_time', 'time', false], ['lab', 'me_f_lab', 'text', false]],
 	// medication (slice 3): what, how much, when it is taken, since when, who prescribed it and why
 	medication: [
 		['name', 'med_f_name', 'text', true],

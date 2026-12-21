@@ -2,7 +2,8 @@
 	import { appForm } from '#lib/actions/appForm';
 	// One extracted row waiting in the review queue: the mockup's `.xr` grid, with accept, edit,
 	// reject (with a reason), "add alias" for unknown names, and quarantine for untrusted text.
-	import type { Check, ReviewItem } from '#lib/api/types';
+	import { ApiError, recheckReview } from '#lib/api/core';
+	import type { Check, ReviewItem, ReviewRecheck } from '#lib/api/types';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import AgentContext from '#lib/components/inbox/AgentContext.svelte';
@@ -82,6 +83,15 @@
 	const rowText = $derived(Object.values(pl.cells ?? {}).map((c) => c.text ?? '').join(' · '));
 
 	let mode = $state<'' | 'edit' | 'reject' | 'alias' | 'view'>('');
+	let rechecking = $state(false);
+	let currentChecks = $state<ReviewRecheck | null>(null);
+	const fhir = $derived(item.kind === 'candidate_row' && item.status === 'open' && (item.payload.src as { kind?: string } | undefined)?.kind === 'fhir_import');
+	async function recheck() {
+		rechecking = true;
+		currentChecks = null;
+		await run(async () => { currentChecks = await recheckReview(item.id); }, false);
+		rechecking = false;
+	}
 	let reason = $state('');
 	let alias = $state({ alias_group: '', loinc: '' });
 	let err = $state<{ text: string; raw: string } | null>(null);
@@ -93,7 +103,7 @@
 			await p();
 			if (close) mode = '';
 		} catch (e) {
-			err = { text: errText(e), raw: errRaw(e) };
+			err = { text: e instanceof ApiError && e.code === 'recheck_unavailable' ? t('i2_recheck_unavailable') : errText(e), raw: errRaw(e) };
 		}
 	}
 	function open(m: typeof mode) {
@@ -146,11 +156,21 @@
 			<button class="btn sm" onclick={() => open('view')} aria-expanded={mode === 'view'}>{t('i2_view')}</button>
 			<button class="btn sm no" onclick={() => run(ondiscard, false)} disabled={busy}>{t('i2_discard')}</button>
 		{:else}
+			{#if fhir}<button class="btn sm" onclick={recheck} disabled={busy || rechecking}>{t('i2_recheck_button')}</button>{/if}
 			<button class="btn sm ok" onclick={() => run(() => onaccept(), false)} disabled={busy} aria-label="{t('i2_accept')} {obs.printed_name}" title={t('i2_accept')}>✓</button>
 			<button class="btn sm" onclick={() => open('edit')} aria-expanded={mode === 'edit'}>{t('i2_edit')}</button>
 			<button class="btn sm no" onclick={() => open('reject')} aria-expanded={mode === 'reject'} aria-label="{t('i2_reject')} {obs.printed_name}" title={t('i2_reject')}>✕</button>
 		{/if}
 	</div>
+	{#if currentChecks}
+		<div class="why" role="status">
+			<strong>{t('i2_recheck_results')}</strong> · {currentChecks.effective_at ?? '—'} · {t('i2_recheck_' + currentChecks.effective_precision)}
+			<div>{t('i2_recheck_manual')}</div>
+			{#each reviewChecks(currentChecks.checks, []) as check}
+				<div class="muted">● {label(check) ?? t('i2_reason_other')}{#if extra(check)} · {extra(check)}{/if}</div>
+			{:else}<div>{t('i2_recheck_clear')}</div>{/each}
+		</div>
+	{/if}
 	{#each failed as c, i (i)}
 		<div class="why" style="color:{quarantined ? 'var(--out)' : 'var(--watch)'}" title={c.detail ?? undefined}>{quarantined ? '⚠' : '●'} {msg(c)}{#if extra(c)}<span class="dim"> · {extra(c)}</span>{/if}</div>
 	{/each}

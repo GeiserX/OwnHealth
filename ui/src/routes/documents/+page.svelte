@@ -4,6 +4,7 @@
 	// over the page text (needs read:documents_text; filenames are always searchable).
 	import '#lib/components/pages2/pages2.css';
 	import { page } from '$app/state';
+	import { goto } from '$app/navigation';
 	import { listDocuments, listJobs, retractDocument } from '#lib/api';
 	import type { DocumentSummary, JobInfo } from '#lib/api/types';
 	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
@@ -13,7 +14,7 @@
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { day, plain } from '#lib/components/pages2/fmt';
-	import { documentYears } from '#lib/logic/documents';
+	import { documentYears, withDocsQuery } from '#lib/logic/documents';
 	import { cgmDoc } from '#lib/logic/cgm_import';
 	import { t } from '#lib/i18n/index.svelte';
 	import { currentProfile } from '#lib/state/app.svelte';
@@ -25,12 +26,17 @@
 	let q = $state('');
 	let applied = $state('');
 	let type = $state('');
-	// ?q= from the top-bar search starts the search with that term.
+	// The search term lives in ?q=: the top-bar search, this page's search box and Clear all set it,
+	// so the list always shows what the address says and the same top-bar search applies again.
 	const urlQ = $derived(page.url.searchParams.get('q') ?? '');
 	$effect(() => {
 		q = urlQ;
 		applied = urlQ;
 	});
+	function search(term: string) {
+		applied = term.trim();
+		goto(withDocsQuery(page.url, term), { replace: true, reset: false });
+	}
 	let retracting = $state<string | null>(null);
 	let showingFacts = $state<string | null>(null);
 	let reason = $state('');
@@ -124,12 +130,12 @@
 	role="search"
 	onsubmit={(e) => {
 		e.preventDefault();
-		applied = q.trim();
+		search(q);
 	}}
 >
 	<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9aa3b2" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
 	<input autocomplete="off" bind:value={q} placeholder={canText ? t('i2_docs_q') : t('i2_docs_q_name')} aria-label={t('i2_docs_q')} />
-	{#if applied}<button type="button" class="btn sm" onclick={() => { q = ''; applied = ''; }}>{t('i2_clear')}</button>{/if}
+	{#if applied}<button type="button" class="btn sm" onclick={() => { q = ''; search(''); }}>{t('i2_clear')}</button>{/if}
 </form>
 <div class="filters">
 	<span class="lab">{t('i2_type')}</span>

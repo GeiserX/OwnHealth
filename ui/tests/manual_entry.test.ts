@@ -290,6 +290,10 @@ test('manual observations offer an optional time of day and distinguish date-onl
 	assert.equal(observationEffectiveAt('2026-11-10', '12:00:15', 0), '2026-11-10T12:00:15+00:00');
 });
 
+test('a hand-entered observation can name its lab, and need not', () => {
+	assert.deepEqual(FIELDS.observation.find(([name]) => name === 'lab'), ['lab', 'me_f_lab', 'text', false]);
+});
+
 test('manual observations reject local times in a daylight saving gap', () => {
 	const tz = process.env.TZ;
 	process.env.TZ = 'America/New_York';

@@ -687,8 +687,19 @@ async fn accept_candidate(
     let edit = crate::observations::ObservationEdit::from_json(edits)?;
     let obs = ObservationIn::from_json(Value::Object(received.clone()))?;
     let precision = payload_precision(payload)?;
-    let (obs, edited, reread) = edit.apply_with_archive(obs, precision, archive_reexpression)?;
-    let timing = payload_timing(payload, &obs, precision, edited.contains("effective_at"));
+    let (mut obs, edited, reread) = edit.apply_with_archive(obs, precision, archive_reexpression)?;
+    let mut timing = payload_timing(payload, &obs, precision, edited.contains("effective_at"));
+    // Recover a legacy measurement time without replacing a reviewer edit or promoting issued.
+    if payload["src"]["kind"] == "fhir_import"
+        && precision == EffectivePrecision::Unspecified
+        && !edited.contains("effective_at")
+        && let Some(resource) = received.get("fhir").filter(|r| r["resourceType"] == "Observation")
+        && let Some(measured) = crate::fhir::time::observation_timing(resource)
+        && measured.precision() != EffectivePrecision::Unspecified
+    {
+        timing = measured;
+        obs.effective_at = timing.at();
+    }
     let mut src_json = payload
         .get("src")
         .and_then(Value::as_object)
