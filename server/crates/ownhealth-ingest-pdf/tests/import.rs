@@ -339,7 +339,8 @@ async fn same_report_in_another_file_is_linked_not_duplicated() -> R {
 /// Supersedes every other live result of `doc` once the first row of a later document is cited on
 /// one of them: what another writer could do between the read of the earlier edition and the citation.
 async fn supersede_the_rest_on_first_citation(c: &mut PgConnection, doc: Uuid) -> R {
-    sqlx::raw_sql(&format!(
+    // `doc` is a Uuid from this test's own import, never outside text: safe to format into the SQL.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "create function test_supersede_rest() returns trigger language plpgsql as $$ begin \
            update observation set status = 'superseded', superseded_at = now() \
             where document_id = '{doc}' and status in ('current', 'provisional') \
@@ -347,7 +348,7 @@ async fn supersede_the_rest_on_first_citation(c: &mut PgConnection, doc: Uuid) -
            return new; end $$; \
          create trigger test_supersede_rest after insert on candidate_row \
            for each row when (new.state = 'confirmed') execute function test_supersede_rest();"
-    ))
+    )))
     .execute(&mut *c)
     .await?;
     Ok(())
