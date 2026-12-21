@@ -31,6 +31,9 @@ export interface RederiveDiff {
 	derivation_version: string | null;
 	rows: RederiveDiffRow[];
 	groups: RederiveDiffGroup[];
+	/** rows the update left unchanged for a person to check: `before` is kept, `after` was refused */
+	held: RederiveDiffRow[];
+	heldGroups: RederiveDiffGroup[];
 	names: string[];
 }
 
@@ -80,23 +83,11 @@ function changeVal(changes: RederiveChange[], field: string, side: 'after' | 'be
 	return c ? c[side] : null;
 }
 
-/**
- * Parse a `rederive_diff` review item's payload into rows and per-document groups.
- * Returns null for any other kind or when the payload has no changed rows.
- */
-export function rederiveDiff(item: { kind: string; payload: unknown }): RederiveDiff | null {
-	if (item.kind !== 'rederive_diff') return null;
-	if (!item.payload || typeof item.payload !== 'object' || Array.isArray(item.payload)) return null;
-	const payload = item.payload as Record<string, unknown>;
-	if (!Array.isArray(payload.rows) || payload.rows.length === 0) return null;
-
+function parseRows(list: unknown[], names: string[], seenNames: Set<string>): { rows: RederiveDiffRow[]; groups: RederiveDiffGroup[] } {
 	const rows: RederiveDiffRow[] = [];
 	const groupsByKey = new Map<string, RederiveDiffGroup>();
-	const names: string[] = [];
-	const seenNames = new Set<string>();
-
-	for (let idx = 0; idx < payload.rows.length; idx++) {
-		const raw = payload.rows[idx];
+	for (let idx = 0; idx < list.length; idx++) {
+		const raw = list[idx];
 		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
 		const r = raw as Record<string, unknown>;
 		const changes = parseChanges(r.changed);
@@ -153,13 +144,31 @@ export function rederiveDiff(item: { kind: string; payload: unknown }): Rederive
 		}
 		group.rows.push(row);
 	}
+	return { rows, groups: Array.from(groupsByKey.values()) };
+}
 
-	if (rows.length === 0) return null;
+/**
+ * Parse a `rederive_diff` review item's payload into rows and per-document groups: the rows the
+ * update rewrote (`rows`), and apart from them the rows it kept because the value it proposed
+ * looked implausible (`held`), each with the stored value first and the refused one second.
+ * Returns null for any other kind or when the payload has neither.
+ */
+export function rederiveDiff(item: { kind: string; payload: unknown }): RederiveDiff | null {
+	if (item.kind !== 'rederive_diff') return null;
+	if (!item.payload || typeof item.payload !== 'object' || Array.isArray(item.payload)) return null;
+	const payload = item.payload as Record<string, unknown>;
+	const names: string[] = [];
+	const seenNames = new Set<string>();
+	const changed = parseRows(Array.isArray(payload.rows) ? payload.rows : [], names, seenNames);
+	const held = parseRows(Array.isArray(payload.held) ? payload.held : [], names, seenNames);
+	if (changed.rows.length === 0 && held.rows.length === 0) return null;
 
 	return {
 		derivation_version: str(payload.derivation_version),
-		rows,
-		groups: Array.from(groupsByKey.values()),
+		rows: changed.rows,
+		groups: changed.groups,
+		held: held.rows,
+		heldGroups: held.groups,
 		names
 	};
 }

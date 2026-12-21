@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::access::Permission;
 use ownhealth_core::fhir::{Received, ValuePart, sent_ucum};
-use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
+use ownhealth_core::jobs::{self, Job, JobContext, JobError};
 pub use ownhealth_core::observations::{BoundsSource, RefBasis};
 use ownhealth_core::observations::{
     CommitOptions, Edited, EffectiveTiming, Observation, ObservationIn, register_judge,
@@ -3028,12 +3028,13 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             },
         )
         .await?;
+        // a rebuild that is already running may have read the rows this replaced (#375)
         let key = format!("state.rebuild:{pid}");
-        jobs::enqueue(
+        jobs::enqueue_after_commit(
             &mut *conn,
             "state.rebuild",
             &json!({"profile_id": pid.to_string()}),
-            EnqueueOptions::dedupe(&key),
+            &key,
         )
         .await?;
     }
@@ -3124,9 +3125,16 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     for pid in profiles {
         let key = format!("normalize.rederive:{version}:{pid}");
         let payload = json!({"profile_id": pid.to_string()});
-        if jobs::enqueue(&mut tx, "normalize.rederive", &payload, EnqueueOptions::dedupe(&key))
-            .await?
-            .is_some()
+        // a plain enqueue, not `enqueue_after_commit`: this transaction writes no row the job reads,
+        // and a running job of this version is enough, so no follow-up goes behind it
+        if jobs::enqueue(
+            &mut tx,
+            "normalize.rederive",
+            &payload,
+            jobs::EnqueueOptions::dedupe(&key),
+        )
+        .await?
+        .is_some()
         {
             queued += 1;
         }

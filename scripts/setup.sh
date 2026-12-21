@@ -75,24 +75,20 @@ if [ "$(key_bytes)" != 32 ]; then
   exit 1
 fi
 
+# Every value below is read as Compose resolves it, so interpolation (OWNHEALTH_HTTP_PORT=${PORT:-8080}),
+# quotes, an exported variable and -p all count the way they do for `docker compose up`.
+if ! config=$(docker compose config 2>&1); then
+  echo "$config" >&2
+  echo "docker compose config failed: fix .env or compose.yaml, then run this again" >&2
+  exit 1
+fi
 # The keyring folder is named after the Compose project (compose.yaml mounts ./keyring/<project>).
-env_value() { # the last KEY= line of .env; a key that is not there is an empty value, not an error
-  local lines
-  lines=$(grep -E "^$1=" .env) || [ $? -eq 1 ] || return
-  [ -n "$lines" ] || return 0
-  local v
-  v=$(printf '%s\n' "$lines" | tail -1 | cut -d= -f2-)
-  # as Compose reads an env file: a quoted value is what is inside the quotes; an unquoted one ends
-  # before a " #" comment and trailing blanks
-  case $v in
-    \"*) v=${v#\"}; v=${v%%\"*} ;;
-    \'*) v=${v#\'}; v=${v%%\'*} ;;
-    *) v=${v%%[[:space:]]#*}; v=${v%"${v##*[![:space:]]}"} ;;
-  esac
-  printf '%s\n' "$v"
-}
-project=${COMPOSE_PROJECT_NAME:-$(env_value COMPOSE_PROJECT_NAME)}
-project=${project:-ownhealth}
+project=$(printf '%s\n' "$config" | sed -n 's/^name: //p' | head -1)
+[ -n "$project" ] || { echo "could not read the Compose project name from 'docker compose config'" >&2; exit 1; }
+# The address people open: the app's OWNHEALTH_BASE_URL as Compose passes it, if set.
+base_url=$(printf '%s\n' "$config" | awk '
+  /^  [^ ]/ { app = ($0 == "  app:") }
+  app && /^      OWNHEALTH_BASE_URL: / { sub(/^      OWNHEALTH_BASE_URL: /, ""); gsub(/^"|"$/, ""); print; exit }')
 mkdir -p inbox "keyring/$project"
 
 # The app runs as user 10001: give it both folders from inside a container, which also works where the
@@ -105,10 +101,6 @@ if ! out=$(docker compose run --rm --no-deps --user 0 --cap-add CHOWN --cap-add 
   exit 1
 fi
 
-# An exported value wins over .env, as it does for Compose itself.
-port=${OWNHEALTH_HTTP_PORT:-$(env_value OWNHEALTH_HTTP_PORT)}; port=${port:-8080}
-url=${OWNHEALTH_BASE_URL:-$(env_value OWNHEALTH_BASE_URL)}; url=${url:-http://localhost:$port}
-
 if [ -z "$start" ]; then
   say "Ready. Start it with: docker compose up -d"
   exit 0
@@ -116,11 +108,24 @@ fi
 
 say "Starting OwnHealth"
 docker compose up -d
+# The address and port Compose published for the app's 8080, as `docker compose port` reports them.
+published=$(docker compose port app 8080 2>/dev/null | tail -1)
+if [ -z "$published" ]; then
+  echo "Compose did not publish the app's port 8080. Look at: docker compose ps -a; docker compose logs app" >&2
+  exit 1
+fi
+port=${published##*:}
+host=${published%:*}
+case $host in ''|0.0.0.0|'[::]'|::) host=127.0.0.1 ;; esac
+case $host in *:*) host="[${host#[}"; host="${host%]}]" ;; esac
+url=${base_url:-http://localhost:$port}
 printf 'Waiting for the app'
 deadline=$((SECONDS + 180))
-while [ "$SECONDS" -lt "$deadline" ]; do
+while :; do
+  # the time left is read right before each try: curl --max-time 0 would wait without a limit
   left=$((deadline - SECONDS))
-  if curl -fsS --max-time $((left < 5 ? left : 5)) "http://127.0.0.1:$port/readyz" >/dev/null 2>&1; then
+  [ "$left" -gt 0 ] || break
+  if curl -fsS --max-time $((left < 5 ? left : 5)) "http://$host:$port/readyz" >/dev/null 2>&1; then
     printf '\n'
     say "OwnHealth is running: open $url and create your account."
     cat <<EOT
@@ -132,8 +137,10 @@ EOT
     exit 0
   fi
   printf '.'
-  sleep 2
+  left=$((deadline - SECONDS))
+  [ "$left" -gt 0 ] || break
+  sleep $((left < 2 ? left : 2))
 done
 printf '\n'
-echo "The app did not answer on http://127.0.0.1:$port/readyz within 3 minutes. Look at: docker compose ps -a; docker compose logs app" >&2
+echo "The app did not answer on http://$host:$port/readyz within 3 minutes. Look at: docker compose ps -a; docker compose logs app" >&2
 exit 1

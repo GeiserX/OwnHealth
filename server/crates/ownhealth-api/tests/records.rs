@@ -5483,8 +5483,6 @@ struct Fix {
     ref_high: Option<i64>,
     /// the stored flag and high bound after this step, when the case pins them
     want_flag: Option<Option<&'static str>>,
-    /// override `want_flag` on `Fixer::Mcp` only (for pre-existing MCP `printed_flag` inheritance)
-    mcp_want_flag: Option<Option<&'static str>>,
     want_high: Option<Option<i64>>,
 }
 
@@ -5496,7 +5494,6 @@ const FIX: Fix = Fix {
     at: None,
     ref_high: None,
     want_flag: None,
-    mcp_want_flag: None,
     want_high: None,
 };
 
@@ -6409,11 +6406,8 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 Fix {
                     value: "5.1",
                     unit: Some("mmol/L"),
-                    // Assert None for Http and Structured, and Some("N") for MCP which
-                    // pre-existingly inherits `old.printed_flag` when `fields.flag` is omitted
-                    // (#370; ownhealth-mcp/src/tools/records/changes.rs:215-221, :741; :732 on main).
+                    // every writer drops the flag printed beside the old value, MCP too (#370)
                     want_flag: Some(None),
-                    mcp_want_flag: Some(Some("N")),
                     want_high: Some(None),
                     ..FIX
                 },
@@ -7776,12 +7770,7 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
                     break;
                 }
                 let row = fixpoint_row(&a, pid, tc.printed_name()).await?;
-                let expected_flag = if matches!(actual_fixer, Fixer::Mcp) {
-                    fix.mcp_want_flag.or(fix.want_flag)
-                } else {
-                    fix.want_flag
-                };
-                if let Some(flag) = expected_flag
+                if let Some(flag) = fix.want_flag
                     && row.interpretation.as_deref() != flag
                 {
                     failures.push(format!("{what} fix {n}: flag {:?}, want {flag:?}", row.interpretation));
