@@ -3457,16 +3457,32 @@ async fn a_correction_proposal_never_tells_an_agent_without_sensitive_read_of_a_
     Ok(())
 }
 
-/// What one pregnancy scenario of [`a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy`]
-/// gave: the agent's answer and read, the stored proposal and the row its approval stored.
-struct ProposedInPregnancy {
-    answer: Value,
-    read: Value,
-    stored_checks: Value,
-    stored_sensitive: Value,
-    row: (Option<String>, Option<bool>, Vec<String>),
+/// `text` with what differs between two databases for the same data replaced: each UUID, each
+/// source id and each instant (`generated_at`, `recorded_at`). Nothing else is normalized.
+fn ids_normalized(text: &str) -> anyhow::Result<String> {
+    let uuid = regex::Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")?;
+    let src = regex::Regex::new(r"\bsrc_[0-9A-Za-z]+")?;
+    let instant = regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")?;
+    let text = uuid.replace_all(text, "<uuid>");
+    let text = src.replace_all(&text, "<src>");
+    Ok(instant.replace_all(&text, "<instant>").into_owned())
 }
 
+/// What one pregnancy scenario of [`a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy`]
+/// gave: the agent's answer, its observation search after approval (as sent, with only ids and
+/// instants normalized), the stored proposal, the row its approval stored, and the flag a token
+/// with `read:sensitive` reads.
+struct ProposedInPregnancy {
+    answer: Value,
+    search: String,
+    searched_flag: Option<Value>,
+    stored_checks: Value,
+    row: (Option<String>, Option<bool>, Vec<String>),
+    sensitive_flag: Option<Value>,
+}
+
+/// The same data for Alex in both scenarios, inserted in the same order; `pregnant` adds only a
+/// pregnancy covering the result's date.
 async fn propose_in_pregnancy(pregnant: bool) -> anyhow::Result<ProposedInPregnancy> {
     use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
     let w = world().await?;
@@ -3505,17 +3521,17 @@ async fn propose_in_pregnancy(pregnant: bool) -> anyhow::Result<ProposedInPregna
         .await?;
     }
     drop(conn);
+    // an agent without read:sensitive
     let mcp = w
         .connect(&w.tok_scopes(scopes(&["read:labs", "write:propose"])).await?)
         .await?;
     // 22 is inside the band for women and outside the band for pregnancy
     let queued = propose_correction(&mcp, stored.id, json!({"value": "22"})).await?.ok();
     let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
-    let (stored_checks, stored_sensitive): (Value, Value) =
-        sqlx::query_as("select payload->'checks', payload->'sensitive' from review_item where id = $1")
-            .bind(proposal)
-            .fetch_one(&w.db.pool)
-            .await?;
+    let stored_checks: Value = sqlx::query_scalar("select payload->'checks' from review_item where id = $1")
+        .bind(proposal)
+        .fetch_one(&w.db.pool)
+        .await?;
     let mut answer = queued["data"].clone();
     if let Some(answer) = answer.as_object_mut() {
         answer.shift_remove("proposal_id");
@@ -3530,40 +3546,49 @@ async fn propose_in_pregnancy(pregnant: bool) -> anyhow::Result<ProposedInPregna
     .bind(corrected)
     .fetch_one(&w.db.pool)
     .await?;
-    let read = mcp
-        .call(
-            "list_records",
-            json!({"profile": "alex", "kind": "observation", "id": corrected}),
-        )
-        .await?;
-    // a row the agent may not read is withheld (or refused): it shows nothing of it
-    let read = if read.is_error { Value::Null } else { read.sc };
-    let read = read["data"]["records"]
-        .as_array()
-        .map(|records| {
-            records
-                .iter()
-                .map(|r| {
-                    let f = &r["fields"];
-                    json!({"range": f["range"], "flag": f["flag"], "interpretation": f["interpretation"],
-                           "value": f["value"]})
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    // the agent reads the result back
+    let search_args = json!({"profile": "alex", "query": "Synthetic banded marker", "detail": "full"});
+    let search = mcp.call("search_observations", search_args.clone()).await?;
+    assert!(!search.is_error, "{}", search.sc);
+    // a token with read:sensitive reads the row as stored
+    let full = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "read:sensitive"])).await?)
+        .await?
+        .call("search_observations", search_args)
+        .await?
+        .ok();
     Ok(ProposedInPregnancy {
         answer,
-        read: json!(read),
+        searched_flag: first_flag(&search.sc["data"]),
+        sensitive_flag: first_flag(&full["data"]),
+        search: ids_normalized(&dumps(&search.raw))?,
         stored_checks,
-        stored_sensitive,
         row,
     })
 }
 
+/// The `flag` of the first result in a search answer's data (null when it has none), or none when
+/// the answer holds no result.
+fn first_flag(data: &Value) -> Option<Value> {
+    fn go(v: &Value) -> Option<Value> {
+        match v {
+            Value::Object(m) if m.contains_key("value") && m.contains_key("date") => {
+                Some(m.get("flag").cloned().unwrap_or(Value::Null))
+            }
+            Value::Object(m) => m.values().find_map(go),
+            Value::Array(a) => a.iter().find_map(go),
+            _ => None,
+        }
+    }
+    go(data)
+}
+
 /// Issue 432: an agent without `read:sensitive` is shown a judgement made without a recorded
 /// pregnancy, but what is stored, the proposal for the reviewer and the row its approval stores, is
-/// judged with the pregnancy the profile records. The agent's answer is the same either way, and
-/// its read never shows the pregnancy's judgement.
+/// judged with the pregnancy the profile records. The two scenarios differ only by that pregnancy.
+/// The agent's answer is the same, and so is its observation search of the row, byte for byte once
+/// ids and instants are normalized: it reads the row unassessed in both. A token with
+/// `read:sensitive` reads each row as stored.
 #[tokio::test]
 async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() -> R {
     let pregnant = propose_in_pregnancy(true).await?;
@@ -3573,7 +3598,7 @@ async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() ->
     // the control is judged on the band for women and says what it assumed
     assert_eq!(control.row.0.as_deref(), Some("N"), "{:?}", control.row);
     assert_eq!(control.row.1, Some(true), "{:?}", control.row);
-    // the pregnancy's row: no band judges it, it says no assumption, and it carries the label
+    // the pregnancy's row: no band judges it, and it says no assumption
     assert_eq!(pregnant.row.0, None, "judged on the band for women: {:?}", pregnant.row);
     assert_ne!(
         pregnant.row.1,
@@ -3581,8 +3606,14 @@ async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() ->
         "stored as assumed not pregnant: {:?}",
         pregnant.row
     );
-    assert!(pregnant.row.2.iter().any(|s| s == "reproductive"), "{:?}", pregnant.row);
-    // the reviewer's card carries the pregnancy's check, and only a reader of sensitive results sees it
+    // neither row gains a label: no row is hidden because a pregnancy judged it
+    assert!(
+        pregnant.row.2.is_empty() && control.row.2.is_empty(),
+        "{:?} {:?}",
+        pregnant.row,
+        control.row
+    );
+    // the reviewer's card carries the check judged with the pregnancy
     assert!(
         pregnant
             .stored_checks
@@ -3591,15 +3622,16 @@ async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() ->
         "{}",
         pregnant.stored_checks
     );
-    assert_eq!(pregnant.stored_sensitive, json!(true));
     assert_eq!(control.stored_checks, json!([]));
-    // the agent never reads the pregnancy's range, flag or interpretation
-    for shown in pregnant.read.as_array().into_iter().flatten() {
-        assert!(
-            control.read.as_array().is_some_and(|c| c.contains(shown)),
-            "{shown} {}",
-            control.read
-        );
-    }
+    // the agent's read of the row is the same, byte for byte
+    assert_eq!(
+        pregnant.search, control.search,
+        "the observation search tells the pregnancy apart"
+    );
+    // and shows the row unassessed: found, with no flag
+    assert_eq!(control.searched_flag, Some(Value::Null), "{}", control.search);
+    // a token with read:sensitive reads each row as stored: the data did not change
+    assert_eq!(control.sensitive_flag, Some(json!("N")));
+    assert_eq!(pregnant.sensitive_flag, Some(Value::Null));
     Ok(())
 }

@@ -1128,6 +1128,7 @@ fn prepared(
             next_fields: Some(next),
             required_documents: Vec::new(),
             replaces_note: None,
+            unassessed_checks: None,
         },
         sources,
     }

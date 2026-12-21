@@ -739,6 +739,7 @@ async fn prepared(
             next_fields,
             required_documents: Vec::new(),
             replaces_note: None,
+            unassessed_checks: None,
         },
         sources: candidate.sources,
     })

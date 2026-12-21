@@ -93,6 +93,96 @@ pub fn known_sex(sex_at_birth: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Whether a band for pregnancy could judge a row with this printed range and basis for a person
+/// of `sex_at_birth` (issue 432): the rule the judging uses ([`JudgingContext::new`],
+/// `decide_outcome`), without the pregnancy record. A printed or received range read with a band
+/// for pregnancy, or received bounds the source sent beside one (`pregnancy_range_sent`), for a
+/// person not known to be male. Such a row's range, flag and basis depend on whether a pregnancy is
+/// recorded on its date.
+///
+/// Only facts a reader of the row already sees decide it: its printed range, the bit its source set
+/// and the profile's sex at birth. Never a pregnancy episode, nor a judgement made with one
+/// (`assumed_not_pregnant` is one), so the answer is the same whether or not a pregnancy is
+/// recorded. A row stored before migration 1803 has no basis and was never judged with a pregnancy.
+pub fn pregnancy_band_could_judge(
+    printed_ref_range: Option<&str>,
+    basis: Option<&RefBasis>,
+    sex_at_birth: Option<&str>,
+) -> bool {
+    if known_sex(sex_at_birth) == Some("male") {
+        return false;
+    }
+    let Some(basis) = basis else {
+        return false;
+    };
+    if basis.pregnancy_range_sent {
+        return true;
+    }
+    if basis.source == BoundsSource::Typed {
+        // a typed range is one band, never one for pregnancy
+        return false;
+    }
+    printed_ref_range
+        .filter(|pr| !pr.trim().is_empty())
+        .and_then(|pr| parse_range(pr, basis.lang.as_str(), basis.unit.as_deref()).ok())
+        .is_some_and(|bands| bands.iter().any(crate::text::is_pregnancy_band))
+}
+
+/// Whether a reader who may not read `row`'s sensitive results (no `read:sensitive` for its
+/// category) is shown no assessment of it: a band for pregnancy could judge it
+/// ([`pregnancy_band_could_judge`]).
+pub fn pregnancy_assessment_withheld(row: &Observation, perm: &Permission) -> bool {
+    !perm.may_read_sensitive(ownhealth_core::observations::category_scope(&row.category))
+        && pregnancy_band_could_judge(
+            row.printed_ref_range.as_deref(),
+            row.basis(),
+            perm.profile.sex_at_birth.as_deref(),
+        )
+}
+
+/// Drop what a pregnancy decides from a row as it is shown (issue 432): its flag, its range bounds
+/// and applicability, the basis's note that it assumed no pregnancy, and the same parts of its
+/// stored resource ([`withhold_fhir_assessment`]). The value, its unit and the printed range stay,
+/// as for an unassessed result. Only a copy for a reader is changed, never a stored row.
+pub fn withhold_assessment(row: &mut Observation) {
+    row.interpretation = None;
+    row.ref_low = None;
+    row.ref_high = None;
+    row.ref_applies = None;
+    if let Some(basis) = row.ref_basis.as_mut() {
+        basis.assumed_not_pregnant = false;
+    }
+    withhold_fhir_assessment(&mut row.fhir);
+}
+
+/// Drop `interpretation` and `referenceRange` from a stored Observation resource and from each of
+/// its components: the parts a pregnancy decides (issue 432).
+pub fn withhold_fhir_assessment(resource: &mut Value) {
+    let Some(resource) = resource.as_object_mut() else {
+        return;
+    };
+    resource.shift_remove("interpretation");
+    resource.shift_remove("referenceRange");
+    if let Some(Value::Array(components)) = resource.get_mut("component") {
+        for component in components.iter_mut().filter_map(Value::as_object_mut) {
+            component.shift_remove("interpretation");
+            component.shift_remove("referenceRange");
+        }
+    }
+}
+
+/// The one step every read of stored results takes for its reader (issue 432): each row a band for
+/// pregnancy could judge is shown unassessed to a reader without `read:sensitive` for its category,
+/// whether or not a pregnancy is recorded, so nothing shown tells a pregnancy apart. A reader with
+/// `read:sensitive`, the owner included, sees every row as stored.
+pub fn withhold_pregnancy_assessments(rows: &mut [Observation], perm: &Permission) {
+    for row in rows {
+        if pregnancy_assessment_withheld(row, perm) {
+            withhold_assessment(row);
+        }
+    }
+}
+
 /// The passing range check of a result judged on the general band while its report also gives a
 /// range for pregnancy and nothing records whether she is pregnant (issue 432): the assumption is
 /// said, never silent. The printed and the received range paths both carry it.
@@ -762,7 +852,6 @@ async fn normalize_with_previous(
         sensitivity: Vec::new(),
         fhir: None,
     };
-    resolved.label_sensitivity(&mut observation.sensitivity);
     if keep_prev_identity {
         let value_unit = crate::units::unit_of(prev_source_ucum.as_deref(), row.printed_unit);
         derive_canonical_fields(&mut observation, value_unit)?;
@@ -1099,8 +1188,9 @@ pub enum PregnancyEffect {
     /// Judged on the general band beside a band for pregnancy, with no pregnancy recorded.
     Assumed,
     /// A recorded pregnancy covers the date and the range has a band for pregnancy: nothing judges
-    /// the value. The row then carries the pregnancy record's `reproductive` label, so a reader
-    /// without reproductive access cannot tell it from a row a pregnancy did not touch.
+    /// the value. The row keeps its labels: a reader without reproductive access is shown no
+    /// assessment of any row a pregnancy band could judge ([`pregnancy_assessment_withheld`]), so it
+    /// cannot tell this row from one a pregnancy did not touch.
     Unjudged,
 }
 
@@ -1204,13 +1294,6 @@ impl ResolvedRange {
         self.pregnancy
     }
 
-    /// Add the `reproductive` label to `sensitivity` when a recorded pregnancy left the row
-    /// unjudged (issue 432): its interpretation then depends on the pregnancy record, which always
-    /// carries that label. Returns true when the label was added. A label is never removed here.
-    pub fn label_sensitivity(&self, sensitivity: &mut Vec<String>) -> bool {
-        label_pregnancy(self.pregnancy, sensitivity)
-    }
-
     fn finish(outcome: RangeOutcome, check: Option<Check>, mut basis: RefBasis, pregnancy: PregnancyEffect) -> Self {
         basis.assumed_not_pregnant = pregnancy == PregnancyEffect::Assumed;
         ResolvedRange {
@@ -1220,16 +1303,6 @@ impl ResolvedRange {
             pregnancy,
         }
     }
-}
-
-/// See [`ResolvedRange::label_sensitivity`].
-pub fn label_pregnancy(effect: PregnancyEffect, sensitivity: &mut Vec<String>) -> bool {
-    if effect != PregnancyEffect::Unjudged || sensitivity.iter().any(|s| s == "reproductive") {
-        return false;
-    }
-    sensitivity.push("reproductive".into());
-    sensitivity.sort();
-    true
 }
 
 /// True when the row's printed range originated from a hand-entry / agent form rather than a
@@ -3019,7 +3092,6 @@ pub fn judge<'c>(
             obs.ref_high = resolved.ref_high();
             obs.ref_applies = resolved.ref_applies();
             obs.ref_basis = Some(resolved.basis().clone());
-            resolved.label_sensitivity(&mut obs.sensitivity);
             Some(resolved)
         };
         if let Some(b) = obs.ref_basis.as_mut() {
@@ -3342,11 +3414,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 json!([r.printed_ref_range, ranged.printed_ref_range]),
             );
         }
-        // a recorded pregnancy that leaves the row unjudged brings its label (issue 432). The new
-        // label rewrites the row but is never listed as a change: the list would say why
-        let mut sensitivity = r.sensitivity.clone();
-        let relabelled = resolved.label_sensitivity(&mut sensitivity);
-        if changed.is_empty() && !relabelled {
+        if changed.is_empty() {
             continue;
         }
         let new = ObservationIn {
@@ -3379,7 +3447,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             document_id: r.document_id,
             candidate_row_id: r.candidate_row_id,
             report_key: r.report_key.clone(),
-            sensitivity,
+            sensitivity: r.sensitivity.clone(),
             // the resource its source sent; the stored one is built from it and this row
             fhir: if received {
                 Some(Received::of_row(r, legacy_sent(&mut *conn, r).await?))

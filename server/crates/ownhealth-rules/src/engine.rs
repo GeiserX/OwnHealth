@@ -480,6 +480,14 @@ async fn load_points(
         q = q.bind(cats.iter().map(|s| (*s).to_string()).collect::<Vec<String>>());
     }
     let rows = q.fetch_all(&mut *conn).await?;
+    // the engine reads what every reader of the profile's results may read, as it leaves sensitive
+    // rows out: a result a band for pregnancy could judge is read unassessed, pregnant or not
+    // (issue 432)
+    let sex_at_birth: Option<String> = sqlx::query_scalar("select sex_at_birth from profile where id = $1")
+        .bind(profile_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
     let mut series: HashMap<String, Vec<Point>> = HashMap::new();
     let mut sensitive = 0;
     let mut judge = ownhealth_normalize::BoundsJudge::default();
@@ -513,9 +521,17 @@ async fn load_points(
         );
         let value_num: Option<Decimal> = r.try_get("value_num")?;
         let (ref_low, ref_high): (Option<Decimal>, Option<Decimal>) = (r.try_get("ref_low")?, r.try_get("ref_high")?);
+        let ref_text: Option<String> = r.try_get("printed_ref_range")?;
+        let unassessed = ownhealth_normalize::pregnancy_band_could_judge(
+            ref_text.as_deref(),
+            basis.as_deref(),
+            sex_at_birth.as_deref(),
+        );
+        let interpretation = interpretation.filter(|_| !unassessed);
         // numeric bounds assess a number only: a text result keeps received bounds as stored, and
         // only an independent lab flag assesses it
         let (ref_low, ref_high) = if value_num.is_some()
+            && !unassessed
             && judge.judge(ref_low, ref_high, basis.as_deref(), source.as_deref(), unit.as_deref())
         {
             (ref_low, ref_high)
@@ -532,7 +548,7 @@ async fn load_points(
             printed_value: r.try_get("printed_value")?,
             unit,
             unit_ucum: r.try_get("unit_ucum")?,
-            ref_text: r.try_get("printed_ref_range")?,
+            ref_text,
             ref_low,
             ref_high,
             flag: normalized_flag(interpretation.as_deref(), printed.as_deref()),

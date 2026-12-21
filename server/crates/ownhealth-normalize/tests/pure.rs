@@ -1727,3 +1727,63 @@ async fn test_a_placeholder_code_is_no_code_on_import_and_on_replay() {
         );
     }
 }
+
+/// Issue 432: whether a band for pregnancy could judge a row reads only the row's printed range, its
+/// source's bit and the profile's sex, never a pregnancy record: a Spanish report's trimester band
+/// for a woman or an unknown sex, a range a FHIR source sent beside one for pregnancy; never for a
+/// man, a typed range, a range with no such band, or a row stored before its basis.
+#[test]
+fn a_pregnancy_band_could_judge_only_what_the_row_and_the_sex_say() {
+    let printed = n::read_basis(
+        n::BoundsSource::Printed,
+        units::UnitInput::from_stored(Some("g/dL")),
+        "es",
+    );
+    let banded = Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0");
+    assert!(n::pregnancy_band_could_judge(banded, Some(&printed), Some("female")));
+    assert!(n::pregnancy_band_could_judge(banded, Some(&printed), None));
+    assert!(n::pregnancy_band_could_judge(banded, Some(&printed), Some("unknown")));
+    assert!(!n::pregnancy_band_could_judge(banded, Some(&printed), Some("male")));
+    assert!(!n::pregnancy_band_could_judge(
+        Some("Mujeres: 12,0-16,0"),
+        Some(&printed),
+        Some("female")
+    ));
+    assert!(!n::pregnancy_band_could_judge(banded, None, Some("female")));
+    let english = n::read_basis(
+        n::BoundsSource::Printed,
+        units::UnitInput::from_stored(Some("mg/dL")),
+        "en",
+    );
+    assert!(n::pregnancy_band_could_judge(
+        Some("Women: 15 - 25; Pregnancy: 12 - 20"),
+        Some(&english),
+        Some("female")
+    ));
+    let typed = n::read_basis(
+        n::BoundsSource::Typed,
+        units::UnitInput::from_stored(Some("mg/dL")),
+        "en",
+    );
+    assert!(!n::pregnancy_band_could_judge(
+        Some("15 - 25"),
+        Some(&typed),
+        Some("female")
+    ));
+    let mut received = n::read_basis(
+        n::BoundsSource::Received,
+        units::UnitInput::from_stored(Some("g/dL")),
+        "en",
+    );
+    assert!(!n::pregnancy_band_could_judge(None, Some(&received), Some("female")));
+    received.pregnancy_range_sent = true;
+    assert!(n::pregnancy_band_could_judge(None, Some(&received), Some("female")));
+    assert!(!n::pregnancy_band_could_judge(None, Some(&received), Some("male")));
+    // the judgement a pregnancy made is not read: a row that assumed none reads as one that did not
+    let mut assumed = printed.clone();
+    assumed.assumed_not_pregnant = true;
+    assert_eq!(
+        n::pregnancy_band_could_judge(banded, Some(&assumed), Some("female")),
+        n::pregnancy_band_could_judge(banded, Some(&printed), Some("female"))
+    );
+}

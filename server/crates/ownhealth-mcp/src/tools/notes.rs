@@ -852,6 +852,7 @@ pub static NOTE: ChangeDomain = ChangeDomain {
                     next_fields: candidate.next,
                     required_documents: Vec::new(),
                     replaces_note: None,
+                    unassessed_checks: None,
                 },
                 sources: candidate.sources,
             })
@@ -1358,6 +1359,7 @@ pub static CARE_DIRECTIVE: ChangeDomain = ChangeDomain {
                     next_fields: None,
                     required_documents: Vec::new(),
                     replaces_note: None,
+                    unassessed_checks: None,
                 },
                 sources: candidate.sources,
             })

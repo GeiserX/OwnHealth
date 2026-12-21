@@ -2076,11 +2076,11 @@ async fn no_recorded_pregnancy_judges_on_the_general_band_and_says_so() -> R {
 
 /// Issue 432: a stored result judged on the general band follows the pregnancy record. Recording a
 /// pregnancy re-derives it unjudged, with no stored, received or historical range judging it (a fresh
-/// import of the same result stays unassessed), and with the pregnancy record's `reproductive`
-/// label, so a reader without reproductive access cannot see that a pregnancy changed it.
+/// import of the same result stays unassessed). It gains no label: a reader without reproductive
+/// access is shown every row a band for pregnancy could judge unassessed, pregnant or not.
 /// Retracting the pregnancy judges it on the general band again, with the assumption said.
 #[tokio::test]
-async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged_and_labelled() -> R {
+async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged() -> R {
     use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
@@ -2134,7 +2134,7 @@ async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged_and_labelle
     assert_eq!(rederive(&mut tx, Some(sam), None).await?, 1);
     let (flag, low, labels, basis) = current(&mut tx, sam).await?;
     assert_eq!((flag, low), (None, None), "{basis:?}");
-    assert_eq!(labels, ["reproductive"]);
+    assert!(labels.is_empty(), "{labels:?}");
     assert_eq!(basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")), None);
     // a second pass during the same pregnancy finds nothing to change
     assert_eq!(rederive(&mut tx, Some(sam), None).await?, 0);
@@ -2147,8 +2147,7 @@ async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged_and_labelle
         basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")),
         Some(&json!(true))
     );
-    // the label stays: removing one is never automatic
-    assert_eq!(labels, ["reproductive"]);
+    assert!(labels.is_empty(), "{labels:?}");
     Ok(())
 }
 
