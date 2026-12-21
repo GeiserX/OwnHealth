@@ -5038,8 +5038,10 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
     Ok(())
 }
 
-/// Issue 378: the values rederive held for review (`payload.held`) are lab values like the rows it
-/// rewrote: a reviewer without read:labs keeps the item but not the old and proposed values.
+/// Issue 378: the rows rederive held for review (`payload.held`) are lab results like the rows it
+/// rewrote. A reader with read:labs sees each held row with the value it keeps, read now: a value an
+/// older item saved (here a refused `97000`) never shows. A reviewer without read:labs keeps the item
+/// but is told of no held row at all.
 #[tokio::test]
 async fn rederive_held_values_show_only_with_the_scopes_of_the_row() -> R {
     let a = app().await?;
@@ -5068,7 +5070,7 @@ async fn rederive_held_values_show_only_with_the_scopes_of_the_row() -> R {
     assert_eq!(s, StatusCode::OK, "{full}");
     assert_eq!(
         full["payload"]["held"][0]["changed"]["value_canonical"],
-        json!(["97", "97000"]),
+        json!(["97", null]),
         "{full}"
     );
     sqlx::query("update profile_grant set role = 'guardian', categories = $3 where user_id = $1 and profile_id = $2")
@@ -5079,12 +5081,64 @@ async fn rederive_held_values_show_only_with_the_scopes_of_the_row() -> R {
         .await?;
     let (s, limited) = a.get("sam", &format!("/review/{id}")).await?;
     assert_eq!(s, StatusCode::OK, "{limited}");
-    let row = &limited["payload"]["held"][0];
-    assert!(row.is_object(), "{limited}");
-    assert!(
-        row.get("changed").is_none(),
-        "held lab values shown without read:labs: {row}"
+    assert_eq!(
+        limited["payload"]["held"],
+        json!([]),
+        "held rows named without read:labs: {limited}"
     );
+    Ok(())
+}
+
+/// Issue 378 (CWE-200): a held row is named only to a reader who may read it. Alex is a caregiver on
+/// Carmen, with read:labs and without read:sensitive: of Carmen's two held rows he is told of the
+/// plain one, with its value, and of nothing about the sensitive one.
+#[tokio::test]
+async fn rederive_held_rows_name_only_what_the_reader_may_read() -> R {
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut tx = a.rt.pool.begin().await?;
+    let mut stored = Vec::new();
+    for (value, extra) in [("97", json!({})), ("98", json!({"sensitivity": ["sexual_health"]}))] {
+        let src = ownhealth_core::provenance::SrcIn::manual(None);
+        stored.push(
+            ownhealth_core::observations::commit_observation(
+                &mut tx,
+                &lane_i::obs(carmen, value, extra),
+                &ownhealth_core::provenance::SrcRef::New(src),
+                ownhealth_core::observations::CommitOptions::new("person"),
+            )
+            .await?
+            .id,
+        );
+    }
+    tx.commit().await?;
+    let held: Vec<Value> = stored
+        .iter()
+        .map(|id| json!({"old": id.to_string(), "reason": "implausible"}))
+        .collect();
+    let id = item(
+        &a,
+        "carmen",
+        "rederive_diff",
+        Some(json!({"rows": [], "held": held})),
+        json!({}),
+    )
+    .await?;
+    let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let shown: Vec<Value> = v["payload"]["held"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| h["old"].clone())
+        .collect();
+    assert_eq!(shown, [json!(stored[0].to_string())], "{v}");
+    assert_eq!(
+        v["payload"]["held"][0]["changed"]["value_canonical"],
+        json!(["97", null]),
+        "{v}"
+    );
+    assert!(!v.to_string().contains(&stored[1].to_string()), "{v}");
     Ok(())
 }
 
