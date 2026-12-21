@@ -20,6 +20,7 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use axum_extra::extract::CookieJar;
 use chrono::{Datelike, NaiveDate, Utc};
+use ownhealth_auth::challenges::Challenge;
 use ownhealth_auth::oidc::{self, OidcConfig};
 use ownhealth_auth::passkeys::{self, Rp};
 use ownhealth_auth::sessions::{self, COOKIE, STEP_UP_SECONDS};
@@ -1556,32 +1557,54 @@ async fn oidc_callback(
         q.get("code").cloned().unwrap_or_default(),
     );
     let error = q.get("error").filter(|e| !e.is_empty());
+    let binder = meta.cookie(OIDC_COOKIE).unwrap_or_default();
     if error.is_some() || state.is_empty() || code.is_empty() {
         let e = truncate_chars(error.map_or("failed", String::as_str), 40);
-        return Ok(back("/login", Some(&format!("oidc_{e}"))));
+        let mut home = "/login".to_string();
+        if !state.is_empty() {
+            // the provider said no to a flow this browser started: its state is used up, and a
+            // step-up goes back to the page that asked for it
+            let mut tx = rt.pool.begin().await?;
+            match oidc::take(&mut tx, &state, &binder).await {
+                Ok(ch) => home = failed_home(&ch),
+                Err(AuthError::Refused { .. }) => {}
+                Err(AuthError::Core(e)) => return Err(e.into()),
+            }
+            tx.commit().await?;
+        }
+        return Ok(back(&home, Some(&format!("oidc_{e}"))));
     }
     // Every answer from here commits: a state is used up even when the sign-in fails.
     let mut tx = rt.pool.begin().await?;
-    let res = match oidc::finish(
-        &mut tx,
-        &cfg,
-        &state,
-        &code,
-        &redirect_uri(&rt.settings),
-        &meta.cookie(OIDC_COOKIE).unwrap_or_default(),
-    )
-    .await
-    {
-        Ok(r) => r,
+    let ch = match oidc::take(&mut tx, &state, &binder).await {
+        Ok(ch) => ch,
         Err(AuthError::Refused { code, .. }) => {
             tx.commit().await?;
             return Ok(back("/login", Some(&code)));
         }
         Err(AuthError::Core(e)) => return Err(e.into()),
     };
+    let home = failed_home(&ch);
+    let res = match oidc::exchange(&cfg, ch, &code, &redirect_uri(&rt.settings)).await {
+        Ok(r) => r,
+        Err(AuthError::Refused { code, .. }) => {
+            tx.commit().await?;
+            return Ok(back(&home, Some(&code)));
+        }
+        Err(AuthError::Core(e)) => return Err(e.into()),
+    };
     let out = oidc_outcome(&mut tx, &rt.settings, &meta, &res).await?;
     tx.commit().await?;
     Ok(out)
+}
+
+/// Where a callback that failed goes: a step-up back to the page that asked for it (or home), any
+/// other flow to the login page.
+fn failed_home(ch: &Challenge) -> String {
+    match ch.text("mode") {
+        Some("step_up") => ch.text("return").and_then(return_path).unwrap_or("/").to_string(),
+        _ => "/login".to_string(),
+    }
 }
 
 async fn oidc_outcome(tx: &mut PgConnection, settings: &Settings, meta: &Meta, res: &oidc::OidcResult) -> R {

@@ -8,22 +8,25 @@
 <script lang="ts">
 	// A failed OIDC sign-in, link or step-up returns with ?auth_error=<code>, and a finished step-up
 	// with ?step_up=done: each is said once, in the reader's language, and leaves the address so a
-	// reload does not say it again.
+	// reload does not say it again. Any link can carry ?step_up=done, so "done" is said only when the
+	// session confirms a fresh step-up.
 	import '#lib/components/pages2/pages2.css';
 	import { page } from '$app/state';
 	import { replaceState } from '$app/navigation';
 	import { dict } from '#lib/i18n/dict';
 	import { t } from '#lib/i18n/index.svelte';
 	import { tf } from '#lib/components/pages1/util.svelte';
-	import { authErrorKey, withoutAuthError } from '#lib/logic/auth_error';
+	import { getAuthState } from '#lib/api/manage';
+	import { authErrorKey, stepUpConfirmed, withoutAuthError } from '#lib/logic/auth_error';
 
 	$effect(() => {
 		const c = page.url.searchParams.get('auth_error');
 		const stepped = page.url.searchParams.get('step_up') === 'done';
 		if (!c && !stepped) return;
 		code = c;
-		done = stepped && !c;
+		done = false;
 		replaceState(withoutAuthError(page.url), page.state);
+		if (stepped && !c) getAuthState().then((s) => (done = stepUpConfirmed(true, s)), () => {});
 	});
 </script>
 
