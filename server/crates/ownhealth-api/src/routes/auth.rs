@@ -1457,11 +1457,18 @@ fn quote(s: &str) -> String {
 }
 
 fn back(path: &str, error: Option<&str>) -> Response {
-    let sep = if path.contains('?') { '&' } else { '?' };
     match error {
-        Some(e) => redirect(&format!("{path}{sep}auth_error={}", quote(e)), &[]),
+        Some(e) => redirect(&with_param(path, &format!("auth_error={}", quote(e))), &[]),
         None => redirect(path, &[]),
     }
+}
+
+/// `path` with `param` (`key=value`) added to its query. A step-up's return path may end in a
+/// `#fragment`; the parameter goes before it, so the page reads it from its query.
+fn with_param(path: &str, param: &str) -> String {
+    let (base, fragment) = path.split_at(path.find('#').unwrap_or(path.len()));
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}{param}{fragment}")
 }
 
 /// A page of this app to come back to after an OIDC step-up: no other host, no API route, nothing
@@ -1690,8 +1697,7 @@ async fn oidc_outcome(tx: &mut PgConnection, settings: &Settings, meta: &Meta, r
             }
             sessions::mark_step_up(tx, sid).await?;
             // the page says the step-up is done, so the person repeats what they asked for
-            let sep = if home.contains('?') { '&' } else { '?' };
-            Ok(back(&format!("{home}{sep}step_up=done"), None))
+            Ok(back(&with_param(home, "step_up=done"), None))
         }
     }
 }
