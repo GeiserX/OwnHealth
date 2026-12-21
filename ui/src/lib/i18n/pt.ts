@@ -995,7 +995,7 @@ export const pt: Table = {
 	i2_rd_nodoc: "Registo manual ou sem documento",
 	i2_rd_held_t: "{n} valores mantidos para rever",
 	i2_rd_held_t_one: "1 valor mantido para rever",
-	i2_rd_held_h: "Sem alterações: a atualização propôs um valor que não parece plausível. Confirme-o no relatório.",
+	i2_rd_held_h: "Sem alterações: a atualização propôs um valor que não parece plausível. Confirma-o no relatório.",
 	i2_rd_kept: "Mantido",
 	i2_rd_refused: "Proposto, não aplicado",
 	i2_rd_f_loinc: "Código LOINC",
