@@ -5896,7 +5896,7 @@ async fn mcp_list_pending_documents(a: &App, user: &str, profile: &str) -> anyho
             scopes: vec!["read:summary".into(), "read:labs".into(), "write:propose".into()],
             default_profile: None,
             days: 30,
-            identity_mode: "pseudonymized",
+            identity_mode: "full",
             lang: "en",
             units: "si",
         },
