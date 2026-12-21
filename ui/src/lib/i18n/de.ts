@@ -1216,6 +1216,8 @@ export const de: Table = {
 	i2_imported: "Importiert",
 	i2_flag_possible_injection: "nicht vertrauenswürdiger Text",
 	i2_flag_hidden_text: "versteckter Text",
+	i2_scanner_layer_unused: "OCR-Ebene des Dokuments nicht verwendet",
+	i2_scanner_layer_read: "OCR-Ebene des Dokuments nicht verwendet; Seite per OwnHealth-OCR gelesen",
 	i2_retract: "Zurückziehen",
 	i2_retract_d: "Seine Werte verlassen die Akte; die Datei bleibt bis zu einer Bereinigung.",
 	i2_dt_lab_report: "Laborbefund",

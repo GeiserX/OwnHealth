@@ -2,7 +2,9 @@
 // picker and the timeline show.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { documentYears, uploadStartsOpen } from '../src/lib/logic/documents.ts';
+import { readFileSync } from 'node:fs';
+import { documentYears, scannerLayerNote, uploadStartsOpen } from '../src/lib/logic/documents.ts';
+import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const doc = (id: string, collected_at: string | null, evidence_day: string | null) => ({ id, collected_at, evidence_day });
 
@@ -41,4 +43,71 @@ test('the upload panel opens once per profile, from that profile\'s own empty qu
 	// a profile with work waiting, or a link that opens one document, keeps the panel closed
 	assert.equal(uploadStartsOpen(new Set(), 'kim', full('kim'), false, false), false);
 	assert.equal(uploadStartsOpen(new Set(), 'kim', empty('kim'), false, true), false);
+});
+
+// A scan that carries another tool's invisible OCR layer has the document flag `scanner_ocr_layer`,
+// the list of its pages. A screen says the layer was not used, and adds that OwnHealth's OCR read the
+// page only when it can tell that from the pages' own flags.
+test('a document without a scanner layer flag gets no note', () => {
+	assert.equal(scannerLayerNote(null), null);
+	assert.equal(scannerLayerNote(undefined), null);
+	assert.equal(scannerLayerNote({}), null);
+	assert.equal(scannerLayerNote({ hidden_text: [1] }), null);
+	assert.equal(scannerLayerNote({ scanner_ocr_layer: [] }), null);
+});
+
+test('a malformed scanner layer flag gets no note', () => {
+	for (const bad of [true, 'yes', { words: 3 }, [1, '2'], [0], [1.5], [-1]])
+		assert.equal(scannerLayerNote({ scanner_ocr_layer: bad }), null, JSON.stringify(bad));
+});
+
+test('the Documents list, which has no page details, only ever says the layer was not used', () => {
+	assert.equal(scannerLayerNote({ scanner_ocr_layer: [1, 2] }), 'unused');
+	assert.equal(scannerLayerNote({ scanner_ocr_layer: [1] }, null), 'unused');
+	// a hidden-text warning on the same document does not take the note away
+	assert.equal(scannerLayerNote({ hidden_text: [1], scanner_ocr_layer: [1] }), 'unused');
+});
+
+test('the full sentence needs every listed page read by OwnHealth OCR', () => {
+	const read = { ocr: { engine: 'x', words: 40 } };
+	const flags = { scanner_ocr_layer: [1, 3] };
+	const page = (page_no: number, f: Record<string, unknown> | null | undefined) => ({ page_no, flags: f });
+	assert.equal(scannerLayerNote(flags, [page(1, read), page(2, {}), page(3, read)]), 'read');
+	assert.equal(scannerLayerNote(flags, [page(1, read), page(3, { scanner_ocr_layer: { words: 9 } })]), 'unused');
+	assert.equal(scannerLayerNote(flags, [page(1, read)]), 'unused', 'page 3 has no details');
+	assert.equal(scannerLayerNote(flags, [page(1, read), page(3, null)]), 'unused');
+	assert.equal(scannerLayerNote(flags, [page(1, read), page(3, undefined)]), 'unused');
+	assert.equal(scannerLayerNote(flags, []), 'unused');
+	// page flags that are not an object are not a read either, and do not throw
+	const odd = [{ page_no: 1, flags: read }, { page_no: 3, flags: 'ocr' as unknown as Record<string, unknown> }];
+	assert.equal(scannerLayerNote(flags, odd), 'unused');
+});
+
+test('every language has both scanner layer sentences, and the full one only adds to the short one', () => {
+	const en = LANGS.find((l) => l.code === 'en')!.table;
+	for (const l of LANGS) {
+		const short = l.table.i2_scanner_layer_unused;
+		const full = l.table.i2_scanner_layer_read;
+		assert.ok(short.trim() && full.trim(), l.code);
+		assert.ok(full.startsWith(short) && full.length > short.length, `${l.code}: the full sentence opens with the short one`);
+		assert.ok(full.includes('OwnHealth'), `${l.code}: the full sentence names whose OCR read the page`);
+		if (l.code !== 'en') assert.notEqual(short, en.i2_scanner_layer_unused, `${l.code}: left in English`);
+	}
+});
+
+test('both screens print the scanner layer note through the helper, apart from the warning', () => {
+	const docs = readFileSync(new URL('../src/routes/documents/+page.svelte', import.meta.url), 'utf8');
+	const review = readFileSync(new URL('../src/routes/import-review/+page.svelte', import.meta.url), 'utf8');
+	// the list is given document flags only, so it can never claim an OCR read
+	assert.match(docs, /scannerLayerNote\(d\.flags\)/);
+	assert.match(docs, /i2_scanner_layer_unused/);
+	assert.doesNotMatch(docs, /i2_scanner_layer_read/);
+	// the review screen passes the page details, and prints whichever sentence the helper picks
+	assert.match(review, /scannerLayerNote\([^)]*pages_info[^)]*\)/);
+	assert.match(review, /'i2_scanner_layer_' \+/);
+	// only the helper knows the flag: neither screen keys a warning, or anything else, on it
+	assert.doesNotMatch(docs, /scanner_ocr_layer/);
+	assert.doesNotMatch(review, /scanner_ocr_layer/);
+	// on the review screen the note is its own block, next to the untrusted-text note and not inside it
+	assert.match(review, /\{#if scanNote\}[^{]*<div[^>]*role="note"[^>]*>\{t\('i2_scanner_layer_' \+ scanNote\)\}<\/div>\s*\{\/if\}\s*\{#if untrusted\}/);
 });

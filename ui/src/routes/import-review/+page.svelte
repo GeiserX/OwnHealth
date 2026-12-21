@@ -40,7 +40,7 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
-	import { isGenomeDocument, uploadStartsOpen } from '#lib/logic/documents';
+	import { isGenomeDocument, scannerLayerNote, uploadStartsOpen } from '#lib/logic/documents';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
@@ -314,6 +314,8 @@
 		return [...pages].sort((a, b) => a - b);
 	});
 	const paperlessUrl = $derived(paperlessLink(doc.data?.flags));
+	// A scan whose own OCR layer was not used: the sentence the page details allow (scannerLayerNote).
+	const scanNote = $derived(doc.data && doc.data.id === docId ? scannerLayerNote(doc.data.flags, doc.data.pages_info) : null);
 	const untrusted = $derived(!!doc.data?.flags?.possible_injection || flagged.length > 0 || rows.some((r) => r.reasons.includes('possible_injection')));
 	const duplicate = $derived(rows.flatMap((i) => ((i.payload as { checks?: { reason: string | null; detail: string | null }[] }).checks ?? []).filter((c) => c.reason === 'duplicate'))[0] ?? null);
 	// #438: a PDF whose printed dates read as two days; the person picks the reading (logic/date_order.ts).
@@ -921,6 +923,9 @@
 			<div style="padding:10px 12px;display:flex;flex-direction:column;gap:6px">
 				{#if agentCount}
 					<div class="muted" style="font-size:11.5px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> {t('i2_agent_note')}</div>
+				{/if}
+				{#if scanNote}
+					<div class="muted" style="font-size:11.5px" role="note">{t('i2_scanner_layer_' + scanNote)}</div>
 				{/if}
 				{#if untrusted}
 					<div class="muted" style="font-size:11.5px" role="note">
