@@ -56,6 +56,90 @@ mod tests {
     use crate::audit::{AuditEvent, write_audit};
     use crate::testing::TestDb;
 
+    /// A small TCP proxy between the test pool and Postgres that forwards client bytes freely and
+    /// holds server replies back whenever its gate is closed.
+    struct ReplyGateProxy {
+        url: String,
+        gate: tokio::sync::watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl ReplyGateProxy {
+        async fn start(upstream_url: &str) -> anyhow::Result<Self> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::{TcpListener, TcpStream};
+
+            let mut proxy_url = url::Url::parse(upstream_url)?;
+            let upstream_host = proxy_url
+                .host_str()
+                .ok_or_else(|| anyhow::anyhow!("test database URL has no host"))?
+                .to_owned();
+            let upstream_port = proxy_url.port().unwrap_or(5432);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let local_addr = listener.local_addr()?;
+            proxy_url.set_host(Some("127.0.0.1"))?;
+            proxy_url
+                .set_port(Some(local_addr.port()))
+                .map_err(|()| anyhow::anyhow!("could not rewrite test database URL port"))?;
+
+            let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+            let task = tokio::spawn(async move {
+                while let Ok((client, _)) = listener.accept().await {
+                    let upstream_addr = (upstream_host.clone(), upstream_port);
+                    let mut rx = gate_rx.clone();
+                    tokio::spawn(async move {
+                        let Ok(upstream) = TcpStream::connect(upstream_addr).await else {
+                            return;
+                        };
+                        let (mut client_read, mut client_write) = client.into_split();
+                        let (mut upstream_read, mut upstream_write) = upstream.into_split();
+
+                        let c2s = tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut client_read, &mut upstream_write).await;
+                        });
+                        let s2c = tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            while let Ok(n) = upstream_read.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                if rx.wait_for(|open| *open).await.is_err() {
+                                    break;
+                                }
+                                if client_write.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+
+                        let _ = tokio::join!(c2s, s2c);
+                    });
+                }
+            });
+
+            Ok(Self {
+                url: proxy_url.to_string(),
+                gate: gate_tx,
+                task,
+            })
+        }
+
+        fn block_replies(&self) {
+            let _ = self.gate.send(false);
+        }
+
+        fn allow_replies(&self) {
+            let _ = self.gate.send(true);
+        }
+    }
+
+    impl Drop for ReplyGateProxy {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
     #[tokio::test]
     async fn the_pool_audits_reads_when_the_database_default_is_serializable() -> anyhow::Result<()> {
         let db = TestDb::new().await?;
@@ -93,9 +177,12 @@ mod tests {
         use futures::FutureExt;
         use sqlx::Connection;
         let db = TestDb::new().await?;
+        let proxy = ReplyGateProxy::start(&db.url).await?;
         // one connection, so every borrow below gets the one the cancelled BEGIN went out on
-        let pool = PgPoolOptions::new().max_connections(1).connect(&db.url).await?;
+        let pool = PgPoolOptions::new().max_connections(1).connect(&proxy.url).await?;
         let mut conn = pool.acquire().await?;
+        // hold server replies back so the first poll sends BEGIN and cannot receive its answer
+        proxy.block_replies();
         // the first poll sends BEGIN and waits for its answer; dropping it there is the cancel
         let answered = Connection::begin(&mut *conn).now_or_never().is_some();
         assert!(
@@ -103,6 +190,7 @@ mod tests {
             "BEGIN answered within its first poll, so nothing was cancelled"
         );
         drop(conn);
+        proxy.allow_replies();
         // the next request reads on a plain connection first (the caller lookup) ...
         sqlx::query("select 1").execute(&pool).await?;
         // ... then its handler opens a transaction with its own snapshot
