@@ -336,6 +336,64 @@ async fn same_report_in_another_file_is_linked_not_duplicated() -> R {
     Ok(())
 }
 
+/// Supersedes every other live result of `doc` once the first row of a later document is cited on
+/// one of them: what another writer could do between the read of the earlier edition and the citation.
+async fn supersede_the_rest_on_first_citation(c: &mut PgConnection, doc: Uuid) -> R {
+    sqlx::raw_sql(&format!(
+        "create function test_supersede_rest() returns trigger language plpgsql as $$ begin \
+           update observation set status = 'superseded', superseded_at = now() \
+            where document_id = '{doc}' and status in ('current', 'provisional') \
+              and id is distinct from new.observation_id; \
+           return new; end $$; \
+         create trigger test_supersede_rest after insert on candidate_row \
+           for each row when (new.state = 'confirmed') execute function test_supersede_rest();"
+    ))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edition_row_whose_stored_result_was_replaced_waits_for_review() -> R {
+    fake_normalizer();
+    let (pdf, _) = slip("es-01-basic");
+    let lay = layout("es-01-basic");
+    // the same file again (the copy path), and the same sample printed at another line pitch, so its
+    // pages differ and it is read as an edition of the first (the same-sample path)
+    let copy = [pdf.as_slice(), b"\n%second copy"].concat();
+    let shifted = generate::render(
+        &Layout {
+            pitch: lay.pitch + 1.0,
+            ..lay
+        },
+        None,
+    )
+    .0;
+    for (label, again) in [("copy", copy), ("edition", shifted)] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let first = e.store_pdf(&mut c, &pdf, "a.pdf").await?;
+        import_pdf(&mut c, &e.blobs, first, false).await?;
+        let stored = obs(&mut c, first).await?.len();
+        assert!(stored > 1, "{label}: {stored} stored results");
+        supersede_the_rest_on_first_citation(&mut c, first).await?;
+        let second = e.store_pdf(&mut c, &again, "b.pdf").await?;
+        let s = import_pdf(&mut c, &e.blobs, second, false).await?;
+        // one row is cited before the others are replaced; every other row waits for a person
+        // instead of being counted as skipped with neither a citation nor a review candidate
+        assert_eq!((s.skipped, s.accepted), (1, 0), "{label}: {}", s.to_value());
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
+             where r.document_id = $1 and c.state <> 'confirmed'",
+        )
+        .bind(second)
+        .fetch_one(&mut *c)
+        .await?;
+        assert_eq!(waiting, i64::try_from(stored)? - 1, "{label}: {}", s.to_value());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn conflicting_value_from_another_lab_goes_to_review() -> R {
     fake_normalizer();

@@ -187,3 +187,11 @@ export function genomeQuery(q: string | null | undefined): { rsid: string } | { 
 	if (!v || GENOME_WORDS.test(v) || !/^[A-Za-z][A-Za-z0-9-]{1,14}$/.test(v)) return null;
 	return { gene: v.toUpperCase() };
 }
+
+/**
+ * The identity of one variant lookup (the Loader key): another profile or another rsID clears the last
+ * answer at once, so one person's genotype never stays on screen under another's while the new call runs.
+ */
+export function lookupKey(slug: string, rsid: string): string {
+	return `${slug}:${rsid.trim().toLowerCase()}`;
+}

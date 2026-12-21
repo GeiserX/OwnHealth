@@ -43,7 +43,7 @@ test('control: a lookup of a key no table has is caught, and lookups through oth
 test('the Family rename buttons and the cycle date error use keys every table has', () => {
 	const fam = src('routes/family/+page.svelte');
 	assert.doesNotMatch(fam, /t\('(save|cancel)'\)/);
-	assert.match(src('routes/cycle/PeriodForm.svelte'), /error = t\('err_date_range'\);/);
+	assert.match(src('routes/cycle/PeriodForm.svelte'), /error = tf\('cy_err_end_order', \{ box: t\('cy_end_known'\) \}\);/);
 });
 
 test('server refusals a screen can reach have their own sentence in every language', () => {
