@@ -973,6 +973,64 @@ async fn a_frozen_baseline_does_not_become_clinvar_now_for_a_newer_release() -> 
     Ok(())
 }
 
+/// If an intervening release omits a variation while its only naming finding is withdrawn, the
+/// pre-withdrawal comparison baseline must survive: after restore, an unchanged P/LP record must
+/// not raise a false `upgraded_to_plp` event or alert.
+#[tokio::test]
+async fn a_withdrawn_baseline_survives_a_release_that_omits_the_record() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    seed_alex(&e, &mut c).await?;
+    let alex = e.profile("alex");
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+
+    let cftr = cftr_fact(&mut c, alex).await?;
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &cftr, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+
+    // Release 2 omits CFTR (7105) completely while the finding is withdrawn.
+    let without_cftr: Vec<Cv<'_>> = release_one().into_iter().filter(|r| r.2 != 7105).collect();
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &without_cftr, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &cftr, wid, None).await?;
+
+    // Because release 2 omitted 7105, `clinvar_now` for 2026-10-12 has no entry for 7105.
+    let now = clinvar::now_by_variation(&mut c, alex, date("2026-10-12")).await?;
+    assert!(
+        !now.contains_key(&7105),
+        "omitted record must remain unavailable in clinvar_now until refreshed"
+    );
+
+    // Release 3 carries 7105 again with the exact same Pathogenic (3*) classification as release 1.
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", &release_one(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "select kind from genome_event where profile_id = $1 and variation_id = 7105 \
+         and release_to = '2026-10-19' order by kind",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(
+        kinds,
+        Vec::<String>::new(),
+        "unchanged P/LP record after restore must not raise a false upgraded_to_plp"
+    );
+    let items: i64 = sqlx::query_scalar(
+        "select count(*) from review_item r join genome_event g on g.id = r.ref_id \
+         where r.profile_id = $1 and g.variation_id = 7105 and g.release_to = '2026-10-19'",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(items, 0);
+    Ok(())
+}
+
 /// The kinds of Alex's events of ClinVar record `vid` the history still shows now: the filter both
 /// readers, REST and MCP, apply (`withdrawal::withdrawn_event_sql`).
 async fn shown_kinds(c: &mut PgConnection, alex: Uuid, vid: i64) -> anyhow::Result<Vec<String>> {

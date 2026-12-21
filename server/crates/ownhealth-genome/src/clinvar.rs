@@ -1223,6 +1223,30 @@ async fn diff_dataset(
         )
         .await?;
     }
+    // Retain frozen baselines for exclusively-withdrawn records even when this release omits them,
+    // so restoration does not lose the pre-withdrawal comparison baseline. Active findings keep
+    // normal removal when absent from `carried`.
+    for (vid, baseline) in prev_frozen.iter().chain(prev_carried.iter()) {
+        if seen.contains(vid) || next_frozen.contains_key(vid) {
+            continue;
+        }
+        let site_key = baseline
+            .site
+            .as_ref()
+            .and_then(|(chrom, pos, r, a)| contig_rank(chrom).map(|rank| ((rank, *pos), trim_alleles(r, a))));
+        let named: Vec<&FactSite> = sites
+            .iter()
+            .filter(|s| {
+                s.variation_id == Some(*vid)
+                    || site_key
+                        .as_ref()
+                        .is_some_and(|(key, alleles)| s.key == *key && s.alleles == *alleles)
+            })
+            .collect();
+        if !named.is_empty() && named.iter().all(|s| s.withdrawn) {
+            next_frozen.insert(*vid, baseline.clone());
+        }
+    }
     sqlx::query("delete from clinvar_carried where dataset_id = $1")
         .bind(ds.id)
         .execute(&mut *tx)
