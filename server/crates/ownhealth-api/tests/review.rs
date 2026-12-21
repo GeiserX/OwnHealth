@@ -5866,12 +5866,14 @@ async fn a_held_result_judged_in_a_pregnancy_reads_the_same_without_read_sensiti
     Ok(())
 }
 
+type StoredJudgement = (Option<String>, Option<f64>, Option<f64>, Value);
+
 /// What Alex, managing Carmen's profile without read:sensitive, sees after importing a lab row
 /// whose range check fails only under a pregnancy band.
 struct RoutedShown {
     app: App,
     held_count: i64,
-    stored: Option<(Option<String>, Option<f64>, Option<f64>, Value)>,
+    stored: Option<StoredJudgement>,
     list: String,
     me_open: Value,
     pending_docs: String,
@@ -5948,7 +5950,7 @@ async fn imported_in_pregnancy(pregnant: bool) -> anyhow::Result<RoutedShown> {
     .bind(doc_id)
     .fetch_one(&a.rt.pool)
     .await?;
-    let stored: Option<(Option<String>, Option<f64>, Option<f64>, Value)> = sqlx::query_as(
+    let stored: Option<StoredJudgement> = sqlx::query_as(
         "select interpretation, ref_low::double precision, ref_high::double precision, ref_basis \
          from observation where document_id = $1 and status = 'current'",
     )
