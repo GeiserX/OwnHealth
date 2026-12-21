@@ -924,6 +924,72 @@ async fn a_finding_withdrawn_before_the_first_comparison_keeps_the_imported_base
     Ok(())
 }
 
+/// The kinds of Alex's events of ClinVar record `vid` the history still shows now: the filter both
+/// readers, REST and MCP, apply (`withdrawal::withdrawn_event_sql`).
+async fn shown_kinds(c: &mut PgConnection, alex: Uuid, vid: i64) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select e.kind from genome_event e where e.profile_id = $1 and e.variation_id = $2 and not {} \
+         order by e.release_to, e.kind",
+        ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", true)
+    )))
+    .bind(alex)
+    .bind(vid)
+    .fetch_all(c)
+    .await?)
+}
+
+/// An event of a first comparison rests on the finding it was matched to, also when that finding cites
+/// the record by its alleles alone: withdrawing it takes the event out of the history.
+#[tokio::test]
+async fn an_event_matched_by_alleles_alone_leaves_with_its_finding() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let chip = alex_chip();
+    assert!(chip["facts"][0]["variants"][0].get("clinvar_variation_id").is_none());
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+    // The first comparison: LCT's record is Likely_pathogenic, the chip's finding was a trait.
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
+    assert_eq!(shown_kinds(&mut c, alex, 900020).await?, Vec::<String>::new());
+    Ok(())
+}
+
+/// Two findings of one dataset cite the same ClinVar record and one of them is withdrawn: the event the
+/// comparison tied to the other one stays in the history.
+#[tokio::test]
+async fn a_withdrawn_sibling_leaves_the_event_of_the_active_finding() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let mut chip = alex_chip();
+    chip["facts"][0]["variants"][0]["clinvar_variation_id"] = json!(900020);
+    let mut twin = chip["facts"][0].clone();
+    let vrs = twin["variants"][0]["vrs_id"].as_str().unwrap_or_default().to_string();
+    twin["id"] = json!(ownhealth_genome::fact_id("trait", "MCM6", &vrs));
+    twin["gene"] = json!("MCM6");
+    twin["summary"] = json!("MCM6 site of the LCT enhancer: lactase persistence likely.");
+    if let Some(facts) = chip["facts"].as_array_mut() {
+        facts.push(twin.clone());
+    }
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+    let sibling = twin["id"].as_str().unwrap_or_default().to_string();
+    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &sibling, "a lab artefact", None).await?;
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+    Ok(())
+}
+
 /// Retract Alex's genome file of `assay` the way the retract route does: the open items of the file
 /// are handed over or dismissed, then the file is retracted.
 /// A retraction of the assay's genome file, in one transaction as the route runs it.

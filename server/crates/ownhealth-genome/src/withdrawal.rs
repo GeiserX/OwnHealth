@@ -52,20 +52,37 @@ pub fn withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
 }
 
 /// SQL that is true when the ClinVar event `event` (a `genome_event` alias) rests on a finding the person
-/// withdrew at the instant `param` (null: now): the finding its `old.fact_id` names, or one of its dataset
-/// whose variant carries the event's ClinVar variation. Such an event leaves every reader, REST and MCP,
-/// as the finding left every other read, and comes back with a restore.
+/// withdrew at the instant `param` (null: now). An event the comparison tied to a finding (its `fact_id`,
+/// or `old.fact_id` for an event from before migration 0304) rests on that finding alone: a withdrawn
+/// sibling that cites the same ClinVar record does not take it away. An event tied to no finding rests on
+/// the dataset's findings that cite its ClinVar variation, and only while every one of them is withdrawn,
+/// as the comparison holds back a record only withdrawn findings name. Such an event leaves every reader,
+/// REST and MCP, as the finding left every other read, and comes back with a restore.
 pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
     if !on_file {
         return "false".into();
     }
+    let fact = format!("coalesce({event}.fact_id, {event}.old ->> 'fact_id')");
+    let cites = |f: &str| {
+        format!(
+            "exists (select 1 from jsonb_array_elements(case when jsonb_typeof({f}.fact -> 'variants') = 'array' \
+             then {f}.fact -> 'variants' else '[]'::jsonb end) v where v ->> 'clinvar_variation_id' = \
+             {event}.variation_id::text)"
+        )
+    };
     format!(
-        "exists (select 1 from genome_finding gw where gw.dataset_id = {event}.dataset_id \
-         and gw.profile_id = {event}.profile_id and (gw.fact_id = {event}.old ->> 'fact_id' \
-         or exists (select 1 from jsonb_array_elements(case when jsonb_typeof(gw.fact -> 'variants') = 'array' \
-         then gw.fact -> 'variants' else '[]'::jsonb end) v where v ->> 'clinvar_variation_id' = {event}.variation_id::text)) \
-         and {})",
-        withdrawn_sql("gw", param, on_file)
+        "case when {fact} is not null then exists (select 1 from genome_finding gw \
+         where gw.dataset_id = {event}.dataset_id and gw.profile_id = {event}.profile_id and gw.fact_id = {fact} \
+         and {gw_out}) \
+         else exists (select 1 from genome_finding gw where gw.dataset_id = {event}.dataset_id \
+         and gw.profile_id = {event}.profile_id and {gw_cites} and {gw_out}) \
+         and not exists (select 1 from genome_finding gn where gn.dataset_id = {event}.dataset_id \
+         and gn.profile_id = {event}.profile_id and gn.status in ('current', 'superseded') and {gn_cites} \
+         and not {gn_out}) end",
+        gw_out = withdrawn_sql("gw", param, on_file),
+        gn_out = withdrawn_sql("gn", param, on_file),
+        gw_cites = cites("gw"),
+        gn_cites = cites("gn"),
     )
 }
 

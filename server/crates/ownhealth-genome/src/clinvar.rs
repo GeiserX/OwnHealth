@@ -1032,8 +1032,8 @@ async fn diff_dataset(
         let new_json = json!({"class": new_class, "significance": c.significance, "stars": c.stars});
         let event_id: Uuid = sqlx::query_scalar(
             "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
-             carrier, old, new, release_from, release_to, alerted) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) returning id",
+             carrier, old, new, release_from, release_to, alerted, fact_id) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) returning id",
         )
         .bind(ds.profile_id)
         .bind(ds.id)
@@ -1048,6 +1048,7 @@ async fn diff_dataset(
         .bind(release_from)
         .bind(&release_to)
         .bind(alerted)
+        .bind(fact.map(|f| f.fact_id.as_str()))
         .fetch_one(&mut *tx)
         .await?;
         report.events += 1;
