@@ -472,6 +472,7 @@ export const de: Table = {
 	err_oidc_not_fresh: "Der Identitätsanbieter hat keine frische Anmeldung bestätigt, daher wurde der Schritt nicht bestätigt. Nichts wurde geändert, und die Aktion lässt sich wiederholen.",
 	err_oidc_misconfigured: "Die Anmeldung über den Identitätsanbieter ist auf diesem Server nicht richtig eingerichtet. Nichts wurde geändert.",
 	err_birth_date_changed: "Das Geburtsdatum des Profils hat sich geändert, während dieser Export auf Prüfung wartete. Prüfe die jetzt gezeigten Daten und bestätige erneut, wenn der Eintrag das noch anbietet, oder verwirf den Export.",
+	stepup_done: "Du hast bestätigt, dass du es bist. Führe die Aktion noch einmal aus, um sie abzuschließen.",
 	err_member_enrolled: "Dieses Mitglied hat seine Anmeldung bereits eingerichtet und kann hier nicht mehr umbenannt oder entfernt werden.",
 	err_name_taken: "Ein anderes Login verwendet diesen Namen bereits. Wähle einen anderen Namen.",
 	err_parent_link_changed: "Jemand hat die Elternverbindung dieses Angehörigen geändert, während du bearbeitet hast. Der Stammbaum zeigt jetzt die aktuellen Verbindungen. Tippe auf Abbrechen, öffne den Angehörigen erneut und wähle die Verbindung noch einmal, um deine Änderung zu übernehmen.",

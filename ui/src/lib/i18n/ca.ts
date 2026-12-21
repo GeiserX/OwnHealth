@@ -472,6 +472,7 @@ export const ca: Table = {
 	err_oidc_not_fresh: "El proveïdor d'identitat no ha confirmat un inici de sessió recent, així que el pas no s'ha confirmat. No ha canviat res i l'acció es pot repetir.",
 	err_oidc_misconfigured: "L'inici de sessió amb el proveïdor d'identitat no està ben configurat en aquest servidor. No ha canviat res.",
 	err_birth_date_changed: "La data de naixement del perfil ha canviat mentre aquesta exportació esperava revisió. Revisa les dates que es mostren ara i torna a confirmar si l'element encara ho permet, o descarta l'exportació.",
+	stepup_done: "Has confirmat que ets tu. Torna a fer el que havies demanat per acabar-ho.",
 	err_member_enrolled: "Aquest membre ja ha configurat el seu inici de sessió, així que ja no es pot canviar de nom ni treure aquí.",
 	err_name_taken: "Un altre inici de sessió ja fa servir aquest nom. Tria un altre nom.",
 	err_parent_link_changed: "Algú ha canviat el vincle de pare o mare d'aquest familiar mentre l'editaves. L'arbre mostra ara els vincles actuals. Prem Cancel·lar, torna a obrir el familiar i tria de nou el vincle per aplicar el teu canvi.",
