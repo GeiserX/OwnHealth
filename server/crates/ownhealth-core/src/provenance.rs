@@ -104,6 +104,9 @@ pub struct SrcIn {
     pub fhir_bundle_key: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
+    /// The lab a person named for a value typed by hand (migration 1818).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab: Option<String>,
     /// user | token | system
     #[serde(default = "system")]
     pub actor_kind: String,
@@ -127,6 +130,7 @@ impl SrcIn {
             import_ref: None,
             fhir_bundle_key: None,
             label: None,
+            lab: None,
             actor_kind: system(),
             actor_id: None,
             id: None,
@@ -204,12 +208,24 @@ pub async fn create_src(conn: &mut PgConnection, src: &SrcIn) -> Result<String> 
     let sid = src.id.clone().unwrap_or_else(new_src_id);
     let bbox: Option<Vec<f32>> = src.bbox.map(|b| b.iter().map(|v| *v as f32).collect());
     // Writers without bundle provenance also seed databases at their historical schema versions.
-    let statement = if src.fhir_bundle_key.is_some() {
-        "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id, candidate_row_id, \
-         import_ref, label, actor_kind, actor_id, fhir_bundle_key) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
-    } else {
-        "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id, candidate_row_id, \
-         import_ref, label, actor_kind, actor_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+    // A hand entry's lab is written only when there is one, for the same reason.
+    let statement = match (src.fhir_bundle_key.is_some(), src.lab.is_some()) {
+        (true, false) => {
+            "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id, candidate_row_id, \
+             import_ref, label, actor_kind, actor_id, fhir_bundle_key) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
+        }
+        (false, true) => {
+            "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id, candidate_row_id, \
+             import_ref, label, actor_kind, actor_id, lab) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
+        }
+        (true, true) => {
+            "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id, candidate_row_id, \
+             import_ref, label, actor_kind, actor_id, fhir_bundle_key, lab) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
+        }
+        (false, false) => {
+            "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id, candidate_row_id, \
+             import_ref, label, actor_kind, actor_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+        }
     };
     let mut query = sqlx::query(statement)
         .bind(&sid)
@@ -226,6 +242,9 @@ pub async fn create_src(conn: &mut PgConnection, src: &SrcIn) -> Result<String> 
         .bind(src.actor_id);
     if let Some(key) = &src.fhir_bundle_key {
         query = query.bind(key);
+    }
+    if let Some(lab) = &src.lab {
+        query = query.bind(lab);
     }
     query.execute(conn).await?;
     Ok(sid)

@@ -2,6 +2,7 @@
   "cpic": {
     "license": "string",
     "retrieved": "date",
+    "sha256": "sha256_hex",
     "source": "string"
   },
   "rules": {

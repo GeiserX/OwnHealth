@@ -275,3 +275,16 @@ export function releaseParts(dbVersions: Record<string, string>, clinvarNow: str
 export function draftAfterSubmit<D>(current: D | null, submitted: D): D | null {
 	return current === submitted ? null : current;
 }
+
+/**
+ * Raw genome data OwnHealth does not read: sequencing reads and alignments (FASTQ, BAM, CRAM, SAM, ORA) and a
+ * plain-text VCF. The upload panel refuses them by name before sending, so a file of many gigabytes is never
+ * uploaded only to be refused; OwnGenome turns them into the genome-facts.json OwnHealth imports. A bgzipped
+ * VCF (`.vcf.gz`) and its `.tbi` travel as before, beside their facts file.
+ */
+export const RAW_GENOME_FILE = /\.(bam|bai|cram|crai|sam|ora|fastq|fq|fastq\.gz|fq\.gz|fastq\.bz2|fq\.bz2|vcf)$/i;
+
+/** The first file of `names` that is raw genome data, if any. */
+export function rawGenomeFile(names: string[]): string | null {
+	return names.find((n) => RAW_GENOME_FILE.test(n)) ?? null;
+}

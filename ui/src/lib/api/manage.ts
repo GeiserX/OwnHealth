@@ -50,7 +50,7 @@ export const listRecords = (profile: string, kind: RecordOut['kind'], history = 
 	get<{ items: RecordOut[] }>(`${p(profile)}/records/${kind}`, history ? { history: true } : undefined);
 
 // Manual entry and corrections (backend api/records.py). A correction is a new version; the old one stays.
-export type ManualObservationIn = { name: string; value: string; value_cmp?: '<' | '<=' | '>' | '>=' | null; unit?: string | null; ref_low?: string | number | null; ref_high?: string | number | null; ref_text?: string | null; effective_at: string; note?: string | null; loinc?: string | null; category?: string | null; value_code?: string | null; corrects?: Uuid; reason?: string };
+export type ManualObservationIn = { name: string; value: string; value_cmp?: '<' | '<=' | '>' | '>=' | null; unit?: string | null; ref_low?: string | number | null; ref_high?: string | number | null; ref_text?: string | null; effective_at: string; note?: string | null; loinc?: string | null; category?: string | null; value_code?: string | null; corrects?: Uuid; lab?: string | null; reason?: string };
 export const addManualObservation = (profile: string, body: ManualObservationIn) =>
 	post<{ id: Uuid; src: string; status: string }>(`${p(profile)}/manual-observations`, body);
 /** Withdraw a lab value (typed in error, or read wrongly): it turns retracted with the reason; nothing is deleted. */
@@ -110,6 +110,10 @@ export const putIdentity = (profile: string, body: IdentityIn) =>
 	put<{ ok: true; slug: string; changed: (keyof IdentityIn | 'account_name' | 'household_name')[] }>(`${p(profile)}/identity`, body);
 export const inviteMember = (body: { display_name: string; locale: Lang; claim_profile?: string | null }) =>
 	post<{ user_id: Uuid; code: string; url: string; expires_in_days: number }>('/household/invites', body);
+export const renameMember = (userId: Uuid, display_name: string) =>
+	put<{ user_id: Uuid; display_name: string }>(`/household/members/${encodeURIComponent(userId)}`, { display_name });
+export const removeMember = (userId: Uuid) =>
+	request<{ user_id: Uuid; removed: boolean }>('DELETE', `/household/members/${encodeURIComponent(userId)}`);
 /** Needs a fresh step-up; `confirm` repeats the slug. */
 export const deleteProfile = (slug: string) =>
 	request<{ deleted: string; rows: number; blobs: number; blobs_pending: number; folders_pending: number; keyring_pending?: boolean }>('DELETE', p(slug), { query: { confirm: slug } });

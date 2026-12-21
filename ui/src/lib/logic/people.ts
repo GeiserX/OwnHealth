@@ -353,3 +353,27 @@ export function around(sentence: string, words: string): [string, string, string
 	const i = words ? sentence.indexOf(words) : -1;
 	return i < 0 ? null : [sentence.slice(0, i), words, sentence.slice(i + words.length)];
 }
+
+/** The open invite card on the Family page: who it invites and the link to hand them. */
+export interface InviteCard {
+	user_id: string;
+	name: string;
+	url: string;
+	code: string;
+	days: number;
+}
+
+/** A manager renamed (name set) or removed (name null) a member who has not enrolled yet. */
+export interface MemberChange {
+	user_id: string;
+	name: string | null;
+}
+
+/**
+ * The invite card after a member change: a removal of its own invitee closes it, because the link
+ * no longer works; a rename of its own invitee shows the new name. A change to anyone else leaves it.
+ */
+export function inviteCardAfter(card: InviteCard | null, change: MemberChange): InviteCard | null {
+	if (!card || card.user_id !== change.user_id) return card;
+	return change.name === null ? null : { ...card, name: change.name };
+}

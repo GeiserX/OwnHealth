@@ -290,6 +290,10 @@ test('manual observations offer an optional time of day and distinguish date-onl
 	assert.equal(observationEffectiveAt('2026-11-10', '12:00:15', 0), '2026-11-10T12:00:15+00:00');
 });
 
+test('a hand-entered observation can name its lab, and need not', () => {
+	assert.deepEqual(FIELDS.observation.find(([name]) => name === 'lab'), ['lab', 'me_f_lab', 'text', false]);
+});
+
 test('manual observations reject local times in a daylight saving gap', () => {
 	const tz = process.env.TZ;
 	process.env.TZ = 'America/New_York';
@@ -470,4 +474,29 @@ test('the no-longer-taken box takes back only the end date it filled in', () => 
 	changed.stopped = '2026-12-01';
 	toggleNoLonger(changed, false, today, filled);
 	assert.equal(changed.stopped, '2026-12-01');
+});
+
+test('a visit can hold what to prepare, its status and its outcome, all optional', () => {
+	assert.deepEqual(required('visit'), ['period_start']);
+	const fields = FIELDS.visit.map(([f]) => f);
+	assert.ok(fields.includes('prep') && fields.includes('outcome'));
+	const status = CHOICES.visit?.find((c) => c.field === 'visit_status');
+	assert.deepEqual(status?.options.map(([v]) => v), ['planned', 'completed', 'cancelled']);
+	assert.equal(status?.optional, true);
+	const plain = recordBody('visit', { period_start: '2027-02-03' }, today);
+	assert.equal(plain.prep, null);
+	assert.equal(plain.outcome, null);
+	assert.equal(plain.visit_status, null, 'no status chosen is sent as none, never as planned');
+	const planned = recordBody('visit', { period_start: '2027-02-03', prep: 'Bring the last lab report', visit_status: 'planned' }, today);
+	assert.equal(planned.prep, 'Bring the last lab report');
+	assert.equal(planned.visit_status, 'planned');
+	const back = fieldsOf('visit', { period_start: '2027-02-03T09:30:00Z', prep: 'Bring it', visit_status: 'completed', outcome: 'Repeat in six months' });
+	assert.equal(back.visit_status, 'completed');
+	assert.equal(back.outcome, 'Repeat in six months');
+	for (const lang of ['en', 'es', 'ca', 'de', 'fr', 'it', 'pt'] as Lang[]) {
+		const table = tableOf(lang) as Record<string, string>;
+		for (const key of ['tl_f_prep', 'tl_f_outcome', 'tl_f_status', 'tl_vs_planned', 'tl_vs_completed', 'tl_vs_cancelled']) {
+			assert.ok(table[key], `${lang} ${key}`);
+		}
+	}
 });

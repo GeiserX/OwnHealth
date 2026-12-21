@@ -65,3 +65,39 @@ async fn state_rebuild_job() -> anyhow::Result<()> {
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
+
+/// The guard a rebuild stores with (#375): read from one REPEATABLE READ snapshot, its state is
+/// refused (40001) when another writer stored the day's state after that snapshot began, so a
+/// rebuild that read before a correction never overwrites the state a later reader stored. The job
+/// then runs again and reads the correction.
+#[tokio::test]
+async fn a_rebuild_that_read_old_rows_never_overwrites_a_newer_state() -> anyhow::Result<()> {
+    let s = seeded().await?;
+    let pid = s.pid("lucia");
+    let as_of = chrono::NaiveDate::from_ymd_opt(2026, 6, 30).ok_or_else(|| anyhow::anyhow!("date"))?;
+    let mut first = s.pool().acquire().await?;
+    ownhealth_rules::build_state(&mut first, pid, as_of, None).await?;
+    drop(first);
+
+    let mut stale = s.pool().begin_with("begin isolation level repeatable read").await?;
+    let (body, _) = ownhealth_rules::evaluate_state(&mut stale, pid, as_of, None).await?;
+    // a later reader stores a newer state for the same day
+    sqlx::query("update state_snapshot set state_hash = '\\x00'::bytea, body = body || '{\"newer\": true}' where profile_id = $1")
+        .bind(pid)
+        .execute(s.pool())
+        .await?;
+    let pack = ownhealth_rules::load_pack()?;
+    let refused = ownhealth_rules::store_snapshot(&mut stale, pid, &body, &pack).await;
+    let code = match &refused {
+        Err(ownhealth_core::Error::Db(e)) => e.as_database_error().and_then(|d| d.code()).map(|c| c.to_string()),
+        _ => None,
+    };
+    assert_eq!(code.as_deref(), Some("40001"), "{refused:?}");
+    stale.rollback().await?;
+    let newer: bool = sqlx::query_scalar("select bool_and(body ? 'newer') from state_snapshot where profile_id = $1")
+        .bind(pid)
+        .fetch_one(s.pool())
+        .await?;
+    assert!(newer, "the stale read overwrote the newer state");
+    Ok(())
+}

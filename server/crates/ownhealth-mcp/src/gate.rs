@@ -115,6 +115,47 @@ pub const READ_SCOPES: [&str; 6] = [
     "read:genome",
 ];
 
+/// Every table that holds a fact with its source and a lifecycle status: a source still backs a live
+/// fact when one of these rows names it while provisional or current. A test checks this list against
+/// the schema, so a new table of facts cannot be left out.
+pub const FACT_TABLES: [&str; 23] = [
+    "allergy",
+    "appointment",
+    "care_directive",
+    "condition",
+    "corroborated_fact",
+    "cycle_entry",
+    "cycle_interval",
+    "dose_event",
+    "encounter",
+    "family_edge",
+    "family_member",
+    "genome_dataset",
+    "genome_finding",
+    "imaging_study",
+    "immunization",
+    "medication_statement",
+    "note",
+    "observation",
+    "pregnancy_episode",
+    "prevention_answer",
+    "procedure",
+    "supplement_plan",
+    "wearable_derived_day",
+];
+
+/// SQL that is true when source `src` (a column or expression) still backs a provisional or current
+/// fact in any of [`FACT_TABLES`].
+fn backs_live_fact_sql(src: &str) -> String {
+    let checks: Vec<String> = FACT_TABLES
+        .iter()
+        .map(|t| {
+            format!("exists (select 1 from {t} f where f.src_id = {src} and f.status in ('provisional', 'current'))")
+        })
+        .collect();
+    format!("({})", checks.join(" or "))
+}
+
 /// Every category a document can carry: an unextracted page can hold any of them (mcp.md 5.7).
 const PAGE_ALL_SCOPES: [&str; 5] = [
     "read:labs",
@@ -681,11 +722,18 @@ pub async fn page_refusal(
             GenomeDocumentRefusal::Consent => PageRefusal::Sensitive,
         }));
     }
-    let sources: Vec<(String, bool)> = sqlx::query_as(
-        "select id, ((import_ref like 'archive:%' and import_ref not like 'archive:review:%')
-                     or (kind = 'agent_proposal' and bbox is null)) is true
-         from src where document_id = $1 and page_no = $2",
-    )
+    // A source a former owner of the document accepted from this page stays for provenance, but once
+    // the move withdrew its facts it says nothing about the page for the new owner: it is left out, or
+    // it would answer Foreign forever (#396). A former owner's source that still backs a live fact
+    // stays and keeps the page refused.
+    let sources: Vec<(String, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+        "select s.id, ((s.import_ref like 'archive:%' and s.import_ref not like 'archive:review:%')
+                     or (s.kind = 'agent_proposal' and s.bbox is null)) is true
+         from src s join document d on d.id = s.document_id
+         where s.document_id = $1 and s.page_no = $2
+           and (s.profile_id is null or s.profile_id = d.profile_id or {live})",
+        live = backs_live_fact_sql("s.id"),
+    )))
     .bind(document_id)
     .bind(page_no)
     .fetch_all(&mut *conn)

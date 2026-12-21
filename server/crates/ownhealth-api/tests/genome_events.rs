@@ -269,6 +269,48 @@ async fn a_minor_s_events_are_withheld_by_the_minor_rule() -> R {
     Ok(())
 }
 
+fn is_token_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// True when `needle` appears in `haystack` as a whole token (neither adjacent character is
+/// alphanumeric or `_`), so a real leak anywhere in serialized JSON is caught while digit runs
+/// inside timestamps or identifiers are ignored.
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.match_indices(needle).any(|(start, _)| {
+        let before_ok = haystack[..start].chars().next_back().is_none_or(|c| !is_token_char(c));
+        let after_ok = haystack[start + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_token_char(c));
+        before_ok && after_ok
+    })
+}
+
+#[test]
+fn genome_leak_token_check_catches_real_leaks_and_ignores_timestamps() {
+    let benign = r#"{"items":[{"id":"abc7105def","created_at":"2026-12-20T05:49:48.710541Z","ts2":"2026-12-20T05:49:48.0017864Z"}]}"#;
+    for leak in ["CFTR", "7105", "APOE", "17864"] {
+        assert!(!contains_token(benign, leak), "unexpected match for {leak}");
+    }
+    for (body, leak) in [
+        (r#"{"summary":"CFTR variant reclassified"}"#, "CFTR"),
+        (r#"{"variation_id":7105}"#, "7105"),
+        (r#"{"variation_id":"7105"}"#, "7105"),
+        (r#"{"summary":"APOE (17864) changed"}"#, "APOE"),
+        (r#"{"summary":"APOE (17864) changed"}"#, "17864"),
+    ] {
+        assert!(contains_token(body, leak), "expected {leak} to be caught in {body}");
+    }
+    for kind in clinvar::EVENT_KINDS {
+        let body = format!(r#"{{"kind":"{kind}"}}"#);
+        assert!(contains_token(&body, kind), "expected {kind} to be caught in {body}");
+    }
+}
+
 #[tokio::test]
 async fn a_caregiver_without_read_genome_sees_no_gene_in_the_review_queue() -> R {
     let e = env().await?;
@@ -284,22 +326,24 @@ async fn a_caregiver_without_read_genome_sees_no_gene_in_the_review_queue() -> R
     let items = body["items"].as_array().cloned().unwrap_or_default();
     assert!(!items.is_empty(), "{body}");
     // Nor which way the class moved: that alone would say Carmen carries a pathogenic variant.
+    let body_text = body.to_string();
     for leak in ["CFTR", "7105", "APOE", "17864"]
         .into_iter()
         .chain(clinvar::EVENT_KINDS)
     {
-        assert!(!body.to_string().contains(leak), "{leak} in {body}");
+        assert!(!contains_token(&body_text, leak), "{leak} in {body}");
     }
     // The single-item view says no more than the list.
     for item in &items {
         let id = item["id"].as_str().unwrap_or_default();
         let (status, one) = e.get("alex", &format!("/api/review/{id}")).await?;
         assert_eq!(status, StatusCode::OK, "{one}");
+        let one_text = one.to_string();
         for leak in ["CFTR", "7105", "APOE", "17864"]
             .into_iter()
             .chain(clinvar::EVENT_KINDS)
         {
-            assert!(!one.to_string().contains(leak), "{leak} in {one}");
+            assert!(!contains_token(&one_text, leak), "{leak} in {one}");
         }
     }
     Ok(())

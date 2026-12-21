@@ -1107,3 +1107,33 @@ async fn a_unit_annotation_comes_back_as_untrusted_text() -> R {
     );
     Ok(())
 }
+
+/// Issue 313: an unmapped lab row proposed from a report resolves with that report's lab, so it
+/// joins the series the PDF import, corrections and rederive give the same name (`…@labnorte`),
+/// never a bare group of its own.
+#[tokio::test]
+async fn an_unmapped_row_from_a_report_keeps_its_lab_in_the_group() -> R {
+    let w = world().await?;
+    let doc = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
+    let payload = json!({"doc_id": doc, "rows": [
+        {"name": "Índice Zeta", "value": 12, "unit": "mg/dL", "date": "2026-09-14", "page": 1},
+    ]});
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call_tool(
+            "propose",
+            json!({"profile": "alex", "kind": "observations", "payload": payload, "based_on": [doc]}),
+        )
+        .await?
+        .ok();
+    let pid = env["data"]["proposal_id"].as_str().unwrap_or_default().to_string();
+    let it = item(&w, &pid).await?;
+    let mut conn = w.conn().await?;
+    let created = review::accept(&mut conn, item_id(&it)?, w.user("alex"), None).await?;
+    let group: String = sqlx::query_scalar("select alias_group from observation where id = $1")
+        .bind(created[0])
+        .fetch_one(&mut *conn)
+        .await?;
+    assert!(group.ends_with("@labnorte"), "{group}");
+    Ok(())
+}

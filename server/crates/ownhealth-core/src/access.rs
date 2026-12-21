@@ -247,6 +247,10 @@ pub struct EmergencyPermission {
 }
 
 impl Permission {
+    pub fn can_manage(&self) -> bool {
+        self.role == "owner" || (self.role == "guardian" && self.profile.user_id.is_none())
+    }
+
     /// The person this permission is for.
     pub fn user_id(&self) -> Uuid {
         self.user_id
