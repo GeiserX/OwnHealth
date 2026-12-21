@@ -239,7 +239,7 @@
 			</section>
 			{#if c.limitations.length}
 				<section class="card">
-					<h3>{t('i2_limits')}<span class="r">CPIC {c.db_versions.cpic ?? ''}</span></h3>
+					<h3>{t('i2_limits')}<span class="r">CPIC {c.db_versions.cpic ?? ''}{#if c.db_versions.cpic_sha256}{' · '}<span class="mono" title={tf('dc_cpic_hash', { hash: c.db_versions.cpic_sha256 })}>{c.db_versions.cpic_sha256.slice(0, 12)}</span>{/if}</span></h3>
 					{#each c.limitations as l (l)}<div class="note" style="margin-bottom:4px">{l}</div>{/each}
 				</section>
 			{/if}

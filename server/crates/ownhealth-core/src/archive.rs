@@ -313,6 +313,11 @@ pub struct Lab {
     pub name: String,
     pub value: String,
     pub unit: Option<String>,
+    /// The unit code the source sent beside its printed unit (a FHIR `valueQuantity.code`). A sidecar
+    /// row read from a structured source states it, so its unit is read as that import read it: a
+    /// readable code wins over display text the normalizer cannot read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_code: Option<String>,
     pub comparator: Option<String>,
     pub range: Option<String>,
     pub flag: Option<String>,
@@ -454,6 +459,7 @@ impl Lab {
             name: obs.printed_name.clone(),
             value: obs.printed_value.clone(),
             unit: obs.printed_unit.clone(),
+            unit_code: None,
             comparator: obs.value_cmp.clone(),
             range: obs.printed_ref_range.clone(),
             flag: obs.printed_flag.clone(),
@@ -1383,6 +1389,7 @@ mod tests {
             name: "Synthetic count".into(),
             value: value.into(),
             unit: Some("10*3/uL".into()),
+            unit_code: None,
             comparator: None,
             range: None,
             flag: None,
