@@ -143,8 +143,13 @@ pub fn pregnancy_assessment_withheld(row: &Observation, perm: &Permission) -> bo
 /// Drop what a pregnancy decides from a row as it is shown (issue 432): its flag, its range bounds
 /// and applicability, the basis's note that it assumed no pregnancy, and the same parts of its
 /// stored resource ([`withhold_fhir_assessment`]). The value, its unit and the printed range stay,
-/// as for an unassessed result. Only a copy for a reader is changed, never a stored row.
+/// as for an unassessed result, except a range picked from those a source sent beside one for
+/// pregnancy: a recorded pregnancy picks none, so that range is a judgement too. Only a copy for a
+/// reader is changed, never a stored row.
 pub fn withhold_assessment(row: &mut Observation) {
+    if row.basis().is_some_and(|basis| basis.pregnancy_range_sent) {
+        row.printed_ref_range = None;
+    }
     row.interpretation = None;
     row.ref_low = None;
     row.ref_high = None;
@@ -153,6 +158,26 @@ pub fn withhold_assessment(row: &mut Observation) {
         basis.assumed_not_pregnant = false;
     }
     withhold_fhir_assessment(&mut row.fhir);
+}
+
+/// [`withhold_assessment`] for a result a review item holds, as its payload carries it (an
+/// `ObservationIn`): no flag, bounds, applicability or basis, and no range picked from those a
+/// source sent beside one for pregnancy. The value, its unit and a printed range stay. The basis
+/// goes whole: a held row is judged with a recorded pregnancy, and no reader is shown a basis.
+pub fn withhold_held_assessment(observation: &mut Map<String, Value>) {
+    let sent_beside = observation
+        .get("ref_basis")
+        .and_then(|basis| basis.get("pregnancy_range_sent"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    for key in ["interpretation", "ref_low", "ref_high", "ref_applies", "ref_basis"] {
+        if let Some(value) = observation.get_mut(key) {
+            *value = Value::Null;
+        }
+    }
+    if sent_beside && let Some(range) = observation.get_mut("printed_ref_range") {
+        *range = Value::Null;
+    }
 }
 
 /// Drop `interpretation` and `referenceRange` from a stored Observation resource and from each of

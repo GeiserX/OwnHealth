@@ -51,7 +51,8 @@ pub use store::{
     parse_typed_bounds_candidates, parse_typed_bounds_text, pregnancy_assessment_withheld, pregnancy_band_could_judge,
     pregnancy_unjudged_check, range_language, read_basis, received, rederive, register, register_sent_ranges,
     report_provider, resolve_stored_range, resource_language, row_received, stored_basis, stored_value_ucum,
-    value_ucum, withhold_assessment, withhold_fhir_assessment, withhold_pregnancy_assessments,
+    value_ucum, withhold_assessment, withhold_fhir_assessment, withhold_held_assessment,
+    withhold_pregnancy_assessments,
 };
 pub use units::UnitInput;
 

@@ -17,7 +17,7 @@
 //! unknown id. So does a sync-gap alert on a profile the caller does not manage. A `document_id`
 //! filter on a document the caller cannot read lists nothing, as one on an unknown document does.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -218,6 +218,8 @@ async fn item_out(
             };
             out.insert("result_ids".into(), json!(visible_ids));
         }
+    } else {
+        withhold_held_pregnancy(perms, item, &mut out);
     }
     if let Some(src) = out
         .get_mut("payload")
@@ -246,6 +248,78 @@ async fn item_out(
         out.insert("context_documents".into(), docs.clone());
     }
     Ok(Some(Value::Object(out)))
+}
+
+/// A result a review item holds (a candidate row, an amended report) was judged with the profile's
+/// facts, a recorded pregnancy included (issue 432). A reviewer without read:sensitive for its
+/// category is shown it as a stored row is shown to them when a band for pregnancy could judge it
+/// ([`ownhealth_normalize::withhold_held_assessment`]): unassessed, with no range check, and
+/// without the reasons and the note that only a range check gave. The item then reads the same
+/// whether or not a pregnancy is recorded. An agent's change keeps its own `unassessed_checks`.
+fn withhold_held_pregnancy(perms: &[Permission], item: &ReviewItem, out: &mut Map<String, Value>) {
+    let Some(perm) = item
+        .profile_id
+        .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
+    else {
+        return;
+    };
+    let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(observation) = payload.get_mut("observation").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let category = observation
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("laboratory");
+    if perm.may_read_sensitive(ownhealth_core::observations::category_scope(category)) {
+        return;
+    }
+    let basis: Option<ownhealth_normalize::RefBasis> = observation
+        .get("ref_basis")
+        .and_then(|basis| serde_json::from_value(basis.clone()).ok());
+    if !ownhealth_normalize::pregnancy_band_could_judge(
+        observation.get("printed_ref_range").and_then(Value::as_str),
+        basis.as_ref(),
+        perm.profile.sex_at_birth.as_deref(),
+    ) {
+        return;
+    }
+    ownhealth_normalize::withhold_held_assessment(observation);
+    // the range checks go, with the reasons only they gave and the note that a check failed
+    let mut dropped = BTreeSet::new();
+    let mut kept = BTreeSet::new();
+    let mut failed = false;
+    if let Some(checks) = payload.get_mut("checks").and_then(Value::as_array_mut) {
+        checks.retain(|check| {
+            let range = check.get("name").and_then(Value::as_str) == Some("range");
+            if check.get("ok").and_then(Value::as_bool) != Some(true) {
+                let reason = check
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.is_empty())
+                    .map(str::to_string);
+                if range {
+                    dropped.extend(reason);
+                } else {
+                    failed = true;
+                    kept.extend(reason);
+                }
+            }
+            !range
+        });
+    }
+    if !failed && let Some(why_not) = payload.get_mut("why_not").and_then(Value::as_array_mut) {
+        why_not.retain(|why| why.as_str() != Some("a check failed"));
+    }
+    if let Some(reasons) = out.get_mut("reasons").and_then(Value::as_array_mut) {
+        reasons.retain(|reason| {
+            reason
+                .as_str()
+                .is_none_or(|reason| !dropped.contains(reason) || kept.contains(reason))
+        });
+    }
 }
 
 #[derive(sqlx::FromRow)]

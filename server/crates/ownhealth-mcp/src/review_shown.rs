@@ -2,7 +2,7 @@
 //! total and `open_by_kind`, `review_open` on `/api/me` and the dashboard, a document's `open_review`, and MCP
 //! get_health_status `review_open`, so no count holds an item the list hides.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::Result;
@@ -20,6 +20,9 @@ pub const SOURCE_GAP: &str = "source_gap";
 
 /// The PDF and image import job; its payload names its document.
 pub const PDF_JOB: &str = "import.pdf";
+
+/// The item a re-derivation lists what it changed in ([`ownhealth_normalize::rederive`]).
+pub const REDERIVE_DIFF: &str = "rederive_diff";
 
 /// Who may read a job's filename and error: the one rule behind `GET /api/jobs` and a failed job's
 /// review item ([`visible`]).
@@ -256,8 +259,70 @@ async fn opens_documents_of(
         // a relative a file import held on the local path: the same live file check (round 2,
         // finding 2)
         ("fhir_unmapped", Some(_)) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
+        (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
         _ => Ok(true),
     }
+}
+
+/// Whether a re-derivation's item shows to `perm` (issue 432). A reader without read:sensitive for
+/// lab results is shown no entry that names a version it may not read (a sensitive one) or reads
+/// unassessed (one a band for pregnancy could judge, [`ownhealth_normalize::pregnancy_band_could_judge`]).
+/// Recording, correcting or retracting a pregnancy re-derives exactly such rows (migration 1880),
+/// so an item of them alone would tell that reader a pregnancy by existing: it shows only while one
+/// of its entries does. An entry that names no result shows, as before. The rule reads only the
+/// rows' printed range, basis and labels and the profile's sex, never a pregnancy, so the list,
+/// every count and every decision ask it alike, whether or not a pregnancy is recorded.
+async fn rederive_shows(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<bool> {
+    if perm.may_read_sensitive("read:labs") {
+        return Ok(true);
+    }
+    let entries: Vec<Vec<Uuid>> = ["rows", "held"]
+        .into_iter()
+        .filter_map(|key| item.payload.get(key).and_then(Value::as_array))
+        .flatten()
+        .map(|entry| {
+            ["new", "old"]
+                .into_iter()
+                .filter_map(|key| entry.get(key).and_then(Value::as_str))
+                .filter_map(|id| Uuid::parse_str(id).ok())
+                .collect()
+        })
+        .collect();
+    if entries.is_empty() || entries.iter().any(Vec::is_empty) {
+        return Ok(true);
+    }
+    let ids: Vec<Uuid> = entries.iter().flatten().copied().collect();
+    let rows: Vec<RederivedRow> = sqlx::query_as(
+        "select id, sensitivity <> '{}' as is_sensitive, printed_ref_range, ref_basis \
+         from observation where profile_id = $1 and id = any($2)",
+    )
+    .bind(perm.profile.id)
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let sex = perm.profile.sex_at_birth.as_deref();
+    let unread: HashSet<Uuid> = rows
+        .into_iter()
+        .filter(|row| {
+            row.is_sensitive
+                || ownhealth_normalize::pregnancy_band_could_judge(
+                    row.printed_ref_range.as_deref(),
+                    row.ref_basis.as_deref(),
+                    sex,
+                )
+        })
+        .map(|row| row.id)
+        .collect();
+    Ok(!entries.iter().all(|named| named.iter().any(|id| unread.contains(id))))
+}
+
+/// What [`rederive_shows`] reads of a result an entry names.
+#[derive(sqlx::FromRow)]
+struct RederivedRow {
+    id: Uuid,
+    is_sensitive: bool,
+    printed_ref_range: Option<String>,
+    ref_basis: Option<sqlx::types::Json<ownhealth_normalize::RefBasis>>,
 }
 
 /// An item that names the cycle history outside the ids its agent read shows only to who reads that
@@ -311,6 +376,7 @@ async fn opens_document_once(
     }
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
         || item.kind == "fhir_unmapped"
+        || item.kind == REDERIVE_DIFF
         || item.payload["projection"] == "health_log"
         || ownhealth_core::family::intake::is_family_kind(&item.kind)
     {
