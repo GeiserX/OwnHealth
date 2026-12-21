@@ -840,6 +840,7 @@ pub static NOTE: ChangeDomain = ChangeDomain {
         Box::pin(async move {
             let candidate = prepare_note(conn, ctx, &draft).await?;
             Ok(PreparedChange {
+                shown_checks: None,
                 document: None,
                 payload: McpChange {
                     draft,
@@ -1345,6 +1346,7 @@ pub static CARE_DIRECTIVE: ChangeDomain = ChangeDomain {
         Box::pin(async move {
             let candidate = prepare_directive(conn, ctx, &draft).await?;
             Ok(PreparedChange {
+                shown_checks: None,
                 document: None,
                 payload: McpChange {
                     draft,

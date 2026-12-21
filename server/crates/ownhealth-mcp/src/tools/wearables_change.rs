@@ -114,6 +114,7 @@ fn prepare<'a>(
         }
         let sensitive = d.sensitive || ownhealth_core::documents::document_is_sensitive(conn, d.document_id).await?;
         Ok(PreparedChange {
+            shown_checks: None,
             payload: McpChange {
                 draft,
                 category: "read:wearables".into(),

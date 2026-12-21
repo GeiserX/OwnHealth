@@ -174,9 +174,9 @@ impl JudgingContext {
     }
 
     /// This context for a writer who may read the profile's reproductive facts, or one who may not
-    /// (`false`): that writer is judged as if no pregnancy were recorded, so nothing it gets back
-    /// (a range picked, a check, a warning) depends on one. The row then says it assumed no
-    /// pregnancy, and migration 1880 re-derives it with the profile's facts once it is stored.
+    /// (`false`): that writer is shown a judgement made as if no pregnancy were recorded, so nothing
+    /// it gets back (a range picked, a check, a warning) depends on one. Such a judgement is only
+    /// shown, never stored: the stored row is judged with the profile's facts.
     #[must_use]
     pub fn with_reproductive_facts(self, readable: bool) -> Self {
         if readable { self } else { self.with_pregnancy(false) }
@@ -387,10 +387,9 @@ pub async fn normalize_correction(
 
 /// Like [`normalize_correction`], with `loinc_edited` telling whether the caller explicitly edited
 /// (including cleared) `loinc`, so clearing a pinned LOINC drops `keep_identity`.
-/// `reproductive_facts` says whether the caller may read the profile's reproductive facts: one who
-/// may not is judged without a recorded pregnancy, so the checks it gets back are the same for a
-/// date a pregnancy covers and one it does not. Such a row says it assumed no pregnancy, and
-/// migration 1880 re-derives it with the profile's facts when it is stored.
+/// `reproductive_facts` false judges without a recorded pregnancy: the checks a caller who may not
+/// read the profile's reproductive facts is shown, the same for a date a pregnancy covers and one
+/// it does not. That judgement is never stored; the row a caller stores is judged with `true`.
 pub async fn normalize_correction_edited(
     conn: &mut PgConnection,
     row: &RowIn<'_>,

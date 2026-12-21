@@ -3456,3 +3456,150 @@ async fn a_correction_proposal_never_tells_an_agent_without_sensitive_read_of_a_
     assert_eq!(codes(&inside), codes(&outside), "{inside} {outside}");
     Ok(())
 }
+
+/// What one pregnancy scenario of [`a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy`]
+/// gave: the agent's answer and read, the stored proposal and the row its approval stored.
+struct ProposedInPregnancy {
+    answer: Value,
+    read: Value,
+    stored_checks: Value,
+    stored_sensitive: Value,
+    row: (Option<String>, Option<bool>, Vec<String>),
+}
+
+async fn propose_in_pregnancy(pregnant: bool) -> anyhow::Result<ProposedInPregnancy> {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    let row = ObservationIn::from_json(json!({
+        "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+        "printed_name": "Synthetic banded marker", "printed_value": "18", "printed_unit": "mg/dL",
+        "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+        "alias_group": "synthetic_banded_marker", "derivation_version": "test",
+        "effective_at": "2026-04-10T12:00:00Z"
+    }))?;
+    let stored = commit_observation(
+        &mut conn,
+        &row,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    if pregnant {
+        log::add(
+            &mut conn,
+            kinds::PREGNANCY_EPISODE,
+            pid,
+            json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+                .as_object()
+                .unwrap_or_else(|| panic!("object")),
+            &[],
+            &SrcRef::New(SrcIn::manual(None)),
+            &WriteOptions::new("person", true),
+        )
+        .await?;
+    }
+    drop(conn);
+    let mcp = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "write:propose"])).await?)
+        .await?;
+    // 22 is inside the band for women and outside the band for pregnancy
+    let queued = propose_correction(&mcp, stored.id, json!({"value": "22"})).await?.ok();
+    let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
+    let (stored_checks, stored_sensitive): (Value, Value) =
+        sqlx::query_as("select payload->'checks', payload->'sensitive' from review_item where id = $1")
+            .bind(proposal)
+            .fetch_one(&w.db.pool)
+            .await?;
+    let mut answer = queued["data"].clone();
+    if let Some(answer) = answer.as_object_mut() {
+        answer.shift_remove("proposal_id");
+        answer.shift_remove("review_url");
+    }
+    // a person approves it; no re-derivation job runs before the row is read
+    let corrected = accept_correction(&w, queued).await?;
+    let row: (Option<String>, Option<bool>, Vec<String>) = sqlx::query_as(
+        "select interpretation, (ref_basis->>'assumed_not_pregnant')::boolean, sensitivity \
+         from observation where id = $1",
+    )
+    .bind(corrected)
+    .fetch_one(&w.db.pool)
+    .await?;
+    let read = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "observation", "id": corrected}),
+        )
+        .await?;
+    // a row the agent may not read is withheld (or refused): it shows nothing of it
+    let read = if read.is_error { Value::Null } else { read.sc };
+    let read = read["data"]["records"]
+        .as_array()
+        .map(|records| {
+            records
+                .iter()
+                .map(|r| {
+                    let f = &r["fields"];
+                    json!({"range": f["range"], "flag": f["flag"], "interpretation": f["interpretation"],
+                           "value": f["value"]})
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(ProposedInPregnancy {
+        answer,
+        read: json!(read),
+        stored_checks,
+        stored_sensitive,
+        row,
+    })
+}
+
+/// Issue 432: an agent without `read:sensitive` is shown a judgement made without a recorded
+/// pregnancy, but what is stored, the proposal for the reviewer and the row its approval stores, is
+/// judged with the pregnancy the profile records. The agent's answer is the same either way, and
+/// its read never shows the pregnancy's judgement.
+#[tokio::test]
+async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() -> R {
+    let pregnant = propose_in_pregnancy(true).await?;
+    let control = propose_in_pregnancy(false).await?;
+    // what the agent is shown does not depend on the pregnancy
+    assert_eq!(pregnant.answer, control.answer, "the answer tells the pregnancy apart");
+    // the control is judged on the band for women and says what it assumed
+    assert_eq!(control.row.0.as_deref(), Some("N"), "{:?}", control.row);
+    assert_eq!(control.row.1, Some(true), "{:?}", control.row);
+    // the pregnancy's row: no band judges it, it says no assumption, and it carries the label
+    assert_eq!(pregnant.row.0, None, "judged on the band for women: {:?}", pregnant.row);
+    assert_ne!(
+        pregnant.row.1,
+        Some(true),
+        "stored as assumed not pregnant: {:?}",
+        pregnant.row
+    );
+    assert!(pregnant.row.2.iter().any(|s| s == "reproductive"), "{:?}", pregnant.row);
+    // the reviewer's card carries the pregnancy's check, and only a reader of sensitive results sees it
+    assert!(
+        pregnant
+            .stored_checks
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c["code"] == "range_parse")),
+        "{}",
+        pregnant.stored_checks
+    );
+    assert_eq!(pregnant.stored_sensitive, json!(true));
+    assert_eq!(control.stored_checks, json!([]));
+    // the agent never reads the pregnancy's range, flag or interpretation
+    for shown in pregnant.read.as_array().into_iter().flatten() {
+        assert!(
+            control.read.as_array().is_some_and(|c| c.contains(shown)),
+            "{shown} {}",
+            control.read
+        );
+    }
+    Ok(())
+}

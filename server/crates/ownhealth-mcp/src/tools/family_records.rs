@@ -827,6 +827,7 @@ pub static MEMBER_DOMAIN: ChangeDomain = ChangeDomain {
         Box::pin(async move {
             let candidate = prepare_member(conn, ctx, &draft).await?;
             Ok(PreparedChange {
+                shown_checks: None,
                 payload: McpChange {
                     draft,
                     category: "read:records".into(),
@@ -856,6 +857,7 @@ pub static EDGE_DOMAIN: ChangeDomain = ChangeDomain {
         Box::pin(async move {
             let candidate = prepare_edge(conn, ctx, &draft).await?;
             Ok(PreparedChange {
+                shown_checks: None,
                 payload: McpChange {
                     draft,
                     category: "read:records".into(),

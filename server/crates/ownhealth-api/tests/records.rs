@@ -3008,13 +3008,130 @@ async fn a_writer_without_reproductive_read_gets_no_warning_a_pregnancy_decides(
         reasons(&outside),
         "a warning tells the pregnancy apart: {inside}"
     );
-    // the stored row says what it assumed, so migration 1880 re-derives it with Carmen's facts
+    // what is stored is judged with Carmen's facts: no assumption, whatever the writer may read
     let assumed: Option<bool> =
         sqlx::query_scalar("select (ref_basis->>'assumed_not_pregnant')::boolean from observation where id = $1")
             .bind(serde_json::from_value::<Uuid>(inside["id"].clone())?)
             .fetch_one(&a.rt.pool)
             .await?;
-    assert_eq!(assumed, Some(true));
+    assert_ne!(assumed, Some(true));
+    Ok(())
+}
+
+/// What one pregnancy scenario of [`a_writer_without_reproductive_read_stores_the_pregnancy_judgement`]
+/// gave: the writer's answer, the writer's read of Carmen's results, and the stored row.
+struct CorrectedInPregnancy {
+    answer: Value,
+    read: Value,
+    row: (Option<String>, Option<bool>, Vec<String>),
+}
+
+async fn correct_in_pregnancy(pregnant: bool) -> anyhow::Result<CorrectedInPregnancy> {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut conn = a.rt.pool.acquire().await?;
+    let stored = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": carmen, "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic banded marker", "printed_value": "18", "printed_unit": "mg/dL",
+            "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+            "alias_group": "synthetic_banded_marker", "derivation_version": "test",
+            "effective_at": "2026-04-10T12:00:00Z"
+        }))?,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    if pregnant {
+        log::add(
+            &mut conn,
+            kinds::PREGNANCY_EPISODE,
+            carmen,
+            json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+                .as_object()
+                .unwrap_or_else(|| panic!("object")),
+            &[],
+            &SrcRef::New(SrcIn::manual(None)),
+            &WriteOptions::new("person", true),
+        )
+        .await?;
+    }
+    drop(conn);
+    // Alex, a caregiver without read:sensitive, corrects it to 22: inside the band for women and
+    // outside the band for pregnancy; the report's range is kept
+    let (s, mut answer) = post(
+        &a,
+        "alex",
+        "/profiles/carmen/manual-observations",
+        json!({"name": "Synthetic banded marker", "value": "22", "unit": "mg/dL",
+               "effective_at": "2026-04-10T12:00:00Z", "corrects": stored.id}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{answer}");
+    let id: Uuid = serde_json::from_value(answer["id"].clone())?;
+    if let Some(answer) = answer.as_object_mut() {
+        for key in ["id", "src", "supersedes"] {
+            answer.shift_remove(key);
+        }
+    }
+    // read straight after the save: no re-derivation job has run
+    let row: (Option<String>, Option<bool>, Vec<String>) = sqlx::query_as(
+        "select interpretation, (ref_basis->>'assumed_not_pregnant')::boolean, sensitivity \
+         from observation where id = $1",
+    )
+    .bind(id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let (s, listed) = get(&a, "alex", "/profiles/carmen/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    let read: Vec<Value> = listed["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["printed"]["name"] == "Synthetic banded marker")
+        .map(|item| json!({"printed": item["printed"], "interpretation": item["interpretation"], "value": item["value"]}))
+        .collect();
+    Ok(CorrectedInPregnancy {
+        answer,
+        read: json!(read),
+        row,
+    })
+}
+
+/// Issue 432: a writer without `read:sensitive` is answered as if no pregnancy were recorded, but
+/// the row it saves is judged with the pregnancy the profile records, at once, before any
+/// re-derivation. Its answer is the same either way, and its read never shows the pregnancy's
+/// judgement.
+#[tokio::test]
+async fn a_writer_without_reproductive_read_stores_the_pregnancy_judgement() -> R {
+    let pregnant = correct_in_pregnancy(true).await?;
+    let control = correct_in_pregnancy(false).await?;
+    // what the writer is shown does not depend on the pregnancy
+    assert_eq!(pregnant.answer, control.answer, "the answer tells the pregnancy apart");
+    // the control is judged on the band for women and says what it assumed
+    assert_eq!(control.row.0.as_deref(), Some("N"), "{:?}", control.row);
+    assert_eq!(control.row.1, Some(true), "{:?}", control.row);
+    // the pregnancy's row: no band judges it, it says no assumption, and it carries the label
+    assert_eq!(pregnant.row.0, None, "judged on the band for women: {:?}", pregnant.row);
+    assert_ne!(
+        pregnant.row.1,
+        Some(true),
+        "stored as assumed not pregnant: {:?}",
+        pregnant.row
+    );
+    assert!(pregnant.row.2.iter().any(|s| s == "reproductive"), "{:?}", pregnant.row);
+    // the writer never reads the pregnancy's range, flag or interpretation
+    for shown in pregnant.read.as_array().into_iter().flatten() {
+        assert!(
+            control.read.as_array().is_some_and(|c| c.contains(shown)),
+            "{shown} {}",
+            control.read
+        );
+    }
     Ok(())
 }
 

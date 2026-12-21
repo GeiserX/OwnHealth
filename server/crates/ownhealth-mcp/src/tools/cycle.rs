@@ -1116,6 +1116,7 @@ fn prepared(
     sources: Vec<String>,
 ) -> PreparedChange {
     PreparedChange {
+        shown_checks: None,
         document: None,
         payload: McpChange {
             draft,

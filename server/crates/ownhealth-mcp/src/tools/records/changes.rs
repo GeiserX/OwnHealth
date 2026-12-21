@@ -97,7 +97,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
             Box::pin(async move {
                 // the note the agent read guards the change; the stored patch keeps only the note
                 let note_id = draft.fields.as_mut().and_then(|fields| fields.shift_remove("note_id"));
-                let (candidate, before, note, checks) = prepare(conn, ctx, &draft, note_id.as_ref()).await?;
+                let (candidate, before, note, judged) = prepare(conn, ctx, &draft, note_id.as_ref()).await?;
                 let replaces_note = draft
                     .fields
                     .as_ref()
@@ -106,7 +106,10 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                         note: note.as_ref().map(|note| note.id),
                     });
                 let sources = procedure_sources(&draft, candidate.old.as_ref());
+                // a row the judgement labels (a recorded pregnancy that leaves it unjudged, issue 432)
+                // is reviewed only by a reader of sensitive results, as the row is read
                 let sensitive = candidate.sensitive
+                    || judged.labelled
                     || note.as_ref().is_some_and(|note| note.sensitive)
                     || change::sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
                 if let Some(old) = &candidate.old
@@ -118,12 +121,13 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                 Ok(PreparedChange {
                     document: candidate.label,
                     sources,
+                    shown_checks: Some(judged.shown),
                     payload: McpChange {
                         draft,
                         category: candidate.scope.into(),
                         sensitive,
                         manage: false,
-                        checks,
+                        checks: judged.stored,
                         previous_fields: before,
                         next_fields: None,
                         required_documents: Vec::new(),
@@ -495,7 +499,7 @@ async fn prepare(
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
     note_id: Option<&Value>,
-) -> ToolResult<(Authorized, Map<String, Value>, Option<ShownNote>, Vec<ChangeCheck>)> {
+) -> ToolResult<(Authorized, Map<String, Value>, Option<ShownNote>, JudgedChecks)> {
     let auth = authorize(conn, ctx, draft).await?;
     check_version(ctx, draft, auth.old.as_ref())?;
     let changes_note = draft.fields.as_ref().is_some_and(|fields| fields.contains_key("note"));
@@ -526,7 +530,7 @@ async fn prepare(
         }
         _ => Map::new(),
     };
-    let mut checks = Vec::new();
+    let mut checks = JudgedChecks::default();
     if changes_note {
         check_shown_note(ctx, note.as_ref(), note_id)?;
     }
@@ -536,8 +540,12 @@ async fn prepare(
                 Some(Target::Observation(row)) => Some(row.as_ref()),
                 _ => None,
             };
-            let (_, _, obs_checks) = observation_input(conn, ctx, draft, fields, old).await?;
-            checks = obs_checks;
+            let input = observation_input(conn, ctx, draft, fields, old).await?;
+            checks = JudgedChecks {
+                labelled: !input.observation.sensitivity.is_empty(),
+                stored: input.checks,
+                shown: input.shown_checks,
+            };
         }
         Some(fields) => {
             clinical_input(ctx, draft, fields, auth.old.as_ref())?;
@@ -694,13 +702,33 @@ fn range_change_checks(checks: &[ownhealth_core::acceptance::Check]) -> Vec<Chan
         .collect()
 }
 
+/// The range checks of a proposed observation: the ones stored for the reviewer, judged with the
+/// profile's facts, and the ones the proposer is shown (issue 432).
+#[derive(Default)]
+struct JudgedChecks {
+    stored: Vec<ChangeCheck>,
+    shown: Vec<ChangeCheck>,
+    /// The row as judged carries a sensitivity label.
+    labelled: bool,
+}
+
+/// A proposed observation as it is stored, judged with every fact of the profile.
+struct ObservationInput {
+    observation: ObservationIn,
+    timing: EffectiveTiming,
+    checks: Vec<ChangeCheck>,
+    /// The checks shown to a proposer who may not read the profile's reproductive facts: judged
+    /// without a recorded pregnancy, the same inside and outside one. Never stored.
+    shown_checks: Vec<ChangeCheck>,
+}
+
 async fn observation_input(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
     fields: &Map<String, Value>,
     old: Option<&Observation>,
-) -> ToolResult<(ObservationIn, EffectiveTiming, Vec<ChangeCheck>)> {
+) -> ToolResult<ObservationInput> {
     let timing = timing(fields.get("timing"), old)?;
     let category = observation_category(draft, old)?;
     let mut merged = old.map_or_else(Map::new, observation_previous);
@@ -857,6 +885,7 @@ async fn observation_input(
     };
     let corrected_value = parsed.filter(|_| value_changed || requested_code.is_some_and(ordinal_code));
     let mut checks = Vec::new();
+    let mut shown_checks = Vec::new();
     let mut obs = if let Some(old) = old {
         let keep_fields = !value_changed
             && !printed_changed
@@ -864,19 +893,18 @@ async fn observation_input(
             && old.printed_unit.as_deref() == unit
             && old.loinc.as_deref() == loinc
             && requested_code.is_none_or(|code| Some(code) == old_code);
-        // an agent that may not read the profile's reproductive facts is judged without a
-        // recorded pregnancy: the checks it gets back never tell a date a pregnancy covers (issue 432)
-        let reproductive_facts = ctx.permission.may_read_sensitive(category_scope(&category));
-        let normalized = normalize_correction_edited(
-            conn,
-            &inputs,
-            old,
-            if keep_fields { None } else { corrected_value },
-            edited("loinc"),
-            reproductive_facts,
-        )
-        .await?;
+        let value = if keep_fields { None } else { corrected_value };
+        // the row is judged with every fact of the profile, a recorded pregnancy included
+        let normalized = normalize_correction_edited(conn, &inputs, old, value.clone(), edited("loinc"), true).await?;
         checks = range_change_checks(&normalized.checks);
+        // an agent that may not read the profile's reproductive facts is shown the checks of a
+        // judgement without a recorded pregnancy: they never tell a date a pregnancy covers (issue 432)
+        shown_checks = if ctx.permission.may_read_sensitive(category_scope(&category)) {
+            checks.clone()
+        } else {
+            let unaware = normalize_correction_edited(conn, &inputs, old, value, edited("loinc"), false).await?;
+            range_change_checks(&unaware.checks)
+        };
         let judged = normalized.observation;
         let identity = DerivedIdentity::from_observation(&judged);
         let mut observation = if keep_fields {
@@ -929,7 +957,12 @@ async fn observation_input(
         obs.unit_canonical = None;
         obs.interpretation = None;
     }
-    Ok((obs, timing, checks))
+    Ok(ObservationInput {
+        observation: obs,
+        timing,
+        checks,
+        shown_checks,
+    })
 }
 
 fn proposal_source(ctx: &ReviewContext<'_>) -> SrcIn {
@@ -1028,7 +1061,12 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                 Some(Target::Observation(row)) => Some(row.as_ref()),
                 _ => None,
             };
-            let (obs, timing, _) = observation_input(conn, proposer, draft, fields, old).await?;
+            // judged again with every fact of the profile as it is now: the row stored on approval
+            let ObservationInput {
+                observation: obs,
+                timing,
+                ..
+            } = observation_input(conn, proposer, draft, fields, old).await?;
             let reviewer_id = ctx.reviewer.user_id.ok_or_else(v2::scope_missing)?;
             let src = SrcRef::New(source.clone());
             let saved = if let Some(old) = old {

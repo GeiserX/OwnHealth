@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use futures::future::BoxFuture;
 use ownhealth_core::access::{Permission, Principal};
-use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange, ReviewItem};
+use ownhealth_core::review::{ChangeCheck, ChangeDraft, ChangeOp, McpChange, ReviewItem};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -40,6 +40,9 @@ pub struct PreparedChange {
     pub payload: McpChange,
     pub document: Option<Uuid>,
     pub sources: Vec<String>,
+    /// The checks the proposer is shown when they are not the stored `payload.checks`: an
+    /// observation judged with facts the proposer may not read (issue 432).
+    pub shown_checks: Option<Vec<ChangeCheck>>,
 }
 
 /// Internal authorization metadata removed from the serialized review item.
@@ -348,6 +351,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
         payload: change,
         document,
         mut sources,
+        shown_checks,
     } = (domain.prepare)(&mut *call.conn, &context, draft).await?;
     let based_on = change.draft.based_on.clone();
     let mut payload = serde_json::to_value(&change).map_err(ownhealth_core::Error::from)?;
@@ -384,7 +388,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
         "status": "queued_for_review",
         "record_kind": change.draft.record_kind,
         "op": change.draft.op,
-        "checks": change.checks,
+        "checks": shown_checks.as_ref().unwrap_or(&change.checks),
         "proposal_id": proposal_id,
         "review_url": format!("{base}/import-review?item={proposal_id}"),
     });
