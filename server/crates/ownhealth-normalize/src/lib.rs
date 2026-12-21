@@ -51,7 +51,8 @@ pub use store::{
     parse_typed_bounds_candidates, parse_typed_bounds_text, pregnancy_assessment_withheld, pregnancy_band_could_judge,
     pregnancy_unjudged_check, range_language, read_basis, received, rederive, register, register_sent_ranges,
     report_provider, resolve_stored_range, resource_language, row_received, stored_basis, stored_value_ucum,
-    value_ucum, withhold_assessment, withhold_fhir_assessment, withhold_pregnancy_assessments,
+    value_ucum, withhold_assessment, withhold_fhir_assessment, withhold_held_assessment,
+    withhold_pregnancy_assessments,
 };
 pub use units::UnitInput;
 
@@ -821,7 +822,12 @@ async fn derive_measurement(
     // (a ratio, an INR, a pH) takes its canonical unit only when nothing is printed; unread text may
     // be a flag, part of a range or a unit we do not know yet, so the row waits in review as any
     // other test's would.
-    let raw_unit = non_empty(x.unit_ucum).or(non_empty(x.printed_unit));
+    // A placeholder code (`-`, `--`, `.`) is no code, as `read_unit_cell` reads it (issue 448): the
+    // display beside it is the unit text, so a method note there (`mg/dL (calc)`) still names the
+    // method.
+    let raw_unit = non_empty(x.unit_ucum)
+        .filter(|code| !units::is_absent_unit(Some(*code)))
+        .or(non_empty(x.printed_unit));
     let (printed_ucum, unread) = units::read_unit_cell(x.unit_ucum, x.printed_unit);
     let effective_unit = |group: &str, code: Option<&tables::LoincCode>| {
         resolve::effective_unit(group, printed_ucum.as_deref(), unread, code)

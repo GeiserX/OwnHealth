@@ -143,8 +143,13 @@ pub fn pregnancy_assessment_withheld(row: &Observation, perm: &Permission) -> bo
 /// Drop what a pregnancy decides from a row as it is shown (issue 432): its flag, its range bounds
 /// and applicability, the basis's note that it assumed no pregnancy, and the same parts of its
 /// stored resource ([`withhold_fhir_assessment`]). The value, its unit and the printed range stay,
-/// as for an unassessed result. Only a copy for a reader is changed, never a stored row.
+/// as for an unassessed result, except a range picked from those a source sent beside one for
+/// pregnancy: a recorded pregnancy picks none, so that range is a judgement too. Only a copy for a
+/// reader is changed, never a stored row.
 pub fn withhold_assessment(row: &mut Observation) {
+    if row.basis().is_some_and(|basis| basis.pregnancy_range_sent) {
+        row.printed_ref_range = None;
+    }
     row.interpretation = None;
     row.ref_low = None;
     row.ref_high = None;
@@ -153,6 +158,26 @@ pub fn withhold_assessment(row: &mut Observation) {
         basis.assumed_not_pregnant = false;
     }
     withhold_fhir_assessment(&mut row.fhir);
+}
+
+/// [`withhold_assessment`] for a result a review item holds, as its payload carries it (an
+/// `ObservationIn`): no flag, bounds, applicability or basis, and no range picked from those a
+/// source sent beside one for pregnancy. The value, its unit and a printed range stay. The basis
+/// goes whole: a held row is judged with a recorded pregnancy, and no reader is shown a basis.
+pub fn withhold_held_assessment(observation: &mut Map<String, Value>) {
+    let sent_beside = observation
+        .get("ref_basis")
+        .and_then(|basis| basis.get("pregnancy_range_sent"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    for key in ["interpretation", "ref_low", "ref_high", "ref_applies", "ref_basis"] {
+        if let Some(value) = observation.get_mut(key) {
+            *value = Value::Null;
+        }
+    }
+    if sent_beside && let Some(range) = observation.get_mut("printed_ref_range") {
+        *range = Value::Null;
+    }
 }
 
 /// Drop `interpretation` and `referenceRange` from a stored Observation resource and from each of
@@ -3216,6 +3241,17 @@ pub fn judge<'c>(
                     obs.unit_canonical = d.unit_canonical;
                     obs.interpretation = d.interpretation;
                 }
+                // a code the reviewer chose is the row's own: pinned, a later edit of the unit keeps
+                // it and the method it names instead of reading the note again (issue 397). A row whose
+                // unit the reviewer cleared stays unpinned: the pinned rederive path would judge it on
+                // bounds in a unit the row no longer has.
+                if edited.loinc
+                    && obs.loinc.is_some()
+                    && let Some(b) = obs.ref_basis.as_mut()
+                    && !b.unit_cleared
+                {
+                    b.keep_identity = true;
+                }
             }
             None => {
                 // the row keeps the code it has, as rederive keeps it; recompute canonical fields
@@ -3267,24 +3303,15 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         .fetch_all(&mut *conn)
         .await?;
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
-    // rows whose re-derived value the plausibility check refused: kept, and left for a person
+    // rows whose re-derived value the plausibility check refused: kept, and left for a person. The
+    // notice names the row only, never a value: a reader shows the stored value live, under the
+    // reader's own scopes, and a server that does not filter the notice has no value to leak (#378)
     let mut held: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
-    let hold = |held: &mut indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)>,
-                r: &Observation,
-                household_id: Uuid,
-                value: Option<Decimal>| {
+    let hold = |held: &mut indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)>, r: &Observation, household_id: Uuid| {
         held.entry(r.profile_id)
             .or_insert_with(|| (household_id, Vec::new()))
             .1
-            .push(json!({
-                "old": r.id.to_string(),
-                "src": r.src_id,
-                "reason": "implausible",
-                "changed": {"value_canonical": [
-                    r.value_canonical.map(|v| v.to_string()),
-                    value.map(|v| v.to_string()),
-                ]},
-            }));
+            .push(json!({"old": r.id.to_string(), "reason": "implausible"}));
     };
     for row in rows {
         let r = &row.o;
@@ -3343,7 +3370,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             if value_canonical != r.value_canonical
                 && value_canonical.is_some_and(|v| crate::implausible_in(&r.alias_group, v))
             {
-                hold(&mut held, r, row.household_id, value_canonical);
+                hold(&mut held, r, row.household_id);
                 continue;
             }
             let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
@@ -3397,7 +3424,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             // (issue 378): a unit read on another scale would replace a sound value with one a
             // thousand times off. The row keeps its stored value until a person reviews it.
             if implausible && derived.value_canonical != r.value_canonical {
-                hold(&mut held, r, row.household_id, derived.value_canonical);
+                hold(&mut held, r, row.household_id);
                 continue;
             }
             if fhir_import && derived.unit_ucum.is_none() {
@@ -3486,9 +3513,26 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
     }
     for (pid, (household_id, items)) in changes {
         total += items.len() as i64;
+        let rewrote = !items.is_empty();
         let mut payload = json!({"derivation_version": version, "rows": items});
-        if let Some((_, kept)) = held.shift_remove(&pid) {
-            payload["held"] = Value::Array(kept);
+        if let Some((_, mut kept)) = held.shift_remove(&pid) {
+            // a job run again after a crash holds the same rows again: one notice per row and version
+            let noticed: Vec<String> = sqlx::query_scalar(
+                "select h->>'old' from review_item ri \
+                 cross join lateral jsonb_array_elements(coalesce(ri.payload->'held', '[]'::jsonb)) h \
+                 where ri.kind = 'rederive_diff' and ri.profile_id = $1 and ri.payload->>'derivation_version' = $2",
+            )
+            .bind(pid)
+            .bind(&version)
+            .fetch_all(&mut *conn)
+            .await?;
+            kept.retain(|h| h["old"].as_str().is_none_or(|old| !noticed.iter().any(|n| n == old)));
+            if !kept.is_empty() {
+                payload["held"] = Value::Array(kept);
+            }
+        }
+        if !rewrote && payload.get("held").is_none() {
+            continue;
         }
         create_item(
             &mut *conn,

@@ -4,6 +4,7 @@
 	// over the page text (needs read:documents_text; filenames are always searchable).
 	import '#lib/components/pages2/pages2.css';
 	import { page } from '$app/state';
+	import { untrack } from 'svelte';
 	import { listDocuments, listJobs, retractDocument } from '#lib/api';
 	import type { DocumentSummary, JobInfo } from '#lib/api/types';
 	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
@@ -25,12 +26,21 @@
 	let q = $state('');
 	let applied = $state('');
 	let type = $state('');
-	// ?q= from the top-bar search starts the search with that term.
-	const urlQ = $derived(page.url.searchParams.get('q') ?? '');
+	// The search term lives in page state only, never in the address (#490): a term that names a
+	// diagnosis, a test or a person reaches no link, bookmark or browser history, and a reload drops
+	// it. The top-bar search hands its term over in page.state.q (searchNav); each top-bar search is a
+	// new navigation with a new state, so the same search after a Clear applies again (#487).
 	$effect(() => {
-		q = urlQ;
-		applied = urlQ;
+		const term = page.state.q;
+		if (!term) return;
+		untrack(() => {
+			q = term;
+			applied = term.trim();
+		});
 	});
+	function search(term: string) {
+		applied = term.trim();
+	}
 	let retracting = $state<string | null>(null);
 	let showingFacts = $state<string | null>(null);
 	let reason = $state('');
@@ -124,12 +134,12 @@
 	role="search"
 	onsubmit={(e) => {
 		e.preventDefault();
-		applied = q.trim();
+		search(q);
 	}}
 >
 	<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9aa3b2" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
 	<input autocomplete="off" bind:value={q} placeholder={canText ? t('i2_docs_q') : t('i2_docs_q_name')} aria-label={t('i2_docs_q')} />
-	{#if applied}<button type="button" class="btn sm" onclick={() => { q = ''; applied = ''; }}>{t('i2_clear')}</button>{/if}
+	{#if applied}<button type="button" class="btn sm" onclick={() => { q = ''; search(''); }}>{t('i2_clear')}</button>{/if}
 </form>
 <div class="filters">
 	<span class="lab">{t('i2_type')}</span>

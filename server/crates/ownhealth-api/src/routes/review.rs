@@ -9,7 +9,8 @@
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
 //! POST /api/review/{id}/recheck        current FHIR Observation checks; no approval
-//! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0}
+//! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0, "collected_on": "YYYY-MM-DD" | null}
+//! POST /api/review/date-order          {"document_id": uuid, "order": "day_first" | "month_first"}
 //! ```
 //!
 //! An item on a profile the caller cannot review, whose held values the caller's scopes would not
@@ -17,7 +18,7 @@
 //! unknown id. So does a sync-gap alert on a profile the caller does not manage. A `document_id`
 //! filter on a document the caller cannot read lists nothing, as one on an unknown document does.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -34,7 +35,7 @@ use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
-    opens_document_in, opens_review_documents, shows_household_items, visible,
+    opens_document_in, opens_review_documents, rederive_row_withheld, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -52,6 +53,7 @@ pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/review", get(list))
         .route("/review/bulk-accept", post(bulk_accept))
+        .route("/review/date-order", post(date_order))
         .route("/review/{item_id}", get(get_one))
         .route("/review/{item_id}/family-preview", get(family_preview))
         .route("/review/{item_id}/accept", post(accept))
@@ -218,6 +220,8 @@ async fn item_out(
             };
             out.insert("result_ids".into(), json!(visible_ids));
         }
+    } else {
+        withhold_held_pregnancy(perms, item, &mut out);
     }
     if let Some(src) = out
         .get_mut("payload")
@@ -248,6 +252,78 @@ async fn item_out(
     Ok(Some(Value::Object(out)))
 }
 
+/// A result a review item holds (a candidate row, an amended report) was judged with the profile's
+/// facts, a recorded pregnancy included (issue 432). A reviewer without read:sensitive for its
+/// category is shown it as a stored row is shown to them when a band for pregnancy could judge it
+/// ([`ownhealth_normalize::withhold_held_assessment`]): unassessed, with no range check, and
+/// without the reasons and the note that only a range check gave. The item then reads the same
+/// whether or not a pregnancy is recorded. An agent's change keeps its own `unassessed_checks`.
+fn withhold_held_pregnancy(perms: &[Permission], item: &ReviewItem, out: &mut Map<String, Value>) {
+    let Some(perm) = item
+        .profile_id
+        .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
+    else {
+        return;
+    };
+    let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(observation) = payload.get_mut("observation").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let category = observation
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("laboratory");
+    if perm.may_read_sensitive(ownhealth_core::observations::category_scope(category)) {
+        return;
+    }
+    let basis: Option<ownhealth_normalize::RefBasis> = observation
+        .get("ref_basis")
+        .and_then(|basis| serde_json::from_value(basis.clone()).ok());
+    if !ownhealth_normalize::pregnancy_band_could_judge(
+        observation.get("printed_ref_range").and_then(Value::as_str),
+        basis.as_ref(),
+        perm.profile.sex_at_birth.as_deref(),
+    ) {
+        return;
+    }
+    ownhealth_normalize::withhold_held_assessment(observation);
+    // the range checks go, with the reasons only they gave and the note that a check failed
+    let mut dropped = BTreeSet::new();
+    let mut kept = BTreeSet::new();
+    let mut failed = false;
+    if let Some(checks) = payload.get_mut("checks").and_then(Value::as_array_mut) {
+        checks.retain(|check| {
+            let range = check.get("name").and_then(Value::as_str) == Some("range");
+            if check.get("ok").and_then(Value::as_bool) != Some(true) {
+                let reason = check
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.is_empty())
+                    .map(str::to_string);
+                if range {
+                    dropped.extend(reason);
+                } else {
+                    failed = true;
+                    kept.extend(reason);
+                }
+            }
+            !range
+        });
+    }
+    if !failed && let Some(why_not) = payload.get_mut("why_not").and_then(Value::as_array_mut) {
+        why_not.retain(|why| why.as_str() != Some("a check failed"));
+    }
+    if let Some(reasons) = out.get_mut("reasons").and_then(Value::as_array_mut) {
+        reasons.retain(|reason| {
+            reason
+                .as_str()
+                .is_none_or(|reason| !dropped.contains(reason) || kept.contains(reason))
+        });
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct RederiveObsRow {
     id: Uuid,
@@ -260,6 +336,7 @@ struct RederiveObsRow {
     is_sensitive: bool,
     printed_ref_range: Option<String>,
     ref_basis: Option<sqlx::types::Json<ownhealth_normalize::RefBasis>>,
+    value_canonical: Option<String>,
 }
 
 /// Attach observation and document context to a `rederive_diff` payload so the review UI can show
@@ -271,11 +348,11 @@ async fn enrich_rederive_diff(
     profile_id: Uuid,
     payload: &mut Value,
 ) -> R<()> {
-    // the rows rederive rewrote, and the rows it held for review (issue 378): both carry stored
-    // values, shown under the same reader rules
-    for key in ["rows", "held"] {
+    // the rows rederive rewrote, and the rows it held for review (issue 378), under the same reader
+    // rules. A held row is named only to a caller who may read it, with its stored value read now
+    for (key, held) in [("rows", false), ("held", true)] {
         if let Some(rows) = payload.get_mut(key).and_then(Value::as_array_mut) {
-            enrich_rederive_rows(&mut *conn, perms, profile_id, rows).await?;
+            enrich_rederive_rows(&mut *conn, perms, profile_id, rows, held).await?;
         }
     }
     Ok(())
@@ -286,10 +363,14 @@ async fn enrich_rederive_rows(
     perms: &[Permission],
     profile_id: Uuid,
     rows: &mut Vec<Value>,
+    held: bool,
 ) -> R<()> {
     // the saved before-and-after pairs are lab values: they show only with the scopes that would show
     // the row itself, while the item and its Dismiss stay for every reviewer
     let Some(perm) = perms.iter().find(|p| p.profile.id == profile_id && p.has("read:labs")) else {
+        if held {
+            rows.clear();
+        }
         rows.iter_mut().for_each(drop_changed);
         return Ok(());
     };
@@ -306,6 +387,9 @@ async fn enrich_rederive_rows(
         }
     }
     if ids.is_empty() {
+        if held {
+            rows.clear();
+        }
         rows.iter_mut().for_each(drop_changed);
         return Ok(());
     }
@@ -315,7 +399,7 @@ async fn enrich_rederive_rows(
     let fetched: Vec<RederiveObsRow> = sqlx::query_as(
         "select o.id, o.printed_name, o.alias_group, o.loinc, o.effective_at, \
                 o.document_id, d.filename as doc_filename, o.sensitivity <> '{}' as is_sensitive, \
-                o.printed_ref_range, o.ref_basis \
+                o.printed_ref_range, o.ref_basis, o.value_canonical::text as value_canonical \
          from observation o \
          left join document d on d.id = o.document_id and d.profile_id = o.profile_id \
          where o.profile_id = $1 and o.id = any($2) and ($3 or o.sensitivity = '{}')",
@@ -327,16 +411,17 @@ async fn enrich_rederive_rows(
     .await?;
     // a row a band for pregnancy could judge is read unassessed by a reader without read:sensitive
     // (issue 432): a re-derivation of it, which a pregnancy recorded or retracted can cause, is no
-    // more shown to that reader than its flag is, pregnant or not
+    // more shown to that reader than its flag is, pregnant or not. The same rule hides an item
+    // with no entry left to show ([`rederive_row_withheld`])
     let by_id: HashMap<Uuid, RederiveObsRow> = fetched
         .into_iter()
         .filter(|r| {
-            may_read_sensitive
-                || !ownhealth_normalize::pregnancy_band_could_judge(
-                    r.printed_ref_range.as_deref(),
-                    r.ref_basis.as_deref(),
-                    perm.profile.sex_at_birth.as_deref(),
-                )
+            !rederive_row_withheld(
+                perm,
+                r.is_sensitive,
+                r.printed_ref_range.as_deref(),
+                r.ref_basis.as_deref(),
+            )
         })
         .map(|r| (r.id, r))
         .collect();
@@ -352,10 +437,29 @@ async fn enrich_rederive_rows(
     let mut readable_docs: HashMap<Uuid, bool> = HashMap::new();
     let mut read_labs = false;
     let mut read_sensitive = false;
+    if held {
+        // a held row the caller may not read is not named to them at all (CWE-200)
+        rows.retain(|row| {
+            row.get("old")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .is_some_and(|id| by_id.contains_key(&id))
+        });
+    }
     for row in rows.iter_mut() {
         let Some(obj) = row.as_object_mut() else {
             continue;
         };
+        if held {
+            // the value the row keeps, read now; the refused one is never saved (#378)
+            let kept = obj
+                .get("old")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .and_then(|id| by_id.get(&id))
+                .and_then(|o| o.value_canonical.clone());
+            obj.insert("changed".into(), json!({"value_canonical": [kept, Value::Null]}));
+        }
         if let Some(c) = obj.get_mut("changed").and_then(Value::as_object_mut) {
             mask_group_pair(c.get_mut("alias_group"), &groups_shown);
         }
@@ -1314,11 +1418,21 @@ fn body_float(e: &mut Errors, body: &Map<String, Value>, key: &str, default: f64
     }
 }
 
-async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
-    let principal = &caller.0;
-    let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
-    let mut e = Errors::new();
-    let document_id = match body.get("document_id") {
+/// The row's stored instant moved to `day`, keeping its clock and offset (`2026-03-11T08:15:00+01:00`
+/// on 3 November is `2026-11-03T08:15:00+01:00`). A row with no readable instant takes midnight UTC.
+fn on_day(item: &ReviewItem, day: chrono::NaiveDate) -> String {
+    let at = item.payload["observation"]["effective_at"]
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+    match at.and_then(|at| day.and_time(at.time()).and_local_timezone(*at.offset()).single()) {
+        Some(moved) => moved.to_rfc3339(),
+        None => format!("{day}T00:00:00+00:00"),
+    }
+}
+
+/// The body's `document_id`, a UUID.
+fn body_document_id(e: &mut Errors, body: &Map<String, Value>) -> Option<Uuid> {
+    match body.get("document_id") {
         None => {
             e.missing(vec![json!("body"), json!("document_id")], Value::Object(body.clone()));
             None
@@ -1334,8 +1448,139 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
             );
             None
         }
+    }
+}
+
+/// #438: choose the order of a document's printed numeric dates (`11/03/2026`: 3 November or
+/// 11 March) when its import could not tell. The choice is stored with the document and kept by every
+/// later import; the document's held rows are dated again in it, and those that waited only for their
+/// dates and pass every other check are accepted in the caller's name, as the import would have
+/// accepted them. Accepted and rejected rows stay as they are. The same order again changes nothing.
+/// Needs `review` on the document's profile and the document's category on the caller's own grant,
+/// like a bulk accept; a row the caller's own grant does not show is dated again, but never accepted
+/// and never named in `held` or `released`.
+async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
+    use ownhealth_ingest_pdf::classify::DateOrder;
+    let principal = &caller.0;
+    let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
+    let mut e = Errors::new();
+    let document_id = body_document_id(&mut e, &body);
+    let loc = vec![json!("body"), json!("order")];
+    let order = match body.get("order") {
+        None => {
+            e.missing(loc, Value::Object(body.clone()));
+            None
+        }
+        Some(v) => {
+            let order = v.as_str().and_then(DateOrder::parse);
+            if order.is_none() {
+                e.push(
+                    "literal_error",
+                    loc,
+                    "Input should be 'day_first' or 'month_first'",
+                    v.clone(),
+                    Some(json!({"expected": "'day_first' or 'month_first'"})),
+                );
+            }
+            order
+        }
     };
+    e.done()?;
+    let (document_id, order) = (document_id.unwrap_or_default(), order.unwrap_or_default());
+
+    let mut tx = rt.pool.begin().await?;
+    let no_doc = || Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such document."));
+    let state = review_locks::lock_document_for_change(&mut tx, document_id, None).await?;
+    let Some(Some(profile_id)) = state.owner else {
+        return Err(no_doc());
+    };
+    let doc = match super::documents::visible_document(&mut tx, principal, document_id, None, false).await {
+        Ok(doc) => doc,
+        Err(err) if err.status == StatusCode::NOT_FOUND => return Err(no_doc()),
+        Err(err) => return Err(err.into()),
+    };
+    if !doc.perm.can("review") {
+        return Err(cannot_review(&doc.perm));
+    }
+    doc.may_change("review", "review on this profile")?;
+    let own = doc.perm.own_only();
+    let change = ownhealth_ingest_pdf::date_order::set_date_order(
+        &mut tx,
+        document_id,
+        order,
+        principal.user_id.unwrap_or_default(),
+        rt.settings.auto_accept_threshold,
+        &|item| visible(item, &own),
+    )
+    .await?;
+    if change.changed {
+        let mut a = AuditEvent::new(principal.actor_kind(), "ui", "review_date_order");
+        a.actor_id = principal.user_id;
+        a.tool = Some("review".into());
+        a.profile_id = Some(profile_id);
+        a.resource_type = Some("document".into());
+        a.resource_ids = Some(vec![document_id.to_string()]);
+        a.rows_out = Some(i32::try_from(change.released.len()).unwrap_or(i32::MAX));
+        write_audit(&mut tx, &a).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({
+        "document_id": document_id,
+        "order": change.order.as_str(),
+        "changed": change.changed,
+        "collected_at": change
+            .collected_at
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        "dates": change.dates,
+        "released": change.released,
+        "held": change.held,
+    })))
+}
+
+async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
+    let principal = &caller.0;
+    let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
+    let mut e = Errors::new();
+    let document_id = body_document_id(&mut e, &body);
     let min_row_conf = body_float(&mut e, &body, "min_row_conf", 0.0);
+    // the collection date the person picked for a document held for its dates (#453): every row
+    // accepted here takes that day, at the clock and offset it was read with
+    let collected_on = match body.get("collected_on") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            Ok(day) if day > Utc::now().date_naive() => {
+                e.push(
+                    "date_future",
+                    vec![json!("body"), json!("collected_on")],
+                    "Date should be in the past",
+                    json!(s),
+                    None,
+                );
+                None
+            }
+            Ok(day) => Some(day),
+            Err(_) => {
+                e.push(
+                    "date_from_datetime_parsing",
+                    vec![json!("body"), json!("collected_on")],
+                    "Input should be a valid date in the format YYYY-MM-DD",
+                    json!(s),
+                    None,
+                );
+                None
+            }
+        },
+        Some(other) => {
+            e.push(
+                "date_type",
+                vec![json!("body"), json!("collected_on")],
+                "Input should be a valid date",
+                other.clone(),
+                None,
+            );
+            None
+        }
+    };
     e.done()?;
     let document_id = document_id.unwrap_or_default();
 
@@ -1355,14 +1600,40 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
     // A clinical archive PDF row is reconciled in the archive preview only, never in bulk.
-    let items = review::lock_bulk_candidates(&mut tx, document_id, profile_id, min_row_conf, |item| {
-        visible(item, &own) && !review::archive_pdf(item)
-    })
+    let items = review::lock_bulk_candidates(
+        &mut tx,
+        document_id,
+        profile_id,
+        min_row_conf,
+        collected_on.is_some(),
+        |item| visible(item, &own) && !review::archive_pdf(item),
+    )
     .await?;
     let mut accepted = Vec::new();
+    // the instant the first accepted row moved to: the document takes it, so its collection date
+    // is the day picked where the row was taken, whatever the offset (`00:30+02:00` stays that day)
+    let mut moved_to: Option<String> = None;
     for item in items {
-        review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), None).await?;
+        let moved = collected_on.map(|day| on_day(&item, day));
+        let edits = moved.as_ref().map(|at| json!({"effective_at": at}));
+        review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), edits.as_ref()).await?;
+        if moved_to.is_none() {
+            moved_to = moved;
+        }
         accepted.push(item.id);
+    }
+    if let (Some(day), Some(at)) = (collected_on, moved_to) {
+        // the document follows the date picked for it, once a row took it
+        sqlx::query(
+            "update document set collected_at = $1::timestamptz, \
+             flags = flags || jsonb_build_object('dates', coalesce(flags->'dates', '{}'::jsonb) \
+               || jsonb_build_object('chosen', $2::text)) where id = $3",
+        )
+        .bind(at)
+        .bind(day.format("%Y-%m-%d").to_string())
+        .bind(document_id)
+        .execute(&mut *tx)
+        .await?;
     }
     let mut a = AuditEvent::new(principal.actor_kind(), "ui", "review_bulk_accept");
     a.actor_id = principal.user_id;

@@ -556,6 +556,41 @@ export interface DocumentSummary {
 	evidence_day?: IsoDate | null; // the list only: the collection day, else the report day
 }
 
+/** The order of a lab PDF's printed numeric dates (`11/03/2026`): 11 March or 3 November (#438). */
+export type DateOrder = 'day_first' | 'month_first';
+
+/** A document's printed birth, collection and report dates read in one order, as ISO days. */
+export interface DateReadings {
+	birth: IsoDate | null;
+	collected: IsoDate | null;
+	reported: IsoDate | null;
+}
+
+/**
+ * `flags.date_order` of a lab PDF whose printed dates read as two different days: the values as
+ * printed, the order the import read them in, whether the page left it unclear, the order a person
+ * chose, and both readings.
+ */
+export interface DateOrderFlag {
+	printed: { birth: string | null; collected: string | null; reported: string | null };
+	short_year: boolean;
+	read_as: DateOrder;
+	unclear: boolean;
+	chosen: DateOrder | null;
+	readings: Record<DateOrder, DateReadings>;
+}
+
+/** `POST /review/date-order`: the rows released (accepted) and still held after the choice. */
+export interface DateOrderChange {
+	document_id: Uuid;
+	order: DateOrder;
+	changed: boolean;
+	collected_at: IsoDateTime | null;
+	dates: { name: string; ok: boolean; reason: string | null; detail: string | null };
+	released: Uuid[];
+	held: Uuid[];
+}
+
 export interface DocumentDetail extends DocumentSummary {
 	mime: string;
 	size_bytes: number;

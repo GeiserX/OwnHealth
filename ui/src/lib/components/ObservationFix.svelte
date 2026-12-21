@@ -5,7 +5,7 @@
 	import { onMount } from 'svelte';
 	import { addManualObservation, retractObservation, searchObservations } from '#lib/api';
 	import type { ObservationOut, TrendPoint } from '#lib/api/types';
-	import { correctionValue } from '#lib/logic/manual_entry';
+	import { correctionValue, rangeClearing } from '#lib/logic/manual_entry';
 	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
@@ -31,6 +31,10 @@
 	let reason = $state('');
 	let value = $state('');
 	let unit = $state('');
+	// A range that is wrong (a printed interval read as a normal range) goes with its flag: the
+	// correction says the value has none. Offered only when the value has a range.
+	let clearRange = $state(false);
+	const hasRange = $derived(!!point.range || point.ref_low != null || point.ref_high != null);
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	// A correction keeps the row's printed name, day and code, so the value lands in the same chart.
@@ -70,15 +74,21 @@
 				await retractObservation(profile, point.id, reason.trim());
 				done(t('bio_done_retract'));
 			} else if (row) {
-				await addManualObservation(profile, {
+				const clearing = rangeClearing(clearRange);
+				const saved = await addManualObservation(profile, {
 					name: row.printed.name,
 					value: value.trim(),
 					unit: unit.trim() || null,
 					effective_at: row.date,
 					loinc: row.loinc,
 					corrects: row.id,
+					...clearing.field,
 					reason: reason.trim()
 				});
+				if (clearing.kept(saved)) {
+					error = t('bio_fix_clear_range_kept');
+					return;
+				}
 				done(t('bio_done_correct'));
 			}
 		} catch (err) {
@@ -98,6 +108,11 @@
 		<input autocomplete="off" id="{uid}-v" class="p2in" style="width:8em" bind:value required maxlength="200" disabled={!row} />
 		<label class="p2lbl" for="{uid}-u">{t('me_f_unit')}</label>
 		<input autocomplete="off" id="{uid}-u" class="p2in" style="width:7em" bind:value={unit} maxlength="40" disabled={!row} />
+		{#if hasRange}
+			<label class="muted" style="flex-basis:100%;font-size:12px;display:flex;gap:6px;align-items:center"
+				><input type="checkbox" bind:checked={clearRange} disabled={!row || busy} />{t('bio_fix_clear_range')}</label
+			>
+		{/if}
 	{:else}
 		<span class="muted" style="font-size:12px;flex-basis:100%">{t('me_retract_d')}</span>
 	{/if}

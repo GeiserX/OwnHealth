@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dict } from '../src/lib/i18n/dict.ts';
 import { pluralKey } from '../src/lib/logic/plural.ts';
+import { settleDecision } from '../src/lib/logic/review_reload.ts';
 
 const src = (p: string) => readFileSync(new URL(`../src/${p}`, import.meta.url), 'utf8');
 
@@ -33,7 +34,8 @@ test('the select-all words are a label of the box, and the box says when it cove
 	assert.match(s, /return d \? Math\.max\(0, d\.open_review - items\.filter\(\(i\) => i\.document_id === docId\)\.length\) : 0;/);
 	// a document not among the listed summaries counts from its own detail, read again after each decision
 	assert.match(s, /\.find\(\(x\) => x\.id === docId\) \?\? \(doc\.data && doc\.data\.id === docId \? doc\.data : null\);/);
-	assert.match(s, /if \(id && \(shcDoc \|\| doc\.data\?\.id !== id \|\| !listed\(id\)\)\) reloadDoc\(\);/);
+	assert.match(s, /settleDecision\(id, \{\n\t+readNow: !!id && \(!!shcDoc \|\| doc\.data\?\.id !== id\),\n\t+refresh: load,\n\t+listed,\n\t+open: \(\) => docId,\n\t+reloadDoc\n\t+\}\)\.then\(/);
+	assert.doesNotMatch(s, /!listed\(id\)\)\) reloadDoc\(\);/);
 	assert.match(s, /\{#if tickable\.length && notLoaded\}<div class="note" role="note"[^>]*>\{tp\('i2_sa_more', notLoaded,/);
 });
 
@@ -51,4 +53,39 @@ test('the not-loaded note has both plural forms in every language, under the key
 		assert.match(s, /i2_sa_more_one: "[^"]+",/, `${lang} one`);
 		assert.match(s, /\ti2_sa_more: "[^"]*\{n\}[^"]*",/, `${lang} other`);
 	}
+});
+
+test('after a decision, a document left out of the refreshed summaries is recounted from a fresh detail', async () => {
+	// #472: the summaries listed the document before the decision; the refresh's list request failed (read as
+	// empty), so the count must come from the document's own detail, read again after that refresh
+	let docs = ['d1'];
+	const reads: string[] = [];
+	const run = (o: { readNow?: boolean; open?: string | null; after?: string[] }) =>
+		settleDecision('d1', {
+			readNow: o.readNow ?? false,
+			refresh: async () => {
+				reads.push('queue');
+				docs = o.after ?? [];
+			},
+			listed: (id) => docs.includes(id),
+			open: () => (o.open === undefined ? 'd1' : o.open),
+			reloadDoc: () => reads.push('doc')
+		});
+	await run({});
+	assert.deepEqual(reads, ['queue', 'doc']);
+	// still listed after the refresh: the summary carries the count, no second read
+	reads.length = 0;
+	docs = ['d1'];
+	await run({ after: ['d1'] });
+	assert.deepEqual(reads, ['queue']);
+	// another document opened meanwhile: nothing is read for the old one
+	reads.length = 0;
+	docs = ['d1'];
+	await run({ open: 'd2' });
+	assert.deepEqual(reads, ['queue']);
+	// a card document (or a detail still loading) is read at once, and only once
+	reads.length = 0;
+	docs = ['d1'];
+	await run({ readNow: true });
+	assert.deepEqual(reads, ['doc', 'queue']);
 });

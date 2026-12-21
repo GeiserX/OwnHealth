@@ -11,8 +11,8 @@ use ownhealth_core::archive::PrintedTiming;
 use ownhealth_core::arrive::{enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::dedup::{
-    NearDuplicate, ObservationMatch, find_near_duplicate, flag_near_duplicate, link_observation, match_observation,
-    simhash64, store_page_fingerprint,
+    NearDuplicate, ObservationMatch, find_near_duplicate, flag_near_duplicate, link_observation, lock_live_observation,
+    match_observation, simhash64, store_page_fingerprint,
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{
@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
-use crate::classify::{HouseholdMember, PrintedClock, fold, identity_match_in_household, name_tokens};
+use crate::classify::{DateOrder, HouseholdMember, PrintedClock, fold, identity_match_in_household, name_tokens};
 use crate::extract::{Extraction, extract, extract_model};
 use crate::pages::page_phashes;
 use crate::tables::Row;
@@ -93,6 +93,9 @@ struct Doc {
     encrypted: bool,
     reviewed_ingest: bool,
     archive_source: bool,
+    /// The date order a person chose for this document's printed dates (#438), which every later
+    /// import keeps.
+    date_order: Option<DateOrder>,
 }
 
 async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
@@ -100,7 +103,8 @@ async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Opti
         "select id, household_id, profile_id, status, mime, blob_sha256, doc_type, created_at, \
          coalesce(flags->>'encrypted' = 'true', false) as encrypted, \
          coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest, \
-         coalesce(flags->'archive_source' = 'true'::jsonb, false) as archive_source from document where id = $1",
+         coalesce(flags->'archive_source' = 'true'::jsonb, false) as archive_source, \
+         flags->'date_order'->>'chosen' as date_order from document where id = $1",
     )
     .bind(document_id)
     .fetch_optional(conn)
@@ -118,6 +122,10 @@ async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Opti
             encrypted: r.try_get("encrypted")?,
             reviewed_ingest: r.try_get("reviewed_ingest")?,
             archive_source: r.try_get("archive_source")?,
+            date_order: r
+                .try_get::<Option<String>, _>("date_order")?
+                .as_deref()
+                .and_then(DateOrder::parse),
         })
     })
     .transpose()
@@ -128,6 +136,7 @@ struct Profile {
     household_id: Uuid,
     display_name: String,
     birth_date: Option<chrono::NaiveDate>,
+    country: Option<String>,
 }
 
 /// One stored PDF or image -> pages, guesses, candidate rows (threshold: the default 0.95).
@@ -292,10 +301,10 @@ async fn import_locked(
     }
 
     let pdf = doc.mime == "application/pdf";
-    let ext = tokio_blocking_extract(data, pdf, ocr_in.map(|o| o.pages.clone())).await?;
+    let mut ext = tokio_blocking_extract(data, pdf, ocr_in.map(|o| o.pages.clone())).await?;
     let uncertain_visibility = ext.pdf.has_uncertain_visibility();
     let ocr_set: BTreeSet<i32> = ocr_in.map_or_else(BTreeSet::new, |o| o.pages.iter().map(|p| p.page_no).collect());
-    let r = sqlx::query("select id, household_id, display_name, birth_date from profile where id = $1")
+    let r = sqlx::query("select id, household_id, display_name, birth_date, country from profile where id = $1")
         .bind(profile_id)
         .fetch_one(&mut *conn)
         .await?;
@@ -304,7 +313,21 @@ async fn import_locked(
         household_id: r.try_get("household_id")?,
         display_name: r.try_get("display_name")?,
         birth_date: r.try_get("birth_date")?,
+        country: r.try_get("country")?,
     };
+    // #438: `11/03/2026` is 3 November on a US report and 11 March on a Spanish one. An order a
+    // person chose for this document wins; whether the page itself left it unclear is kept.
+    for cls in std::iter::once(&mut ext.cls).chain(ext.trusted_cls.as_mut()) {
+        cls.settle_date_order(profile.birth_date, profile.country.as_deref());
+    }
+    let unclear_on_page = ext.cls.date_order_unclear;
+    if let Some(order) = doc.date_order {
+        for cls in std::iter::once(&mut ext.cls).chain(ext.trusted_cls.as_mut()) {
+            cls.read_dates_in(order);
+            cls.date_order_unclear = false;
+        }
+    }
+    let date_order_flag = crate::date_order::flag(&ext.cls, unclear_on_page, doc.date_order);
     let owner = BlobOwner::of_document(doc.profile_id, doc.id);
     store_pages(&mut *conn, blobs, owner, document_id, &ext, ocr_in).await?;
     let near = if doc.reviewed_ingest {
@@ -361,7 +384,16 @@ async fn import_locked(
         .sample_id
         .as_deref()
         .map(|s| hex::encode(Sha256::digest(fold(s).as_bytes()))[..16].to_string());
-    update_document(&mut *conn, &doc, &ext, identity, guess, sample_hash.as_deref()).await?;
+    update_document(
+        &mut *conn,
+        &doc,
+        &ext,
+        identity,
+        guess,
+        sample_hash.as_deref(),
+        date_order_flag,
+    )
+    .await?;
     if let Some(g) = guess
         && g != profile.id
         && (ocr_in.is_none() || !has_open_item(&mut *conn, doc.id, "document_identity").await?)
@@ -437,7 +469,19 @@ async fn import_locked(
         Some(ocr_in.map_or(ENGINE_VERSION, |o| o.engine_version.as_str())),
     )
     .await?;
-    let (effective_at, date_check) = effective_at(&ext, &profile);
+    let (effective_at, date_check, date_flags) = effective_at(&ext, &profile);
+    // what the dates check found, for the person who picks the date (#453); gone once it passes. The
+    // day a person picked for the report (`chosen`, with the rows they accepted on it) stays, as the
+    // collection date `update_document` kept for it
+    sqlx::query(
+        "update document set flags = (flags - 'dates') || case when flags->'dates' ? 'chosen' \
+         then jsonb_build_object('dates', coalesce($1::jsonb->'dates', '{}'::jsonb) \
+           || jsonb_build_object('chosen', flags->'dates'->'chosen')) else $1::jsonb end where id = $2",
+    )
+    .bind(date_flags.map_or_else(|| json!({}), |d| json!({"dates": d})))
+    .bind(document_id)
+    .execute(&mut *conn)
+    .await?;
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
     let (effective_precision, timing) = printed_timing(&ext.cls);
@@ -607,24 +651,42 @@ async fn import_locked(
             }
             continue;
         }
+        // a stored copy was read under earlier date rules: link to it only when today's dates check
+        // passes too, else the row waits for a person like any other
+        let dates_ok = date_check.ok;
         if let Some(copy_rows) = &copy_rows {
             let bbox = cand.bbox.map(|coordinate| coordinate as f32);
-            if let Some((_, _, observation_id)) = copy_rows
+            let stored = copy_rows
                 .iter()
-                .find(|(page_no, bounds, _)| *page_no == cand.page_no && bounds.as_slice() == bbox)
+                .find(|(page_no, bounds, _)| *page_no == cand.page_no && bounds.as_slice() == bbox);
+            if let Some((_, _, observation_id)) = stored
+                && dates_ok
             {
-                link_confirmed_row(&mut *conn, run_id, document_id, &cand, *observation_id).await?;
-                summary.skipped += 1;
-                bump(&mut summary, "identical_in_earlier_edition");
-                continue;
+                if link_confirmed_row(&mut *conn, run_id, document_id, &cand, *observation_id).await? {
+                    summary.skipped += 1;
+                    bump(&mut summary, "identical_in_earlier_edition");
+                    continue;
+                }
+                // the stored row was replaced while this document was read: a person decides
+                cand.checks.push(edition_row_changed());
+            } else {
+                if stored.is_none() {
+                    bump(&mut summary, "copy_row_unmatched");
+                }
+                cand.checks.push(Check {
+                    name: "edition".into(),
+                    ok: false,
+                    detail: Some(
+                        if stored.is_some() {
+                            "the original report has a stored result for this row, but its dates need review"
+                        } else {
+                            "the original report has no stored result for this row"
+                        }
+                        .into(),
+                    ),
+                    reason: Some("duplicate".into()),
+                });
             }
-            bump(&mut summary, "copy_row_unmatched");
-            cand.checks.push(Check {
-                name: "edition".into(),
-                ok: false,
-                detail: Some("the original report has no stored result for this row".into()),
-                reason: Some("duplicate".into()),
-            });
         }
         if let Some((_, edition)) = earlier
             && let Some(prior) = old_rows.get(&cand.observation.alias_group)
@@ -634,35 +696,41 @@ async fn import_locked(
             let unique_exact = exact.filter(|_| equivalent.next().is_none());
             if edition == EditionMatch::Sample
                 && trusted_for_edition
+                && dates_ok
                 && let Some(old) = unique_exact
             {
-                link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await?;
-                if old.status == "provisional" && !provisional {
-                    confirm_observation(&mut *conn, old.id).await?;
+                if link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await? {
+                    if old.status == "provisional" && !provisional {
+                        confirm_observation(&mut *conn, old.id).await?;
+                    }
+                    summary.skipped += 1;
+                    bump(&mut summary, "identical_in_earlier_edition");
+                    continue;
                 }
-                summary.skipped += 1;
-                bump(&mut summary, "identical_in_earlier_edition");
-                continue;
+                // the stored row was replaced while this document was read: a person decides,
+                // and the superseded row is no amendment target
+                cand.checks.push(edition_row_changed());
+            } else {
+                // Without an equivalent reading, only a single prior result can be
+                // designated as the target of an amendment.
+                let target = unique_exact.or(match prior.as_slice() {
+                    [old] => Some(old),
+                    _ => None,
+                });
+                if edition != EditionMatch::DifferentSample
+                    && let Some(old) = target
+                    && (exact.is_none() || old.status == "provisional")
+                {
+                    amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
+                    summary.queued += 1;
+                    bump(&mut summary, "amended_value");
+                    continue;
+                }
+                cand.checks.push(Check::fail(
+                    "edition",
+                    if exact.is_some() { "duplicate" } else { "conflict" },
+                ));
             }
-            // Without an equivalent reading, only a single prior result can be
-            // designated as the target of an amendment.
-            let target = unique_exact.or(match prior.as_slice() {
-                [old] => Some(old),
-                _ => None,
-            });
-            if edition != EditionMatch::DifferentSample
-                && let Some(old) = target
-                && (exact.is_none() || old.status == "provisional")
-            {
-                amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
-                summary.queued += 1;
-                bump(&mut summary, "amended_value");
-                continue;
-            }
-            cand.checks.push(Check::fail(
-                "edition",
-                if exact.is_some() { "duplicate" } else { "conflict" },
-            ));
         }
         // dedup level 3: the same fact (analyte, specimen time, value, lab) already stored is linked,
         // not stored twice; a maybe-same fact goes to a person. Only a row that passes every check on a
@@ -688,11 +756,19 @@ async fn import_locked(
                         detail: Some("the same reading is stored for a different printed sample ID".into()),
                         reason: Some("duplicate".into()),
                     });
-                } else {
-                    link_confirmed_row(&mut *conn, run_id, document_id, &cand, observation_id).await?;
+                } else if link_confirmed_row(&mut *conn, run_id, document_id, &cand, observation_id).await? {
                     summary.skipped += 1;
                     bump(&mut summary, "duplicate");
                     continue;
+                } else {
+                    // the stored row was replaced while this document was read: its successor may hold
+                    // another value, so a person decides instead of a citation on a superseded row
+                    cand.checks.push(Check {
+                        name: "duplicate".into(),
+                        ok: false,
+                        detail: Some("the stored result changed while this document was read".into()),
+                        reason: Some("duplicate".into()),
+                    });
                 }
             }
             ObservationMatch::Review { reason, .. } => cand.checks.push(Check {
@@ -944,6 +1020,7 @@ async fn update_document(
     identity: &str,
     guess: Option<Uuid>,
     sample_hash: Option<&str>,
+    date_order: Option<Value>,
 ) -> Result<()> {
     let c = ext.trusted_cls.as_ref().unwrap_or(&ext.cls);
     let mut flags: Map<String, Value> = ext.pdf.flags.clone();
@@ -973,6 +1050,9 @@ async fn update_document(
     if sample_hash.is_some() || ext.pdf.has_uncertain_visibility() {
         flags.insert("sample_hash".into(), json!(sample_hash));
     }
+    if let Some(date_order) = date_order {
+        flags.insert(crate::date_order::FLAG.into(), date_order);
+    }
     let name_hash = c.patient_name.as_deref().map(|n| {
         let toks: Vec<String> = name_tokens(n).into_iter().collect();
         Sha256::digest(toks.join(" ").as_bytes()).to_vec()
@@ -980,7 +1060,8 @@ async fn update_document(
     sqlx::query(
         "update document set pages = $1, doc_type = coalesce(doc_type, $2), language = $3, \
          provider_name = coalesce(provider_name, $4), provider_fingerprint = $5, report_status = $6, \
-         collected_at = $7, reported_at = $8, identity_name_hash = $9, identity_birth_date = $10, \
+         collected_at = case when flags->'dates' ? 'chosen' then collected_at else $7 end, reported_at = $8, \
+         identity_name_hash = $9, identity_birth_date = $10, \
          identity_match = $11, flags = flags || $12 where id = $13",
     )
     .bind(ext.pdf.pages.len() as i32)
@@ -1159,13 +1240,30 @@ async fn insert_candidate(
     .await?)
 }
 
+/// The failed edition check of a row whose stored result was replaced while this document was read
+/// ([`link_confirmed_row`] found it no longer live): the row waits for a person instead of being skipped.
+fn edition_row_changed() -> Check {
+    Check {
+        name: "edition".into(),
+        ok: false,
+        detail: Some("the stored result changed while this document was read".into()),
+        reason: Some("duplicate".into()),
+    }
+}
+
+/// Cites this document's row as one more source of a stored observation, when that observation is
+/// still live: it is locked first, so nothing is written for a row superseded meanwhile (false), and a
+/// supersession after this point carries the citation to its successor.
 async fn link_confirmed_row(
     conn: &mut PgConnection,
     run_id: Uuid,
     document_id: Uuid,
     cand: &CandidateIn,
     observation_id: Uuid,
-) -> Result<()> {
+) -> Result<bool> {
+    if !lock_live_observation(&mut *conn, observation_id).await? {
+        return Ok(false);
+    }
     let row_id = insert_candidate(conn, run_id, cand, "confirmed", Some(observation_id)).await?;
     let src = SrcIn {
         profile_id: Some(cand.observation.profile_id),
@@ -1178,7 +1276,8 @@ async fn link_confirmed_row(
         ..SrcIn::new("document_region")
     };
     let src_id = create_src(conn, &src).await?;
-    link_observation(conn, observation_id, &src_id, Some(document_id)).await
+    link_observation(conn, observation_id, &src_id, Some(document_id)).await?;
+    Ok(true)
 }
 
 async fn amended_item(
@@ -1731,7 +1830,7 @@ fn row_checks(row: &Row, page: &PageModel, uncertain_visibility: bool) -> Vec<Ch
 /// printed without a clock reads as midnight: level 3 cannot tell two draws apart. A printed 00:00 is
 /// a time. A clock in another zone keeps its date only. With no collection date the fallback date
 /// states no timing, and with no date at all the reading is undated: its date would be invented.
-fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision, PrintedTiming) {
+pub(crate) fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision, PrintedTiming) {
     match (cls.collected_at, cls.collected_clock) {
         (None, _) if cls.reported_at.is_none() => (EffectivePrecision::Unspecified, PrintedTiming::Undated),
         (None, _) => (EffectivePrecision::Unspecified, PrintedTiming::Date),
@@ -1741,46 +1840,49 @@ fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision,
     }
 }
 
-fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check) {
-    let c = &ext.cls;
-    let Some(when) = c.collected_at.or(c.reported_at) else {
-        return (
-            Utc::now().fixed_offset(),
-            Check {
-                name: "dates".into(),
-                ok: false,
-                reason: Some("date_invalid".into()),
-                detail: Some("no collection date found".into()),
-            },
-        );
-    };
-    let eff = when.and_utc().fixed_offset();
-    let mut problems = Vec::new();
-    if eff > Utc::now().fixed_offset() {
-        problems.push("collection date in the future");
-    }
-    if profile.birth_date.is_some_and(|b| eff.date_naive() < b) {
-        problems.push("collection date before birth");
-    }
-    if let (Some(a), Some(b)) = (c.collected_at, c.reported_at)
-        && a > b
-    {
-        problems.push("collection date after report date");
-    }
-    if c.collected_at.is_none() {
-        problems.push("only a report date was found");
-    }
+/// The stored date of the document's rows, its dates check and its `flags.dates`.
+fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check, Option<Value>) {
+    let (when, check, dates) = date_check(&ext.cls, profile.birth_date);
+    let eff = when.map_or_else(|| Utc::now().fixed_offset(), |w| w.and_utc().fixed_offset());
+    (eff, check, dates)
+}
+
+/// The collection instant of a classified page (its report date when no collection date is printed),
+/// the import's `dates` check on it, and the document's `flags.dates` (#453). A failed check says
+/// each problem in English in `detail`; its codes ([`crate::classify::Classification::date_problems`])
+/// go to `flags.dates.problems`. None when the dates pass: the document then keeps no `flags.dates`.
+/// The two readings of an unclear order live only in `flags.date_order` (#438).
+pub(crate) fn date_check(
+    c: &crate::classify::Classification,
+    profile_birth: Option<chrono::NaiveDate>,
+) -> (Option<NaiveDateTime>, Check, Option<Value>) {
+    let when = c.collected_at.or(c.reported_at);
+    let problems = c.date_problems(profile_birth, Utc::now().naive_utc());
     if problems.is_empty() {
-        return (eff, Check::pass("dates"));
+        return (when, Check::pass("dates"), None);
     }
+    let detail = if problems.contains(&"date_missing") && (problems.len() == 1 || c.short_year_date) {
+        if c.short_year_date {
+            crate::classify::SHORT_YEAR_NO_DATE.to_string()
+        } else {
+            crate::classify::date_problem_text("date_missing").to_string()
+        }
+    } else {
+        problems
+            .iter()
+            .map(|p| crate::classify::date_problem_text(p))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
     (
-        eff,
+        when,
         Check {
             name: "dates".into(),
             ok: false,
             reason: Some("date_invalid".into()),
-            detail: Some(problems.join("; ")),
+            detail: Some(detail),
         },
+        Some(json!({"problems": problems})),
     )
 }
 
@@ -1793,13 +1895,13 @@ fn report_key(ext: &Extraction, sample_hash: Option<&str>, document_id: Uuid) ->
 }
 
 /// The columns of an existing observation the edition and duplicate checks compare.
-struct OldObs {
+pub(crate) struct OldObs {
     id: Uuid,
     status: String,
     value_num: Option<Decimal>,
     value_cmp: Option<String>,
     unit_ucum: Option<String>,
-    printed_value: Option<String>,
+    pub(crate) printed_value: Option<String>,
     printed_ref_range: Option<String>,
     interpretation: Option<String>,
     printed_flag: Option<String>,
@@ -1987,7 +2089,11 @@ async fn has_different_sample(conn: &mut PgConnection, observation_id: Uuid, sam
     .await?)
 }
 
-async fn duplicate(conn: &mut PgConnection, obs: &ObservationIn, document_id: Uuid) -> Result<Option<OldObs>> {
+pub(crate) async fn duplicate(
+    conn: &mut PgConnection,
+    obs: &ObservationIn,
+    document_id: Uuid,
+) -> Result<Option<OldObs>> {
     let row = sqlx::query(
         "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, printed_ref_range, \
          interpretation, printed_flag, document_id from observation \
@@ -2024,7 +2130,7 @@ fn same_edition_result(old: &OldObs, new: &ObservationIn) -> bool {
     }
 }
 
-fn same_value(old: &OldObs, new: &ObservationIn) -> bool {
+pub(crate) fn same_value(old: &OldObs, new: &ObservationIn) -> bool {
     if let (Some(a), Some(b)) = (old.value_num, new.value_num) {
         return a == b
             && old.value_cmp == new.value_cmp

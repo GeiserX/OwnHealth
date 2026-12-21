@@ -1,0 +1,3 @@
+### Changed
+- A lab PDF held for its dates now names each problem with a code in the document's `flags.dates.problems` (`date_order_unclear`, `short_year_date`, `mixed_date_formats`, `date_future`, `before_birth`, `after_report`, `report_only`, `date_missing`). When the order is unclear, you choose it with the date-order control (`POST /api/review/date-order`). The choice checks the dates again in that order, so `date_order_unclear` goes away (#453).
+- `POST /api/review/bulk-accept` takes an optional `collected_on` (`YYYY-MM-DD`). Its rows held only for their dates are accepted on that day, and the document keeps the date picked in `flags.dates.chosen`. A later import of the same report keeps that day as its collection date (#453).

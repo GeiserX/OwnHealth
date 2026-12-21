@@ -761,6 +761,43 @@ async fn a_share_written_during_a_claim_waits_for_it_and_is_refused() -> R {
     Ok(())
 }
 
+/// The answer of `call`, made while backend `holder` holds its locks, when it answers without waiting
+/// behind them. A lock wait behind `holder` seen before the answer is an error, and so is no answer in
+/// 60 s: an ordering check with a hang guard, never a wall-clock budget for "at once".
+async fn answers_without_waiting_behind<T>(
+    pool: &sqlx::PgPool,
+    holder: i32,
+    call: impl std::future::Future<Output = T>,
+) -> anyhow::Result<T> {
+    let waits = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where wait_event_type = 'Lock' \
+                 and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if blocked {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::select! {
+            biased;
+            answer = call => Ok(answer),
+            seen = waits => {
+                seen?;
+                anyhow::bail!("a lock wait behind backend {holder} came before the answer")
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("no answer and no lock wait behind backend {holder} in 60 s"))?
+}
+
 #[tokio::test]
 async fn a_share_write_lets_a_concurrent_share_to_its_source_check_its_key() -> R {
     let e = env().await?;
@@ -773,14 +810,13 @@ async fn a_share_write_lets_a_concurrent_share_to_its_source_check_its_key() -> 
     .bind(e.fam.profile("alex"))
     .execute(&mut *other)
     .await?;
+    let other_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *other)
+        .await?;
     // Alex's own write locks his profile row: it must not wait for that key share
-    let put = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        e.share("alex", "alex", "carmen", &["labs"]),
-    )
-    .await;
+    let put = answers_without_waiting_behind(&e.db.pool, other_pid, e.share("alex", "alex", "carmen", &["labs"])).await;
     other.rollback().await?;
-    let (s, v) = put.map_err(|_| anyhow::anyhow!("the PUT waited on a foreign-key check"))??;
+    let (s, v) = put.map_err(|err| anyhow::anyhow!("the PUT waited on a foreign-key check: {err}"))??;
     assert_eq!(s, StatusCode::OK, "{v}");
     Ok(())
 }

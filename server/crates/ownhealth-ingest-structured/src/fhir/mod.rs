@@ -151,6 +151,19 @@ pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem, per
             check.detail = None;
         }
     }
+    // a reviewer without read:sensitive for the result's category gets no range check that a
+    // recorded pregnancy decides, as the item itself shows them none (issue 432)
+    let held = &item.payload["observation"];
+    let category = held["category"].as_str().unwrap_or("laboratory");
+    if !permission.may_read_sensitive(ownhealth_core::observations::category_scope(category))
+        && normalize::pregnancy_band_could_judge(
+            held["printed_ref_range"].as_str(),
+            basis.as_ref(),
+            permission.profile.sex_at_birth.as_deref(),
+        )
+    {
+        checks.retain(|check| check.name != "range");
+    }
     Ok(json!({
         "checks": checks,
         "reasons": ownhealth_core::acceptance::failed_reasons(&checks),
