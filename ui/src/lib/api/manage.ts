@@ -135,6 +135,8 @@ export const setGenomeConsent = (profile: string, body: { ui?: boolean; agents?:
 	post<{ ui: boolean; agents: boolean }>(`${p(profile)}/genome/consent`, body);
 export const lookupVariant = (profile: string, rsid: string) => get<Record<string, unknown>>(`${p(profile)}/genome/variant`, { rsid });
 
+/** The drug table's coded match for a medicine name typed by hand (404 drug_unknown when it has none). */
+export const lookupDrug = (name: string) => get<{ name: string; code_system: string; code: string }>('/drugs/lookup', { name });
 export const getDrugCheckView = (profile: string, drug: string, lang?: string) =>
 	get<DrugCheckView>(`${p(profile)}/drug-check`, { drug, lang });
 

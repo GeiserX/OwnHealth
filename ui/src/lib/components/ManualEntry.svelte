@@ -9,13 +9,13 @@
 	// A form that offers several kinds keeps what was typed in each while the person switches between them.
 	import '#lib/components/pages2/pages2.css';
 	import { onDestroy, untrack } from 'svelte';
-	import { addManualObservation, correctRecord, createRecord } from '#lib/api';
+	import { addManualObservation, correctRecord, createRecord, lookupDrug } from '#lib/api';
 	import type { RecordOut } from '#lib/api/types';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { cap, errText } from '#lib/components/pages1/util.svelte';
+	import { cap, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { endMin, rangeError, rangeFields } from '#lib/logic/date_range';
 	import { t } from '#lib/i18n/index.svelte';
-	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleNoLonger, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleDay, toggleNoLonger, validateRefRange, WEEKDAYS, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 	import { stopDecision, stopPrefill } from '#lib/logic/meds';
 
@@ -98,6 +98,30 @@
 	let autoStopped: string | null = null;
 	let error = $state<string | null>(null);
 	let saved = $state(0);
+
+	// A medicine typed by hand gets the drug table's code when the person keeps the match the form
+	// offers, so the drug check and the interaction checks can link it. Asked a moment after typing
+	// stops; a supplement, or a name that already has its code, is not asked about.
+	let medMatch = $state<{ for: string; name: string; code_system: string; code: string } | null>(null);
+	let useMedCode = $state(true);
+	$effect(() => {
+		const name = (fieldText(f.name) ?? '').trim();
+		const storedName = (fieldText(correcting?.detail?.name as string | null) ?? '').trim();
+		const coded = !!correcting?.detail?.code && name === storedName;
+		if (kind !== 'medication' || stopping || f.kind === 'supplement' || name.length < 3 || coded) {
+			medMatch = null;
+			return;
+		}
+		const timer = setTimeout(() => {
+			lookupDrug(name)
+				.then((m) => ((medMatch = { for: name, ...m }), (useMedCode = true)))
+				.catch(() => (medMatch = null));
+		}, 350);
+		return () => clearTimeout(timer);
+	});
+	// the match, only while it still belongs to the name in the form
+	const match = $derived(medMatch && medMatch.for === (fieldText(f.name) ?? '').trim() ? medMatch : null);
+	const medCode = () => (kind === 'medication' && match && useMedCode ? { code_system: match.code_system, code: match.code } : {});
 
 	function pick(k: EntryKind) {
 		if (k === kind) return;
@@ -248,6 +272,8 @@
 			if (correcting) {
 				await correctRecord(profile, correcting.kind, correcting.id, {
 					...correcting.detail,
+					// the drug table's code replaces the stored one; the form's own fields come after
+					...medCode(),
 					...body(),
 					...(supplementStop ? stopDecision(correcting.detail, noRebuy, noRebuyWhy, todayIso()) : {}),
 					reason: reason.trim()
@@ -278,7 +304,7 @@
 					lab: val('lab')
 				})).id;
 			} else {
-				id = (await createRecord(profile, kind, body())).id;
+				id = (await createRecord(profile, kind, { ...body(), ...medCode() })).id;
 			}
 			// The request can finish after the parent has opened another form.
 			if (destroyed) return;
@@ -348,12 +374,26 @@
 		{/each}
 	</div>
 	{#if kind === 'medication' && !stopping}
+		<div class="mechoice">
+			<span aria-hidden="true">{t('med_f_days')}</span>
+			<div class="seg" role="group" aria-label={t('med_f_days')}>
+				{#each WEEKDAYS as d (d)}{@const on = String(f.sched_days ?? '').split(',').includes(d)}<button type="button" class:on aria-pressed={on} disabled={busy} onclick={() => toggleDay(f, d)}>{t('med_day_' + d)}</button>{/each}
+			</div>
+		</div>
+		<label class="mechoice"
+			>{t('med_f_times')}<input autocomplete="off" class="p2in" type="text" inputmode="numeric" placeholder="08:00, 20:00" bind:value={f.sched_times} disabled={busy} /></label
+		>
 		<label class="mecheck"
 			><input type="checkbox" checked={f.no_longer === '1'} disabled={busy} onchange={(e) => {
 				// no longer taken ends today unless another day is given; unchecked, that day goes again
 				autoStopped = toggleNoLonger(f, e.currentTarget.checked, today, autoStopped);
 			}} />{t('me_no_longer')}</label
 		>
+		{#if match}
+			<label class="mecheck"
+				><input type="checkbox" bind:checked={useMedCode} disabled={busy} />{tf('med_code_match', { name: match.name, code: match.code })}</label
+			>
+		{/if}
 	{/if}
 	{#each CHOICES[kind] ?? [] as c (c.field)}
 		{@const selected = c.field === 'verification_choice' ? verificationChoice : f[c.field]}

@@ -286,6 +286,8 @@ enum Field {
     Sensitivity,
     /// `[{system?, code, display?}]`, the codings of a medicine as received.
     OptCodes,
+    /// `{days: ["mon".."sun"], times: ["HH:MM"]}`, when a medicine is taken.
+    OptSchedule,
 }
 
 const COMMON: [(&str, Field, bool); 2] = [
@@ -331,6 +333,7 @@ fn record_fields(kind: &str) -> &'static [(&'static str, Field, bool)] {
             ("med_status", Literal(&["active", "stopped", "on_hold"]), false),
             ("reason_text", OptStr, false),
             ("schedule_text", OptStr, false),
+            ("schedule", OptSchedule, false),
             ("prescriber", OptStr, false),
             ("codes", OptCodes, false),
             ("decision", OptLiteral(&rec::DECISIONS), false),
@@ -406,6 +409,7 @@ fn lax_record(
                 | Field::OptDose
                 | Field::OptLiteral(_)
                 | Field::OptCodes
+                | Field::OptSchedule
         );
         if v.is_null() && optional {
             continue;
@@ -472,6 +476,17 @@ fn lax_record(
                     }
                 }
             },
+            Field::OptSchedule => {
+                // the shape here; the days and times themselves are checked by the record's model
+                let parsed: Result<ownhealth_core::records::MedSchedule, _> = serde_json::from_value(v.clone());
+                match parsed
+                    .map_err(|e| e.to_string())
+                    .and_then(|sc| sc.validate().map_err(|e| e.to_string()))
+                {
+                    Ok(()) => {}
+                    Err(msg) => fail(loc, "value_error", &msg),
+                }
+            }
             Field::Sensitivity => match v.as_array() {
                 None => fail(loc, "list_type", "Input should be a valid list"),
                 Some(items) => {
