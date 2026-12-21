@@ -408,11 +408,7 @@ pub async fn rebuild(ctx: &JobContext, payload: &Value) -> std::result::Result<V
         // Each profile is read from one snapshot and stored only if no newer state was stored
         // since (#375): a rebuild that read before a correction committed never overwrites the state
         // a later reader stored from it. It runs again instead, and reads the correction.
-        let mut tx = ctx
-            .pool
-            .begin_with("begin isolation level repeatable read")
-            .await
-            .map_err(Error::from)?;
+        let mut tx = begin_profile_read(&ctx.pool).await?;
         let (body, _) = evaluate_state(&mut tx, id, as_of, None).await?;
         match store_snapshot(&mut tx, id, &body, &*load_pack().map_err(Error::from)?).await {
             Ok(_) => tx.commit().await.map_err(Error::from)?,
@@ -427,6 +423,13 @@ pub async fn rebuild(ctx: &JobContext, payload: &Value) -> std::result::Result<V
         hashes.insert(id.to_string(), body.get("state_hash").cloned().unwrap_or(Value::Null));
     }
     Ok(json!({"as_of": engine::iso(as_of), "profiles": hashes.len(), "hashes": hashes}))
+}
+
+/// The transaction a rebuild reads one profile in and stores its state from: REPEATABLE READ, so
+/// [`store_snapshot`] is refused (40001) when another writer stored the day's state after this read
+/// began, including when a later rebuild found that state unchanged and wrote nothing (#469).
+pub async fn begin_profile_read(pool: &sqlx::PgPool) -> Result<Transaction<'static, Postgres>> {
+    Ok(pool.begin_with("begin isolation level repeatable read").await?)
 }
 
 /// Postgres refused a write in a REPEATABLE READ transaction because another one changed the row

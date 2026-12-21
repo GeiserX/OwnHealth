@@ -11,7 +11,7 @@
 	import type { GapItem, Gaps } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
-	import { Loader, tf } from '#lib/components/pages1/util.svelte';
+	import { Loader, tf, tp } from '#lib/components/pages1/util.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { LANGS } from '#lib/i18n/langs';
@@ -80,7 +80,7 @@
 				</div>
 			</div>
 		{/each}
-		{#if d.withheld}<div class="note" style="margin-top:6px">{tf('gap_withheld', { n: d.withheld, scopes: d.withheld_scopes.join(', ') })}</div>{/if}
+		{#if d.withheld}<div class="note" style="margin-top:6px">{tp('gap_withheld', d.withheld, { scopes: d.withheld_scopes.join(', ') })}</div>{/if}
 		{#if d.items.length || d.hidden?.length}<div class="dim" style="font-size:11.5px;margin-top:6px"><a href="/due">{t('gap_due_link')}</a></div>{/if}
 	{/if}
 </div>

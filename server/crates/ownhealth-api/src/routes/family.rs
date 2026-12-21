@@ -411,6 +411,17 @@ async fn invite(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Body
             "Only an owner can invite a member.",
         ));
     }
+    // Where a password is the login, the name is the login identifier: refuse one another password
+    // login already uses, as rename and enrollment do.
+    if !ownhealth_auth::password::passkeys_possible(&rt.settings.base_url)
+        && household::password_name_taken(&mut tx, body.display_name.trim(), Uuid::nil()).await?
+    {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "name_taken",
+            "Another login uses this name.",
+        ));
+    }
     let (new_user, code) =
         household::invite_member(&mut tx, household_id, uid, &body.display_name, &body.locale, claim_id)
             .await
@@ -669,6 +680,34 @@ fn owner_grant() -> Fail {
     )
 }
 
+/// Lock the profile for a grant change and say whether it has a live manager: an owner or guardian
+/// grant that has not expired and is not an emergency grant (as `household::orphaned_profiles` counts).
+/// The lock makes two changes of the same profile's grants take turns, so each sees the other's result.
+async fn lock_managers(conn: &mut PgConnection, profile_id: Uuid) -> R<bool> {
+    ownhealth_core::access::lock_profile(&mut *conn, profile_id, ownhealth_core::access::ProfileLock::NoKeyUpdate)
+        .await?;
+    live_manager(conn, profile_id).await
+}
+
+async fn live_manager(conn: &mut PgConnection, profile_id: Uuid) -> R<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from profile_grant where profile_id = $1 and role in ('owner', 'guardian') \
+         and not break_glass and (expires_at is null or expires_at > now()))",
+    )
+    .bind(profile_id)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Refuse a grant change that leaves a managed profile with nobody to manage it; the caller's
+/// transaction then rolls back.
+async fn keep_a_manager(conn: &mut PgConnection, had_manager: bool, perm: &Permission) -> R<()> {
+    if had_manager && !live_manager(conn, perm.profile.id).await? {
+        return Err(fail(household::last_manager(vec![perm.profile.slug.clone()])));
+    }
+    Ok(())
+}
+
 /// Python's `sorted(set)` repr: `['a', 'b']`.
 fn py_list(items: &Scopes) -> String {
     let quoted: Vec<String> = items.iter().map(|s| format!("'{s}'")).collect();
@@ -687,6 +726,7 @@ async fn put_grant(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, B
     let mut tx = rt.pool.begin().await?;
     step_up(&mut tx, &p).await?;
     let perm = manage(&mut tx, &p, &body.profile).await?;
+    let had_manager = lock_managers(&mut tx, perm.profile.id).await?;
     target_user(&mut tx, &p, user_id).await?;
     if is_owner_grant(&mut tx, user_id, perm.profile.id).await? {
         return Err(owner_grant());
@@ -712,6 +752,7 @@ async fn put_grant(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, B
         expires_at,
     )
     .await?;
+    keep_a_manager(&mut tx, had_manager, &perm).await?;
     let cats_text = cats.as_ref().map_or_else(
         || "default".to_string(),
         |c| c.iter().cloned().collect::<Vec<_>>().join(","),
@@ -752,12 +793,14 @@ async fn delete_grant(State(rt): State<Runtime>, SessionCaller(p): SessionCaller
     let mut tx = rt.pool.begin().await?;
     step_up(&mut tx, &p).await?;
     let perm = manage(&mut tx, &p, &profile).await?;
+    let had_manager = lock_managers(&mut tx, perm.profile.id).await?;
     if is_owner_grant(&mut tx, user_id, perm.profile.id).await? {
         return Err(owner_grant());
     }
     if !revoke_grant(&mut tx, user_id, perm.profile.id).await? {
         return Err(detail(StatusCode::NOT_FOUND, "unknown", "No such grant."));
     }
+    keep_a_manager(&mut tx, had_manager, &perm).await?;
     audit(
         &mut tx,
         &p,
