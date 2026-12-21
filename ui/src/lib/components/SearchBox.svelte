@@ -12,7 +12,7 @@
 	import { tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { searchTarget } from '#lib/logic/search';
-	import { SUGGEST_MIN, boundRows, docSuggestions, markerSuggestions, medSuggestions, moveActive, suggestKey, viewSuggestions, type Suggestion, type SuggestKind } from '#lib/logic/suggest';
+	import { SUGGEST_MIN, boundRows, docSuggestions, keptWhileAsking, markerSuggestions, medSuggestions, moveActive, suggestKey, viewSuggestions, type Suggestion, type SuggestKind } from '#lib/logic/suggest';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	let { el = $bindable(), views }: { el?: HTMLInputElement; views: { path: string; label: string }[] } = $props();
@@ -41,13 +41,20 @@
 	const active = $derived(activeId === null ? -1 : rows.findIndex((r) => r.id === activeId));
 	const shown = $derived(open && rows.length > 0);
 
+	// When the box leaves the page, the pending pause is cancelled and an answer still on its way is
+	// dropped, so nothing is asked or written after it is gone.
+	$effect(() => () => {
+		clearTimeout(timer);
+		seq++;
+	});
+
 	// Ask for the current profile and term; an older request still on its way is dropped.
 	function fetchRows() {
 		clearTimeout(timer);
 		const mine = ++seq;
 		const v = term.trim();
 		const s = slug;
-		found = null;
+		found = keptWhileAsking(found, s ? suggestKey(s, v) : null);
 		if (v.length < SUGGEST_MIN || !s) {
 			busy = false;
 			return;
@@ -101,10 +108,11 @@
 	}
 
 	function onfocus() {
-		// a new search session reads the medicines again
+		// a new search session asks again, also for the same term: a medicine, result or document saved
+		// since the last answer shows (the last rows stay until the new answer replaces them)
 		meds = null;
 		open = term.trim().length > 0;
-		if (open && found?.key !== key) fetchRows();
+		if (open) fetchRows();
 	}
 
 	function pick(s: Suggestion) {
