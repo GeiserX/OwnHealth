@@ -1003,6 +1003,28 @@ async fn an_invitee_cannot_be_renamed_to_a_password_login_name_where_a_password_
 }
 
 #[tokio::test]
+async fn an_invite_cannot_take_a_password_login_name_where_a_password_is_the_login() -> R {
+    let env = Env::new(true).await?;
+    sqlx::query("update app_user set display_name = 'Alex', password_hash = 'synthetic-hash' where id = $1")
+        .bind(env.user("alex"))
+        .execute(env.pool())
+        .await?;
+    let body = json!({"display_name": "ALEX", "locale": "en"});
+    let mut lan = env.anon_at(LAN);
+    env.log_in(&mut lan, env.user("alex"), true, "passkey").await?;
+    let r = lan.post("/api/household/invites", &body).await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "name_taken"), "{}", r.json);
+    // Where passkeys are possible, the name is no login identifier: a shared name stays allowed.
+    let r = env
+        .as_user(env.user("alex"))
+        .await?
+        .post("/api/household/invites", &body)
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_invitee_removal_decides_on_the_callers_authority_after_its_lock() -> R {
     let env = Env::new(true).await?;
     let guardian_id: Uuid = sqlx::query_scalar(
