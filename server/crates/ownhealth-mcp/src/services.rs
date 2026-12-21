@@ -141,6 +141,16 @@ pub trait Services: Send + Sync {
         document_id: Uuid,
         page_no: i32,
     ) -> BoxFuture<'a, Result<Vec<String>>>;
+    /// Whether the page has a word layer a printed value can be confirmed on: at least one
+    /// stored word that may ground a value. Hidden words, and the words of a native layer that
+    /// was not proven visible, do not count.
+    fn has_word_layer<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        blobs: &'a BlobStore,
+        document_id: Uuid,
+        page_no: i32,
+    ) -> BoxFuture<'a, Result<bool>>;
 }
 
 /// The services as they ship.
@@ -326,6 +336,20 @@ impl Services for Lanes {
         Box::pin(async move {
             let words = ownhealth_ingest_pdf::page_words(conn, blobs, document_id, page_no).await?;
             Ok(words.into_iter().map(|w| w.text).collect())
+        })
+    }
+
+    fn has_word_layer<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        blobs: &'a BlobStore,
+        document_id: Uuid,
+        page_no: i32,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            // the same words `ground_value` reads: what cannot ground a value is no word layer
+            let words = ownhealth_ingest_pdf::grounding_words(conn, blobs, document_id, page_no).await?;
+            Ok(words.iter().any(|w| w.hidden.is_none()))
         })
     }
 }
