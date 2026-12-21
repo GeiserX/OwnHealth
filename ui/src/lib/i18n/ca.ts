@@ -1895,7 +1895,7 @@ export const ca: Table = {
 	gen_wd_q: "Per què és errònia aquesta troballa? Per exemple: un artefacte del laboratori, o una prova clínica no la va confirmar.",
 	gen_wd_go: "Retirar la troballa",
 	gen_wd_t: "Troballes retirades",
-	gen_wd_d: "Es guarden amb el motiu. Queden fora de la taula, de la graella de gens, de la comprovació de fàrmacs, del resum i del que veuen els agents.",
+	gen_wd_d: "Es guarden amb el motiu. Queden fora de la taula, de la graella de gens, de la comprovació de fàrmacs, del resum i del que veuen ara els agents. Una consulta d'una data anterior encara mostra el que hi constava llavors.",
 	gen_wd_restore: "Restaurar",
 	gen_wd_on: "retirada el {date}",
 	gen_wd_hidden: "Troballes retirades que no pots veure aquí: {n}",

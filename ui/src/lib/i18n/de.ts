@@ -1895,7 +1895,7 @@ export const de: Table = {
 	gen_wd_q: "Warum ist dieser Befund falsch? Zum Beispiel: ein Laborartefakt, oder ein klinischer Test hat ihn nicht bestätigt.",
 	gen_wd_go: "Befund zurückziehen",
 	gen_wd_t: "Zurückgezogene Befunde",
-	gen_wd_d: "Mit dem Grund gespeichert. Nicht mehr in der Tabelle, im Genraster, in der Arzneimittelprüfung, in der Zusammenfassung und bei Agenten.",
+	gen_wd_d: "Mit dem Grund gespeichert. Nicht mehr in der Tabelle, im Genraster, in der Arzneimittelprüfung, in der Zusammenfassung und in dem, was Agenten jetzt sehen. Eine Abfrage für ein früheres Datum zeigt weiter, was damals gespeichert war.",
 	gen_wd_restore: "Wiederherstellen",
 	gen_wd_on: "zurückgezogen am {date}",
 	gen_wd_hidden: "Zurückgezogene Befunde, die Sie hier nicht sehen: {n}",

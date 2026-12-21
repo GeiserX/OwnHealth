@@ -1895,7 +1895,7 @@ export const fr: Table = {
 	gen_wd_q: "Pourquoi ce résultat est-il faux ? Par exemple : un artefact de laboratoire, ou un test clinique ne l'a pas confirmé.",
 	gen_wd_go: "Retirer le résultat",
 	gen_wd_t: "Résultats retirés",
-	gen_wd_d: "Conservés avec le motif. Exclus du tableau, de la grille des gènes, de la vérification des médicaments, du résumé et de ce que voient les agents.",
+	gen_wd_d: "Conservés avec le motif. Exclus du tableau, de la grille des gènes, de la vérification des médicaments, du résumé et de ce que voient les agents maintenant. Une lecture à une date antérieure montre encore ce qui était enregistré alors.",
 	gen_wd_restore: "Rétablir",
 	gen_wd_on: "retiré le {date}",
 	gen_wd_hidden: "Résultats retirés que vous ne pouvez pas voir ici : {n}",

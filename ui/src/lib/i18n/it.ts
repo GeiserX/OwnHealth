@@ -1895,7 +1895,7 @@ export const it: Table = {
 	gen_wd_q: "Perché questo risultato è sbagliato? Per esempio: un artefatto di laboratorio, o un test clinico non lo ha confermato.",
 	gen_wd_go: "Ritira il risultato",
 	gen_wd_t: "Risultati ritirati",
-	gen_wd_d: "Conservati con il motivo. Esclusi dalla tabella, dalla griglia dei geni, dal controllo dei farmaci, dal riepilogo e da ciò che vedono gli agenti.",
+	gen_wd_d: "Conservati con il motivo. Esclusi dalla tabella, dalla griglia dei geni, dal controllo dei farmaci, dal riepilogo e da ciò che gli agenti vedono ora. Una lettura a una data precedente mostra ancora ciò che era registrato allora.",
 	gen_wd_restore: "Ripristina",
 	gen_wd_on: "ritirato il {date}",
 	gen_wd_hidden: "Risultati ritirati che non puoi vedere qui: {n}",
