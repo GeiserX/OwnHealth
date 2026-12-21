@@ -499,10 +499,30 @@ pub fn load_pack() -> PackResult<Arc<Pack>> {
     Ok(pack)
 }
 
+/// The SHA-256 (hex) of the bundled CPIC snapshot file, byte for byte. CPIC's API has no release id,
+/// and a retrieval date alone does not say which rows were read, so a drug check names this too (#434).
+pub fn cpic_snapshot_sha256() -> &'static str {
+    static SHA: OnceLock<String> = OnceLock::new();
+    SHA.get_or_init(|| hex::encode(Sha256::digest(CPIC_SNAPSHOT.as_bytes())))
+}
+
 /// The bundled CPIC snapshot (`rules/cpic/snapshot.json`, CC0).
 pub fn cpic_snapshot() -> PackResult<&'static Value> {
     static SNAP: OnceLock<Result<Value, String>> = OnceLock::new();
     SNAP.get_or_init(|| serde_json::from_str(CPIC_SNAPSHOT).map_err(|e| e.to_string()))
         .as_ref()
         .map_err(|e| PackError(format!("cpic snapshot: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cpic_hash_is_the_hash_of_the_snapshot_file_as_shipped() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../data/rules/cpic/snapshot.json");
+        let bytes = std::fs::read(path).unwrap_or_default();
+        assert_eq!(cpic_snapshot_sha256(), hex::encode(Sha256::digest(&bytes)));
+        assert_eq!(cpic_snapshot_sha256().len(), 64);
+    }
 }

@@ -322,6 +322,15 @@
 	function pickAll(on: boolean) {
 		for (const id of tickable) checked[id] = on;
 	}
+	// The queue brings the first page of open items, so a long document can have open items not loaded
+	// yet: the box then says it covers the rows shown, not the whole document.
+	// An older document opened from a link may not be in the summaries the queue lists (the newest ones):
+	// its own detail carries the same count, and is read again after each decision (act).
+	const listed = (id: string | null) => !!id && (queue.data?.docs ?? []).some((x) => x.id === id);
+	const notLoaded = $derived.by(() => {
+		const d = (queue.data?.docs ?? []).find((x) => x.id === docId) ?? (doc.data && doc.data.id === docId ? doc.data : null);
+		return d ? Math.max(0, d.open_review - items.filter((i) => i.document_id === docId).length) : 0;
+	});
 	// A reason every row of the document carries (the patient on the report is not this profile's) is said
 	// once above the rows, with what to do about it, instead of on each row or nowhere.
 	const docReasons = $derived(documentReasons(rows));
@@ -363,9 +372,10 @@
 			});
 			// A card document's note counts its rows that wait for this reader (open_review). While the
 			// document's first load is still out it may be a card too, and that answer may predate this
-			// decision: the reload supersedes it (Loader ignores answers older than its newest call).
+			// decision: the reload supersedes it (Loader ignores answers older than its newest call). A
+			// document missing from the listed summaries counts its not-loaded rows from its detail too.
 			const id = docId;
-			if (id && (shcDoc || doc.data?.id !== id)) reloadDoc();
+			if (id && (shcDoc || doc.data?.id !== id || !listed(id))) reloadDoc();
 		}
 	}
 	// Focus after a decision (Accept, Dismiss, Reject…). The pressed button is disabled while the request
@@ -814,10 +824,11 @@
 			{/each}
 			<div class="xr h">
 				{#if tickable.length}
-					<input type="checkbox" checked={allPicked} indeterminate={picked.length > 0 && !allPicked} onchange={(e) => pickAll(e.currentTarget.checked)} aria-label={t('i2_select_all')} title={t('i2_select_all')} />
-					<span class="sa-l" aria-hidden="true">{t('i2_select_all')}</span>
+					<input id="i2-select-all" type="checkbox" checked={allPicked} indeterminate={picked.length > 0 && !allPicked} onchange={(e) => pickAll(e.currentTarget.checked)} aria-label={t('i2_select_all')} title={t('i2_select_all')} />
+					<label class="sa-l" for="i2-select-all" aria-hidden="true">{t('i2_select_all')}</label>
 				{:else}<span></span>{/if}
 				<span aria-hidden="true">{t('i2_h_name')}</span><span aria-hidden="true">{t('i2_h_loinc')}</span><span aria-hidden="true">{t('i2_h_value')}</span><span aria-hidden="true">{t('i2_h_conf')}</span><span aria-hidden="true" style="text-align:right">{t('i2_h_act')}</span></div>
+			{#if tickable.length && notLoaded}<div class="note" role="note" style="margin:6px 12px">{tp('i2_sa_more', notLoaded, { n: fmtNum(notLoaded) })}</div>{/if}
 			{#each rows as it (it.id)}
 				<ReviewRow
 					item={it}

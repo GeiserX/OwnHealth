@@ -376,11 +376,18 @@ const KNOWN_DB_VERSIONS: [&str; 19] = [
     "vep",
 ];
 
-/// The entries of a `db_versions` object that name a known database's release.
+/// The entries of a `db_versions` object that name a known database's release, and the content hash
+/// of the bundled CPIC snapshot (`cpic_sha256`, 64 hex digits: a hash of shipped data, nothing personal).
 fn known_releases(versions: &Map<String, Value>) -> Map<String, Value> {
+    let hash = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
     versions
         .iter()
-        .filter(|(k, v)| KNOWN_DB_VERSIONS.contains(&k.as_str()) && is_release(v))
+        .filter(|(k, v)| {
+            (KNOWN_DB_VERSIONS.contains(&k.as_str()) && is_release(v)) || (k.as_str() == "cpic_sha256" && hash(v))
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -801,13 +808,16 @@ mod tests {
     #[test]
     fn only_known_release_versions_pass_untouched() {
         let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
+        let hash = "ab".repeat(32);
         let data = serde_json::json!({
             "db_versions": {
                 "clinvar": "2026-10-28",
                 "cpic": "2026-09",
+                "cpic_sha256": hash,
                 "acmg_sf": "v3.3",
                 "pharmcat": "2.13.0",
                 "collected": "2026-03-14",
+                "cpic_sha256_note": "Alex Rivera",
                 "operator": "Alex Rivera",
                 "gnomad": "Alex Rivera 2026-03-14",
             },
@@ -815,6 +825,7 @@ mod tests {
         let kept = serde_json::json!({
             "clinvar": "2026-10-28",
             "cpic": "2026-09",
+            "cpic_sha256": hash,
             "acmg_sf": "v3.3",
             "pharmcat": "2.13.0",
         });
