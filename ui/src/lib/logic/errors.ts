@@ -4,6 +4,8 @@
 
 // Common causes, matched on the message after its 'XxxError: ' prefix. Order matters: first match wins.
 const PATTERNS: [RegExp, string][] = [
+	// a pedigree save whose parent link another writer changed meanwhile (logic/pedigree.ts saveMemberAndParentLink)
+	[/^Parent link changed concurrently/i, 'err_parent_link_changed'],
 	[/^pdf_password:/i, 'ir_pdf_password'],
 	[/^Detach the documents in a separate request, then make this relative shared\.$/, 'err_family_promotion_separate_detach'],
 	[/^A relative from an imported file stays on this profile and cannot be shared\. It can be added again as a new shared relative\.$/, 'err_family_promotion_imported'],

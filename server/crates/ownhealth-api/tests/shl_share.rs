@@ -1622,6 +1622,48 @@ async fn a_lock_or_a_narrowed_grant_ends_a_link_for_good() -> R {
     Ok(())
 }
 
+/// A deadline a few seconds ahead on the database clock, for a request to wait past behind a lock.
+async fn deadline_ahead(env: &Env) -> anyhow::Result<DateTime<Utc>> {
+    Ok(sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+        .fetch_one(env.pool())
+        .await?)
+}
+
+/// Returns once a request has waited behind `holder`'s lock from before `deadline` until after it, on
+/// the database clock: a refusal after this comes from a deadline read after the wait, never from one
+/// that had already passed when the request started. Only a long hang guard, no fixed sleep.
+async fn waits_past(pool: &sqlx::PgPool, holder: i32, deadline: DateTime<Utc>) -> R {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let (waiting, ahead): (bool, bool) = sqlx::query_as(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))), clock_timestamp() < $2",
+            )
+            .bind(holder)
+            .bind(deadline)
+            .fetch_one(pool)
+            .await?;
+            anyhow::ensure!(ahead, "the deadline passed before the request waited behind the lock");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        loop {
+            let past: bool = sqlx::query_scalar("select clock_timestamp() > $1")
+                .bind(deadline)
+                .fetch_one(pool)
+                .await?;
+            if past {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("no lock wait behind backend {holder} past the deadline in 60 s"))?
+}
+
 /// A file request that waits on the link's row lock past its ticket's hour is refused: the deadline
 /// is read on the clock once the lock is held, not at the start of the request's transaction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1631,7 +1673,9 @@ async fn a_file_request_that_waits_past_its_ticket_hour_is_refused() -> R {
     let (made, pl) = share(&mut alex, "alex", json!({})).await?;
     let id = made["link"]["id"].as_str().unwrap_or_default().to_string();
     let loc = location(&manifest(&env, &pl, None).await?);
-    sqlx::query("update shl_access set ticket_expires_at = clock_timestamp() + interval '1 second' where ticket_sha256 is not null")
+    let deadline = deadline_ahead(&env).await?;
+    sqlx::query("update shl_access set ticket_expires_at = $1 where ticket_sha256 is not null")
+        .bind(deadline)
         .execute(env.pool())
         .await?;
     // someone else holds the link's row (a manifest request, say) across the ticket's deadline
@@ -1640,11 +1684,14 @@ async fn a_file_request_that_waits_past_its_ticket_hour_is_refused() -> R {
         .bind(&id)
         .execute(&mut *holder)
         .await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
     let mut c = env.anon();
     let waiting = tokio::spawn(async move { c.get(&loc).await });
-    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+    waits_past(env.pool(), holder_pid, deadline).await?;
     holder.commit().await?;
-    let r = waiting.await??;
+    let r = tokio::time::timeout(std::time::Duration::from_secs(60), waiting).await???;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.json);
     Ok(())
 }
@@ -1658,8 +1705,10 @@ async fn a_manifest_request_that_waits_past_the_link_expiry_is_refused() -> R {
     let mut alex = env.as_user(env.user("alex")).await?;
     let (made, pl) = share(&mut alex, "alex", json!({})).await?;
     let id = made["link"]["id"].as_str().unwrap_or_default().to_string();
-    sqlx::query("update shl set expires_at = clock_timestamp() + interval '1 second' where id = $1::uuid")
+    let deadline = deadline_ahead(&env).await?;
+    sqlx::query("update shl set expires_at = $2 where id = $1::uuid")
         .bind(&id)
+        .bind(deadline)
         .execute(env.pool())
         .await?;
     // someone else holds the link's row (another manifest request, say) across its expiry
@@ -1668,13 +1717,16 @@ async fn a_manifest_request_that_waits_past_the_link_expiry_is_refused() -> R {
         .bind(&id)
         .execute(&mut *holder)
         .await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
     let path = path_of(pl["url"].as_str().unwrap_or_default());
     let body = json!({"recipient": "Dr. Carmen Ortega, LabNorte"});
     let mut c = env.anon();
     let waiting = tokio::spawn(async move { c.send(Method::POST, &path, Some(&body), &[]).await });
-    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+    waits_past(env.pool(), holder_pid, deadline).await?;
     holder.commit().await?;
-    let r = waiting.await??;
+    let r = tokio::time::timeout(std::time::Duration::from_secs(60), waiting).await???;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.json);
     Ok(())
 }
@@ -1933,26 +1985,28 @@ async fn a_manifest_request_that_waits_past_the_grant_expiry_is_refused() -> R {
     let mut alex = env.as_user(env.user("alex")).await?;
     let (made, pl) = share(&mut alex, "lucia", json!({})).await?;
     let id = made["link"]["id"].as_str().unwrap_or_default().to_string();
-    sqlx::query(
-        "update profile_grant set expires_at = clock_timestamp() + interval '1 second' \
-         where user_id = $1 and profile_id = $2",
-    )
-    .bind(env.user("alex"))
-    .bind(env.profile("lucia"))
-    .execute(env.pool())
-    .await?;
+    let deadline = deadline_ahead(&env).await?;
+    sqlx::query("update profile_grant set expires_at = $3 where user_id = $1 and profile_id = $2")
+        .bind(env.user("alex"))
+        .bind(env.profile("lucia"))
+        .bind(deadline)
+        .execute(env.pool())
+        .await?;
     let mut holder = env.pool().begin().await?;
     sqlx::query("select 1 from shl where id = $1::uuid for update")
         .bind(&id)
         .execute(&mut *holder)
         .await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
     let path = path_of(pl["url"].as_str().unwrap_or_default());
     let body = json!({"recipient": "Dr. Carmen Ortega, LabNorte"});
     let mut c = env.anon();
     let waiting = tokio::spawn(async move { c.send(Method::POST, &path, Some(&body), &[]).await });
-    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+    waits_past(env.pool(), holder_pid, deadline).await?;
     holder.commit().await?;
-    let r = waiting.await??;
+    let r = tokio::time::timeout(std::time::Duration::from_secs(60), waiting).await???;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.json);
     Ok(())
 }

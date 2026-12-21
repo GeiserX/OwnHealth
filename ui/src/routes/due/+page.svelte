@@ -14,7 +14,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
-	import { errCode, errText, Loader, shortHash, tf } from '#lib/components/pages1/util.svelte';
+	import { errCode, errText, Loader, shortHash, tf, tp } from '#lib/components/pages1/util.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { addDays, documentEvidence, dueColor, dueGroups, evidenceDay, evidenceLimit, isOpen, type DueDecisionIn, type DueDoc, type DueItem } from '#lib/logic/due';
@@ -57,7 +57,7 @@
 		!i.due || (!i.last && isOpen(i) && i.status !== 'upcoming') ? '' : i.status === 'up_to_date' ? tf('due_next', { d: i.due }) : i.status === 'upcoming' ? tf('due_from', { d: i.due }) : tf('due_since', { d: i.due });
 
 	// How many items the scopes leave out, and which scopes they need.
-	const withheldText = (d: DueDoc) => tf('due_withheld', { n: d.withheld, scopes: (d.withheld_scopes ?? []).join(', ') });
+	const withheldText = (d: DueDoc) => tp('due_withheld', d.withheld, { scopes: (d.withheld_scopes ?? []).join(', ') });
 
 	// One small form at a time: record a vaccine or a procedure with the name that counts for the row
 	// (panel 'record'), or act on the item (panel 'act').

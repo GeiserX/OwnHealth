@@ -29,12 +29,19 @@ use crate::findings::{
     CoverageRow, DatasetRow, FindingRow, coverage_rows, coverage_short, current_datasets, truthy, visible_rows,
     withheld_reason,
 };
-use crate::schema::{int_of, py_repr};
+use crate::schema::{int_of, py_repr, variant_extent};
 use crate::sensitive::{GeneSpan, carrier_spans_overlapping, norm_chrom, spans_overlapping};
-use crate::vcf::{Record, VcfFile};
+use crate::vcf::{Record, UNKNOWN_REACH, VcfFile};
 use crate::{CALL_STATES, Gate, VariantQuery, blocking};
 
 pub const MAX_REGION_BP: i64 = 1_000_000;
+/// The last position of the longest GRCh38 chromosome (chr1). A query past it is bad input whatever the
+/// files hold: asked of a file, it fails only on a contig the file knows, which would tell whether a
+/// withheld record put that contig there.
+pub const GRCH38_MAX_POS: i64 = 248_956_422;
+/// How far before a site, near a withheld span, a lookup looks for a withheld record that starts
+/// earlier and covers the site (a deletion sized by SVLEN is indexed at its start alone).
+pub const LOOKBACK_BP: i64 = 1_000_000;
 pub const PAGE: usize = 50;
 pub const MIN_GQ: f64 = 20.0;
 pub const MIN_DP: f64 = 8.0;
@@ -46,6 +53,7 @@ const WITHHELD_SENSITIVE_NOTE: &str =
 const REGION_RECORDS_NOTE: &str =
     "Region answers list the records in the VCF; a position with no record is not listed.";
 const REGION_NO_VCF_NOTE: &str = "A source without a VCF on file is not part of region answers.";
+const REGION_SPANNING_NOTE: &str = "A record that reaches into a withheld gene is withheld too, wherever it starts.";
 
 /// The code of a lookup's limitation sentence, so the UI can say it in its language; "" for a
 /// sentence with none. MCP keeps sending the English sentence.
@@ -57,6 +65,7 @@ pub fn limitation_code(text: &str) -> &'static str {
         (WITHHELD_SENSITIVE_NOTE, "withheld_sensitive"),
         (REGION_RECORDS_NOTE, "region_records"),
         (REGION_NO_VCF_NOTE, "region_no_vcf"),
+        (REGION_SPANNING_NOTE, "region_spanning"),
     ]
     .into_iter()
     .find(|(t, _)| *t == text)
@@ -249,6 +258,10 @@ struct Site {
     hgvs_c: Value,
     hgvs_p: Value,
     gene: Option<String>,
+    /// The last base the variant asked about may cover, from public facts only: the REF bases, a
+    /// cited fact's end, or `UNKNOWN_REACH` for a symbolic allele in the curated index (its length is
+    /// the person's, not the index's). The gate checks the whole of it before any file is read.
+    reach: i64,
 }
 
 impl Site {
@@ -290,10 +303,41 @@ fn call_at(
     site: &Site,
     cited: Option<&Value>,
     cov: Option<&CoverageRow>,
+    gate: &Gate,
 ) -> Result<Map<String, Value>> {
     let (chrom, pos, alt) = (site.chrom.as_str(), site.pos, site.alt_str());
+    // A record that reaches into a withheld gene is dropped before any record is picked, as in a
+    // region answer: a call, a structural variant that starts outside the gene, and a gVCF reference
+    // block alike. When a withheld record covers the site, whether it starts here or earlier, the site
+    // reads as unknown: no other allele at the position stands in for it, and no reference block
+    // speaks for it, or it would read ref where the person carries the variant. `before`: the calls VCF
+    // already found such a record. Returns the records left and whether one covers the site.
+    let open_to_gate = |records: Vec<Record>, before: bool| -> (Vec<Record>, bool) {
+        let withheld = |r: &Record| !gated_spans(gate, chrom, r.pos, r.reach).is_empty();
+        let covered = before || records.iter().any(|r| withheld(r) && r.pos <= pos && pos <= r.reach);
+        let open = records
+            .into_iter()
+            .filter(|r| !withheld(r) && !(covered && r.pos == pos && !is_block(r)))
+            .collect();
+        (open, covered)
+    };
+    // Near a withheld span, a withheld record that starts before the site may cover it: look back.
+    let from = if gated_spans(
+        gate,
+        chrom,
+        pos.saturating_sub(LOOKBACK_BP),
+        pos.saturating_add(LOOKBACK_BP),
+    )
+    .is_empty()
+    {
+        pos
+    } else {
+        (pos - LOOKBACK_BP).max(1)
+    };
     let (Some(vcf), Some(tbi)) = (ds.vcf.as_deref(), ds.tbi.as_deref()) else {
-        if let Some(v) = cited {
+        // A cited structural fact is gated on its whole span, as a record is (the caller already drops
+        // such facts; this keeps the fallback safe on its own).
+        if let Some(v) = cited.filter(|v| fact_open(gate, v)) {
             let g = v.get("genotype").cloned().unwrap_or_else(|| json!({}));
             let mut out = Map::new();
             for k in ["gt", "zygosity", "dp", "gq"] {
@@ -309,7 +353,8 @@ fn call_at(
         }
         return Ok(status("not_covered", "absent", "raw_genome_not_on_file"));
     };
-    let calls = fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, pos, pos)?;
+    let (calls, withheld_in_calls) =
+        open_to_gate(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?, false);
     if let Some(rec) = pick(&calls, pos, alt) {
         return Ok(from_record(rec, "vcf"));
     }
@@ -318,7 +363,11 @@ fn call_at(
             return Ok(status("not_on_array", "absent", "not_in_array_calls_no_site_list"));
         };
         let probed = fetch(&mut open(blobs, owner, sites, sites_tbi)?.vf, chrom, pos, pos)?;
-        if probed.iter().any(|r| r.pos == pos) {
+        // A probed site that reaches into a withheld gene is no site here, like a call.
+        if probed
+            .iter()
+            .any(|r| r.pos == pos && gated_spans(gate, chrom, r.pos, r.reach).is_empty())
+        {
             return Ok(status("no_call", "chip_sites", "probed_not_called"));
         }
         return Ok(status("not_on_array", "chip_sites", "not_probed"));
@@ -332,9 +381,17 @@ fn call_at(
     let (Some(gvcf), Some(gvcf_tbi)) = (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) else {
         return Ok(status("no_call", "absent", "variant_only_vcf_absence_unknown"));
     };
-    let records = fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, pos, pos)?;
+    let (records, withheld_here) = open_to_gate(
+        fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, from, pos)?,
+        withheld_in_calls,
+    );
     if let Some(rec) = pick(&records, pos, alt) {
         return Ok(from_record(rec, "gvcf"));
+    }
+    // A withheld record covers the site (in the calls VCF or here): no reference block speaks for the
+    // site either. It reads as a gVCF without a block here, which is unknown.
+    if withheld_here {
+        return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
     }
     let Some(block) = records.iter().find(|r| is_block(r) && r.pos <= pos && pos <= r.end) else {
         return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
@@ -415,6 +472,7 @@ async fn resolve(
                     hgvs_c: f("hgvs_c"),
                     hgvs_p: f("hgvs_p"),
                     gene: r.gene.clone(),
+                    reach: variant_extent(v).1,
                 }));
             }
         }
@@ -433,13 +491,23 @@ async fn resolve(
                 Some("Ask by position instead: region chrN:pos-pos (GRCh38)."),
             )));
         };
+        let pos = i64::from(pos);
+        let reach = if alts
+            .iter()
+            .any(|a| a.starts_with('<') && !BLOCK_ALTS.contains(&a.as_str()))
+        {
+            UNKNOWN_REACH
+        } else {
+            pos + reference.len().max(1) as i64 - 1
+        };
         return Ok(Ok(Site {
             chrom: norm_chrom(&chrom),
-            pos: i64::from(pos),
+            pos,
             reference: json!(reference),
             alt: if alts.len() == 1 { json!(alts[0]) } else { Value::Null },
             rsid: json!(rsid),
             gene,
+            reach,
             ..Default::default()
         }));
     }
@@ -458,6 +526,7 @@ async fn resolve(
                 pos,
                 reference: json!(&m[3]),
                 alt: json!(&m[4]),
+                reach: pos,
                 ..Default::default()
             }));
         }
@@ -467,6 +536,14 @@ async fn resolve(
         "Only GRCh38 genomic HGVS (NC_...:g.<pos><ref>>(alt)) or HGVS your own findings cite resolves in v0.1.",
         Some("Ask by rsid or by region chrN:pos-pos."),
     )))
+}
+
+/// Whether a fact's variant stays clear of every span the gate withholds, over its whole extent: from
+/// `pos` to its `end` (a structural variant), and at least over its REF bases.
+fn fact_open(gate: &Gate, v: &Value) -> bool {
+    let chrom = norm_chrom(v.get("chrom").and_then(Value::as_str).unwrap_or_default());
+    let (pos, end) = variant_extent(v);
+    gated_spans(gate, &chrom, pos, end).is_empty()
 }
 
 fn span_reason(gate: &Gate) -> Option<&'static str> {
@@ -539,11 +616,17 @@ pub async fn lookup(
         )));
     }
     let current: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    // findings the gate withholds never shape an answer: not the site resolution, not cited_by_findings
+    // findings the gate withholds never shape an answer: not the site resolution, not the calls, not
+    // cited_by_findings, not the ClinVar annotation. That covers a finding withheld by its flags and one
+    // with a variant that reaches into a withheld gene (a structural variant), wherever it starts.
     let rows: Vec<FindingRow> = visible_rows(&mut *conn, profile_id, None)
         .await?
         .into_iter()
-        .filter(|r| current.contains(&r.dataset_id) && withheld_reason(r, gate).is_none())
+        .filter(|r| {
+            current.contains(&r.dataset_id)
+                && withheld_reason(r, gate).is_none()
+                && variants(r).iter().all(|v| fact_open(gate, v))
+        })
         .collect();
     if let Some(region) = region {
         let (store, gate, region, cursor) = (
@@ -559,6 +642,9 @@ pub async fn lookup(
         Err(e) => return Ok(Err(e)),
     };
     let query = rsid.or(hgvs).unwrap_or_default();
+    if !(1..=GRCH38_MAX_POS).contains(&site.pos) {
+        return Ok(Err(bad("The position is past the end of every GRCh38 chromosome.")));
+    }
     let span_hits = spans_overlapping(&site.chrom, site.pos, site.pos);
     let gene = site
         .gene
@@ -566,7 +652,9 @@ pub async fn lookup(
         .filter(|g| !g.is_empty())
         .or_else(|| span_hits.first().map(|s| s.gene.clone()));
     let variant = site.variant(gene.as_deref());
-    let why = if gated_spans(gate, &site.chrom, site.pos, site.pos).is_empty() {
+    // The whole variant asked about, not its first base: a deletion in the curated index that starts
+    // before a withheld gene may reach into it, and the person's own files must not decide that.
+    let why = if gated_spans(gate, &site.chrom, site.pos, site.reach.max(site.pos)).is_empty() {
         None
     } else {
         span_reason(gate)
@@ -616,11 +704,11 @@ pub async fn lookup(
             (ds.clone(), cited, cov_by_ds.get(&ds.id).cloned())
         })
         .collect();
-    let (store, at) = (blobs.clone(), site.clone());
+    let (store, at, gate) = (blobs.clone(), site.clone(), gate.clone());
     let answers = blocking(move || {
         per_source
             .iter()
-            .map(|(ds, cited, cov)| call_at(&store, owner, ds, &at, cited.as_ref(), cov.as_ref()))
+            .map(|(ds, cited, cov)| call_at(&store, owner, ds, &at, cited.as_ref(), cov.as_ref(), &gate))
             .collect::<Result<Vec<_>>>()
     })
     .await?;
@@ -738,6 +826,9 @@ fn region_answer(
     if start < 1 || end < start {
         return Ok(Err(bad("The region end must not be before its start.")));
     }
+    if end > GRCH38_MAX_POS {
+        return Ok(Err(bad("The region is past the end of every GRCh38 chromosome.")));
+    }
     if end - start + 1 > MAX_REGION_BP {
         return Ok(Err(GenomeQueryError::new(
             "region_too_large",
@@ -774,6 +865,11 @@ fn region_answer(
                 if is_block(&rec) || !(*s <= rec.pos && rec.pos <= *e) {
                     continue;
                 }
+                // A structural variant or a long deletion can start outside every withheld span and
+                // still reach into one: the whole record is withheld, and nothing says it was there.
+                if !gated_spans(gate, &chrom, rec.pos, rec.reach).is_empty() {
+                    continue;
+                }
                 let mut entry = Map::new();
                 insert(&mut entry, "chrom", json!(chrom));
                 insert(&mut entry, "pos", json!(rec.pos));
@@ -795,6 +891,10 @@ fn region_answer(
     let mut limitations = vec![REGION_RECORDS_NOTE.to_string()];
     if datasets.iter().any(|d| d.vcf.is_none()) {
         limitations.push(REGION_NO_VCF_NOTE.into());
+    }
+    // Said whenever spans are withheld, whether or not a record was left out, so it reveals none.
+    if span_reason(gate).is_some() {
+        limitations.push(REGION_SPANNING_NOTE.into());
     }
     Ok(Ok(json!({
         "query": region,
