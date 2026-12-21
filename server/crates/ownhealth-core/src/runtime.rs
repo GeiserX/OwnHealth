@@ -100,10 +100,7 @@ mod tests {
                         });
                         let s2c = tokio::spawn(async move {
                             let mut buf = [0u8; 8192];
-                            loop {
-                                let Ok(n) = upstream_read.read(&mut buf).await else {
-                                    break;
-                                };
+                            while let Ok(n) = upstream_read.read(&mut buf).await {
                                 if n == 0 {
                                     break;
                                 }
