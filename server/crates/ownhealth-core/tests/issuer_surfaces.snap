@@ -77,6 +77,8 @@ field("alias_group").unwrap_or_default(),
 json!({"id": alias_id, "alias_group": alias_group, "rederived": changed}),
 
 == ownhealth-api/src/routes/records.rs
+-- the lab a person types beside a value they enter by hand: their own words, stored on their own source
+let lab = text("lab", true, 0, 120, false).filter(|l| !l.is_empty());
 -- a visit's own provider, read under the visit's own scope; not a document's issuer
 "visit" => json!(s("reason_text").or(s("provider_name")).unwrap_or_default()),
 ("provider_name", OptStr, false),
@@ -159,6 +161,13 @@ pub provider_name: Option<String>,
 extractor: &str,
 "insert into extraction_run (document_id, engine, engine_version, extractor, extractor_version, config_hash) \
 .bind(extractor)
+
+== ownhealth-ingest-pdf/src/date_order.rs
+-- reads the document's provider only to match an already stored result at the new date, as the import does; never shown
+let row = sqlx::query("select profile_id, flags, provider_name from document where id = $1")
+let provider: Option<String> = row.try_get("provider_name")?;
+-- redates the citation label the import already wrote into the held row's src, in the same form; review reads need the document's scope
+src.insert("label".into(), json!(label));
 
 == ownhealth-ingest-pdf/src/extract.rs
 -- names the extractor of an extraction run when it is written

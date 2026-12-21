@@ -639,6 +639,25 @@ pub enum DateOrder {
     MonthFirst,
 }
 
+impl DateOrder {
+    /// The order's name in the API and the stored flags: `day_first` or `month_first`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DateOrder::DayFirst => "day_first",
+            DateOrder::MonthFirst => "month_first",
+        }
+    }
+
+    /// The order named `day_first` or `month_first`; None for any other text.
+    pub fn parse(s: &str) -> Option<DateOrder> {
+        match s {
+            "day_first" => Some(DateOrder::DayFirst),
+            "month_first" => Some(DateOrder::MonthFirst),
+            _ => None,
+        }
+    }
+}
+
 /// Regions whose short numeric date prints the month first (Unicode CLDR short date pattern
 /// `M/d/y`: en-US and the US territories, en-PH, en-FM, en-MH, en-PW).
 const MONTH_FIRST_COUNTRIES: [&str; 11] = ["US", "PR", "GU", "VI", "AS", "MP", "UM", "PH", "FM", "MH", "PW"];
@@ -947,27 +966,6 @@ impl Classification {
         }
         problems
     }
-
-    /// Both readings of the printed collection date (else the report date) when its order is what
-    /// is unclear: day first, then month first (`11/03/2026` gives 2026-03-11 and 2026-11-03). Empty
-    /// when the order is settled or the date reads the same either way.
-    pub fn date_readings(&self) -> Vec<(DateOrder, NaiveDate)> {
-        if !self.date_order_unclear {
-            return Vec::new();
-        }
-        let printed = self
-            .printed_dates
-            .collected
-            .as_deref()
-            .or(self.printed_dates.reported.as_deref());
-        let Some(v) = printed.filter(|v| order_matters(v)) else {
-            return Vec::new();
-        };
-        [DateOrder::DayFirst, DateOrder::MonthFirst]
-            .into_iter()
-            .filter_map(|o| parse_date_in(v, o).map(|d| (o, d)))
-            .collect()
-    }
 }
 
 /// A [`Classification::date_problems`] code in English, for the check's `detail`.
@@ -983,16 +981,6 @@ pub fn date_problem_text(code: &str) -> &'static str {
         "date_order_unclear" => "the page does not show whether its dates print the day or the month first",
         "short_year_date" => "a date prints a two-digit year",
         _ => "the dates need review",
-    }
-}
-
-impl DateOrder {
-    /// The order as the API names it.
-    pub fn code(self) -> &'static str {
-        match self {
-            DateOrder::DayFirst => "day_first",
-            DateOrder::MonthFirst => "month_first",
-        }
     }
 }
 
@@ -1703,22 +1691,15 @@ mod tests {
         assert!(!classify(&report_with(&["Collected: 11/03/2026 08:15"])).short_year_date);
     }
 
-    /// #453: the dates check names its problems as codes, and an unclear order gives both readings.
+    /// #453: the dates check names its problems as codes.
     #[test]
-    fn test_date_problems_are_codes_and_an_unclear_order_has_two_readings() {
+    fn test_date_problems_are_codes() {
         let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
         let mut c = classify(&us_report("11/03/2026", "1985-04-12"));
         c.settle_date_order(None, None);
         assert_eq!(c.date_problems(None, now), vec!["date_order_unclear"]);
-        assert_eq!(
-            c.date_readings(),
-            vec![
-                (DateOrder::DayFirst, d(2026, 3, 11)),
-                (DateOrder::MonthFirst, d(2026, 11, 3))
-            ]
-        );
         c.settle_date_order(None, Some("US"));
-        assert!(c.date_problems(None, now).is_empty() && c.date_readings().is_empty());
+        assert!(c.date_problems(None, now).is_empty());
 
         let mut mixed = classify(&report_with(&["Collected: 11/25/2026 08:15", "Reported: 26/11/2026"]));
         mixed.settle_date_order(None, Some("US"));

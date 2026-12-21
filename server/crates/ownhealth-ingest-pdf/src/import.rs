@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
-use crate::classify::{HouseholdMember, PrintedClock, fold, identity_match_in_household, name_tokens};
+use crate::classify::{DateOrder, HouseholdMember, PrintedClock, fold, identity_match_in_household, name_tokens};
 use crate::extract::{Extraction, extract, extract_model};
 use crate::pages::page_phashes;
 use crate::tables::Row;
@@ -93,6 +93,9 @@ struct Doc {
     encrypted: bool,
     reviewed_ingest: bool,
     archive_source: bool,
+    /// The date order a person chose for this document's printed dates (#438), which every later
+    /// import keeps.
+    date_order: Option<DateOrder>,
 }
 
 async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
@@ -100,7 +103,8 @@ async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Opti
         "select id, household_id, profile_id, status, mime, blob_sha256, doc_type, created_at, \
          coalesce(flags->>'encrypted' = 'true', false) as encrypted, \
          coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest, \
-         coalesce(flags->'archive_source' = 'true'::jsonb, false) as archive_source from document where id = $1",
+         coalesce(flags->'archive_source' = 'true'::jsonb, false) as archive_source, \
+         flags->'date_order'->>'chosen' as date_order from document where id = $1",
     )
     .bind(document_id)
     .fetch_optional(conn)
@@ -118,6 +122,10 @@ async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Opti
             encrypted: r.try_get("encrypted")?,
             reviewed_ingest: r.try_get("reviewed_ingest")?,
             archive_source: r.try_get("archive_source")?,
+            date_order: r
+                .try_get::<Option<String>, _>("date_order")?
+                .as_deref()
+                .and_then(DateOrder::parse),
         })
     })
     .transpose()
@@ -307,10 +315,19 @@ async fn import_locked(
         birth_date: r.try_get("birth_date")?,
         country: r.try_get("country")?,
     };
-    // #438: `11/03/2026` is 3 November on a US report and 11 March on a Spanish one.
+    // #438: `11/03/2026` is 3 November on a US report and 11 March on a Spanish one. An order a
+    // person chose for this document wins; whether the page itself left it unclear is kept.
     for cls in std::iter::once(&mut ext.cls).chain(ext.trusted_cls.as_mut()) {
         cls.settle_date_order(profile.birth_date, profile.country.as_deref());
     }
+    let unclear_on_page = ext.cls.date_order_unclear;
+    if let Some(order) = doc.date_order {
+        for cls in std::iter::once(&mut ext.cls).chain(ext.trusted_cls.as_mut()) {
+            cls.read_dates_in(order);
+            cls.date_order_unclear = false;
+        }
+    }
+    let date_order_flag = crate::date_order::flag(&ext.cls, unclear_on_page, doc.date_order);
     let owner = BlobOwner::of_document(doc.profile_id, doc.id);
     store_pages(&mut *conn, blobs, owner, document_id, &ext, ocr_in).await?;
     let near = if doc.reviewed_ingest {
@@ -367,7 +384,16 @@ async fn import_locked(
         .sample_id
         .as_deref()
         .map(|s| hex::encode(Sha256::digest(fold(s).as_bytes()))[..16].to_string());
-    update_document(&mut *conn, &doc, &ext, identity, guess, sample_hash.as_deref()).await?;
+    update_document(
+        &mut *conn,
+        &doc,
+        &ext,
+        identity,
+        guess,
+        sample_hash.as_deref(),
+        date_order_flag,
+    )
+    .await?;
     if let Some(g) = guess
         && g != profile.id
         && (ocr_in.is_none() || !has_open_item(&mut *conn, doc.id, "document_identity").await?)
@@ -971,6 +997,7 @@ async fn update_document(
     identity: &str,
     guess: Option<Uuid>,
     sample_hash: Option<&str>,
+    date_order: Option<Value>,
 ) -> Result<()> {
     let c = ext.trusted_cls.as_ref().unwrap_or(&ext.cls);
     let mut flags: Map<String, Value> = ext.pdf.flags.clone();
@@ -999,6 +1026,9 @@ async fn update_document(
     );
     if sample_hash.is_some() || ext.pdf.has_uncertain_visibility() {
         flags.insert("sample_hash".into(), json!(sample_hash));
+    }
+    if let Some(date_order) = date_order {
+        flags.insert(crate::date_order::FLAG.into(), date_order);
     }
     let name_hash = c.patient_name.as_deref().map(|n| {
         let toks: Vec<String> = name_tokens(n).into_iter().collect();
@@ -1758,7 +1788,7 @@ fn row_checks(row: &Row, page: &PageModel, uncertain_visibility: bool) -> Vec<Ch
 /// printed without a clock reads as midnight: level 3 cannot tell two draws apart. A printed 00:00 is
 /// a time. A clock in another zone keeps its date only. With no collection date the fallback date
 /// states no timing, and with no date at all the reading is undated: its date would be invented.
-fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision, PrintedTiming) {
+pub(crate) fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision, PrintedTiming) {
     match (cls.collected_at, cls.collected_clock) {
         (None, _) if cls.reported_at.is_none() => (EffectivePrecision::Unspecified, PrintedTiming::Undated),
         (None, _) => (EffectivePrecision::Unspecified, PrintedTiming::Date),
@@ -1768,29 +1798,28 @@ fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision,
     }
 }
 
-/// The stored date of the document's rows and its dates check. A failed check says each problem
-/// in English in `detail` (codes in [`crate::classify::Classification::date_problems`]); the codes,
-/// and both readings of a date whose order is unclear, go to the document's `flags.dates` (#453).
+/// The stored date of the document's rows, its dates check and its `flags.dates`.
 fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check, Option<Value>) {
-    let c = &ext.cls;
-    let problems = c.date_problems(profile.birth_date, Utc::now().naive_utc());
-    let eff = c
-        .collected_at
-        .or(c.reported_at)
-        .map_or_else(|| Utc::now().fixed_offset(), |when| when.and_utc().fixed_offset());
+    let (when, check, dates) = date_check(&ext.cls, profile.birth_date);
+    let eff = when.map_or_else(|| Utc::now().fixed_offset(), |w| w.and_utc().fixed_offset());
+    (eff, check, dates)
+}
+
+/// The collection instant of a classified page (its report date when no collection date is printed),
+/// the import's `dates` check on it, and the document's `flags.dates` (#453). A failed check says
+/// each problem in English in `detail`; its codes ([`crate::classify::Classification::date_problems`])
+/// go to `flags.dates.problems`. None when the dates pass: the document then keeps no `flags.dates`.
+/// The two readings of an unclear order live only in `flags.date_order` (#438).
+pub(crate) fn date_check(
+    c: &crate::classify::Classification,
+    profile_birth: Option<chrono::NaiveDate>,
+) -> (Option<NaiveDateTime>, Check, Option<Value>) {
+    let when = c.collected_at.or(c.reported_at);
+    let problems = c.date_problems(profile_birth, Utc::now().naive_utc());
     if problems.is_empty() {
-        return (eff, Check::pass("dates"), None);
+        return (when, Check::pass("dates"), None);
     }
-    let readings: Vec<Value> = c
-        .date_readings()
-        .into_iter()
-        .map(|(order, day)| json!({"order": order.code(), "date": day.format("%Y-%m-%d").to_string()}))
-        .collect();
-    let mut dates = json!({"problems": problems});
-    if !readings.is_empty() {
-        dates["readings"] = Value::Array(readings);
-    }
-    let detail = if problems == ["date_missing"] || (problems.contains(&"date_missing") && c.short_year_date) {
+    let detail = if problems.contains(&"date_missing") && (problems.len() == 1 || c.short_year_date) {
         if c.short_year_date {
             "a date prints a two-digit year, so no collection date was read".to_string()
         } else {
@@ -1804,14 +1833,14 @@ fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, 
             .join("; ")
     };
     (
-        eff,
+        when,
         Check {
             name: "dates".into(),
             ok: false,
             reason: Some("date_invalid".into()),
             detail: Some(detail),
         },
-        Some(dates),
+        Some(json!({"problems": problems})),
     )
 }
 
@@ -1824,13 +1853,13 @@ fn report_key(ext: &Extraction, sample_hash: Option<&str>, document_id: Uuid) ->
 }
 
 /// The columns of an existing observation the edition and duplicate checks compare.
-struct OldObs {
+pub(crate) struct OldObs {
     id: Uuid,
     status: String,
     value_num: Option<Decimal>,
     value_cmp: Option<String>,
     unit_ucum: Option<String>,
-    printed_value: Option<String>,
+    pub(crate) printed_value: Option<String>,
     printed_ref_range: Option<String>,
     interpretation: Option<String>,
     printed_flag: Option<String>,
@@ -2018,7 +2047,11 @@ async fn has_different_sample(conn: &mut PgConnection, observation_id: Uuid, sam
     .await?)
 }
 
-async fn duplicate(conn: &mut PgConnection, obs: &ObservationIn, document_id: Uuid) -> Result<Option<OldObs>> {
+pub(crate) async fn duplicate(
+    conn: &mut PgConnection,
+    obs: &ObservationIn,
+    document_id: Uuid,
+) -> Result<Option<OldObs>> {
     let row = sqlx::query(
         "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, printed_ref_range, \
          interpretation, printed_flag, document_id from observation \
@@ -2055,7 +2088,7 @@ fn same_edition_result(old: &OldObs, new: &ObservationIn) -> bool {
     }
 }
 
-fn same_value(old: &OldObs, new: &ObservationIn) -> bool {
+pub(crate) fn same_value(old: &OldObs, new: &ObservationIn) -> bool {
     if let (Some(a), Some(b)) = (old.value_num, new.value_num) {
         return a == b
             && old.value_cmp == new.value_cmp
