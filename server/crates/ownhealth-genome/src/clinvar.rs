@@ -57,6 +57,17 @@ struct BaselineRow {
     release_date: Option<NaiveDate>,
     site: Option<(String, i64, String, String)>,
 }
+
+struct SnapshotRow {
+    variation_id: i64,
+    gene: Option<String>,
+    significance: String,
+    stars: i16,
+    chrom: String,
+    pos: i64,
+    ref_allele: String,
+    alt_allele: String,
+}
 /// Fact categories that state a P/LP variant.
 pub const PLP_CATEGORIES: [&str; 3] = ["monogenic_pathogenic", "acmg_sf", "carrier"];
 pub const EVENT_KINDS: [&str; 7] = [
@@ -1026,7 +1037,7 @@ async fn diff_dataset(
 
     let mut seen = std::collections::HashSet::new();
     // Each carried record in this release: the dataset's current ClinVar classification.
-    let mut snapshot: Vec<(i64, Option<String>, String, i16, String, i64, String, String)> = Vec::new();
+    let mut snapshot: Vec<SnapshotRow> = Vec::new();
     // Frozen comparison baselines for records named only by withdrawn findings.
     let mut next_frozen: HashMap<i64, BaselineRow> = HashMap::new();
     for c in &carried {
@@ -1036,16 +1047,16 @@ async fn diff_dataset(
         let alleles = trim_alleles(&c.reference, &c.alt);
         let site = (c.chrom.clone(), c.key.1, alleles.0.clone(), alleles.1.clone());
         // Always record this release's actual classification in `clinvar_carried`.
-        snapshot.push((
-            c.variation_id,
-            c.gene.clone(),
-            c.significance.clone(),
-            c.stars,
-            site.0.clone(),
-            site.1,
-            site.2.clone(),
-            site.3.clone(),
-        ));
+        snapshot.push(SnapshotRow {
+            variation_id: c.variation_id,
+            gene: c.gene.clone(),
+            significance: c.significance.clone(),
+            stars: c.stars,
+            chrom: site.0.clone(),
+            pos: site.1,
+            ref_allele: site.2.clone(),
+            alt_allele: site.3.clone(),
+        });
         let named: Vec<&FactSite> = sites
             .iter()
             .filter(|s| s.variation_id == Some(c.variation_id) || (s.key == c.key && s.alleles == alleles))
@@ -1251,14 +1262,14 @@ async fn diff_dataset(
         .bind(ds.id)
         .execute(&mut *tx)
         .await?;
-    let ids: Vec<i64> = snapshot.iter().map(|s| s.0).collect();
-    let genes: Vec<Option<String>> = snapshot.iter().map(|s| s.1.clone()).collect();
-    let sigs: Vec<String> = snapshot.iter().map(|s| s.2.clone()).collect();
-    let stars: Vec<i16> = snapshot.iter().map(|s| s.3).collect();
-    let chroms: Vec<String> = snapshot.iter().map(|s| s.4.clone()).collect();
-    let positions: Vec<i64> = snapshot.iter().map(|s| s.5).collect();
-    let refs: Vec<String> = snapshot.iter().map(|s| s.6.clone()).collect();
-    let alts: Vec<String> = snapshot.iter().map(|s| s.7.clone()).collect();
+    let ids: Vec<i64> = snapshot.iter().map(|s| s.variation_id).collect();
+    let genes: Vec<Option<String>> = snapshot.iter().map(|s| s.gene.clone()).collect();
+    let sigs: Vec<String> = snapshot.iter().map(|s| s.significance.clone()).collect();
+    let stars: Vec<i16> = snapshot.iter().map(|s| s.stars).collect();
+    let chroms: Vec<String> = snapshot.iter().map(|s| s.chrom.clone()).collect();
+    let positions: Vec<i64> = snapshot.iter().map(|s| s.pos).collect();
+    let refs: Vec<String> = snapshot.iter().map(|s| s.ref_allele.clone()).collect();
+    let alts: Vec<String> = snapshot.iter().map(|s| s.alt_allele.clone()).collect();
     sqlx::query(
         "insert into clinvar_carried \
          (dataset_id, release_date, variation_id, gene, significance, stars, chrom, pos, ref_allele, alt_allele) \
