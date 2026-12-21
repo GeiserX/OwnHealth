@@ -786,6 +786,255 @@ async fn removing_a_contact_ends_their_open_request() -> R {
     Ok(())
 }
 
+/// Closing the login of the profile's last owner revokes an open request and removes the contacts:
+/// after it nobody would hear of a use, and nobody could revoke the request.
+#[tokio::test]
+async fn closing_the_owners_login_revokes_an_open_request() -> R {
+    let mut b = setup().await?;
+    // Sam manages the profile, so the close is allowed
+    b.grant_sam("guardian", &["read:summary"]).await?;
+    let carmen_id = b.carmen_id;
+    let mut carmen = b.carmen().await?;
+    let id = b.open_for(carmen_id, &mut carmen, json!(["read:summary"])).await?;
+    assert!(b.reads(&mut carmen).await?);
+    let r = b.alex.delete("/api/account?confirm=Alex%20Rivera").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(b.request(id).await?.0, "revoked");
+    assert!(!b.reads(&mut carmen).await?);
+    let contacts = b
+        .count(
+            "select count(*) from break_glass_contact where profile_id = $1",
+            b.alex_id(),
+        )
+        .await?;
+    assert_eq!(contacts, 0);
+    let again = carmen
+        .post(
+            "/api/break-glass/requests",
+            &json!({"profile": b.alex_id(), "reason": "otra vez"}),
+        )
+        .await?;
+    assert_eq!((again.status.as_u16(), again.code()), (404, "not_a_contact"));
+    Ok(())
+}
+
+/// A request still waiting when the last owner's login closes is cancelled: its delay passing later
+/// opens nothing.
+#[tokio::test]
+async fn closing_the_owners_login_cancels_a_waiting_request() -> R {
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary"]).await?;
+    b.name(b.carmen_id, json!({})).await?;
+    let mut carmen = b.carmen().await?;
+    let id = b.ask(&mut carmen).await?;
+    b.fetch_feed().await?;
+    let fed = b
+        .count(
+            "select count(*) from break_glass_request where id = $1 and owner_feed_at is not null",
+            id,
+        )
+        .await?;
+    assert_eq!(fed, 1, "the owner feed served the request");
+    let r = b.alex.delete("/api/account?confirm=Alex%20Rivera").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let (_, opens, ..) = b.request(id).await?;
+    assert!(b.settle_at(opens + Duration::seconds(1)).await?.activated.is_empty());
+    assert_eq!(b.request(id).await?.0, "cancelled");
+    assert!(!b.reads(&mut carmen).await?);
+    Ok(())
+}
+
+/// Close `user`'s login in a transaction of its own, as `DELETE /api/account` does.
+fn close_login(pool: sqlx::PgPool, user: Uuid) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        ownhealth_auth::household::delete_account(&mut tx, user)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        tx.commit().await?;
+        Ok(())
+    })
+}
+
+/// The backend of a transaction held at a pause point, found by the statement it ran last.
+async fn paused_backend(pool: &sqlx::PgPool, last_statement: &str) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar(
+        "select pid from pg_stat_activity where datname = current_database() \
+         and state = 'idle in transaction' and query like $1",
+    )
+    .bind(last_statement)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Wait until a backend of this database waits for a lock that backend `holder` holds, or `task` has
+/// ended without waiting.
+async fn wait_for_holder<T>(pool: &sqlx::PgPool, holder: i32, task: &tokio::task::JoinHandle<T>) -> R {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if waiting || task.is_finished() {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("nothing waited for backend {holder} within 30 s"))??;
+    Ok(())
+}
+
+/// A request that holds its contact while the last owner's login closes: both finish, and the closure,
+/// which waited for the request, cancels it and removes the contact. Before, the closure changed the
+/// profile key and then waited for the contact, while the request waited for the profile key (40P01).
+#[tokio::test]
+async fn a_request_holding_its_contact_and_the_owners_closure_both_finish() -> R {
+    const POINT: &str = "break_glass.request.contact_locked";
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary"]).await?;
+    let r = b.name(b.carmen_id, json!({})).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let (pool, carmen, profile, alex) = (b.env.pool().clone(), b.carmen_id, b.alex_id(), b.env.user("alex"));
+    let cp = ownhealth_core::testing::arm(POINT, carmen);
+    let mut asking = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let mut c = pool.acquire().await?;
+            Ok::<_, anyhow::Error>(
+                ownhealth_core::break_glass::request(&mut c, carmen, profile, "En el hospital").await?,
+            )
+        })
+    };
+    ownhealth_core::testing::reached(POINT, carmen, &cp, &mut asking, std::time::Duration::from_secs(30)).await?;
+    let asker = paused_backend(&pool, "select c.categories, c.delay_hours from break_glass_contact%").await?;
+    let closing = close_login(pool.clone(), alex);
+    wait_for_holder(&pool, asker, &closing).await?;
+    cp.resume.notify_one();
+    ownhealth_core::testing::disarm(POINT, carmen);
+    let asked = asking.await?;
+    let closed = closing.await?;
+    assert!(
+        asked.is_ok() && closed.is_ok(),
+        "both finish, with no deadlock (40P01): request {asked:?}, closure {closed:?}"
+    );
+    let id = asked?.id;
+    assert_eq!(b.request(id).await?.0, "cancelled");
+    let contacts = b
+        .count(
+            "select count(*) from break_glass_contact where profile_id = $1",
+            profile,
+        )
+        .await?;
+    assert_eq!(contacts, 0);
+    Ok(())
+}
+
+/// A settle that holds an expiring request while the last owner's login closes: both finish, and the
+/// closure, which waited for the settle, finds the request expired. Before, the closure changed the
+/// profile key and then waited for the request, while the settle's owner notice waited for the profile
+/// key (40P01).
+#[tokio::test]
+async fn a_settle_holding_a_request_and_the_owners_closure_both_finish() -> R {
+    const POINT: &str = "break_glass.settle.expired";
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary"]).await?;
+    let carmen_id = b.carmen_id;
+    let mut carmen = b.carmen().await?;
+    let id = b.open_for(carmen_id, &mut carmen, json!(["read:summary"])).await?;
+    let at = b.request(id).await?.3.expect("an active request has an end");
+    let (pool, profile, alex) = (b.env.pool().clone(), b.alex_id(), b.env.user("alex"));
+    let cp = ownhealth_core::testing::arm(POINT, id);
+    let mut settling = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let mut c = pool.acquire().await?;
+            Ok::<_, anyhow::Error>(settle(&mut c, Some(at)).await?)
+        })
+    };
+    ownhealth_core::testing::reached(POINT, id, &cp, &mut settling, std::time::Duration::from_secs(30)).await?;
+    let settler = paused_backend(&pool, "update break_glass_request set status = 'expired'%").await?;
+    let closing = close_login(pool.clone(), alex);
+    wait_for_holder(&pool, settler, &closing).await?;
+    cp.resume.notify_one();
+    ownhealth_core::testing::disarm(POINT, id);
+    let settled = settling.await?;
+    let closed = closing.await?;
+    assert!(
+        settled.is_ok() && closed.is_ok(),
+        "both finish, with no deadlock (40P01): settle {settled:?}, closure {closed:?}"
+    );
+    assert_eq!(settled?.expired, vec![id]);
+    assert_eq!(b.request(id).await?.0, "expired");
+    let contacts = b
+        .count(
+            "select count(*) from break_glass_contact where profile_id = $1",
+            profile,
+        )
+        .await?;
+    assert_eq!(contacts, 0);
+    Ok(())
+}
+
+/// A contact named while the last owner's login closes never outlives the closure on the profile it
+/// leaves with no owner: the naming waits for the closure and is refused. Before, it checked the
+/// owner's grant and calendar feed before the closure committed, wrote after the closure's delete, and
+/// the contact stayed.
+#[tokio::test]
+async fn a_contact_named_while_the_owners_login_closes_does_not_stay() -> R {
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary"]).await?;
+    let (pool, carmen, profile, alex) = (b.env.pool().clone(), b.carmen_id, b.alex_id(), b.env.user("alex"));
+    // the dev caller is Alex, the first owner; unlike a session cookie it does not wait for the
+    // closure's session revoke, so the naming reaches its own checks
+    b.env.settings.dev_auth = true;
+    let mut dev = b.env.anon();
+    {
+        let mut c = pool.acquire().await?;
+        let caller = ownhealth_auth::principal::dev_principal(&mut c).await?;
+        assert_eq!(caller.and_then(|p| p.user_id), Some(alex));
+    }
+    let mut closing = pool.begin().await?;
+    let closer: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *closing)
+        .await?;
+    ownhealth_auth::household::delete_account(&mut closing, alex)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let naming = tokio::spawn(async move {
+        dev.put(&format!("/api/profiles/alex/break-glass/contacts/{carmen}"), &json!({}))
+            .await
+    });
+    wait_for_holder(&pool, closer, &naming).await?;
+    closing.commit().await?;
+    let named = naming.await??;
+    let owners = b
+        .count(
+            "select count(*) from profile_grant where profile_id = $1 and role = 'owner'",
+            profile,
+        )
+        .await?;
+    assert_eq!(owners, 0, "the closure left the profile with no owner");
+    let contacts = b
+        .count(
+            "select count(*) from break_glass_contact where profile_id = $1",
+            profile,
+        )
+        .await?;
+    assert_eq!(
+        contacts, 0,
+        "no contact stays on a profile with no owner; the naming answered {} {:?}",
+        named.status, named.json
+    );
+    assert_ne!(named.status, 200, "{:?}", named.json);
+    Ok(())
+}
+
 /// Exports read with the caller's own grant: a summary reader keeps the IPS and the summary PDF while a
 /// request is open, and neither carries what only the request opened.
 #[tokio::test]

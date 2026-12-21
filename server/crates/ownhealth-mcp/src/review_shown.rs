@@ -300,20 +300,38 @@ async fn rederive_shows(conn: &mut PgConnection, item: &ReviewItem, perm: &Permi
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
-    let sex = perm.profile.sex_at_birth.as_deref();
     let unread: HashSet<Uuid> = rows
         .into_iter()
         .filter(|row| {
-            row.is_sensitive
-                || ownhealth_normalize::pregnancy_band_could_judge(
-                    row.printed_ref_range.as_deref(),
-                    row.ref_basis.as_deref(),
-                    sex,
-                )
+            rederive_row_withheld(
+                perm,
+                row.is_sensitive,
+                row.printed_ref_range.as_deref(),
+                row.ref_basis.as_deref(),
+            )
         })
         .map(|row| row.id)
         .collect();
     Ok(!entries.iter().all(|named| named.iter().any(|id| unread.contains(id))))
+}
+
+/// Whether a result a re-derivation names is withheld from `perm` (issue 432): for a reader without
+/// read:sensitive for lab results, a sensitive one, or one a band for pregnancy could judge, which
+/// that reader reads unassessed. The one rule behind the entries the item shows (REST `GET
+/// /api/review`) and whether the item shows at all ([`rederive_shows`]).
+pub fn rederive_row_withheld(
+    perm: &Permission,
+    is_sensitive: bool,
+    printed_ref_range: Option<&str>,
+    ref_basis: Option<&ownhealth_normalize::RefBasis>,
+) -> bool {
+    !perm.may_read_sensitive("read:labs")
+        && (is_sensitive
+            || ownhealth_normalize::pregnancy_band_could_judge(
+                printed_ref_range,
+                ref_basis,
+                perm.profile.sex_at_birth.as_deref(),
+            ))
 }
 
 /// What [`rederive_shows`] reads of a result an entry names.

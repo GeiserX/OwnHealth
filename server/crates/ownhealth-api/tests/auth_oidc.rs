@@ -296,8 +296,42 @@ async fn enroll_by_invite_and_step_up() -> R {
     assert!(r.location().contains("oidc_wrong_user"), "{}", r.location());
     assert!(!stale.step_up_fresh().await?);
     let (r, _) = idp.go(&mut stale, &sub, "mode=step_up").await?;
-    assert_eq!(r.location(), "/");
+    assert_eq!(r.location(), "/?step_up=done");
     assert!(stale.step_up_fresh().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oidc_step_up_comes_back_to_the_page_that_asked() -> R {
+    let env = Env::new(false).await?;
+    let idp = Fake::start().await?;
+    let mut owner = idp.wire(&env, env.anon());
+    assert_eq!(idp.go(&mut owner, "sub-sam", "mode=login").await?.0.location(), "/");
+    let uid: uuid::Uuid = sqlx::query_scalar("select id from app_user")
+        .fetch_one(env.pool())
+        .await?;
+    let mut stale = idp.wire(&env, env.login(uid, false, "oidc").await?);
+    let asked = "mode=step_up&return=%2Fsettings%3Ftab%3Dtokens";
+    let (r, _) = idp.go(&mut stale, "sub-someone-else", asked).await?;
+    assert_eq!(r.location(), "/settings?tab=tokens&auth_error=oidc_wrong_user");
+    assert!(!stale.step_up_fresh().await?);
+    let (r, _) = idp.go(&mut stale, "sub-sam", asked).await?;
+    assert_eq!(r.location(), "/settings?tab=tokens&step_up=done");
+    assert!(stale.step_up_fresh().await?);
+
+    // another host, a path a browser reads as another host, or an API route: back home instead
+    for bad in [
+        "https%3A%2F%2Fevil.example%2F",
+        "%2F%2Fevil.example%2F",
+        "%2F%5Cevil.example",
+        "%2Fapi%2Fauth%2Flogout",
+        "%2Fsettings%0D%0ASet-Cookie%3A%20x%3D1",
+    ] {
+        let (r, _) = idp
+            .go(&mut stale, "sub-sam", &format!("mode=step_up&return={bad}"))
+            .await?;
+        assert_eq!(r.location(), "/?step_up=done", "{bad}");
+    }
     Ok(())
 }
 

@@ -429,3 +429,138 @@ fn generator_keeps_the_python_key_order() {
         assert!(a.is_ok() && a.ok() == b.ok(), "{name}");
     }
 }
+
+/// A made-up SMN1 exon-7 deletion in the shape rule 10 asks for; positions inside the carrier span.
+fn sv_carrier() -> Value {
+    let cn = "ga4gh:CN.synthetic-smn1-exon7-del";
+    json!({
+        "id": fact_id("carrier", "SMN1", cn),
+        "category": "carrier",
+        "gene": "SMN1",
+        "variants": [{"chrom": "chr5", "pos": 70951940, "end": 70952100, "ref": "N", "alt": "<DEL>",
+                      "sv_type": "DEL", "copy_number": 1, "vrs_id": cn,
+                      "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+        "condition": {"name": "Spinal muscular atrophy", "inheritance": "AR"},
+        "summary": "One copy of SMN1 exon 7 (synthetic).",
+        "evidence": {"level": "E1", "native": "copy-number call (synthetic)"},
+        "confidence": {"level": "high", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    })
+}
+
+#[test]
+fn a_structural_variant_has_its_whole_shape() {
+    let mut doc = synthetic::alex_facts();
+    doc["structural_facts"] = json!([sv_carrier()]);
+    assert_eq!(errors(&doc), Vec::<String>::new());
+    let broken = |field: &str, value: Value| {
+        let mut d = doc.clone();
+        let v = &mut d["structural_facts"][0]["variants"][0];
+        if value.is_null() {
+            if let Some(o) = v.as_object_mut() {
+                o.shift_remove(field);
+            }
+        } else {
+            v[field] = value;
+        }
+        errors(&d)
+    };
+    for (field, value, want) in [
+        ("end", Value::Null, "structural_facts[0].variants[0].end"),
+        ("end", json!(70951000), "variants[0].end"),
+        ("sv_type", Value::Null, "variants[0].sv_type"),
+        ("alt", json!("A"), "variants[0].alt"),
+        ("copy_number", json!(3), "variants[0].copy_number"),
+        ("copy_number", json!(3.0), "variants[0].copy_number"),
+        // The symbolic alt and the type agree.
+        ("sv_type", json!("DUP"), "variants[0].sv_type"),
+        ("alt", json!("<INV>"), "variants[0].sv_type"),
+        // <CN1> is one copy: a loss, so DEL or CNV, and copy_number 1 when given.
+        ("alt", json!("<CN3>"), "variants[0].sv_type"),
+        // A negative count is no count.
+        ("alt", json!("<CN-1>"), "variants[0].sv_type"),
+        // Exactly one bracket pair.
+        ("alt", json!("<<DEL>>"), "variants[0].alt"),
+        ("alt", json!("<DEL>>"), "variants[0].alt"),
+    ] {
+        let e = broken(field, value.clone());
+        assert!(any(&e, |x| x.contains(want)), "{field}={value}: {e:?}");
+    }
+    for (alt, sv_type, copies) in [
+        ("<CN1>", "DEL", json!(1)),
+        ("<CN1>", "CNV", json!(1)),
+        ("<CN0>", "DEL", json!(0)),
+        ("<DEL:ME:ALU>", "DEL", Value::Null),
+    ] {
+        let mut d = doc.clone();
+        let v = &mut d["structural_facts"][0]["variants"][0];
+        v["alt"] = json!(alt);
+        v["sv_type"] = json!(sv_type);
+        if copies.is_null() {
+            if let Some(o) = v.as_object_mut() {
+                o.shift_remove("copy_number");
+            }
+        } else {
+            v["copy_number"] = copies;
+        }
+        assert_eq!(errors(&d), Vec::<String>::new(), "{alt} {sv_type}");
+    }
+    let mut d = doc.clone();
+    d["structural_facts"][0]["variants"][0]["alt"] = json!("<CN1>");
+    d["structural_facts"][0]["variants"][0]["copy_number"] = json!(0);
+    assert!(any(&errors(&d), |x| x.contains("variants[0].copy_number")));
+    // A VA id on a symbolic alt is refused; a CN id on a sequence change too.
+    let e = broken("vrs_id", json!("ga4gh:VA.abc"));
+    assert!(any(&e, |x| x.contains("ga4gh:CN.")), "{e:?}");
+    // An SV that starts before the padded SMN1 span (chr5:70925030) but reaches into it is inside; one
+    // that ends before it is outside.
+    let span_start = 70_925_030 - ownhealth_genome::sensitive::SPAN_PAD_BP;
+    let mut d = doc.clone();
+    d["structural_facts"][0]["variants"][0]["pos"] = json!(span_start - 3_000);
+    d["structural_facts"][0]["variants"][0]["end"] = json!(span_start + 1_000);
+    assert_eq!(errors(&d), Vec::<String>::new());
+    d["structural_facts"][0]["variants"][0]["end"] = json!(span_start - 1);
+    assert!(any(&errors(&d), |x| x.contains("carrier-panel gene spans")));
+}
+
+/// A chip never reports a structural variant or a copy number (genomics.md section 4), so a chip file
+/// that carries one is refused.
+#[test]
+fn a_chip_file_carries_no_structural_variant() {
+    for assay in ["chip", "chip_imputed"] {
+        let mut doc = synthetic::alex_facts();
+        doc["assay"]["type"] = json!(assay);
+        // only the structural fact: the whole-genome facts would fill the capped error list from a chip
+        doc["facts"] = json!([]);
+        doc["structural_facts"] = json!([sv_carrier()]);
+        let e = errors(&doc);
+        assert!(
+            any(&e, |x| x.contains("structural_facts[0]")
+                && x.contains("a chip does not call")),
+            "{assay}: {e:?}"
+        );
+    }
+}
+
+/// A structural variant lives in `structural_facts`, which a v1 reader that predates it skips; in `facts`
+/// it would make such a reader reject the whole file. A sequence change does not go there.
+#[test]
+fn structural_facts_hold_structural_variants_only() {
+    let mut doc = synthetic::alex_facts();
+    if let Some(f) = doc["facts"].as_array_mut() {
+        f.push(sv_carrier());
+    }
+    let e = errors(&doc);
+    assert!(
+        any(&e, |x| x.starts_with("$.facts[") && x.contains("structural_facts")),
+        "{e:?}"
+    );
+
+    let mut doc = synthetic::alex_facts();
+    let plain = doc["facts"][0].clone();
+    doc["structural_facts"] = json!([plain]);
+    let e = errors(&doc);
+    assert!(any(&e, |x| x.contains("$.structural_facts[0]")), "{e:?}");
+    // One id per fact across both arrays.
+    assert!(any(&e, |x| x.contains("duplicate fact id")), "{e:?}");
+}

@@ -57,6 +57,9 @@ pub struct ManualBuildIn<'a> {
     /// them, a recorded pregnancy included; one who may not read them gets back the warnings of a
     /// judgement without a recorded pregnancy, so none tells a date a pregnancy covers (issue 432).
     pub reproductive_facts: bool,
+    /// A correction that says the value has no reference range: the previous range, its bounds and
+    /// the flag they gave are not carried over.
+    pub clear_range: bool,
 }
 
 /// What kind of value a person typed by hand.
@@ -346,6 +349,8 @@ async fn prepare_judged(
     let resolved_unit = unit_input.and_then(normalize::UnitInput::resolve);
     let keep_prev_identity = prev_with_basis.as_ref().is_some_and(|(_, b)| b.keep_identity) && !identity_changed;
     let prev_reexpressed = prev_with_basis.as_ref().is_some_and(|(_, b)| b.reexpressed);
+    // where the method came from belongs to the row, not to its range: a new or a cleared range keeps it
+    let prev_method_derived = prev_with_basis.as_ref().is_some_and(|(_, b)| b.method_derived);
 
     // A typed range (text or bounds) is read now on a typed basis using the same typed-range
     // reader as the review path; a correction without one keeps the previous range on the basis it
@@ -381,10 +386,11 @@ async fn prepare_judged(
         }
         basis.carried_ucum = carried_ucum;
         basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
+        basis.method_derived = prev_method_derived;
         let typed = normalize::RangeInput::fresh(Some(&text), value_num, source_ucum.as_deref(), unit, &basis);
         let resolved = normalize::resolve_stored_range(&typed, &ctx)?;
         (basis, Some(resolved), Some(text))
-    } else if let Some((prev, mut basis)) = prev_with_basis {
+    } else if let Some((prev, mut basis)) = prev_with_basis.filter(|_| !input.clear_range) {
         if identity_changed {
             basis.keep_identity = false;
         }
@@ -395,11 +401,15 @@ async fn prepare_judged(
         let resolved = normalize::resolve_stored_range(&stored, &ctx)?;
         (basis, Some(resolved), prev.printed_ref_range.clone())
     } else {
-        (
-            normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang),
-            None,
-            None,
-        )
+        // no range, or a cleared one: the row still keeps what its unit and identity carried, as above
+        let mut basis = normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang);
+        if keep_prev_identity {
+            basis.keep_identity = true;
+        }
+        basis.carried_ucum = carried_ucum;
+        basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
+        basis.method_derived = prev_method_derived;
+        (basis, None, None)
     };
     let effective_range = resolved.as_ref().and_then(|r| r.range().cloned());
     let mut warnings = resolved.as_ref().map(|r| r.warnings()).unwrap_or_default();
@@ -491,6 +501,21 @@ async fn prepare_judged(
         fhir: None,
     };
     normalize::apply_derived_identity(&mut obs, &derived_identity, input.loinc, is_text_result, input.previous);
+    // A code the person typed, or one the source sent that this correction keeps, is the row's own.
+    // A later correction cannot tell it from one an alias or a unit note gave, so it is pinned: the
+    // row keeps it and the method it names (issue 397). The form sends the row's code back with every
+    // correction: that echo is typed only when it changes the code, and keeps a pin the row had.
+    let typed_code = input
+        .loinc
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .is_some_and(|l| input.previous.is_none_or(|p| p.loinc.as_deref() != Some(l)));
+    if obs.loinc.is_some()
+        && (typed_code || keep_prev_identity || (received && !identity_changed))
+        && let Some(b) = obs.ref_basis.as_mut()
+    {
+        b.keep_identity = true;
+    }
     if keep_prev_identity && let Some(prev) = input.previous {
         obs.loinc.clone_from(&prev.loinc);
         obs.alias_group.clone_from(&prev.alias_group);
@@ -564,6 +589,7 @@ pub async fn add_manual_observation_with_warnings(
             previous: previous.as_ref(),
             // the person writes on their own behalf here, with every fact of the profile
             reproductive_facts: true,
+            clear_range: false,
         },
     )
     .await?;

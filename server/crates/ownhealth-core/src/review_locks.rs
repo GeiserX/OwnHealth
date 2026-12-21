@@ -1067,6 +1067,8 @@ struct BulkCandidates<'k> {
     document: Uuid,
     profile: Uuid,
     min_row_conf: f64,
+    /// A date the person picked for the document (#453): a row held only for its dates is eligible too.
+    dated: bool,
     keep: &'k (dyn Fn(&ReviewItem) -> bool + Sync),
 }
 
@@ -1077,11 +1079,13 @@ impl LockPlan for BulkCandidates<'_> {
         Box::pin(async move {
             let items: Vec<ReviewItem> = sqlx::query_as(
                 "select * from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open'
-                 and reasons = '{}' and coalesce(row_conf, 0) >= $2 and profile_id = $3 order by created_at, id",
+                 and (reasons = '{}' or ($4 and reasons <@ array['date_invalid']::text[]))
+                 and coalesce(row_conf, 0) >= $2 and profile_id = $3 order by created_at, id",
             )
             .bind(self.document)
             .bind(self.min_row_conf)
             .bind(self.profile)
+            .bind(self.dated)
             .fetch_all(&mut *conn)
             .await?;
             let owner = document_owner(&mut *conn, self.document).await?;
@@ -1115,12 +1119,14 @@ pub async fn lock_bulk_candidates(
     document: Uuid,
     profile: Uuid,
     min_row_conf: f64,
+    dated: bool,
     keep: &(dyn Fn(&ReviewItem) -> bool + Sync),
 ) -> Result<Vec<ReviewItem>> {
     let mut plan = BulkCandidates {
         document,
         profile,
         min_row_conf,
+        dated,
         keep,
     };
     Ok(lock_planned(conn, &mut plan)

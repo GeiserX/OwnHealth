@@ -150,7 +150,8 @@ function parseRows(list: unknown[], names: string[], seenNames: Set<string>): { 
 /**
  * Parse a `rederive_diff` review item's payload into rows and per-document groups: the rows the
  * update rewrote (`rows`), and apart from them the rows it kept because the value it proposed
- * looked implausible (`held`), each with the stored value first and the refused one second.
+ * looked implausible (`held`), each with the value it keeps (read when the item opens; the refused
+ * value is never saved, so its `after` is null).
  * Returns null for any other kind or when the payload has neither.
  */
 export function rederiveDiff(item: { kind: string; payload: unknown }): RederiveDiff | null {
