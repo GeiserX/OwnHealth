@@ -2580,7 +2580,7 @@ export const de: Table = {
 	gap_no_letter: "Keine Briefvorlage für dieses Profil (sein Land hat keine, oder es ist die Akte einer verstorbenen Person)",
 	gap_none: "Keine Lücken gefunden: Zu jedem Besuch liegt ein Bericht vor, und kein Jahr vergeht ohne Einträge.",
 	gap_withheld: "{n} weitere brauchen {scopes}, das dieser Zugriff nicht hat.",
-	gap_withheld_one: "Noch {n} braucht {scopes}, das dieser Zugriff nicht hat.",
+	gap_withheld_one: "{n} weiterer Eintrag braucht {scopes}, das dieser Zugriff nicht hat.",
 	gap_due_link: "Diese Lücken stehen auch unter Fällig, wo jede zurückgestellt oder als erledigt markiert werden kann.",
 	gap_cite_t: "Das Gesetz hinter dem Recht auf eine Kopie",
 	gap_tl_link: "In der Zeitleiste",

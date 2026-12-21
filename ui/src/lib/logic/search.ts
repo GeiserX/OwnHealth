@@ -1,3 +1,16 @@
+// Documents and Genome take the top-bar term in page state, never in the address (#490): a document
+// term, a gene or an rsID then reaches no link, bookmark or browser history, and a reload drops it.
+const TERM_IN_STATE = new Set(['/documents', '/genome']);
+
+/** How the top bar opens a target: for Documents and Genome the term moves from ?q= into page state. */
+export function searchNav(href: string): { url: string; state: { q?: string } } {
+	const u = new URL(href, 'http://h');
+	const q = u.searchParams.get('q');
+	if (!TERM_IN_STATE.has(u.pathname) || q === null) return { url: href, state: {} };
+	u.searchParams.delete('q');
+	return { url: u.pathname + u.search + u.hash, state: { q } };
+}
+
 // Where the top-bar search sends a typed term. The term always travels on, so no page opens unfiltered.
 export function searchTarget(term: string): string | null {
 	const v = term.trim();
