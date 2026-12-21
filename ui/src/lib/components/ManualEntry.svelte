@@ -274,7 +274,8 @@
 					ref_high: obsRange?.ref_high ?? null,
 					ref_text: obsRange?.ref_text ?? null,
 					effective_at: observationTime ?? submittedDate,
-					note: val('note')
+					note: val('note'),
+					lab: val('lab')
 				})).id;
 			} else {
 				id = (await createRecord(profile, kind, body())).id;
