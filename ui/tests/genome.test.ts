@@ -218,3 +218,36 @@ test('raw genome files are named before upload; an OwnGenome result travels', ()
 		assert.ok(text.includes('{name}') && text.includes('OwnGenome') && text.includes('genome-facts.json'), text);
 	}
 });
+
+test('an HLA row keeps confirmation warnings, all evidence levels, and every drug label across grouped findings', () => {
+	const first = {
+		id: 'f_e1',
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'high',
+		call_state: 'ref',
+		confirm_clinically: false,
+		evidence: 'E1',
+		drugs: ['allopurinol'],
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker: 'HLA-B*58:01', present: false }
+	};
+	const second = {
+		id: 'f_e2',
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'medium',
+		call_state: 'alt',
+		confirm_clinically: true,
+		evidence: 'E2',
+		drugs: ['abacavir', 'allopurinol'],
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker: 'HLA-B*57:01', present: true }
+	};
+	const rows = groupHla([first, second]);
+	assert.equal(rows.length, 1);
+	const row = rows[0];
+	assert.equal(row.confirm_clinically, true, 'confirmation warning from later finding must not be dropped');
+	assert.deepEqual(row.hla_evidences, ['E1', 'E2'], 'every distinct evidence level must be kept');
+	assert.deepEqual(row.drugs, ['allopurinol', 'abacavir'], 'drug labels from all grouped findings must be unioned');
+	assert.equal(first.confirm_clinically, false, 'the first finding itself is not mutated');
+	assert.deepEqual(first.drugs, ['allopurinol'], 'the first finding drug list is not mutated');
+});

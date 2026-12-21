@@ -46,6 +46,15 @@
       "it": "Entrambi i partner portano una variante in {gene}, un gene recessivo, ma almeno un risultato non è una singola variante eterozigote. La cifra di 1 su 4 presuppone una copia alterata in ciascun partner, quindi qui non viene data alcuna cifra.",
       "pt": "Os dois membros do casal são portadores de uma variante em {gene}, um gene recessivo, mas pelo menos um resultado não é uma única variante heterozigótica. O valor de 1 em 4 pressupõe uma cópia alterada em cada membro, por isso aqui não é dado nenhum valor."
     },
+    "row.ar_both_uncertain": {
+      "en": "Both partners carry a variant in {gene}, a recessive gene, but a single altered copy in each partner cannot be established from the readable files. The 1 in 4 figure assumes one altered copy in each partner, so no figure is given here.",
+      "es": "Los dos miembros de la pareja portan una variante en {gene}, un gen recesivo, pero no puede establecerse una sola copia alterada en cada miembro a partir de los archivos legibles. La cifra de 1 entre 4 supone una copia alterada en cada miembro, así que aquí no se da ninguna cifra.",
+      "de": "Beide Partner tragen eine Variante in {gene}, einem rezessiven Gen, aber eine einzelne veränderte Kopie bei jedem Partner lässt sich aus den lesbaren Dateien nicht feststellen. Die Zahl 1 zu 4 setzt eine veränderte Kopie bei jedem Partner voraus, daher steht hier keine Zahl.",
+      "fr": "Les deux partenaires portent un variant dans {gene}, un gène récessif, mais une seule copie altérée chez chaque partenaire ne peut pas être établie à partir des fichiers lisibles. Le chiffre de 1 sur 4 suppose une copie altérée chez chaque partenaire, aucun chiffre n'est donc donné ici.",
+      "ca": "Els dos membres de la parella porten una variant a {gene}, un gen recessiu, però no es pot establir una sola còpia alterada en cada membre a partir dels fitxers llegibles. La xifra d'1 entre 4 suposa una còpia alterada en cada membre, així que aquí no es dona cap xifra.",
+      "it": "Entrambi i partner portano una variante in {gene}, un gene recessivo, ma una singola copia alterata in ciascun partner non può essere stabilita dai file leggibili. La cifra di 1 su 4 presuppone una copia alterata in ciascun partner, quindi qui non viene data alcuna cifra.",
+      "pt": "Os dois membros do casal são portadores de uma variante em {gene}, um gene recessivo, mas não é possível estabelecer uma única cópia alterada em cada membro a partir dos ficheiros legíveis. O valor de 1 em 4 pressupõe uma cópia alterada em cada membro, por isso aqui não é dado nenhum valor."
+    },
     "row.ar_one_not_detected": {
       "en": "{carrier} carries a variant in {gene}, a recessive gene. It was not detected in {other}, but sequencing does not find every variant: not detected is not the same as not a carrier.",
       "es": "{carrier} porta una variante en {gene}, un gen recesivo. No se detectó en {other}, pero la secuenciación no encuentra todas las variantes: no detectada no es lo mismo que no portador.",

@@ -23,7 +23,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::blocking;
-pub use crate::extents::{Backfill, backfill_record_extents};
+pub use crate::extents::{Backfill, backfill_record_extents, backfill_record_extents_until};
 use crate::schema::{ChipSites, all_facts, chip_site_errors, validate_facts};
 use crate::sensitive::is_sensitive_gene;
 use crate::vcf::VcfFile;
@@ -177,6 +177,49 @@ pub fn file_locations(doc: &Value) -> (Vec<Value>, Vec<Value>) {
         .iter()
         .filter_map(|i| Some(json!({"kind": s(i, "kind"), "path": path(i, "path")?, "bytes": bytes(i)})))
         .collect();
+    (files, inputs)
+}
+
+/// Like [`file_locations`], but for legacy duplicate-role facts files backfilled on re-import:
+/// when a raw role appears more than once, mark each entry's `attached` from the dataset's exact
+/// stored blob sha256 so a missing duplicate entry is not shown as held.
+fn file_locations_for_existing(
+    doc: &Value,
+    vcf: Option<&str>,
+    gvcf: Option<&str>,
+    sites: Option<&str>,
+) -> (Vec<Value>, Vec<Value>) {
+    let (mut files, inputs) = file_locations(doc);
+    let mut role_counts: HashMap<&str, usize> = HashMap::new();
+    let kept: Vec<&Value> = arr(doc, "files")
+        .iter()
+        .filter(|f| s(f, "path").map(str::trim).is_some_and(|p| !p.is_empty()))
+        .collect();
+    for f in &kept {
+        if let Some(role) = s(f, "role")
+            && RAW_ROLES.iter().any(|(r, _, _)| *r == role)
+        {
+            *role_counts.entry(role).or_insert(0) += 1;
+        }
+    }
+    if role_counts.values().any(|&n| n > 1) {
+        for (raw, out) in kept.iter().zip(files.iter_mut()) {
+            let role = s(raw, "role").unwrap_or_default();
+            if role_counts.get(role).copied().unwrap_or(0) <= 1 {
+                continue;
+            }
+            let stored = match role {
+                "calls_vcf" => vcf,
+                "gvcf" => gvcf,
+                "chip_sites" => sites,
+                _ => None,
+            };
+            let attached = stored.is_some() && s(raw, "sha256") == stored;
+            if let Some(o) = out.as_object_mut() {
+                o.insert("attached".into(), Value::Bool(attached));
+            }
+        }
+    }
     (files, inputs)
 }
 
@@ -376,12 +419,23 @@ pub async fn import(
     let facts: Vec<&Value> = all_facts(&doc).map(|(_, fact, _)| fact).collect();
     let mut summary = ImportSummary::new(document_id.to_string());
     let sha_bytes = sha256_hex_to_bytes(&sha)?;
-    let same: Option<(Uuid, Uuid, String, Option<Uuid>)> =
-        sqlx::query_as("select profile_id, id, status, document_id from genome_dataset where facts_sha256 = $1")
-            .bind(&sha_bytes)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if let Some((owner, dataset_id, status, first_document)) = same {
+    type SameDataset = (
+        Uuid,
+        Uuid,
+        String,
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let same: Option<SameDataset> = sqlx::query_as(
+        "select profile_id, id, status, document_id, encode(vcf_blob, 'hex'), \
+         encode(gvcf_blob, 'hex'), encode(sites_blob, 'hex') from genome_dataset where facts_sha256 = $1",
+    )
+    .bind(&sha_bytes)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((owner, dataset_id, status, first_document, vcf_hex, gvcf_hex, sites_hex)) = same {
         if owner != profile_id {
             return Err(import_error(format!(
                 "{filename}: this exact file is already imported for another profile"
@@ -389,7 +443,8 @@ pub async fn import(
         }
         // A dataset imported before its file list was kept (migration 0303) gets it now, whether or not
         // anything else of the file is still unread.
-        let (files, inputs) = file_locations(&doc);
+        let (files, inputs) =
+            file_locations_for_existing(&doc, vcf_hex.as_deref(), gvcf_hex.as_deref(), sites_hex.as_deref());
         sqlx::query(
             "update genome_dataset set files = $2, inputs = $3 where id = $1 \
              and (files, inputs) is distinct from ($2, $3)",
@@ -854,5 +909,25 @@ mod tests {
             Some(PATH_MAX)
         );
         assert_eq!(file_locations(&json!({})), (vec![], vec![]));
+    }
+
+    #[test]
+    fn duplicate_legacy_role_marks_only_the_stored_file_attached() {
+        let missing_sha = "a".repeat(64);
+        let held_sha = "b".repeat(64);
+        let doc = json!({
+            "files": [
+                {"role": "calls_vcf", "path": "vcf/missing.vcf.gz", "sha256": missing_sha},
+                {"role": "calls_vcf", "path": "vcf/held.vcf.gz", "sha256": held_sha}
+            ]
+        });
+        let (files, _) = file_locations_for_existing(&doc, Some(&held_sha), None, None);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "vcf/missing.vcf.gz");
+        assert_eq!(files[0]["attached"], false);
+        assert_eq!(files[1]["path"], "vcf/held.vcf.gz");
+        assert_eq!(files[1]["attached"], true);
+        assert!(files[0].get("sha256").is_none());
+        assert!(files[1].get("sha256").is_none());
     }
 }

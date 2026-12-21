@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-use crate::findings::{FindingRow, finding_out, rows_withdrawn, visible_rows};
+use crate::findings::{FindingRow, dedupe, finding_out, rows_withdrawn, visible_rows};
 
 /// The longest reason kept, in characters (the cap of every free-text field of the facts file).
 pub const REASON_MAX: usize = 2000;
@@ -83,8 +83,12 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
     let cites = |f: &str| {
         format!(
             "exists (select 1 from jsonb_array_elements(case when jsonb_typeof({f}.fact -> 'variants') = 'array' \
-             then {f}.fact -> 'variants' else '[]'::jsonb end) v where v ->> 'clinvar_variation_id' = \
-             {event}.variation_id::text)"
+             then {f}.fact -> 'variants' else '[]'::jsonb end) v where \
+             v ->> 'clinvar_variation_id' = {event}.variation_id::text \
+             or (v ->> 'clinvar_variation_id' is null \
+             and coalesce(v -> 'genotype' ->> 'call_state', '') = 'alt' \
+             and {event}.gene is not null \
+             and upper(coalesce({f}.gene, '')) = upper({event}.gene)))"
         )
     };
     format!(
@@ -291,16 +295,12 @@ pub async fn list_withdrawn(
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
-    let rows = rows_withdrawn(&mut *conn, profile_id).await?;
+    let rows = dedupe(rows_withdrawn(&mut *conn, profile_id).await?);
     let mut out = Vec::new();
     let mut hidden = 0;
     for (id, fact_id, reason, at) in &reasons {
-        // The newest source of the finding speaks for it, as on the page.
-        let Some(row) = rows
-            .iter()
-            .filter(|r| &r.fact_id == fact_id)
-            .max_by_key(|r| r.imported_at)
-        else {
+        // The effective source of the finding speaks for it, as on the page.
+        let Some(row) = rows.iter().find(|r| &r.fact_id == fact_id) else {
             continue;
         };
         if withheld(row) {
