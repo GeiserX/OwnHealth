@@ -27,7 +27,7 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use crate::blobs::sha256_hex_to_bytes;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::observations::ObservationIn;
 use crate::review::{ReviewItemIn, create_item};
 
@@ -613,19 +613,56 @@ pub async fn match_observation(
     Ok(titre_review.unwrap_or(ObservationMatch::New))
 }
 
-/// Add one more provenance link to an observation (level 3 "same"). Idempotent.
+/// Whether an observation is still live (current or provisional), holding a share lock on it for the
+/// rest of the transaction when it is. This is the rule for where a cited source lands: a link written
+/// under this lock is on a live row, and a supersession of that row (which locks it for update first)
+/// waits for this transaction, then carries the link to its successor ([`carry_observation_links`]).
+/// A row superseded before the lock reads as not live, so the caller looks again instead of citing it.
+pub async fn lock_live_observation(conn: &mut PgConnection, observation_id: Uuid) -> Result<bool> {
+    let live: Option<i32> = sqlx::query_scalar(
+        "select 1 from observation where id = $1 and status in ('current', 'provisional') for share",
+    )
+    .bind(observation_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(live.is_some())
+}
+
+/// Add one more provenance link to an observation (level 3 "same"). Idempotent. The observation must
+/// still be live ([`lock_live_observation`]): a link on a superseded row would never reach its successor.
 pub async fn link_observation(
     conn: &mut PgConnection,
     observation_id: Uuid,
     src_id: &str,
     document_id: Option<Uuid>,
 ) -> Result<()> {
+    if !lock_live_observation(&mut *conn, observation_id).await? {
+        return Err(Error::Lifecycle(format!(
+            "observation {observation_id} is no longer current; cite its current version instead"
+        )));
+    }
     sqlx::query(
         "insert into observation_link (observation_id, src_id, document_id) values ($1, $2, $3) on conflict do nothing",
     )
     .bind(observation_id)
     .bind(src_id)
     .bind(document_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Give a successor every source linked to the version it replaces, with the time each was linked.
+/// Every path that supersedes an observation (a correction, an amended report, re-derivation) calls
+/// it through `supersede_observation_with_options`, in the same transaction.
+pub async fn carry_observation_links(conn: &mut PgConnection, old_id: Uuid, new_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "insert into observation_link (observation_id, src_id, document_id, linked_at) \
+         select $2, src_id, document_id, linked_at from observation_link where observation_id = $1 \
+         on conflict do nothing",
+    )
+    .bind(old_id)
+    .bind(new_id)
     .execute(conn)
     .await?;
     Ok(())

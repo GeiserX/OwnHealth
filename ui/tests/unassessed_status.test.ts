@@ -35,7 +35,7 @@ test('StatusChip, overview, biomarkers, and DrugCheckCard route marker status th
 	// The latest result with no card marker, no status and no flag reads Unassessed, numeric or not:
 	// the rules engine counts every stored result as data (`Marker::has_data`), and /trend sends a
 	// text result (`1/160`, `Negative`) as `value: null` with its `printed` text.
-	assert.match(bio, /\{:else if last\.flag\}<span class="flag"[^\n]*?<\/span>\{:else\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/);
+	assert.match(bio, /\{:else if last\.flag\}<LabFlagChip code=\{last\.flag\} \/>\{:else\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/);
 	assert.doesNotMatch(bio, /\{:else if last\.value != null\}<StatusChip status="nodata"/);
 	// The list follows the same rule: a row whose marker is not among the capped dashboard rows reads
 	// its flag, else Unassessed, never a dash, so the list and the detail page agree.
@@ -43,7 +43,7 @@ test('StatusChip, overview, biomarkers, and DrugCheckCard route marker status th
 	// the row shows no status word and the list offers the retry.
 	assert.match(
 		bio,
-		/\{:else if g\.latest\.interpretation\}<span class="flag"[^\n]*?<\/span>\s*\{:else if !dash\.data && dash\.loading\}[^\n]*\{t\('loading'\)\}[^\n]*\s*\{:else if !dash\.data && dash\.error\}[^\n]*\s*\{:else\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/
+		/\{:else if g\.latest\.interpretation\}<LabFlagChip code=\{g\.latest\.interpretation\} \/>\s*\{:else if !dash\.data && dash\.loading\}[^\n]*\{t\('loading'\)\}[^\n]*\s*\{:else if !dash\.data && dash\.error\}[^\n]*\s*\{:else\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/
 	);
 	assert.match(bio, /\{#if !dash\.data && dash\.error\}\s*<!--[^>]*-->\s*<NotReady error=\{dash\.error\} onretry=\{loadDashboard\} \/>/);
 	assert.doesNotMatch(bio, /<span class="dim">—<\/span>\{\/if\}\s*<\/td>\s*<td class="mono muted ph-hide">/);

@@ -3249,7 +3249,7 @@
                     "pattern": "\\S",
                     "minLength": 1,
                     "maxLength": 10,
-                    "description": "The lab's printed flag beside the value (e.g. 'H', 'L', '*'). Left out: the stored flag stays. null: the flag is cleared."
+                    "description": "The lab's printed flag beside the value (e.g. 'H', 'L', '*'). Left out: the stored flag stays, unless the value or the unit changes, which clears it (it was printed beside the old value). null: the flag is cleared."
                   },
                   "note": {
                     "type": [
@@ -3578,6 +3578,30 @@
                     "format": "date-time"
                   },
                   "reason_text": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "prep": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "visit_status": {
+                    "enum": [
+                      "planned",
+                      "completed",
+                      "cancelled",
+                      null
+                    ]
+                  },
+                  "outcome": {
                     "type": [
                       "string",
                       "null"

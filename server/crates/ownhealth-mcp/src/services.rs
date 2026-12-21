@@ -62,6 +62,9 @@ pub struct ProposedRow {
     pub printed_flag: Option<String>,
     pub effective_at: DateTime<FixedOffset>,
     pub lang: String,
+    /// The lab of the report the row is grounded in: an unmapped name resolves with it, as the PDF
+    /// import, corrections and rederive resolve it (issue 313).
+    pub provider: Option<String>,
 }
 
 pub trait Services: Send + Sync {
@@ -287,7 +290,7 @@ impl Services for Lanes {
                 ),
                 lang: &row.lang,
                 specimen: None,
-                provider: None,
+                provider: row.provider.as_deref(),
                 loinc: None,
                 method: None,
                 document_id: None,

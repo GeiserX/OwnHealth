@@ -516,7 +516,7 @@ fn test_every_language_has_aliases_for_the_core_panel() {
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();
     assert!(
-        v.starts_with("norm-0.1.6+t") && v.split("+t").nth(1).map(str::len) == Some(8),
+        v.starts_with("norm-0.1.7+t") && v.split("+t").nth(1).map(str::len) == Some(8),
         "{v}"
     );
     // a table edit changes the version, so rederive runs
@@ -1560,5 +1560,217 @@ fn test_a_note_after_a_creatinine_suffix_reads_the_unit() {
     for printed in ["mg/g creat (calc)", "mg/g creat(calc)", "mg/g de creatinina (calc)"] {
         assert_eq!(n::units::to_ucum(Some(printed)).as_deref(), Some("mg/g"), "{printed}");
         assert!(!units::is_unread(printed), "{printed}");
+    }
+}
+
+/// Only a creatinine spelling is a per-creatinine suffix, and a bare `creat` or `crea` needs
+/// whitespace before it: a garbled cell (`mg/dLdecreat`) or another word (`mg/dL creative`) stays
+/// unread, so a test whose unit is `mg/dL` waits in review instead of reading it as `mg/dL`.
+#[test]
+fn test_the_creatinine_suffix_strips_only_creatinine() {
+    for printed in [
+        "mg/g creat",
+        "mg/g de creat",
+        "mg/g crea",
+        "mg/g creatinina",
+        "mg/g decreatinina",
+        "mg/g de creatinina (calc)",
+        "mg/g Creat.",
+    ] {
+        assert_eq!(n::units::to_ucum(Some(printed)).as_deref(), Some("mg/g"), "{printed}");
+        assert!(!units::is_unread(printed), "{printed}");
+    }
+    for printed in ["mg/dL creative", "mg/dLdecreat", "mg/dL creatures"] {
+        assert_eq!(n::units::to_ucum(Some(printed)), None, "{printed}");
+        assert!(units::is_unread(printed), "{printed}");
+    }
+    // the note after the suffix still names the method
+    assert_eq!(units::method_note("mg/g creat (calc)"), Some("calculated"));
+}
+
+/// An absolute differential count of `value` in `unit` -> the reasons its derivation fails.
+async fn count_reasons(name: &str, value: &str, unit: &str) -> Vec<String> {
+    let x = n::DeriveIn {
+        printed_name: name,
+        printed_unit: Some(unit),
+        unit_ucum: None,
+        value: Some(d(value)),
+        comparator: None,
+        text_code: None,
+        printed_value: Some(value),
+        range: None,
+        printed_flag: None,
+        lang: "en",
+        specimen: None,
+        method: None,
+        provider: None,
+        loinc: None,
+        household_id: None,
+        profile_id: None,
+    };
+    let (_, _, checks) = n::derive(None, &x).await.unwrap_or_else(|e| panic!("{e}"));
+    checks
+        .iter()
+        .filter(|c| !c.ok)
+        .filter_map(|c| c.reason.clone())
+        .collect()
+}
+
+/// Issue 379: an absolute differential count is reported to 0.01 x10^3/uL, so `4.2 Cells/mcL` read as
+/// 0.0042 x10^3/uL is a scale error and waits in review, while `4200 Cells/mcL` and an exact 0 (no
+/// basophils at all) are counts.
+#[tokio::test]
+async fn test_an_absolute_count_below_its_resolution_is_implausible() {
+    for name in [
+        "Absolute neutrophils",
+        "Absolute lymphocytes",
+        "Absolute monocytes",
+        "Absolute eosinophils",
+        "Absolute basophils",
+    ] {
+        let low = count_reasons(name, "4.2", "Cells/mcL").await;
+        assert!(low.iter().any(|r| r == "implausible"), "{name}: {low:?}");
+        assert!(low.iter().any(|r| r == "suspect_separator"), "{name}: {low:?}");
+        assert_eq!(
+            count_reasons(name, "4200", "Cells/mcL").await,
+            Vec::<String>::new(),
+            "{name}"
+        );
+        assert_eq!(
+            count_reasons(name, "0", "10*3/uL").await,
+            Vec::<String>::new(),
+            "{name}"
+        );
+        assert_eq!(
+            count_reasons(name, "0.01", "10*3/uL").await,
+            Vec::<String>::new(),
+            "{name}"
+        );
+    }
+}
+
+/// Issue 404: one analyte printed under another lab's name joins its series. A systematic (NPU)
+/// name reads as its analyte, with its specimen prefix as the specimen, and a total 25-OH vitamin D
+/// printed as `(D3+D2)` is the same vitamin D. A `B-` that is not an NPU prefix is not blood.
+#[tokio::test]
+async fn test_another_labs_name_for_an_analyte_joins_its_series() {
+    for (name, unit, group, loinc) in [
+        ("Srm-Ferritina; c.masa", "ng/mL", "ferritin", "2276-4"),
+        ("Srm—Ferritina; c.masa", "µg/L", "ferritin", "2276-4"),
+        ("U-Creatinina; c.sust.", "mg/dL", "urine_creatinine", "2161-8"),
+        ("25-hidroxi vitamina D (D3+D2)", "µg/L", "vitamin_d_25oh", ""),
+        ("25-OH Vitamina D", "ng/mL", "vitamin_d_25oh", ""),
+    ] {
+        let r = res(name, "es", Some(unit), None).await;
+        assert_eq!(r.alias_group, group, "{name}: {r:?}");
+        assert!(r.reasons.is_empty(), "{name}: {r:?}");
+        if !loinc.is_empty() {
+            assert_eq!(r.loinc.as_deref(), Some(loinc), "{name}: {r:?}");
+        }
+    }
+    let d2d3 = res("25-hidroxi vitamina D (D3+D2)", "es", Some("µg/L"), None).await;
+    let plain = res("25-OH Vitamina D", "es", Some("ng/mL"), None).await;
+    assert_eq!(d2d3.loinc, plain.loinc, "one code for both names");
+    assert_eq!(n::resolve::specimen_from_name("b-hcg"), None);
+    assert_eq!(
+        n::resolve::specimen_from_name("srm-ferritina; c.masa"),
+        Some("Ser/Plas")
+    );
+}
+
+/// Issue 404: analytes labs print that had no group of their own now join one, with the LOINC code
+/// the shipped subset has for them, and DHEA is not DHEA-S.
+#[tokio::test]
+async fn test_analytes_without_a_group_now_have_one() {
+    for (name, lang, unit, group, loinc) in [
+        ("Haptoglobina", "es", Some("mg/dL"), "haptoglobin", "4542-7"),
+        ("Haptoglobin", "en", Some("g/L"), "haptoglobin", "4542-7"),
+        ("Amilasa pancreática", "es", Some("U/L"), "amylase_pancreatic", "1805-1"),
+        ("Anti-HBs", "es", Some("mUI/mL"), "anti_hbs", "16935-9"),
+        ("Ratio TTPA", "es", None, "aptt_ratio", "63561-5"),
+        ("DHEA", "en", Some("ng/mL"), "dhea", "2193-1"),
+        ("DHEA-S", "en", Some("ug/dL"), "dhea_s", "2191-5"),
+    ] {
+        let r = res(name, lang, unit, None).await;
+        assert_eq!(r.alias_group, group, "{name}: {r:?}");
+        if loinc.is_empty() {
+            assert_eq!(r.loinc, None, "{name}: {r:?}");
+        } else {
+            assert_eq!(r.loinc.as_deref(), Some(loinc), "{name}: {r:?}");
+        }
+    }
+    let core = res("Anti-HBc", "es", None, None).await;
+    assert_eq!(core.alias_group, "anti_hbc", "{core:?}");
+}
+
+/// Issue 448: a placeholder received code beside a display that carries a method note reads the
+/// note, so a calculated LDL keeps the calculated code (13457-7), not the method-agnostic 2089-1.
+/// A German `LDL` names no method on its own (2089-1 with a plain `mg/dL`), so only the note can
+/// make it the calculated code.
+#[tokio::test]
+async fn test_a_placeholder_code_does_not_hide_the_method_note_in_the_display() {
+    for ((name, lang), code) in [("LDL Cholesterol", "en"), ("LDL", "de")]
+        .into_iter()
+        .flat_map(|named| [None, Some("-"), Some("--"), Some(".")].map(|code| (named, code)))
+    {
+        let x = n::DeriveIn {
+            printed_name: name,
+            printed_unit: Some("mg/dL (calc)"),
+            unit_ucum: code,
+            value: Some(d("100")),
+            comparator: None,
+            text_code: None,
+            printed_value: Some("100"),
+            range: None,
+            printed_flag: None,
+            lang,
+            specimen: None,
+            method: None,
+            provider: None,
+            loinc: None,
+            household_id: None,
+            profile_id: None,
+        };
+        let (derived, _, checks) = n::derive(None, &x).await.unwrap_or_else(|e| panic!("{e}"));
+        let failed: Vec<String> = checks
+            .iter()
+            .filter(|c| !c.ok)
+            .filter_map(|c| c.reason.clone())
+            .collect();
+        assert_eq!(
+            (
+                derived.loinc.as_deref(),
+                derived.method.as_deref(),
+                derived.unit_ucum.as_deref(),
+                failed
+            ),
+            (Some("13457-7"), Some("calculated"), Some("mg/dL"), vec![]),
+            "{name} {code:?}"
+        );
+    }
+}
+
+/// Issue 431: a placeholder received code (`-`, `--`, `.`) is no code on import, as replay reads it,
+/// so an INR of 1.1 with display `INR` reads `{INR}` on both paths.
+#[tokio::test]
+async fn test_a_placeholder_code_is_no_code_on_import_and_on_replay() {
+    for code in ["-", "--", "."] {
+        assert_eq!(
+            inr_row(Some("INR"), Some(code)).await,
+            (Some("{INR}".to_string()), Some(d("1.1")), vec![]),
+            "{code}"
+        );
+        assert_eq!(
+            units::read_unit_cell(Some(code), Some("INR")),
+            (Some("{INR}".to_string()), false),
+            "{code}"
+        );
+        assert_eq!(
+            n::UnitInput::from_pair(Some(code), Some("INR"))
+                .and_then(n::UnitInput::as_ucum)
+                .as_deref(),
+            Some("{INR}"),
+            "{code}"
+        );
     }
 }

@@ -830,6 +830,11 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             None
         };
         let mut checks: Vec<Value> = Vec::new();
+        // the lab of the report the row is grounded in, as every other path resolves a name with it
+        let provider = match row_doc {
+            Some(d) => ownhealth_normalize::report_provider(&mut *call.conn, Some(d.id)).await?,
+            None => None,
+        };
         let input = ProposedRow {
             profile_id: pid,
             printed_name: row.name.clone(),
@@ -840,6 +845,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             effective_at: start_of_day(row.date),
             // the report's numbers are read in the report's language, never the reader's
             lang: language.locale.to_string(),
+            provider,
         };
         // a savepoint, so a row the normalizer cannot read does not abort the call's transaction
         let mut observation: Option<ObservationIn> = None;

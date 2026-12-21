@@ -12,7 +12,7 @@ use ownhealth_auth::testing::SoftKey;
 use ownhealth_core::access::{Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use serde_json::{Value, json};
-use support::Env;
+use support::{Env, LAN};
 use uuid::Uuid;
 
 type R = anyhow::Result<()>;
@@ -523,6 +523,72 @@ async fn a_relatives_profile_always_has_a_manager() -> R {
 }
 
 #[tokio::test]
+async fn a_guardian_cannot_drop_the_last_managers_grant() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex
+        .post(
+            "/api/household/profiles",
+            &json!({"display_name": "Nadie Rivera", "role": "guardian", "relationship": "child"}),
+        )
+        .await?;
+    assert_eq!(
+        (r.status, r.json["slug"].as_str()),
+        (StatusCode::CREATED, Some("nadie")),
+        "{}",
+        r.json
+    );
+    let nadie: Uuid = serde_json::from_value(r.json["id"].clone())?;
+    let own = format!("/api/grants?user_id={}&profile=nadie", env.user("alex"));
+    let r = alex.delete(&own).await?;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::CONFLICT, "last_manager"),
+        "{}",
+        r.json
+    );
+    assert_eq!(perm(&env, env.user("alex"), nadie).await?.role, "guardian");
+    for change in [
+        json!({"user_id": env.user("alex"), "profile": "nadie", "role": "viewer"}),
+        json!({"user_id": env.user("alex"), "profile": "nadie", "role": "guardian",
+               "expires_at": "2000-01-01T00:00:00Z"}),
+    ] {
+        let r = alex.put("/api/grants", &change).await?;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::CONFLICT, "last_manager"),
+            "{change}: {}",
+            r.json
+        );
+        assert_eq!(perm(&env, env.user("alex"), nadie).await?.role, "guardian", "{change}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_guardian_can_drop_their_grant_while_another_manager_remains() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex
+        .post(
+            "/api/household/profiles",
+            &json!({"display_name": "Nadie Rivera", "role": "guardian", "relationship": "child"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let nadie: Uuid = serde_json::from_value(r.json["id"].clone())?;
+    let sam = json!({"user_id": env.user("sam"), "profile": "nadie", "role": "guardian"});
+    let r = alex.put("/api/grants", &sam).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = alex
+        .delete(&format!("/api/grants?user_id={}&profile=nadie", env.user("alex")))
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(perm(&env, env.user("sam"), nadie).await?.role, "guardian");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_caregiver_cannot_take_over_a_managed_profile_with_a_claim_invite() -> R {
     let env = Env::new(true).await?;
     let mut alex = env.as_user(env.user("alex")).await?;
@@ -866,5 +932,214 @@ async fn invitee_management_preserves_guardian_auth_and_protects_grants() -> R {
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     assert_eq!(r.json["removed"], true);
 
+    Ok(())
+}
+
+/// Wait until another backend of this test's database waits for a lock.
+async fn until_a_backend_waits_on_a_lock(env: &Env) -> R {
+    for _ in 0..500 {
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and pid <> pg_backend_pid())",
+        )
+        .fetch_one(env.pool())
+        .await?;
+        if waiting {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    anyhow::bail!("no request waited for the lock")
+}
+
+async fn invite(client: &mut support::Client, name: &str) -> anyhow::Result<(Uuid, String)> {
+    let inv = client
+        .post("/api/household/invites", &json!({"display_name": name, "locale": "en"}))
+        .await?;
+    assert_eq!(inv.status, StatusCode::CREATED, "{}", inv.json);
+    let uid = Uuid::parse_str(inv.json["user_id"].as_str().unwrap_or_default())?;
+    let code = inv.json["code"].as_str().unwrap_or_default().to_string();
+    Ok((uid, code))
+}
+
+#[tokio::test]
+async fn an_invitee_cannot_be_renamed_to_a_password_login_name_where_a_password_is_the_login() -> R {
+    let env = Env::new(true).await?;
+    sqlx::query("update app_user set display_name = 'Alex', password_hash = 'synthetic-hash' where id = $1")
+        .bind(env.user("alex"))
+        .execute(env.pool())
+        .await?;
+    // On a plain LAN address no passkey can be made, so members enroll with a password and the name
+    // is the login identifier.
+    let mut lan = env.anon_at(LAN);
+    env.log_in(&mut lan, env.user("alex"), true, "passkey").await?;
+    let (uid, code) = invite(&mut lan, "New Member").await?;
+    let rename = |name: &str| json!({"display_name": name});
+    let r = lan
+        .put(&format!("/api/household/members/{uid}"), &rename("alex"))
+        .await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "name_taken"), "{}", r.json);
+    let r = lan
+        .put(&format!("/api/household/members/{uid}"), &rename("Alexandra"))
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+
+    // Where passkeys are possible, the name is no login identifier: a shared name stays allowed. The
+    // same invite redeemed on the LAN address then shows why the rename above must be refused.
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex
+        .put(&format!("/api/household/members/{uid}"), &rename("ALEX"))
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = env
+        .anon_at(LAN)
+        .post(
+            "/api/auth/enroll/password",
+            &json!({"code": code, "password": "a long synthetic pass"}),
+        )
+        .await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "name_taken"), "{}", r.json);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_invite_cannot_take_a_password_login_name_where_a_password_is_the_login() -> R {
+    let env = Env::new(true).await?;
+    sqlx::query("update app_user set display_name = 'Alex', password_hash = 'synthetic-hash' where id = $1")
+        .bind(env.user("alex"))
+        .execute(env.pool())
+        .await?;
+    let body = json!({"display_name": "ALEX", "locale": "en"});
+    let mut lan = env.anon_at(LAN);
+    env.log_in(&mut lan, env.user("alex"), true, "passkey").await?;
+    let r = lan.post("/api/household/invites", &body).await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "name_taken"), "{}", r.json);
+    // Where passkeys are possible, the name is no login identifier: a shared name stays allowed.
+    let r = env
+        .as_user(env.user("alex"))
+        .await?
+        .post("/api/household/invites", &body)
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_invitee_removal_decides_on_the_callers_authority_after_its_lock() -> R {
+    let env = Env::new(true).await?;
+    let guardian_id: Uuid = sqlx::query_scalar(
+        "insert into app_user (household_id, display_name, locale) \
+         select household_id, 'Guardian Only', 'en' from app_user where id = $1 returning id",
+    )
+    .bind(env.user("alex"))
+    .fetch_one(env.pool())
+    .await?;
+    let child_id: Uuid = sqlx::query_scalar(
+        "insert into profile (household_id, slug, display_name, relationship, birth_date) \
+         select household_id, 'child-claim-race', 'Child Claim', 'child', '2005-01-01' \
+         from app_user where id = $1 returning id",
+    )
+    .bind(env.user("alex"))
+    .fetch_one(env.pool())
+    .await?;
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories, granted_by) \
+         values ($1, $2, 'guardian', '{}', $3)",
+    )
+    .bind(child_id)
+    .bind(guardian_id)
+    .bind(env.user("alex"))
+    .execute(env.pool())
+    .await?;
+    let mut guardian = env.login(guardian_id, true, "passkey").await?;
+    let inv = guardian
+        .post(
+            "/api/household/invites",
+            &json!({"display_name": "Claim Invitee", "locale": "en", "claim_profile": "child-claim-race"}),
+        )
+        .await?;
+    assert_eq!(inv.status, StatusCode::CREATED, "{}", inv.json);
+    let uid = Uuid::parse_str(inv.json["user_id"].as_str().unwrap_or_default())?;
+
+    // The removal waits for the invitee's row; meanwhile the guardian's grant is revoked.
+    let mut blocker = env.pool().begin().await?;
+    sqlx::query("select 1 from app_user where id = $1 for update")
+        .bind(uid)
+        .execute(&mut *blocker)
+        .await?;
+    let removal = tokio::spawn(async move { guardian.delete(&format!("/api/household/members/{uid}")).await });
+    until_a_backend_waits_on_a_lock(&env).await?;
+    sqlx::query("delete from profile_grant where profile_id = $1 and user_id = $2")
+        .bind(child_id)
+        .bind(guardian_id)
+        .execute(&mut *blocker)
+        .await?;
+    blocker.commit().await?;
+    let r = removal.await??;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
+    let active: bool = sqlx::query_scalar("select disabled_at is null from app_user where id = $1")
+        .bind(uid)
+        .fetch_one(env.pool())
+        .await?;
+    assert!(active, "the removal ran on the revoked grant");
+    Ok(())
+}
+
+#[tokio::test]
+async fn enrollment_takes_the_invitees_row_before_its_invite_as_removal_does() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+
+    // Removal wins: it holds the invitee's row, so enrollment waits before it touches the invite.
+    let (uid, code) = invite(&mut alex, "Racing Invitee").await?;
+    let mut removal = env.pool().begin().await?;
+    sqlx::query("select 1 from app_user where id = $1 for update")
+        .bind(uid)
+        .execute(&mut *removal)
+        .await?;
+    let enrollment_code = code.clone();
+    let mut lan = env.anon_at(LAN);
+    let enrollment = tokio::spawn(async move {
+        lan.post(
+            "/api/auth/enroll/password",
+            &json!({"code": enrollment_code, "password": "a long synthetic pass"}),
+        )
+        .await
+    });
+    until_a_backend_waits_on_a_lock(&env).await?;
+    // The invite row is free: the removal can delete it without waiting for the enrollment.
+    let free: Option<i32> =
+        sqlx::query_scalar("select 1 from auth_challenge where user_id = $1 and purpose = 'invite' for update nowait")
+            .bind(uid)
+            .fetch_optional(&mut *removal)
+            .await?;
+    assert_eq!(free, Some(1));
+    for sql in [
+        "delete from auth_challenge where user_id = $1",
+        "update app_user set disabled_at = now(), display_name = 'Removed invitee' where id = $1",
+    ] {
+        sqlx::query(sql).bind(uid).execute(&mut *removal).await?;
+    }
+    removal.commit().await?;
+    let r = enrollment.await??;
+    assert_eq!(r.code(), "invite_invalid", "{}", r.json);
+
+    // Enrollment wins: the removal then finds an enrolled member.
+    let (uid, code) = invite(&mut alex, "Quick Invitee").await?;
+    let r = env
+        .anon_at(LAN)
+        .post(
+            "/api/auth/enroll/password",
+            &json!({"code": code, "password": "a long synthetic pass"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = alex.delete(&format!("/api/household/members/{uid}")).await?;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::CONFLICT, "member_enrolled"),
+        "{}",
+        r.json
+    );
     Ok(())
 }

@@ -275,6 +275,16 @@ Profile Alex Rivera, sample `AR-01`, 30x WGS. Every value is invented for illust
 }
 ```
 
+### 2.4 Compatibility with OwnGenome
+
+The schema is ours; OwnGenome vendors it (`assets/ownhealth/`, pinned by commit) and its `og facts` writes it. What OwnGenome writes today is narrower than the schema allows, and the importer must read that narrower shape as meant:
+
+- Most PGx calls cite no site. Their `call_state` is `value.call_state`; the diplotype guess is the last resort.
+- HLA arrives as one fact per tested allele (`value.marker`), each with the gene's typing in `value.alleles`. Only drug-related alleles are exported; HLA-C, the class II genes and the coeliac DQ result stay in OwnGenome's report until it exports them.
+- There is no `subject.fingerprint`, no `qc`, no `chip_sites` file and no structural-variant fact yet, so those checks and answers stay off.
+
+`fixtures/genome/owngenome-shape.genome-facts.json` holds that shape with made-up values, mirrored from a named OwnGenome commit, and `tests/owngenome_shape.rs` imports it end to end. A change to what OwnGenome writes updates the fixture in the same pull request as the OwnHealth change that reads it. A new field is added to the schema as optional (the schema allows unknown fields), so an older OwnHealth still imports a newer file.
+
 ## 3. Evidence, confidence, call_state, coverage
 
 Evidence says how well the science supports the reading. Confidence says how sure we are about this person's call. Both always travel together, with the source-native label.

@@ -9,7 +9,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx::AssertSqlSafe;
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::access::Permission;
@@ -242,7 +242,21 @@ pub struct VisitIn {
     /// Why the visit happened, as written ("Knee pain").
     #[serde(default)]
     pub reason_text: Option<String>,
+    // Migration 1830. Left out of the column list when absent, so a row without them is written as
+    // before and reads them as null.
+    /// What to prepare, as written ("bring the last lab report").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prep: Option<String>,
+    /// planned | completed | cancelled
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit_status: Option<String>,
+    /// What came of the visit, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
+
+/// The statuses a visit can carry: the words an appointment uses.
+pub const VISIT_STATUSES: [&str; 3] = ["planned", "completed", "cancelled"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordIn {
@@ -410,7 +424,12 @@ impl RecordIn {
             },
             RecordIn::Visit(v) => match v.period_start {
                 None => Err(Error::Invalid("period_start: a visit needs the day it happened".into())),
-                start => date_range::check("visit", start, v.period_end),
+                start => {
+                    if let Some(status) = &v.visit_status {
+                        check("visit_status", status, &VISIT_STATUSES)?;
+                    }
+                    date_range::check("visit", start, v.period_end)
+                }
             },
             _ => Ok(()),
         }
@@ -502,7 +521,16 @@ pub fn editable_fields(kind: &str) -> Result<impl Iterator<Item = &'static str>>
         ],
         "immunization" => &["vaccine", "code_system", "code", "occurred", "dose_number", "lot"],
         "procedure" => &["text", "code_system", "code", "performed"],
-        "visit" => &["class", "provider_name", "period_start", "period_end", "reason_text"],
+        "visit" => &[
+            "class",
+            "provider_name",
+            "period_start",
+            "period_end",
+            "reason_text",
+            "prep",
+            "visit_status",
+            "outcome",
+        ],
         _ => return Err(Error::Invalid("Unknown record kind.".into())),
     };
     Ok(specific.iter().copied().chain(["effective_at", "sensitivity"]))
@@ -551,6 +579,7 @@ pub fn prepare_record_patch(
             ("verification_status", Value::String(status)) if kind == "allergy" => {
                 crate::fhir::ALLERGY_VERIFICATION.contains(&status.as_str()) || stored(field) == Some(value)
             }
+            ("visit_status", Value::String(status)) => VISIT_STATUSES.contains(&status.as_str()),
             ("dose_number", _) => value.as_i64().is_some_and(valid_dose_number),
             ("codes", Value::Array(codes)) => codes.iter().all(valid_med_code),
             (_, Value::String(text)) => valid_patch_text(text),
@@ -613,6 +642,10 @@ impl<'a> RecordOptions<'a> {
     }
 }
 
+/// Save a record version under the profile's record-writer lock of its table
+/// ([`crate::lock_set::lock_record_writers`]), held until the caller's transaction ends: a check that
+/// compares saved records (an archive batch's citation links) and holds that lock sees no new version
+/// appear before it commits. Outside a transaction the save runs in its own.
 pub async fn add_record(
     conn: &mut PgConnection,
     record: &RecordIn,
@@ -626,6 +659,24 @@ pub async fn add_record(
             opts.accepted_by
         )));
     }
+    let profile_id = record.common().profile_id;
+    if conn.is_in_transaction() {
+        crate::lock_set::lock_record_writers(&mut *conn, profile_id, &[record.table()]).await?;
+        return insert_record(conn, record, src, opts).await;
+    }
+    let mut tx = conn.begin().await?;
+    crate::lock_set::lock_record_writers(&mut tx, profile_id, &[record.table()]).await?;
+    let committed = insert_record(&mut tx, record, src, opts).await?;
+    tx.commit().await?;
+    Ok(committed)
+}
+
+async fn insert_record(
+    conn: &mut PgConnection,
+    record: &RecordIn,
+    src: &SrcRef,
+    opts: RecordOptions<'_>,
+) -> Result<Committed> {
     let profile_id = record.common().profile_id;
     let src = match src {
         SrcRef::New(s) if s.profile_id.is_none() => SrcRef::New(SrcIn {
@@ -694,6 +745,9 @@ pub async fn supersede_record_with_decision(
     let table = new.table();
     // One transaction (a savepoint inside the caller's), as in `supersede_observation`.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    // The writer lock comes before the row lock, as an archive batch takes them: the other way round
+    // the two wait for each other until the server aborts one.
+    crate::lock_set::lock_record_writers(&mut tx, new.common().profile_id, &[table]).await?;
     let old = lifecycle::lock_current(&mut tx, table, old_id).await?;
     if old.get("profile_id").and_then(Value::as_str) != Some(new.common().profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle(

@@ -295,6 +295,12 @@ test('errors read in plain words: the code first, then the common cause, else th
 	assert.equal(errKey('conflict', 'This sender is already on the list for another profile. Change it.', has), 'err_sender_other');
 	assert.equal(errKey('invalid', 'another folder inbox already reads this folder, a folder inside it or a folder around it', has), 'err_folder_overlap');
 	assert.equal(errKey('unsupported_upload', 'notes.txt: not a PDF, image, Apple Health export, FHIR bundle or genome facts file', has), 'err_unsupported_file');
+	// Raw genome data says what to run instead, whatever the code.
+	const hasGenome = (k: string) => k === 'err_unsupported_file' || k.startsWith('err_genome_');
+	assert.equal(errKey('unsupported_file', 'me.txt: a raw DNA chip file (23andMe, AncestryDNA, MyHeritage or similar). OwnHealth does not analyse raw genome data. Run OwnGenome on it', hasGenome), 'err_genome_raw');
+	assert.equal(errKey('unsupported_file', 's.vcf: a VCF that is not bgzipped. OwnHealth reads a VCF only beside', hasGenome), 'err_genome_raw');
+	assert.equal(errKey('unsupported_file', 's.vcf.gz: a VCF or index on its own. OwnHealth reads', hasGenome), 'err_genome_vcf_alone');
+	assert.equal(errKey('unsupported_file', 'notes.txt: not a PDF, image', hasGenome), 'err_unsupported_file');
 	assert.equal(errKey('invalid', 'not a decimal: "abc"', has), 'err_decimal');
 	assert.equal(errKey(null, 'Failed to fetch', has), 'err_no_connection');
 	assert.equal(errKey(null, 'PasswordError: the file is encrypted', has), 'err_pdf_password');
