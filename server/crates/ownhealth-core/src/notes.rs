@@ -2055,60 +2055,6 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
     lifecycle::retract(&mut *conn, "note", note_id, &reason).await
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn quote_edges_accept_either_quote_style() {
-        for page in ["„Hb“", "‚Hb‘", "»Hb«", "«Hb»", "“Hb”", "‹Hb›…"] {
-            assert!(super::quote_word_matches(page, "Hb", true), "{page}");
-        }
-        assert!(!super::quote_word_matches("„Hbx“", "Hb", true));
-        assert!(!super::quote_word_matches("„Hb“", "Hb", false));
-    }
-
-    use super::*;
-
-    #[test]
-    fn list_notes_sql_filters_lifecycle_and_utc_date_in_sql() {
-        let current = list_notes_sql(LifecycleFilter::Current);
-        assert!(current.contains("status = 'current'"), "{current}");
-        assert!(
-            current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date >= $6"),
-            "{current}"
-        );
-        assert!(
-            current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date <= $7"),
-            "{current}"
-        );
-
-        let history = list_notes_sql(LifecycleFilter::History);
-        assert!(history.contains("status in ('superseded', 'retracted')"), "{history}");
-
-        let all = list_notes_sql(LifecycleFilter::All);
-        assert!(
-            all.contains("status in ('current', 'superseded', 'retracted')"),
-            "{all}"
-        );
-    }
-
-    #[test]
-    fn resolve_quote_excerpt_computes_clipped_and_rejects_partial_words() {
-        let page = ["Synthetic", "reading:", "142", "mg/dL"];
-
-        let (text, clipped) = resolve_quote_excerpt(&page, "reading 142", "no match").expect("partial excerpt matches");
-        assert_eq!(text, "reading: 142");
-        assert!(clipped);
-
-        let (text, clipped) = resolve_quote_excerpt(&page, "Synthetic reading: 142 mg/dL", "no match")
-            .expect("full page excerpt matches");
-        assert_eq!(text, "Synthetic reading: 142 mg/dL");
-        assert!(!clipped);
-
-        assert!(resolve_quote_excerpt(&page, "42", "no match").is_err());
-        assert!(resolve_quote_excerpt(&page, "   ", "no match").is_err());
-    }
-}
-
 /// Carry the current journal notes of a corrected observation to its replacement, so the corrected
 /// value keeps them, whichever path made the correction. `replaced` names a note the correction
 /// rewrites itself: it is left behind. Returns false when that note is no longer current (edited or
@@ -2161,4 +2107,58 @@ pub async fn copy_journal_notes(
         .await?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quote_edges_accept_either_quote_style() {
+        for page in ["„Hb“", "‚Hb‘", "»Hb«", "«Hb»", "“Hb”", "‹Hb›…"] {
+            assert!(super::quote_word_matches(page, "Hb", true), "{page}");
+        }
+        assert!(!super::quote_word_matches("„Hbx“", "Hb", true));
+        assert!(!super::quote_word_matches("„Hb“", "Hb", false));
+    }
+
+    use super::*;
+
+    #[test]
+    fn list_notes_sql_filters_lifecycle_and_utc_date_in_sql() {
+        let current = list_notes_sql(LifecycleFilter::Current);
+        assert!(current.contains("status = 'current'"), "{current}");
+        assert!(
+            current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date >= $6"),
+            "{current}"
+        );
+        assert!(
+            current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date <= $7"),
+            "{current}"
+        );
+
+        let history = list_notes_sql(LifecycleFilter::History);
+        assert!(history.contains("status in ('superseded', 'retracted')"), "{history}");
+
+        let all = list_notes_sql(LifecycleFilter::All);
+        assert!(
+            all.contains("status in ('current', 'superseded', 'retracted')"),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn resolve_quote_excerpt_computes_clipped_and_rejects_partial_words() {
+        let page = ["Synthetic", "reading:", "142", "mg/dL"];
+
+        let (text, clipped) = resolve_quote_excerpt(&page, "reading 142", "no match").expect("partial excerpt matches");
+        assert_eq!(text, "reading: 142");
+        assert!(clipped);
+
+        let (text, clipped) = resolve_quote_excerpt(&page, "Synthetic reading: 142 mg/dL", "no match")
+            .expect("full page excerpt matches");
+        assert_eq!(text, "Synthetic reading: 142 mg/dL");
+        assert!(!clipped);
+
+        assert!(resolve_quote_excerpt(&page, "42", "no match").is_err());
+        assert!(resolve_quote_excerpt(&page, "   ", "no match").is_err());
+    }
 }
