@@ -1,0 +1,1 @@
+- **The re-derivation review shows a change of reference band or basis as text.** A range's band reads as its ages and sex (for example "≥18"), and its basis as its unit and source, instead of "[object Object]". The range fields have their own labels in every language. (#501)
