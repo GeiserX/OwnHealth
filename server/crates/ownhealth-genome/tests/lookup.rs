@@ -65,6 +65,44 @@ fn state(out: &Value) -> String {
     calls[0]["call_state"].as_str().unwrap_or_default().to_string()
 }
 
+/// Removes only dataset-specific `src` ids in `calls` and `records` so two genomes' full answer
+/// JSON values can be compared directly.
+fn strip_src(v: &mut Value) {
+    for key in ["calls", "records"] {
+        if let Some(items) = v.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove("src");
+                }
+            }
+        }
+    }
+}
+
+/// Full lookup answer as `Result<Value, Value>` with only dataset-specific `src` ids removed.
+async fn whole_answer(
+    e: &Env,
+    c: &mut PgConnection,
+    p: Uuid,
+    gate: &Gate,
+    q: VariantQuery<'_>,
+) -> anyhow::Result<Result<Value, Value>> {
+    match try_look(e, c, p, gate, q).await? {
+        Ok(mut out) => {
+            strip_src(&mut out);
+            Ok(Ok(out))
+        }
+        Err(err) => Ok(Err(err.as_value())),
+    }
+}
+
+fn assert_unknown(out: &Value, call_state: &str, basis: &str, reason: &str) {
+    assert!(out["withheld"].is_null(), "{out}");
+    assert_eq!(state(out), call_state, "{out}");
+    assert_eq!(out["calls"][0]["basis"], basis, "{out}");
+    assert_eq!(out["calls"][0]["reason"], reason, "{out}");
+}
+
 fn site(rsid: &str, chrom: &str, pos: i32, reference: &str) -> RefSite {
     RefSite {
         rsid: rsid.into(),
@@ -211,15 +249,17 @@ async fn a_withheld_answer_does_not_depend_on_the_persons_findings() -> R {
     e.seed(&mut c, "lucia", &synthetic::lucia_facts(), &[]).await?;
     e.seed(&mut c, "sam", &synthetic::sam_facts(), &[]).await?;
     let minor = Gate::new(false, true);
-    let mut codes = Vec::new();
+    let mut answers = Vec::new();
     for slug in ["lucia", "sam"] {
-        let err = try_look(&e, &mut c, e.profile(slug), &minor, rsid("rs113993960"))
-            .await?
-            .err()
-            .map(|e| e.code);
-        codes.push(err);
+        answers.push(whole_answer(&e, &mut c, e.profile(slug), &minor, rsid("rs113993960")).await?);
     }
-    assert_eq!(codes, vec![Some("rsid_unknown"), Some("rsid_unknown")]);
+    assert_eq!(
+        answers[0].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("rsid_unknown")),
+        "{:?}",
+        answers[0]
+    );
+    assert_eq!(answers[1], answers[0]);
     let out = look(&e, &mut c, e.profile("alex"), &minor, region("chr10:94781000-94782000")).await?;
     assert!(out.get("withheld_records").is_none());
     let pos: Vec<&Value> = out["records"]
@@ -567,7 +607,7 @@ async fn a_record_reaching_into_a_withheld_gene_is_withheld_wherever_it_starts()
     )
     .await?;
     let shut = look(&e, &mut c, carmen, &closed(), rsid("rs999000077")).await?;
-    assert_ne!(state(&shut), "alt", "{shut}");
+    assert_unknown(&shut, "no_call", "absent", "variant_only_vcf_absence_unknown");
     assert!(!shut.to_string().contains("<DEL>"), "{shut}");
     let opened = look(&e, &mut c, carmen, &open(), rsid("rs999000077")).await?;
     assert_eq!(state(&opened), "alt", "{opened}");
@@ -676,6 +716,7 @@ async fn a_withheld_site_never_reads_ref_from_a_reference_block() -> R {
     .await?;
     let block = VcfRow::new("chr17", del - 100, "N", "<NON_REF>", "0/0").block_end(del + 100);
     let deletion = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-151_000);
+    let mut answers = Vec::new();
     for (slug, sample, fp, calls, gvcf) in [
         // The calls VCF holds the deletion; the gVCF only a block over it.
         ("carmen", "DL-01", "2", vec![deletion.clone()], vec![block.clone()]),
@@ -706,16 +747,16 @@ async fn a_withheld_site_never_reads_ref_from_a_reference_block() -> R {
         )?;
         e.seed(&mut c, slug, &doc, &att).await?;
         let p = e.profile(slug);
-        let shut = look(&e, &mut c, p, &closed(), rsid("rs999000080")).await?;
-        assert_ne!(
-            state(&shut),
-            "ref",
-            "{slug}: a block must not speak for a withheld record: {shut}"
-        );
-        assert_ne!(state(&shut), "alt", "{slug}: {shut}");
+        let shut = whole_answer(&e, &mut c, p, &closed(), rsid("rs999000080")).await?;
+        let out = shut
+            .as_ref()
+            .unwrap_or_else(|err| panic!("{slug}: unexpected error: {err}"));
+        assert_unknown(out, "not_covered", "gvcf_block", "no_reference_block");
+        answers.push(shut);
         let opened = look(&e, &mut c, p, &open(), rsid("rs999000080")).await?;
         assert_eq!(state(&opened), "alt", "{slug}: {opened}");
     }
+    assert_eq!(answers[1], answers[0]);
     Ok(())
 }
 
@@ -770,11 +811,14 @@ async fn a_fact_reaching_into_a_withheld_gene_shapes_no_lookup() -> R {
     let (with_vcf, att) = synthetic::with_files(&base, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
     e.seed(&mut c, "lucia", &with_vcf, &att).await?;
 
-    for slug in ["carmen", "lucia"] {
+    for (slug, want_state, want_basis, want_reason) in [
+        ("carmen", "not_covered", "absent", "raw_genome_not_on_file"),
+        ("lucia", "no_call", "absent", "variant_only_vcf_absence_unknown"),
+    ] {
         let p = e.profile(slug);
         let shut = look(&e, &mut c, p, &closed(), rsid("rs999000081")).await?;
         let text = shut.to_string();
-        assert_ne!(state(&shut), "alt", "{slug}: {shut}");
+        assert_unknown(&shut, want_state, want_basis, want_reason);
         assert_eq!(shut["cited_by_findings"], json!([]), "{slug}: {shut}");
         assert_eq!(shut["annotations"], json!({}), "{slug}: {shut}");
         assert!(
@@ -840,7 +884,7 @@ async fn a_reference_block_reaching_into_a_withheld_gene_answers_nothing() -> R 
     seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
     let p = e.profile("carmen");
     let shut = look(&e, &mut c, p, &closed(), rsid("rs999000082")).await?;
-    assert_eq!(state(&shut), "not_covered", "{shut}");
+    assert_unknown(&shut, "not_covered", "gvcf_block", "no_reference_block");
     assert!(
         shut["calls"][0]["dp"].is_null() && shut["calls"][0]["gq"].is_null(),
         "{shut}"
@@ -870,6 +914,7 @@ async fn a_withheld_deletion_starting_earlier_keeps_its_covered_sites_unknown() 
     let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
     let by_end = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").block_end(span + 500);
     let by_svlen = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-201_000);
+    let mut answers = Vec::new();
     for (slug, sample, fp, calls, gvcf) in [
         ("carmen", "DL-01", "2", vec![by_end.clone()], vec![block.clone()]),
         ("lucia", "DL-02", "1", vec![by_svlen.clone()], vec![block.clone()]),
@@ -893,11 +938,17 @@ async fn a_withheld_deletion_starting_earlier_keeps_its_covered_sites_unknown() 
         ];
         seed_raw(&e, &mut c, slug, sample, fp, raw).await?;
         let p = e.profile(slug);
-        let shut = look(&e, &mut c, p, &closed(), rsid("rs999000083")).await?;
-        assert_eq!(state(&shut), "not_covered", "{slug}: {shut}");
+        let shut = whole_answer(&e, &mut c, p, &closed(), rsid("rs999000083")).await?;
+        let out = shut
+            .as_ref()
+            .unwrap_or_else(|err| panic!("{slug}: unexpected error: {err}"));
+        assert_unknown(out, "not_covered", "gvcf_block", "no_reference_block");
+        answers.push(shut);
         let opened = look(&e, &mut c, p, &open(), rsid("rs999000083")).await?;
         assert_eq!(state(&opened), "ref", "{slug}: {opened}");
     }
+    assert_eq!(answers[1], answers[0]);
+    assert_eq!(answers[2], answers[0]);
     Ok(())
 }
 
@@ -1263,6 +1314,7 @@ async fn a_withheld_deletion_starting_far_before_the_site_keeps_it_unknown() -> 
         "the site is outside the flank"
     );
     let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    let mut answers = Vec::new();
     for (slug, sample, fp, calls, gvcf) in [
         ("carmen", "DL-01", "2", vec![deletion.clone()], vec![block.clone()]),
         (
@@ -1275,11 +1327,16 @@ async fn a_withheld_deletion_starting_far_before_the_site_keeps_it_unknown() -> 
     ] {
         seed_wgs(&e, &mut c, slug, sample, fp, &calls, &gvcf).await?;
         let p = e.profile(slug);
-        let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
-        assert_eq!(state(&shut), "not_covered", "{slug}: {shut}");
+        let shut = whole_answer(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+        let out = shut
+            .as_ref()
+            .unwrap_or_else(|err| panic!("{slug}: unexpected error: {err}"));
+        assert_unknown(out, "not_covered", "gvcf_block", "no_reference_block");
+        answers.push(shut);
         let opened = look(&e, &mut c, p, &open(), hgvs(&chr17(at))).await?;
         assert_eq!(state(&opened), "ref", "{slug}: {opened}");
     }
+    assert_eq!(answers[1], answers[0]);
     Ok(())
 }
 
@@ -1301,6 +1358,8 @@ async fn a_hidden_deletion_does_not_change_the_answer_near_a_withheld_gene() -> 
     ] {
         seed_wgs(&e, &mut c, slug, sample, fp, &[far_snv(span)], &gvcf).await?;
         let shut = look(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await?;
+        assert_eq!(shut["withheld"], "withheld_sensitive", "{slug}: {shut}");
+        assert_eq!(shut["calls"], json!([]), "{slug}: {shut}");
         answers.push(serde_json::to_string(&shut)?);
     }
     assert_eq!(answers[0], answers[1]);
@@ -1673,6 +1732,7 @@ async fn a_withheld_deletion_in_either_file_keeps_a_zero_zero_call_from_reading_
     let deletion = VcfRow::new("chr17", at - 1_200_000, "N", "<DEL>", "0/1").svlen(-1_500_000);
     let call = VcfRow::new("chr17", at, "A", "G", "0/0");
     let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    let mut answers = Vec::new();
     for (slug, sample, fp, calls, gvcf) in [
         (
             "carmen",
@@ -1691,11 +1751,16 @@ async fn a_withheld_deletion_in_either_file_keeps_a_zero_zero_call_from_reading_
     ] {
         seed_wgs(&e, &mut c, slug, sample, fp, &calls, &gvcf).await?;
         let p = e.profile(slug);
-        let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
-        assert_eq!(state(&shut), "not_covered", "{slug}: {shut}");
+        let shut = whole_answer(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+        let out = shut
+            .as_ref()
+            .unwrap_or_else(|err| panic!("{slug}: unexpected error: {err}"));
+        assert_unknown(out, "not_covered", "gvcf_block", "no_reference_block");
+        answers.push(shut);
         let opened = look(&e, &mut c, p, &open(), hgvs(&chr17(at))).await?;
         assert_eq!(state(&opened), "ref", "{slug}: {opened}");
     }
+    assert_eq!(answers[1], answers[0]);
     Ok(())
 }
 
@@ -1726,7 +1791,7 @@ async fn a_breakend_is_left_out_of_closed_answers() -> R {
     assert_eq!(pos(&shut), vec![anchor + 1_000], "{shut}");
     assert!(!shut.to_string().contains("43100000"), "{shut}");
     let site = look(&e, &mut c, p, &closed(), hgvs(&chr17(anchor))).await?;
-    assert_ne!(state(&site), "alt", "{site}");
+    assert_unknown(&site, "no_call", "absent", "variant_only_vcf_absence_unknown");
     assert!(!site.to_string().contains("43100000"), "{site}");
     let opened = look(&e, &mut c, p, &open(), region(&q)).await?;
     assert_eq!(pos(&opened), vec![anchor, anchor + 1_000], "{opened}");
@@ -1882,9 +1947,13 @@ async fn a_long_annotation_inside_a_withheld_gene_extends_no_record() -> R {
             }
         })?;
         seed_legacy_raw(&e, &mut c, slug, sample, fp, &[("calls_vcf".to_string(), calls)]).await?;
-        answers.push(answer(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await);
+        answers.push(whole_answer(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await?);
     }
-    assert_eq!(answers[0], Ok("ref".to_string()));
+    let first = answers[0]
+        .as_ref()
+        .unwrap_or_else(|err| panic!("unexpected error: {err}"));
+    assert!(first["withheld"].is_null(), "{first}");
+    assert_eq!(state(first), "ref", "{first}");
     assert_eq!(answers[1], answers[0], "the annotation inside BRCA1 changed the answer");
     Ok(())
 }
@@ -1930,15 +1999,25 @@ async fn a_long_line_in_the_flank_breaks_no_lookup_past_it() -> R {
         ];
         seed_legacy_raw(&e, &mut c, slug, sample, fp, &raw).await?;
         let p = e.profile(slug);
-        let at_site = answer(&e, &mut c, p, &closed(), hgvs(&chr17(site))).await;
-        let in_region = match lookup_variant(&mut c, &e.blobs, p, &closed(), &region(&q)).await {
-            Ok(Ok(out)) => Ok(out["records"].as_array().map_or(0, Vec::len)),
-            Ok(Err(err)) => Err(err.code.to_string()),
-            Err(err) => Err(err.to_string()),
-        };
+        let at_site = whole_answer(&e, &mut c, p, &closed(), hgvs(&chr17(site))).await?;
+        let in_region = whole_answer(&e, &mut c, p, &closed(), region(&q)).await?;
         answers.push((at_site, in_region));
     }
-    assert_eq!(answers[0], (Ok("ref".to_string()), Ok(1)));
+    let first_site = answers[0]
+        .0
+        .as_ref()
+        .unwrap_or_else(|err| panic!("unexpected site error: {err}"));
+    assert!(first_site["withheld"].is_null(), "{first_site}");
+    assert_eq!(state(first_site), "ref", "{first_site}");
+    let first_region = answers[0]
+        .1
+        .as_ref()
+        .unwrap_or_else(|err| panic!("unexpected region error: {err}"));
+    assert_eq!(
+        first_region["records"].as_array().map(Vec::len),
+        Some(1),
+        "{first_region}"
+    );
     assert_eq!(answers[1], answers[0], "the long line in the flank changed the answer");
     Ok(())
 }
@@ -1967,15 +2046,19 @@ async fn a_breakend_fact_shapes_no_closed_lookup() -> R {
             all.extend(extra);
         }
         e.seed(&mut c, slug, &doc, &[]).await?;
-        let out = try_look(&e, &mut c, e.profile(slug), &closed(), rsid("rs999000091")).await?;
+        let out = whole_answer(&e, &mut c, e.profile(slug), &closed(), rsid("rs999000091")).await?;
         let text = match &out {
-            Ok(v) => v.to_string(),
-            Err(err) => err.message.clone(),
+            Ok(v) | Err(v) => v.to_string(),
         };
         assert!(!text.contains("43100000"), "{slug}: {text}");
-        answers.push(out.map(|_| ()).map_err(|err| err.code));
+        answers.push(out);
     }
-    assert_eq!(answers[0], Err("rsid_unknown"));
+    assert_eq!(
+        answers[0].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("rsid_unknown")),
+        "{:?}",
+        answers[0]
+    );
     assert_eq!(answers[1], answers[0]);
     Ok(())
 }
@@ -2005,10 +2088,20 @@ async fn a_contig_written_with_a_leading_zero_is_read() -> R {
         )
         .await?;
         for gate in [open(), closed()] {
-            answers.push(answer(&e, &mut c, e.profile(slug), &gate, hgvs(&q)).await);
+            let out = whole_answer(&e, &mut c, e.profile(slug), &gate, hgvs(&q)).await?;
+            let val = out
+                .as_ref()
+                .unwrap_or_else(|err| panic!("{contig} {gate:?}: unexpected error: {err}"));
+            assert!(val["withheld"].is_null(), "{contig} {gate:?}: {val}");
+            assert_eq!(state(val), "alt", "{contig} {gate:?}: {val}");
+            assert_eq!(val["calls"][0]["genotype"], "A/G", "{contig} {gate:?}: {val}");
+            assert_eq!(val["calls"][0]["gt"], "0/1", "{contig} {gate:?}: {val}");
+            assert_eq!(val["calls"][0]["zygosity"], "het", "{contig} {gate:?}: {val}");
+            assert_eq!(val["calls"][0]["basis"], "vcf", "{contig} {gate:?}: {val}");
+            answers.push(out);
         }
     }
-    assert_eq!(answers[0], Ok("alt".to_string()));
+    assert_eq!(answers[1], answers[0], "open and closed differed for chr7");
     assert_eq!(answers[2..], answers[..2], "the call under 07 was not read");
     Ok(())
 }
@@ -2040,9 +2133,12 @@ async fn a_zero_padded_pos_hides_no_deletion_from_the_scan() -> R {
             &[("calls_vcf".to_string(), calls), ("gvcf".to_string(), gvcf)],
         )
         .await?;
-        answers.push(answer(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await);
+        answers.push(whole_answer(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await?);
     }
-    assert_eq!(answers[0], Ok("not_covered".to_string()));
+    let first = answers[0]
+        .as_ref()
+        .unwrap_or_else(|err| panic!("unexpected error: {err}"));
+    assert_unknown(first, "not_covered", "gvcf_block", "no_reference_block");
     assert_eq!(answers[1], answers[0], "the zero-padded deletion was not stored");
     Ok(())
 }
@@ -2082,9 +2178,12 @@ async fn a_withheld_gvcf_deletion_keeps_a_cited_fact_from_answering() -> R {
         }
         let (doc, att) = synthetic::with_files(&doc, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
         e.seed(&mut c, slug, &doc, &att).await?;
-        answers.push(answer(&e, &mut c, e.profile(slug), &closed(), rsid("rs999000095")).await);
+        answers.push(whole_answer(&e, &mut c, e.profile(slug), &closed(), rsid("rs999000095")).await?);
     }
-    assert_eq!(answers[0], Ok("not_covered".to_string()));
+    let first = answers[0]
+        .as_ref()
+        .unwrap_or_else(|err| panic!("unexpected error: {err}"));
+    assert_unknown(first, "not_covered", "gvcf_block", "no_reference_block");
     assert_eq!(
         answers[1], answers[0],
         "the cited fact answered over the withheld deletion"
@@ -2211,37 +2310,6 @@ fn a_signed_chromosome_is_rejected_by_clinvar() {
 }
 
 // ------------------------------------------------ flank facts and records (#505) ----
-
-/// Normalises only dataset-specific `src` ids in `calls` and `records` so two genomes' full answer
-/// JSON values can be compared directly.
-fn strip_src(v: &mut Value) {
-    for key in ["calls", "records"] {
-        if let Some(items) = v.get_mut(key).and_then(Value::as_array_mut) {
-            for item in items {
-                if item.get("src").is_some() {
-                    item["src"] = json!("<src>");
-                }
-            }
-        }
-    }
-}
-
-/// Full lookup answer as `Result<Value, Value>` with only `src` ids normalised.
-async fn whole_answer(
-    e: &Env,
-    c: &mut PgConnection,
-    p: Uuid,
-    gate: &Gate,
-    q: VariantQuery<'_>,
-) -> anyhow::Result<Result<Value, Value>> {
-    match try_look(e, c, p, gate, q).await? {
-        Ok(mut out) => {
-            strip_src(&mut out);
-            Ok(Ok(out))
-        }
-        Err(err) => Ok(Err(err.as_value())),
-    }
-}
 
 /// A made-up single-site trait fact with optional transcript HGVS on `chrom`.
 #[allow(clippy::too_many_arguments)]
@@ -2392,6 +2460,10 @@ async fn a_record_ending_in_the_flank_is_withheld_from_region_answers() -> R {
         site_answers[1], site_answers[0],
         "record ending in the flank changed the closed site answer"
     );
+    let first_site = site_answers[0]
+        .as_ref()
+        .unwrap_or_else(|err| panic!("unexpected site error: {err}"));
+    assert_unknown(first_site, "no_call", "absent", "variant_only_vcf_absence_unknown");
     let open_a = look(&e, &mut c, e.profile("carmen"), &open(), region(&q)).await?;
     let open_b = look(&e, &mut c, e.profile("lucia"), &open(), region(&q)).await?;
     assert_eq!(open_a["records"][0]["alts"], json!(["CG"]), "{open_a}");
