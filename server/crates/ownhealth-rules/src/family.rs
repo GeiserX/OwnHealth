@@ -1314,15 +1314,13 @@ mod shared_history_tests {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_core::testing::TestDb;
 
-    /// The profile grant lookup of a relatives read does not grow with the relatives. The scan
-    /// counters count scans in the plan, not statements: a nested loop over `profile_grant` reports
-    /// one scan per outer row from a single query. So the guard compares the count for 4 relatives
-    /// with the count for 8, under the same statistics, instead of asserting one fixed number.
+    /// A relatives read looks up the caller's profile grant once, whether the profile has 4 or 8
+    /// shared relatives.
     #[tokio::test]
     async fn shared_relatives_use_one_profile_grant_lookup() -> anyhow::Result<()> {
         let db = TestDb::new().await?;
         let mut conn = db.pool.acquire().await?;
-        let mut readers = Vec::new();
+        let day = ownhealth_core::access::today_utc().succ_opt().expect("next day");
         for count in [4, 8] {
             let household =
                 ownhealth_core::demo::create_rivera_family(&mut conn, &format!("Synthetic family grants {count}"))
@@ -1335,31 +1333,23 @@ mod shared_history_tests {
             for _ in 0..count {
                 ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
             }
-            readers.push((count, Principal::session(actor, household.household_id), alex));
-        }
-        // Fresh statistics now, so autoanalyze has no reason to change the plan between the two reads.
-        sqlx::query("analyze").execute(&mut *conn).await?;
-        drop(conn);
-
-        let day = ownhealth_core::access::today_utc().succ_opt().expect("next day");
-        let mut scans = Vec::new();
-        for (count, principal, alex) in readers {
-            // Each read in its own transaction: the counters cover that read only.
-            let mut tx = db.pool.begin().await?;
-            let rows = relatives(&mut tx, &principal, alex, true, day, LinkedAccess::Ordinary).await?;
+            let principal = Principal::session(actor, household.household_id);
+            let (rows, lookups) = ownhealth_core::access::count_grant_lookups(relatives(
+                &mut conn,
+                &principal,
+                alex,
+                true,
+                day,
+                LinkedAccess::Ordinary,
+            ))
+            .await;
+            let rows = rows?;
             assert_eq!(rows.len(), count);
-            let grant_scans: i64 = sqlx::query_scalar(
-                "select seq_scan + idx_scan from pg_stat_xact_user_tables where relid = 'profile_grant'::regclass",
-            )
-            .fetch_one(&mut *tx)
-            .await?;
-            tx.rollback().await?;
-            scans.push(grant_scans);
+            assert_eq!(
+                lookups, 1,
+                "profile_grant lookups for {count} shared relatives: the lookup must run once, not per relative"
+            );
         }
-        assert_eq!(
-            scans[0], scans[1],
-            "profile_grant scans with 4 relatives vs 8: the lookup must not run per relative"
-        );
         Ok(())
     }
 
