@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::SecondsFormat;
 use ownhealth_genome::clinvar::{DatasetComparison, list_dataset_comparisons};
 use serde_json::{Map, Value, json};
+use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
 use super::{Answer, Call, Keyset, ToolResult, ToolSpec, visible_v2_rows};
@@ -308,7 +309,8 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
     let rows = if visible_dataset_ids.is_empty() {
         Vec::new()
     } else {
-        sqlx::query_as::<_, EventRow>(
+        let on_file = ownhealth_genome::withdrawal::on_file(&mut *call.conn).await?;
+        sqlx::query_as::<_, EventRow>(AssertSqlSafe(format!(
             "select e.id, e.dataset_id, e.variation_id, e.kind, e.gene, e.sensitive, e.adult_onset, e.carrier, \
              e.old, e.new, e.release_from, e.release_to, d.assay, d.src_id, f.verification_status \
              from genome_event e \
@@ -323,8 +325,10 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
                  order by gf.recorded_at desc, gf.id desc \
                  limit 1 \
              ) f on true \
-             where e.profile_id = $1 and ($2::timestamptz is null or e.created_at <= $2) and e.dataset_id = any($3)",
-        )
+             where e.profile_id = $1 and ($2::timestamptz is null or e.created_at <= $2) and e.dataset_id = any($3) \
+             and not {}",
+            ownhealth_genome::withdrawal::withdrawn_event_sql("e", "$2", on_file)
+        )))
         .bind(profile_id)
         .bind(cutoff)
         .bind(&visible_dataset_ids)

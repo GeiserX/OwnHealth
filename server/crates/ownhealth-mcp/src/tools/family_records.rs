@@ -438,7 +438,7 @@ async fn gate_member_rows(
         .flatten()
         .map(str::to_owned)
         .collect();
-    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None).await?;
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None, None).await?;
     let mut withheld = Withheld::default();
     rows.retain_mut(|row| {
         let m = &mut row.member;
@@ -475,7 +475,7 @@ async fn gate_family_rows<T>(
             [Some(link), revision].into_iter().flatten().map(str::to_owned)
         })
         .collect();
-    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None).await?;
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None, None).await?;
     let mut withheld = Withheld::default();
     rows.retain(|row| {
         let (link, revision) = sources(row);

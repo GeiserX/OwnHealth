@@ -619,6 +619,23 @@ pub async fn committed_cutoff(
     profile_id: Uuid,
     at: DateTime<FixedOffset>,
 ) -> ToolResult<DateTime<FixedOffset>> {
+    writers_cutoff(
+        conn,
+        ownhealth_core::cycle_history::CYCLE_WRITE_LOCK_CLASSID,
+        profile_id,
+        at,
+    )
+    .await
+}
+
+/// The latest cutoff `at` or earlier that no writer in flight on `profile_id` under the per-profile
+/// shared advisory lock `classid` can fall before (see [`committed_cutoff`]).
+async fn writers_cutoff(
+    conn: &mut PgConnection,
+    classid: i32,
+    profile_id: Uuid,
+    at: DateTime<FixedOffset>,
+) -> ToolResult<DateTime<FixedOffset>> {
     let writer: Option<DateTime<Utc>> = sqlx::query_scalar(
         "select min(a.xact_start) \
          from pg_stat_activity a \
@@ -632,7 +649,7 @@ pub async fn committed_cutoff(
            and l.objsubid = 2 \
            and l.granted",
     )
-    .bind(ownhealth_core::cycle_history::CYCLE_WRITE_LOCK_CLASSID)
+    .bind(classid)
     .bind(profile_id)
     .fetch_one(conn)
     .await?;
@@ -1252,6 +1269,21 @@ async fn run(
         .filter(|c| v2 || !c.is_empty())
     {
         let page = v2_contract::decode_page(&secret, &qhash, cursor)?;
+        // A later page reads the store as of the first page's instant, so a finding withdrawn (or
+        // restored) since then would still show (or stay hidden) on it: such a cursor is refused and
+        // the agent starts over. A read with an explicit as_of answers for that instant and keeps paging.
+        if requested_as_of.is_none()
+            && let Some(p) = perm.as_ref()
+            && ownhealth_genome::withdrawal::changed_since(&mut *conn, p.profile.id, page.cutoff.with_timezone(&Utc))
+                .await?
+        {
+            return Err(ToolError::fix(
+                "bad_input",
+                "A genome finding was withdrawn or restored after the first page, so this cursor is out of date.",
+                "Repeat the call without cursor.",
+            )
+            .into());
+        }
         as_of.at = Some(page.cutoff);
         as_of.day = page.cutoff.date_naive();
         as_of.label = as_of.day.to_string();
@@ -1268,7 +1300,18 @@ async fn run(
     if as_of.at.is_none() {
         // Pin the cutoff and its day together, so every page of a paginated answer reports the
         // same store even when the floor is ahead of the current clock.
-        let cutoff = current_cutoff(&mut *conn).await?;
+        let mut cutoff = current_cutoff(&mut *conn).await?;
+        // Before any withdrawal or restore of a genome finding in flight on the profile: one that
+        // commits after this page then stamps later than the cutoff, and its next page is refused.
+        if let Some(p) = perm.as_ref() {
+            cutoff = writers_cutoff(
+                &mut *conn,
+                ownhealth_genome::withdrawal::WRITE_LOCK_CLASSID,
+                p.profile.id,
+                cutoff,
+            )
+            .await?;
+        }
         as_of.day = cutoff.date_naive();
         as_of.label = as_of.day.to_string();
         as_of.at = Some(cutoff);
@@ -1527,7 +1570,15 @@ async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) -> 
         .has("read:summary")
         .then(|| v2_contract::profile_source(&call.rt.settings.secret_key, call.principal, perm.profile.id));
     let ids = envelope::collect_v2_src_ids(&data);
-    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, profile_source.as_deref()).await?;
+    let hidden = gate::hidden_v2_reasons(
+        &mut *call.conn,
+        &perm,
+        policy,
+        &ids,
+        profile_source.as_deref(),
+        call.as_of.at_utc(),
+    )
+    .await?;
     Ok(gate::prune_v2(data, &hidden, withheld))
 }
 
@@ -1553,7 +1604,8 @@ async fn finish_envelope(
     {
         let g = gate::genome_gate(perm, access::today(), call.majority);
         let ids = collect_src_ids(&data);
-        let hidden = gate::hidden_reasons(&mut *call.conn, perm, g, &ids).await?;
+        // withdrawn as of the instant the answer reads the store, as its rows were read
+        let hidden = gate::hidden_reasons_for(&mut *call.conn, perm, g, &ids, false, call.as_of.at_utc()).await?;
         data = gate::prune(data, &hidden, &mut withheld);
     }
     let page_keys: Option<Vec<_>> = answer.keyset.as_ref().map(|page| {

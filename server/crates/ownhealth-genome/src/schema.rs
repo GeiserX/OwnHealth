@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::FACTS_SCHEMA;
-use crate::sensitive::{carrier_spans_overlapping, is_sensitive_gene, spans_overlapping};
+use crate::sensitive::{carrier_spans_overlapping, is_sensitive_gene, norm_chrom, spans_overlapping};
 
 pub const SCHEMA_JSON: &str = include_str!("../../../../data/genome-facts/genome-facts.v1.json");
 pub const CHIP_ASSAYS: [&str; 2] = ["chip", "chip_imputed"];
@@ -341,12 +341,15 @@ fn span_errors(at: &str, fact: &Value) -> Vec<String> {
         .unwrap_or_default();
     let mut errors = Vec::new();
     for (j, v) in arr(fact, "variants").iter().enumerate() {
-        let chrom = s(v, "chrom").unwrap_or_default();
+        let Some(chrom) = s(v, "chrom").and_then(norm_chrom) else {
+            errors.push(format!("{at}.variants[{j}].chrom: unrecognised GRCh38 chromosome"));
+            continue;
+        };
         let pos = int_of(v.get("pos"));
         // A variant reaches from pos to its end, or over its REF bases: it is in a span when it overlaps it.
         let (_, end) = variant_extent(v);
         for (label, overlap) in &checks {
-            if overlap(chrom, pos, end).is_empty() {
+            if overlap(&chrom, pos, end).is_empty() {
                 errors.push(format!(
                     "{at}.variants[{j}]: {label_of} {chrom}:{} is outside {label}, so a raw lookup would not be \
                      gated; the gene list in OwnHealth needs an update",

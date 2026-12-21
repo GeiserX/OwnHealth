@@ -28,6 +28,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
+use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
 
 const CPIC_SNAPSHOT: &str = include_str!("../../../../data/rules/cpic/snapshot.json");
@@ -149,7 +150,14 @@ pub fn withheld_reason(row: &FindingRow, gate: &Gate) -> Option<&'static str> {
     None
 }
 
-/// Every finding row of the profile visible at as_of, with its dataset's columns, ungated.
+const FINDING_COLUMNS: &str = "select f.id, f.dataset_id, f.fact_id, f.category, f.gene, f.rsid, f.hgvs, \
+     f.diplotype, f.phenotype, cast(f.activity_score as float8) as activity_score, f.zygosity, f.evidence, \
+     f.confidence, f.call_state, f.verification_status, f.sensitive, f.adult_onset, f.carrier, f.status, f.src_id, \
+     f.fact, d.assay, d.owngenome_version, d.db_versions, d.sample_id, d.imported_at from genome_finding f \
+     join genome_dataset d on d.id = f.dataset_id where f.profile_id = $1 and d.status <> 'retracted'";
+
+/// Every finding row of the profile visible at as_of, with its dataset's columns, ungated. A finding
+/// the person withdrew (`withdrawal.rs`) is not visible from its withdrawal on.
 /// `known_at` is the instant the answer reads the store as of ([`as_of_bound`] for a whole day);
 /// None reads the current rows.
 pub async fn visible_rows(
@@ -157,17 +165,43 @@ pub async fn visible_rows(
     profile_id: Uuid,
     known_at: Option<DateTime<Utc>>,
 ) -> Result<Vec<FindingRow>> {
+    let on_file = withdrawal::on_file(&mut *conn).await?;
     let sql = format!(
-        "select f.id, f.dataset_id, f.fact_id, f.category, f.gene, f.rsid, f.hgvs, f.diplotype, f.phenotype, \
-         cast(f.activity_score as float8) as activity_score, f.zygosity, f.evidence, f.confidence, f.call_state, \
-         f.verification_status, f.sensitive, f.adult_onset, f.carrier, f.status, f.src_id, f.fact, d.assay, \
-         d.owngenome_version, d.db_versions, d.sample_id, d.imported_at from genome_finding f \
-         join genome_dataset d on d.id = f.dataset_id where f.profile_id = $1 and d.status <> 'retracted' and {}",
-        visible_sql("f", "$2")
+        "{FINDING_COLUMNS} and {} and {}",
+        visible_sql("f", "$2"),
+        not_withdrawn_sql("f", "$2", on_file)
     );
     Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(known_at)
+        .fetch_all(conn)
+        .await?)
+}
+
+/// The current rows of the profile's finding `fact_id`, withdrawn or not, ungated: what a withdrawal or a
+/// restore acts on. A superseded row, or one of a retracted dataset, is not among them.
+pub async fn current_rows_of(conn: &mut PgConnection, profile_id: Uuid, fact_id: &str) -> Result<Vec<FindingRow>> {
+    let sql = format!("{FINDING_COLUMNS} and {} and f.fact_id = $3", visible_sql("f", "$2"));
+    Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(None::<DateTime<Utc>>)
+        .bind(fact_id)
+        .fetch_all(conn)
+        .await?)
+}
+
+/// The current finding rows of the profile that are withdrawn now, ungated: what the Genome page lists
+/// apart, with the reason.
+pub async fn rows_withdrawn(conn: &mut PgConnection, profile_id: Uuid) -> Result<Vec<FindingRow>> {
+    let on_file = withdrawal::on_file(&mut *conn).await?;
+    let sql = format!(
+        "{FINDING_COLUMNS} and {} and {}",
+        visible_sql("f", "$2"),
+        withdrawn_sql("f", "$2", on_file)
+    );
+    Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(None::<DateTime<Utc>>)
         .fetch_all(conn)
         .await?)
 }
@@ -191,6 +225,10 @@ pub struct DatasetRow {
     pub gvcf_tbi: Option<String>,
     pub sites: Option<String>,
     pub sites_tbi: Option<String>,
+    /// The facts file's `files[]`, paths only (see [`crate::ingest::file_locations`]).
+    pub files: Json<Value>,
+    /// The facts file's optional `inputs[]`: where the run's reads or VCF live.
+    pub inputs: Json<Value>,
 }
 
 /// The profile's datasets visible at as_of, newest first.
@@ -201,21 +239,35 @@ pub async fn current_datasets(
     profile_id: Uuid,
     known_at: Option<DateTime<Utc>>,
 ) -> Result<Vec<DatasetRow>> {
-    Ok(sqlx::query_as::<_, DatasetRow>(
+    // A backup check builds each profile's state on the restored dump before any migration runs: a dump
+    // from before migration 0303, which adds both lists, reads as listing no files and no inputs.
+    let has_lists: bool = sqlx::query_scalar(
+        "select exists(select 1 from pg_attribute where attrelid = 'genome_dataset'::regclass \
+         and attname = 'files' and not attisdropped)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let lists = if has_lists {
+        "files, inputs"
+    } else {
+        "'[]'::jsonb as files, '[]'::jsonb as inputs"
+    };
+    let sql = format!(
         "select id, sample_id, assay, build, owngenome_version, db_versions, src_id, imported_at, assay_detail, \
          producer, encode(vcf_blob, 'hex') as vcf, encode(tbi_blob, 'hex') as tbi, encode(gvcf_blob, 'hex') as gvcf, \
          encode(gvcf_tbi_blob, 'hex') as gvcf_tbi, encode(sites_blob, 'hex') as sites, \
-         encode(sites_tbi_blob, 'hex') as sites_tbi from genome_dataset where profile_id = $1 and \
+         encode(sites_tbi_blob, 'hex') as sites_tbi, {lists} from genome_dataset where profile_id = $1 and \
          not exists (select 1 from document doc where doc.id = genome_dataset.document_id \
          and doc.status = 'retracted') and \
          (case when cast($2 as timestamptz) is null then status = 'current' else imported_at <= \
          cast($2 as timestamptz) and status <> 'retracted' and (superseded_at is null or superseded_at > \
-         cast($2 as timestamptz)) end) order by imported_at desc, id",
-    )
-    .bind(profile_id)
-    .bind(known_at)
-    .fetch_all(conn)
-    .await?)
+         cast($2 as timestamptz)) end) order by imported_at desc, id"
+    );
+    Ok(sqlx::query_as::<_, DatasetRow>(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(known_at)
+        .fetch_all(conn)
+        .await?)
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -759,6 +811,40 @@ pub fn assay_out(ds: &DatasetRow) -> Value {
             "chip_sites": ds.sites.is_some(),
         },
         "src": ds.src_id,
+    })
+}
+
+/// Where a dataset's files live: each file the facts file lists, with whether OwnHealth holds its bytes
+/// (`attached`), and the reads or VCF the run started from when the facts file names them.
+pub fn files_out(ds: &DatasetRow) -> Value {
+    let held = |role: &str| match role {
+        "calls_vcf" => ds.vcf.is_some(),
+        "gvcf" => ds.gvcf.is_some(),
+        "chip_sites" => ds.sites.is_some(),
+        _ => false,
+    };
+    let files: Vec<Value> = ds
+        .files
+        .0
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            let mut f = f.clone();
+            let attached = held(f.get("role").and_then(Value::as_str).unwrap_or_default());
+            if let Some(o) = f.as_object_mut() {
+                o.insert("attached".into(), Value::Bool(attached));
+            }
+            f
+        })
+        .collect();
+    json!({
+        "src": ds.src_id,
+        "sample_id": ds.sample_id,
+        "assay": ds.assay,
+        "imported_at": py_isoformat_utc(&ds.imported_at),
+        "files": files,
+        "inputs": ds.inputs.0.as_array().cloned().unwrap_or_default(),
     })
 }
 
@@ -1362,6 +1448,8 @@ mod tests {
             gvcf_tbi: None,
             sites: None,
             sites_tbi: None,
+            files: Json(json!([])),
+            inputs: Json(json!([])),
         };
         let notes = dataset_notes(&[ds("wgs"), ds("wgs"), ds("chip"), ds("chip_imputed")]);
         let codes: Vec<(&str, &str)> = notes.iter().map(|(c, a, _)| (*c, a.as_str())).collect();
