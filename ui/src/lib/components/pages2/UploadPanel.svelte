@@ -10,6 +10,7 @@
 	import { isOn } from '#lib/state/app.svelte';
 	import { errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { poller } from '#lib/logic/poll';
+	import { rawGenomeFile } from '#lib/logic/genome';
 	import { cgmLines, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocId, fitHidden, fitLines } from '#lib/logic/fit_import';
 	import FitResult from './FitResult.svelte';
@@ -58,6 +59,12 @@
 		error = null;
 		if (!files.length) {
 			error = { text: t('i2_up_none'), raw: '' };
+			return;
+		}
+		// Reads, alignments and plain VCFs go to OwnGenome, not here: say so before sending gigabytes.
+		const raw = rawGenomeFile(files.map((f) => f.name));
+		if (raw) {
+			error = { text: tf('gen_raw_file', { name: raw }), raw: '' };
 			return;
 		}
 		busy = true;
@@ -154,7 +161,7 @@
 			<button class="btn" onclick={() => archiveEl?.click()} disabled={busy}>{t('arc_upload')}</button>
 		{/if}
 		<span class="muted" style="font-size:12px">{t('i2_up_drop')}</span>
-		<input bind:this={fileEl} type="file" multiple hidden accept=".pdf,image/*,.heic,.zip,.json,.ndjson,.fit,.gz,.bgz,.tbi,.db,.sqlite,.sqlite3,.csv,text/csv,.xml,text/xml,application/xml,application/vnd.sqlite3,application/x-sqlite3,application/octet-stream" onchange={(e) => send(files(e))} />
+		<input bind:this={fileEl} type="file" multiple hidden accept=".pdf,image/*,.heic,.zip,.json,.ndjson,.fit,.gz,.bgz,.tbi,.txt,.vcf,.db,.sqlite,.sqlite3,.csv,text/csv,.xml,text/xml,application/xml,application/vnd.sqlite3,application/x-sqlite3,application/octet-stream" onchange={(e) => send(files(e))} />
 		<input bind:this={dirEl} type="file" hidden {...{ webkitdirectory: true }} onchange={(e) => send(files(e), true)} />
 		{#if archiveAllowed}
 			<input bind:this={archiveEl} type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.heic,.heif,.jsonl,.ndjson,.json,.xml,.txt,.md,.html,.htm" onchange={(e) => send(files(e), false, true)} />

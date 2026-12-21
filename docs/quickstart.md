@@ -13,6 +13,16 @@ From nothing to your first lab report in OwnHealth, on one machine, in about ten
 ```sh
 git clone https://github.com/GeiserX/OwnHealth.git
 cd OwnHealth
+bash scripts/setup.sh
+```
+
+`scripts/setup.sh` does every step below and then waits until the app answers. It never replaces a secret that is already set, so it is safe to run again. `bash scripts/setup.sh --no-start` prepares without starting. On a Mac, clone under your home folder: Docker Desktop and colima share only that folder by default, and a folder elsewhere fails with "bind source path does not exist".
+
+The same steps by hand:
+
+```sh
+git clone https://github.com/GeiserX/OwnHealth.git
+cd OwnHealth
 cp .env.example .env
 openssl rand -hex 32     # paste as OWNHEALTH_DB_PASSWORD in .env
 openssl rand -hex 32     # paste as OWNHEALTH_APP_DB_PASSWORD in .env

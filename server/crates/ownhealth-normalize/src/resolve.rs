@@ -108,7 +108,30 @@ pub fn specimen_code(hint: Option<&str>) -> Option<String> {
     systems(hint).map(|_| hint.to_string())
 }
 
+// A name in the systematic (NPU) form some labs print: the specimen, a dash, the analyte, then the
+// kind of quantity after a semicolon (`Srm-Ferritina; c.masa`, `U-Creatinina; c.sust.`,
+// `P-Glucose; subst.c.`). The analyte alone is the name, and the specimen is a hint as a printed
+// one is.
+re!(
+    NPU_NAME,
+    r"^(?:(srm|ser|pl|plas|p|s|sng|sang|b|u|orina)\s*[-—]\s*)?([^;]+?)\s*;\s*(?:c|fr|mass|subst|cat|arb|num)\b[a-z .]*$"
+);
+
+/// The specimen an NPU prefix names (`Srm-`, `U-`, `Sng-`), read only on a name in that form:
+/// `B-HCG` alone is beta-hCG, not blood.
+fn npu_specimen(folded: &str) -> Option<&'static str> {
+    Some(match NPU_NAME.captures(folded)?.get(1)?.as_str() {
+        "srm" | "ser" | "pl" | "plas" | "p" | "s" => "Ser/Plas",
+        "sng" | "sang" | "b" => "Bld",
+        "u" | "orina" => "Urine",
+        _ => return None,
+    })
+}
+
 pub fn specimen_from_name(folded: &str) -> Option<&'static str> {
+    if let Some(spec) = npu_specimen(folded) {
+        return Some(spec);
+    }
     SPECIMEN_HINT_RES
         .iter()
         .find(|(_, re)| re.is_match(folded))
@@ -275,6 +298,16 @@ pub fn group_methods(group: &str) -> HashSet<&'static str> {
 /// direkt", where the word names another analyte.
 pub fn name_keys(folded: &str) -> Vec<(String, f64, Option<&'static str>)> {
     let mut keys: Vec<(String, f64, Option<&'static str>)> = vec![(folded.to_string(), 1.0, None)];
+    if let Some(npu) = NPU_NAME.captures(folded) {
+        // a systematic name reads as its analyte, never above an exact match
+        keys.extend(
+            name_keys(npu[2].trim())
+                .into_iter()
+                .map(|(k, conf, method)| (k, conf.min(EXACT), method)),
+        );
+        let mut seen = HashSet::new();
+        return keys.into_iter().filter(|(k, _, _)| seen.insert(k.clone())).collect();
+    }
     let unwrapped = squash_exact(&PARENS.replace_all(folded, " "));
     keys.push((unwrapped.clone(), 0.98, None));
     let no_spec = squash_exact(&SPECIMEN_WORDS.replace_all(folded, " "));

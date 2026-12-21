@@ -1,0 +1,1 @@
+- **Held review rows say why.** A row held for a reason no check names, such as a patient on the report who does not match the profile, now says so. A reason every row of the document shares is said once above the rows with what to do, and a header box selects every row, also on a phone (#439).

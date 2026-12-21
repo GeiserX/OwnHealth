@@ -1,0 +1,1 @@
+- **Race coverage for label approvals and locked PDFs.** A test now holds a move or a retraction of a document while an approval of a medication labelled with it runs: the approval waits for the change, then refuses, and no stale label is applied.

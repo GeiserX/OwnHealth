@@ -13,6 +13,8 @@
 	import RecoveryCodes from './RecoveryCodes.svelte';
 	import { todayIso } from '#lib/logic/people';
 	import { createPasskey, usePasskey } from './webauthn';
+	import CountrySelect from '#lib/components/CountrySelect.svelte';
+	import { browserCountry } from '#lib/logic/country';
 
 	let { ondone = () => location.reload() }: { ondone?: () => void } = $props();
 
@@ -24,7 +26,7 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let codes = $state<string[] | null>(null);
-	let f = $state({ household_name: '', display_name: '', birth_date: '', sex_at_birth: '', country: 'ES', password: '' });
+	let f = $state({ household_name: '', display_name: '', birth_date: '', sex_at_birth: '', country: browserCountry(navigator.languages), password: '' });
 	let login = $state({ name: '', password: '', code: '' });
 	const today = todayIso();
 
@@ -116,7 +118,7 @@
 						<option value="">—</option><option value="female">{t('i2_sex_f')}</option><option value="male">{t('i2_sex_m')}</option><option value="unknown">{t('i2_sex_u')}</option>
 					</select>
 				</label>
-				<label>{t('i2_country')}<input autocomplete="country" class="p2in" bind:value={f.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} /></label>
+				<label class="su-country">{t('i2_country')}<CountrySelect bind:value={f.country} /></label>
 			</div>
 			{#if !s.passkeys_possible}
 				<label>{t('i2_pw_new')}<input class="p2in" type="password" bind:value={f.password} required minlength="12" autocomplete="new-password" /></label>
@@ -185,16 +187,20 @@
 	/* Birth date, sex and country keep their widths whatever is chosen: the row never jumps. */
 	.su-row {
 		display: grid;
-		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 64px;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 		gap: 8px;
-		align-items: end;
+		align-items: start;
 	}
 	.su-row label {
 		display: grid;
 		gap: 3px;
 		min-width: 0;
 	}
-	.su-row .p2in {
+	/* The country by name needs the whole row. */
+	.su-row .su-country {
+		grid-column: 1 / -1;
+	}
+	.su-row :global(.p2in) {
 		width: 100%;
 		box-sizing: border-box;
 	}

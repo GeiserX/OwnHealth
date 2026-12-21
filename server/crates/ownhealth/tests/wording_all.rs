@@ -29,6 +29,13 @@ const SLUGS: [&str; 4] = ["alex", "sam", "lucia", "carmen"];
 
 /// Every user-facing output we compute. One line per source.
 const SOURCES: &[(&str, Source)] = &[
+    ("fhir_recheck", |_| {
+        Box::pin(async {
+            let mut words = dict_words("i2_recheck_")?;
+            words.push(json!(ownhealth_ingest_structured::fhir::RECHECK_UNAVAILABLE));
+            Ok(words)
+        })
+    }),
     ("status", |s| Box::pin(status(s))),
     ("clinical_archive", |_| Box::pin(async { archive_words() })),
     ("fitbit_takeout", |_| Box::pin(async { fitbit_takeout_words() })),
@@ -100,6 +107,10 @@ const SOURCES: &[(&str, Source)] = &[
     ("derived_wearables", |_| Box::pin(async { dict_words("wd_") })),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
     ("apple_health_birth_date", |_| Box::pin(async { dict_words("i2_bd_") })),
+    ("search_suggestions", |_| Box::pin(async { dict_words("sg_") })),
+    ("review_select_all_scope", |_| {
+        Box::pin(async { dict_words("i2_sa_more") })
+    }),
     ("profile_identity", |_| Box::pin(async { dict_words("pid_") })),
     ("project_support", |_| {
         Box::pin(async { dict_words("st_project_support") })

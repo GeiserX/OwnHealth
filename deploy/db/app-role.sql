@@ -8,7 +8,8 @@
 -- The owner keeps the tables, so only the owner can ALTER, DISABLE TRIGGER or DROP them. The app role
 -- gets SELECT, INSERT, UPDATE, DELETE on every table, and loses UPDATE, DELETE and TRUNCATE on every
 -- table guarded by oh_append_only() (audit_event): security-privacy.md section 9. It also loses
--- INSERT on audit_chain: only the owner's trigger function writes chain links.
+-- INSERT on audit_chain and every write on stamp_floor: only their owner's trigger functions write
+-- those tables.
 \getenv app_password OWNHEALTH_APP_ROLE_PASSWORD
 \if :{?app_password}
 \else
@@ -30,3 +31,5 @@ select distinct format('revoke update, delete, truncate on %s from %I', t.tgreli
  where p.proname = 'oh_append_only' \gexec
 select format('revoke insert, update, delete, truncate on audit_chain from %I', :'app_role')
  where to_regclass('public.audit_chain') is not null \gexec
+select format('revoke insert, update, delete, truncate on stamp_floor from %I', :'app_role')
+ where to_regclass('public.stamp_floor') is not null \gexec

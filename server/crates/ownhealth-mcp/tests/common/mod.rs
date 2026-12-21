@@ -1404,7 +1404,7 @@ impl Services for Fakes {
                     lang: &row.lang,
                     specimen: None,
                     method: None,
-                    provider: None,
+                    provider: row.provider.as_deref(),
                     loinc: None,
                     household_id: None,
                     profile_id: Some(row.profile_id),

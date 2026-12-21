@@ -42,6 +42,13 @@ pub fn is_point_unassessed(has_prior_exact: bool, has_ref_bounds: bool, has_flag
     (!has_prior_exact && !has_ref_bounds && !has_flag) || (has_comparator && !has_flag)
 }
 
+/// Whether a reading can be called in range: only against a reference range or a flag the lab
+/// printed. A value judged by neither is never "ok", even when earlier readings let the change rules
+/// judge it; it reads as unassessed unless one of them calls it "watch" (issue 402).
+fn is_point_in_range_judged(has_ref_bounds: bool, has_flag: bool) -> bool {
+    has_ref_bounds || has_flag
+}
+
 /// The analyte group a row belongs to in the rules engine and trend chart: its own `alias_group`
 /// when that group is in the pack, otherwise the pack group mapped from its LOINC code.
 pub fn effective_group<'a>(pack: &'a Pack, alias_group: &'a str, loinc: Option<&str>) -> &'a str {
@@ -1126,16 +1133,21 @@ pub async fn evaluate_through(
                 put(&mut markers, m);
                 continue;
             };
+            // "In range" needs a range or the lab's own flag (issue 402). Without either, an earlier
+            // reading still lets the change rules below call the value "watch", but nothing can call
+            // it in range, so it stays unassessed.
             let has_prior_exact = p.comparable().is_some()
                 && m.points[..m.points.len() - 1]
                     .iter()
                     .any(|q| q.comparable().is_some() && q.comparable_unit() == p.comparable_unit());
+            let has_ref_bounds = p.ref_low.is_some() || p.ref_high.is_some();
             m.status = if is_point_unassessed(
                 has_prior_exact,
-                p.ref_low.is_some() || p.ref_high.is_some(),
+                has_ref_bounds,
                 p.flag.is_some(),
                 p.comparator.is_some(),
-            ) {
+            ) || !is_point_in_range_judged(has_ref_bounds, p.flag.is_some())
+            {
                 "nodata"
             } else {
                 "ok"

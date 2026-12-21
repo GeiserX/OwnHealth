@@ -474,3 +474,18 @@ ASO titre	aso_titre		curated	2026-12-06
 ASO titer	aso_titre		curated	2026-12-06
 Antistreptolysin O titre	aso_titre		curated	2026-12-06
 Antistreptolysin O titer	aso_titre		curated	2026-12-06
+25-Hydroxy Vitamin D (D2+D3)	vitamin_d_25oh		curated	2026-12-19
+Haptoglobin	haptoglobin		curated	2026-12-20
+Pancreatic amylase	amylase_pancreatic		curated	2026-12-20
+Amylase, pancreatic	amylase_pancreatic		curated	2026-12-20
+Hepatitis B surface antibody	anti_hbs		curated	2026-12-20
+Anti-HBs	anti_hbs		curated	2026-12-20
+HBsAb	anti_hbs		curated	2026-12-20
+Hepatitis B core antibody	anti_hbc		curated	2026-12-20
+Hepatitis B core total antibody	anti_hbc		curated	2026-12-20
+Anti-HBc	anti_hbc		curated	2026-12-20
+HBcAb	anti_hbc		curated	2026-12-20
+aPTT ratio	aptt_ratio		curated	2026-12-20
+APTT ratio	aptt_ratio		curated	2026-12-20
+DHEA	dhea		curated	2026-12-20
+Dehydroepiandrosterone	dhea		curated	2026-12-20
