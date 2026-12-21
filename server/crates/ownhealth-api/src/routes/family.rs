@@ -411,6 +411,17 @@ async fn invite(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Body
             "Only an owner can invite a member.",
         ));
     }
+    // Where a password is the login, the name is the login identifier: refuse one another password
+    // login already uses, as rename and enrollment do.
+    if !ownhealth_auth::password::passkeys_possible(&rt.settings.base_url)
+        && household::password_name_taken(&mut tx, body.display_name.trim(), Uuid::nil()).await?
+    {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "name_taken",
+            "Another login uses this name.",
+        ));
+    }
     let (new_user, code) =
         household::invite_member(&mut tx, household_id, uid, &body.display_name, &body.locale, claim_id)
             .await
