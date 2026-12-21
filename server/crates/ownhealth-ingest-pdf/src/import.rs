@@ -613,18 +613,22 @@ async fn import_locked(
                 .iter()
                 .find(|(page_no, bounds, _)| *page_no == cand.page_no && bounds.as_slice() == bbox)
             {
-                link_confirmed_row(&mut *conn, run_id, document_id, &cand, *observation_id).await?;
-                summary.skipped += 1;
-                bump(&mut summary, "identical_in_earlier_edition");
-                continue;
+                if link_confirmed_row(&mut *conn, run_id, document_id, &cand, *observation_id).await? {
+                    summary.skipped += 1;
+                    bump(&mut summary, "identical_in_earlier_edition");
+                    continue;
+                }
+                // the stored row was replaced while this document was read: a person decides
+                cand.checks.push(edition_row_changed());
+            } else {
+                bump(&mut summary, "copy_row_unmatched");
+                cand.checks.push(Check {
+                    name: "edition".into(),
+                    ok: false,
+                    detail: Some("the original report has no stored result for this row".into()),
+                    reason: Some("duplicate".into()),
+                });
             }
-            bump(&mut summary, "copy_row_unmatched");
-            cand.checks.push(Check {
-                name: "edition".into(),
-                ok: false,
-                detail: Some("the original report has no stored result for this row".into()),
-                reason: Some("duplicate".into()),
-            });
         }
         if let Some((_, edition)) = earlier
             && let Some(prior) = old_rows.get(&cand.observation.alias_group)
@@ -636,33 +640,38 @@ async fn import_locked(
                 && trusted_for_edition
                 && let Some(old) = unique_exact
             {
-                link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await?;
-                if old.status == "provisional" && !provisional {
-                    confirm_observation(&mut *conn, old.id).await?;
+                if link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await? {
+                    if old.status == "provisional" && !provisional {
+                        confirm_observation(&mut *conn, old.id).await?;
+                    }
+                    summary.skipped += 1;
+                    bump(&mut summary, "identical_in_earlier_edition");
+                    continue;
                 }
-                summary.skipped += 1;
-                bump(&mut summary, "identical_in_earlier_edition");
-                continue;
+                // the stored row was replaced while this document was read: a person decides,
+                // and the superseded row is no amendment target
+                cand.checks.push(edition_row_changed());
+            } else {
+                // Without an equivalent reading, only a single prior result can be
+                // designated as the target of an amendment.
+                let target = unique_exact.or(match prior.as_slice() {
+                    [old] => Some(old),
+                    _ => None,
+                });
+                if edition != EditionMatch::DifferentSample
+                    && let Some(old) = target
+                    && (exact.is_none() || old.status == "provisional")
+                {
+                    amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
+                    summary.queued += 1;
+                    bump(&mut summary, "amended_value");
+                    continue;
+                }
+                cand.checks.push(Check::fail(
+                    "edition",
+                    if exact.is_some() { "duplicate" } else { "conflict" },
+                ));
             }
-            // Without an equivalent reading, only a single prior result can be
-            // designated as the target of an amendment.
-            let target = unique_exact.or(match prior.as_slice() {
-                [old] => Some(old),
-                _ => None,
-            });
-            if edition != EditionMatch::DifferentSample
-                && let Some(old) = target
-                && (exact.is_none() || old.status == "provisional")
-            {
-                amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
-                summary.queued += 1;
-                bump(&mut summary, "amended_value");
-                continue;
-            }
-            cand.checks.push(Check::fail(
-                "edition",
-                if exact.is_some() { "duplicate" } else { "conflict" },
-            ));
         }
         // dedup level 3: the same fact (analyte, specimen time, value, lab) already stored is linked,
         // not stored twice; a maybe-same fact goes to a person. Only a row that passes every check on a
@@ -1165,6 +1174,17 @@ async fn insert_candidate(
     .bind(obs_id)
     .fetch_one(conn)
     .await?)
+}
+
+/// The failed edition check of a row whose stored result was replaced while this document was read
+/// ([`link_confirmed_row`] found it no longer live): the row waits for a person instead of being skipped.
+fn edition_row_changed() -> Check {
+    Check {
+        name: "edition".into(),
+        ok: false,
+        detail: Some("the stored result changed while this document was read".into()),
+        reason: Some("duplicate".into()),
+    }
 }
 
 /// Cites this document's row as one more source of a stored observation, when that observation is
