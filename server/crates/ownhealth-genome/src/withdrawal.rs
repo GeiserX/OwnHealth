@@ -83,8 +83,12 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
     let cites = |f: &str| {
         format!(
             "exists (select 1 from jsonb_array_elements(case when jsonb_typeof({f}.fact -> 'variants') = 'array' \
-             then {f}.fact -> 'variants' else '[]'::jsonb end) v where v ->> 'clinvar_variation_id' = \
-             {event}.variation_id::text)"
+             then {f}.fact -> 'variants' else '[]'::jsonb end) v where \
+             v ->> 'clinvar_variation_id' = {event}.variation_id::text \
+             or (v ->> 'clinvar_variation_id' is null \
+             and coalesce(v -> 'genotype' ->> 'call_state', '') = 'alt' \
+             and {event}.gene is not null \
+             and upper(coalesce({f}.gene, '')) = upper({event}.gene)))"
         )
     };
     format!(

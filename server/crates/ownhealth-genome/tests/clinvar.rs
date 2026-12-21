@@ -1068,6 +1068,97 @@ async fn an_event_matched_by_alleles_alone_leaves_with_its_finding() -> R {
     Ok(())
 }
 
+/// A legacy event from before migration 1897 (fact_id null, old = {}) matched to a finding without
+/// `clinvar_variation_id` still leaves history when that finding is withdrawn, comes back on
+/// restore, and stays visible when an active sibling in the same dataset still names it.
+#[tokio::test]
+async fn a_legacy_event_matched_by_alleles_alone_leaves_with_its_finding() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let chip = alex_chip();
+    assert!(chip["facts"][0]["variants"][0].get("clinvar_variation_id").is_none());
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+    let dataset_id: Uuid =
+        sqlx::query_scalar("select id from genome_dataset where profile_id = $1 and status = 'current'")
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+
+    // Legacy-shaped event row: fact_id is NULL and old is {} (first-run upgraded_to_plp on a trait).
+    sqlx::query(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
+         adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) \
+         values ($1, $2, 900020, 'upgraded_to_plp', 'LCT', false, false, false, '{}'::jsonb, \
+         '{\"class\":\"plp\",\"significance\":\"Likely_pathogenic\",\"stars\":2}'::jsonb, \
+         '2026-09-28', '2026-10-12', true, null)",
+    )
+    .bind(alex)
+    .bind(dataset_id)
+    .execute(&mut *c)
+    .await?;
+
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        Vec::<String>::new(),
+        "legacy allele-only event must leave history when its finding is withdrawn"
+    );
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &lct, wid, None).await?;
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+
+    // With an active sibling in the same dataset, withdrawing only one finding keeps the legacy event.
+    let mut sam_doc = sam_chip();
+    let mut sibling = sam_doc["facts"][0].clone();
+    let vrs = sibling["variants"][0]["vrs_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    sibling["id"] = json!(ownhealth_genome::fact_id("risk_marker", "LCT", &vrs));
+    sibling["category"] = json!("risk_marker");
+    sibling["summary"] = json!("Second LCT finding without clinvar_variation_id.");
+    if let Some(facts) = sam_doc["facts"].as_array_mut() {
+        facts.push(sibling.clone());
+    }
+    e.seed(&mut c, "sam", &sam_doc, &[]).await?;
+    let sam = e.profile("sam");
+    let sam_ds: Uuid = sqlx::query_scalar("select id from genome_dataset where profile_id = $1 and status = 'current'")
+        .bind(sam)
+        .fetch_one(&mut *c)
+        .await?;
+    sqlx::query(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
+         adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) \
+         values ($1, $2, 900020, 'upgraded_to_plp', 'LCT', false, false, false, '{}'::jsonb, \
+         '{\"class\":\"plp\",\"significance\":\"Likely_pathogenic\",\"stars\":2}'::jsonb, \
+         '2026-09-28', '2026-10-12', true, null)",
+    )
+    .bind(sam)
+    .bind(sam_ds)
+    .execute(&mut *c)
+    .await?;
+    let sam_sibling = sibling["id"].as_str().unwrap_or_default().to_string();
+    ownhealth_genome::withdrawal::withdraw(&mut c, sam, &sam_sibling, "a lab artefact", None).await?;
+    assert_eq!(
+        shown_kinds(&mut c, sam, 900020).await?,
+        vec!["upgraded_to_plp".to_string()],
+        "legacy event must remain visible when an active sibling still names it"
+    );
+    Ok(())
+}
+
 /// Two findings of one dataset cite the same ClinVar record and one of them is withdrawn: the event the
 /// comparison tied to the other one stays in the history.
 #[tokio::test]
