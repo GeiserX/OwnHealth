@@ -579,19 +579,6 @@ fn span_reason(gate: &Gate) -> Option<&'static str> {
     (!gate.sensitive).then_some("sensitive")
 }
 
-/// The fixed spans this gate withholds around [start, end]: the sensitive genes, and for a minor the
-/// carrier-panel genes too. Never the person's own findings (genomics.md 6, 7).
-fn gated_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<&'static GeneSpan> {
-    let Some(why) = span_reason(gate) else {
-        return Vec::new();
-    };
-    let mut hits = spans_overlapping(chrom, start, end);
-    if why == "minor" {
-        hits.extend(carrier_spans_overlapping(chrom, start, end));
-    }
-    hits
-}
-
 fn withheld(query: &str, why: &str, variant: Value) -> Value {
     let limitation = if why == "minor" {
         WITHHELD_MINOR_NOTE
@@ -766,17 +753,14 @@ pub async fn lookup(
     let mut site = match resolve(&mut *conn, &rows, rsid, hgvs).await? {
         Ok(s) => s,
         Err(e) => {
-            // Only after public resolution fails: withhold a directly protected or unplaceable
-            // site without returning any fields from the fact. A deletion starting outside the
-            // span still contributes nothing to identifier resolution.
-            if excluded.iter().flat_map(variants).any(|v| {
-                let pos = int_of(v.get("pos"));
-                matches_query(v, rsid, hgvs)
-                    && v["chrom"]
-                        .as_str()
-                        .and_then(norm_chrom)
-                        .is_none_or(|chrom| !gated_spans(gate, &chrom, pos, pos).is_empty())
-            }) {
+            // Only after public resolution fails: an unplaceable-chromosome fact still answers via
+            // `unplaced`. Placed excluded facts (in a withheld span or its flank) never alter failed
+            // resolution, so a genome with the protected fact and one without answer identically.
+            if excluded
+                .iter()
+                .flat_map(variants)
+                .any(|v| matches_query(v, rsid, hgvs) && v["chrom"].as_str().and_then(norm_chrom).is_none())
+            {
                 return Ok(unplaced(query, gate));
             }
             return Ok(Err(e));
