@@ -4,8 +4,9 @@
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
+use ownhealth_core::access::Permission;
 use ownhealth_core::fhir::{Received, ValuePart, sent_ucum};
-use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
+use ownhealth_core::jobs::{self, Job, JobContext, JobError};
 pub use ownhealth_core::observations::{BoundsSource, RefBasis};
 use ownhealth_core::observations::{
     CommitOptions, Edited, EffectiveTiming, Observation, ObservationIn, register_judge,
@@ -81,6 +82,20 @@ pub struct JudgingContext {
 }
 
 impl JudgingContext {
+    /// A delegated review must not reveal changes to private profile facts through range selection.
+    pub fn for_normalization(
+        timing: EffectiveTiming,
+        sex: Option<&str>,
+        birth: Option<NaiveDate>,
+        reviewer: Option<&Permission>,
+    ) -> Self {
+        if reviewer.is_some_and(|permission| !permission.can_manage()) {
+            Self::new(timing, None, None)
+        } else {
+            Self::new(timing, sex, birth)
+        }
+    }
+
     pub fn new(timing: EffectiveTiming, sex_at_birth: Option<&str>, birth_date: Option<NaiveDate>) -> Self {
         JudgingContext {
             timing,
@@ -126,12 +141,12 @@ impl JudgingContext {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, false, false, None).await
+    normalize_with_previous(conn, row, None, None, None, false, false, None, None).await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, true, false, None).await
+    normalize_with_previous(conn, row, None, None, None, true, false, None, None).await
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -174,6 +189,40 @@ pub async fn has_fhir_bounds(conn: &mut PgConnection, obs_id: Uuid) -> Result<bo
     .bind(obs_id)
     .fetch_one(&mut *conn)
     .await?)
+}
+
+/// The rows a stored observation's timing came from: itself, and each row it superseded for as long
+/// as the instant and its zone stayed the same. `$1` is the observation's id.
+const SAME_TIMING_CHAIN: &str = "with recursive chain (id, src_id, supersedes, effective_at, off) as ( \
+         select id, src_id, supersedes, effective_at, effective_offset_minutes from observation \
+         where id = $1 and effective_precision = 'exact' \
+         union \
+         select p.id, p.src_id, p.supersedes, p.effective_at, p.effective_offset_minutes \
+         from observation p join chain c on p.id = c.supersedes \
+         where p.effective_precision = 'exact' and p.effective_at = c.effective_at \
+           and p.effective_offset_minutes is not distinct from c.off \
+     )";
+
+/// True when `obs_id`'s exact time is a FHIR measurement instant: it, or a row it corrected without
+/// moving that time, came from `fhir_import`. A value-only correction keeps the instant it was sent
+/// with, so duplicates are still matched by instant, never by wall clock (#433).
+pub async fn fhir_timing(conn: &mut PgConnection, obs_id: Uuid) -> Result<bool> {
+    // only constant text is formatted in: the id is bound
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        "{SAME_TIMING_CHAIN} select exists (select 1 from chain c join src s on s.id = c.src_id \
+         where s.kind = 'fhir_import')"
+    )))
+    .bind(obs_id)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// Whether a row keeps the exact time, zone included, of the stored row it corrects.
+fn same_instant(timing: EffectiveTiming, old: &Observation) -> bool {
+    timing.precision() == ownhealth_core::observations::EffectivePrecision::Exact
+        && old.effective_precision == "exact"
+        && timing.at() == old.effective_at
+        && old.effective_offset_minutes == i16::try_from(timing.at().offset().local_minus_utc() / 60).ok()
 }
 
 /// Whether a stored row's code came from its source: a structured import, or a FHIR file a person
@@ -223,6 +272,7 @@ pub async fn normalize_correction_edited(
         false,
         loinc_edited,
         None,
+        None,
     )
     .await
 }
@@ -233,6 +283,7 @@ pub async fn normalize_received_row(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
     received: &crate::Received,
+    reviewer: Option<&Permission>,
 ) -> Result<Normalized> {
     // the printed text still says whether it reads two ways ("1.200" in a Spanish resource)
     let printed = parse_value(row.printed_value, known_lang(Some(row.lang)), row.printed_unit)?;
@@ -252,6 +303,7 @@ pub async fn normalize_received_row(
         false,
         false,
         received.value_ucum.as_deref(),
+        reviewer,
     )
     .await
 }
@@ -266,6 +318,7 @@ async fn normalize_with_previous(
     pdf: bool,
     loinc_edited: bool,
     unit_ucum: Option<&str>,
+    reviewer: Option<&Permission>,
 ) -> Result<Normalized> {
     // a regional tag (`es-ES`, `es-419`) reads as its language, as the judge and rederive read it
     let row = &RowIn {
@@ -322,7 +375,7 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    let ctx = JudgingContext::new(row.timing, prof.sex_at_birth.as_deref(), prof.birth_date);
+    let ctx = JudgingContext::for_normalization(row.timing, prof.sex_at_birth.as_deref(), prof.birth_date, reviewer);
     let literal_result = pdf && is_literal_result(row.printed_value);
     // Even a replacement range is copied from the report. Only an unchanged range reuses
     // stored bounds and basis. Without a report, use the entry language.
@@ -501,7 +554,13 @@ async fn normalize_with_previous(
         derived.alias_group.clone_from(&old.alias_group);
         derived.method.clone_from(&old.method);
     }
-    checks.extend(duplicates(&mut *conn, row, &derived, &pv).await?);
+    // A correction that keeps a FHIR reading's instant keeps its FHIR timing too (#433).
+    let fhir = match previous {
+        _ if received.is_some() => true,
+        Some(old) if same_instant(row.timing, old) => fhir_timing(&mut *conn, old.id).await?,
+        _ => false,
+    };
+    checks.extend(duplicates(&mut *conn, row, &derived, &pv, fhir, reviewer).await?);
     let mut basis = resolved.basis().clone();
     if keep_prev_identity {
         basis.keep_identity = true;
@@ -560,6 +619,8 @@ struct Accepted {
     value_cmp: Option<String>,
     method: Option<String>,
     document_id: Option<Uuid>,
+    category: String,
+    sensitivity: Vec<String>,
 }
 
 /// True when two units read on one scale: the same UCUM code, or codes of one dimension that convert
@@ -587,22 +648,35 @@ async fn duplicates(
     row: &RowIn<'_>,
     derived: &Derived,
     pv: &ParsedValue,
+    fhir: bool,
+    reviewer: Option<&Permission>,
 ) -> Result<Vec<Check>> {
     let (profile_id, effective_at, document_id) = (row.profile_id, row.timing.at(), row.document_id);
-    // When both sides state their timing, exact times match by instant, or by the same wall-clock
-    // time when at least one side is stored at +00:00 (a PDF prints its time without a zone and is
-    // stored there); two times with real, different zones never match by wall clock. Any other
-    // pair matches by calendar day. A legacy row ('unspecified', on either side) has no zone, so no
+    // Two exact FHIR times match only by instant, also after a correction kept a FHIR row's instant
+    // (the chain below, as `fhir_timing` reads it for the incoming row). Other sources also match by
+    // the same wall-clock time when at least one side is stored at +00:00 (a PDF prints its time
+    // without a zone and is stored there); two times with real, different zones never match by wall
+    // clock. Any other pair matches by calendar day. A legacy row ('unspecified', on either side) has no zone, so no
     // day rule is right for it: it keeps the old rule, 24 hours either side of the incoming
     // instant, bound as fixed instants so the session's time zone never changes the window.
     let rows: Vec<Accepted> = sqlx::query_as(
         "select id, value_canonical, unit_canonical, value_num, unit_ucum, printed_unit, value_code, value_cmp, \
-         method, document_id from observation \
+         method, document_id, category, sensitivity from observation \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
          and superseded_at is null and case \
            when effective_precision = 'unspecified' or $4 = 'unspecified' then effective_at between $5 and $6 \
            when effective_precision = 'exact' and $4 = 'exact' then effective_at = $3 \
-             or ((effective_offset_minutes = 0 or $9 = 0) \
+             or ((not $10 or not exists ( \
+                 with recursive chain (id, src_id, supersedes, effective_at, off) as ( \
+                   select observation.id, observation.src_id, observation.supersedes, observation.effective_at, \
+                     observation.effective_offset_minutes \
+                   union \
+                   select p.id, p.src_id, p.supersedes, p.effective_at, p.effective_offset_minutes \
+                   from observation p join chain c on p.id = c.supersedes \
+                   where p.effective_precision = 'exact' and p.effective_at = c.effective_at \
+                     and p.effective_offset_minutes is not distinct from c.off) \
+                 select 1 from chain c join src s on s.id = c.src_id where s.kind = 'fhir_import')) \
+               and (effective_offset_minutes = 0 or $9 = 0) \
                and (effective_at at time zone 'UTC') + effective_offset_minutes * interval '1 minute' = $7) \
            else effective_date = $8 end \
          order by effective_at, id",
@@ -617,6 +691,7 @@ async fn duplicates(
     // the calendar date the row is stored with (a date-only row keeps its own)
     .bind(row.timing.calendar_date())
     .bind(effective_at.offset().local_minus_utc() / 60)
+    .bind(fhir)
     .fetch_all(conn)
     .await?;
     if rows.is_empty() {
@@ -626,6 +701,12 @@ async fn duplicates(
     let mut conflict: Option<Uuid> = None;
     let mut uncertain: Option<Uuid> = None;
     for r in &rows {
+        if let Some(permission) = reviewer {
+            let scope = ownhealth_core::observations::category_scope(&r.category);
+            if !permission.has(scope) || (!r.sensitivity.is_empty() && !permission.may_read_sensitive(scope)) {
+                continue;
+            }
+        }
         if blank(&r.method) != blank(&derived.method) {
             continue;
         }
@@ -2884,12 +2965,13 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             },
         )
         .await?;
+        // a rebuild that is already running may have read the rows this replaced (#375)
         let key = format!("state.rebuild:{pid}");
-        jobs::enqueue(
+        jobs::enqueue_after_commit(
             &mut *conn,
             "state.rebuild",
             &json!({"profile_id": pid.to_string()}),
-            EnqueueOptions::dedupe(&key),
+            &key,
         )
         .await?;
     }

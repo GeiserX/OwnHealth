@@ -98,7 +98,16 @@ export function errorName(message: string): string | null {
  * The dict key that says this error in plain words, or null to show the server's own message.
  * `has` tells whether a key exists in the dict.
  */
+// Raw genome data is refused with the same code as any unknown file, but the person needs to hear what to
+// run instead, so these messages win over the code.
+const BEFORE_CODE: [RegExp, string][] = [
+	[/OwnHealth does not analyse raw genome data/i, 'err_genome_raw'],
+	[/a VCF that is not bgzipped/i, 'err_genome_raw'],
+	[/a VCF or index on its own/i, 'err_genome_vcf_alone'],
+];
+
 export function errKey(code: string | null | undefined, message: string, has: (k: string) => boolean): string | null {
+	for (const [re, key] of BEFORE_CODE) if (re.test(message) && has(key)) return key;
 	if (code && has('err_' + code)) return 'err_' + code;
 	if (errorName(message) === 'PasswordError') return 'err_pdf_password';
 	const m = stripErrorName(message);

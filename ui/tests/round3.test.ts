@@ -47,16 +47,14 @@ function patterns(file: string): { file: string; value: string }[] {
 	return found;
 }
 
-test('country inputs: the pattern reaching the browser accepts ES and refuses E2', () => {
+test('country fields: every form picks a country by name, none takes typed letters', () => {
 	const root = new URL('../src', import.meta.url).pathname;
 	const all = svelteFiles(root).flatMap(patterns);
-	const country = all.filter((p) => /family\/\+page|LoginScreen/.test(p.file));
-	assert.equal(country.length, 2, 'family and first-run setup both have a country pattern');
-	for (const p of country) {
-		assert.equal(p.value, '[A-Za-z]{2}', p.file);
-		const re = new RegExp(`^(?:${p.value})$`, 'v');
-		assert.ok(re.test('ES'), `${p.file}: ES must be valid`);
-		assert.ok(!re.test('E2'), `${p.file}: E2 must be refused`);
+	// the two-letter text box is gone: a typed code (or the old fixed ES) never reaches the server
+	assert.deepEqual(all.filter((p) => p.value === '[A-Za-z]{2}'), [], 'no two-letter country box is left');
+	for (const f of ['routes/family/+page.svelte', 'routes/settings/+page.svelte', 'lib/components/pages2/LoginScreen.svelte']) {
+		const src = readFileSync(`${root}/${f}`, 'utf8');
+		assert.match(src, /<CountrySelect bind:value=/, `${f} uses the country picker`);
 	}
 	// No pattern anywhere may be cut by a stray expression.
 	for (const p of all) assert.doesNotThrow(() => new RegExp(p.value, 'v'), p.file);

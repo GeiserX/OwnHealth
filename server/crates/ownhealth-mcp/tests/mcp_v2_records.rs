@@ -2293,6 +2293,61 @@ async fn a_printed_range_and_flag_can_be_added_corrected_and_cleared() -> R {
     Ok(())
 }
 
+/// A printed flag belongs to the value printed beside it (#370): a correction of the value or the
+/// unit that leaves `flag` out drops it, as hand entry and structured corrections do, so 5.1 mmol/L
+/// never shows the "N" printed beside 95 mg/dL. A flag sent with the correction wins, and an edit
+/// that keeps the value and unit keeps the flag.
+#[tokio::test]
+async fn a_value_or_unit_correction_drops_the_flag_printed_beside_the_old_value() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let queued = add_observation(
+        &mcp,
+        json!({"name": "Synthetic count", "value": "95", "unit": "mg/dL", "range": "70 - 100", "flag": "N",
+               "category": "lab", "timing": {"date": "2024-03-03"}}),
+    )
+    .await?
+    .ok();
+    let first = accept_correction(&w, queued).await?;
+    let flag = async |id| -> anyhow::Result<Option<String>> {
+        let saved = get_observation(&mut *w.conn().await?, id).await?;
+        Ok(saved.ok_or_else(|| anyhow::anyhow!("observation {id}"))?.printed_flag)
+    };
+    assert_eq!(flag(first).await?.as_deref(), Some("N"));
+
+    // only the printed range changes, the value and unit stay: the flag stays
+    let queued = propose_correction(&mcp, first, json!({"range": "70 - 110"}))
+        .await?
+        .ok();
+    let kept = accept_correction(&w, queued).await?;
+    assert_eq!(flag(kept).await?.as_deref(), Some("N"));
+
+    // a new value and unit with no flag: the old flag goes
+    let queued = propose_correction(&mcp, kept, json!({"value": "5.1", "unit": "mmol/L"}))
+        .await?
+        .ok();
+    let second = accept_correction(&w, queued).await?;
+    let corrected = get_observation(&mut *w.conn().await?, second)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected"))?;
+    assert_eq!(corrected.printed_flag, None);
+    assert_ne!(
+        corrected.interpretation.as_deref(),
+        Some("N"),
+        "{:?}",
+        corrected.interpretation
+    );
+
+    // a new value with a flag sent: the sent flag is stored
+    let queued = propose_correction(&mcp, second, json!({"value": "6.2", "flag": "H"}))
+        .await?
+        .ok();
+    let third = accept_correction(&w, queued).await?;
+    assert_eq!(flag(third).await?.as_deref(), Some("H"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn printed_range_and_flag_reject_blank_edits() -> R {
     let w = world().await?;
@@ -3236,6 +3291,100 @@ async fn an_older_note_change_without_its_note_is_refused_at_approval() -> R {
             .fetch_one(&w.db.pool)
             .await?;
         assert_eq!(open, "open", "{mode}");
+    }
+    Ok(())
+}
+
+/// Wait until another backend of this test's database waits on a lock.
+async fn until_a_backend_waits_on_a_lock(pool: &sqlx::PgPool) -> R {
+    for _ in 0..600 {
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where datname = current_database() \
+             and pid <> pg_backend_pid() and wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if waiting > 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("no backend waited on a lock")
+}
+
+/// An approval of a medication whose label names a document waits while a move or a retraction of
+/// that document holds its locks, and then refuses: the label it was proposed with no longer names a
+/// document of the profile, so no label is applied (#325).
+#[tokio::test]
+async fn a_label_approval_waits_for_a_move_or_retraction_of_its_document_and_applies_no_stale_label() -> R {
+    use ownhealth_ingest_structured::retract::{WithdrawOp, retract_locked_document_facts};
+    for change in ["move", "retract"] {
+        let w = world().await?;
+        let mcp = w.connect(&w.tok().await?).await?;
+        let name = format!("Synthetic labelled medicine {change}");
+        let queued = mcp
+            .call(
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "medication", "op": "add",
+                    "fields": {"name": name, "label_document_id": w.doc_id}
+                }),
+            )
+            .await?
+            .ok();
+        assert_eq!(queued["data"]["status"], "queued_for_review", "{change}: {queued}");
+        let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
+
+        // the change of the document holds its locks: the source profile, the destination and the row
+        let mut mover = w.db.pool.begin().await?;
+        let to = (change == "move").then(|| w.pid("sam"));
+        let locked = ownhealth_core::review_locks::lock_document_for_change(&mut mover, w.doc_id, to).await?;
+
+        let (rt, pool) = (w.rt.clone(), w.db.pool.clone());
+        let reviewer = Principal::session(w.user("alex"), w.family.household_id);
+        let approval = tokio::spawn(async move {
+            let mut tx = pool.begin().await?;
+            let ids = change::accept_queued(&mut tx, &rt, &reviewer, proposal, None)
+                .await
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+            tx.commit().await?;
+            anyhow::Ok(ids)
+        });
+        until_a_backend_waits_on_a_lock(&w.db.pool).await?;
+        assert!(
+            !approval.is_finished(),
+            "{change}: the approval did not wait for the document's change"
+        );
+
+        let (op, reason) = match change {
+            "move" => (WithdrawOp::Move, "document moved to another profile"),
+            _ => (WithdrawOp::Retract, "entered in error"),
+        };
+        retract_locked_document_facts(&mut mover, w.doc_id, reason, &locked, true, op).await?;
+        let sql = match change {
+            "move" => "update document set profile_id = $2 where id = $1",
+            _ => {
+                "update document set status = 'retracted', status_reason = 'entered in error' where id = $1 and $2::uuid is null"
+            }
+        };
+        sqlx::query(sql).bind(w.doc_id).bind(to).execute(&mut *mover).await?;
+        mover.commit().await?;
+
+        let outcome = approval.await?;
+        assert!(outcome.is_err(), "{change}: a stale label applied: {outcome:?}");
+        let labels: i64 = sqlx::query_scalar("select count(*) from medication_label where document_id = $1")
+            .bind(w.doc_id)
+            .fetch_one(&w.db.pool)
+            .await?;
+        assert_eq!(labels, 0, "{change}");
+        let added: i64 = sqlx::query_scalar("select count(*) from medication_statement where name = $1")
+            .bind(&name)
+            .fetch_one(&w.db.pool)
+            .await?;
+        assert_eq!(
+            added, 0,
+            "{change}: the medication was added with a label it can no longer name"
+        );
     }
     Ok(())
 }

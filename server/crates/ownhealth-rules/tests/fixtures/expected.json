@@ -511,7 +511,8 @@
   "cpic": {
    "source": "CPIC API https://api.cpicpgx.org/v1",
    "license": "CC0-1.0 (https://github.com/cpicpgx/cpic-data/blob/main/LICENSE.md)",
-   "retrieved": "2026-11-07"
+   "retrieved": "2026-11-07",
+   "sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
   }
  },
  "bodies": {
@@ -7529,7 +7530,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -7577,7 +7579,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -7623,7 +7626,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -7669,7 +7673,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -7717,7 +7722,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -7765,7 +7771,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -7811,7 +7818,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -7857,7 +7865,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -7951,7 +7960,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -8045,7 +8055,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -8093,7 +8104,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -8141,7 +8153,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -8255,7 +8268,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -8369,7 +8383,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -8468,7 +8483,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -8567,7 +8583,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -8613,7 +8630,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -8659,7 +8677,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -8744,7 +8763,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -8829,7 +8849,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -8879,7 +8900,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -8929,7 +8951,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -8977,7 +9000,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -9025,7 +9049,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -9071,7 +9096,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -9117,7 +9143,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -9222,7 +9249,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -9327,7 +9355,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -9484,7 +9513,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -9641,7 +9671,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -9714,7 +9745,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -9787,7 +9819,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -9833,7 +9866,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -9879,7 +9913,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -9927,7 +9962,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -9975,7 +10011,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -10080,7 +10117,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -10185,7 +10223,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -10231,7 +10270,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -10277,7 +10317,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -10323,7 +10364,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -10369,7 +10411,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -10415,7 +10458,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -10461,7 +10505,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -10546,7 +10591,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -10631,7 +10677,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -10677,7 +10724,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -10723,7 +10771,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -10769,7 +10818,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -10815,7 +10865,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -10861,7 +10912,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -10907,7 +10959,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -10953,7 +11006,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -10999,7 +11053,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -11047,7 +11102,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -11095,7 +11151,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -11212,7 +11269,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -11329,7 +11387,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -11375,7 +11434,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -11421,7 +11481,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -11520,7 +11581,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -11619,7 +11681,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -11665,7 +11728,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -11711,7 +11775,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -11757,7 +11822,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -11803,7 +11869,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -11849,7 +11916,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -11895,7 +11963,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -11941,7 +12010,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -11987,7 +12057,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -12033,7 +12104,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -12079,7 +12151,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -12127,7 +12200,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -12175,7 +12249,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -12292,7 +12367,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -12409,7 +12485,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -12457,7 +12534,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -12505,7 +12583,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -12551,7 +12630,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -12597,7 +12677,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -12714,7 +12795,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -12831,7 +12913,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -12892,7 +12975,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -12953,7 +13037,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -13003,7 +13088,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -13053,7 +13139,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -13099,7 +13186,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -13145,7 +13233,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -13259,7 +13348,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -13373,7 +13463,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -13419,7 +13510,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -13465,7 +13557,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -13581,7 +13674,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -13697,7 +13791,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -13802,7 +13897,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -13907,7 +14003,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -14021,7 +14118,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -14135,7 +14233,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -14208,7 +14307,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -14281,7 +14381,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -14329,7 +14430,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -14377,7 +14479,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -14423,7 +14526,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -14469,7 +14573,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -14568,7 +14673,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -14667,7 +14773,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -14713,7 +14820,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -14759,7 +14867,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -14832,7 +14941,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -14905,7 +15015,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -15013,7 +15124,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -15121,7 +15233,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -15210,7 +15323,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -15299,7 +15413,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -15330,7 +15445,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -15361,7 +15477,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -15390,7 +15507,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -15419,7 +15537,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -15450,7 +15569,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -15481,7 +15601,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -15510,7 +15631,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -15539,7 +15661,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -15601,7 +15724,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -15663,7 +15787,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -15739,7 +15864,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -15815,7 +15941,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -15883,7 +16010,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -15951,7 +16079,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -16033,7 +16162,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -16115,7 +16245,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -16144,7 +16275,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -16173,7 +16305,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -16241,7 +16374,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -16309,7 +16443,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -16342,7 +16477,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -16375,7 +16511,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -16406,7 +16543,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -16437,7 +16575,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -16466,7 +16605,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -16495,7 +16635,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -16539,7 +16680,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -16583,7 +16725,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -16663,7 +16806,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -16743,7 +16887,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -16828,7 +16973,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -16913,7 +17059,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -16942,7 +17089,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -16971,7 +17119,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17002,7 +17151,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17033,7 +17183,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17077,7 +17228,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17121,7 +17273,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17150,7 +17303,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17179,7 +17333,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17208,7 +17363,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17237,7 +17393,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17266,7 +17423,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17295,7 +17453,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17363,7 +17522,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17431,7 +17591,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17460,7 +17621,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17489,7 +17651,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17518,7 +17681,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17547,7 +17711,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17576,7 +17741,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17605,7 +17771,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17634,7 +17801,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17663,7 +17831,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17694,7 +17863,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17725,7 +17895,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17781,7 +17952,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17837,7 +18009,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17866,7 +18039,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -17895,7 +18069,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -17977,7 +18152,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18059,7 +18235,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18088,7 +18265,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18117,7 +18295,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18146,7 +18325,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18175,7 +18355,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18204,7 +18385,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18233,7 +18415,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18262,7 +18445,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18291,7 +18475,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18320,7 +18505,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18349,7 +18535,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18409,7 +18596,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18469,7 +18657,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18525,7 +18714,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18581,7 +18771,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18641,7 +18832,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18701,7 +18893,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18730,7 +18923,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18759,7 +18953,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18815,7 +19010,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -18871,7 +19067,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -18944,7 +19141,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19017,7 +19215,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -19050,7 +19249,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19083,7 +19283,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -19112,7 +19313,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19141,7 +19343,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -19209,7 +19412,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19277,7 +19481,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -19306,7 +19511,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19335,7 +19541,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -19405,7 +19612,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19475,7 +19683,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -19519,7 +19728,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19563,7 +19773,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -19631,7 +19842,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19699,7 +19911,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -19755,7 +19968,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19811,7 +20025,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -19871,7 +20086,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19931,7 +20147,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -19960,7 +20177,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -19989,7 +20207,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -20071,7 +20290,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -20153,7 +20373,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -20182,7 +20403,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -20211,7 +20433,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -20296,7 +20519,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -20381,7 +20605,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -20412,7 +20637,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -20443,7 +20669,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -20515,7 +20742,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -20587,7 +20815,8 @@
     "by_scope": []
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Información de tus registros, no un consejo médico. Para comentar con quien lo prescribe."
   },
@@ -20669,7 +20898,8 @@
     ]
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -20748,7 +20978,8 @@
     ]
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   },
@@ -20798,7 +21029,8 @@
     ]
    },
    "db_versions": {
-    "cpic": "2026-11-07"
+    "cpic": "2026-11-07",
+    "cpic_sha256": "a56a21fbfdf1b28c4b66194e31b9f6c575cdbe088362fdc723503aaf8e3e0d09"
    },
    "notice": "Information from your records, not medical advice. To discuss with your prescriber."
   }

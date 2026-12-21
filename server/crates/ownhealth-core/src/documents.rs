@@ -292,7 +292,37 @@ fn classify_zip(reader: impl Read + Seek) -> UploadKind {
     if kind == "unknown" && strava_manifest(&archive).is_some() {
         return "strava_zip";
     }
+    if kind == "unknown" && chip_in_zip(&mut archive) {
+        return crate::genome_raw::CHIP;
+    }
     kind
+}
+
+/// A vendor's ZIP of a consumer DNA chip export: one of its first few text members reads as one.
+fn chip_in_zip<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> bool {
+    let mut tried = 0;
+    for index in 0..archive.len() {
+        let Some(Ok(name)) = archive.name_for_index(index) else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if !(lower.ends_with(".txt") || lower.ends_with(".csv")) {
+            continue;
+        }
+        tried += 1;
+        if tried > 5 {
+            return false;
+        }
+        let mut head = Vec::with_capacity(4096);
+        let read = archive
+            .by_index(index)
+            .map_err(std::io::Error::other)
+            .and_then(|member| member.take(4096).read_to_end(&mut head));
+        if read.is_ok() && crate::genome_raw::is_chip_text(&head) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Find activities.csv beside the activities folder, including in a repacked export with a wrapper
@@ -450,6 +480,10 @@ fn sniff_with_zip(filename: &str, head: &[u8], zip_kind: impl FnOnce() -> Upload
     if name.ends_with(".tbi") {
         return "tbi";
     }
+    // reads and alignments: a gzipped FASTQ or a BAM would otherwise read as a gzipped VCF
+    if let Some(kind) = crate::genome_raw::reads_kind(&name, head) {
+        return kind;
+    }
     // a FIT activity file (slice 29), as the device wrote it or gzipped: before the gzip rule below
     if is_fit_header(head) {
         return "fit";
@@ -484,6 +518,13 @@ fn sniff_with_zip(filename: &str, head: &[u8], zip_kind: impl FnOnce() -> Upload
     // importer too, which refuses it with what to do.
     if is_clinical_document(head) || utf16_text(head).is_some_and(|t| is_clinical_document(t.as_bytes())) {
         return "ccda";
+    }
+    // raw genome data OwnGenome reads, not OwnHealth: refused with what to run instead
+    if crate::genome_raw::is_vcf_text(head) {
+        return crate::genome_raw::VCF_TEXT;
+    }
+    if crate::genome_raw::is_chip_text(head) {
+        return crate::genome_raw::CHIP;
     }
     // csv (slice 28): a CGM export, by the text of its header row
     if let Some(kind) = sniff_cgm_csv(head) {
@@ -1543,7 +1584,16 @@ fn refusal(filename: &str, kind: UploadKind, has_facts: bool) -> Result<()> {
         "unknown" => "not a PDF, image, Apple Health export, FHIR bundle or genome facts file",
         "zip_directory_limit" => "this ZIP holds too many files to import",
         "broken_zip" => "this ZIP could not be read; it may be incomplete",
-        "vcf" | "tbi" if !has_facts => "upload it together with its genome-facts.json",
+        "vcf" | "tbi" if !has_facts => {
+            return Err(Error::Upload(format!(
+                "{filename}: {}",
+                crate::genome_raw::lone_vcf_refusal()
+            )));
+        }
+        crate::genome_raw::CHIP | crate::genome_raw::READS | crate::genome_raw::VCF_TEXT => {
+            let why = crate::genome_raw::refusal(kind).unwrap_or_default();
+            return Err(Error::Upload(format!("{filename}: {why}")));
+        }
         "vcf" | "tbi" | "pdf" | "image" => return Ok(()),
         // archive sidecars and support files are filed as documents, with no import job
         crate::archive::FORMAT | "archive_support" => return Ok(()),
@@ -2208,6 +2258,22 @@ pub async fn rekey_document(
 mod tests {
     use super::*;
 
+    /// #450: a clinical archive's notes file that names a DNA vendor is kept as a supporting file; a
+    /// real chip export in the same archive is still refused with its own reason.
+    #[test]
+    fn an_archive_notes_file_naming_a_vendor_is_supporting() {
+        let notes = b"# MyHeritage report\n\nKit ordered in 2024. Results discussed at the visit.\n";
+        let kind = upload_kind(
+            "myheritage-notes.md",
+            std::io::Cursor::new(notes.to_vec()),
+            IntakePolicy::Archive,
+        );
+        assert_eq!(kind.ok(), Some("archive_support"));
+        let chip = b"#AncestryDNA raw data download\nrsid\tchromosome\tposition\tallele1\tallele2\nrs100000001\t1\t10001\tA\tA\n";
+        let kind = upload_kind("dna.txt", std::io::Cursor::new(chip.to_vec()), IntakePolicy::Archive);
+        assert!(kind.is_err());
+    }
+
     /// The SQL rule (`oh_document_is_sensitive`, as the last migration that defines it leaves it)
     /// reads every health log table through its sources: a dose read from a file keeps that file
     /// closed, for document access and the family views alike.
@@ -2353,6 +2419,53 @@ mod tests {
         assert_eq!(sniff("b.json", b"\n{\"resourceType\":\"Bundle\"}", None), "fhir_json");
         assert_eq!(sniff("b.json", b"{\"a\":1}", None), "unknown");
         assert_eq!(sniff("b.txt", b"hello", None), "unknown");
+    }
+
+    #[test]
+    fn raw_genome_data_is_named_and_refused_with_what_to_run() {
+        // Made-up rows, from no person.
+        let chip = b"# This data file generated by 23andMe at: Mon Jan 01 00:00:00 2024\nrs100000001\t1\t10001\tAA\n";
+        assert_eq!(sniff("genome_x_v5_Full.txt", chip, None), "genome_chip");
+        assert_eq!(sniff("reads_R1.fastq.gz", b"\x1f\x8b\x08", None), "genome_reads");
+        assert_eq!(sniff("sample.bam", b"\x1f\x8b\x08", None), "genome_reads");
+        assert_eq!(sniff("sample.cram", b"CRAM\x03\x01", None), "genome_reads");
+        assert_eq!(sniff("sample.vcf", b"##fileformat=VCFv4.2\n", None), "genome_vcf_text");
+        // a bgzipped VCF stays a VCF
+        assert_eq!(sniff("sample.vcf.gz", b"\x1f\x8b\x08", None), "vcf");
+        for (name, kind) in [
+            ("genome.txt", "genome_chip"),
+            ("s.bam", "genome_reads"),
+            ("s.vcf", "genome_vcf_text"),
+            ("s.vcf.gz", "vcf"),
+        ] {
+            let refused = refuse_uploads([name], &[kind])
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                refused.starts_with(&format!("{name}: ")) && refused.contains("OwnGenome"),
+                "{refused}"
+            );
+        }
+        // beside a facts file a VCF is attached, as before
+        assert!(refuse_uploads(["f.json", "s.vcf.gz"], &["genome_facts", "vcf"]).is_ok());
+    }
+
+    fn one_member_zip(name: &str, body: &[u8]) -> zip::result::ZipResult<std::io::Cursor<Vec<u8>>> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+        std::io::Write::write_all(&mut zip, body)?;
+        let mut out = zip.finish()?;
+        out.set_position(0);
+        Ok(out)
+    }
+
+    #[test]
+    fn a_vendor_zip_of_a_chip_export_is_a_chip_file() -> zip::result::ZipResult<()> {
+        let chip = b"#AncestryDNA raw data download\nrsid\tchromosome\tposition\tallele1\tallele2\nrs100000001\t1\t10001\tA\tA\n";
+        assert_eq!(classify_zip(one_member_zip("AncestryDNA.txt", chip)?), "genome_chip");
+        assert_eq!(classify_zip(one_member_zip("notes.txt", b"hello")?), "unknown");
+        Ok(())
     }
 
     #[test]

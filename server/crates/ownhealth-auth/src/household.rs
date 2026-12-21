@@ -35,7 +35,7 @@ pub const INVITE_TTL_DAYS: i64 = 7;
 const SETUP_LOCK: i64 = 0x0E_0600;
 
 pub fn can_manage(perm: &Permission) -> bool {
-    perm.role == "owner" || (perm.role == "guardian" && perm.profile.user_id.is_none())
+    perm.can_manage()
 }
 
 pub fn require_manage(perm: Permission) -> Result<Permission> {
@@ -273,8 +273,41 @@ fn invite_invalid(message: &str) -> AuthError {
     AuthError::refused("invite_invalid", message)
 }
 
+/// Lock the invited user's `app_user` row `FOR UPDATE` before enrollment consumes any challenge of
+/// theirs. Removing an invitee locks that row first and then deletes their challenges, so enrollment
+/// takes the same order: whichever comes second waits for the other instead of deadlocking with it. An
+/// invite whose user was removed meanwhile answers `invite_invalid`. A code that names no live invite
+/// is left to the consumption that follows, which refuses it.
+pub async fn lock_invitee(conn: &mut PgConnection, code: &str) -> AuthResult<()> {
+    let Some(user_id) = peek_invite(&mut *conn, code).await?.and_then(|ch| ch.user_id) else {
+        return Ok(());
+    };
+    let active: Option<bool> = sqlx::query_scalar("select disabled_at is null from app_user where id = $1 for update")
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if active != Some(true) {
+        return Err(invite_invalid("This invite link expired or was already used."));
+    }
+    Ok(())
+}
+
+/// Whether another password login already uses `name`, compared without case: on an install that
+/// enrolls with a password, the name is the login identifier.
+pub async fn password_name_taken(conn: &mut PgConnection, name: &str, user_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from app_user where lower(display_name) = lower($1) and id <> $2 \
+         and password_hash is not null)",
+    )
+    .bind(name)
+    .bind(user_id)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Consume the invite; claim its profile if it names one. Returns the invited user's id.
 pub async fn redeem_invite(conn: &mut PgConnection, code: &str) -> AuthResult<Uuid> {
+    lock_invitee(&mut *conn, code).await?;
     let ch = match challenges::consume(&mut *conn, &sha256(code), &["invite"]).await {
         Ok(ch) => ch,
         Err(AuthError::Refused { .. }) => {
@@ -285,6 +318,14 @@ pub async fn redeem_invite(conn: &mut PgConnection, code: &str) -> AuthResult<Uu
     let user_id = ch
         .user_id
         .ok_or_else(|| invite_invalid("This invite link expired or was already used."))?;
+    // Serialize enrollment with concurrent invitee rename/removal on the same app_user row.
+    let active: Option<bool> = sqlx::query_scalar("select disabled_at is null from app_user where id = $1 for update")
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if active != Some(true) {
+        return Err(invite_invalid("This invite link expired or was already used."));
+    }
     if let Some(claim) = ch.text("claim_profile_id") {
         let parse = |s: Option<&str>| s.and_then(|v| Uuid::parse_str(v).ok());
         let (Some(claim), Some(inviter)) = (parse(Some(claim)), parse(ch.text("invited_by"))) else {
@@ -315,6 +356,55 @@ pub async fn claim_invite_allowed(conn: &mut PgConnection, profile_id: Uuid, inv
     .fetch_one(conn)
     .await?;
     Ok(ok.unwrap_or(false))
+}
+
+/// Unenrolled invitee user ids in `household_id` invited to claim a profile in `managed`,
+/// checking both active/expired `auth_challenge` rows and the immutable `invite` audit event
+/// so guardians keep management authority after challenge cleanup.
+pub async fn managed_claim_invitees(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    managed: &[Uuid],
+) -> Result<std::collections::HashSet<Uuid>> {
+    if managed.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let managed_strs: Vec<String> = managed.iter().map(Uuid::to_string).collect();
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct u.id from app_user u \
+         where u.household_id = $1 and u.disabled_at is null \
+         and (exists (select 1 from auth_challenge c where c.user_id = u.id and c.purpose = 'invite' \
+                and c.data->>'claim_profile_id' = any($2)) \
+              or exists (select 1 from audit_event e where e.action = 'invite' \
+                and e.resource_type = 'user' and u.id::text = any(e.resource_ids) \
+                and e.profile_id = any($3)))",
+    )
+    .bind(household_id)
+    .bind(&managed_strs)
+    .bind(managed)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Whether `target_id` was invited to claim any profile in `managed` (via `auth_challenge` or the
+/// immutable `invite` audit event).
+pub async fn is_managed_claim_invitee(conn: &mut PgConnection, target_id: Uuid, managed: &[Uuid]) -> Result<bool> {
+    if managed.is_empty() {
+        return Ok(false);
+    }
+    let managed_strs: Vec<String> = managed.iter().map(Uuid::to_string).collect();
+    Ok(sqlx::query_scalar::<_, bool>(
+        "select exists (select 1 from auth_challenge where user_id = $1 and purpose = 'invite' \
+          and data->>'claim_profile_id' = any($2)) \
+         or exists (select 1 from audit_event where action = 'invite' and resource_type = 'user' \
+          and $1::text = any(resource_ids) and profile_id = any($3))",
+    )
+    .bind(target_id)
+    .bind(&managed_strs)
+    .bind(managed)
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 /// A child's profile whose person has reached the household's age of majority on `on`: she takes it

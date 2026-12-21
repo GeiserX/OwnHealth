@@ -3,31 +3,32 @@
 	// The app shell from the mockup: sidebar (brand, household profiles, views), top bar, main view.
 	import '#lib/styles/app.css';
 	import { onMount, tick, type Snippet } from 'svelte';
-	import { afterNavigate, goto } from '$app/navigation';
+	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import { ApiError, getMe } from '#lib/api/core';
 	import { i18n, markPage, t } from '#lib/i18n/index.svelte';
 	import LangPicker from '#lib/components/LangPicker.svelte';
-	import { NAV, navFor } from '#lib/nav';
+	import { NAV, navFor, navGroups } from '#lib/nav';
 	import { sharesAny } from './links/logic';
 	import { isTypingTarget } from '#lib/logic/keys';
-	import { searchTarget } from '#lib/logic/search';
+	import SearchBox from '#lib/components/SearchBox.svelte';
 	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
 	import LoginScreen from '#lib/components/pages2/LoginScreen.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import NotificationOutbox from '#lib/components/NotificationOutbox.svelte';
 	import { NOTICES_SHOWN } from '#lib/logic/breakglass';
 	import { saved } from '#lib/storage';
+	import { todayIso } from '#lib/logic/people';
 	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
 	let { children }: { children: Snippet } = $props();
-	let search = $state('');
 	let searchEl: HTMLInputElement | undefined = $state();
 	let sideEl: HTMLElement | undefined = $state();
 	let mainEl: HTMLElement | undefined = $state();
 	let sideFade = $state(false);
 	let loadError = $state<unknown>(null);
-	const today = new Date().toISOString().slice(0, 10);
+	// The person's own calendar day: the UTC day showed yesterday or tomorrow near midnight.
+	const today = todayIso();
 
 	async function load() {
 		app.loading = true;
@@ -121,13 +122,6 @@
 		return n ? t(n.key) : '';
 	});
 
-	function onSearch(e: KeyboardEvent) {
-		if (e.key !== 'Enter') return;
-		// Until full search lands (v0.2), route by keyword and carry the term to the page that filters by it.
-		const to = searchTarget(search);
-		if (to) goto(to);
-	}
-
 	function active(path: string): boolean {
 		return path === '/' ? page.url.pathname === '/' : page.url.pathname.startsWith(path);
 	}
@@ -169,13 +163,17 @@
 				</button>
 			{/each}
 		</div>
-		<div class="plabel">{t('views')}</div>
-		<nav class="menu">
-			{#each navFor(sharesAny(me?.profiles)) as n (n.path)}
-				<a href={n.path} class:on={active(n.path)} aria-current={active(n.path) ? 'page' : undefined}>
-					<svg viewBox="0 0 24 24" aria-hidden="true">{@html n.icon}</svg>{t(n.key)}
-					{#if n.countFromReview && me?.review_open}<span class="cnt num" title={t('toreview_hh')}>{me.review_open}</span>{/if}
-				</a>
+		<nav class="menu" aria-label={t('views')}>
+			{#each navGroups(navFor(sharesAny(me?.profiles))) as g (g.id)}
+				<div class="ng" role={g.key ? 'group' : undefined} aria-labelledby={g.key ? `ng-${g.id}` : undefined}>
+					{#if g.key}<div class="plabel" id="ng-{g.id}">{t(g.key)}</div>{/if}
+					{#each g.items as n (n.path)}
+						<a href={n.path} class:on={active(n.path)} aria-current={active(n.path) ? 'page' : undefined}>
+							<svg viewBox="0 0 24 24" aria-hidden="true">{@html n.icon}</svg>{t(n.key)}
+							{#if n.countFromReview && me?.review_open}<span class="cnt num" title={t('toreview_hh')}>{me.review_open}</span>{/if}
+						</a>
+					{/each}
+				</div>
 			{/each}
 		</nav>
 		<div class="foot">
@@ -184,20 +182,17 @@
 	</aside>
 	<div class="main">
 		<header class="top">
-			<div class="search">
-				<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#8a93a4" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-				<input autocomplete="off" bind:this={searchEl} bind:value={search} onkeydown={onSearch} placeholder={t('search')} aria-label={t('search')} />
-				<span class="kbd">/</span>
-			</div>
+			<SearchBox bind:el={searchEl} views={navFor(sharesAny(me?.profiles)).map((n) => ({ path: n.path, label: t(n.key) }))} />
 			<div class="asof">
 				<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#9aa3b2" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M3 10h18M8 3v4M16 3v4" /></svg>
 				<span>{t('asof')}</span> <b class="num">{today}</b>
 			</div>
 			<div class="sp"></div>
 			<a class="iconbtn" href="/import-review" title={t('toreview_hh')}>
-				<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#e0a84a" stroke-width="2" aria-hidden="true"><path d="M4 4h16v12H4zM4 16l4 4h8l4-4" /></svg>
+				<!-- amber only while something waits; an empty queue stays calm -->
+				<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke={me?.review_open ? '#e0a84a' : 'currentColor'} stroke-width="2" aria-hidden="true"><path d="M4 4h16v12H4zM4 16l4 4h8l4-4" /></svg>
 				<span>{t('toreview')}</span>
-				{#if me}<b class="num" style="color:var(--watch)">{me.review_open}</b>{:else}<b class="dim">—</b>{/if}
+				{#if me}<b class="num" style:color={me.review_open ? 'var(--watch)' : undefined}>{me.review_open}</b>{:else}<b class="dim">—</b>{/if}
 			</a>
 			<NotificationOutbox />
 			<LangPicker />

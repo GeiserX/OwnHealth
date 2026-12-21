@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { COVERAGE_REASONS, draftAfterSubmit, genomeEmpty, gridCall, limitLines, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
+import { COVERAGE_REASONS, draftAfterSubmit, genomeEmpty, gridCall, limitLines, rawGenomeFile, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
 
 const tr = (lang: 'en' | 'es') => (k: string) => (dict[lang] as Record<string, string>)[k] ?? k;
 const en = tr('en');
@@ -121,4 +121,17 @@ test('a withdrawal closes only the draft it submitted', () => {
 	const again = { slug: 'alex', id: 'f_0000000000000001' };
 	assert.equal(draftAfterSubmit(again, submitted), again);
 	assert.equal(draftAfterSubmit(null, submitted), null);
+});
+
+test('raw genome files are named before upload; an OwnGenome result travels', () => {
+	for (const name of ['s.bam', 'S.CRAM', 's_R1.fastq.gz', 's.fq.gz', 's.fastq', 's.bam.bai', 's.vcf', 's.ora']) {
+		assert.equal(rawGenomeFile(['facts.json', name]), name, name);
+	}
+	for (const name of ['s_genome_facts.json', 's.vcf.gz', 's.vcf.gz.tbi', 's.g.vcf.gz', 'report.pdf', 'genome.txt', 'export.zip']) {
+		assert.equal(rawGenomeFile([name]), null, name);
+	}
+	for (const lang of ['en', 'es'] as const) {
+		const text = tr(lang)('gen_raw_file');
+		assert.ok(text.includes('{name}') && text.includes('OwnGenome') && text.includes('genome-facts.json'), text);
+	}
 });
