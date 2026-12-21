@@ -596,3 +596,29 @@ async fn the_file_list_and_the_run_inputs_are_kept_as_paths() -> R {
     assert!(!out.to_string().contains("sha256"), "paths only: {out}");
     Ok(())
 }
+
+/// Two files of one raw role are refused, also when the first one is not on hand: the dataset's file
+/// list then never shows a file OwnHealth does not hold as held.
+#[tokio::test]
+async fn two_files_of_one_role_are_refused_whichever_is_on_hand() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let raw = synthetic::alex_raw_files()?;
+    let (mut facts, attachments) = synthetic::with_files(
+        &synthetic::alex_facts(),
+        &e.blobs,
+        ownhealth_core::blobs::BlobOwner::Profile(e.profile("alex")),
+        &raw,
+    )?;
+    if let Some(files) = facts["files"].as_array_mut() {
+        files.insert(
+            0,
+            json!({"role": "calls_vcf", "path": "vcf/AR-01.old.vcf.gz", "sha256": "ab".repeat(32),
+                   "index_path": "vcf/AR-01.old.vcf.gz.tbi", "index_sha256": "cd".repeat(32)}),
+        );
+    }
+    let err = import_err(e.seed(&mut c, "alex", &facts, &attachments).await);
+    assert!(err.contains("lists two calls_vcf files"), "{err}");
+    assert_eq!(count(&mut c, "genome_dataset", e.profile("alex")).await?, 0);
+    Ok(())
+}

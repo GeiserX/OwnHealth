@@ -205,16 +205,20 @@ async fn raw_files(
     }
     let mut columns: HashMap<&'static str, Vec<u8>> = HashMap::new();
     let mut missing = Vec::new();
+    // Every role is counted before its file is checked: a second file of a role is refused even when
+    // the first one is not on hand, so each listed file says for itself whether it is held.
+    let mut roles: Vec<&str> = Vec::new();
     for f in files {
         let role = s(f, "role").unwrap_or_default();
         let Some((_, data_col, index_col)) = RAW_ROLES.iter().find(|(r, _, _)| *r == role) else {
             continue;
         };
-        if columns.contains_key(data_col) {
+        if roles.contains(&role) {
             return Err(import_error(format!(
                 "the facts file lists two {role} files; v1 takes one per role"
             )));
         }
+        roles.push(role);
         let (sha, idx) = (
             s(f, "sha256").unwrap_or_default(),
             s(f, "index_sha256").unwrap_or_default(),
