@@ -55,7 +55,9 @@ test('DocumentFacts retries a failed load and shows the accepted page link', asy
 			}] } });
 		}
 	});
-	await page.goto('/documents?lang=en&q=synthetic');
+	await page.goto('/documents?lang=en');
+	await page.getByRole('textbox', { name: 'Search the text of every document…' }).fill('synthetic');
+	await page.getByRole('textbox', { name: 'Search the text of every document…' }).press('Enter');
 	await page.getByRole('row').filter({ hasText: documentName }).getByRole('button', { name: 'Accepted facts' }).click();
 	const section = page.getByRole('region', { name: 'Accepted facts' });
 	await expect(section.getByRole('alert')).toBeVisible();
@@ -73,7 +75,9 @@ test('DocumentFacts shows the saved reading and labels a different print', async
 		{ ...fact, id: 'limit', label: 'Ferritin', value: '<5', unit: 'mg/dL', saved_cmp: '<', saved_value: '5' },
 		{ ...fact, id: 'cited', label: 'Sodium', value: null, unit: null, saved_value: '140', saved_unit: 'mmol/L' }
 	] } }));
-	await page.goto('/documents?lang=en&q=synthetic');
+	await page.goto('/documents?lang=en');
+	await page.getByRole('textbox', { name: 'Search the text of every document…' }).fill('synthetic');
+	await page.getByRole('textbox', { name: 'Search the text of every document…' }).press('Enter');
 	await page.getByRole('row').filter({ hasText: documentName }).getByRole('button', { name: 'Accepted facts' }).click();
 	const section = page.getByRole('region', { name: 'Accepted facts' });
 	await expect(section.getByText(/Glucose · 94 mg\/dL · Printed: 92 mg\/dL/)).toBeVisible();
@@ -216,7 +220,9 @@ test('accepted facts close when their document is retracted', async ({ page }) =
 		retracted = true;
 		return route.fulfill({ json: { status: 'retracted' } });
 	});
-	await page.goto('/documents?lang=en&q=synthetic');
+	await page.goto('/documents?lang=en');
+	await page.getByRole('textbox', { name: 'Search the text of every document…' }).fill('synthetic');
+	await page.getByRole('textbox', { name: 'Search the text of every document…' }).press('Enter');
 	const row = page.getByRole('row').filter({ hasText: documentName });
 	await row.getByRole('button', { name: 'Accepted facts' }).click();
 	const facts = page.getByRole('region', { name: 'Accepted facts' });

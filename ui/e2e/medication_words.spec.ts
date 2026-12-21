@@ -21,7 +21,9 @@ test('Medications names the gene result and the ended course in Spanish', async 
 });
 
 test('the drug check and the Genome screen name the phenotype in Spanish', async ({ page }) => {
-	await page.goto('/drug-check?lang=es&drug=clopidogrel');
+	await page.goto('/drug-check?lang=es');
+	await page.getByRole('textbox', { name: 'Nombre del fármaco, por ejemplo clopidogrel' }).fill('clopidogrel');
+	await page.getByRole('textbox', { name: 'Nombre del fármaco, por ejemplo clopidogrel' }).press('Enter');
 	const gene = page.locator('section.card', { hasText: 'CYP2C19' }).first();
 	await expect(gene).toContainText('Metabolizador intermedio');
 	await expect(gene).toContainText('CYP2C19 Metabolizador intermedio (genotipo)');
