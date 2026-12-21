@@ -3,6 +3,7 @@
 	// schedule, since when, why, who prescribed them, the codes the source sent, PGx badges), the history
 	// of each medicine (a pause and a restart, corrected versions), and the check-a-drug box.
 	import '#lib/components/pages2/pages2.css';
+	import { goto } from '$app/navigation';
 	import { getDrugCheckView, listRecords } from '#lib/api';
 	import type { DrugCheckView, RecordOut } from '#lib/api/types';
 	import DrugCheckCard from '#lib/components/DrugCheckCard.svelte';
@@ -140,7 +141,11 @@
 									{@const na = x.evidence == null && x.diplotype == null}
 									<a
 										class="pill {na ? 'p-stale' : guided(r, x.gene) && isActionable(x.phenotype) ? 'p-watch' : 'p-info'}"
-										href="?drug={encodeURIComponent(drugOf(r))}#check"
+										href="#check"
+										onclick={(e) => {
+											e.preventDefault();
+											goto('/drug-check#check', { state: { drug: drugOf(r) } });
+										}}
 										title={t('med_pgx_open')}
 										><i aria-hidden="true"></i>{na ? tf('med_pgx_na', { gene: x.gene }) : `${x.gene} · ${phenotypeText(x.phenotype, t) ?? x.diplotype}`}</a
 									>
