@@ -924,6 +924,55 @@ async fn a_finding_withdrawn_before_the_first_comparison_keeps_the_imported_base
     Ok(())
 }
 
+/// A frozen comparison baseline for a withdrawn finding must not become `clinvar_now` for a newer
+/// release: after restore, `clinvar_now` reports the newer release's own classification (not the
+/// earlier Pathogenic baseline labelled with the newer date), while the next comparison still
+/// diffs against the frozen pre-withdrawal baseline.
+#[tokio::test]
+async fn a_frozen_baseline_does_not_become_clinvar_now_for_a_newer_release() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    seed_alex(&e, &mut c).await?;
+    let alex = e.profile("alex");
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+    let cftr = cftr_fact(&mut c, alex).await?;
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &cftr, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+    // Release 2 changes CFTR (7105) from Pathogenic (3*) to Uncertain_significance (1*) while withdrawn.
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &cftr, wid, None).await?;
+
+    // Immediately after restore, `clinvar_now` for 2026-10-12 must reflect release 2's VUS (1*),
+    // never release 1's frozen Pathogenic (3*) stamped with 2026-10-12.
+    let now = clinvar::now_by_variation(&mut c, alex, date("2026-10-12")).await?;
+    let (cftr_now, _) = now
+        .get(&7105)
+        .ok_or_else(|| anyhow::anyhow!("missing clinvar_now for 7105"))?;
+    assert_eq!(
+        cftr_now,
+        &json!({"class": "vus", "stars": 1, "release": "2026-10-12"}),
+        "clinvar_now must describe the stated release, not the frozen earlier baseline"
+    );
+
+    // The next comparison still diffs against the frozen Pathogenic baseline and reports the downgrade.
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "select kind from genome_event where profile_id = $1 and variation_id = 7105 \
+         and release_to = '2026-10-19' order by kind",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(kinds, vec!["downgraded_from_plp".to_string()]);
+    Ok(())
+}
+
 /// The kinds of Alex's events of ClinVar record `vid` the history still shows now: the filter both
 /// readers, REST and MCP, apply (`withdrawal::withdrawn_event_sql`).
 async fn shown_kinds(c: &mut PgConnection, alex: Uuid, vid: i64) -> anyhow::Result<Vec<String>> {
