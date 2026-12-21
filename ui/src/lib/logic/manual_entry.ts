@@ -461,6 +461,19 @@ export type ParsedManualValue =
 	| { kind: 'qualitative'; text: string }
 	| { kind: 'titre'; text: string; comparator: Comparator | null };
 
+/** A correction's choice to clear the range, read once when it is sent: the request asks for it and
+ * the answer is judged against it, whatever the checkbox says by the time the answer lands. */
+export function rangeClearing(clear: boolean): {
+	field: { clear_range?: true };
+	kept: (saved: { range_cleared?: boolean }) => boolean;
+} {
+	return {
+		field: clear ? { clear_range: true } : {},
+		// a server that does not know `clear_range` saves the correction and keeps the range
+		kept: (saved) => clear && saved.range_cleared !== true
+	};
+}
+
 /** Seed a correction in the manual grammar. A report can use grouping commas ("5,000"),
  * while a manual comma is always decimal. Preserve exact digits when they already agree with
  * the reported number, and never send grouping separators or an exponent to the manual parser. */

@@ -4,7 +4,7 @@
 	// over the page text (needs read:documents_text; filenames are always searchable).
 	import '#lib/components/pages2/pages2.css';
 	import { page } from '$app/state';
-	import { goto } from '$app/navigation';
+	import { untrack } from 'svelte';
 	import { listDocuments, listJobs, retractDocument } from '#lib/api';
 	import type { DocumentSummary, JobInfo } from '#lib/api/types';
 	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
@@ -14,7 +14,7 @@
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { day, plain } from '#lib/components/pages2/fmt';
-	import { documentYears, withDocsQuery } from '#lib/logic/documents';
+	import { documentYears } from '#lib/logic/documents';
 	import { cgmDoc } from '#lib/logic/cgm_import';
 	import { t } from '#lib/i18n/index.svelte';
 	import { currentProfile } from '#lib/state/app.svelte';
@@ -26,16 +26,20 @@
 	let q = $state('');
 	let applied = $state('');
 	let type = $state('');
-	// The search term lives in ?q=: the top-bar search, this page's search box and Clear all set it,
-	// so the list always shows what the address says and the same top-bar search applies again.
-	const urlQ = $derived(page.url.searchParams.get('q') ?? '');
+	// The search term lives in page state only, never in the address (#490): a term that names a
+	// diagnosis, a test or a person reaches no link, bookmark or browser history, and a reload drops
+	// it. The top-bar search hands its term over in page.state.q (searchNav); each top-bar search is a
+	// new navigation with a new state, so the same search after a Clear applies again (#487).
 	$effect(() => {
-		q = urlQ;
-		applied = urlQ;
+		const term = page.state.q;
+		if (!term) return;
+		untrack(() => {
+			q = term;
+			applied = term.trim();
+		});
 	});
 	function search(term: string) {
 		applied = term.trim();
-		goto(withDocsQuery(page.url, term), { replace: true, reset: false });
 	}
 	let retracting = $state<string | null>(null);
 	let showingFacts = $state<string | null>(null);

@@ -5,6 +5,7 @@ import { ApiError } from '#lib/api/core';
 import { stepUpBegin, stepUpFinish } from '#lib/api/manage';
 import { errText } from '#lib/components/pages1/util.svelte';
 import { askUntilRight } from '#lib/logic/people';
+import { stepUpUrl } from '#lib/logic/auth_error';
 import { PasskeyCancelled, usePasskey } from './webauthn';
 
 export const stepUp = $state<{
@@ -66,7 +67,8 @@ async function confirmItIsYou(): Promise<boolean | undefined> {
 			close();
 		}
 	}
-	if (how.method === 'oidc' && how.url) location.href = how.url;
+	// The provider takes the whole tab; the page that asked comes back and says the step-up is done.
+	if (how.method === 'oidc' && how.url) location.href = stepUpUrl(how.url, location);
 }
 
 let confirmation: Promise<boolean | undefined> | null = null;

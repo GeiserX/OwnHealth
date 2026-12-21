@@ -941,6 +941,15 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     // before the profile and its links.
     ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     let ancestors = ownhealth_core::family::ancestors::lock_profile_links_for_delete(&mut *conn, profile_id).await?;
+    // The profile's files feed shared relatives through publications that go with it. Those
+    // relatives resolve again from what is left, so their conflicts are checked as a file move or a
+    // retraction checks them: a value the files settled may be in dispute again, and a dispute the
+    // files caused may be over.
+    let mut fed: Vec<Uuid> =
+        sqlx::query_scalar("select distinct ancestor_id from family_publication where profile_id = $1")
+            .bind(profile_id)
+            .fetch_all(&mut *conn)
+            .await?;
     let candidates = profile_blobs(&mut *conn, profile_id).await?;
     // The credentials the profile's inboxes keep (a mailbox password, a Nightscout token) and the PDF
     // passwords of the sender rules that file mail to it, as removing the inbox does: the source and
@@ -1129,6 +1138,10 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
         .execute(&mut *conn)
         .await?;
     ownhealth_core::family::ancestors::prune_links(&mut *conn, &ancestors, household_id).await?;
+    fed.extend(&ancestors);
+    fed.sort();
+    fed.dedup();
+    ownhealth_core::family::intake::flag_conflicts(&mut *conn, household_id, &fed).await?;
     let mut orphans = Vec::new();
     for sha in candidates {
         let sha = hex::encode(sha);
@@ -1406,12 +1419,16 @@ pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResul
         "delete from profile_grant where user_id = $1",
         "delete from auth_challenge where user_id = $1",
         "update user_session set revoked_at = now() where user_id = $1 and revoked_at is null",
-        "update profile set user_id = null where user_id = $1",
-        "update app_user set disabled_at = now(), display_name = 'Deleted user', oidc_subject = null, \
-         password_hash = null where id = $1",
+        // The account, before the contacts: naming a contact holds the owner's open account FOR SHARE
+        // until it commits, so a contact named now is either visible to the delete below or refused.
+        "select 1 from app_user where id = $1 for no key update",
     ] {
         sqlx::query(sql).bind(user_id).execute(&mut *conn).await?;
     }
+    // Break-glass ends before the profile and the account change their keys (`profile.user_id`,
+    // `app_user.oidc_subject`): a request holds its contact and then reads both keys (FOR KEY SHARE, as
+    // its foreign keys and its owner notice do), and `settle` holds a request the same way, so locking
+    // the contacts and requests after those key updates would wait on a transaction that waits on us.
     for profile in last_owned {
         // contact rows first, then their requests: the order `remove_contact` and `request` lock in
         let contacts: Vec<Uuid> = sqlx::query_scalar(
@@ -1425,6 +1442,13 @@ pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResul
         for contact in contacts {
             ownhealth_core::break_glass::end_open(&mut *conn, profile, contact, user_id).await?;
         }
+    }
+    for sql in [
+        "update profile set user_id = null where user_id = $1",
+        "update app_user set disabled_at = now(), display_name = 'Deleted user', oidc_subject = null, \
+         password_hash = null where id = $1",
+    ] {
+        sqlx::query(sql).bind(user_id).execute(&mut *conn).await?;
     }
     // The creator administers the ACL. Closing that login retires the grants while leaving
     // descendants' links and the ancestor's history intact. The closed user's own grants also end.

@@ -22,7 +22,8 @@
 		listJobs,
 		listReview,
 		rejectReview,
-		retractDocument
+		retractDocument,
+		setDateOrder
 	} from '#lib/api';
 	import type { DocumentDetail, DocumentSummary, JobInfo, McpChangeReview, ReviewItem, SourceDetail } from '#lib/api/types';
 	import type { InboxSource } from '#lib/api/inbox';
@@ -33,6 +34,8 @@
 	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
+	import { DATE_ORDERS, dateOrderChoice } from '#lib/logic/date_order';
+	import { dayAccept, datePick, pickableDay, utcDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -105,6 +108,8 @@
 	let checked = $state<Record<string, boolean>>({});
 	let rejectingDoc = $state(false);
 	let docReason = $state('');
+	// #453: the collection day typed for each document held for its dates, by document id.
+	let pickedDay = $state<Record<string, string>>({});
 	// A photo or scanned PDF (pending_document): its values are typed in by hand, then the item closes.
 	let entering = $state<string | null>(null);
 	// The observations saved for the scan being entered; "Done" needs at least one.
@@ -311,6 +316,14 @@
 	const paperlessUrl = $derived(paperlessLink(doc.data?.flags));
 	const untrusted = $derived(!!doc.data?.flags?.possible_injection || flagged.length > 0 || rows.some((r) => r.reasons.includes('possible_injection')));
 	const duplicate = $derived(rows.flatMap((i) => ((i.payload as { checks?: { reason: string | null; detail: string | null }[] }).checks ?? []).filter((c) => c.reason === 'duplicate'))[0] ?? null);
+	// #438: a PDF whose printed dates read as two days; the person picks the reading (logic/date_order.ts).
+	const dateOrder = $derived(doc.data?.id === docId ? dateOrderChoice(doc.data?.flags, i18n.lang) : null);
+	// #453: what is wrong with the dates, in words, and a day picker when the order choice does not settle them.
+	const dayPick = $derived(doc.data?.id === docId ? datePick(doc.data?.flags, rows, THRESHOLD, !!dateOrder) : null);
+	// The server refuses a day after its own UTC date. Read again when the person uses the picker or the
+	// accept, so a page left open past UTC midnight allows the new day.
+	let todayUtc = $state(utcDay());
+	const dayValue = $derived((docId && pickedDay[docId]) || dayPick?.chosen || '');
 	const bulkable = $derived(rows.filter((i) => !i.reasons.length && (i.row_conf ?? 0) >= THRESHOLD).length);
 	const picked = $derived(rows.filter((i) => checked[i.id]).map((i) => i.id));
 	// The header box: every row that can be ticked (quarantined rows cannot), all or none.
@@ -328,6 +341,8 @@
 		const d = (queue.data?.docs ?? []).find((x) => x.id === docId) ?? (doc.data && doc.data.id === docId ? doc.data : null);
 		return d ? Math.max(0, d.open_review - items.filter((i) => i.document_id === docId).length) : 0;
 	});
+	// #453: the accept on the picked day; its count is the document's only when every open row is loaded.
+	const dayOffer = $derived(dayPick ? dayAccept(dayPick, notLoaded) : null);
 	// A reason every row of the document carries (the patient on the report is not this profile's) is said
 	// once above the rows, with what to do about it, instead of on each row or nowhere.
 	const docReasons = $derived(documentReasons(rows));
@@ -546,7 +561,12 @@
 		if (rdiff) {
 			const preview = rdiff.names.slice(0, 3).join(', ');
 			const extra = rdiff.names.length > 3 ? ` +${rdiff.names.length - 3}` : '';
-			const base = tp('i2_rd_t', rdiff.rows.length, { n: fmtNum(rdiff.rows.length) });
+			// what the update changed, then what it kept for a person to check
+			const counts = [
+				rdiff.rows.length ? tp('i2_rd_t', rdiff.rows.length, { n: fmtNum(rdiff.rows.length) }) : '',
+				rdiff.held.length ? tp('i2_rd_held_t', rdiff.held.length, { n: fmtNum(rdiff.held.length) }) : ''
+			].filter(Boolean);
+			const base = counts.join(' · ');
 			return preview ? `${base} · ${preview}${extra}` : base;
 		}
 		return t('i2_kind_' + i.kind);
@@ -791,6 +811,76 @@
 					<span class="muted" style="font-size:12px">{t('i2_dup')} {duplicate.detail ?? ''}</span>
 				</div>
 			{/if}
+			{#if dateOrder && docId}
+				<div class="banner dorder" role="group" aria-labelledby="dorder-title">
+					<span style="font-size:12px"><b id="dorder-title" style="color:var(--watch)">{t('i2_date_order_title')}</b> · <span class="muted">{t('i2_date_order_d')}</span></span>
+					<table class="dotab">
+						<thead>
+							<tr>
+								<th></th>
+								<th scope="col">{t('i2_date_order_printed')}</th>
+								{#each DATE_ORDERS as o (o)}<th scope="col">{t('i2_date_order_' + o)}</th>{/each}
+							</tr>
+						</thead>
+						<tbody>
+							{#each dateOrder.lines as l (l.field)}
+								<tr>
+									<th scope="row">{t('i2_date_order_' + l.field)}</th>
+									<td class="mono">{l.printed}</td>
+									{#each DATE_ORDERS as o (o)}<td class:now={dateOrder.current === o}>{l[o] || '—'}</td>{/each}
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+					<span class="p2row" style="gap:6px">
+						{#each DATE_ORDERS as o (o)}
+							<button class="btn sm" class:ok={dateOrder.chosen === o} aria-pressed={dateOrder.chosen === o} disabled={busy || dateOrder.chosen === o} onclick={() => docId && act(async () => { await setDateOrder(docId, o); reloadDoc(); })}>{t('i2_date_order_' + o)}</button>
+						{/each}
+						{#if !dateOrder.chosen}<span class="muted" style="font-size:12px">{t('i2_date_order_now')}: {t('i2_date_order_' + dateOrder.current)}</span>{/if}
+					</span>
+				</div>
+			{/if}
+			{#if dayPick && docId}
+				<div class="banner dorder dpick" role="group" aria-labelledby="dpick-title">
+					<span style="font-size:12px"><b id="dpick-title" style="color:var(--watch)">{t('i2_dp_title')}</b>{#if dayOffer?.offered} · <span class="muted">{t('i2_dp_d')}</span>{/if}</span>
+					<ul class="dprobs">
+						{#each dayPick.problems as p (p)}<li>{t('i2_dp_' + p)}</li>{/each}
+					</ul>
+					<!-- Rows that also wait for something else are decided on their own row; the problems still show. -->
+					{#if dayOffer?.offered}
+						<span class="p2row" style="gap:6px">
+							<label class="muted" style="font-size:12px" for="dpick-day">{t('i2_dp_day')}</label>
+							<input
+								id="dpick-day"
+								class="p2in"
+								type="date"
+								max={todayUtc}
+								value={dayValue}
+								onfocus={() => (todayUtc = utcDay())}
+								oninput={(e) => {
+									todayUtc = utcDay();
+									if (docId) pickedDay[docId] = e.currentTarget.value;
+								}}
+							/>
+							<button
+								class="btn sm ok"
+								disabled={busy || !pickableDay(dayValue, todayUtc)}
+								onclick={() => {
+									const day = dayValue;
+									const id = docId;
+									todayUtc = utcDay();
+									// The day sets the document's collection date: its header is read again, as after the order choice.
+									if (id && pickableDay(day, todayUtc))
+										act(async () => {
+											await bulkAccept(id, THRESHOLD, day);
+											reloadDoc();
+										});
+								}}>{dayOffer.n == null ? t('i2_dp_accept_doc') : tf('i2_dp_accept', { n: dayOffer.n })}</button
+							>
+						</span>
+					{/if}
+				</div>
+			{/if}
 			{#each docReasons as r (r)}
 				<div class="banner" role="note" style="margin:10px 12px;padding:7px 10px;border-color:rgba(224,168,74,.5);background:var(--watch-bg)">
 					<span style="font-size:12px"><b style="color:var(--watch)">{t('i2_reason_' + r)}</b> · <span class="muted">{t('i2_identity_hint')}</span></span>
@@ -1024,6 +1114,43 @@
 										{/each}
 									</div>
 								{/each}
+								{#if rdiff.held.length}
+									<!-- kept rows: the stored value stands; the refused one was never applied, nor saved (#378) -->
+									<div class="rdiff-held" data-held>
+										<div style="font-size:11.5px;color:var(--watch)">{t('i2_rd_held_h')}</div>
+										{#each rdiff.heldGroups as g (g.key)}
+											<div class="rdiff-g">
+												<div class="rdiff-doc dim">
+													{#if g.document_name || (g.document_id && docName(g.document_id))}
+														{plain(g.document_name || docName(g.document_id))}
+													{:else if g.src}
+														<span class="mono">{g.src}</span>
+													{:else}
+														{t('i2_rd_nodoc')}
+													{/if}
+												</div>
+												{#each g.rows as r (r.id)}
+													<div class="rdiff-r">
+														<div class="rdiff-h">
+															<b>{r.name}</b>
+															{#if r.effective_at}<span class="dim num">{day(r.effective_at)}</span>{/if}
+															{#if r.trendHref}<a class="btn sm" href={r.trendHref}>{t('i2_rd_trend')}</a>{/if}
+														</div>
+														<dl class="mcp-change-fields">
+															{#each r.changes as c (c.field)}
+																<dt>{kindWord('i2_rd_f_', c.field)}</dt>
+																<dd>
+																	<span>{t('i2_rd_kept')} · {c.before ?? '—'}</span>
+																	{#if c.after !== null}<span class="dim">{t('i2_rd_refused')} · {c.after}</span>{/if}
+																</dd>
+															{/each}
+														</dl>
+													</div>
+												{/each}
+											</div>
+										{/each}
+									</div>
+								{/if}
 							</div>
 						</td></tr>
 					{/if}
@@ -1128,6 +1255,36 @@
 	}
 	tr.sub td {
 		background: var(--raised);
+	}
+	.dprobs {
+		margin: 0;
+		padding-left: 18px;
+		font-size: 12px;
+	}
+	.dorder {
+		margin: 10px 12px;
+		padding: 7px 10px;
+		flex-direction: column;
+		align-items: stretch;
+		gap: 6px;
+		border-color: rgba(224, 168, 74, 0.5);
+		background: var(--watch-bg);
+	}
+	.dotab {
+		font-size: 12px;
+		border-collapse: collapse;
+	}
+	.dotab th,
+	.dotab td {
+		padding: 2px 10px 2px 0;
+		text-align: left;
+		font-weight: normal;
+	}
+	.dotab thead th {
+		color: var(--muted);
+	}
+	.dotab td.now {
+		font-weight: 600;
 	}
 	.dupb {
 		margin: 10px 12px;
