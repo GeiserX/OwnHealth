@@ -297,7 +297,14 @@ async fn facts_only_source_answers_cited_sites() -> R {
     let mut doc = synthetic::lucia_facts();
     doc["facts"][0]["variants"][0]["pos"] = json!(18_136_000);
     e.seed(&mut c, "lucia", &doc, &[]).await?;
-    let out = look(&e, &mut c, e.profile("lucia"), &Gate::new(false, true), rsid("rs1800460")).await?;
+    let out = look(
+        &e,
+        &mut c,
+        e.profile("lucia"),
+        &Gate::new(false, true),
+        rsid("rs1800460"),
+    )
+    .await?;
     assert!(state(&out) == "alt" && out["calls"][0]["basis"] == "facts_file");
     Ok(())
 }
