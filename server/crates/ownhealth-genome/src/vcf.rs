@@ -132,7 +132,7 @@ fn is_plain_breakend_alt(a: &[u8]) -> bool {
 }
 
 fn is_plain_alt_allele(a: &[u8]) -> bool {
-    is_plain_bases(a) || is_known_symbolic_alt(a) || is_plain_breakend_alt(a)
+    a == b"*" || is_plain_bases(a) || is_known_symbolic_alt(a) || is_plain_breakend_alt(a)
 }
 
 fn is_plain_alt(b: &[u8]) -> bool {

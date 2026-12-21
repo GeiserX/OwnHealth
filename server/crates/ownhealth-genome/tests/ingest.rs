@@ -905,6 +905,7 @@ async fn import_refuses_a_non_plain_ref() -> R {
             "SECRET",
         ),
         (&b"chr17\t42900000\t.\tAXYZ\tG\t50\tPASS\t.\tGT\t0/1"[..], "AXYZ"),
+        (&b"chr17\t42900000\t.\t*\tG\t50\tPASS\t.\tGT\t0/1"[..], "*"),
     ] {
         let (err, line_no) = refused_raw_line(bad).await?;
         assert!(err.contains(&format!("line {line_no}")), "{needle}: {err}");
@@ -925,6 +926,8 @@ async fn import_refuses_a_non_plain_alt() -> R {
             &b"chr17\t42900000\t.\tN\tN[chr17:bad_mate\t50\tPASS\t.\tGT\t0/1"[..],
             "bad_mate",
         ),
+        (&b"chr17\t42900000\t.\tT\t*A\t50\tPASS\t.\tGT\t0/1"[..], "*A"),
+        (&b"chr17\t42900000\t.\tT\tA*\t50\tPASS\t.\tGT\t0/1"[..], "A*"),
     ] {
         let (err, line_no) = refused_raw_line(bad).await?;
         assert!(err.contains(&format!("line {line_no}")), "{needle}: {err}");

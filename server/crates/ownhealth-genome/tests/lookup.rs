@@ -2613,19 +2613,24 @@ async fn a_long_line_reaching_the_query_answers_not_covered_without_error() -> R
     Ok(())
 }
 
-/// Control: a plain well-formed VCF with symbolic and breakend ALTs still imports and answers.
+/// Control: a plain well-formed VCF with symbolic, breakend and spanning-deletion (`*`) ALTs still
+/// imports and answers.
 #[tokio::test]
 async fn plain_vcf_with_symbolic_and_breakend_alts_imports_and_answers() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
     let (span, _) = brca1();
     let snv_pos = span - 200_000;
+    let star_c_pos = span - 195_000;
+    let star_ta_pos = span - 194_000;
     let del_pos = span - 190_000;
     let dup_pos = span - 180_000;
     let bnd_pos = span - 170_000;
     let ref_pos = span - 210_000;
     let calls = [
         VcfRow::new("chr17", snv_pos, "A", "G", "0/1"),
+        VcfRow::new("chr17", star_c_pos, "T", "C,*", "0/1"),
+        VcfRow::new("chr17", star_ta_pos, "T", "TA,*", "0/1"),
         VcfRow::new("chr17", del_pos, "N", "<DEL>", "0/1").svlen(-500),
         VcfRow::new("chr17", dup_pos, "N", "<DUP:TANDEM>", "0/1").block_end(dup_pos + 400),
         VcfRow::new("chr17", bnd_pos, "N", "N]chr17:43100000]", "0/1"),
@@ -2638,6 +2643,14 @@ async fn plain_vcf_with_symbolic_and_breakend_alts_imports_and_answers() -> R {
     let p = e.profile("carmen");
     assert_eq!(
         answer(&e, &mut c, p, &closed(), hgvs(&chr17(snv_pos))).await,
+        Ok("alt".to_string())
+    );
+    assert_eq!(
+        answer(&e, &mut c, p, &open(), hgvs(&chr17(star_c_pos))).await,
+        Ok("alt".to_string())
+    );
+    assert_eq!(
+        answer(&e, &mut c, p, &open(), hgvs(&chr17(star_ta_pos))).await,
         Ok("alt".to_string())
     );
     assert_eq!(
