@@ -10,6 +10,7 @@
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
 //! POST /api/review/{id}/recheck        current FHIR Observation checks; no approval
 //! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0}
+//! POST /api/review/date-order          {"document_id": uuid, "order": "day_first" | "month_first"}
 //! ```
 //!
 //! An item on a profile the caller cannot review, whose held values the caller's scopes would not
@@ -52,6 +53,7 @@ pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/review", get(list))
         .route("/review/bulk-accept", post(bulk_accept))
+        .route("/review/date-order", post(date_order))
         .route("/review/{item_id}", get(get_one))
         .route("/review/{item_id}/family-preview", get(family_preview))
         .route("/review/{item_id}/accept", post(accept))
@@ -1270,11 +1272,9 @@ fn body_float(e: &mut Errors, body: &Map<String, Value>, key: &str, default: f64
     }
 }
 
-async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
-    let principal = &caller.0;
-    let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
-    let mut e = Errors::new();
-    let document_id = match body.get("document_id") {
+/// The body's `document_id`, a UUID.
+fn body_document_id(e: &mut Errors, body: &Map<String, Value>) -> Option<Uuid> {
+    match body.get("document_id") {
         None => {
             e.missing(vec![json!("body"), json!("document_id")], Value::Object(body.clone()));
             None
@@ -1290,7 +1290,99 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
             );
             None
         }
+    }
+}
+
+/// #438: choose the order of a document's printed numeric dates (`11/03/2026`: 3 November or
+/// 11 March) when its import could not tell. The choice is stored with the document and kept by every
+/// later import; the document's held rows are dated again in it, and those that waited only for their
+/// dates and pass every other check are accepted in the caller's name, as the import would have
+/// accepted them. Accepted and rejected rows stay as they are. The same order again changes nothing.
+/// Needs `review` on the document's profile and the document's category on the caller's own grant,
+/// like a bulk accept; a row the caller's own grant does not show is dated again but never accepted.
+async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
+    use ownhealth_ingest_pdf::classify::DateOrder;
+    let principal = &caller.0;
+    let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
+    let mut e = Errors::new();
+    let document_id = body_document_id(&mut e, &body);
+    let loc = vec![json!("body"), json!("order")];
+    let order = match body.get("order") {
+        None => {
+            e.missing(loc, Value::Object(body.clone()));
+            None
+        }
+        Some(v) => {
+            let order = v.as_str().and_then(DateOrder::parse);
+            if order.is_none() {
+                e.push(
+                    "literal_error",
+                    loc,
+                    "Input should be 'day_first' or 'month_first'",
+                    v.clone(),
+                    Some(json!({"expected": "'day_first' or 'month_first'"})),
+                );
+            }
+            order
+        }
     };
+    e.done()?;
+    let (document_id, order) = (document_id.unwrap_or_default(), order.unwrap_or_default());
+
+    let mut tx = rt.pool.begin().await?;
+    let no_doc = || Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such document."));
+    let state = review_locks::lock_document_for_change(&mut tx, document_id, None).await?;
+    let Some(Some(profile_id)) = state.owner else {
+        return Err(no_doc());
+    };
+    let doc = match super::documents::visible_document(&mut tx, principal, document_id, None, false).await {
+        Ok(doc) => doc,
+        Err(err) if err.status == StatusCode::NOT_FOUND => return Err(no_doc()),
+        Err(err) => return Err(err.into()),
+    };
+    if !doc.perm.can("review") {
+        return Err(cannot_review(&doc.perm));
+    }
+    doc.may_change("review", "review on this profile")?;
+    let own = doc.perm.own_only();
+    let change = ownhealth_ingest_pdf::date_order::set_date_order(
+        &mut tx,
+        document_id,
+        order,
+        principal.user_id.unwrap_or_default(),
+        rt.settings.auto_accept_threshold,
+        &|item| visible(item, &own),
+    )
+    .await?;
+    if change.changed {
+        let mut a = AuditEvent::new(principal.actor_kind(), "ui", "review_date_order");
+        a.actor_id = principal.user_id;
+        a.tool = Some("review".into());
+        a.profile_id = Some(profile_id);
+        a.resource_type = Some("document".into());
+        a.resource_ids = Some(vec![document_id.to_string()]);
+        a.rows_out = Some(i32::try_from(change.released.len()).unwrap_or(i32::MAX));
+        write_audit(&mut tx, &a).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({
+        "document_id": document_id,
+        "order": change.order.as_str(),
+        "changed": change.changed,
+        "collected_at": change
+            .collected_at
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        "dates": change.dates,
+        "released": change.released,
+        "held": change.held,
+    })))
+}
+
+async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
+    let principal = &caller.0;
+    let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
+    let mut e = Errors::new();
+    let document_id = body_document_id(&mut e, &body);
     let min_row_conf = body_float(&mut e, &body, "min_row_conf", 0.0);
     e.done()?;
     let document_id = document_id.unwrap_or_default();

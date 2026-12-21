@@ -1,0 +1,2 @@
+### Added
+- When a lab PDF does not show whether its dates print the day or the month first, Import & review now shows its printed dates with both readings and lets you choose. The choice is kept with the document and every later import uses it. The rows that waited only for their dates are dated again and accepted when they pass every other check; rows you already decided stay as they are (#438).

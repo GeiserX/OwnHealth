@@ -10,6 +10,29 @@
     "trust": "=untrusted_text"
   },
   "flags": {
+    "date_order": {
+      "chosen": "null",
+      "printed": {
+        "birth": "string",
+        "collected": "string",
+        "reported": "null"
+      },
+      "read_as": "string",
+      "readings": {
+        "day_first": {
+          "birth": "date",
+          "collected": "date",
+          "reported": "null"
+        },
+        "month_first": {
+          "birth": "date",
+          "collected": "null",
+          "reported": "null"
+        }
+      },
+      "short_year": "bool",
+      "unclear": "bool"
+    },
     "guess": {
       "collected_at": "datetime_naive",
       "confirmed": "bool",

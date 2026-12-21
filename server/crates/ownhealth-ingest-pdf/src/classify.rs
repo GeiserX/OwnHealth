@@ -629,14 +629,82 @@ fn ymd(y: Option<i64>, m: Option<i64>, d: Option<i64>) -> Option<NaiveDate> {
     )
 }
 
+/// The order of day and month in a numeric date printed as `nn/nn/yyyy`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DateOrder {
+    /// es, de, fr and UK English.
+    #[default]
+    DayFirst,
+    /// US English.
+    MonthFirst,
+}
+
+impl DateOrder {
+    /// The order's name in the API and the stored flags: `day_first` or `month_first`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DateOrder::DayFirst => "day_first",
+            DateOrder::MonthFirst => "month_first",
+        }
+    }
+
+    /// The order named `day_first` or `month_first`; None for any other text.
+    pub fn parse(s: &str) -> Option<DateOrder> {
+        match s {
+            "day_first" => Some(DateOrder::DayFirst),
+            "month_first" => Some(DateOrder::MonthFirst),
+            _ => None,
+        }
+    }
+}
+
+/// Regions whose short numeric date prints the month first (Unicode CLDR short date pattern
+/// `M/d/y`: en-US and the US territories, en-PH, en-FM, en-MH, en-PW).
+const MONTH_FIRST_COUNTRIES: [&str; 11] = ["US", "PR", "GU", "VI", "AS", "MP", "UM", "PH", "FM", "MH", "PW"];
+
+/// The numeric date order a profile's country uses. None when the country prints both orders
+/// (Canada), so its country does not settle the order.
+pub fn country_date_order(country: &str) -> Option<DateOrder> {
+    let c = country.trim().to_ascii_uppercase();
+    if c == "CA" {
+        None
+    } else if MONTH_FIRST_COUNTRIES.contains(&c.as_str()) {
+        Some(DateOrder::MonthFirst)
+    } else {
+        Some(DateOrder::DayFirst)
+    }
+}
+
+/// A date read day first (see `parse_date_in`).
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
+    parse_date_in(s, DateOrder::DayFirst)
+}
+
+/// True when `s` holds a date in either order.
+pub fn reads_as_date(s: &str) -> bool {
+    parse_date_in(s, DateOrder::DayFirst).is_some() || parse_date_in(s, DateOrder::MonthFirst).is_some()
+}
+
+/// True when the date in `s` is valid in both orders and they give different dates (`04/12/1985`).
+pub fn order_matters(s: &str) -> bool {
+    matches!(
+        (parse_date_in(s, DateOrder::DayFirst), parse_date_in(s, DateOrder::MonthFirst)),
+        (Some(a), Some(b)) if a != b
+    )
+}
+
+/// The first date in `s`. A numeric `nn/nn/yyyy` date reads in `order`; ISO and month-name dates
+/// read the same in both.
+pub fn parse_date_in(s: &str, order: DateOrder) -> Option<NaiveDate> {
     let f = fold(s);
     if let Some(m) = DATE_NUM.captures(&f) {
         if m.get(4).is_some() {
             return ymd(num(&m, 4), num(&m, 5), num(&m, 6));
         }
-        // day first: es, de, fr and UK English; US layouts print ISO or month names
-        return ymd(num(&m, 3), num(&m, 2), num(&m, 1));
+        return match order {
+            DateOrder::DayFirst => ymd(num(&m, 3), num(&m, 2), num(&m, 1)),
+            DateOrder::MonthFirst => ymd(num(&m, 3), num(&m, 1), num(&m, 2)),
+        };
     }
     if let Some(m) = DATE_WORD.captures(&f) {
         if m.get(1).is_some() {
@@ -678,9 +746,49 @@ pub enum PrintedClock {
     OtherZone,
 }
 
+/// What the numeric dates on the page prove about their order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PageDates {
+    /// No numeric date has a part above 12.
+    #[default]
+    NoProof,
+    /// A first part above 12 proves day first, a second part above 12 proves month first.
+    Proves(DateOrder),
+    /// Dates on the page prove both orders: the page mixes formats.
+    Conflict,
+}
+
+/// A numeric date with a two-digit year (`11/03/26`), which no rule here expands.
+static SHORT_YEAR_DATE: LazyLock<Regex> = LazyLock::new(|| rx(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2}\b"));
+
+fn page_dates(folded: &str) -> PageDates {
+    let (mut day, mut month) = (false, false);
+    for m in DATE_NUM.captures_iter(folded) {
+        if m.get(4).is_some() {
+            continue;
+        }
+        // only a real calendar date in the order it proves counts: `14.0.2026` and `02/30/2026`
+        // prove nothing
+        if let (Some(a), Some(b)) = (num(&m, 1), num(&m, 2)) {
+            day |= a > 12 && ymd(num(&m, 3), Some(b), Some(a)).is_some();
+            month |= b > 12 && ymd(num(&m, 3), Some(a), Some(b)).is_some();
+        }
+    }
+    match (day, month) {
+        (false, false) => PageDates::NoProof,
+        (true, false) => PageDates::Proves(DateOrder::DayFirst),
+        (false, true) => PageDates::Proves(DateOrder::MonthFirst),
+        (true, true) => PageDates::Conflict,
+    }
+}
+
 /// The date with its printed clock (midnight when none), and what that clock is.
 fn datetime_with_clock(s: &str) -> Option<(NaiveDateTime, PrintedClock)> {
-    let d = parse_date(s)?;
+    datetime_with_clock_in(s, DateOrder::DayFirst)
+}
+
+fn datetime_with_clock_in(s: &str, order: DateOrder) -> Option<(NaiveDateTime, PrintedClock)> {
+    let d = parse_date_in(s, order)?;
     Some(match parse_clock(s) {
         Some((t, true)) => (d.and_time(t), PrintedClock::Utc),
         Some((t, false)) => (d.and_time(t), PrintedClock::OtherZone),
@@ -722,6 +830,126 @@ pub struct Classification {
     pub collected_clock: PrintedClock,
     pub reported_at: Option<NaiveDateTime>,
     pub report_status: String,
+    /// The printed birth, collection and report values, kept to read again in another date order.
+    pub printed_dates: PrintedDates,
+    /// What the page's own numeric dates prove about their order.
+    pub page_dates: PageDates,
+    /// A birth, collection or report value prints a two-digit year: it is not read, and the rows wait.
+    pub short_year_date: bool,
+    /// The order the dates above were read in.
+    pub date_order: DateOrder,
+    /// The order of a printed date that reads as two different dates is not shown (see
+    /// `settle_date_order`), or the page mixes formats: the rows wait for a person.
+    pub date_order_unclear: bool,
+}
+
+/// The raw values printed under the birth, collection and report labels.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrintedDates {
+    pub birth: Option<String>,
+    pub collected: Option<String>,
+    pub reported: Option<String>,
+}
+
+impl Classification {
+    /// Read the printed dates again in `order`.
+    pub fn read_dates_in(&mut self, order: DateOrder) {
+        self.date_order = order;
+        self.birth_date = self
+            .printed_dates
+            .birth
+            .as_deref()
+            .and_then(|v| parse_date_in(v, order));
+        let collected = self
+            .printed_dates
+            .collected
+            .as_deref()
+            .and_then(|v| datetime_with_clock_in(v, order));
+        self.collected_at = collected.map(|(d, _)| d);
+        self.collected_clock = collected.map_or(PrintedClock::None, |(_, c)| c);
+        self.reported_at = self
+            .printed_dates
+            .reported
+            .as_deref()
+            .and_then(|v| datetime_with_clock_in(v, order))
+            .map(|(d, _)| d);
+    }
+
+    /// Settle the order of the page's numeric dates (`11/03/2026`: 3 November in the US, 11 March in
+    /// Spain).
+    /// - A page whose dates prove both orders mixes formats: the order is unclear, whatever the
+    ///   profile says.
+    /// - A page date with a part above 12 proves the order, and every date on the page reads in it:
+    ///   a lab prints one format per report. A printed birth date that equals the profile's birth
+    ///   date only in the other order contradicts the proof: the order is unclear. A date read in the
+    ///   wrong order is left to the sanity checks of [`Classification::date_problems`].
+    /// - With no proof on the page, the profile's birth date (when the printed one equals it in only
+    ///   one order), then the profile's country, settle every date.
+    /// - With none of these the dates read day first and any date that reads two ways is unclear.
+    pub fn settle_date_order(&mut self, profile_birth: Option<NaiveDate>, country: Option<&str>) {
+        let by_birth = || {
+            let printed = self.printed_dates.birth.as_deref()?;
+            let birth = profile_birth?;
+            match (
+                parse_date_in(printed, DateOrder::DayFirst) == Some(birth),
+                parse_date_in(printed, DateOrder::MonthFirst) == Some(birth),
+            ) {
+                (true, false) => Some(DateOrder::DayFirst),
+                (false, true) => Some(DateOrder::MonthFirst),
+                _ => None,
+            }
+        };
+        let two_ways = |v: &Option<String>| v.as_deref().is_some_and(order_matters);
+        let p = &self.printed_dates;
+        let (order, unclear) = match self.page_dates {
+            PageDates::Conflict => (DateOrder::DayFirst, true),
+            PageDates::Proves(o) => (o, two_ways(&p.birth) && by_birth().is_some_and(|b| b != o)),
+            PageDates::NoProof => match by_birth().or_else(|| country.and_then(country_date_order)) {
+                Some(o) => (o, false),
+                None => (
+                    DateOrder::DayFirst,
+                    two_ways(&p.birth) || two_ways(&p.collected) || two_ways(&p.reported),
+                ),
+            },
+        };
+        self.read_dates_in(order);
+        self.date_order_unclear = unclear;
+    }
+
+    /// What is wrong with the dates as read, for the import's dates check: a collection after `now`
+    /// or a report on a later day, a collection before the profile's birth or after the report, only
+    /// a report date, an unclear order, a two-digit year. A date read in the wrong order (`12/03/2026`
+    /// beside a report on `11/14/2026`) usually fails one of them.
+    pub fn date_problems(&self, profile_birth: Option<NaiveDate>, now: NaiveDateTime) -> Vec<&'static str> {
+        let mut problems = Vec::new();
+        let when = self.collected_at.or(self.reported_at);
+        if when.is_some_and(|w| w > now) {
+            problems.push("collection date in the future");
+        }
+        if self.collected_at.is_some() && self.reported_at.is_some_and(|r| r.date() > now.date()) {
+            problems.push("report date in the future");
+        }
+        if let (Some(b), Some(w)) = (profile_birth, when)
+            && w.date() < b
+        {
+            problems.push("collection date before birth");
+        }
+        if let (Some(a), Some(b)) = (self.collected_at, self.reported_at)
+            && a > b
+        {
+            problems.push("collection date after report date");
+        }
+        if self.collected_at.is_none() && self.reported_at.is_some() {
+            problems.push("only a report date was found");
+        }
+        if self.date_order_unclear {
+            problems.push("the page does not show whether its dates print the day or the month first");
+        }
+        if self.short_year_date {
+            problems.push("a date prints a two-digit year");
+        }
+        problems
+    }
 }
 
 impl Default for Classification {
@@ -737,6 +965,11 @@ impl Default for Classification {
             collected_clock: PrintedClock::None,
             reported_at: None,
             report_status: "final".into(),
+            printed_dates: PrintedDates::default(),
+            page_dates: PageDates::NoProof,
+            short_year_date: false,
+            date_order: DateOrder::DayFirst,
+            date_order_unclear: false,
         }
     }
 }
@@ -948,8 +1181,9 @@ fn next_line_value(kind: &str, next: &str) -> Option<String> {
                 && words.peek().is_some()
                 && words.all(|w| !STAFF.contains(&w))
         }
-        "birth" => parse_date(v).is_some() && !opens_with_role(&f),
-        "collected" | "reported" => parse_datetime(v).is_some(),
+        // a two-digit year comes back too, so `classify` flags it instead of passing the page
+        "birth" => (reads_as_date(v) || SHORT_YEAR_DATE.is_match(v)) && !opens_with_role(&f),
+        "collected" | "reported" => reads_as_date(v) || SHORT_YEAR_DATE.is_match(v),
         "sample" => v.split_whitespace().next().is_some_and(|t| DIGIT.is_match(t)),
         _ => false,
     };
@@ -1054,20 +1288,24 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
                 "name" if given.is_none() && name_like => given = Some(value),
                 "surname" if surnames[0].is_none() && name_like => surnames[0] = Some(value),
                 "surname2" if surnames[1].is_none() && name_like => surnames[1] = Some(value),
-                "birth" if c.birth_date.is_none() => c.birth_date = parse_date(&value),
+                "birth" if c.printed_dates.birth.is_none() && reads_as_date(&value) => {
+                    c.printed_dates.birth = Some(value)
+                }
                 "sample" if c.sample_id.is_none() => {
                     let tok = value.split_whitespace().next().unwrap_or("");
                     if DIGIT.is_match(tok) {
                         c.sample_id = Some(tok.to_string());
                     }
                 }
-                "collected" if c.collected_at.is_none() => {
-                    if let Some((date, clock)) = datetime_with_clock(&value) {
-                        c.collected_at = Some(date);
-                        c.collected_clock = clock;
-                    }
+                "collected" if c.printed_dates.collected.is_none() && reads_as_date(&value) => {
+                    c.printed_dates.collected = Some(value)
                 }
-                "reported" if c.reported_at.is_none() => c.reported_at = parse_datetime(&value),
+                "reported" if c.printed_dates.reported.is_none() && reads_as_date(&value) => {
+                    c.printed_dates.reported = Some(value)
+                }
+                "birth" | "collected" | "reported" if !reads_as_date(&value) && SHORT_YEAR_DATE.is_match(&value) => {
+                    c.short_year_date = true
+                }
                 _ => {}
             }
         }
@@ -1076,6 +1314,11 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
         given = given_one_word;
     }
     c.patient_name = page_name(&surnames, given);
+    c.page_dates = page_dates(&blob);
+    c.read_dates_in(match c.page_dates {
+        PageDates::Proves(o) => o,
+        PageDates::NoProof | PageDates::Conflict => DateOrder::DayFirst,
+    });
     for (status, words) in STATUS.iter() {
         if words
             .iter()
@@ -1134,17 +1377,17 @@ pub struct HouseholdMember<'a> {
     pub birth_date: Option<NaiveDate>,
 }
 
-/// Every date on the folded page in any format `parse_date` reads.
+/// Every date on the folded page in any format `parse_date_in` reads, a numeric date in both orders.
 fn all_dates(folded: &str) -> BTreeSet<NaiveDate> {
     let mut out = BTreeSet::new();
     for m in DATE_NUM.captures_iter(folded) {
-        let d = if m.get(4).is_some() {
-            ymd(num(&m, 4), num(&m, 5), num(&m, 6))
+        if m.get(4).is_some() {
+            out.extend(ymd(num(&m, 4), num(&m, 5), num(&m, 6)));
         } else {
-            ymd(num(&m, 3), num(&m, 2), num(&m, 1))
-        };
-        if let Some(d) = d {
-            out.insert(d);
+            // both orders: a member's `09/25/2008` on a month-first page must still count, and an
+            // extra reading can only hold a page for a person, never pass it
+            out.extend(ymd(num(&m, 3), num(&m, 2), num(&m, 1)));
+            out.extend(ymd(num(&m, 3), num(&m, 1), num(&m, 2)));
         }
     }
     for m in DATE_WORD.captures_iter(folded) {
@@ -1245,6 +1488,234 @@ mod tests {
             parse_datetime("14/09/2026 08:15"),
             Some(d(2026, 9, 14).and_hms_opt(8, 15, 0).expect("time"))
         );
+    }
+
+    fn us_report(collected: &str, birth: &str) -> Vec<String> {
+        [
+            "Clinical Laboratory Results".to_string(),
+            format!("Patient: RIVERA, ALEX      DOB: {birth}"),
+            format!("Collected: {collected} 08:15      Specimen ID: AB-1"),
+            "Test Result Units Reference Range".to_string(),
+        ]
+        .to_vec()
+    }
+
+    #[test]
+    fn test_a_date_reads_in_either_order() {
+        assert_eq!(
+            parse_date_in("11/25/2026", DateOrder::MonthFirst),
+            Some(d(2026, 11, 25))
+        );
+        assert_eq!(parse_date_in("11/25/2026", DateOrder::DayFirst), None);
+        assert_eq!(parse_date_in("2026-11-03", DateOrder::MonthFirst), Some(d(2026, 11, 3)));
+        assert!(reads_as_date("11/25/2026") && reads_as_date("25/11/2026"));
+        assert!(order_matters("04/12/1985"));
+        assert!(!order_matters("11/25/2026") && !order_matters("05/05/2026") && !order_matters("2026-11-03"));
+        assert_eq!(country_date_order("us"), Some(DateOrder::MonthFirst));
+        assert_eq!(country_date_order("ES"), Some(DateOrder::DayFirst));
+        assert_eq!(country_date_order("CA"), None);
+    }
+
+    fn report_with(lines: &[&str]) -> Vec<String> {
+        let mut out = vec![
+            "Clinical Laboratory Results".to_string(),
+            "Patient: RIVERA, ALEX".to_string(),
+        ];
+        out.extend(lines.iter().map(|l| l.to_string()));
+        out.push("Test Result Units Reference Range".to_string());
+        out
+    }
+
+    /// #438: a page date with a part above 12 proves the order, whatever the profile's country. A
+    /// printed birth date that reads two ways is shown only by the profile's own birth date.
+    #[test]
+    fn test_a_page_date_above_twelve_settles_the_order() {
+        let mut c = classify(&us_report("11/25/2026", "04/12/1985"));
+        assert_eq!(c.page_dates, PageDates::Proves(DateOrder::MonthFirst));
+        c.settle_date_order(Some(d(1985, 4, 12)), Some("ES"));
+        assert_eq!(
+            c.collected_at,
+            Some(d(2026, 11, 25).and_hms_opt(8, 15, 0).expect("time"))
+        );
+        assert_eq!(c.birth_date, Some(d(1985, 4, 12)));
+        assert!(!c.date_order_unclear);
+        // with no profile birth date the printed one reads in the proven order too
+        c.settle_date_order(None, Some("ES"));
+        assert_eq!(c.birth_date, Some(d(1985, 4, 12)));
+        assert!(!c.date_order_unclear);
+        // it equals the profile's birth date only in the other order: the page mixes formats
+        c.settle_date_order(Some(d(1985, 12, 4)), Some("US"));
+        assert!(c.date_order_unclear);
+
+        let mut c = classify(&us_report("25/11/2026", "1985-04-12"));
+        assert_eq!(c.page_dates, PageDates::Proves(DateOrder::DayFirst));
+        c.settle_date_order(None, Some("US"));
+        assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 11, 25)));
+        assert_eq!(c.birth_date, Some(d(1985, 4, 12)));
+        assert!(!c.date_order_unclear);
+    }
+
+    /// #438: with every part 12 or less, the profile's own birth date settles the order, then its
+    /// country; with neither the dates are held as unclear.
+    #[test]
+    fn test_an_ambiguous_page_reads_by_birth_date_then_country_else_unclear() {
+        let lines = us_report("11/03/2026", "04/12/1985");
+        let mut c = classify(&lines);
+        assert_eq!(c.page_dates, PageDates::NoProof);
+
+        c.settle_date_order(Some(d(1985, 4, 12)), Some("ES"));
+        assert_eq!(c.date_order, DateOrder::MonthFirst);
+        assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 11, 3)));
+        assert_eq!(c.birth_date, Some(d(1985, 4, 12)));
+        assert!(!c.date_order_unclear);
+
+        c.settle_date_order(Some(d(1985, 12, 4)), Some("US"));
+        assert_eq!(c.date_order, DateOrder::DayFirst);
+        assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 3, 11)));
+        assert!(!c.date_order_unclear);
+
+        c.settle_date_order(None, Some("US"));
+        assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 11, 3)));
+        c.settle_date_order(Some(d(1990, 1, 1)), Some("ES"));
+        assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 3, 11)));
+        assert!(!c.date_order_unclear);
+
+        c.settle_date_order(None, None);
+        assert!(c.date_order_unclear);
+        c.settle_date_order(Some(d(1990, 1, 1)), Some("CA"));
+        assert!(c.date_order_unclear);
+
+        // a date that reads the same either way leaves nothing unclear
+        let mut same = classify(&us_report("05/05/2026", "1985-04-12"));
+        same.settle_date_order(None, None);
+        assert!(!same.date_order_unclear);
+        assert_eq!(same.collected_at.map(|t| t.date()), Some(d(2026, 5, 5)));
+    }
+
+    /// #438: a page whose dates prove both orders mixes formats. Neither the profile's birth date
+    /// nor its country may pick one.
+    #[test]
+    fn test_a_page_that_proves_both_orders_is_unclear_whatever_the_profile() {
+        let mut c = classify(&report_with(&[
+            "DOB: 04/12/1985",
+            "Collected: 11/25/2026 08:15",
+            "Reported: 26/11/2026",
+        ]));
+        assert_eq!(c.page_dates, PageDates::Conflict);
+        c.settle_date_order(Some(d(1985, 4, 12)), Some("US"));
+        assert!(c.date_order_unclear);
+        c.settle_date_order(Some(d(1985, 12, 4)), Some("ES"));
+        assert!(c.date_order_unclear);
+    }
+
+    /// #438: a lab prints one format per report, so a date with a part above 12 settles the order
+    /// of every date on the page, those that read two ways included.
+    #[test]
+    fn test_a_proven_order_reads_every_date_on_the_page() {
+        let mut c = classify(&report_with(&[
+            "DOB: 1985-04-25",
+            "Collected: 11/03/2026 08:15",
+            "Reported: 12/14/2026",
+        ]));
+        assert_eq!(c.page_dates, PageDates::Proves(DateOrder::MonthFirst));
+        c.settle_date_order(Some(d(1985, 4, 25)), None);
+        assert!(!c.date_order_unclear);
+        assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 11, 3)));
+        assert_eq!(c.reported_at.map(|t| t.date()), Some(d(2026, 12, 14)));
+        let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
+        assert_eq!(c.date_problems(Some(d(1985, 4, 25)), now), Vec::<&str>::new());
+    }
+
+    /// #438: a date that the proven order reads wrongly is caught by the sanity checks: a
+    /// collection on 12/03/2026 beside a report on 11/14/2026 reads as 3 December, after the report.
+    #[test]
+    fn test_the_sanity_checks_catch_a_date_read_in_the_wrong_order() {
+        let mut c = classify(&report_with(&["Collected: 12/03/2026 08:15", "Reported: 11/14/2026"]));
+        c.settle_date_order(None, None);
+        assert!(!c.date_order_unclear);
+        let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
+        assert_eq!(c.date_problems(None, now), vec!["collection date after report date"]);
+        // read on 20 November, the same page also has its collection in the future
+        let early = d(2026, 11, 20).and_hms_opt(9, 0, 0).expect("time");
+        assert!(c.date_problems(None, early).contains(&"collection date in the future"));
+        // a report on a later day than the import, and a collection before the birth date
+        let mut c = classify(&report_with(&["Collected: 11/03/2026 08:15", "Reported: 12/24/2026"]));
+        c.settle_date_order(None, None);
+        assert_eq!(
+            c.date_problems(Some(d(2026, 11, 4)), now),
+            vec!["report date in the future", "collection date before birth"]
+        );
+    }
+
+    /// #438: a two-digit year is never expanded by a guessed century: it is flagged, and no date is
+    /// read from it.
+    #[test]
+    fn test_a_two_digit_year_is_flagged_not_read() {
+        let mut c = classify(&report_with(&["DOB: 04/12/85", "Collected: 11/03/26 08:15"]));
+        assert!(c.short_year_date);
+        assert_eq!((c.birth_date, c.collected_at), (None, None));
+        c.settle_date_order(Some(d(1985, 4, 12)), Some("US"));
+        assert_eq!((c.birth_date, c.collected_at), (None, None));
+        assert!(!classify(&report_with(&["Collected: 11/03/2026 08:15"])).short_year_date);
+    }
+
+    /// #438: only a real calendar date proves an order. A zero part (`14.0.2026`) or an impossible
+    /// date (`02/30/2026`) leaves the page unproven, so a US profile still reads `11/03/2026` as
+    /// 3 November.
+    #[test]
+    fn test_only_a_real_date_proves_the_order() {
+        for footer in [
+            "Printed 14.0.2026",
+            "Printed 0.14.2026",
+            "Printed 30/02/2026",
+            "Printed 02/30/2026",
+        ] {
+            let mut c = classify(&report_with(&[
+                "DOB: 1985-04-12",
+                "Collected: 11/03/2026 08:15",
+                footer,
+            ]));
+            assert_eq!(c.page_dates, PageDates::NoProof, "{footer}");
+            c.settle_date_order(Some(d(1985, 4, 12)), Some("US"));
+            assert_eq!(c.collected_at.map(|t| t.date()), Some(d(2026, 11, 3)), "{footer}");
+        }
+        let c = classify(&report_with(&["Collected: 11/03/2026 08:15", "Printed 13/02/2026"]));
+        assert_eq!(c.page_dates, PageDates::Proves(DateOrder::DayFirst));
+    }
+
+    /// #438: a two-digit year printed on the line after its label is flagged too, not dropped.
+    #[test]
+    fn test_a_two_digit_year_on_the_next_line_is_flagged() {
+        for lines in [
+            vec!["Collected: 2026-11-02 08:15", "Reported:", "11/03/26"],
+            vec!["Collected:", "11/03/26 08:15"],
+            vec!["DOB:", "04/12/85", "Collected: 2026-11-02 08:15"],
+        ] {
+            let c = classify(&report_with(&lines));
+            assert!(c.short_year_date, "{lines:?}");
+            let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
+            assert!(
+                c.date_problems(None, now).contains(&"a date prints a two-digit year"),
+                "{lines:?}"
+            );
+        }
+    }
+
+    /// #438: the household safety net reads a numeric date in both orders, so another member's
+    /// month-first birth date on the page still holds it for a person.
+    #[test]
+    fn test_a_household_member_birth_date_counts_in_either_order() {
+        let lines = report_with(&["DOB: 05/14/1979", "Collected: 11/25/2026 08:15", "Also: 09/25/2008"]);
+        let other = [HouseholdMember {
+            display_name: "Jamie Doe",
+            birth_date: Some(d(2008, 9, 25)),
+        }];
+        assert!(other_member_on_page(
+            &lines,
+            "Alex Rivera",
+            Some(d(1979, 5, 14)),
+            &other
+        ));
     }
 
     #[test]

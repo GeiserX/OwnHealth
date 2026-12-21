@@ -22,7 +22,8 @@
 		listJobs,
 		listReview,
 		rejectReview,
-		retractDocument
+		retractDocument,
+		setDateOrder
 	} from '#lib/api';
 	import type { DocumentDetail, DocumentSummary, JobInfo, McpChangeReview, ReviewItem, SourceDetail } from '#lib/api/types';
 	import type { InboxSource } from '#lib/api/inbox';
@@ -33,6 +34,7 @@
 	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
+	import { DATE_ORDERS, dateOrderChoice } from '#lib/logic/date_order';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -311,6 +313,8 @@
 	const paperlessUrl = $derived(paperlessLink(doc.data?.flags));
 	const untrusted = $derived(!!doc.data?.flags?.possible_injection || flagged.length > 0 || rows.some((r) => r.reasons.includes('possible_injection')));
 	const duplicate = $derived(rows.flatMap((i) => ((i.payload as { checks?: { reason: string | null; detail: string | null }[] }).checks ?? []).filter((c) => c.reason === 'duplicate'))[0] ?? null);
+	// #438: a PDF whose printed dates read as two days; the person picks the reading (logic/date_order.ts).
+	const dateOrder = $derived(doc.data?.id === docId ? dateOrderChoice(doc.data?.flags, i18n.lang) : null);
 	const bulkable = $derived(rows.filter((i) => !i.reasons.length && (i.row_conf ?? 0) >= THRESHOLD).length);
 	const picked = $derived(rows.filter((i) => checked[i.id]).map((i) => i.id));
 	// The header box: every row that can be ticked (quarantined rows cannot), all or none.
@@ -796,6 +800,35 @@
 					<span class="muted" style="font-size:12px">{t('i2_dup')} {duplicate.detail ?? ''}</span>
 				</div>
 			{/if}
+			{#if dateOrder && docId}
+				<div class="banner dorder" role="group" aria-labelledby="dorder-title">
+					<span style="font-size:12px"><b id="dorder-title" style="color:var(--watch)">{t('i2_date_order_title')}</b> · <span class="muted">{t('i2_date_order_d')}</span></span>
+					<table class="dotab">
+						<thead>
+							<tr>
+								<th></th>
+								<th scope="col">{t('i2_date_order_printed')}</th>
+								{#each DATE_ORDERS as o (o)}<th scope="col">{t('i2_date_order_' + o)}</th>{/each}
+							</tr>
+						</thead>
+						<tbody>
+							{#each dateOrder.lines as l (l.field)}
+								<tr>
+									<th scope="row">{t('i2_date_order_' + l.field)}</th>
+									<td class="mono">{l.printed}</td>
+									{#each DATE_ORDERS as o (o)}<td class:now={dateOrder.current === o}>{l[o] || '—'}</td>{/each}
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+					<span class="p2row" style="gap:6px">
+						{#each DATE_ORDERS as o (o)}
+							<button class="btn sm" class:ok={dateOrder.chosen === o} aria-pressed={dateOrder.chosen === o} disabled={busy || dateOrder.chosen === o} onclick={() => docId && act(async () => { await setDateOrder(docId, o); reloadDoc(); })}>{t('i2_date_order_' + o)}</button>
+						{/each}
+						{#if !dateOrder.chosen}<span class="muted" style="font-size:12px">{t('i2_date_order_now')}: {t('i2_date_order_' + dateOrder.current)}</span>{/if}
+					</span>
+				</div>
+			{/if}
 			{#each docReasons as r (r)}
 				<div class="banner" role="note" style="margin:10px 12px;padding:7px 10px;border-color:rgba(224,168,74,.5);background:var(--watch-bg)">
 					<span style="font-size:12px"><b style="color:var(--watch)">{t('i2_reason_' + r)}</b> · <span class="muted">{t('i2_identity_hint')}</span></span>
@@ -1170,6 +1203,31 @@
 	}
 	tr.sub td {
 		background: var(--raised);
+	}
+	.dorder {
+		margin: 10px 12px;
+		padding: 7px 10px;
+		flex-direction: column;
+		align-items: stretch;
+		gap: 6px;
+		border-color: rgba(224, 168, 74, 0.5);
+		background: var(--watch-bg);
+	}
+	.dotab {
+		font-size: 12px;
+		border-collapse: collapse;
+	}
+	.dotab th,
+	.dotab td {
+		padding: 2px 10px 2px 0;
+		text-align: left;
+		font-weight: normal;
+	}
+	.dotab thead th {
+		color: var(--muted);
+	}
+	.dotab td.now {
+		font-weight: 600;
 	}
 	.dupb {
 		margin: 10px 12px;
