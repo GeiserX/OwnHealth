@@ -1071,6 +1071,8 @@ struct ManualIn {
     loinc: Option<String>,
     value_code: Option<String>,
     corrects: Option<Uuid>,
+    /// A correction that says the value has no range: the old range, its bounds and its flag go.
+    clear_range: bool,
     /// The lab the person names; a correction that leaves it out keeps the corrected value's lab.
     lab: Option<String>,
     reason: Option<String>,
@@ -1390,6 +1392,39 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         }
         (_, c) => c,
     };
+    // `clear_range: true` on a correction: the value has no reference range, so the old one goes.
+    // Left out, a correction keeps the stored range; a range sent with it replaces it.
+    let clear_range = match body.get("clear_range") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            err(
+                "bool_type",
+                "clear_range",
+                "The value is not true or false.",
+                other.clone(),
+            );
+            false
+        }
+    };
+    if clear_range && corrects.is_none() {
+        err(
+            "value_error",
+            "clear_range",
+            "Only a correction (corrects) can clear a reference range.",
+            json!(true),
+        );
+    }
+    if clear_range
+        && (ref_low.is_some() || ref_high.is_some() || ref_text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+    {
+        err(
+            "value_error",
+            "clear_range",
+            "Send either a new reference range or clear_range, not both.",
+            json!(true),
+        );
+    }
     let corrects_id = match &corrects {
         Some(c) => match Uuid::parse_str(c) {
             Ok(u) => Some(u),
@@ -1421,6 +1456,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         loinc,
         value_code,
         corrects: corrects_id,
+        clear_range,
         lab,
         reason,
     })
@@ -1484,6 +1520,7 @@ async fn manual_observation(
             loinc: body.loinc.as_deref(),
             value_code: body.value_code.as_deref(),
             previous: previous.as_ref(),
+            clear_range: body.clear_range,
         },
     )
     .await
@@ -1620,6 +1657,11 @@ async fn manual_observation(
     });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
+    }
+    if body.clear_range {
+        // a client that asked to clear checks this: a server without `clear_range` keeps the range
+        out["range_cleared"] =
+            json!(row.printed_ref_range.is_none() && row.ref_low.is_none() && row.ref_high.is_none());
     }
     if let Some(code) = body.loinc.as_deref().filter(|s| !s.is_empty())
         && !normalize::tables::loinc_codes().contains_key(code)

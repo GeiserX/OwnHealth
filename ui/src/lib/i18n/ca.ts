@@ -471,6 +471,8 @@ export const ca: Table = {
 	bio_th_change: "Canviar",
 	bio_fix_t: "Corregir el valor del {date}",
 	bio_fix_d: "El valor corregit el substitueix al gràfic. L'anterior es queda al seu historial amb el teu motiu.",
+	bio_fix_clear_range: "Aquest valor no té rang de referència: treure el rang i la marca que dona",
+	bio_fix_clear_range_kept: "La correcció està desada, però aquest servidor ha mantingut el rang. Torna a carregar la pàgina i corregeix el valor un altre cop.",
 	bio_done_retract: "Retirat. Ja no apareix al gràfic ni a la taula.",
 	bio_done_correct: "Corregit. El valor anterior es queda al seu historial.",
 	bio_fix_reason_required: "Cal un motiu per corregir aquest valor.",
