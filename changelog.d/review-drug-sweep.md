@@ -1,0 +1,3 @@
+- **The drug check no longer reads a gene without a genome call as a result.** A gene the genome holds no call for now reads "no genome finding on record", and a CPIC recommendation for "No Result" on that gene applies again (for example, the TPMT advice for azathioprine when NUDT15 was not called). (#495)
+- **A CPIC recommendation over two genes shows on each gene's card.** The drug check and the medications page now show such a recommendation on every gene it names, not only the first. (#496)
+- **An agent's drug check in Spanish names the drug-interaction gap once.** MCP `check_drug` no longer adds a second, English line beside the Spanish one. (#500)

@@ -283,6 +283,50 @@ async fn multi_gene_thiopurine_lookup() -> R {
 }
 
 #[tokio::test]
+async fn a_gene_without_a_call_is_no_result_never_a_finding() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    // the genome answers a gene it holds no call for with a placeholder row, assessed or not
+    for status in ["not_assessed", "no_finding"] {
+        s.set_findings(
+            "carmen",
+            vec![
+                tpmt(),
+                // (the stand-in passes on pgx rows only; the real placeholder has no category)
+                json!({"category": "pgx", "gene": "NUDT15", "status": status, "coverage": null, "call_state": null,
+                       "guidance": []}),
+            ],
+        );
+        let out = check_drug(&mut tx, pid, "azathioprine", &all_scopes(), "en", Some(as_of())).await?;
+        let genes: Vec<&Value> = out["pgx"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| &p["gene"])
+            .collect();
+        assert_eq!(genes, [&json!("TPMT")], "{status}: {}", out["pgx"]);
+        assert!(
+            out["not_assessed"]
+                .as_array()
+                .is_some_and(|n| n.contains(&json!("NUDT15: no genome finding on record"))),
+            "{status}: {}",
+            out["not_assessed"]
+        );
+        // the TPMT recommendation for "NUDT15 No Result" still applies
+        let g = out["guidance"].as_array().cloned().unwrap_or_default();
+        assert_eq!(g.len(), 1, "{status}: {g:?}");
+        assert!(
+            g[0]["quote"]
+                .as_str()
+                .is_some_and(|q| q.starts_with("Based on TPMT, initiate therapy with reduced starting doses")),
+            "{status}: {g:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn warfarin_is_named_not_quoted() -> R {
     let s = seeded().await?;
     let mut tx = s.pool().begin().await?;

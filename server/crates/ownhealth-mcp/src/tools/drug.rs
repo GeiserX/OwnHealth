@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use ownhealth_core::Error;
 
 use super::{Answer, Call, Fail, ToolError, ToolResult, ToolSpec};
-use crate::envelope::{dumps, wrap_plain};
+use crate::envelope::wrap_plain;
 
 const NOTICE: &str = "Information from your records, not medical advice. Discuss with your prescriber.";
 /// data key -> scopes it needs, all of them.
@@ -153,12 +153,8 @@ pub async fn check_drug(call: &mut Call<'_>) -> ToolResult<Answer> {
         _ => Map::new(),
     };
     withheld.insert("by_scope".into(), json!(by_scope));
-    let mut not_assessed = list_of(&extra, "not_assessed");
-    if !dumps(&Value::Array(not_assessed.clone())).contains("drug-drug interactions") {
-        not_assessed.push(json!(
-            "drug-drug interactions beyond phenoconversion (no open-licence source configured)"
-        ));
-    }
+    // the rules engine always names the drug-drug interaction gap, in the reader's language
+    let not_assessed = list_of(&extra, "not_assessed");
     let pageable = matches!(raw.get("relevant_labs"), Some(Value::Array(_))).then_some("relevant_labs");
     let mut a = Answer::new(raw);
     a.pageable = pageable;

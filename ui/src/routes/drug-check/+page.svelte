@@ -18,7 +18,7 @@
 	import { phenotypeText } from '#lib/logic/genome';
 	import { scheduleLine } from '#lib/logic/manual_entry';
 	import { isActionable } from '#lib/logic/health';
-	import { DECISION_RECORDED, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
+	import { DECISION_RECORDED, appliesToGene, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
@@ -114,7 +114,7 @@
 		return state === 'pending' ? null : t('med_gc_' + state);
 	};
 	const cpicDate = $derived(pgx.data?.slug === prof?.slug ? (pgx.data?.cpic ?? null) : null);
-	const guided = (r: RecordOut, gene: string) => (view(r)?.guidance ?? []).some((g) => g.source !== 'DPWG' && g.applies_to.startsWith(gene));
+	const guided = (r: RecordOut, gene: string) => (view(r)?.guidance ?? []).some((g) => g.source !== 'DPWG' && appliesToGene(g.applies_to, gene));
 	// Why a version was replaced, in the reader's language when an agent proposal replaced it.
 	const replaced = (r: RecordOut) => {
 		if (r.status_reason === DECISION_RECORDED) return t('med_sup_corr_reason');

@@ -412,6 +412,34 @@ async fn lookup_daily_cap() -> R {
 }
 
 #[tokio::test]
+async fn check_drug_names_the_interaction_gap_once_in_the_readers_language() -> R {
+    let w = world().await?;
+    let mut lines = Vec::new();
+    for lang in ["en", "es"] {
+        let tok = w.token(Tok { lang, ..Tok::default() }).await?;
+        let c = w.connect(&tok).await?;
+        let env = c
+            .call("check_drug", json!({"profile": "alex", "drug": "atorvastatin"}))
+            .await?
+            .ok();
+        lines.push(arr(&env["not_assessed"]));
+    }
+    let english = lines[0]
+        .iter()
+        .filter(|x| x.to_string().contains("drug-drug interactions"))
+        .count();
+    assert_eq!(english, 1, "{:?}", lines[0]);
+    // the Spanish answer says the same things, once each, and none of them in English
+    assert_eq!(lines[1].len(), lines[0].len(), "{:?}", lines[1]);
+    assert!(
+        !lines[1].iter().any(|x| x.to_string().contains("drug-drug")),
+        "{:?}",
+        lines[1]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn check_drug() -> R {
     let w = world().await?;
     let c = w.connect(&w.tok().await?).await?;

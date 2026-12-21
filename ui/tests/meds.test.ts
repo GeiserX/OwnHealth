@@ -1,7 +1,7 @@
 // The Medications screen: which medicines are current, the history grouped per medicine, and the code chips.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, type MedRecord } from '../src/lib/logic/meds.ts';
+import { appliesToGene, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, type MedRecord } from '../src/lib/logic/meds.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
@@ -245,4 +245,15 @@ test('History has an unknown end for an explicit pause without a stop date', () 
 	assert.deepEqual(courseDates(paused), { start: started, end: 'unknown' });
 	assert.deepEqual(courseDates({ ...paused, detail: { ...paused.detail, stopped: '2026-11-10' } }), { start: started, end: '2026-11-10' });
 	assert.deepEqual(courseDates({ ...paused, status: 'retracted' }), { start: started, end: null });
+});
+
+test('a CPIC recommendation over two genes belongs on the card of each gene it names', () => {
+	const two = 'ABCG2 No Result; SLCO1B1 Decreased Function (genotype)';
+	assert.equal(appliesToGene(two, 'ABCG2'), true);
+	assert.equal(appliesToGene(two, 'SLCO1B1'), true);
+	assert.equal(appliesToGene('CYP2C19 Metabolizador intermedio; CYP2D6 Sin resultado (genotipo)', 'CYP2D6'), true);
+	assert.equal(appliesToGene('SLCO1B1 Decreased Function (genotype)', 'SLCO1B1'), true);
+	// a gene whose name starts another gene's name is not that gene
+	assert.equal(appliesToGene('CYP2C19 Intermediate Metabolizer (genotype)', 'CYP2C1'), false);
+	assert.equal(appliesToGene(two, 'TPMT'), false);
 });

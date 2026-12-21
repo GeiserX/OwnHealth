@@ -422,6 +422,12 @@ pub async fn check_drug(
     if has_genome && !pairs.is_empty() {
         if let Some(id) = &drug_id {
             for raw in genome::pgx_for_drug(&mut *conn, profile_id, id, as_of).await? {
+                // a gene the genome holds no call for comes back as a placeholder ("not_assessed" or
+                // "no_finding", no phenotype): it is no result, never a finding, so it reads "no genome
+                // finding on record" and a recommendation over it matches "No Result"
+                if raw.get("status").is_some_and(|s| s != "found") {
+                    continue;
+                }
                 let f = Finding::from_value(&raw);
                 if let Some(g) = f.gene.clone()
                     && genes.contains(&g)

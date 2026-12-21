@@ -199,6 +199,15 @@ export function geneCheck<V extends GeneCheckAnswer>(cache: PgxViews<V> | null, 
 }
 
 /**
+ * Whether a CPIC or DPWG guidance row speaks about `gene`. A recommendation over several genes names
+ * each one in `applies_to`, joined by "; " ("ABCG2 No Result; SLCO1B1 Decreased Function (genotype)"),
+ * so the row belongs on the card of every gene it names, not only the first.
+ */
+export function appliesToGene(appliesTo: string, gene: string): boolean {
+	return appliesTo.split('; ').some((part) => part.startsWith(`${gene} `));
+}
+
+/**
  * The drug-check answer behind a current row's PGx badges: only from answers asked for this profile, and
  * never for a supplement (supplements are not in CPIC). Answers left from another profile show nothing.
  */
