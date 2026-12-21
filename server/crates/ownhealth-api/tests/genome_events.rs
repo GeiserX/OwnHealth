@@ -290,6 +290,28 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
     })
 }
 
+/// The first word in `text` that would tell a reader without genome access what changed, if any.
+/// Gene symbols and event kinds can sit inside a longer field name (`is_upgraded_to_plp`), so they
+/// count anywhere. The numeric ClinVar ids also occur inside timestamps and other identifiers, so
+/// they count only as whole tokens.
+fn leaked_word(text: &str) -> Option<&'static str> {
+    ["CFTR", "APOE"]
+        .into_iter()
+        .chain(clinvar::EVENT_KINDS)
+        .find(|word| text.contains(word))
+        .or_else(|| ["7105", "17864"].into_iter().find(|id| contains_token(text, id)))
+}
+
+#[test]
+fn an_event_kind_inside_a_longer_field_name_is_a_leak() {
+    for kind in clinvar::EVENT_KINDS {
+        let body = format!(r#"{{"is_{kind}":true}}"#);
+        assert_eq!(leaked_word(&body), Some(kind), "expected {kind} to be caught in {body}");
+    }
+    let benign = r#"{"items":[{"id":"abc7105def","created_at":"2026-12-20T05:49:48.710541Z","ts2":"2026-12-20T05:49:48.0017864Z"}]}"#;
+    assert_eq!(leaked_word(benign), None);
+}
+
 #[test]
 fn genome_leak_token_check_catches_real_leaks_and_ignores_timestamps() {
     let benign = r#"{"items":[{"id":"abc7105def","created_at":"2026-12-20T05:49:48.710541Z","ts2":"2026-12-20T05:49:48.0017864Z"}]}"#;
@@ -326,25 +348,15 @@ async fn a_caregiver_without_read_genome_sees_no_gene_in_the_review_queue() -> R
     let items = body["items"].as_array().cloned().unwrap_or_default();
     assert!(!items.is_empty(), "{body}");
     // Nor which way the class moved: that alone would say Carmen carries a pathogenic variant.
-    let body_text = body.to_string();
-    for leak in ["CFTR", "7105", "APOE", "17864"]
-        .into_iter()
-        .chain(clinvar::EVENT_KINDS)
-    {
-        assert!(!contains_token(&body_text, leak), "{leak} in {body}");
-    }
+    let leak = leaked_word(&body.to_string());
+    assert_eq!(leak, None, "{leak:?} in {body}");
     // The single-item view says no more than the list.
     for item in &items {
         let id = item["id"].as_str().unwrap_or_default();
         let (status, one) = e.get("alex", &format!("/api/review/{id}")).await?;
         assert_eq!(status, StatusCode::OK, "{one}");
-        let one_text = one.to_string();
-        for leak in ["CFTR", "7105", "APOE", "17864"]
-            .into_iter()
-            .chain(clinvar::EVENT_KINDS)
-        {
-            assert!(!contains_token(&one_text, leak), "{leak} in {one}");
-        }
+        let leak = leaked_word(&one.to_string());
+        assert_eq!(leak, None, "{leak:?} in {one}");
     }
     Ok(())
 }

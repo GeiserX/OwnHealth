@@ -288,3 +288,25 @@ export const RAW_GENOME_FILE = /\.(bam|bai|cram|crai|sam|ora|fastq|fq|fastq\.gz|
 export function rawGenomeFile(names: string[]): string | null {
 	return names.find((n) => RAW_GENOME_FILE.test(n)) ?? null;
 }
+
+/** Words that only say "the genome page" (the top-bar search sends them here) and name no gene. */
+const GENOME_WORDS = /^(gene|genes|gen|genome|genomes|genoma|genomas|genomic|genomics|genómica|genomica|genetic|genetics|genética|genetica)$/i;
+
+/**
+ * What a ?q= from the top-bar search asks of the genome page: an rsID to look up, a gene to find on the
+ * page, or nothing ("genome", or a term that cannot be a gene symbol).
+ */
+export function genomeQuery(q: string | null | undefined): { rsid: string } | { gene: string } | null {
+	const v = (q ?? '').trim();
+	if (/^rs\d+$/i.test(v)) return { rsid: v.toLowerCase() };
+	if (!v || GENOME_WORDS.test(v) || !/^[A-Za-z][A-Za-z0-9-]{1,14}$/.test(v)) return null;
+	return { gene: v.toUpperCase() };
+}
+
+/**
+ * The identity of one variant lookup (the Loader key): another profile or another rsID clears the last
+ * answer at once, so one person's genotype never stays on screen under another's while the new call runs.
+ */
+export function lookupKey(slug: string, rsid: string): string {
+	return `${slug}:${rsid.trim().toLowerCase()}`;
+}

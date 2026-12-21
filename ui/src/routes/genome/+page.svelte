@@ -17,7 +17,9 @@
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
-	import { dataSize, datasetsWithFiles, draftAfterSubmit, genomeEmpty, gridCall, groupHla, hlaMarkerText, hlaMoreInOwnGenome, hlaResult, hlaTyping, limitLines, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
+	import { dataSize, datasetsWithFiles, draftAfterSubmit, genomeEmpty, genomeQuery, gridCall, groupHla, hlaMarkerText, hlaMoreInOwnGenome, hlaResult, hlaTyping, limitLines, lookupKey, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
+	import { page } from '$app/state';
+	import { tick, untrack } from 'svelte';
 	import { reinterpText } from '#lib/logic/inbox';
 	import { app, currentProfile } from '#lib/state/app.svelte';
 
@@ -43,6 +45,8 @@
 	let actionError = $state<string | null>(null);
 	let lookupOpen = $state(false);
 	let rsid = $state('');
+	// The profile the last lookup was asked for: its answer shows only while that profile is open.
+	let lookedUp = $state<string | null>(null);
 	// The answer of GET /genome/variant, as far as this page shows it; the whole answer stays under 'Raw'.
 	type Call = { source?: string; assay?: string; call_state?: string | null; genotype?: string | null; zygosity?: string | null; dp?: number | null; gq?: number | null };
 	type Lookup = {
@@ -53,6 +57,10 @@
 		limitation_codes?: string[];
 	};
 	const lookup = new Loader<Lookup>();
+	function runLookup(slug: string, id: string) {
+		lookedUp = slug;
+		lookup.run(() => lookupVariant(slug, id) as Promise<Lookup>, lookupKey(slug, id));
+	}
 	// A lookup's limitation in the reader's language by its code; the server's sentence when it has none.
 	const limText = (L: Lookup, i: number, text: string) => {
 		const k = 'g_lim_' + (L.limitation_codes?.[i] || '-');
@@ -195,6 +203,26 @@
 	// The PGx gene grid: one box per CPIC gene, with its call or why there is none.
 	const list = (xs: (string | number)[]) => new Intl.ListFormat(i18n.lang, { type: 'conjunction' }).format(xs.map(String));
 	const grid = $derived(g?.pgx_grid ?? []);
+	// A top-bar search lands here with ?q=: an rsID opens the lookup with it and runs it (when this access
+	// reads raw calls); a gene is found on the page, its grid cell and finding rows marked, or said missing.
+	const query = $derived(genomeQuery(page.url.searchParams.get('q')));
+	const qGene = $derived(query && 'gene' in query ? query.gene : null);
+	const geneHit = (gene: string | null | undefined) => !!qGene && (gene ?? '').toUpperCase() === qGene;
+	const qMissing = $derived(!!qGene && !!g && !grid.some((r) => geneHit(r.gene)) && !g.findings.some((f) => geneHit(f.gene)) && !g.locked.some((l) => geneHit(l.gene)));
+	$effect(() => {
+		const q = query;
+		const slug = prof?.slug;
+		if (!q || !('rsid' in q) || !slug || !canRaw) return;
+		untrack(() => {
+			rsid = q.rsid;
+			lookupOpen = true;
+			runLookup(slug, q.rsid);
+		});
+	});
+	$effect(() => {
+		if (!qGene || !g) return;
+		tick().then(() => document.querySelector('.qhit')?.scrollIntoView({ block: 'center' }));
+	});
 	const staleNote = $derived.by(() => {
 		const rows = grid.filter((r) => r.stale);
 		if (!rows.length) return '';
@@ -234,17 +262,17 @@
 </div>
 
 {#if lookupOpen && prof}
-	<form use:appForm class="card p2row" style="margin-bottom:12px" onsubmit={(e) => { e.preventDefault(); lookup.run(() => lookupVariant(prof.slug, rsid.trim()) as Promise<Lookup>); }} use:focusOnOpen={{ oncancel: () => (lookupOpen = false) }}>
+	<form use:appForm class="card p2row" style="margin-bottom:12px" onsubmit={(e) => { e.preventDefault(); runLookup(prof.slug, rsid.trim()); }} use:focusOnOpen={{ oncancel: () => (lookupOpen = false) }}>
 		<label for="rsid" class="dim">rsID</label>
 		<input id="rsid" class="p2in mono" bind:value={rsid} placeholder="rs4244285" required pattern="rs\d+" data-hint="fv_rsid" autocomplete="off" spellcheck="false" />
 		<button class="btn sm pri" type="submit" disabled={lookup.loading}>{t('i2_lookup_go')}</button>
 		<span class="dim" style="font-size:11.5px">{t('i2_lookup_d')}</span>
-		{#if lookup.error}
+		{#if lookup.error && lookedUp === prof.slug}
 			<div class="p2err" role="alert" style="flex-basis:100%">
 				{errText(lookup.error)}{#if lookup.error instanceof ApiError && lookup.error.fix}<div class="dim">{fixText(lookup.error)}</div>{/if}
 			</div>
 		{/if}
-		{#if lookup.data}
+		{#if lookup.data && lookedUp === prof.slug}
 			{@const L = lookup.data}
 			<dl class="lk">
 				{#if L.variant}
@@ -306,6 +334,7 @@
 			</div>
 		{/each}
 	</div>
+	{#if qMissing}<div class="note" role="status" style="margin-bottom:12px">{tf('gen_q_none', { gene: qGene ?? '' })}</div>{/if}
 	{#if grid.length}
 		<section class="card pgxgrid" aria-labelledby="pgx-grid-h">
 			<div class="gh"><h2 id="pgx-grid-h">{t('gen_grid_t')}</h2><span class="dim">{t('gen_grid_d')}</span></div>
@@ -314,7 +343,7 @@
 			{#if grid.some((r) => r.actionable)}<div class="glegend dim"><span class="swatch" aria-hidden="true"></span>{t('gen_grid_legend')}</div>{/if}
 			<ul class="ggrid">
 				{#each grid as r (r.gene)}
-					<li class="gcell" class:act={r.actionable} class:none={r.status !== 'found'}>
+					<li class="gcell" class:act={r.actionable} class:none={r.status !== 'found'} class:qhit={geneHit(r.gene)}>
 						<div class="gname">
 							{#if r.fact_ids.length && findingById(r.fact_ids[0])}<a href="#f-{r.fact_ids[0]}"><b>{r.gene}</b></a>{:else}<b>{r.gene}</b>{/if}
 							{#if r.stale}<span class="pill p-stale" title={staleTitle(r.stale)}><i aria-hidden="true"></i>{t('gen_stale')}</span>{/if}
@@ -337,7 +366,7 @@
 			</thead>
 			<tbody>
 				{#each rows as f (f.id)}
-					<tr id="f-{f.id}" class:sens={f.sensitive}>
+					<tr id="f-{f.id}" class:sens={f.sensitive} class:qhit={geneHit(f.gene)}>
 						<td><span class="chip" title={f.category}>{catLabel(f.category)}</span>{#each (f.hla_markers ?? []).slice(1) as m (m.id)}<span id="f-{m.id}"></span>{/each}</td>
 						<td><b>{f.gene ?? '—'}</b></td>
 						<td class="mono muted">{variantCell(f)}</td>
@@ -390,7 +419,7 @@
 			<!-- Outside the scrolling table, so the reveal button and its question stay on screen at any width. -->
 			<div class="locks">
 				{#each g.locked as l, i (i)}
-					<div class="lockline"><span class="chip" title={l.category}>{catLabel(l.category)}</span><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{tf('i2_locked', { gene: l.gene ?? '—' })}</span></div>
+					<div class="lockline" class:qhit={geneHit(l.gene)}><span class="chip" title={l.category}>{catLabel(l.category)}</span><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{tf('i2_locked', { gene: l.gene ?? '—' })}</span></div>
 				{/each}
 				{#if g.locked.length}
 					<div class="p2row">
@@ -401,7 +430,7 @@
 					{/if}
 				{/if}
 				{#if g.withheld.minor_rule}
-					<div class="lockline"><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{tf('i2_minor_rule', { n: g.withheld.minor_rule })}</span></div>
+					<div class="lockline"><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{tp('i2_minor_rule', g.withheld.minor_rule)}</span></div>
 				{/if}
 			</div>
 		{/if}
@@ -600,6 +629,10 @@
 		display: grid;
 		grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
 		gap: 8px;
+	}
+	.qhit {
+		outline: 2px solid var(--acc, #6ea8fe);
+		outline-offset: -2px;
 	}
 	.gcell {
 		border: 1px solid var(--line);

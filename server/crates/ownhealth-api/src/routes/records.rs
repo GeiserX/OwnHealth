@@ -1534,6 +1534,14 @@ async fn manual_observation(
                         let scope = category_scope(&row.category);
                         perm.has(scope) && (row.sensitivity.is_empty() || perm.may_read_sensitive(scope))
                     });
+            // the row is cited only while it is still live (locked until commit); one replaced since
+            // it was found is not reused, and the entry is stored as its own row
+            let same = match same {
+                Some(row) => ownhealth_core::dedup::lock_live_observation(&mut tx, row.id)
+                    .await?
+                    .then_some(row),
+                None => None,
+            };
             match same {
                 Some(row) => {
                     // the answer shows the stored row, which is a read of it
