@@ -343,13 +343,124 @@ fn span_errors(at: &str, fact: &Value) -> Vec<String> {
     for (j, v) in arr(fact, "variants").iter().enumerate() {
         let chrom = s(v, "chrom").unwrap_or_default();
         let pos = int_of(v.get("pos"));
+        // A variant reaches from pos to its end, or over its REF bases: it is in a span when it overlaps it.
+        let (_, end) = variant_extent(v);
         for (label, overlap) in &checks {
-            if overlap(chrom, pos, pos).is_empty() {
+            if overlap(chrom, pos, end).is_empty() {
                 errors.push(format!(
                     "{at}.variants[{j}]: {label_of} {chrom}:{} is outside {label}, so a raw lookup would not be \
                      gated; the gene list in OwnHealth needs an update",
                     py_str(v.get("pos"))
                 ));
+            }
+        }
+    }
+    errors
+}
+
+/// The bases a fact's variant covers: from `pos` to its `end` (a structural variant), and at least over
+/// its REF bases (a sequence deletion such as `AC>A` covers both). Gating and validation both use it.
+pub(crate) fn variant_extent(v: &Value) -> (i64, i64) {
+    let pos = int_of(v.get("pos"));
+    let over_ref = pos + s(v, "ref").map_or(1, |r| r.len().max(1) as i64) - 1;
+    let end = v.get("end").map_or(pos, |e| int_of(Some(e)));
+    (pos, end.max(over_ref).max(pos))
+}
+
+/// Every fact with its path and whether it sits in `structural_facts`: first `facts`, then
+/// `structural_facts`. Structural variants live in their own optional array so a v1 reader that predates
+/// them skips them (unknown top-level keys are ignored) instead of rejecting the whole file.
+pub fn all_facts(doc: &Value) -> impl Iterator<Item = (String, &Value, bool)> + '_ {
+    let plain = arr(doc, "facts")
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (format!("$.facts[{i}]"), f, false));
+    let structural = arr(doc, "structural_facts")
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (format!("$.structural_facts[{i}]"), f, true));
+    plain.chain(structural)
+}
+
+/// Rule 10: a structural variant or copy-number change is a variant with a symbolic `alt` (`<DEL>`,
+/// `<DUP>`, `<CN0>`…), its `end`, its `sv_type` and a VRS copy-number id (`ga4gh:CN.`) as its key. Any one
+/// of these brings the others: a sequence change keeps a `ga4gh:VA.` id and a spelled-out `alt`. Such a
+/// fact goes in `structural_facts`, and every variant there is a structural one. A chip never reports one
+/// (genomics.md 4: SVs and copy number are invisible on arrays).
+fn sv_errors(at: &str, fact: &Value, structural: bool, chip: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    let variants = arr(fact, "variants");
+    if structural && chip {
+        errors.push(format!(
+            "{at}: a chip does not call structural variants or copy number, so a chip file carries none"
+        ));
+    }
+    if structural && variants.is_empty() {
+        errors.push(format!(
+            "{at}.variants: a fact in structural_facts carries a structural variant"
+        ));
+    }
+    for (j, v) in variants.iter().enumerate() {
+        let alt = s(v, "alt").unwrap_or_default();
+        // Exactly one `<…>` pair around a name with no other angle bracket: `<<DEL>>` and `<DEL>>` are no
+        // alleles. Any angle bracket still marks the variant as meant to be structural.
+        let inner = alt
+            .strip_prefix('<')
+            .and_then(|a| a.strip_suffix('>'))
+            .filter(|i| !i.is_empty() && !i.contains(['<', '>']));
+        let symbolic = inner.is_some();
+        let cn = s(v, "vrs_id").is_some_and(|id| id.starts_with("ga4gh:CN."));
+        let sv_type = s(v, "sv_type");
+        let has_end = v.get("end").is_some();
+        let copy_number = v.get("copy_number");
+        if !(structural || alt.contains(['<', '>']) || cn || sv_type.is_some() || has_end || copy_number.is_some()) {
+            continue;
+        }
+        let at = format!("{at}.variants[{j}]");
+        if !structural {
+            errors.push(format!(
+                "{at}: a structural variant goes in structural_facts, which a reader that predates it skips"
+            ));
+        }
+        if !symbolic {
+            errors.push(format!(
+                "{at}.alt: a structural variant has a symbolic alt such as <DEL>"
+            ));
+        }
+        if !cn {
+            errors.push(format!("{at}.vrs_id: a structural variant is keyed by a ga4gh:CN. id"));
+        }
+        if sv_type.is_none() {
+            errors.push(format!("{at}.sv_type: a structural variant names its type"));
+        }
+        if !has_end || int_of(v.get("end")) < int_of(v.get("pos")) {
+            errors.push(format!("{at}.end: a structural variant ends at or after pos"));
+        }
+        // `<DUP:TANDEM>` is a DUP: the type is the part before the first ':'. `<CNn>` is n copies.
+        let base = inner.unwrap_or_default().split(':').next().unwrap_or_default();
+        // Digits only: `<CN-1>` is no count, so it then fails the type check below.
+        let copies: Option<i64> = base
+            .strip_prefix("CN")
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse().ok());
+        if symbolic && let Some(t) = sv_type {
+            let fits = match copies {
+                Some(n) => t == "CNV" || (t == "DEL" && n < 2) || (t == "DUP" && n > 2),
+                None => base == t,
+            };
+            if !fits {
+                errors.push(format!("{at}.sv_type: {t} does not match alt {alt}"));
+            }
+        }
+        // The schema takes a whole-valued float such as 3.0 as an integer, so read it as one.
+        if let Some(n) = copy_number.filter(|n| n.is_number()).map(|n| int_of(Some(n))) {
+            let fits = match sv_type {
+                Some("DEL") => n < 2,
+                Some("DUP") => n > 2,
+                _ => true,
+            };
+            if !fits || copies.is_some_and(|c| c != n) {
+                errors.push(format!("{at}.copy_number: {n} copies does not fit {alt}"));
             }
         }
     }
@@ -368,8 +479,7 @@ pub fn chip_site_errors(doc: &Value, chip_sites: Option<Probe<'_>>) -> Vec<Strin
         return Vec::new();
     }
     let mut errors = Vec::new();
-    for (i, fact) in arr(doc, "facts").iter().enumerate() {
-        let at = format!("$.facts[{i}]");
+    for (at, fact, _) in all_facts(doc) {
         let cat = s(fact, "category").unwrap_or_default();
         let Some(probed) = chip_sites else {
             if UNCONFIRMED_ON_CHIP.contains(&cat) {
@@ -560,8 +670,7 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
     let assay = doc.get("assay").and_then(|a| s(a, "type")).unwrap_or_default();
     let chip = CHIP_ASSAYS.contains(&assay);
     let mut seen: HashSet<&str> = HashSet::new();
-    for (i, fact) in arr(doc, "facts").iter().enumerate() {
-        let at = format!("$.facts[{i}]");
+    for (at, fact, structural) in all_facts(doc) {
         let id = s(fact, "id").unwrap_or_default();
         if !seen.insert(id) {
             errors.push(format!("{at}.id: duplicate fact id {id}"));
@@ -588,6 +697,7 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
         }
         errors.extend(id_errors(&at, fact));
         errors.extend(span_errors(&at, fact));
+        errors.extend(sv_errors(&at, fact, structural, chip));
         errors.extend(vocabulary_errors(&at, fact));
         let mut texts: Vec<(String, Option<&Value>)> = vec![("summary".into(), fact.get("summary"))];
         texts.push((

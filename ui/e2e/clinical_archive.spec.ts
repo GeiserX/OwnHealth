@@ -47,7 +47,9 @@ test('links exact archive matches and opens the accepted page on a phone', async
 	await expect(preview.getByText('Rows accepted: 1', { exact: true })).toBeVisible();
 	await expect(counts.getByText('1 · Source already linked')).toBeVisible();
 
-	await page.goto(`/documents?lang=en&q=${encodeURIComponent(pdfName)}`);
+	await page.goto('/documents?lang=en');
+	await page.getByRole('textbox', { name: 'Search the text of every document…' }).fill(pdfName);
+	await page.getByRole('textbox', { name: 'Search the text of every document…' }).press('Enter');
 	await page.getByRole('row').filter({ hasText: pdfName }).getByRole('button', { name: 'Accepted facts' }).click();
 	const facts = page.getByRole('region', { name: 'Accepted facts' });
 	await expect(facts.getByText(/Colesterol LDL.*97.*mg\/dL/)).toBeVisible();

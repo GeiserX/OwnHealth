@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionValue, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
@@ -499,6 +499,24 @@ test('a visit can hold what to prepare, its status and its outcome, all optional
 			assert.ok(table[key], `${lang} ${key}`);
 		}
 	}
+});
+
+test('a correction reads its range-clearing choice once, when it is sent', () => {
+	let clearRange = true;
+	const clearing = rangeClearing(clearRange);
+	clearRange = false; // the checkbox toggled while the request is in flight
+	assert.equal(clearRange, false);
+	assert.deepEqual(clearing.field, { clear_range: true });
+	assert.equal(clearing.kept({}), true);
+	assert.equal(clearing.kept({ range_cleared: true }), false);
+	const keeping = rangeClearing(false);
+	assert.deepEqual(keeping.field, {});
+	assert.equal(keeping.kept({}), false);
+	// the editor sends and judges through that one reading, and the box is locked while it saves
+	const src = readFileSync(new URL('../src/lib/components/ObservationFix.svelte', import.meta.url), 'utf8');
+	const afterSend = src.slice(src.indexOf('await addManualObservation('), src.indexOf("done(t('bio_done_correct'))"));
+	assert.ok(afterSend.length > 0 && !afterSend.includes('clearRange'), afterSend);
+	assert.match(src, /bind:checked=\{clearRange\} disabled=\{!row \|\| busy\}/);
 });
 
 test('a medicine form sends its days and times as a structured schedule and reads it back', () => {

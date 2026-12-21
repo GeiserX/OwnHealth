@@ -128,6 +128,43 @@ async fn wait_for_lock(pool: &PgPool, blocker: i32) -> Result<()> {
     Ok(())
 }
 
+/// The answer of `call`, run on backend `pid`, or None when the backend waits for a lock before it
+/// answers, or gives no answer in 60 s: an ordering check with a hang guard, never a wall-clock budget
+/// for "at once". On None the call was dropped while it may still wait in the database.
+async fn unless_it_waits<T>(pool: &PgPool, pid: i32, call: impl std::future::Future<Output = T>) -> Result<Option<T>> {
+    let waits = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("select cardinality(pg_blocking_pids($1)) > 0")
+                .bind(pid)
+                .fetch_one(pool)
+                .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    };
+    let raced = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            biased;
+            answer = call => Ok(Some(answer)),
+            seen = waits => seen.map(|()| None),
+        }
+    })
+    .await;
+    match raced {
+        Ok(answer) => Ok(answer?),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The backend of an open transaction.
+async fn backend(tx: &mut Transaction<'static, Postgres>) -> Result<i32> {
+    Ok(sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
 /// Wait until a backend that `blocker` blocks waits for the advisory lock of `key`, as `lock_set` takes
 /// it (`pg_advisory_xact_lock(hashtextextended(key, 0))`): `pg_locks` shows a 64-bit key as its high
 /// half in `classid`, its low half in `objid`, and `objsubid` 1. It names the lock, not only the
@@ -759,11 +796,13 @@ async fn review_lock_order_upload_removal_never_waits_for_a_backup() -> Result<(
     let mut backup = f.db.pool.acquire().await?;
     hold_for_copy(&mut backup).await?;
     let mut tx = f.db.pool.begin().await?;
-    let removed = tokio::time::timeout(
-        Duration::from_secs(5),
+    let pid = backend(&mut tx).await?;
+    let removed = unless_it_waits(
+        &f.db.pool,
+        pid,
         remove_unheld_upload(&mut tx, &f.jobs.blobs, profile, &sha),
     )
-    .await;
+    .await?;
     // While the backup and the removal's transaction are both still open, another transaction claims the
     // same copies without waiting: a removal that kept its file claims after it answered would refuse it.
     let mut free = true;
@@ -1563,11 +1602,13 @@ async fn review_lock_order_a_second_plan_after_a_document_lock_refuses_a_lower_l
     // The child comes back on Lucía's profile, which a profile writer holds.
     reactivate(&f, child).await?;
     let writer = lock_profile_now(&f, lucia).await?;
-    let again = tokio::time::timeout(
-        Duration::from_secs(5),
+    let pid = backend(&mut tx).await?;
+    let again = unless_it_waits(
+        &f.db.pool,
+        pid,
         ownhealth_core::review_locks::lock_document_for_change(&mut tx, export, Some(f.profile())),
     )
-    .await
+    .await?
     .context("the second plan waited for Lucía's profile while it held the export's row")?;
     let error = again.expect_err("the second plan asks for a profile after a document");
     assert!(error.to_string().contains("lock order"), "{error:?}");
@@ -1627,8 +1668,10 @@ async fn review_lock_order_a_locked_move_takes_no_lock_for_a_child_that_came_lat
         .context("the route's locks fit the move")?;
     reactivate(&f, child).await?;
     let writer = lock_profile_now(&f, lucia).await?;
-    tokio::time::timeout(
-        Duration::from_secs(5),
+    let pid = backend(&mut tx).await?;
+    unless_it_waits(
+        &f.db.pool,
+        pid,
         ownhealth_ingest_pdf::assign_locked_document(
             &mut tx,
             &f.jobs.blobs,
@@ -1640,7 +1683,7 @@ async fn review_lock_order_a_locked_move_takes_no_lock_for_a_child_that_came_lat
             true,
         ),
     )
-    .await
+    .await?
     .context("the move waited for the late child's profile")??;
     tx.commit().await?;
     writer.rollback().await?;
@@ -1827,14 +1870,15 @@ async fn review_lock_order_a_copy_lock_after_a_document_lock_is_refused_before_i
         .document(document, RowMode::Update)
         .acquire_unplanned(&mut tx)
         .await?;
+    let pid = backend(&mut tx).await?;
     let mut attempt = (*tx).begin().await?;
-    let asked = tokio::time::timeout(Duration::from_secs(5), wait_for_copy(&mut attempt)).await;
+    let asked = unless_it_waits(&f.db.pool, pid, wait_for_copy(&mut attempt)).await?;
     let refused = match asked {
-        Ok(refused) => {
+        Some(refused) => {
             attempt.rollback().await?;
             refused
         }
-        Err(_) => {
+        None => {
             // the backup lets go first, so the abandoned wait ends and the rollback can run
             end_copy(&mut backup).await?;
             drop(attempt);
@@ -1886,24 +1930,25 @@ async fn review_lock_order_a_plan_whose_copy_lock_is_refused_fails() -> Result<(
     let mut set = LockSet::new();
     set.copy(CopyLock::Try).document(document, RowMode::Update);
     let mut tx = f.db.pool.begin().await?;
-    let planned =
-        match tokio::time::timeout(Duration::from_secs(5), lock_planned(&mut tx, &mut Fixed(set.clone()))).await {
-            Ok(planned) => planned,
-            Err(_) => {
-                // the backup lets go first, so the abandoned wait ends and the rollback can run
-                end_copy(&mut backup).await?;
-                tx.rollback().await.ok();
-                anyhow::bail!("the plan waited for the backup instead of refusing its copy lock");
-            }
-        };
+    let pid = backend(&mut tx).await?;
+    let planned = match unless_it_waits(&f.db.pool, pid, lock_planned(&mut tx, &mut Fixed(set.clone()))).await? {
+        Some(planned) => planned,
+        None => {
+            // the backup lets go first, so the abandoned wait ends and the rollback can run
+            end_copy(&mut backup).await?;
+            tx.rollback().await.ok();
+            anyhow::bail!("the plan waited for the backup instead of refusing its copy lock");
+        }
+    };
     let row_held = row_locked(&f.db.pool, document).await;
     tx.rollback().await?;
     // The same set taken directly: the acquisition answers that the copy lock was refused, and while
     // its transaction is still open, the document row after it is not locked.
     let mut tx = f.db.pool.begin().await?;
-    let held = match tokio::time::timeout(Duration::from_secs(5), set.acquire_unplanned(&mut tx)).await {
-        Ok(held) => held,
-        Err(_) => {
+    let pid = backend(&mut tx).await?;
+    let held = match unless_it_waits(&f.db.pool, pid, set.acquire_unplanned(&mut tx)).await? {
+        Some(held) => held,
+        None => {
             // the backup lets go first, so the abandoned wait ends and the rollback can run
             end_copy(&mut backup).await?;
             tx.rollback().await.ok();
@@ -2031,15 +2076,15 @@ async fn review_lock_order_a_profile_lock_after_a_file_claim_never_waits() -> Re
     lock_profile(&mut tx, f.profile(), RowMode::Share)
         .await
         .context("the profile in the mode the claim holds it")?;
+    let pid = backend(&mut tx).await?;
     for (profile, mode) in [
         (f.profile(), RowMode::NoKeyUpdate),
         (f.profile(), RowMode::Update),
         (carmen, RowMode::Share),
     ] {
         let mut attempt = (*tx).begin().await?;
-        let started = std::time::Instant::now();
-        let busy = tokio::time::timeout(Duration::from_secs(5), lock_profile(&mut attempt, profile, mode))
-            .await
+        let busy = unless_it_waits(&f.db.pool, pid, lock_profile(&mut attempt, profile, mode))
+            .await?
             .context("a profile lock after a file claim waited")?;
         attempt.rollback().await?;
         let error = busy.expect_err("the holder keeps the profile");
@@ -2048,7 +2093,6 @@ async fn review_lock_order_a_profile_lock_after_a_file_claim_never_waits() -> Re
             Some("55P03"),
             "{profile} {mode:?}: {error:?}"
         );
-        assert!(started.elapsed() < Duration::from_secs(2), "{profile} {mode:?} waited");
     }
     // a profile nobody else holds: taken at once
     let lucia = f.family.profile("lucia");

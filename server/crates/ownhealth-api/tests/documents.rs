@@ -2170,3 +2170,183 @@ async fn a_retraction_dismisses_a_failed_job_item_that_names_another_profile() -
     assert_eq!(status, "dismissed");
     Ok(())
 }
+
+/// A lab report imported on Alex, moved to Lucía and re-imported there: deleting Lucía's profile
+/// takes the document with it, and Alex keeps the readings and review items it left him, with no
+/// link to the deleted file.
+#[tokio::test]
+async fn deleting_the_profile_a_lab_report_moved_to_keeps_the_former_profile_history() -> R {
+    type Kept = (Uuid, String, Option<Uuid>, Option<Uuid>);
+    let a = app().await?;
+    let doc = imported(&a).await?;
+    let (alex, lucia) = (a.fam.profile("alex"), a.fam.profile("lucia"));
+    let r = post(
+        &a,
+        "alex",
+        &format!("/documents/{doc}/assign"),
+        json!({"profile": "lucia"}),
+    )
+    .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    ownhealth_auth::register();
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 20, None).await?;
+    let readings: Vec<(Uuid, String)> =
+        sqlx::query_as("select id, status from observation where document_id = $1 and profile_id = $2 order by id")
+            .bind(doc)
+            .bind(alex)
+            .fetch_all(&a.rt.pool)
+            .await?;
+    assert!(!readings.is_empty(), "the move left Alex no readings from the report");
+    assert!(readings.iter().all(|(_, s)| s == "retracted"), "{readings:?}");
+    let items: Vec<(Uuid, String)> =
+        sqlx::query_as("select id, status from review_item where document_id = $1 and profile_id = $2 order by id")
+            .bind(doc)
+            .bind(alex)
+            .fetch_all(&a.rt.pool)
+            .await?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let res = ownhealth_auth::household::delete_profile(&mut tx, lucia).await;
+    assert!(res.is_ok(), "deleting the profile the report moved to failed: {res:?}");
+    tx.commit().await?;
+
+    let gone: bool = sqlx::query_scalar("select not exists (select 1 from document where id = $1)")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert!(gone, "the moved document outlived its profile");
+    let ids: Vec<Uuid> = readings.iter().map(|(id, _)| *id).collect();
+    let kept: Vec<Kept> = sqlx::query_as(
+        "select id, status, document_id, candidate_row_id from observation \
+         where id = any($1) and profile_id = $2 order by id",
+    )
+    .bind(&ids)
+    .bind(alex)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    let expected: Vec<Kept> = readings.into_iter().map(|(id, s)| (id, s, None, None)).collect();
+    assert_eq!(kept, expected, "Alex's readings changed or went with the document");
+    let ids: Vec<Uuid> = items.iter().map(|(id, _)| *id).collect();
+    let kept: Vec<Kept> = sqlx::query_as(
+        "select id, status, document_id, candidate_row_id from review_item \
+         where id = any($1) and profile_id = $2 order by id",
+    )
+    .bind(&ids)
+    .bind(alex)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    let expected: Vec<Kept> = items.into_iter().map(|(id, s)| (id, s, None, None)).collect();
+    assert_eq!(kept, expected, "Alex's review items changed or went with the document");
+    Ok(())
+}
+
+/// The guard's refusal of an UPDATE to a clinical row.
+fn refused_by_guard(res: Result<sqlx::postgres::PgQueryResult, sqlx::Error>, what: &str) {
+    match res {
+        Err(sqlx::Error::Database(e)) => {
+            assert_eq!(e.code().as_deref(), Some("23514"), "{what}: {e}");
+            assert!(e.message().contains("clinical rows are immutable"), "{what}: {e}");
+        }
+        other => panic!("{what} was not refused by the clinical-row guard: {other:?}"),
+    }
+}
+
+/// A reading keeps its document and candidate row while they exist: an UPDATE that clears either
+/// is refused, directly and when another trigger runs it.
+#[tokio::test]
+async fn a_reading_keeps_its_document_link_while_the_document_exists() -> R {
+    let a = app().await?;
+    let doc = imported(&a).await?;
+    let obs: Uuid = sqlx::query_scalar(
+        "select id from observation where document_id = $1 and candidate_row_id is not null limit 1",
+    )
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    for sql in [
+        "update observation set document_id = null where id = $1",
+        "update observation set candidate_row_id = null where id = $1",
+    ] {
+        refused_by_guard(sqlx::query(sql).bind(obs).execute(&a.rt.pool).await, sql);
+    }
+    // The same UPDATE from another trigger, so at a trigger depth above 1.
+    sqlx::query("create table guard_probe (observation_id uuid not null)")
+        .execute(&a.rt.pool)
+        .await?;
+    sqlx::query(
+        "create function guard_probe_unlink() returns trigger language plpgsql as $$ \
+         begin update observation set document_id = null where id = new.observation_id; return new; end $$",
+    )
+    .execute(&a.rt.pool)
+    .await?;
+    sqlx::query(
+        "create trigger guard_probe_unlink after insert on guard_probe \
+         for each row execute function guard_probe_unlink()",
+    )
+    .execute(&a.rt.pool)
+    .await?;
+    let res = sqlx::query("insert into guard_probe values ($1)")
+        .bind(obs)
+        .execute(&a.rt.pool)
+        .await;
+    refused_by_guard(res, "an unlink run by another trigger");
+    let linked: Option<Uuid> = sqlx::query_scalar("select document_id from observation where id = $1")
+        .bind(obs)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(linked, Some(doc));
+    Ok(())
+}
+
+/// Deleting a document clears its readings' document link and nothing else: when a trigger also
+/// changes another column in the cascade's UPDATE, the delete is refused. Without that trigger the
+/// same delete goes through and every other column of the readings stays as it was.
+#[tokio::test]
+async fn a_document_delete_clears_only_the_document_link_of_its_readings() -> R {
+    let a = app().await?;
+    let doc = imported(&a).await?;
+    sqlx::query(
+        "create function guard_probe_reword() returns trigger language plpgsql as $$ \
+         begin new.printed_value := new.printed_value || ' (changed)'; return new; end $$",
+    )
+    .execute(&a.rt.pool)
+    .await?;
+    // Named to run before `observation_lifecycle`: BEFORE triggers run in name order.
+    sqlx::query(
+        "create trigger observation_a_guard_probe before update of document_id on observation \
+         for each row execute function guard_probe_reword()",
+    )
+    .execute(&a.rt.pool)
+    .await?;
+    let res = sqlx::query("delete from document where id = $1")
+        .bind(doc)
+        .execute(&a.rt.pool)
+        .await;
+    refused_by_guard(res, "a cascade that also changes printed_value");
+
+    sqlx::query("drop trigger observation_a_guard_probe on observation")
+        .execute(&a.rt.pool)
+        .await?;
+    let before: Vec<(Uuid, Value)> = sqlx::query_as(
+        "select id, to_jsonb(o) - 'document_id' - 'candidate_row_id' from observation o \
+         where document_id = $1 order by id",
+    )
+    .bind(doc)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert!(!before.is_empty());
+    sqlx::query("delete from document where id = $1")
+        .bind(doc)
+        .execute(&a.rt.pool)
+        .await?;
+    let ids: Vec<Uuid> = before.iter().map(|(id, _)| *id).collect();
+    let after: Vec<(Uuid, Value)> = sqlx::query_as(
+        "select id, to_jsonb(o) - 'document_id' - 'candidate_row_id' from observation o \
+         where id = any($1) and document_id is null and candidate_row_id is null order by id",
+    )
+    .bind(&ids)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(after, before);
+    Ok(())
+}
