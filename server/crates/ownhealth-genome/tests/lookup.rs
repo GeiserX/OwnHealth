@@ -2033,3 +2033,121 @@ async fn a_withheld_gvcf_deletion_keeps_a_cited_fact_from_answering() -> R {
     );
     Ok(())
 }
+
+/// Both sides of the tabix comparison must resolve. In particular two unknown names cannot match.
+#[test]
+fn an_unplaced_contig_is_never_selected_by_the_index() -> R {
+    let rows = [
+        VcfRow::new("chrEBV", 100, "A", "G", "0/1"),
+        VcfRow::new("chrUn_test", 100, "A", "G", "0/1"),
+        VcfRow::new("CM000679.2", 100, "A", "G", "0/0"),
+    ];
+    let raw = write_vcf("test.vcf.gz", &rows, "SAMPLE")?;
+    let mut vf = ownhealth_genome::vcf::VcfFile::from_readers(std::io::Cursor::new(raw.data), &raw.index[..])?;
+    let placed = vf.names_for("chr17");
+    let unplaced = vf.names_for("chrEBV");
+    let records = vf.fetch_chrom("chrEBV", 100, 100)?;
+    assert!(unplaced.is_empty() && records.is_empty(), "{unplaced:?} {records:?}");
+    assert_eq!(placed, ["CM000679.2"]);
+    Ok(())
+}
+
+/// The scan and lookup both exclude auxiliary sequences. Only the primary deletion may block
+/// a reference call on the same chromosome written under another name.
+#[tokio::test]
+async fn an_auxiliary_extent_is_rejected_and_a_refseq_deletion_is_stored() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let at = brca1_span() - 200_000;
+    let start = at - 1_200_000;
+    let calls = [
+        VcfRow::new("chrEBV", 100, "N", "<DEL>", "0/1").svlen(-500),
+        VcfRow::new("NC_000017.11", start, "N", "<DEL>", "0/1").svlen(-1_500_000),
+    ];
+    let blocks = [VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100)];
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &blocks).await?;
+    let p = e.profile("carmen");
+    let extents: Vec<(String, i64)> = sqlx::query_as(
+        "select x.chrom, x.pos from genome_record_extent x join genome_dataset d on d.id = x.dataset_id \
+         where d.profile_id = $1 order by x.pos",
+    )
+    .bind(p)
+    .fetch_all(&mut *c)
+    .await?;
+    let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_eq!(extents, vec![("chr17".to_string(), start)], "{shut}");
+    assert_eq!(state(&shut), "not_covered", "{shut}");
+    assert_eq!(state(&look(&e, &mut c, p, &open(), hgvs(&chr17(at))).await?), "ref");
+    Ok(())
+}
+
+/// Simulate a finding already stored before chromosome validation. A lookup by its own rsID is
+/// withheld and it cannot add a citation to the known site at the same position.
+#[tokio::test]
+async fn an_unplaced_legacy_fact_is_withheld_and_cannot_supply_a_citation() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = facts("TEST-01", "wgs", &"2".repeat(37));
+    let pos = brca1_span() - 200_000;
+    let known = trait_fact("ga4gh:VA.synthetic-known", "rs999000096", pos, "G", "0/0");
+    doc["facts"] = json!([known]);
+    e.seed(&mut c, "carmen", &doc, &[]).await?;
+    let p = e.profile("carmen");
+    let before = look(&e, &mut c, p, &closed(), rsid("rs999000096")).await?;
+    let mut legacy = trait_fact("ga4gh:VA.synthetic-unknown", "rs999000097", pos, "G", "0/1");
+    legacy["variants"][0]["chrom"] = json!("chr99");
+    sqlx::query(
+        "insert into genome_finding (dataset_id, profile_id, fact_id, category, gene, evidence, confidence, \
+         call_state, sensitive, adult_onset, src_id, fact) select id, profile_id, $2, 'trait', 'NBR2', \
+         'E3', 'low', 'alt', false, false, src_id, $3 from genome_dataset where profile_id = $1",
+    )
+    .bind(p)
+    .bind(legacy["id"].as_str().unwrap_or_default())
+    .bind(&legacy)
+    .execute(&mut *c)
+    .await?;
+    let unknown = look(&e, &mut c, p, &closed(), rsid("rs999000097")).await?;
+    let after = look(&e, &mut c, p, &closed(), rsid("rs999000096")).await?;
+    assert_eq!(unknown["withheld"], "withheld_sensitive", "{unknown}");
+    assert_eq!(unknown["calls"], json!([]));
+    assert_eq!(unknown["cited_by_findings"], json!([]));
+    assert_eq!(state(&before), "ref");
+    assert_eq!(after, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unplaced_region_is_withheld_for_a_minor() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    let out = look(
+        &e,
+        &mut c,
+        e.profile("alex"),
+        &Gate::new(true, true),
+        region("chr99:100-101"),
+    )
+    .await?;
+    assert_eq!(out["withheld"], "withheld_minor", "{out}");
+    assert_eq!(out["calls"], json!([]));
+    assert!(out.get("records").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unplaced_curated_site_is_rejected_before_storage() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let result = load_ref_sites(&mut c, &[site("rs999000098", "chr99", 100, "A")], "test").await;
+    assert!(
+        matches!(&result, Err(ownhealth_core::Error::Invalid(msg)) if !msg.contains("chr99")),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_signed_chromosome_is_rejected_by_clinvar() {
+    assert_eq!(ownhealth_genome::clinvar::contig_rank("+7"), None);
+}
