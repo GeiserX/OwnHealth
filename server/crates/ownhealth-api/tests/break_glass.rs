@@ -786,6 +786,64 @@ async fn removing_a_contact_ends_their_open_request() -> R {
     Ok(())
 }
 
+/// Closing the login of the profile's last owner revokes an open request and removes the contacts:
+/// after it nobody would hear of a use, and nobody could revoke the request.
+#[tokio::test]
+async fn closing_the_owners_login_revokes_an_open_request() -> R {
+    let mut b = setup().await?;
+    // Sam manages the profile, so the close is allowed
+    b.grant_sam("guardian", &["read:summary"]).await?;
+    let carmen_id = b.carmen_id;
+    let mut carmen = b.carmen().await?;
+    let id = b.open_for(carmen_id, &mut carmen, json!(["read:summary"])).await?;
+    assert!(b.reads(&mut carmen).await?);
+    let r = b.alex.delete("/api/account?confirm=Alex%20Rivera").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(b.request(id).await?.0, "revoked");
+    assert!(!b.reads(&mut carmen).await?);
+    let contacts = b
+        .count(
+            "select count(*) from break_glass_contact where profile_id = $1",
+            b.alex_id(),
+        )
+        .await?;
+    assert_eq!(contacts, 0);
+    let again = carmen
+        .post(
+            "/api/break-glass/requests",
+            &json!({"profile": b.alex_id(), "reason": "otra vez"}),
+        )
+        .await?;
+    assert_eq!((again.status.as_u16(), again.code()), (404, "not_a_contact"));
+    Ok(())
+}
+
+/// A request still waiting when the last owner's login closes is cancelled: its delay passing later
+/// opens nothing.
+#[tokio::test]
+async fn closing_the_owners_login_cancels_a_waiting_request() -> R {
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary"]).await?;
+    b.name(b.carmen_id, json!({})).await?;
+    let mut carmen = b.carmen().await?;
+    let id = b.ask(&mut carmen).await?;
+    b.fetch_feed().await?;
+    let fed = b
+        .count(
+            "select count(*) from break_glass_request where id = $1 and owner_feed_at is not null",
+            id,
+        )
+        .await?;
+    assert_eq!(fed, 1, "the owner feed served the request");
+    let r = b.alex.delete("/api/account?confirm=Alex%20Rivera").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let (_, opens, ..) = b.request(id).await?;
+    assert!(b.settle_at(opens + Duration::seconds(1)).await?.activated.is_empty());
+    assert_eq!(b.request(id).await?.0, "cancelled");
+    assert!(!b.reads(&mut carmen).await?);
+    Ok(())
+}
+
 /// Exports read with the caller's own grant: a summary reader keeps the IPS and the summary PDF while a
 /// request is open, and neither carries what only the request opened.
 #[tokio::test]
