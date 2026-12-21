@@ -101,7 +101,7 @@ async fn many_results(c: &mut sqlx::PgConnection, alex: Uuid) -> R {
             None,
             &format!("2026-03-1{}", i % 9),
         );
-        add_obs(&mut *c, alex, o, None).await?;
+        add_obs(c, alex, o, None).await?;
     }
     Ok(())
 }
