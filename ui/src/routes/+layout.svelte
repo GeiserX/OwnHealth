@@ -14,6 +14,7 @@
 	import SearchBox from '#lib/components/SearchBox.svelte';
 	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
 	import LoginScreen from '#lib/components/pages2/LoginScreen.svelte';
+	import AuthErrorNote from '#lib/components/AuthErrorNote.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import NotificationOutbox from '#lib/components/NotificationOutbox.svelte';
 	import { NOTICES_SHOWN } from '#lib/logic/breakglass';
@@ -134,6 +135,7 @@
 
 {#if bare}
 	<main class="bare" id="main" tabindex="-1" bind:this={mainEl}>
+		<AuthErrorNote />
 		{#if app.unauthenticated && page.url.pathname !== '/enroll'}
 			<LoginScreen />
 		{:else if page.url.pathname === '/oauth/consent' && app.loading && !me}
@@ -199,6 +201,7 @@
 			{#if me}<a class="av" href="/settings" style="background:#6ea8fe;text-decoration:none" title={me.user.display_name} aria-label={`${t('i2_settings')} · ${me.user.display_name}`}>{me.user.display_name.split(' ').map((w) => w[0]).slice(0, 2).join('')}</a>{/if}
 		</header>
 		<main class="view" id="main" tabindex="-1" bind:this={mainEl}>
+			<AuthErrorNote />
 			{#if app.loading && !me}
 				<div class="empty">{t('loading')}</div>
 			{:else if app.error && !me}
