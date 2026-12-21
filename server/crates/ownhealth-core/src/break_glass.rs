@@ -296,6 +296,9 @@ pub async fn request(conn: &mut PgConnection, contact: Uuid, profile: Uuid, reas
             "No emergency access was set up for you on this profile.".into(),
         ));
     };
+    // a test holds the request here, its contact locked (`tests/break_glass.rs`, the closure lock order)
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::checkpoint("break_glass.request.contact_locked", contact).await;
     let open: bool = sqlx::query_scalar(
         "select exists (select 1 from break_glass_request where profile_id = $1 and contact_user_id = $2 \
          and status in ('requested', 'active'))",
@@ -470,6 +473,9 @@ pub async fn settle(conn: &mut PgConnection, at: Option<DateTime<Utc>>) -> Resul
     .fetch_all(&mut *tx)
     .await?;
     for (id, profile) in &expired {
+        // a test holds the settle here, the request updated (`tests/break_glass.rs`, the closure lock order)
+        #[cfg(any(test, feature = "testing"))]
+        crate::testing::checkpoint("break_glass.settle.expired", *id).await;
         write_audit(
             &mut tx,
             &event("system", "job", "break_glass.expire", None, *profile, *id),
