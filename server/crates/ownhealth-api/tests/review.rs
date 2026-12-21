@@ -5937,7 +5937,7 @@ async fn imported_in_pregnancy(pregnant: bool) -> anyhow::Result<RoutedShown> {
     sqlx::query("update profile_grant set role = 'guardian', categories = $3 where user_id = $1 and profile_id = $2")
         .bind(a.family.user("alex"))
         .bind(a.family.profile("carmen"))
-        .bind(&["read:summary", "read:labs"][..])
+        .bind(&["read:summary", "read:labs", "read:records"][..])
         .execute(&a.rt.pool)
         .await?;
     if pregnant {
