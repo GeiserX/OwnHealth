@@ -1,6 +1,7 @@
 //! v0.3 Insight family history: the relatives' table, its link to a relative's own profile, the REST
 //! routes and the pedigree, each test on its own throwaway database as a browser session.
 
+use anyhow::Context as _;
 use axum::body::Body;
 use http::{Request, StatusCode, header};
 use ownhealth_auth::sessions::{COOKIE, create_session};
@@ -2436,8 +2437,6 @@ async fn let_alex_import_for_sam(a: &App) -> R {
 /// retraction finishes while another transaction holds their shared relatives.
 #[tokio::test]
 async fn document_retraction_never_waits_on_or_withdraws_a_shared_relative() -> R {
-    use std::time::Duration;
-
     let a = app().await?;
     let alex = a.family.profile("alex");
     use ownhealth_core::documents::{NewDocument, create_document};
@@ -2493,6 +2492,9 @@ async fn document_retraction_never_waits_on_or_withdraws_a_shared_relative() -> 
         .bind(vec![smaller, larger])
         .execute(&mut *old)
         .await?;
+    let old_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *old)
+        .await?;
     let pool = a.db.pool.clone();
     let retraction = tokio::spawn(async move {
         let mut tx = pool.begin().await?;
@@ -2501,9 +2503,9 @@ async fn document_retraction_never_waits_on_or_withdraws_a_shared_relative() -> 
         tx.commit().await?;
         Ok::<_, anyhow::Error>(())
     });
-    let finished = tokio::time::timeout(Duration::from_secs(5), retraction).await;
+    let finished = answers_without_waiting_behind(&a.db.pool, old_pid, retraction).await;
     old.rollback().await?;
-    finished.map_err(|_| anyhow::anyhow!("the retraction waited on a shared relative"))???;
+    finished.context("the retraction waited on a shared relative")???;
     let current: i64 =
         sqlx::query_scalar("select count(*) from family_member where id = any($1) and status = 'current'")
             .bind(vec![smaller, larger])
@@ -3163,6 +3165,43 @@ async fn wait_for_any_lock_wait(pool: &sqlx::PgPool, blocker_pid: i32) -> R {
         );
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
+}
+
+/// The answer of `call`, made while backend `holder` holds its locks, when it answers without waiting
+/// behind them. A lock wait behind `holder` seen before the answer is an error, and so is no answer in
+/// 60 s: an ordering check with a hang guard, never a wall-clock budget for "at once".
+async fn answers_without_waiting_behind<T>(
+    pool: &sqlx::PgPool,
+    holder: i32,
+    call: impl std::future::Future<Output = T>,
+) -> anyhow::Result<T> {
+    let waits = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where wait_event_type = 'Lock' \
+                 and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if blocked {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::select! {
+            biased;
+            answer = call => Ok(answer),
+            seen = waits => {
+                seen?;
+                anyhow::bail!("a lock wait behind backend {holder} came before the answer")
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("no answer and no lock wait behind backend {holder} in 60 s"))?
 }
 
 #[tokio::test]
@@ -5004,13 +5043,14 @@ async fn an_accept_checks_its_caller_before_the_history_head_whatever_the_kind()
         let rt = a.rt.clone();
         async move { send_with_secret(rt, secret, "POST", &format!("/review/{id}/accept"), Some(json!({}))).await }
     };
-    let at_once = Duration::from_secs(3);
-    let missing = tokio::time::timeout(at_once, accept(outsider.clone(), Uuid::new_v4())).await??;
+    let missing = answers_without_waiting_behind(&a.db.pool, pid, accept(outsider.clone(), Uuid::new_v4()))
+        .await
+        .context("an unknown id: the outsider waited on the history head")??;
     assert_eq!(missing.0, StatusCode::NOT_FOUND, "{}", missing.1);
     for (kind, id) in &items {
-        let got = tokio::time::timeout(at_once, accept(outsider.clone(), *id))
+        let got = answers_without_waiting_behind(&a.db.pool, pid, accept(outsider.clone(), *id))
             .await
-            .map_err(|_| anyhow::anyhow!("{kind}: the outsider waited on the history head"))??;
+            .with_context(|| format!("{kind}: the outsider waited on the history head"))??;
         assert_eq!(got, missing, "{kind}");
     }
     // positive control: Alex, who may accept the first item, waits on the head
