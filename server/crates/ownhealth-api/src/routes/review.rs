@@ -221,6 +221,9 @@ async fn item_out(
             out.insert("result_ids".into(), json!(visible_ids));
         }
     } else {
+        if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
+            payload.shift_remove(ownhealth_core::review::ROUTING_CHECKS_KEY);
+        }
         withhold_held_pregnancy(perms, item, &mut out);
     }
     if let Some(src) = out

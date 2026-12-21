@@ -5554,14 +5554,14 @@ async fn rederive_diff_items_include_observation_and_document_detail() -> R {
 }
 
 /// Carmen's glucose of 2026-05-12, sent with a range for women beside one for pregnancy (issue
-/// 432), imported from a file held for review: the id of the item that holds it.
-async fn carmen_held_glucose(a: &App) -> anyhow::Result<Uuid> {
+/// 432), imported with or without `reviewed_ingest`: returns the document id.
+async fn carmen_banded_glucose_doc(a: &App, tag: &str, reviewed_ingest: bool) -> anyhow::Result<Uuid> {
     let fam = &a.family;
     let carmen = fam.profile("carmen");
     let mgdl =
         |value: f64| json!({"value": value, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"});
     let glucose = json!({
-        "resourceType": "Observation", "id": "synthetic-banded-glucose", "status": "final",
+        "resourceType": "Observation", "id": format!("synthetic-banded-glucose-{tag}"), "status": "final",
         "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
                                   "code": "laboratory"}]}],
         "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
@@ -5579,7 +5579,7 @@ async fn carmen_held_glucose(a: &App) -> anyhow::Result<Uuid> {
     let patient = json!({"resourceType": "Patient", "id": "carmen", "name": [{"family": "Ortega", "given": ["Carmen"]}],
         "birthDate": "1955-01-30", "gender": "female"});
     let bytes = serde_json::to_vec(
-        &json!({"resourceType": "Bundle", "id": "synthetic-banded", "type": "collection",
+        &json!({"resourceType": "Bundle", "id": format!("synthetic-banded-{tag}"), "type": "collection",
         "entry": [{"resource": patient}, {"resource": glucose}]}),
     )?;
     let sha =
@@ -5587,10 +5587,11 @@ async fn carmen_held_glucose(a: &App) -> anyhow::Result<Uuid> {
             .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(carmen), &bytes)?;
     let mut tx = a.rt.pool.begin().await?;
     ownhealth_core::family::shared::lock_history(&mut tx, fam.household_id).await?;
+    let filename = format!("synthetic-banded-{tag}.json");
     let doc = create_document(
         &mut tx,
         &NewDocument {
-            filename: Some("synthetic-banded.json"),
+            filename: Some(&filename),
             ..NewDocument::upload(
                 fam.household_id,
                 Some(carmen),
@@ -5601,12 +5602,21 @@ async fn carmen_held_glucose(a: &App) -> anyhow::Result<Uuid> {
         },
     )
     .await?;
-    ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc.id).await?;
+    if reviewed_ingest {
+        ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc.id).await?;
+    }
     ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &a.rt.blobs, doc.id).await?;
     tx.commit().await?;
+    Ok(doc.id)
+}
+
+/// Carmen's glucose of 2026-05-12, sent with a range for women beside one for pregnancy (issue
+/// 432), imported from a file held for review: the id of the item that holds it.
+async fn carmen_held_glucose(a: &App) -> anyhow::Result<Uuid> {
+    let doc_id = carmen_banded_glucose_doc(a, "held", true).await?;
     Ok(
         sqlx::query_scalar("select id from review_item where document_id = $1 and kind = 'candidate_row'")
-            .bind(doc.id)
+            .bind(doc_id)
             .fetch_one(&a.rt.pool)
             .await?,
     )
@@ -5853,6 +5863,183 @@ async fn a_held_result_judged_in_a_pregnancy_reads_the_same_without_read_sensiti
     let (s, full) = a.get("alex", &format!("/review/{}", pregnant.item)).await?;
     assert_eq!(s, StatusCode::OK, "{full}");
     assert_eq!(full["payload"]["checks"], pregnant.stored_checks, "{full}");
+    Ok(())
+}
+
+/// What Alex, managing Carmen's profile without read:sensitive, sees after importing a lab row
+/// whose range check fails only under a pregnancy band.
+struct RoutedShown {
+    app: App,
+    held_count: i64,
+    stored: Option<(Option<String>, Option<f64>, Option<f64>, Value)>,
+    list: String,
+    me_open: Value,
+    pending_docs: String,
+    observations: String,
+    held_bulk: (StatusCode, String),
+}
+
+async fn mcp_list_pending_documents(a: &App, user: &str, profile: &str) -> anyhow::Result<Value> {
+    use axum::body::Body;
+    use http::{Request, header};
+    use tower::ServiceExt as _;
+
+    let mut c = a.rt.pool.acquire().await?;
+    let tok = ownhealth_auth::tokens::create_token(
+        &mut c,
+        &ownhealth_auth::tokens::TokenIn {
+            user_id: a.family.user(user),
+            label: "synthetic-pending-check",
+            profile_ids: vec![a.family.profile(profile)],
+            scopes: vec!["read:summary".into(), "read:labs".into(), "write:propose".into()],
+            default_profile: None,
+            days: 30,
+            identity_mode: "pseudonymized",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?;
+    drop(c);
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "list_pending_documents",
+            "arguments": {"profile": profile},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let req = Request::post("/mcp")
+        .header("host", "127.0.0.1:8080")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {}", tok.plaintext))
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "list_pending_documents")
+        .body(Body::from(call.to_string()))?;
+    let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    let v: Value = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(v.get("error").is_none(), "MCP error: {v}");
+    Ok(v["result"].clone())
+}
+
+async fn imported_in_pregnancy(pregnant: bool) -> anyhow::Result<RoutedShown> {
+    let a = app().await?;
+    sqlx::query("update profile_grant set role = 'guardian', categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(a.family.profile("carmen"))
+        .bind(&["read:summary", "read:labs"][..])
+        .execute(&a.rt.pool)
+        .await?;
+    if pregnant {
+        carmen_pregnancy(&a).await?;
+    }
+    let doc_id = carmen_banded_glucose_doc(&a, "auto", false).await?;
+    let held_count: i64 = sqlx::query_scalar(
+        "select count(*) from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open'",
+    )
+    .bind(doc_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let stored: Option<(Option<String>, Option<f64>, Option<f64>, Value)> = sqlx::query_as(
+        "select interpretation, ref_low::double precision, ref_high::double precision, ref_basis \
+         from observation where document_id = $1 and status = 'current'",
+    )
+    .bind(doc_id)
+    .fetch_optional(&a.rt.pool)
+    .await?;
+    let (s, list) = a.get("alex", "/review?profile=carmen").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let (s, me) = a.get("alex", "/me").await?;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    let pending = mcp_list_pending_documents(&a, "alex", "carmen").await?;
+    let (s, observations) = a.get("alex", "/profiles/carmen/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{observations}");
+    // Also check bulk_accept on a held document with the same pregnancy-banded row.
+    let held_doc = carmen_banded_glucose_doc(&a, "bulk", true).await?;
+    let (bs, bulk) = a
+        .post("alex", "/review/bulk-accept", Some(json!({"document_id": held_doc})))
+        .await?;
+    Ok(RoutedShown {
+        app: a,
+        held_count,
+        stored,
+        list: ids_and_instants_normalized(&list)?,
+        me_open: me["review_open"].clone(),
+        pending_docs: ids_and_instants_normalized(&pending)?,
+        observations: ids_and_instants_normalized(&observations)?,
+        held_bulk: (bs, ids_and_instants_normalized(&bulk)?),
+    })
+}
+
+/// Issue 432: auto-accept, bulk_accept and pending-document counts route on the judgement made
+/// without a recorded pregnancy. Importing the same lab row whose range check fails only under a
+/// pregnancy band auto-accepts for both pregnant and non-pregnant profiles; a reader without
+/// read:sensitive sees identical review lists, counts, bulk_accept results, pending documents and
+/// observations. The stored row for the pregnant profile still carries the full pregnancy
+/// judgement, which shows to readers with read:sensitive.
+#[tokio::test]
+async fn an_imported_result_with_a_pregnancy_range_routes_the_same_without_read_sensitive() -> R {
+    let pregnant = imported_in_pregnancy(true).await?;
+    let control = imported_in_pregnancy(false).await?;
+    // both profiles route identically: both auto-accepted, neither held
+    assert_eq!(pregnant.held_count, 0, "pregnancy caused row to be held for review");
+    assert_eq!(control.held_count, 0, "control row should auto-accept");
+    assert_eq!(pregnant.list, control.list, "review list tells the pregnancy apart");
+    assert_eq!(
+        pregnant.me_open, control.me_open,
+        "review_open count tells the pregnancy apart"
+    );
+    assert_eq!(
+        pregnant.pending_docs, control.pending_docs,
+        "MCP list_pending_documents tells the pregnancy apart"
+    );
+    assert_eq!(
+        pregnant.observations, control.observations,
+        "observations tell the pregnancy apart"
+    );
+    assert_eq!(pregnant.held_bulk.0, StatusCode::OK, "{}", pregnant.held_bulk.1);
+    assert_eq!(
+        pregnant.held_bulk, control.held_bulk,
+        "bulk_accept tells the pregnancy apart"
+    );
+    let bulk_val: Value = serde_json::from_str(&pregnant.held_bulk.1)?;
+    assert_eq!(
+        bulk_val["accepted"].as_array().map(Vec::len),
+        Some(1),
+        "bulk_accept should accept the held row: {}",
+        pregnant.held_bulk.1
+    );
+    // the stored row of the pregnant profile keeps the full pregnancy judgement (unjudged, no
+    // assumed_not_pregnant), while the control row keeps the general range with assumed_not_pregnant
+    let (p_flag, p_low, p_high, p_basis) = pregnant.stored.expect("pregnant row auto-accepted");
+    assert_eq!((p_flag, p_low, p_high), (None, None, None), "{p_basis}");
+    assert_eq!(p_basis["pregnancy_range_sent"], json!(true), "{p_basis}");
+    assert_eq!(p_basis.get("assumed_not_pregnant"), None, "{p_basis}");
+    let (c_flag, c_low, c_high, c_basis) = control.stored.expect("control row auto-accepted");
+    assert_eq!(
+        (c_flag.as_deref(), c_low, c_high),
+        (Some("N"), Some(70.0), Some(100.0)),
+        "{c_basis}"
+    );
+    assert_eq!(c_basis["pregnancy_range_sent"], json!(true), "{c_basis}");
+    assert_eq!(c_basis["assumed_not_pregnant"], json!(true), "{c_basis}");
+    // a reader with read:sensitive sees the stored pregnancy judgement
+    let a = &pregnant.app;
+    alex_on_carmen(a, &["read:summary", "read:labs", "read:sensitive"]).await?;
+    let (s, sensitive_obs) = a.get("alex", "/profiles/carmen/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{sensitive_obs}");
+    let row = &sensitive_obs["items"][0];
+    assert_eq!(row["interpretation"], Value::Null, "{row}");
+    assert_eq!(row["ref_low"], Value::Null, "{row}");
+    assert_eq!(row["ref_high"], Value::Null, "{row}");
     Ok(())
 }
 

@@ -395,6 +395,14 @@ pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Resu
     normalize_with_previous(conn, row, None, None, None, true, false, None, None, true).await
 }
 
+/// Like [`normalize_pdf_row`], judged without a recorded pregnancy (issue 432). The checks decide
+/// import routing (auto-accept, bulk accept, edition/dedup) so a recorded pregnancy never holds a
+/// row that would otherwise be accepted; the stored row keeps [`normalize_pdf_row`]'s full
+/// judgement.
+pub async fn normalize_pdf_row_without_pregnancy(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
+    normalize_with_previous(conn, row, None, None, None, true, false, None, None, false).await
+}
+
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
 /// name with this lab, as the import and rederive do; otherwise it lands in another trend series.
 pub async fn report_provider(conn: &mut PgConnection, document_id: Option<Uuid>) -> Result<Option<String>> {
@@ -536,6 +544,18 @@ pub async fn normalize_received_row(
     received: &crate::Received,
     reviewer: Option<&Permission>,
 ) -> Result<Normalized> {
+    normalize_received_row_with_facts(conn, row, received, reviewer, true).await
+}
+
+/// Like [`normalize_received_row`], with `reproductive_facts` false judging as if no pregnancy
+/// were recorded (issue 432). Used for import routing checks; never stored.
+pub async fn normalize_received_row_with_facts(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    received: &crate::Received,
+    reviewer: Option<&Permission>,
+    reproductive_facts: bool,
+) -> Result<Normalized> {
     // the printed text still says whether it reads two ways ("1.200" in a Spanish resource)
     let printed = parse_value(row.printed_value, known_lang(Some(row.lang)), row.printed_unit)?;
     let value = ParsedValue {
@@ -555,7 +575,7 @@ pub async fn normalize_received_row(
         false,
         received.value_ucum.as_deref(),
         reviewer,
-        true,
+        reproductive_facts,
     )
     .await
 }
