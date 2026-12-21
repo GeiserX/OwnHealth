@@ -473,6 +473,16 @@ pub async fn prepare_manual_observation(
         fhir: None,
     };
     normalize::apply_derived_identity(&mut obs, &derived_identity, input.loinc, is_text_result, input.previous);
+    // A code the person typed, or one the source sent that this correction keeps, is the row's own.
+    // A later correction cannot tell it from one an alias or a unit note gave, so it is pinned: the
+    // row keeps it and the method it names (issue 397).
+    let typed_code = input.loinc.is_some_and(|l| !l.trim().is_empty());
+    if obs.loinc.is_some()
+        && (typed_code || (received && !identity_changed))
+        && let Some(b) = obs.ref_basis.as_mut()
+    {
+        b.keep_identity = true;
+    }
     if keep_prev_identity && let Some(prev) = input.previous {
         obs.loinc.clone_from(&prev.loinc);
         obs.alias_group.clone_from(&prev.alias_group);

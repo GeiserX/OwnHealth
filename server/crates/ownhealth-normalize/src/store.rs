@@ -2807,6 +2807,17 @@ pub fn judge<'c>(
                     obs.unit_canonical = d.unit_canonical;
                     obs.interpretation = d.interpretation;
                 }
+                // a code the reviewer chose is the row's own: pinned, a later edit of the unit keeps
+                // it and the method it names instead of reading the note again (issue 397). A row whose
+                // unit the reviewer cleared stays unpinned: the pinned rederive path would judge it on
+                // bounds in a unit the row no longer has.
+                if edited.loinc
+                    && obs.loinc.is_some()
+                    && let Some(b) = obs.ref_basis.as_mut()
+                    && !b.unit_cleared
+                {
+                    b.keep_identity = true;
+                }
             }
             None => {
                 // the row keeps the code it has, as rederive keeps it; recompute canonical fields
