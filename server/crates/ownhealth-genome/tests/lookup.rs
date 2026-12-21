@@ -291,16 +291,13 @@ async fn bad_queries() -> R {
 async fn facts_only_source_answers_cited_sites() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
-    e.seed(&mut c, "lucia", &synthetic::lucia_facts(), &[]).await?;
-    let out = look(
-        &e,
-        &mut c,
-        e.profile("lucia"),
-        &Gate::new(false, true),
-        // rs1142345 sits 6 kb from a carrier-panel gene, inside a minor's flank; rs1800460 is 14 kb away
-        rsid("rs1800460"),
-    )
-    .await?;
+    // The TPMT fact cites rs1142345 at chr6:18130687, 6 kb from NHLRC1 (inside a minor's 10 kb
+    // carrier flank), which now withholds the whole fact under a minor gate; move that fixture
+    // position outside the flank (chr6:18136000) so this test still exercises the facts fallback.
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"][0]["variants"][0]["pos"] = json!(18_136_000);
+    e.seed(&mut c, "lucia", &doc, &[]).await?;
+    let out = look(&e, &mut c, e.profile("lucia"), &Gate::new(false, true), rsid("rs1800460")).await?;
     assert!(state(&out) == "alt" && out["calls"][0]["basis"] == "facts_file");
     Ok(())
 }
