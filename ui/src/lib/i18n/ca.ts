@@ -1216,6 +1216,8 @@ export const ca: Table = {
 	i2_imported: "Importat",
 	i2_flag_possible_injection: "text no fiable",
 	i2_flag_hidden_text: "text ocult",
+	i2_scanner_layer_unused: "Capa OCR del document no utilitzada",
+	i2_scanner_layer_read: "Capa OCR del document no utilitzada; pàgina llegida per l'OCR d'OwnHealth",
 	i2_retract: "Retirar",
 	i2_retract_d: "Els seus valors surten de l'historial; el fitxer es guarda fins a una purga.",
 	i2_dt_lab_report: "Analítica",
