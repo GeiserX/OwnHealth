@@ -70,26 +70,55 @@ pub fn is_sensitive_gene(gene: Option<&str>) -> bool {
     gene.is_some_and(|g| !g.is_empty() && SENSITIVE_GENES.contains(&g.trim().to_uppercase()))
 }
 
-/// `chr` + the upper-case contig, with 23/25 -> X, 24 -> Y, 26 and MT -> M.
-pub fn norm_chrom(chrom: &str) -> String {
-    let mut c = chrom.trim();
-    if let (Some(head), Some(rest)) = (c.get(..3), c.get(3..))
-        && head.eq_ignore_ascii_case("chr")
-    {
-        c = rest;
+/// The primary GRCh38 sequences, including the accession *versions* for this assembly.
+/// https://www.ncbi.nlm.nih.gov/grc/human/data?asm=GRCh38.p14
+pub fn norm_chrom(chrom: &str) -> Option<String> {
+    // Bound the original name before stripping padding so every reader can hold it in full.
+    if chrom.len() > 256 {
+        return None;
     }
-    let up = c.to_uppercase();
-    let mapped = match up.as_str() {
-        "23" | "25" => "X",
-        "24" => "Y",
-        "26" | "MT" => "M",
-        other => other,
+    let upper = chrom.trim().to_ascii_uppercase();
+    let bare = upper.strip_prefix("CHR").unwrap_or(&upper);
+    let name = if bare.bytes().all(|b| b.is_ascii_digit()) {
+        bare.trim_start_matches('0')
+    } else {
+        bare
     };
-    format!("chr{mapped}")
+    let mapped = match name {
+        "1" | "NC_000001.11" | "CM000663.2" => "1",
+        "2" | "NC_000002.12" | "CM000664.2" => "2",
+        "3" | "NC_000003.12" | "CM000665.2" => "3",
+        "4" | "NC_000004.12" | "CM000666.2" => "4",
+        "5" | "NC_000005.10" | "CM000667.2" => "5",
+        "6" | "NC_000006.12" | "CM000668.2" => "6",
+        "7" | "NC_000007.14" | "CM000669.2" => "7",
+        "8" | "NC_000008.11" | "CM000670.2" => "8",
+        "9" | "NC_000009.12" | "CM000671.2" => "9",
+        "10" | "NC_000010.11" | "CM000672.2" => "10",
+        "11" | "NC_000011.10" | "CM000673.2" => "11",
+        "12" | "NC_000012.12" | "CM000674.2" => "12",
+        "13" | "NC_000013.11" | "CM000675.2" => "13",
+        "14" | "NC_000014.9" | "CM000676.2" => "14",
+        "15" | "NC_000015.10" | "CM000677.2" => "15",
+        "16" | "NC_000016.10" | "CM000678.2" => "16",
+        "17" | "NC_000017.11" | "CM000679.2" => "17",
+        "18" | "NC_000018.10" | "CM000680.2" => "18",
+        "19" | "NC_000019.10" | "CM000681.2" => "19",
+        "20" | "NC_000020.11" | "CM000682.2" => "20",
+        "21" | "NC_000021.9" | "CM000683.2" => "21",
+        "22" | "NC_000022.11" | "CM000684.2" => "22",
+        "X" | "23" | "25" | "NC_000023.11" | "CM000685.2" => "X",
+        "Y" | "24" | "NC_000024.10" | "CM000686.2" => "Y",
+        "M" | "MT" | "26" | "NC_012920.1" => "M",
+        _ => return None,
+    };
+    Some(format!("chr{mapped}"))
 }
 
 fn overlapping(spans: &'static [GeneSpan], chrom: &str, start: i64, end: i64) -> Vec<&'static GeneSpan> {
-    let c = norm_chrom(chrom);
+    let Some(c) = norm_chrom(chrom) else {
+        return Vec::new();
+    };
     spans
         .iter()
         .filter(|s| s.chrom == c && s.start <= end && s.end >= start)
@@ -125,10 +154,10 @@ mod tests {
 
     #[test]
     fn chrom_names() {
-        assert_eq!(norm_chrom("chr7"), "chr7");
-        assert_eq!(norm_chrom("x"), "chrX");
-        assert_eq!(norm_chrom("23"), "chrX");
-        assert_eq!(norm_chrom("MT"), "chrM");
-        assert_eq!(norm_chrom("ChrM"), "chrM");
+        assert_eq!(norm_chrom("chr7").as_deref(), Some("chr7"));
+        assert_eq!(norm_chrom("x").as_deref(), Some("chrX"));
+        assert_eq!(norm_chrom("23").as_deref(), Some("chrX"));
+        assert_eq!(norm_chrom("MT").as_deref(), Some("chrM"));
+        assert_eq!(norm_chrom("ChrM").as_deref(), Some("chrM"));
     }
 }

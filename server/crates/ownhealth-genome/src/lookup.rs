@@ -82,8 +82,8 @@ fn re(p: &str) -> Regex {
 
 // Python's `$` also matches before one final newline; `\n?\z` keeps that.
 static RSID: LazyLock<Regex> = LazyLock::new(|| re(r"^rs\d+\n?\z"));
-static REGION: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(chr[0-9XYM]+):(\d+)-(\d+)\n?\z"));
-static HGVS_G: LazyLock<Regex> = LazyLock::new(|| re(r"^NC_0*(\d+)\.\d+:g\.(\d+)([ACGT])>([ACGT])\n?\z"));
+static REGION: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(chr[0-9XYMT]+):(\d+)-(\d+)\n?\z"));
+static HGVS_G: LazyLock<Regex> = LazyLock::new(|| re(r"^(NC_\d+\.\d+):g\.(\d+)([ACGT])>([ACGT])\n?\z"));
 
 /// A lookup that cannot be answered: `code` is stable (rsid_unknown, hgvs_unresolved,
 /// region_too_large, bad_input, no_genome).
@@ -124,17 +124,6 @@ fn bad(message: impl Into<String>) -> GenomeQueryError {
     GenomeQueryError::new("bad_input", message, None)
 }
 
-fn contig_names(chrom: &str) -> Vec<String> {
-    let c = norm_chrom(chrom);
-    let bare = c[3..].to_string();
-    let mut out = vec![c, bare.clone()];
-    if bare == "M" {
-        out.push("MT".into());
-        out.push("chrMT".into());
-    }
-    out
-}
-
 /// A raw file the dataset row names but the store lost is the server's fault, not a 404: the person
 /// gets "the server failed" and the operator's log says a raw genome file is missing.
 fn raw_reader(blobs: &BlobStore, owner: BlobOwner, sha: &str) -> Result<BlobReader> {
@@ -159,7 +148,7 @@ fn open(blobs: &BlobStore, owner: BlobOwner, data: &str, index: &str) -> Result<
 }
 
 fn fetch(vf: &mut VcfFile, chrom: &str, start: i64, end: i64) -> Result<Vec<Record>> {
-    Ok(vf.fetch(&contig_names(chrom), start, end)?)
+    Ok(vf.fetch_chrom(chrom, start, end)?)
 }
 
 fn is_block(rec: &Record) -> bool {
@@ -443,6 +432,15 @@ fn variants(r: &FindingRow) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
+fn matches_query(v: &Value, rsid: Option<&str>, hgvs: Option<&str>) -> bool {
+    rsid.is_some_and(|q| !q.is_empty() && v.get("rsid").and_then(Value::as_str) == Some(q))
+        || hgvs.is_some_and(|q| {
+            !q.is_empty()
+                && (v.get("hgvs_c").and_then(Value::as_str) == Some(q)
+                    || v.get("hgvs_p").and_then(Value::as_str) == Some(q))
+        })
+}
+
 /// chrom, pos, ref, alts, gene of a `genome_ref_site` row.
 type RefRow = (String, i32, String, Vec<String>, Option<String>);
 
@@ -455,16 +453,10 @@ async fn resolve(
 ) -> Result<std::result::Result<Site, GenomeQueryError>> {
     for r in rows {
         for v in variants(r) {
-            let rs_hit = rsid.is_some_and(|q| !q.is_empty() && v.get("rsid").and_then(Value::as_str) == Some(q));
-            let hgvs_hit = hgvs.is_some_and(|q| {
-                !q.is_empty()
-                    && (v.get("hgvs_c").and_then(Value::as_str) == Some(q)
-                        || v.get("hgvs_p").and_then(Value::as_str) == Some(q))
-            });
-            if rs_hit || hgvs_hit {
+            if matches_query(v, rsid, hgvs) {
                 let f = |k: &str| v.get(k).cloned().unwrap_or(Value::Null);
                 return Ok(Ok(Site {
-                    chrom: norm_chrom(v.get("chrom").and_then(Value::as_str).unwrap_or_default()),
+                    chrom: v["chrom"].as_str().unwrap_or_default().into(),
                     pos: int_of(v.get("pos")),
                     reference: f("ref"),
                     alt: f("alt"),
@@ -501,7 +493,7 @@ async fn resolve(
             pos + reference.len().max(1) as i64 - 1
         };
         return Ok(Ok(Site {
-            chrom: norm_chrom(&chrom),
+            chrom,
             pos,
             reference: json!(reference),
             alt: if alts.len() == 1 { json!(alts[0]) } else { Value::Null },
@@ -511,25 +503,17 @@ async fn resolve(
             ..Default::default()
         }));
     }
-    if let Some(m) = HGVS_G.captures(hgvs.unwrap_or_default()) {
-        let n: Option<u64> = m[1].parse().ok();
-        let chrom = match n {
-            Some(23) => Some("chrX".to_string()),
-            Some(24) => Some("chrY".to_string()),
-            Some(12920) => Some("chrM".to_string()),
-            Some(n) if (1..=22).contains(&n) => Some(format!("chr{n}")),
-            _ => None,
-        };
-        if let (Some(chrom), Ok(pos)) = (chrom, m[2].parse::<i64>()) {
-            return Ok(Ok(Site {
-                chrom,
-                pos,
-                reference: json!(&m[3]),
-                alt: json!(&m[4]),
-                reach: pos,
-                ..Default::default()
-            }));
-        }
+    if let Some(m) = HGVS_G.captures(hgvs.unwrap_or_default())
+        && let Ok(pos) = m[2].parse::<i64>()
+    {
+        return Ok(Ok(Site {
+            chrom: m[1].to_string(),
+            pos,
+            reference: json!(&m[3]),
+            alt: json!(&m[4]),
+            reach: pos,
+            ..Default::default()
+        }));
     }
     Ok(Err(GenomeQueryError::new(
         "hgvs_unresolved",
@@ -541,7 +525,9 @@ async fn resolve(
 /// Whether a fact's variant stays clear of every span the gate withholds, over its whole extent: from
 /// `pos` to its `end` (a structural variant), and at least over its REF bases.
 fn fact_open(gate: &Gate, v: &Value) -> bool {
-    let chrom = norm_chrom(v.get("chrom").and_then(Value::as_str).unwrap_or_default());
+    let Some(chrom) = v["chrom"].as_str().and_then(norm_chrom) else {
+        return false;
+    };
     let (pos, end) = variant_extent(v);
     gated_spans(gate, &chrom, pos, end).is_empty()
 }
@@ -564,6 +550,31 @@ fn gated_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<&'static G
         hits.extend(carrier_spans_overlapping(chrom, start, end));
     }
     hits
+}
+
+fn withheld(query: &str, why: &str, variant: Value) -> Value {
+    let limitation = if why == "minor" {
+        WITHHELD_MINOR_NOTE
+    } else {
+        WITHHELD_SENSITIVE_NOTE
+    };
+    json!({
+        "query": query,
+        "variant": variant,
+        "calls": [],
+        "withheld": format!("withheld_{why}"),
+        "annotations": {},
+        "cited_by_findings": [],
+        "coverage": null,
+        "limitations": [limitation],
+    })
+}
+
+fn unplaced(query: &str, gate: &Gate) -> Answer {
+    match span_reason(gate) {
+        Some(why) => Ok(withheld(query, why, Value::Null)),
+        None => Err(bad("Unrecognised GRCh38 chromosome.")),
+    }
 }
 
 /// The contract: exactly five values, always.
@@ -616,18 +627,13 @@ pub async fn lookup(
         )));
     }
     let current: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    // findings the gate withholds never shape an answer: not the site resolution, not the calls, not
-    // cited_by_findings, not the ClinVar annotation. That covers a finding withheld by its flags and one
-    // with a variant that reaches into a withheld gene (a structural variant), wherever it starts.
-    let rows: Vec<FindingRow> = visible_rows(&mut *conn, profile_id, None)
+    // Flagged findings never participate, even in resolving an identifier. An otherwise visible
+    // finding that overlaps a protected span cannot supply a call, annotation or variant either.
+    let (rows, excluded): (Vec<_>, Vec<_>) = visible_rows(&mut *conn, profile_id, None)
         .await?
         .into_iter()
-        .filter(|r| {
-            current.contains(&r.dataset_id)
-                && withheld_reason(r, gate).is_none()
-                && variants(r).iter().all(|v| fact_open(gate, v))
-        })
-        .collect();
+        .filter(|r| current.contains(&r.dataset_id) && withheld_reason(r, gate).is_none())
+        .partition(|r| variants(r).iter().all(|v| fact_open(gate, v)));
     if let Some(region) = region {
         let (store, gate, region, cursor) = (
             blobs.clone(),
@@ -637,11 +643,30 @@ pub async fn lookup(
         );
         return blocking(move || region_answer(&store, owner, &datasets, &gate, &region, cursor.as_deref())).await;
     }
-    let site = match resolve(&mut *conn, &rows, rsid, hgvs).await? {
-        Ok(s) => s,
-        Err(e) => return Ok(Err(e)),
-    };
     let query = rsid.or(hgvs).unwrap_or_default();
+    let mut site = match resolve(&mut *conn, &rows, rsid, hgvs).await? {
+        Ok(s) => s,
+        Err(e) => {
+            // Only after public resolution fails: withhold a directly protected or unplaceable
+            // site without returning any fields from the fact. A deletion starting outside the
+            // span still contributes nothing to identifier resolution.
+            if excluded.iter().flat_map(variants).any(|v| {
+                let pos = int_of(v.get("pos"));
+                matches_query(v, rsid, hgvs)
+                    && v["chrom"]
+                        .as_str()
+                        .and_then(norm_chrom)
+                        .is_none_or(|chrom| !gated_spans(gate, &chrom, pos, pos).is_empty())
+            }) {
+                return Ok(unplaced(query, gate));
+            }
+            return Ok(Err(e));
+        }
+    };
+    let Some(chrom) = norm_chrom(&site.chrom) else {
+        return Ok(unplaced(query, gate));
+    };
+    site.chrom = chrom;
     if !(1..=GRCH38_MAX_POS).contains(&site.pos) {
         return Ok(Err(bad("The position is past the end of every GRCh38 chromosome.")));
     }
@@ -660,29 +685,14 @@ pub async fn lookup(
         span_reason(gate)
     };
     if let Some(why) = why {
-        let limitation = if why == "minor" {
-            WITHHELD_MINOR_NOTE
-        } else {
-            WITHHELD_SENSITIVE_NOTE
-        };
-        return Ok(Ok(json!({
-            "query": query,
-            "variant": variant,
-            "calls": [],
-            "withheld": format!("withheld_{why}"),
-            "annotations": {},
-            "cited_by_findings": [],
-            "coverage": null,
-            "limitations": [limitation],
-        })));
+        return Ok(Ok(withheld(query, why, variant)));
     }
 
     let cited_rows: Vec<(&FindingRow, &Value)> = rows
         .iter()
         .flat_map(|r| variants(r).iter().map(move |v| (r, v)))
         .filter(|(_, v)| {
-            norm_chrom(v.get("chrom").and_then(Value::as_str).unwrap_or_default()) == site.chrom
-                && int_of(v.get("pos")) == site.pos
+            v["chrom"].as_str().and_then(norm_chrom).as_ref() == Some(&site.chrom) && int_of(v.get("pos")) == site.pos
         })
         .collect();
     let mut cov_by_ds: HashMap<Uuid, CoverageRow> = HashMap::new();
@@ -819,7 +829,9 @@ fn region_answer(
             "A region is chrN:start-end on GRCh38, for example chr19:44905000-44910000.",
         )));
     };
-    let chrom = norm_chrom(&m[1]);
+    let Some(chrom) = norm_chrom(&m[1]) else {
+        return Ok(unplaced(region, gate));
+    };
     let (Ok(start), Ok(end)) = (m[2].parse::<i64>(), m[3].parse::<i64>()) else {
         return Ok(Err(bad("The region end must not be before its start.")));
     };
@@ -926,7 +938,7 @@ pub async fn load_ref_sites(conn: &mut PgConnection, rows: &[RefSite], source: &
              gene = excluded.gene, source = excluded.source",
         )
         .bind(&r.rsid)
-        .bind(norm_chrom(&r.chrom))
+        .bind(norm_chrom(&r.chrom).ok_or_else(|| Error::Invalid("Unrecognised GRCh38 chromosome.".into()))?)
         .bind(r.pos)
         .bind(&r.reference)
         .bind(&r.alts)

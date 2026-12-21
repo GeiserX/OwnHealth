@@ -264,7 +264,7 @@ pub fn review_summary(withheld: bool, unconfirmed: bool, lang: &str) -> String {
 pub type Key = (u8, i64);
 
 pub fn contig_rank(chrom: &str) -> Option<u8> {
-    let c = norm_chrom(chrom);
+    let c = norm_chrom(chrom)?;
     match c.get(3..).unwrap_or_default() {
         "X" => Some(23),
         "Y" => Some(24),

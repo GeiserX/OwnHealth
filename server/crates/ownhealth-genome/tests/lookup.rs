@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use common::{Env, R, env};
 use ownhealth_genome::lookup::UNKNOWN_NOTE;
-use ownhealth_genome::sensitive::spans_overlapping;
+use ownhealth_genome::sensitive::{norm_chrom, spans_overlapping};
 use ownhealth_genome::synthetic::{self, VcfRow, write_vcf};
 use ownhealth_genome::{CALL_STATES, Gate, GenomeQueryError, RefSite, VariantQuery, load_ref_sites, lookup_variant};
 use serde_json::{Value, json};
@@ -1014,23 +1014,136 @@ async fn a_chip_site_reaching_into_a_withheld_gene_is_no_site() -> R {
     Ok(())
 }
 
-/// One chromosome written as both `17` and `chr17`: a withheld record under `chr17` does not hide the
-/// open records under `17` from a region answer.
+#[test]
+fn grch38_names_have_one_identity() {
+    let versions = [
+        11, 12, 12, 12, 10, 12, 14, 11, 12, 11, 10, 12, 11, 9, 10, 10, 11, 10, 10, 11, 9, 11, 11, 10,
+    ];
+    for (i, version) in versions.into_iter().enumerate() {
+        let n = i + 1;
+        let canonical = match n {
+            23 => "chrX".to_string(),
+            24 => "chrY".to_string(),
+            _ => format!("chr{n}"),
+        };
+        for name in [
+            format!("NC_{n:06}.{version}"),
+            format!("CM{:06}.2", 662 + n),
+            format!("ChR{n:04}"),
+            n.to_string(),
+        ] {
+            assert_eq!(norm_chrom(&name).as_ref(), Some(&canonical), "{name}");
+        }
+    }
+    for (name, want) in [
+        ("NC_012920.1", "chrM"),
+        ("chrMt", "chrM"),
+        ("025", "chrX"),
+        ("26", "chrM"),
+        ("cm000679.2", "chr17"),
+    ] {
+        assert_eq!(norm_chrom(name).as_deref(), Some(want), "{name}");
+    }
+    assert!(!ownhealth_genome::sensitive::carrier_spans_overlapping("CM000669.2", 117559590, 117559590).is_empty());
+    for bad in [
+        "chr0",
+        "chr27",
+        "NC_000017.10",
+        "CM000679.1",
+        "CM000687.2",
+        "NC_000025.1",
+        "chrUn_KI270442v1",
+        "+7",
+    ] {
+        assert_eq!(norm_chrom(bad), None, "{bad}");
+    }
+}
+
 #[tokio::test]
-async fn a_withheld_record_under_one_contig_spelling_hides_nothing_under_the_other() -> R {
+async fn a_refseq_fact_in_brca1_withholds_the_same_answer_for_both_genomes() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
-    let span = brca1_span();
+    let chrom = "NC_000017.11";
+    let pos = 43_100_000;
+    let va = synthetic::vrs_id(chrom, pos, "A", "G");
+    let mut answers = Vec::new();
+    for (slug, sample, fp, gt, call) in [
+        ("carmen", "TEST-01", "2", "0/0", "ref"),
+        ("sam", "TEST-02", "1", "0/1", "alt"),
+    ] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        doc["facts"] = json!([{
+            "id": ownhealth_genome::fact_id("trait", "NBR2", &va),
+            "category": "trait", "gene": "NBR2",
+            "variants": [{"chrom": chrom, "pos": pos, "ref": "A", "alt": "G", "vrs_id": va,
+                "rsid": "rs999000087", "hgvs_c": "NM_999999.1:c.10A>G",
+                "genotype": {"call_state": call, "gt": gt}}],
+            "value": {"trait": "synthetic marker"}, "summary": "A synthetic marker.",
+            "evidence": {"level": "E3", "native": "synthetic"},
+            "confidence": {"level": "low", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"}
+        }]);
+        let raw = [(
+            "calls_vcf".into(),
+            write_vcf("test.vcf.gz", &[VcfRow::new(chrom, pos, "A", "G", gt)], "SAMPLE")?,
+        )];
+        let (doc, att) = synthetic::with_files(&doc, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+        e.seed(&mut c, slug, &doc, &att).await?;
+        let p = e.profile(slug);
+        let opened = look(&e, &mut c, p, &open(), rsid("rs999000087")).await?;
+        assert_eq!(opened["calls"][0]["gt"], gt, "{opened}");
+        answers.push([
+            look(&e, &mut c, p, &closed(), rsid("rs999000087")).await?,
+            look(&e, &mut c, p, &closed(), hgvs("NM_999999.1:c.10A>G")).await?,
+        ]);
+    }
+    assert_eq!(answers[0], answers[1]);
+    for answer in &answers[0] {
+        assert_eq!(answer["withheld"], "withheld_sensitive", "{answer}");
+        assert_eq!(answer["calls"], json!([]));
+        assert_eq!(answer["cited_by_findings"], json!([]));
+        assert!(answer["variant"].is_null());
+    }
+    Ok(())
+}
+
+/// Different files can use different spellings. Only the primary contig contributes records.
+#[tokio::test]
+async fn regions_and_sites_read_the_matching_genbank_contig_only() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
     let rows = [
-        VcfRow::new("17", span - 60_000, "A", "G", "0/1"),
-        VcfRow::new("chr17", span + 1_000, "A", "G", "0/1"),
+        VcfRow::new("CM000679.2", 43_000_000, "A", "G", "0/1"),
+        VcfRow::new("CM000679.2", 43_100_000, "A", "G", "0/1"),
+        VcfRow::new("chr17_KI270857v1_alt", 43_100_001, "A", "G", "0/1"),
     ];
     let raw = vec![("calls_vcf".to_string(), write_vcf("m.vcf.gz", &rows, "SAMPLE")?)];
     seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
-    let q = format!("chr17:{}-{}", span - 61_000, span - 59_000);
-    let shut = look(&e, &mut c, e.profile("carmen"), &closed(), region(&q)).await?;
+    let p = e.profile("carmen");
+    let shut = look(&e, &mut c, p, &closed(), region("chr017:43000000-43100001")).await?;
     assert_eq!(shut["records"].as_array().map(Vec::len), Some(1), "{shut}");
-    assert_eq!(shut["records"][0]["pos"], json!(span - 60_000), "{shut}");
+    assert_eq!(shut["records"][0]["pos"], 43_000_000);
+    assert_eq!(shut["records"][0]["chrom"], "chr17");
+    let site = look(&e, &mut c, p, &closed(), hgvs("NC_000017.11:g.43000000A>G")).await?;
+    assert_eq!(state(&site), "alt", "{site}");
+    let opened = look(&e, &mut c, p, &open(), region("chr17:43000000-43100001")).await?;
+    assert_eq!(opened["records"].as_array().map(Vec::len), Some(2), "{opened}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unplaced_legacy_site_never_reads_an_auxiliary_contig() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let rows = [VcfRow::new("chrEBV", 100, "A", "G", "0/1")];
+    let raw = vec![("calls_vcf".to_string(), write_vcf("test.vcf.gz", &rows, "SAMPLE")?)];
+    seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
+    sqlx::query("insert into genome_ref_site (rsid, chrom, pos, ref, source) values ('rs999000088', 'chrEBV', 100, 'A', 'test')")
+        .execute(&mut *c).await?;
+    let out = look(&e, &mut c, e.profile("carmen"), &closed(), rsid("rs999000088")).await?;
+    assert_eq!(out["withheld"], "withheld_sensitive", "{out}");
+    assert_eq!(out["calls"], json!([]));
+    assert!(out["variant"].is_null());
     Ok(())
 }
 

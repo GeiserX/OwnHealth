@@ -6,6 +6,7 @@
 //! INFO/END, else to POS + len(REF) - 1. Only the first sample is read; the fields the lookups need
 //! are parsed from the text line.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::Path;
@@ -17,6 +18,8 @@ use noodles::csi::BinningIndex;
 use noodles::csi::binning_index::index::header::Builder as HeaderBuilder;
 use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
 use noodles::tabix;
+
+use crate::sensitive::norm_chrom;
 
 /// One VCF data line, as pysam showed it.
 #[derive(Debug, Clone, PartialEq)]
@@ -225,6 +228,27 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, line: &mut String) -> io::Resul
 pub trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
 
+/// Extra sequences may accompany the primary assembly. None is a lookup target.
+fn auxiliary_contig(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    if name.starts_with("CHRUN_")
+        || name.ends_with("_RANDOM")
+        || name.ends_with("_ALT")
+        || name.starts_with("HLA-")
+        || name == "CHREBV"
+    {
+        return true;
+    }
+    // Unplaced or unlocalised scaffolds in GenBank and RefSeq indexes.
+    ["GL", "KI", "NW_", "NT_"].into_iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|id| {
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            id.split_once('.')
+                .map_or_else(|| digits(id), |(n, v)| digits(n) && digits(v))
+        })
+    })
+}
+
 /// A bgzipped VCF opened with its tabix index.
 pub struct VcfFile {
     reader: bgzf::io::Reader<Box<dyn ReadSeek>>,
@@ -273,6 +297,46 @@ impl VcfFile {
         }
     }
 
+    fn index_names(&self) -> impl Iterator<Item = Option<&str>> {
+        self.index.header().into_iter().flat_map(|header| {
+            header
+                .reference_sequence_names()
+                .iter()
+                .map(|name| std::str::from_utf8(name).ok())
+        })
+    }
+
+    /// Validate the actual tabix names, even for VCFs without ##contig lines.
+    pub(crate) fn check_chromosomes(&self) -> Result<(), &'static str> {
+        let mut seen = HashSet::new();
+        for name in self.index_names() {
+            if let Some(chrom) = name.and_then(norm_chrom) {
+                if !seen.insert(chrom) {
+                    return Err("the tabix index lists one GRCh38 chromosome more than once");
+                }
+            } else if !name.is_some_and(auxiliary_contig) {
+                return Err("the tabix index contains an unrecognised GRCh38 contig");
+            }
+        }
+        Ok(())
+    }
+
+    /// Use only the literal index name belonging to the requested primary chromosome.
+    pub fn fetch_chrom(&mut self, chrom: &str, start: i64, end: i64) -> io::Result<Vec<Record>> {
+        let Some(want) = norm_chrom(chrom) else {
+            return Ok(Vec::new());
+        };
+        let mut names: Vec<String> = self
+            .index_names()
+            .flatten()
+            .filter(|name| norm_chrom(name).as_ref() == Some(&want))
+            .map(str::to_string)
+            .collect();
+        // Only legacy imports can have aliases. Keep ties independent of the index order.
+        names.sort_unstable();
+        self.fetch(&names, start, end)
+    }
+
     /// Records of contig `name` overlapping [start, end] (1-based, closed). None when the index does
     /// not know the contig (pysam raised ValueError then).
     pub fn fetch_contig(&mut self, name: &str, start: i64, end: i64) -> io::Result<Option<Vec<Record>>> {
@@ -312,7 +376,7 @@ impl VcfFile {
     }
 
     /// Every one of `names` the index knows, fetched and merged in position order; empty when none is
-    /// known. A file may write one chromosome as both `17` and `chr17`: taking only the first spelling
+    /// known. Older imports may write one chromosome as both `17` and `chr17`: taking only the first spelling
     /// it knows would let one record under that spelling hide every record under the other.
     pub fn fetch(&mut self, names: &[String], start: i64, end: i64) -> io::Result<Vec<Record>> {
         let mut out = Vec::new();

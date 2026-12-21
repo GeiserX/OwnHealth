@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::blocking;
 use crate::schema::{ChipSites, all_facts, chip_site_errors, validate_facts};
-use crate::sensitive::{is_sensitive_gene, norm_chrom};
+use crate::sensitive::is_sensitive_gene;
 use crate::vcf::VcfFile;
 
 /// role -> (data column, index column)
@@ -234,13 +234,10 @@ fn check_raw_file(blobs: &BlobStore, owner: BlobOwner, files: &[(String, String)
     }
     let [(sha, path), (idx, _)] = files;
     let (data, index) = (blobs.open_seek(owner, sha)?, blobs.open_seek(owner, idx)?);
-    let opened = VcfFile::from_readers(data, index).and_then(|mut vf| vf.check_header());
-    if let Err(e) = opened {
-        return Err(import_error(format!(
-            "{path}: not a bgzipped VCF with a tabix index ({e})"
-        )));
-    }
-    Ok(())
+    let invalid_vcf = |e| import_error(format!("{path}: not a bgzipped VCF with a tabix index ({e})"));
+    let mut vf = VcfFile::from_readers(data, index).map_err(invalid_vcf)?;
+    vf.check_header().map_err(invalid_vcf)?;
+    vf.check_chromosomes().map_err(import_error)
 }
 
 /// Rule 7's site-list check, with the chip_sites file opened when it is on hand.
@@ -254,17 +251,10 @@ fn chip_errors(blobs: &BlobStore, owner: BlobOwner, doc: &Value, has_sites: bool
     let vf = VcfFile::from_readers(data, index)?;
     let vf = RefCell::new(vf);
     let probed = |chrom: &str, pos: i64| -> bool {
-        let c = norm_chrom(chrom);
-        let Ok(mut vf) = vf.try_borrow_mut() else {
-            return false;
-        };
-        for name in [c.clone(), c[3..].to_string()] {
-            match vf.fetch_contig(&name, pos, pos) {
-                Ok(Some(records)) => return records.iter().any(|r| r.pos == pos),
-                Ok(None) | Err(_) => continue,
-            }
-        }
-        false
+        vf.try_borrow_mut().is_ok_and(|mut vf| {
+            vf.fetch_chrom(chrom, pos, pos)
+                .is_ok_and(|records| records.iter().any(|r| r.pos == pos))
+        })
     };
     Ok(chip_site_errors(doc, Some(&probed)))
 }

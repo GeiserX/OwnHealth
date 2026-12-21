@@ -552,3 +552,76 @@ async fn chip_imputed_typed_sites_are_checked_against_the_site_list() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn an_unplaced_fact_is_refused_without_echoing_the_name() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::alex_facts();
+    doc["facts"][0]["variants"][0]["chrom"] = json!("private-contig");
+    let result = e.seed(&mut c, "alex", &doc, &[]).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(msg)) if msg.contains("unrecognised GRCh38 chromosome")
+        && !msg.contains("private-contig")),
+        "{result:?}"
+    );
+    assert_eq!(count(&mut c, "genome_dataset", e.profile("alex")).await?, 0);
+    Ok(())
+}
+
+async fn index_import(names: &[&str]) -> anyhow::Result<ownhealth_core::Result<()>> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let rows: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| VcfRow::new(name, 100, "A", "G", if i == 0 { "0/0" } else { "0/1" }))
+        .collect();
+    let raw = [(
+        "calls_vcf".into(),
+        synthetic::write_vcf("test.vcf.gz", &rows, "SAMPLE")?,
+    )];
+    let (doc, att) = synthetic::with_files(
+        &synthetic::alex_facts(),
+        &e.blobs,
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &raw,
+    )?;
+    Ok(e.seed(&mut c, "alex", &doc, &att).await.map(|_| ()))
+}
+
+#[tokio::test]
+async fn duplicate_chromosome_spellings_are_refused_in_either_order() -> R {
+    for names in [["7", "chr7"], ["chr7", "7"], ["NC_000007.14", "CM000669.2"]] {
+        let result = index_import(&names).await?;
+        assert!(
+            matches!(&result, Err(Error::Invalid(msg)) if msg.contains("one GRCh38 chromosome more than once")
+            && !msg.contains(names[0]) && !msg.contains(names[1])),
+            "{names:?}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unknown_index_contig_is_refused_without_echoing_the_name() -> R {
+    let result = index_import(&["private-contig"]).await?;
+    assert!(
+        matches!(&result, Err(Error::Invalid(msg)) if msg.contains("unrecognised GRCh38 contig")
+        && !msg.contains("private-contig")),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn excessive_padding_is_refused_before_normalisation() -> R {
+    let name = format!("{}17", "0".repeat(300));
+    let result = index_import(&[&name]).await?;
+    assert!(
+        matches!(&result, Err(Error::Invalid(msg)) if msg.contains("unrecognised GRCh38 contig")
+        && !msg.contains(&name)),
+        "{result:?}"
+    );
+    Ok(())
+}
