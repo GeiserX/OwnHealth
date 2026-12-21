@@ -622,3 +622,29 @@ async fn two_files_of_one_role_are_refused_whichever_is_on_hand() -> R {
     assert_eq!(count(&mut c, "genome_dataset", e.profile("alex")).await?, 0);
     Ok(())
 }
+
+/// A dataset imported before its file list was kept (migration 0303 left both lists empty) gets them
+/// from a new import of the same facts file, which is otherwise a no-op.
+#[tokio::test]
+async fn a_reimport_of_the_same_file_fills_in_where_its_files_live() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let (doc, _, _) = e.alex_genome(&mut c).await?;
+    sqlx::query("update genome_dataset set files = '[]', inputs = '[]' where profile_id = $1")
+        .bind(alex)
+        .execute(&mut *c)
+        .await?;
+    let again = import_genome_facts(&mut c, &e.blobs, doc, &[], None).await?;
+    assert_eq!(again.accepted, 0);
+    let datasets = ownhealth_genome::findings::current_datasets(&mut c, alex, None).await?;
+    let out = ownhealth_genome::findings::files_out(&datasets[0]);
+    let roles: Vec<&str> = out["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["role"].as_str())
+        .collect();
+    assert!(roles.contains(&"calls_vcf"), "{out}");
+    Ok(())
+}

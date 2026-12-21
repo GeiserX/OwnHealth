@@ -394,6 +394,17 @@ pub async fn import(
                 "{filename}: this exact file is already imported for another profile"
             )));
         }
+        // A dataset imported before its file list was kept (migration 0303) gets it now.
+        let (files, inputs) = file_locations(&doc);
+        sqlx::query(
+            "update genome_dataset set files = $2, inputs = $3 where facts_sha256 = $1 \
+             and (files, inputs) is distinct from ($2, $3)",
+        )
+        .bind(&sha_bytes)
+        .bind(Json(&files))
+        .bind(Json(&inputs))
+        .execute(&mut *conn)
+        .await?;
         summary.skipped = facts.len() as i64;
         summary.reasons.insert("duplicate_facts_file".into(), 1);
         return Ok(summary);
