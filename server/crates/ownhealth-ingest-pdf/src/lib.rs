@@ -22,6 +22,7 @@
 
 pub use ownhealth_core::afm;
 pub mod classify;
+pub mod date_order;
 pub mod extract;
 mod import;
 pub mod pages;

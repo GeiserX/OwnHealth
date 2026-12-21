@@ -889,7 +889,9 @@ test('the drug check asks again when a medicine is added or stopped', async ({ p
 		// only the card's own check: the page also asks for other drugs while it loads
 		if (r.url().includes('/api/') && r.url().includes('/drug-check') && r.url().includes('drug=clopidogrel')) checks.push(r.url());
 	});
-	await page.goto('/drug-check?drug=clopidogrel&lang=es');
+	await page.goto('/drug-check?lang=es');
+	await page.getByRole('textbox', { name: 'Nombre del fármaco, por ejemplo clopidogrel' }).fill('clopidogrel');
+	await page.getByRole('textbox', { name: 'Nombre del fármaco, por ejemplo clopidogrel' }).press('Enter');
 	await expect(page.getByRole('heading', { name: 'Consultar un fármaco' })).toBeVisible();
 	await expect.poll(() => checks.length).toBeGreaterThan(0);
 	await page.waitForLoadState('networkidle');

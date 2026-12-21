@@ -354,14 +354,49 @@ async fn supersede_the_rest_on_first_citation(c: &mut PgConnection, doc: Uuid) -
     Ok(())
 }
 
+/// Imports `again` after the earlier report, with every other result of that report replaced as soon
+/// as the first row of `again` is cited on one: one row is cited, and every other row waits for a
+/// person instead of being counted as skipped with neither a citation nor a review candidate.
+async fn rows_whose_stored_result_was_replaced_wait_for_review(pdf: &[u8], again: &[u8], edition: bool) -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let first = e.store_pdf(&mut c, pdf, "a.pdf").await?;
+    import_pdf(&mut c, &e.blobs, first, false).await?;
+    let stored = obs(&mut c, first).await?.len();
+    assert!(stored > 1, "{stored} stored results");
+    supersede_the_rest_on_first_citation(&mut c, first).await?;
+    let second = e.store_pdf(&mut c, again, "b.pdf").await?;
+    let s = import_pdf(&mut c, &e.blobs, second, false).await?;
+    // the path under test: an edition of the same sample names the report it supersedes, a copy does not
+    let supersedes = document(&mut c, second).await?["supersedes_document"].clone();
+    assert_eq!(supersedes != Value::Null, edition, "{supersedes}");
+    assert_eq!((s.skipped, s.accepted), (1, 0), "{}", s.to_value());
+    let waiting: i64 = sqlx::query_scalar(
+        "select count(*) from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
+         where r.document_id = $1 and c.state <> 'confirmed'",
+    )
+    .bind(second)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(waiting, i64::try_from(stored)? - 1, "{}", s.to_value());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_row_whose_stored_result_was_replaced_waits_for_review() -> R {
+    fake_normalizer();
+    let (pdf, _) = slip("es-01-basic");
+    let copy = [pdf.as_slice(), b"\n%second copy"].concat();
+    rows_whose_stored_result_was_replaced_wait_for_review(&pdf, &copy, false).await
+}
+
 #[tokio::test]
 async fn an_edition_row_whose_stored_result_was_replaced_waits_for_review() -> R {
     fake_normalizer();
     let (pdf, _) = slip("es-01-basic");
     let lay = layout("es-01-basic");
-    // the same file again (the copy path), and the same sample printed at another line pitch, so its
-    // pages differ and it is read as an edition of the first (the same-sample path)
-    let copy = [pdf.as_slice(), b"\n%second copy"].concat();
+    // the same sample printed at another line pitch: its pages differ, so it is read as an edition
+    // of the first (the same-sample path), not as a copy
     let shifted = generate::render(
         &Layout {
             pitch: lay.pitch + 1.0,
@@ -370,29 +405,7 @@ async fn an_edition_row_whose_stored_result_was_replaced_waits_for_review() -> R
         None,
     )
     .0;
-    for (label, again) in [("copy", copy), ("edition", shifted)] {
-        let e = env().await?;
-        let mut c = e.conn().await?;
-        let first = e.store_pdf(&mut c, &pdf, "a.pdf").await?;
-        import_pdf(&mut c, &e.blobs, first, false).await?;
-        let stored = obs(&mut c, first).await?.len();
-        assert!(stored > 1, "{label}: {stored} stored results");
-        supersede_the_rest_on_first_citation(&mut c, first).await?;
-        let second = e.store_pdf(&mut c, &again, "b.pdf").await?;
-        let s = import_pdf(&mut c, &e.blobs, second, false).await?;
-        // one row is cited before the others are replaced; every other row waits for a person
-        // instead of being counted as skipped with neither a citation nor a review candidate
-        assert_eq!((s.skipped, s.accepted), (1, 0), "{label}: {}", s.to_value());
-        let waiting: i64 = sqlx::query_scalar(
-            "select count(*) from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
-             where r.document_id = $1 and c.state <> 'confirmed'",
-        )
-        .bind(second)
-        .fetch_one(&mut *c)
-        .await?;
-        assert_eq!(waiting, i64::try_from(stored)? - 1, "{label}: {}", s.to_value());
-    }
-    Ok(())
+    rows_whose_stored_result_was_replaced_wait_for_review(&pdf, &shifted, true).await
 }
 
 #[tokio::test]
