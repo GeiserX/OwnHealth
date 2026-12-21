@@ -437,12 +437,15 @@ async fn load_points(
     }
     // a dump restored from before migration 1803 (the basis) or 1804 (the resource as sent) is read
     // as no basis and as the resource stored; the columns are named only where they exist, since
-    // reading them through the whole row costs more than the status's budget allows
-    let (has_basis, has_sent): (bool, bool) = sqlx::query_as(
+    // reading them through the whole row costs more than the status's budget allows. A dump from
+    // before migration 1871 has no typed lab (src.lab): its hand-typed values have none.
+    let (has_basis, has_sent, has_lab): (bool, bool, bool) = sqlx::query_as(
         "select exists(select 1 from pg_attribute where attrelid = 'observation'::regclass \
                 and attname = 'ref_basis' and not attisdropped), \
                 exists(select 1 from pg_attribute where attrelid = 'observation'::regclass \
-                and attname = 'source_fhir' and not attisdropped)",
+                and attname = 'source_fhir' and not attisdropped), \
+                exists(select 1 from pg_attribute where attrelid = 'src'::regclass \
+                and attname = 'lab' and not attisdropped)",
     )
     .fetch_one(&mut *conn)
     .await?;
@@ -456,13 +459,18 @@ async fn load_points(
     } else {
         "o.fhir"
     };
+    let lab = if has_lab {
+        "case when o.document_id is not null then d.provider_name when s.kind = 'manual' then s.lab end"
+    } else {
+        "d.provider_name"
+    };
     let sql = format!(
         "select o.id, o.alias_group, o.loinc, o.effective_at, o.value_num, o.value_cmp, o.value_canonical, o.unit_canonical, \
          o.printed_value, o.printed_unit, o.unit_ucum, o.printed_ref_range, o.ref_low, o.ref_high, \
          {basis} as ref_basis, \
          o.interpretation, o.printed_flag, o.method, o.src_id, o.derivation_version, \
          cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, s.import_ref, \
-         case when o.document_id is not null then d.provider_name when s.kind = 'manual' then s.lab end as lab, \
+         {lab} as lab, \
          case when s.kind = 'fhir_import' then {sent} end as source_fhir \
          from observation o join src s on s.id = o.src_id left join document d on d.id = o.document_id \
          where {} order by o.effective_at, o.recorded_at, o.id",
