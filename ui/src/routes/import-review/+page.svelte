@@ -35,7 +35,7 @@
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
 	import { DATE_ORDERS, dateOrderChoice } from '#lib/logic/date_order';
-	import { datePick, pickableDay } from '#lib/logic/date_problems';
+	import { dayAccept, datePick, pickableDay, utcDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -320,8 +320,9 @@
 	const dateOrder = $derived(doc.data?.id === docId ? dateOrderChoice(doc.data?.flags, i18n.lang) : null);
 	// #453: what is wrong with the dates, in words, and a day picker when the order choice does not settle them.
 	const dayPick = $derived(doc.data?.id === docId ? datePick(doc.data?.flags, rows, THRESHOLD, !!dateOrder) : null);
-	// The server refuses a day after its own UTC date.
-	const todayUtc = new Date().toISOString().slice(0, 10);
+	// The server refuses a day after its own UTC date. Read again when the person uses the picker or the
+	// accept, so a page left open past UTC midnight allows the new day.
+	let todayUtc = $state(utcDay());
 	const dayValue = $derived((docId && pickedDay[docId]) || dayPick?.chosen || '');
 	const bulkable = $derived(rows.filter((i) => !i.reasons.length && (i.row_conf ?? 0) >= THRESHOLD).length);
 	const picked = $derived(rows.filter((i) => checked[i.id]).map((i) => i.id));
@@ -340,6 +341,8 @@
 		const d = (queue.data?.docs ?? []).find((x) => x.id === docId) ?? (doc.data && doc.data.id === docId ? doc.data : null);
 		return d ? Math.max(0, d.open_review - items.filter((i) => i.document_id === docId).length) : 0;
 	});
+	// #453: the accept on the picked day; its count is the document's only when every open row is loaded.
+	const dayOffer = $derived(dayPick ? dayAccept(dayPick, notLoaded) : null);
 	// A reason every row of the document carries (the patient on the report is not this profile's) is said
 	// once above the rows, with what to do about it, instead of on each row or nowhere.
 	const docReasons = $derived(documentReasons(rows));
@@ -839,22 +842,43 @@
 			{/if}
 			{#if dayPick && docId}
 				<div class="banner dorder dpick" role="group" aria-labelledby="dpick-title">
-					<span style="font-size:12px"><b id="dpick-title" style="color:var(--watch)">{t('i2_dp_title')}</b> · <span class="muted">{t('i2_dp_d')}</span></span>
+					<span style="font-size:12px"><b id="dpick-title" style="color:var(--watch)">{t('i2_dp_title')}</b>{#if dayOffer?.offered} · <span class="muted">{t('i2_dp_d')}</span>{/if}</span>
 					<ul class="dprobs">
 						{#each dayPick.problems as p (p)}<li>{t('i2_dp_' + p)}</li>{/each}
 					</ul>
-					<span class="p2row" style="gap:6px">
-						<label class="muted" style="font-size:12px" for="dpick-day">{t('i2_dp_day')}</label>
-						<input id="dpick-day" class="p2in" type="date" max={todayUtc} value={dayValue} oninput={(e) => docId && (pickedDay[docId] = e.currentTarget.value)} />
-						<button
-							class="btn sm ok"
-							disabled={busy || !dayPick.rows || !pickableDay(dayValue, todayUtc)}
-							onclick={() => {
-								const day = dayValue;
-								if (docId && pickableDay(day, todayUtc)) act(() => bulkAccept(docId, THRESHOLD, day));
-							}}>{tf('i2_dp_accept', { n: dayPick.rows })}</button
-						>
-					</span>
+					<!-- Rows that also wait for something else are decided on their own row; the problems still show. -->
+					{#if dayOffer?.offered}
+						<span class="p2row" style="gap:6px">
+							<label class="muted" style="font-size:12px" for="dpick-day">{t('i2_dp_day')}</label>
+							<input
+								id="dpick-day"
+								class="p2in"
+								type="date"
+								max={todayUtc}
+								value={dayValue}
+								onfocus={() => (todayUtc = utcDay())}
+								oninput={(e) => {
+									todayUtc = utcDay();
+									if (docId) pickedDay[docId] = e.currentTarget.value;
+								}}
+							/>
+							<button
+								class="btn sm ok"
+								disabled={busy || !pickableDay(dayValue, todayUtc)}
+								onclick={() => {
+									const day = dayValue;
+									const id = docId;
+									todayUtc = utcDay();
+									// The day sets the document's collection date: its header is read again, as after the order choice.
+									if (id && pickableDay(day, todayUtc))
+										act(async () => {
+											await bulkAccept(id, THRESHOLD, day);
+											reloadDoc();
+										});
+								}}>{dayOffer.n == null ? t('i2_dp_accept_doc') : tf('i2_dp_accept', { n: dayOffer.n })}</button
+							>
+						</span>
+					{/if}
 				</div>
 			{/if}
 			{#each docReasons as r (r)}

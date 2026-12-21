@@ -993,6 +993,7 @@ export const fr: Table = {
 	i2_dp_d: "Les dates de ce rapport ne donnent pas de jour de prélèvement fiable. Choisissez le jour : les lignes qui n'attendaient que leurs dates sont acceptées à ce jour, et le document le garde.",
 	i2_dp_day: "Jour du prélèvement",
 	i2_dp_accept: "Accepter à ce jour ({n})",
+	i2_dp_accept_doc: "Accepter à ce jour (tout le document)",
 	i2_dp_date_missing: "Aucune date de prélèvement trouvée",
 	i2_dp_date_future: "La date de prélèvement est dans le futur",
 	i2_dp_report_future: "La date du rapport est dans le futur",

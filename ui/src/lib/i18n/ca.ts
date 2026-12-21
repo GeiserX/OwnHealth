@@ -993,6 +993,7 @@ export const ca: Table = {
 	i2_dp_d: "Les dates d'aquest informe no donen un dia d'extracció fiable. Tria el dia: les files que només esperaven per les dates s'accepten amb aquest dia, i el document el desa.",
 	i2_dp_day: "Dia d'extracció",
 	i2_dp_accept: "Acceptar amb aquest dia ({n})",
+	i2_dp_accept_doc: "Acceptar amb aquest dia (tot el document)",
 	i2_dp_date_missing: "No s'ha trobat la data d'extracció",
 	i2_dp_date_future: "La data d'extracció és en el futur",
 	i2_dp_report_future: "La data de l'informe és en el futur",

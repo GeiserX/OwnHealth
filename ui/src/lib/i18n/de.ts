@@ -993,6 +993,7 @@ export const de: Table = {
 	i2_dp_d: "Die Daten dieses Berichts ergeben keinen verlässlichen Entnahmetag. Wähle den Tag: Zeilen, die nur wegen ihrer Daten warteten, werden mit diesem Tag angenommen, und das Dokument behält ihn.",
 	i2_dp_day: "Entnahmetag",
 	i2_dp_accept: "Mit diesem Tag annehmen ({n})",
+	i2_dp_accept_doc: "Mit diesem Tag annehmen (ganzes Dokument)",
 	i2_dp_date_missing: "Kein Entnahmedatum gefunden",
 	i2_dp_date_future: "Das Entnahmedatum liegt in der Zukunft",
 	i2_dp_report_future: "Das Berichtsdatum liegt in der Zukunft",
