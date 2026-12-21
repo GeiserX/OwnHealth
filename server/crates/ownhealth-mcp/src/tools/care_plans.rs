@@ -563,6 +563,7 @@ pub static APPOINTMENT: ChangeDomain = ChangeDomain {
                     next_fields: None,
                     required_documents: Vec::new(),
                     replaces_note: None,
+                    unassessed_checks: None,
                 },
                 sources: candidate.sources,
             })
@@ -958,6 +959,7 @@ pub static SUPPLEMENT_PLAN: ChangeDomain = ChangeDomain {
                     next_fields: None,
                     required_documents: Vec::new(),
                     replaces_note: None,
+                    unassessed_checks: None,
                 },
                 sources: candidate.sources,
             })

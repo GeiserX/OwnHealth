@@ -4401,8 +4401,8 @@ async fn current_of(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<(Uuid, 
 
 /// Issue 432 through the importer: a range sent for pregnancy is read as one, so with no pregnancy
 /// recorded the general range judges and the assumption is said and stored. Recording a pregnancy
-/// queues a re-derive in the same transaction, and the re-derived row is unjudged and carries the
-/// pregnancy record's label, so a lab-only reader cannot tell it apart from an untouched row.
+/// queues a re-derive in the same transaction, and the re-derived row is unjudged. It gains no
+/// label: a lab-only reader is shown every row a band for pregnancy could judge unassessed.
 #[tokio::test]
 async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_recorded() -> R {
     let env = Env::new().await?;
@@ -4448,7 +4448,7 @@ async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_record
     let (now, flag, labels, basis) = current_of(&mut tx, row).await?;
     assert_ne!(now, row, "the row was re-derived");
     assert_eq!(flag, None, "{basis}");
-    assert!(labels.contains(&"reproductive".to_string()), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "reproductive"), "{labels:?}");
     assert_eq!(basis.get("assumed_not_pregnant"), None, "{basis}");
     let (_, low, high, _) = bounds(&mut tx, now).await?;
     assert_eq!(
@@ -4513,7 +4513,7 @@ async fn a_pregnancy_later_in_the_bundle_still_covers_an_earlier_observation() -
     let held = items(&mut tx, doc, Some("candidate_row")).await?;
     if let [(flag, labels)] = stored.as_slice() {
         assert_eq!(flag, &None, "judged although pregnant");
-        assert!(labels.contains(&"reproductive".to_string()), "{labels:?}");
+        assert!(!labels.iter().any(|l| l == "reproductive"), "{labels:?}");
     } else {
         assert_eq!(held.len(), 1, "{summary:?} {held:?}");
         let checks = held[0].payload["checks"].as_array().cloned().unwrap_or_default();
@@ -4576,7 +4576,7 @@ async fn a_retracted_pregnancy_brings_back_the_sent_general_range() -> R {
 
 /// Issue 432: a result stored before the importer read pregnancy ranges has no mark that its
 /// resource sent one. A re-derivation reads the resource again, so a pregnancy recorded later still
-/// leaves it unjudged and labelled, as a fresh import would.
+/// leaves it unjudged, as a fresh import would.
 #[tokio::test]
 async fn a_result_stored_before_pregnancy_ranges_were_read_follows_a_recorded_pregnancy() -> R {
     let env = Env::new().await?;
@@ -4612,7 +4612,7 @@ async fn a_result_stored_before_pregnancy_ranges_were_read_follows_a_recorded_pr
     let (now, flag, labels, basis) = current_of(&mut tx, row).await?;
     assert_ne!(now, row, "the row was re-derived");
     assert_eq!(flag, None, "judged although pregnant: {basis}");
-    assert!(labels.contains(&"reproductive".to_string()), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "reproductive"), "{labels:?}");
     assert_eq!(basis["pregnancy_range_sent"], true, "{basis}");
     Ok(())
 }

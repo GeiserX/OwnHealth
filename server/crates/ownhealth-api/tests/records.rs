@@ -3018,14 +3018,63 @@ async fn a_writer_without_reproductive_read_gets_no_warning_a_pregnancy_decides(
     Ok(())
 }
 
-/// What one pregnancy scenario of [`a_writer_without_reproductive_read_stores_the_pregnancy_judgement`]
-/// gave: the writer's answer, the writer's read of Carmen's results, and the stored row.
-struct CorrectedInPregnancy {
-    answer: Value,
-    read: Value,
-    row: (Option<String>, Option<bool>, Vec<String>),
+/// `text`, a JSON answer, with what must differ between two databases for the same data replaced,
+/// and nothing else: each UUID (row ids) becomes `<uuid>`, and each value of a `src` field (the
+/// source id, `src_` and 8 random characters) becomes `<src>` wherever it appears. Field names,
+/// counts, order and every other value are compared as sent.
+fn ids_normalized(text: &str) -> anyhow::Result<String> {
+    let mut srcs = BTreeSet::new();
+    field_values(&serde_json::from_str(text)?, "src", "src_", &mut srcs);
+    let mut text = text.to_owned();
+    for src in srcs {
+        text = text.replace(&src, "<src>");
+    }
+    let uuid = regex::Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")?;
+    Ok(uuid.replace_all(&text, "<uuid>").into_owned())
 }
 
+/// Every string value of a `key` field anywhere in `v` that starts with `prefix`.
+fn field_values(v: &Value, key: &str, prefix: &str, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                match child {
+                    Value::String(s) if k == key && s.starts_with(prefix) => {
+                        out.insert(s.clone());
+                    }
+                    _ => field_values(child, key, prefix, out),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|child| field_values(child, key, prefix, out)),
+        _ => {}
+    }
+}
+
+/// An answer's status and body exactly as sent.
+async fn get_text(a: &App, who: &str, uri: &str) -> anyhow::Result<(StatusCode, String)> {
+    let req = Request::get(uri)
+        .header(header::COOKIE, cookie(a, who).await?)
+        .body(Body::empty())?;
+    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    Ok((status, String::from_utf8(bytes.to_vec())?))
+}
+
+/// What one pregnancy scenario of [`a_writer_without_reproductive_read_stores_the_pregnancy_judgement`]
+/// gave: the writer's answer, its reads of Carmen's results (the list and the trend, as sent, with
+/// only ids normalized), the stored row, and the flag a reader with `read:sensitive` reads.
+struct CorrectedInPregnancy {
+    answer: Value,
+    list: String,
+    trend: String,
+    row: (Option<String>, Option<bool>, Vec<String>),
+    sensitive_flag: Value,
+}
+
+/// The same data for Carmen in both scenarios, inserted in the same order; `pregnant` adds only a
+/// pregnancy covering the result's date.
 async fn correct_in_pregnancy(pregnant: bool) -> anyhow::Result<CorrectedInPregnancy> {
     use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
     use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
@@ -3086,26 +3135,45 @@ async fn correct_in_pregnancy(pregnant: bool) -> anyhow::Result<CorrectedInPregn
     .bind(id)
     .fetch_one(&a.rt.pool)
     .await?;
-    let (s, listed) = get(&a, "alex", "/profiles/carmen/observations").await?;
-    assert_eq!(s, StatusCode::OK, "{listed}");
-    let read: Vec<Value> = listed["items"]
+    let group: String = sqlx::query_scalar("select alias_group from observation where id = $1")
+        .bind(id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    // Alex reads Carmen's results, and the result's trend
+    let (s, list) = get_text(&a, "alex", "/profiles/carmen/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let (s, trend) = get_text(&a, "alex", &format!("/profiles/carmen/trend?code={group}&window=all")).await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    // the same caregiver once granted read:sensitive reads the rows as stored
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(carmen)
+        .bind(&["read:summary", "read:labs", "read:sensitive"][..])
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, full) = get(&a, "alex", "/profiles/carmen/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{full}");
+    let sensitive_flag = full["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| item["printed"]["name"] == "Synthetic banded marker")
-        .map(|item| json!({"printed": item["printed"], "interpretation": item["interpretation"], "value": item["value"]}))
-        .collect();
+        .find(|item| item["id"] == json!(id))
+        .map(|item| item["interpretation"].clone())
+        .unwrap_or_else(|| panic!("the row is listed: {full}"));
     Ok(CorrectedInPregnancy {
         answer,
-        read: json!(read),
+        list: ids_normalized(&list)?,
+        trend: ids_normalized(&trend)?,
         row,
+        sensitive_flag,
     })
 }
 
 /// Issue 432: a writer without `read:sensitive` is answered as if no pregnancy were recorded, but
 /// the row it saves is judged with the pregnancy the profile records, at once, before any
-/// re-derivation. Its answer is the same either way, and its read never shows the pregnancy's
-/// judgement.
+/// re-derivation. The two scenarios differ only by that pregnancy. The writer's answer is the same,
+/// and so are its reads of the results list and the trend, byte for byte once ids are normalized:
+/// it reads the row unassessed in both. A reader with `read:sensitive` reads each row as stored.
 #[tokio::test]
 async fn a_writer_without_reproductive_read_stores_the_pregnancy_judgement() -> R {
     let pregnant = correct_in_pregnancy(true).await?;
@@ -3115,7 +3183,7 @@ async fn a_writer_without_reproductive_read_stores_the_pregnancy_judgement() -> 
     // the control is judged on the band for women and says what it assumed
     assert_eq!(control.row.0.as_deref(), Some("N"), "{:?}", control.row);
     assert_eq!(control.row.1, Some(true), "{:?}", control.row);
-    // the pregnancy's row: no band judges it, it says no assumption, and it carries the label
+    // the pregnancy's row: no band judges it, and it says no assumption
     assert_eq!(pregnant.row.0, None, "judged on the band for women: {:?}", pregnant.row);
     assert_ne!(
         pregnant.row.1,
@@ -3123,15 +3191,33 @@ async fn a_writer_without_reproductive_read_stores_the_pregnancy_judgement() -> 
         "stored as assumed not pregnant: {:?}",
         pregnant.row
     );
-    assert!(pregnant.row.2.iter().any(|s| s == "reproductive"), "{:?}", pregnant.row);
-    // the writer never reads the pregnancy's range, flag or interpretation
-    for shown in pregnant.read.as_array().into_iter().flatten() {
-        assert!(
-            control.read.as_array().is_some_and(|c| c.contains(shown)),
-            "{shown} {}",
-            control.read
-        );
-    }
+    // neither row gains a label: no row is hidden because a pregnancy judged it
+    assert!(
+        pregnant.row.2.is_empty() && control.row.2.is_empty(),
+        "{:?} {:?}",
+        pregnant.row,
+        control.row
+    );
+    // the writer's reads are the same, byte for byte
+    assert_eq!(
+        pregnant.list, control.list,
+        "the results list tells the pregnancy apart"
+    );
+    assert_eq!(pregnant.trend, control.trend, "the trend tells the pregnancy apart");
+    // and they show the row unassessed: its value, no flag
+    let listed: Value = serde_json::from_str(&control.list)?;
+    let rows: Vec<&Value> = listed["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["printed"]["name"] == "Synthetic banded marker")
+        .collect();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["interpretation"], Value::Null, "{listed}");
+    assert_eq!(rows[0]["printed"]["value"], "22", "{listed}");
+    // a reader with read:sensitive reads each row as stored: the data did not change
+    assert_eq!(control.sensitive_flag, json!("N"));
+    assert_eq!(pregnant.sensitive_flag, Value::Null);
     Ok(())
 }
 

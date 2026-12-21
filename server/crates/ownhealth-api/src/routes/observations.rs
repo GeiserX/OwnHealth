@@ -468,6 +468,9 @@ async fn observations(
         .filter(|r| readable(&perm, &cats, &r.category, !r.sensitivity.is_empty()))
         .filter(|r| behind.as_ref().is_none_or(|b| b.contains(&r.alias_group)))
         .collect();
+    // a row a band for pregnancy could judge is shown unassessed to a reader without read:sensitive
+    // (issue 432)
+    normalize::withhold_pregnancy_assessments(&mut rows, &perm);
     if let Some(text_q) = text_q {
         let groups = query_groups(&mut tx, text_q, perm.profile.household_id, perm.profile.id, lang).await?;
         let fq = tables::fold(text_q);
@@ -919,6 +922,9 @@ async fn trend(
         // a value dated after today is not drawn, as get_trend leaves out what is after as_of
         .filter(|r| day_of(r) <= today)
         .collect();
+    // a row a band for pregnancy could judge is drawn unassessed for a reader without
+    // read:sensitive (issue 432)
+    normalize::withhold_pregnancy_assessments(&mut rows, &perm);
     // the engine's order, so the last point here is the one the state flag judges
     rows.sort_by_key(|r| (r.effective_at, r.recorded_at, r.id.to_string()));
     // the window limits what is drawn; the usual level still reads the results before it, as the

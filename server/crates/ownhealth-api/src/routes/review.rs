@@ -196,6 +196,18 @@ async fn item_out(
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
         if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
             payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+            // a reviewer without read:sensitive is shown the checks judged without a recorded
+            // pregnancy, which never tell one apart (issue 432); the field itself never shows
+            if let Some(unassessed) = payload.shift_remove("unassessed_checks") {
+                let category = payload.get("category").and_then(Value::as_str).unwrap_or_default();
+                let reads_sensitive = item
+                    .profile_id
+                    .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
+                    .is_some_and(|p| p.may_read_sensitive(category));
+                if !reads_sensitive {
+                    payload.insert("checks".into(), unassessed);
+                }
+            }
         }
         if item.status == "accepted"
             && let Some(ids) = item.result_ids.as_deref()
@@ -246,6 +258,8 @@ struct RederiveObsRow {
     document_id: Option<Uuid>,
     doc_filename: Option<String>,
     is_sensitive: bool,
+    printed_ref_range: Option<String>,
+    ref_basis: Option<sqlx::types::Json<ownhealth_normalize::RefBasis>>,
 }
 
 /// Attach observation and document context to a `rederive_diff` payload so the review UI can show
@@ -300,7 +314,8 @@ async fn enrich_rederive_rows(
     let may_read_sensitive = perm.may_read_sensitive("read:labs");
     let fetched: Vec<RederiveObsRow> = sqlx::query_as(
         "select o.id, o.printed_name, o.alias_group, o.loinc, o.effective_at, \
-                o.document_id, d.filename as doc_filename, o.sensitivity <> '{}' as is_sensitive \
+                o.document_id, d.filename as doc_filename, o.sensitivity <> '{}' as is_sensitive, \
+                o.printed_ref_range, o.ref_basis \
          from observation o \
          left join document d on d.id = o.document_id and d.profile_id = o.profile_id \
          where o.profile_id = $1 and o.id = any($2) and ($3 or o.sensitivity = '{}')",
@@ -310,7 +325,21 @@ async fn enrich_rederive_rows(
     .bind(may_read_sensitive)
     .fetch_all(&mut *conn)
     .await?;
-    let by_id: HashMap<Uuid, RederiveObsRow> = fetched.into_iter().map(|r| (r.id, r)).collect();
+    // a row a band for pregnancy could judge is read unassessed by a reader without read:sensitive
+    // (issue 432): a re-derivation of it, which a pregnancy recorded or retracted can cause, is no
+    // more shown to that reader than its flag is, pregnant or not
+    let by_id: HashMap<Uuid, RederiveObsRow> = fetched
+        .into_iter()
+        .filter(|r| {
+            may_read_sensitive
+                || !ownhealth_normalize::pregnancy_band_could_judge(
+                    r.printed_ref_range.as_deref(),
+                    r.ref_basis.as_deref(),
+                    perm.profile.sex_at_birth.as_deref(),
+                )
+        })
+        .map(|r| (r.id, r))
+        .collect();
     let mut groups_shown: Vec<String> = by_id.values().map(|o| o.alias_group.clone()).collect();
     for row in rows.iter() {
         if let Some(c) = row.get("changed").and_then(Value::as_object) {

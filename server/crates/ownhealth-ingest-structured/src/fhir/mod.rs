@@ -2957,7 +2957,7 @@ async fn normalize_observation(
     }
     // issue 432, as the printed path does: judged on a general range the source sent beside one
     // for pregnancy with no pregnancy recorded, the assumption is said and stored; a recorded
-    // pregnancy leaves it unjudged, with the pregnancy record's label
+    // pregnancy leaves it unjudged
     match pregnancy {
         normalize::PregnancyEffect::Assumed => {
             checks.retain(|c| !(c.name == "range" && c.ok));
@@ -2969,7 +2969,6 @@ async fn normalize_observation(
         normalize::PregnancyEffect::Unjudged => {
             checks.retain(|c| c.name != "range");
             checks.push(normalize::pregnancy_unjudged_check());
-            normalize::label_pregnancy(pregnancy, &mut obs.sensitivity);
         }
         normalize::PregnancyEffect::None => {}
     }

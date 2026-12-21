@@ -106,10 +106,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                         note: note.as_ref().map(|note| note.id),
                     });
                 let sources = procedure_sources(&draft, candidate.old.as_ref());
-                // a row the judgement labels (a recorded pregnancy that leaves it unjudged, issue 432)
-                // is reviewed only by a reader of sensitive results, as the row is read
                 let sensitive = candidate.sensitive
-                    || judged.labelled
                     || note.as_ref().is_some_and(|note| note.sensitive)
                     || change::sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
                 if let Some(old) = &candidate.old
@@ -118,6 +115,9 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                     // The review screen checks these sources before showing the previous fields.
                     draft.based_on.push(old.src().into());
                 }
+                // the reviewer without read:sensitive is shown the checks judged without a recorded
+                // pregnancy, stored beside the full ones only when they differ (issue 432)
+                let unassessed_checks = (judged.unassessed != judged.stored).then_some(judged.unassessed);
                 Ok(PreparedChange {
                     document: candidate.label,
                     sources,
@@ -132,6 +132,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                         next_fields: None,
                         required_documents: Vec::new(),
                         replaces_note,
+                        unassessed_checks,
                     },
                 })
             })
@@ -542,9 +543,9 @@ async fn prepare(
             };
             let input = observation_input(conn, ctx, draft, fields, old).await?;
             checks = JudgedChecks {
-                labelled: !input.observation.sensitivity.is_empty(),
                 stored: input.checks,
                 shown: input.shown_checks,
+                unassessed: input.unassessed_checks,
             };
         }
         Some(fields) => {
@@ -703,13 +704,13 @@ fn range_change_checks(checks: &[ownhealth_core::acceptance::Check]) -> Vec<Chan
 }
 
 /// The range checks of a proposed observation: the ones stored for the reviewer, judged with the
-/// profile's facts, and the ones the proposer is shown (issue 432).
+/// profile's facts, the ones the proposer is shown, and the ones a reader without `read:sensitive`
+/// is shown (issue 432).
 #[derive(Default)]
 struct JudgedChecks {
     stored: Vec<ChangeCheck>,
     shown: Vec<ChangeCheck>,
-    /// The row as judged carries a sensitivity label.
-    labelled: bool,
+    unassessed: Vec<ChangeCheck>,
 }
 
 /// A proposed observation as it is stored, judged with every fact of the profile.
@@ -717,9 +718,12 @@ struct ObservationInput {
     observation: ObservationIn,
     timing: EffectiveTiming,
     checks: Vec<ChangeCheck>,
-    /// The checks shown to a proposer who may not read the profile's reproductive facts: judged
-    /// without a recorded pregnancy, the same inside and outside one. Never stored.
+    /// The checks the proposer is shown: `checks`, or for a proposer who may not read the
+    /// profile's reproductive facts, `unassessed_checks`.
     shown_checks: Vec<ChangeCheck>,
+    /// The checks of a judgement without a recorded pregnancy, the same inside and outside one:
+    /// what a reader without `read:sensitive` is shown (issue 432). A new entry has none.
+    unassessed_checks: Vec<ChangeCheck>,
 }
 
 async fn observation_input(
@@ -885,7 +889,7 @@ async fn observation_input(
     };
     let corrected_value = parsed.filter(|_| value_changed || requested_code.is_some_and(ordinal_code));
     let mut checks = Vec::new();
-    let mut shown_checks = Vec::new();
+    let mut unassessed_checks = Vec::new();
     let mut obs = if let Some(old) = old {
         let keep_fields = !value_changed
             && !printed_changed
@@ -897,14 +901,11 @@ async fn observation_input(
         // the row is judged with every fact of the profile, a recorded pregnancy included
         let normalized = normalize_correction_edited(conn, &inputs, old, value.clone(), edited("loinc"), true).await?;
         checks = range_change_checks(&normalized.checks);
-        // an agent that may not read the profile's reproductive facts is shown the checks of a
-        // judgement without a recorded pregnancy: they never tell a date a pregnancy covers (issue 432)
-        shown_checks = if ctx.permission.may_read_sensitive(category_scope(&category)) {
-            checks.clone()
-        } else {
-            let unaware = normalize_correction_edited(conn, &inputs, old, value, edited("loinc"), false).await?;
-            range_change_checks(&unaware.checks)
-        };
+        // a reader who may not read the profile's reproductive facts (the proposing agent, a
+        // reviewer) is shown the checks of a judgement without a recorded pregnancy: they never
+        // tell a date a pregnancy covers (issue 432)
+        let unaware = normalize_correction_edited(conn, &inputs, old, value, edited("loinc"), false).await?;
+        unassessed_checks = range_change_checks(&unaware.checks);
         let judged = normalized.observation;
         let identity = DerivedIdentity::from_observation(&judged);
         let mut observation = if keep_fields {
@@ -917,14 +918,6 @@ async fn observation_input(
                 observation.ref_applies = judged.ref_applies;
                 observation.interpretation = judged.interpretation;
                 observation.ref_basis = judged.ref_basis;
-                // a label the judgement added (a recorded pregnancy that leaves the row unjudged,
-                // issue 432) goes with it; labels are only ever added here
-                for label in judged.sensitivity {
-                    if !observation.sensitivity.contains(&label) {
-                        observation.sensitivity.push(label);
-                    }
-                }
-                observation.sensitivity.sort();
             }
             observation
         } else {
@@ -957,11 +950,17 @@ async fn observation_input(
         obs.unit_canonical = None;
         obs.interpretation = None;
     }
+    let shown_checks = if ctx.permission.may_read_sensitive(category_scope(&obs.category)) {
+        checks.clone()
+    } else {
+        unassessed_checks.clone()
+    };
     Ok(ObservationInput {
         observation: obs,
         timing,
         checks,
         shown_checks,
+        unassessed_checks,
     })
 }
 

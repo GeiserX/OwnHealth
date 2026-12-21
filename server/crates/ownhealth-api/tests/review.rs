@@ -4311,6 +4311,7 @@ async fn cycle_373_review_list_batches_accepted_cycle_results_and_shares_visibil
             next_fields: None,
             required_documents: Vec::new(),
             replaces_note: None,
+            unassessed_checks: None,
         })?;
         let item_id = create_item(
             &mut tx,
@@ -4540,6 +4541,7 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
             next_fields: None,
             required_documents: Vec::new(),
             replaces_note: None,
+            unassessed_checks: None,
         })?;
         let item_id = create_item(
             &mut tx,

@@ -1292,7 +1292,7 @@ impl ChangeDraft {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeCheck {
     pub code: String,
     pub severity: String,
@@ -1323,6 +1323,11 @@ pub struct McpChange {
     /// which note it replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces_note: Option<ReplacedNote>,
+    /// The checks a reviewer without `read:sensitive` for `category` is shown instead of `checks`,
+    /// when they differ: an observation's checks judged without a recorded pregnancy, the same
+    /// inside and outside one (issue 432). The review card never shows this field itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unassessed_checks: Option<Vec<ChangeCheck>>,
 }
 
 /// The note a note correction replaces, resolved when the proposal was made.

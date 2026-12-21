@@ -490,9 +490,6 @@ async fn prepare_judged(
         sensitivity: input.previous.map(|p| p.sensitivity.clone()).unwrap_or_default(),
         fhir: None,
     };
-    if let Some(r) = &resolved {
-        r.label_sensitivity(&mut obs.sensitivity);
-    }
     normalize::apply_derived_identity(&mut obs, &derived_identity, input.loinc, is_text_result, input.previous);
     if keep_prev_identity && let Some(prev) = input.previous {
         obs.loinc.clone_from(&prev.loinc);
