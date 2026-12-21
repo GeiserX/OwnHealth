@@ -278,6 +278,8 @@ enum Printed<'a> {
     Range,
     /// A printed flag: `H`, `*`, `↑`.
     Flag,
+    /// A date printed with slashes, such as the collection date after the range: `03/14/2026`.
+    Date,
     /// `L`: a low flag or litre. Alone it never shows a unit (see [`units_shown`]).
     FlagOrLitre,
     /// A unit or a piece of one: `mg/dL`, `mg`, `/`, `/µL`, `%`.
@@ -378,6 +380,16 @@ fn inside_split_note(line: &[&Word], i: usize) -> bool {
     })
 }
 
+/// A date printed with slashes: three groups of digits, the first and last of one to four and the
+/// middle one of one or two (`03/14/2026`, `3/14/26`, `2026/3/14`). It is not checked against the
+/// calendar: the only question here is whether the word can be a unit, and none is spelled that way.
+fn is_slash_date(text: &str) -> bool {
+    let digits =
+        |part: &str, max: usize| !part.is_empty() && part.len() <= max && part.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = text.split('/').collect();
+    matches!(parts.as_slice(), [a, b, c] if digits(a, 4) && digits(b, 2) && digits(c, 4))
+}
+
 fn classify(text: &str) -> Printed<'_> {
     use ownhealth_normalize::text::{looks_like_range, printed_flag_code};
 
@@ -394,6 +406,9 @@ fn classify(text: &str) -> Printed<'_> {
         Printed::Range
     } else if !matches!(bare, "h" | "l") && printed_flag_code(Some(bare)).is_some() {
         Printed::Flag
+    } else if is_slash_date(text) {
+        // before the rule below, which reads any word with a slash as a unit
+        Printed::Date
     } else if ownhealth_normalize::units::read_unit(Some(text), ownhealth_normalize::units::UnitOrigin::DisplayUcum)
         .is_some()
         || text.contains(['/', '%'])
@@ -422,7 +437,7 @@ fn units_shown(after: &[Printed<'_>]) -> Option<Vec<Shown>> {
     };
     for (i, word) in after.iter().enumerate() {
         match word {
-            Printed::Range | Printed::Flag => {}
+            Printed::Range | Printed::Flag | Printed::Date => {}
             Printed::Other(note)
                 if shown.is_empty()
                     && lead_note.is_none()
@@ -464,7 +479,7 @@ fn assemble(after: &[Printed<'_>], start: usize) -> (String, usize) {
     let text = |p: &Printed<'_>| match *p {
         Printed::Unit(t) | Printed::Other(t) => Some(t.to_string()),
         Printed::FlagOrLitre => Some("L".to_string()),
-        Printed::Range | Printed::Flag => None,
+        Printed::Range | Printed::Flag | Printed::Date => None,
     };
     let mut unit = text(&after[start]).unwrap_or_default();
     let mut next = start + 1;
@@ -497,7 +512,10 @@ fn note_alone(after: &[Printed<'_>]) -> Option<&'static str> {
     if after.iter().any(|p| matches!(p, Printed::Unit(_))) {
         return None;
     }
-    match after.iter().find(|p| !matches!(p, Printed::Range | Printed::Flag))? {
+    match after
+        .iter()
+        .find(|p| !matches!(p, Printed::Range | Printed::Flag | Printed::Date))?
+    {
         Printed::Other(note) => ownhealth_normalize::units::method_note(note),
         _ => None,
     }
@@ -1120,5 +1138,44 @@ mod tests {
         let mut p = page();
         p[3].hidden = Some("white".into());
         assert_eq!(ground_row(&p, "Leucocitos", "5,8", None, None), None);
+    }
+
+    /// Some US reports print the collection date after the range, with no unit on the line:
+    /// `92 70 - 99 03/14/2026 LabNorte`. A date is not a unit: it is skipped like the range, so it
+    /// says nothing against the proposed unit, and a unit printed before or after it is still compared.
+    #[test]
+    fn a_date_after_the_value_is_not_a_unit_the_page_shows() {
+        for tail in [
+            "70 - 99 03/14/2026 LabNorte",
+            "03/14/2026 LabNorte",
+            "H 70 - 99 3/14/26",
+            "70 - 99 2026/3/14",
+        ] {
+            assert_eq!(unit_mismatch(tail, "mg/dL"), None, "{tail}");
+        }
+        for tail in [
+            "mg/dL 70 - 99 03/14/2026",
+            "70 - 99 mg/dL 03/14/2026",
+            "70 - 99 03/14/2026 mg/dL",
+            "03/14/2026 mg/dL LabNorte",
+        ] {
+            assert_eq!(unit_mismatch(tail, "mg/dL"), None, "{tail}");
+            assert_eq!(unit_mismatch(tail, "mmol/L"), Some("unit"), "{tail}");
+        }
+        for (text, date) in [
+            ("03/14/2026", true),
+            ("14/03/2026", true),
+            ("14/3/2026", true),
+            ("3/14/26", true),
+            ("2026/03/14", true),
+            ("26/3/14", true),
+            ("03/14", false),
+            ("120/80", false),
+            ("1/2/3/4", false),
+            ("mg/dL", false),
+            ("/uL", false),
+        ] {
+            assert_eq!(classify(text) == Printed::Date, date, "{text}");
+        }
     }
 }
