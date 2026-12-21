@@ -183,7 +183,7 @@
 			<button class="btn sm" onclick={poll} disabled={busy}>{t('retry')}</button>
 		</div>
 	{/if}
-	{#if skipped}<div class="dim" style="margin-top:6px;font-size:11.5px">{tf('i2_up_skipped', { n: skipped })}</div>{/if}
+	{#if skipped}<div class="dim" style="margin-top:6px;font-size:11.5px">{tp('i2_up_skipped', skipped)}</div>{/if}
 	{#if items.length}
 		<div class="tscroll">
 		<table class="t" style="margin-top:8px" aria-live="polite">

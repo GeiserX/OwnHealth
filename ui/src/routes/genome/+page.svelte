@@ -337,7 +337,7 @@
 					{/if}
 				{/if}
 				{#if g.withheld.minor_rule}
-					<div class="lockline"><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{tf('i2_minor_rule', { n: g.withheld.minor_rule })}</span></div>
+					<div class="lockline"><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{tp('i2_minor_rule', g.withheld.minor_rule)}</span></div>
 				{/if}
 			</div>
 		{/if}
