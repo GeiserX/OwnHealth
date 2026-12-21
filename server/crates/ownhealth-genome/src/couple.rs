@@ -604,13 +604,18 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
         let (mut k, cite_id) = kind(&inheritance, &sa, &sb);
         // What a file left unread, or a file that cannot be read, may hold a second altered copy of the
         // gene: the figure assumes one copy per partner, so it is not given.
-        if k == "ar_both"
+        let uncertain = k == "ar_both"
             && [a, b]
                 .iter()
-                .any(|p| p.unreadable || p.unread.contains_key(gene.as_str()))
-        {
+                .any(|p| p.unreadable || p.unread.contains_key(gene.as_str()));
+        if uncertain {
             k = "ar_both_no_figure";
         }
+        let text_key = if uncertain {
+            "row.ar_both_uncertain".to_string()
+        } else {
+            format!("row.{k}")
+        };
         let (carrier, other) = if matches!(sa, Side::Carrier(_)) {
             (&a.name, &b.name)
         } else {
@@ -632,7 +637,7 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
                 "a": side_out(&sa, lang),
                 "b": side_out(&sb, lang),
                 "risk": if k == "ar_both" { json!("1/4") } else { Value::Null },
-                "text": text(&format!("row.{k}"), lang, &vars),
+                "text": text(&text_key, lang, &vars),
                 "counsel": text("counsel", lang, &[]),
                 "cite": cite(cite_id),
             }),
@@ -961,6 +966,27 @@ mod tests {
         );
         assert_eq!(c.import_again.len(), 1, "{:?}", c.import_again);
         assert!(c.import_again[0].contains("Sam") && c.import_again[0].contains("not checked"));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_facts_file_uses_uncertainty_text_not_different_genotype() -> Result<()> {
+        let alex = person("Alex", &[("GJB2", carried("AR", "wgs", true))], &[]);
+        let mut sam = person("Sam", &[("GJB2", carried("AR", "wes", true))], &[]);
+        sam.unreadable = true;
+        let c = join(&alex, &sam, &adult(false), &adult(false), "en")?;
+        let gjb2 = c.rows.iter().find(|r| r["gene"] == "GJB2").cloned().unwrap_or_default();
+        assert_eq!(gjb2["kind"], "ar_both_no_figure", "{gjb2}");
+        assert_eq!(gjb2["risk"], Value::Null, "{gjb2}");
+        let msg = gjb2["text"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("cannot be established"),
+            "missing facts should report uncertainty, got: {msg}"
+        );
+        assert!(
+            !msg.contains("is not a single heterozygous variant"),
+            "missing facts must not claim a different genotype, got: {msg}"
+        );
         Ok(())
     }
 
