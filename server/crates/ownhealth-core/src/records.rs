@@ -704,8 +704,14 @@ async fn insert_record(
     let mut resource = record.common().fhir.clone().unwrap_or_else(|| record.build_fhir());
     match record {
         RecordIn::Medication(m) => crate::fhir::set_medication_decision(&mut resource, m),
-        // Review can change the status while keeping the rest of the received Encounter.
-        RecordIn::Visit(v) if v.visit_status.is_some() && v.common.fhir.is_some() && resource.is_object() => {
+        // Review can change the status while keeping the rest of the received Encounter. A status
+        // that already says the same (`in-progress` for a completed visit) stays as received.
+        RecordIn::Visit(v)
+            if v.visit_status.is_some()
+                && v.common.fhir.is_some()
+                && resource.is_object()
+                && v.visit_status.as_deref() != Some(crate::fhir::visit_status_of(resource["status"].as_str())) =>
+        {
             resource["status"] = Value::from(crate::fhir::encounter_status(v));
         }
         _ => {}

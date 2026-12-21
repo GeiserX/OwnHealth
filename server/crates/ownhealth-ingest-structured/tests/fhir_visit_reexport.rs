@@ -8,7 +8,7 @@ use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, list_records, supersede_record};
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
-use ownhealth_ingest_structured::fhir::import_fhir;
+use ownhealth_ingest_structured::fhir::{HELD_FUTURE_VISIT, import_fhir};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -121,6 +121,53 @@ async fn a_finished_encounter_in_the_future_waits_for_review_instead_of_failing_
         .fetch_one(&mut *tx)
         .await?;
     assert_eq!(status, "planned");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_planned_encounter_in_the_future_is_saved_as_a_planned_visit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut enc = encounter(BAD_END)?;
+    enc["status"] = json!("planned");
+    enc["period"] = json!({"start": "2099-05-12T12:00:00Z"});
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "planned", enc).await?;
+    assert!(held_visits(&mut tx, doc).await?.is_empty());
+    let saved: Vec<(String, String)> = sqlx::query_as(
+        "select visit_status, fhir->>'status' from encounter where profile_id = $1 \
+         and period_start > now() and superseded_at is null",
+    )
+    .bind(fam.profile("alex"))
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(saved, [("planned".to_string(), "planned".to_string())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_future_visit_is_refused_as_it_came_and_accepted_with_its_real_day() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut enc = encounter(BAD_END)?;
+    enc["period"] = json!({"start": "2099-05-12T12:00:00Z"});
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "future-day", enc).await?;
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    let refused = review::accept(&mut tx, held[0].id, fam.user("alex"), None)
+        .await
+        .expect_err("a visit that took place cannot start on a future day");
+    assert_eq!(refused.coded_code(), Some(HELD_FUTURE_VISIT), "{refused}");
+    let edits = json!({"period_start": "2026-05-10T09:00:00+02:00"});
+    let id = review::accept(&mut tx, held[0].id, fam.user("alex"), Some(&edits)).await?[0];
+    let (status, start): (String, String) =
+        sqlx::query_as("select visit_status, fhir->'period'->>'start' from encounter where id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(status, "completed");
+    assert!(start.starts_with("2026-05-10"), "{start}");
     Ok(())
 }
 

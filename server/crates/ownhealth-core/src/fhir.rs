@@ -1033,12 +1033,23 @@ pub fn procedure(p: &ProcedureIn) -> Value {
     ])
 }
 
+/// A visit status and the Encounter status that says it. Any other visit took place: `finished`.
+const ENCOUNTER_STATUSES: [(&str, &str); 2] = [("planned", "planned"), ("cancelled", "cancelled")];
+
 pub(crate) fn encounter_status(v: &VisitIn) -> &'static str {
-    match v.visit_status.as_deref() {
-        Some("planned") => "planned",
-        Some("cancelled") => "cancelled",
-        _ => "finished",
-    }
+    ENCOUNTER_STATUSES
+        .iter()
+        .find(|(visit, _)| v.visit_status.as_deref() == Some(*visit))
+        .map_or("finished", |&(_, status)| status)
+}
+
+/// The visit status a received Encounter status says, the reverse of [`encounter_status`]. Any
+/// other status, or none, is a visit that took place: `completed`.
+pub fn visit_status_of(encounter_status: Option<&str>) -> &'static str {
+    ENCOUNTER_STATUSES
+        .iter()
+        .find(|(_, status)| encounter_status == Some(*status))
+        .map_or("completed", |&(visit, _)| visit)
 }
 
 /// A visit as a FHIR R4 Encounter. R4 needs a class: a visit typed by hand is ambulatory (AMB).

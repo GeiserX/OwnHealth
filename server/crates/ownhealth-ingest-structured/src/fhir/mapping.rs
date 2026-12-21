@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::family::{self, FamilyCondition, MemberIn};
-use ownhealth_core::fhir::loinc_of;
+use ownhealth_core::fhir::{loinc_of, visit_status_of};
 use ownhealth_core::observations::EffectiveTiming;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
@@ -1130,10 +1130,9 @@ pub fn archive_screen(r: &Value) -> Option<Mapped> {
 /// review as stored. The reason is the first reasonCode, else the visit type; the provider is the
 /// service provider, else the first participant, as received.
 pub fn encounter(r: &Value, profile_id: Uuid) -> Mapped {
-    match status(r).as_deref() {
-        Some(s @ ("entered-in-error" | "cancelled")) => return skip(&format!("status_{s}")),
-        Some("planned") => return unmapped("Encounter not held yet (status planned)"),
-        _ => {}
+    let received_status = status(r);
+    if let Some(s @ ("entered-in-error" | "cancelled")) = received_status.as_deref() {
+        return skip(&format!("status_{s}"));
     }
     if not_current(r) {
         return skip("lifecycle_not_current");
@@ -1186,7 +1185,8 @@ pub fn encounter(r: &Value, profile_id: Uuid) -> Mapped {
             period_end: end,
             reason_text: first_text("reasonCode").or_else(|| first_text("type")),
             prep: None,
-            visit_status: None,
+            // validation reads the status: only a planned visit can start on a future day
+            visit_status: Some(visit_status_of(received_status.as_deref()).into()),
             outcome: None,
         }),
         checks,
@@ -2521,7 +2521,10 @@ mod tests {
             enc(json!({"status": "entered-in-error"})),
             skip("status_entered-in-error")
         );
-        assert!(matches!(enc(json!({"status": "planned"})), Mapped::Unmapped(_)));
+        let Mapped::Record { record, .. } = enc(json!({"status": "planned"})) else {
+            panic!("a planned visit")
+        };
+        assert!(matches!(*record, RecordIn::Visit(VisitIn { visit_status: Some(ref s), .. }) if s == "planned"));
         assert!(matches!(
             enc(json!({"period": {"end": "2026-05-12"}})),
             Mapped::Unmapped(_)

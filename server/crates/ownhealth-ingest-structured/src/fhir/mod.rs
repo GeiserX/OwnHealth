@@ -2540,6 +2540,10 @@ fn record_medicine<'a>(record: &'a RecordIn, resource: &Value) -> Option<(&'a st
 // Older items keep their saved targets, even when a later edit superseded them.
 const FOLLOW_VISIT_EDITS: &str = "follow_visit_edits";
 
+/// The refusal of a held future visit accepted as a visit that took place: review must change its
+/// date or make it planned.
+pub const HELD_FUTURE_VISIT: &str = "visit_future_day";
+
 async fn held_version(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -2681,6 +2685,16 @@ async fn accept_fhir_item(
     } else {
         mapping::reversed_end_check(&mut record)
     };
+    if let RecordIn::Visit(visit) = &record
+        && visit.needs_planned_status()
+    {
+        return Err(Error::coded(
+            HELD_FUTURE_VISIT,
+            "A visit that took place cannot start on a future day. Accept it with its real date, or as planned.",
+            json!({"field": "period_start"}),
+            false,
+        ));
+    }
     record.validate()?;
     // a visit whose period was edited: the stored resource carries the edited period, so the export
     // never says a date the visit's columns do not
