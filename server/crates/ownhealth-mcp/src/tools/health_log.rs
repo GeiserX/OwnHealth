@@ -727,6 +727,7 @@ async fn prepared(
         })
         .flatten();
     Ok(PreparedChange {
+        shown_checks: None,
         document: None,
         payload: McpChange {
             draft,
