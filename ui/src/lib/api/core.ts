@@ -1,5 +1,6 @@
 // Typed fetch wrapper and the foundation endpoints. Same-origin; the session cookie rides along.
 import { filenameFromDisposition } from '#lib/logic/download';
+import { bulkAcceptBody } from '#lib/logic/date_problems';
 import { validationDetail } from '#lib/logic/errors';
 import { jobQueries } from '#lib/logic/poll';
 import { app } from '#lib/state/app.svelte';
@@ -105,8 +106,9 @@ export const rejectReview = (id: Uuid, reason: string) => post<{ id: Uuid; statu
 export const reopenReview = (id: Uuid) => post<{ id: Uuid; status: 'open' }>(`/review/${id}/reopen`);
 export const dismissReview = (id: Uuid, reason?: string) =>
 	post<{ id: Uuid; status: 'dismissed' }>(`/review/${id}/dismiss`, reason ? { reason } : undefined);
-export const bulkAccept = (documentId: Uuid, minRowConf: number) =>
-	post<{ accepted: Uuid[] }>('/review/bulk-accept', { document_id: documentId, min_row_conf: minRowConf });
+/** `collectedOn` (`YYYY-MM-DD`): the collection day picked for a document held for its dates; rows held only for their dates are accepted on it too (#453). */
+export const bulkAccept = (documentId: Uuid, minRowConf: number, collectedOn?: string) =>
+	post<{ accepted: Uuid[] }>('/review/bulk-accept', bulkAcceptBody(documentId, minRowConf, collectedOn));
 /** Choose the order of a lab PDF's printed dates; its rows held only for their dates are accepted (#438). */
 export const setDateOrder = (documentId: Uuid, order: DateOrder) =>
 	post<DateOrderChange>('/review/date-order', { document_id: documentId, order });

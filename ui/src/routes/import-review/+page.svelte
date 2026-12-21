@@ -35,6 +35,7 @@
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
 	import { DATE_ORDERS, dateOrderChoice } from '#lib/logic/date_order';
+	import { datePick, pickableDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -107,6 +108,8 @@
 	let checked = $state<Record<string, boolean>>({});
 	let rejectingDoc = $state(false);
 	let docReason = $state('');
+	// #453: the collection day typed for each document held for its dates, by document id.
+	let pickedDay = $state<Record<string, string>>({});
 	// A photo or scanned PDF (pending_document): its values are typed in by hand, then the item closes.
 	let entering = $state<string | null>(null);
 	// The observations saved for the scan being entered; "Done" needs at least one.
@@ -315,6 +318,11 @@
 	const duplicate = $derived(rows.flatMap((i) => ((i.payload as { checks?: { reason: string | null; detail: string | null }[] }).checks ?? []).filter((c) => c.reason === 'duplicate'))[0] ?? null);
 	// #438: a PDF whose printed dates read as two days; the person picks the reading (logic/date_order.ts).
 	const dateOrder = $derived(doc.data?.id === docId ? dateOrderChoice(doc.data?.flags, i18n.lang) : null);
+	// #453: what is wrong with the dates, in words, and a day picker when the order choice does not settle them.
+	const dayPick = $derived(doc.data?.id === docId ? datePick(doc.data?.flags, rows, THRESHOLD, !!dateOrder) : null);
+	// The server refuses a day after its own UTC date.
+	const todayUtc = new Date().toISOString().slice(0, 10);
+	const dayValue = $derived((docId && pickedDay[docId]) || dayPick?.chosen || '');
 	const bulkable = $derived(rows.filter((i) => !i.reasons.length && (i.row_conf ?? 0) >= THRESHOLD).length);
 	const picked = $derived(rows.filter((i) => checked[i.id]).map((i) => i.id));
 	// The header box: every row that can be ticked (quarantined rows cannot), all or none.
@@ -829,6 +837,26 @@
 					</span>
 				</div>
 			{/if}
+			{#if dayPick && docId}
+				<div class="banner dorder dpick" role="group" aria-labelledby="dpick-title">
+					<span style="font-size:12px"><b id="dpick-title" style="color:var(--watch)">{t('i2_dp_title')}</b> · <span class="muted">{t('i2_dp_d')}</span></span>
+					<ul class="dprobs">
+						{#each dayPick.problems as p (p)}<li>{t('i2_dp_' + p)}</li>{/each}
+					</ul>
+					<span class="p2row" style="gap:6px">
+						<label class="muted" style="font-size:12px" for="dpick-day">{t('i2_dp_day')}</label>
+						<input id="dpick-day" class="p2in" type="date" max={todayUtc} value={dayValue} oninput={(e) => docId && (pickedDay[docId] = e.currentTarget.value)} />
+						<button
+							class="btn sm ok"
+							disabled={busy || !dayPick.rows || !pickableDay(dayValue, todayUtc)}
+							onclick={() => {
+								const day = dayValue;
+								if (docId && pickableDay(day, todayUtc)) act(() => bulkAccept(docId, THRESHOLD, day));
+							}}>{tf('i2_dp_accept', { n: dayPick.rows })}</button
+						>
+					</span>
+				</div>
+			{/if}
 			{#each docReasons as r (r)}
 				<div class="banner" role="note" style="margin:10px 12px;padding:7px 10px;border-color:rgba(224,168,74,.5);background:var(--watch-bg)">
 					<span style="font-size:12px"><b style="color:var(--watch)">{t('i2_reason_' + r)}</b> · <span class="muted">{t('i2_identity_hint')}</span></span>
@@ -1203,6 +1231,11 @@
 	}
 	tr.sub td {
 		background: var(--raised);
+	}
+	.dprobs {
+		margin: 0;
+		padding-left: 18px;
+		font-size: 12px;
 	}
 	.dorder {
 		margin: 10px 12px;
