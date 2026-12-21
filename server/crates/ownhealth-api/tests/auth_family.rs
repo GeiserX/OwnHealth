@@ -523,6 +523,72 @@ async fn a_relatives_profile_always_has_a_manager() -> R {
 }
 
 #[tokio::test]
+async fn a_guardian_cannot_drop_the_last_managers_grant() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex
+        .post(
+            "/api/household/profiles",
+            &json!({"display_name": "Nadie Rivera", "role": "guardian", "relationship": "child"}),
+        )
+        .await?;
+    assert_eq!(
+        (r.status, r.json["slug"].as_str()),
+        (StatusCode::CREATED, Some("nadie")),
+        "{}",
+        r.json
+    );
+    let nadie: Uuid = serde_json::from_value(r.json["id"].clone())?;
+    let own = format!("/api/grants?user_id={}&profile=nadie", env.user("alex"));
+    let r = alex.delete(&own).await?;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::CONFLICT, "last_manager"),
+        "{}",
+        r.json
+    );
+    assert_eq!(perm(&env, env.user("alex"), nadie).await?.role, "guardian");
+    for change in [
+        json!({"user_id": env.user("alex"), "profile": "nadie", "role": "viewer"}),
+        json!({"user_id": env.user("alex"), "profile": "nadie", "role": "guardian",
+               "expires_at": "2000-01-01T00:00:00Z"}),
+    ] {
+        let r = alex.put("/api/grants", &change).await?;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::CONFLICT, "last_manager"),
+            "{change}: {}",
+            r.json
+        );
+        assert_eq!(perm(&env, env.user("alex"), nadie).await?.role, "guardian", "{change}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_guardian_can_drop_their_grant_while_another_manager_remains() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex
+        .post(
+            "/api/household/profiles",
+            &json!({"display_name": "Nadie Rivera", "role": "guardian", "relationship": "child"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let nadie: Uuid = serde_json::from_value(r.json["id"].clone())?;
+    let sam = json!({"user_id": env.user("sam"), "profile": "nadie", "role": "guardian"});
+    let r = alex.put("/api/grants", &sam).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = alex
+        .delete(&format!("/api/grants?user_id={}&profile=nadie", env.user("alex")))
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(perm(&env, env.user("sam"), nadie).await?.role, "guardian");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_caregiver_cannot_take_over_a_managed_profile_with_a_claim_invite() -> R {
     let env = Env::new(true).await?;
     let mut alex = env.as_user(env.user("alex")).await?;
@@ -933,6 +999,28 @@ async fn an_invitee_cannot_be_renamed_to_a_password_login_name_where_a_password_
         )
         .await?;
     assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "name_taken"), "{}", r.json);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_invite_cannot_take_a_password_login_name_where_a_password_is_the_login() -> R {
+    let env = Env::new(true).await?;
+    sqlx::query("update app_user set display_name = 'Alex', password_hash = 'synthetic-hash' where id = $1")
+        .bind(env.user("alex"))
+        .execute(env.pool())
+        .await?;
+    let body = json!({"display_name": "ALEX", "locale": "en"});
+    let mut lan = env.anon_at(LAN);
+    env.log_in(&mut lan, env.user("alex"), true, "passkey").await?;
+    let r = lan.post("/api/household/invites", &body).await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "name_taken"), "{}", r.json);
+    // Where passkeys are possible, the name is no login identifier: a shared name stays allowed.
+    let r = env
+        .as_user(env.user("alex"))
+        .await?
+        .post("/api/household/invites", &body)
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
     Ok(())
 }
 
