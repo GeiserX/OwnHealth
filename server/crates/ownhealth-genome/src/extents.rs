@@ -133,7 +133,9 @@ fn extent_of(h: &Head) -> Option<(String, i64, i64)> {
         .parse::<i64>()
         .ok()
         .filter(|p| *p >= 1)?;
-    let text = |b: &[u8]| std::str::from_utf8(b).ok().map(|t| t.trim_end_matches('\r'));
+    fn text(b: &[u8]) -> Option<&str> {
+        std::str::from_utf8(b).ok().map(|t| t.trim_end_matches('\r'))
+    }
     let (Some(alt), Some(info), false) = (text(&h.alt), text(&h.info), h.too_long) else {
         // Too long, or not text: how far it reaches is unknown, so it reaches to the end of the contig.
         return Some((chrom, pos, UNKNOWN_REACH));
