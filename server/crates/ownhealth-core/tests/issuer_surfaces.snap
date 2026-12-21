@@ -120,6 +120,8 @@ label: text("label").unwrap_or_default(),
 -- compares labs to find a duplicate; never shown
 d.provider_name \
 let their_lab: Option<String> = r.try_get("provider_name")?;
+-- matches a hand-typed value only against one typed for the same lab (src.lab); the rows feed the owner's own write and nothing is shown
+"select * from observation where profile_id = $1 and alias_group = $2 and status = 'current' \
 
 == ownhealth-core/src/derived_wearables.rs
 -- w.* reads the derivation and s.external_id identifies its CSV source. The document join checks profile and status. Only readable files contribute series.
