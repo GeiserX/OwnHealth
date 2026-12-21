@@ -40,6 +40,11 @@ use crate::vcf::{MAX_LINE, Record};
 const WORDING: &str = include_str!("../../../../data/genome/clinvar_alerts.json");
 /// An upgrade alerts from this many ClinVar review stars.
 pub const ALERT_MIN_STARS: i16 = 1;
+/// A dataset's snapshot row for a record no comparison has told yet, because only withdrawn findings
+/// named it at the dataset's first comparison: the genome file stays its baseline, so the first
+/// comparison after a restore reads it as a first comparison would. Never a classification: the
+/// current-classification read skips it.
+const FACTS_BASELINE: &str = "ownhealth:facts_file";
 /// Fact categories that state a P/LP variant.
 pub const PLP_CATEGORIES: [&str; 3] = ["monogenic_pathogenic", "acmg_sf", "carrier"];
 pub const EVENT_KINDS: [&str; 7] = [
@@ -604,18 +609,30 @@ struct FactSite {
     sensitive: bool,
     adult_onset: bool,
     carrier: bool,
+    /// The person withdrew the finding (`withdrawal.rs`).
+    withdrawn: bool,
 }
 
+/// (fact id, category, sensitive, adult onset, carrier, fact, withdrawn) of one finding row.
+type FactSiteRow = (String, String, bool, bool, bool, sqlx::types::Json<Value>, bool);
+
+/// The dataset's finding sites, withdrawn ones included and marked: a withdrawn finding still supplies
+/// its carried allele to a facts-only comparison, so the dataset's baseline stays whole while the
+/// finding is withdrawn and a restore does not read as a ClinVar change. The comparison holds back the
+/// events of a record only withdrawn findings name.
 async fn fact_sites(conn: &mut PgConnection, dataset_id: Uuid) -> Result<Vec<FactSite>> {
-    let rows: Vec<(String, String, bool, bool, bool, sqlx::types::Json<Value>)> = sqlx::query_as(
-        "select fact_id, category, sensitive, adult_onset, carrier, fact from genome_finding \
-         where dataset_id = $1 and status in ('current', 'superseded') order by fact_id",
-    )
-    .bind(dataset_id)
-    .fetch_all(conn)
-    .await?;
+    let on_file = crate::withdrawal::on_file(&mut *conn).await?;
+    let sql = format!(
+        "select f.fact_id, f.category, f.sensitive, f.adult_onset, f.carrier, f.fact, {} from genome_finding f \
+         where f.dataset_id = $1 and f.status in ('current', 'superseded') order by f.fact_id",
+        crate::withdrawal::withdrawn_sql("f", "null", on_file)
+    );
+    let rows: Vec<FactSiteRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(dataset_id)
+        .fetch_all(conn)
+        .await?;
     let mut out = Vec::new();
-    for (fact_id, category, sensitive, adult_onset, carrier, fact) in rows {
+    for (fact_id, category, sensitive, adult_onset, carrier, fact, withdrawn) in rows {
         let fact = fact.0;
         let stars = fact
             .pointer("/evidence/clinvar_stars")
@@ -644,6 +661,7 @@ async fn fact_sites(conn: &mut PgConnection, dataset_id: Uuid) -> Result<Vec<Fac
                 sensitive,
                 adult_onset,
                 carrier,
+                withdrawn,
             });
         }
     }
@@ -919,7 +937,7 @@ async fn diff_dataset(
     let first_run = prev_date.is_none();
     let release_from = match prev_date {
         Some(d) => Some(d.to_string()),
-        None => facts_release,
+        None => facts_release.clone(),
     };
     let release_to = date.to_string();
     let profile = get_profile(&mut tx, ds.profile_id)
@@ -930,17 +948,37 @@ async fn diff_dataset(
     let unconfirmed = matches!(ds.assay.as_str(), "chip" | "chip_imputed");
 
     let mut seen = std::collections::HashSet::new();
-    let mut snapshot: Vec<&Carried> = Vec::new();
+    // (variation id, gene, significance, stars) of each carried record: the dataset's next baseline.
+    let mut snapshot: Vec<(i64, Option<String>, String, i16)> = Vec::new();
     for c in &carried {
         if !seen.insert(c.variation_id) {
             continue;
         }
-        snapshot.push(c);
         let alleles = trim_alleles(&c.reference, &c.alt);
-        let mut matches: Vec<&FactSite> = sites
+        let named: Vec<&FactSite> = sites
             .iter()
             .filter(|s| s.variation_id == Some(c.variation_id) || (s.key == c.key && s.alleles == alleles))
             .collect();
+        // A record only withdrawn findings name makes no event while they are withdrawn, and its
+        // baseline stays what it was before: after a restore, an unchanged release is no change, and a
+        // change made meanwhile is still told against what was known before.
+        // With no baseline yet, a first comparison keeps the genome file as the baseline; a later one
+        // leaves the record out, as a record the previous release did not carry.
+        if !named.is_empty() && named.iter().all(|s| s.withdrawn) {
+            match prev.get(&c.variation_id) {
+                Some((sig, stars)) => snapshot.push((c.variation_id, c.gene.clone(), sig.clone(), *stars)),
+                None if first_run => snapshot.push((c.variation_id, c.gene.clone(), FACTS_BASELINE.into(), 0)),
+                None => {}
+            }
+            continue;
+        }
+        snapshot.push((c.variation_id, c.gene.clone(), c.significance.clone(), c.stars));
+        // A record whose baseline is still the genome file is compared as on a first comparison.
+        let from_facts = prev.get(&c.variation_id).is_some_and(|(sig, _)| sig == FACTS_BASELINE);
+        let first_run = first_run || from_facts;
+        let prev_class = prev.get(&c.variation_id).filter(|_| !from_facts);
+        let release_from = if from_facts { &facts_release } else { &release_from };
+        let mut matches: Vec<&FactSite> = named.into_iter().filter(|s| !s.withdrawn).collect();
         matches.sort_by_key(|s| !s.plp);
         let fact = matches.first().copied();
         let old: Option<Before> = if first_run {
@@ -949,17 +987,14 @@ async fn diff_dataset(
                 stars: f.stars,
             })
         } else {
-            prev.get(&c.variation_id).map(|(sig, stars)| Before {
+            prev_class.map(|(sig, stars)| Before {
                 class: class_of(sig),
                 stars: Some(*stars),
             })
         };
         let new_class = class_of(&c.significance);
         // A move inside one class (Pathogenic to Likely_pathogenic, same stars) is still a change.
-        let moved = !first_run
-            && prev
-                .get(&c.variation_id)
-                .is_some_and(|(sig, _)| !same_significance(sig, &c.significance));
+        let moved = !first_run && prev_class.is_some_and(|(sig, _)| !same_significance(sig, &c.significance));
         let Some(kind) =
             event_kind(old.as_ref(), new_class, c.stars, first_run).or(moved.then_some("significance_changed"))
         else {
@@ -985,7 +1020,7 @@ async fn diff_dataset(
             None => json!({"in_previous_release": false}),
             Some(o) => {
                 let mut m = json!({"class": o.class, "stars": o.stars});
-                if !first_run && let Some((sig, _)) = prev.get(&c.variation_id) {
+                if !first_run && let Some((sig, _)) = prev_class {
                     m["significance"] = json!(sig);
                 }
                 if let Some(f) = fact {
@@ -997,8 +1032,8 @@ async fn diff_dataset(
         let new_json = json!({"class": new_class, "significance": c.significance, "stars": c.stars});
         let event_id: Uuid = sqlx::query_scalar(
             "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
-             carrier, old, new, release_from, release_to, alerted) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) returning id",
+             carrier, old, new, release_from, release_to, alerted, fact_id) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) returning id",
         )
         .bind(ds.profile_id)
         .bind(ds.id)
@@ -1010,9 +1045,10 @@ async fn diff_dataset(
         .bind(carrier)
         .bind(&old_json)
         .bind(&new_json)
-        .bind(&release_from)
+        .bind(release_from)
         .bind(&release_to)
         .bind(alerted)
+        .bind(fact.map(|f| f.fact_id.as_str()))
         .fetch_one(&mut *tx)
         .await?;
         report.events += 1;
@@ -1075,10 +1111,10 @@ async fn diff_dataset(
         .bind(ds.id)
         .execute(&mut *tx)
         .await?;
-    let ids: Vec<i64> = snapshot.iter().map(|c| c.variation_id).collect();
-    let genes: Vec<Option<String>> = snapshot.iter().map(|c| c.gene.clone()).collect();
-    let sigs: Vec<String> = snapshot.iter().map(|c| c.significance.clone()).collect();
-    let stars: Vec<i16> = snapshot.iter().map(|c| c.stars).collect();
+    let ids: Vec<i64> = snapshot.iter().map(|s| s.0).collect();
+    let genes: Vec<Option<String>> = snapshot.iter().map(|s| s.1.clone()).collect();
+    let sigs: Vec<String> = snapshot.iter().map(|s| s.2.clone()).collect();
+    let stars: Vec<i16> = snapshot.iter().map(|s| s.3).collect();
     sqlx::query(
         "insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars) \
          select $1, $2, * from unnest($3::bigint[], $4::text[], $5::text[], $6::smallint[])",
@@ -1160,10 +1196,11 @@ pub async fn now_by_variation(
         "select c.variation_id, c.significance, c.stars, c.release_date, c.gene from clinvar_carried c \
          join genome_dataset d on d.id = c.dataset_id where d.profile_id = $1 and d.status = 'current' \
          and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
-         and c.release_date <= $2 order by c.release_date, c.variation_id",
+         and c.release_date <= $2 and c.significance <> $3 order by c.release_date, c.variation_id",
     )
     .bind(profile_id)
     .bind(as_of)
+    .bind(FACTS_BASELINE)
     .fetch_all(conn)
     .await?;
     Ok(rows

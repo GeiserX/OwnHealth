@@ -666,3 +666,99 @@ async fn excessive_padding_is_refused_before_normalisation() -> R {
     );
     Ok(())
 }
+
+/// A facts file that names the run's inputs and a file OwnHealth does not hold: both are kept as paths
+/// and read back with what OwnHealth holds; an input of an unknown kind is refused.
+#[tokio::test]
+async fn the_file_list_and_the_run_inputs_are_kept_as_paths() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let raw = synthetic::alex_raw_files()?;
+    let (mut facts, attachments) = synthetic::with_files(
+        &synthetic::alex_facts(),
+        &e.blobs,
+        ownhealth_core::blobs::BlobOwner::Profile(e.profile("alex")),
+        &raw,
+    )?;
+    if let Some(files) = facts["files"].as_array_mut() {
+        files.push(json!({"role": "original", "path": "input/AR-01.vcf.gz", "sha256": "ab".repeat(32), "bytes": 4096}));
+    }
+    let mut bad = facts.clone();
+    facts["inputs"] = json!([
+        {"kind": "cram", "path": "/data/genomes/AR-01/AR-01.cram", "bytes": 21_474_836_480_u64},
+        {"kind": "fastq", "path": "/data/genomes/AR-01/AR-01_R1.fastq.gz"}
+    ]);
+    bad["inputs"] = json!([{"kind": "floppy", "path": "/a"}]);
+    assert!(
+        e.seed(&mut c, "alex", &bad, &attachments).await.is_err(),
+        "an unknown input kind"
+    );
+    e.seed(&mut c, "alex", &facts, &attachments).await?;
+
+    let datasets = ownhealth_genome::findings::current_datasets(&mut c, e.profile("alex"), None).await?;
+    assert_eq!(datasets.len(), 1);
+    let out = ownhealth_genome::findings::files_out(&datasets[0]);
+    let files = out["files"].as_array().cloned().unwrap_or_default();
+    let role = |r: &str| files.iter().find(|f| f["role"] == r).cloned().unwrap_or_default();
+    assert_eq!(role("calls_vcf")["attached"], true);
+    assert_eq!(role("gvcf")["attached"], true);
+    assert_eq!(role("original")["attached"], false, "listed, never uploaded");
+    assert_eq!(role("original")["path"], "input/AR-01.vcf.gz");
+    assert_eq!(out["inputs"][0]["path"], "/data/genomes/AR-01/AR-01.cram");
+    assert_eq!(out["inputs"][0]["bytes"], 21_474_836_480_u64);
+    assert_eq!(out["inputs"][1]["bytes"], Value::Null);
+    assert!(!out.to_string().contains("sha256"), "paths only: {out}");
+    Ok(())
+}
+
+/// Two files of one raw role are refused, also when the first one is not on hand: the dataset's file
+/// list then never shows a file OwnHealth does not hold as held.
+#[tokio::test]
+async fn two_files_of_one_role_are_refused_whichever_is_on_hand() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let raw = synthetic::alex_raw_files()?;
+    let (mut facts, attachments) = synthetic::with_files(
+        &synthetic::alex_facts(),
+        &e.blobs,
+        ownhealth_core::blobs::BlobOwner::Profile(e.profile("alex")),
+        &raw,
+    )?;
+    if let Some(files) = facts["files"].as_array_mut() {
+        files.insert(
+            0,
+            json!({"role": "calls_vcf", "path": "vcf/AR-01.old.vcf.gz", "sha256": "ab".repeat(32),
+                   "index_path": "vcf/AR-01.old.vcf.gz.tbi", "index_sha256": "cd".repeat(32)}),
+        );
+    }
+    let err = import_err(e.seed(&mut c, "alex", &facts, &attachments).await);
+    assert!(err.contains("lists two calls_vcf files"), "{err}");
+    assert_eq!(count(&mut c, "genome_dataset", e.profile("alex")).await?, 0);
+    Ok(())
+}
+
+/// A dataset imported before its file list was kept (migration 0303 left both lists empty) gets them
+/// from a new import of the same facts file, which is otherwise a no-op.
+#[tokio::test]
+async fn a_reimport_of_the_same_file_fills_in_where_its_files_live() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let (doc, _, _) = e.alex_genome(&mut c).await?;
+    sqlx::query("update genome_dataset set files = '[]', inputs = '[]' where profile_id = $1")
+        .bind(alex)
+        .execute(&mut *c)
+        .await?;
+    let again = import_genome_facts(&mut c, &e.blobs, doc, &[], None).await?;
+    assert_eq!(again.accepted, 0);
+    let datasets = ownhealth_genome::findings::current_datasets(&mut c, alex, None).await?;
+    let out = ownhealth_genome::findings::files_out(&datasets[0]);
+    let roles: Vec<&str> = out["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["role"].as_str())
+        .collect();
+    assert!(roles.contains(&"calls_vcf"), "{out}");
+    Ok(())
+}
