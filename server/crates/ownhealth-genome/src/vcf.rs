@@ -95,17 +95,9 @@ fn is_known_symbolic_alt(a: &[u8]) -> bool {
         return false;
     };
     let known_base = matches!(base, b"DEL" | b"INS" | b"DUP" | b"INV" | b"CNV" | b"BND")
-        || (base.starts_with(b"CN")
-            && base.len() >= 3
-            && base.len() <= 6
-            && base[2..].iter().all(u8::is_ascii_digit));
+        || (base.starts_with(b"CN") && base.len() >= 3 && base.len() <= 6 && base[2..].iter().all(u8::is_ascii_digit));
     known_base
-        && parts.all(|sub| {
-            !sub.is_empty()
-                && sub
-                    .iter()
-                    .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-        })
+        && parts.all(|sub| !sub.is_empty() && sub.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))
 }
 
 fn is_plain_mate(mate: &[u8]) -> bool {
@@ -113,10 +105,7 @@ fn is_plain_mate(mate: &[u8]) -> bool {
         return false;
     };
     let (chrom, pos) = (&mate[..colon], &mate[colon + 1..]);
-    is_plain_chrom(chrom)
-        && !chrom.contains(&b'[')
-        && !chrom.contains(&b']')
-        && parse_plain_pos(pos).is_some()
+    is_plain_chrom(chrom) && !chrom.contains(&b'[') && !chrom.contains(&b']') && parse_plain_pos(pos).is_some()
 }
 
 fn is_plain_breakend_alt(a: &[u8]) -> bool {

@@ -900,7 +900,10 @@ async fn import_refuses_a_non_plain_svlen() -> R {
 #[tokio::test]
 async fn import_refuses_a_non_plain_ref() -> R {
     for (bad, needle) in [
-        (&b"chr17\t42900000\t.\tA\xffSECRET\tG\t50\tPASS\t.\tGT\t0/1"[..], "SECRET"),
+        (
+            &b"chr17\t42900000\t.\tA\xffSECRET\tG\t50\tPASS\t.\tGT\t0/1"[..],
+            "SECRET",
+        ),
         (&b"chr17\t42900000\t.\tAXYZ\tG\t50\tPASS\t.\tGT\t0/1"[..], "AXYZ"),
     ] {
         let (err, line_no) = refused_raw_line(bad).await?;

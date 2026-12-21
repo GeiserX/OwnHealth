@@ -2593,10 +2593,7 @@ async fn a_long_line_reaching_the_query_answers_not_covered_without_error() -> R
             "calls_vcf".to_string(),
             write_vcf("legacy.vcf.gz", &[long_call], "SAMPLE")?,
         ),
-        (
-            "gvcf".to_string(),
-            write_vcf("legacy.g.vcf.gz", &[block], "SAMPLE")?,
-        ),
+        ("gvcf".to_string(), write_vcf("legacy.g.vcf.gz", &[block], "SAMPLE")?),
     ];
     seed_legacy_raw(&e, &mut c, "carmen", "DL-01", "2", &raw).await?;
     let p = e.profile("carmen");
