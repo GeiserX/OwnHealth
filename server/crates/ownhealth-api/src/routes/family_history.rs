@@ -947,10 +947,7 @@ async fn share_ancestor(
 /// The caller manages `profile` on a grant of their own: owner or guardian, never an emergency grant.
 async fn manages(conn: &mut PgConnection, principal: &Principal, profile: Uuid) -> Result<bool, ApiError> {
     match ownhealth_core::access::effective_permission(conn, principal, profile).await {
-        Ok(p) => Ok(p.has_ordinary_grant
-            && !p.break_glass
-            && matches!(p.role.as_str(), "owner" | "guardian")
-            && p.can("write")),
+        Ok(p) => Ok(p.has_ordinary_grant && matches!(p.role.as_str(), "owner" | "guardian") && p.can("write")),
         Err(ownhealth_core::Error::AccessDenied { .. }) => Ok(false),
         Err(e) => Err(e.into()),
     }
