@@ -157,7 +157,7 @@
 					{/each}
 				</ul>
 			{/if}
-			{#each v.import_again ?? [] as note (note)}<div class="note">{note}</div>{/each}
+			{#each v.import_again ?? [] as note, i (i)}<div class="note">{note}</div>{/each}
 			<div class="note counsel">{v.counsel}</div>
 		{/if}
 	</section>

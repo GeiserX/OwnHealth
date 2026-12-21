@@ -740,7 +740,7 @@ fn the_cited_loader_refuses_a_row_or_template_that_breaks_the_rules() -> R {
 /// shared gene confirmed and not, X-linked, each partner state and a withheld sensitive gene).
 async fn couple_carrier() -> anyhow::Result<Vec<Value>> {
     use ownhealth_genome::Gate;
-    use ownhealth_genome::couple::{Carried, Other, Person, join};
+    use ownhealth_genome::couple::{Carried, Other, Person, join, text};
     let carried = |inheritance: &str, confirmed: bool, sensitive: bool| Carried {
         inheritance: inheritance.into(),
         confirmed,
@@ -755,6 +755,7 @@ async fn couple_carrier() -> anyhow::Result<Vec<Value>> {
         carried: genes.into_iter().map(|(g, c)| (g.to_string(), c)).collect(),
         other: Default::default(),
         unread: Default::default(),
+        unreadable: false,
         coverage: coverage
             .into_iter()
             .map(|(a, g)| {
@@ -812,24 +813,31 @@ async fn couple_carrier() -> anyhow::Result<Vec<Value>> {
     // A whole genome whose stored file holds a structural finding in PAH that an older reader skipped.
     let mut ines = person("Ines", vec![], vec![("wgs", vec![("PAH", "assessed")])]);
     ines.unread.insert("PAH".into(), false);
+    // A whole genome whose stored file is lost: nothing it holds beyond its read findings is known.
+    let mut lena = person("Lena", vec![], vec![("wgs", vec![("PAH", "assessed")])]);
+    lena.unreadable = true;
     let mut out = Vec::new();
-    let mut import_again = false;
+    // Every row and side template is reached, so a new one cannot slip past the lint.
+    let mut used = std::collections::BTreeSet::new();
     for lang in LANGS {
         for open in [true, false] {
             let gate = Gate::new(open, false);
-            for partner in [&sam, &rosa, &carmen, &ines] {
+            for partner in [&sam, &rosa, &carmen, &ines, &lena] {
                 let joined = join(&alex, partner, &gate, &gate, lang)?;
-                import_again |= !joined.import_again.is_empty();
+                if !joined.import_again.is_empty() {
+                    let note = if partner.unreadable {
+                        "import_again_unreadable"
+                    } else {
+                        "import_again"
+                    };
+                    used.insert(note.to_string());
+                }
                 out.push(json!(joined.rows));
                 out.push(json!(joined.import_again));
             }
         }
     }
-    // Every row and side template is reached, so a new one cannot slip past the lint.
-    let mut used = std::collections::BTreeSet::new();
-    if import_again {
-        used.insert("import_again".to_string());
-    }
+    let unreadable_labels: Vec<String> = LANGS.iter().map(|l| text("side.unreadable", l, &[])).collect();
     for r in out.iter().filter_map(Value::as_array).flatten() {
         used.insert(format!("row.{}", r["kind"].as_str().unwrap_or_default()));
         for side in [&r["a"], &r["b"]] {
@@ -840,7 +848,10 @@ async fn couple_carrier() -> anyhow::Result<Vec<Value>> {
                     used.insert("side.carrier_unconfirmed".into());
                 }
                 if side["hint"] == "import_again" {
-                    used.insert("side.not_read".into());
+                    let lost = side["label"]
+                        .as_str()
+                        .is_some_and(|l| unreadable_labels.iter().any(|u| u == l));
+                    used.insert(if lost { "side.unreadable" } else { "side.not_read" }.into());
                 }
             }
         }

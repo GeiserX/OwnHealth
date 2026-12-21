@@ -23,6 +23,7 @@ struct Env {
     _dir: tempfile::TempDir,
     app: Router,
     fam: Family,
+    rt: ownhealth_core::Runtime,
 }
 
 fn carrier(
@@ -124,12 +125,15 @@ async fn env_with(alex: Value, sam: Value) -> anyhow::Result<Env> {
         .await?;
     }
     drop(c);
-    let app = Router::new().nest("/api", ownhealth_api::router()).with_state(rt);
+    let app = Router::new()
+        .nest("/api", ownhealth_api::router())
+        .with_state(rt.clone());
     Ok(Env {
         db,
         _dir: dir,
         app,
         fam,
+        rt,
     })
 }
 
@@ -487,5 +491,40 @@ async fn a_lang_outside_the_registry_is_refused_and_an_empty_one_reads_the_defau
             "{uri}: {body}"
         );
     }
+    Ok(())
+}
+
+/// One couple answer reads both people from one snapshot: a read-only REPEATABLE READ transaction, so a
+/// retraction that commits between the two loads shows on all of the answer or none of it.
+#[tokio::test]
+async fn one_answer_reads_both_people_from_one_snapshot() -> R {
+    use ownhealth_genome::couple::{begin_read, load_person};
+    let env = env().await?;
+    let blobs = &env.rt.blobs;
+    let (alex, sam) = (env.fam.profile("alex"), env.fam.profile("sam"));
+    let mut tx = begin_read(&env.db.pool).await?;
+    let first = load_person(&mut tx, blobs, alex, "Alex").await?;
+    assert!(first.carried.contains_key("GJB2"), "{first:?}");
+    // Sam's genome is retracted, and that commits while the answer is half read.
+    let gone = sqlx::query("update genome_dataset set status = 'retracted' where profile_id = $1")
+        .bind(sam)
+        .execute(&env.db.pool)
+        .await?;
+    assert_eq!(gone.rows_affected(), 1);
+    let second = load_person(&mut tx, blobs, sam, "Sam").await?;
+    assert!(
+        second.carried.contains_key("GJB2") && !second.coverage.is_empty(),
+        "the second load read another state than the first: {second:?}"
+    );
+    let (isolation, read_only): (String, String) =
+        sqlx::query_as("select current_setting('transaction_isolation'), current_setting('transaction_read_only')")
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!((isolation.as_str(), read_only.as_str()), ("repeatable read", "on"));
+    tx.commit().await?;
+    // Positive control: the next answer reads the retraction.
+    let mut tx = begin_read(&env.db.pool).await?;
+    let after = load_person(&mut tx, blobs, sam, "Sam").await?;
+    assert!(after.carried.is_empty() && after.coverage.is_empty(), "{after:?}");
     Ok(())
 }

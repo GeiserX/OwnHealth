@@ -9,7 +9,10 @@
 //! probed sites" (a chip); "not assessed"; or "no genome data" (no current dataset). A gene named by a
 //! structural finding that the dataset's own stored file holds but that was never read (an OwnHealth
 //! that predates `structural_facts` skipped it) is "not assessed" with a hint to import the file again,
-//! never "not detected"; such a finding in a sensitive gene withholds the row as a read one would.
+//! never "not detected"; such a finding in a sensitive gene withholds the row as a read one would. A
+//! current dataset whose stored file is lost or no longer parses may hold such findings in any gene:
+//! every gene without a finding on that side reads "not checked" with the same hint, and no figure rests
+//! on that side. All of one answer is read from one snapshot (`begin_read`).
 //!
 //! A 1 in 4 figure is printed only when both sides carry a variant in the same AR gene and both are
 //! confirmed: a sequencing assay (WGS, WES, long reads) with a confidence above `unconfirmed`, or a
@@ -23,7 +26,7 @@ use std::sync::LazyLock;
 use ownhealth_core::blobs::{BlobError, BlobOwner, BlobStore};
 use ownhealth_core::{Error, Result};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::Gate;
@@ -162,6 +165,8 @@ pub enum Absent {
     NotAssessed,
     /// The dataset's stored file holds a structural finding in the gene that was never read.
     NotRead,
+    /// A current dataset's stored file is lost or no longer parses: what it holds is not known.
+    Unreadable,
     /// No current dataset at all.
     NoGenome,
 }
@@ -174,7 +179,7 @@ impl Absent {
             Absent::NotDetected { partial: true, .. } => 1,
             Absent::NotStated { .. } => 2,
             Absent::ProbedOnly { .. } => 3,
-            Absent::NotAssessed | Absent::NotRead => 4,
+            Absent::NotAssessed | Absent::NotRead | Absent::Unreadable => 4,
             Absent::NoGenome => 5,
         }
     }
@@ -209,6 +214,9 @@ pub struct Person {
     /// Genes (upper case) of structural findings a current dataset's stored file holds but that were
     /// never read, and whether any of them is sensitive.
     pub unread: BTreeMap<String, bool>,
+    /// A current dataset's stored file is lost or no longer parses, so what it left unread cannot be
+    /// told: no gene without a finding reads as not detected, and no figure rests on this person.
+    pub unreadable: bool,
 }
 
 impl Person {
@@ -244,6 +252,7 @@ impl Person {
         match (self.carried.get(gene), self.other.get(gene)) {
             (Some(c), _) => Side::Carrier(c),
             (None, Some(o)) => Side::Other(o),
+            (None, None) if self.unreadable => Side::Absent(Absent::Unreadable),
             (None, None) if self.unread.contains_key(gene) => Side::Absent(Absent::NotRead),
             (None, None) => Side::Absent(self.absent(gene)),
         }
@@ -281,33 +290,37 @@ fn is_carrier_row(r: &FindingRow) -> Option<String> {
 
 /// The structural findings each of `datasets` holds in its stored file but has no finding row for:
 /// gene (upper case) -> whether any is sensitive. A reader that predates `structural_facts` skipped
-/// them and still stored the whole file, so the file says what was left unread.
+/// them and still stored the whole file, so the file says what was left unread. The flag is true when
+/// a file is lost or no longer parses: what that file left unread is then not known.
 async fn unread_structural(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     profile_id: Uuid,
     datasets: &[Uuid],
-) -> Result<BTreeMap<String, bool>> {
-    const KEY: &[u8] = b"\"structural_facts\"";
+) -> Result<(BTreeMap<String, bool>, bool)> {
     let files: Vec<(Uuid, String)> =
         sqlx::query_as("select id, encode(facts_blob, 'hex') from genome_dataset where id = any($1)")
             .bind(datasets)
             .fetch_all(&mut *conn)
             .await?;
     let mut out: BTreeMap<String, bool> = BTreeMap::new();
+    let mut unreadable = false;
     for (dataset_id, sha) in files {
-        // A file the store lost cannot be read again either: there is nothing to point at.
         let bytes = match blobs.get_bytes(BlobOwner::Profile(profile_id), &sha) {
             Ok(b) => b,
-            Err(BlobError::NotFound) => continue,
+            Err(BlobError::NotFound) => {
+                unreadable = true;
+                continue;
+            }
             Err(e) => return Err(e.into()),
         };
-        if !bytes.windows(KEY.len()).any(|w| w == KEY) {
-            continue;
-        }
         let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            unreadable = true;
             continue;
         };
+        if doc.get("structural_facts").is_none() {
+            continue;
+        }
         let read: BTreeSet<String> = sqlx::query_scalar("select fact_id from genome_finding where dataset_id = $1")
             .bind(dataset_id)
             .fetch_all(&mut *conn)
@@ -329,7 +342,15 @@ async fn unread_structural(
             *out.entry(gene).or_default() |= sensitive;
         }
     }
-    Ok(out)
+    Ok((out, unreadable))
+}
+
+/// A read-only transaction that reads one couple answer, both people, from one snapshot: REPEATABLE
+/// READ, so a re-import, withdrawal or supersede that commits meanwhile shows on all of the answer or
+/// none of it. The audit chain links rows only in READ COMMITTED, so the audit rows go in a transaction
+/// of their own.
+pub async fn begin_read(pool: &PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {
+    pool.begin_with("begin isolation level repeatable read read only").await
 }
 
 /// Read one profile's carrier facts and gene coverage. `name` is how the texts call this person.
@@ -397,13 +418,14 @@ pub async fn load_person(conn: &mut PgConnection, blobs: &BlobStore, profile_id:
         })
         .collect();
     other.retain(|g, _| !carried.contains_key(g));
-    let unread = unread_structural(&mut *conn, blobs, profile_id, &ids).await?;
+    let (unread, unreadable) = unread_structural(&mut *conn, blobs, profile_id, &ids).await?;
     Ok(Person {
         name: name.to_string(),
         carried,
         other,
         coverage,
         unread,
+        unreadable,
     })
 }
 
@@ -450,9 +472,14 @@ fn side_out(side: &Side<'_>, lang: &str) -> Value {
         Side::Absent(Absent::NotStated { assay }) => plain("not_stated", Some(assay), json!("not_stated")),
         Side::Absent(Absent::ProbedOnly { assay }) => plain("probed_only", Some(assay), json!("partial")),
         Side::Absent(Absent::NotAssessed) => plain("not_assessed", None, json!("not_assessed")),
-        Side::Absent(Absent::NotRead) => {
+        Side::Absent(absent @ (Absent::NotRead | Absent::Unreadable)) => {
+            let label = if *absent == Absent::NotRead {
+                "side.not_read"
+            } else {
+                "side.unreadable"
+            };
             let mut out = plain("not_assessed", None, json!("not_assessed"));
-            out["label"] = json!(text("side.not_read", lang, &[]));
+            out["label"] = json!(text(label, lang, &[]));
             out["hint"] = json!("import_again");
             out
         }
@@ -574,7 +601,16 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
                 Side::Absent(_) => {}
             }
         }
-        let (k, cite_id) = kind(&inheritance, &sa, &sb);
+        let (mut k, cite_id) = kind(&inheritance, &sa, &sb);
+        // What a file left unread, or a file that cannot be read, may hold a second altered copy of the
+        // gene: the figure assumes one copy per partner, so it is not given.
+        if k == "ar_both"
+            && [a, b]
+                .iter()
+                .any(|p| p.unreadable || p.unread.contains_key(gene.as_str()))
+        {
+            k = "ar_both_no_figure";
+        }
         let (carrier, other) = if matches!(sa, Side::Carrier(_)) {
             (&a.name, &b.name)
         } else {
@@ -607,7 +643,10 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
     // Said for any unread gene the view may name, whether or not a row shows it: a person may carry
     // only what was not read, and then no row names the gene at all.
     for p in [a, b] {
-        if p.unread.values().any(|sensitive| !sensitive || open) {
+        if p.unreadable {
+            out.import_again
+                .push(text("import_again_unreadable", lang, &[("name", p.name.as_str())]));
+        } else if p.unread.values().any(|sensitive| !sensitive || open) {
             out.import_again
                 .push(text("import_again", lang, &[("name", p.name.as_str())]));
         }
@@ -637,6 +676,7 @@ mod tests {
             carried: genes.iter().map(|(g, c)| ((*g).to_string(), c.clone())).collect(),
             other: BTreeMap::new(),
             unread: BTreeMap::new(),
+            unreadable: false,
             coverage: coverage
                 .iter()
                 .map(|(assay, genes)| {
@@ -883,6 +923,44 @@ mod tests {
         }
         let c = join(&alex, &sam, &adult(true), &adult(true), "en")?;
         assert_eq!(c.rows[0]["gene"], "BRCA2");
+        Ok(())
+    }
+
+    #[test]
+    fn a_side_whose_stored_file_is_lost_is_not_checked_and_gives_no_figure() -> Result<()> {
+        let alex = person(
+            "Alex",
+            &[
+                ("GJB2", carried("AR", "wgs", true)),
+                ("CFTR", carried("AR", "wgs", true)),
+            ],
+            &[],
+        );
+        // Sam's whole genome says CFTR was assessed, but its stored file is lost: what it left unread,
+        // in any gene, is not known.
+        let mut sam = person(
+            "Sam",
+            &[("GJB2", carried("AR", "wes", true))],
+            &[("wgs", &[("CFTR", "assessed")])],
+        );
+        sam.unreadable = true;
+        let c = join(&alex, &sam, &adult(false), &adult(false), "en")?;
+        let row = |gene: &str| c.rows.iter().find(|r| r["gene"] == gene).cloned().unwrap_or_default();
+        let gjb2 = row("GJB2");
+        assert_eq!(gjb2["kind"], "ar_both_no_figure", "{gjb2}");
+        assert_eq!(gjb2["risk"], Value::Null, "{gjb2}");
+        let cftr = row("CFTR");
+        assert_eq!(cftr["kind"], "ar_one_not_assessed", "{cftr}");
+        assert_eq!(cftr["b"]["state"], "not_assessed", "{cftr}");
+        assert_eq!(cftr["b"]["label"], text("side.unreadable", "en", &[]), "{cftr}");
+        assert_eq!(cftr["b"]["hint"], "import_again", "{cftr}");
+        assert!(
+            !c.rows.iter().any(|r| r.to_string().contains("not_detected")),
+            "{:?}",
+            c.rows
+        );
+        assert_eq!(c.import_again.len(), 1, "{:?}", c.import_again);
+        assert!(c.import_again[0].contains("Sam") && c.import_again[0].contains("not checked"));
         Ok(())
     }
 
