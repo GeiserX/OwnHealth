@@ -70,7 +70,7 @@ pub fn withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
 
 /// SQL that is true when the ClinVar event `event` (a `genome_event` alias) rests on a finding the person
 /// withdrew at the instant `param` (null: now). An event the comparison tied to a finding (its `fact_id`,
-/// or `old.fact_id` for an event from before migration 0304) rests on that finding alone: a withdrawn
+/// or `old.fact_id` for an event from before migration 1897) rests on that finding alone: a withdrawn
 /// sibling that cites the same ClinVar record does not take it away. An event tied to no finding rests on
 /// the dataset's findings that cite its ClinVar variation, and only while every one of them is withdrawn,
 /// as the comparison holds back a record only withdrawn findings name. Such an event leaves every reader,
