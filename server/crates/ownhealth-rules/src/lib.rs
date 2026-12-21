@@ -346,6 +346,17 @@ pub fn unknown_drug_help(name: &str) -> Result<(usize, Vec<String>)> {
     Ok(drugs::unknown_drug_help(&*load_pack()?, name))
 }
 
+/// The `db_versions` a drug check names (`{"cpic": <snapshot date>, "cpic_sha256": <snapshot hash>}`),
+/// also for a drug the table does not know: a "not assessed" answer still says which data it was not
+/// found in, by the same date and hash a found drug's answer names.
+pub fn drug_db_versions() -> Result<Value> {
+    let retrieved = cpic_snapshot()?
+        .get("retrieved")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok(json!({ "cpic": retrieved, "cpic_sha256": cpic_snapshot_sha256() }))
+}
+
 /// The installed pack for `GET /api/rules`: version, hash and every rule with its citation.
 pub fn rules_summary() -> Result<Value> {
     const KEEP: [&str; 10] = [

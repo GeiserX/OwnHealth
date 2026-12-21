@@ -1,7 +1,7 @@
 // The Medications screen: which medicines are current, the history grouped per medicine, and the code chips.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { codeChips, courseDates, decisionOf, decisionReasonOf, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, type MedRecord } from '../src/lib/logic/meds.ts';
+import { codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, type MedRecord } from '../src/lib/logic/meds.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
@@ -110,6 +110,45 @@ test('PGx answers show only for the profile they were asked for, and never on a 
 	assert.equal(pgxFor(views, 'sam', 'atorvastatin', 'medication'), null, 'another profile');
 	assert.equal(pgxFor(views, 'alex', 'atorvastatin', 'supplement'), null, 'a supplement');
 	assert.equal(pgxFor(null, 'alex', 'atorvastatin', 'medication'), null);
+});
+
+test('every current medicine gets a gene-check state: a drug the table lacks is not assessed, never blank', () => {
+	const views = { slug: 'alex', views: { atorvastatin: { pgx: [] }, zolpidem: null, warfarin: null }, missing: ['zolpidem'], cpic: '2026-11-07' };
+	assert.equal(geneCheck(views, 'alex', 'atorvastatin', 'medication'), 'checked');
+	assert.equal(geneCheck(views, 'alex', 'zolpidem', 'medication'), 'missing', 'not in the drug table');
+	assert.equal(geneCheck(views, 'alex', 'warfarin', 'medication'), 'failed', 'the check itself failed');
+	assert.equal(geneCheck(views, 'alex', 'folic acid', 'supplement'), 'supplement', 'supplements are not in CPIC');
+	assert.equal(geneCheck(views, 'alex', 'codeine', 'medication'), 'pending', 'not asked yet');
+	assert.equal(geneCheck(views, 'sam', 'zolpidem', 'medication'), 'pending', 'another profile');
+	assert.equal(geneCheck(null, 'alex', 'zolpidem', 'medication'), 'pending');
+});
+
+test('a gene check that found no call, or could not read the genome, is not assessed, never "CPIC has no gene guidance"', () => {
+	const shared = { by_scope: [] as string[] };
+	const views = {
+		slug: 'alex',
+		views: {
+			// CPIC names a gene, and the genome has a call for it
+			clopidogrel: { pgx: [{ gene: 'CYP2C19' }], drug: { genes: ['CYP2C19'] }, withheld: shared },
+			// CPIC names no gene for this drug: the one case that may say "no gene guidance"
+			ibuprofen: { pgx: [], drug: { genes: [] as string[] }, withheld: shared },
+			// CPIC names genes, but the genome has no call for any of them
+			simvastatin: { pgx: [], drug: { genes: ['SLCO1B1'] }, withheld: shared },
+			// the reader's access does not include the genome
+			warfarin: { pgx: [], drug: { genes: ['CYP2C9', 'VKORC1'] }, withheld: { by_scope: ['genome'] } },
+			// withheld wins even when CPIC names no gene
+			metformin: { pgx: [], drug: { genes: [] as string[] }, withheld: { by_scope: ['genome', 'labs'] } }
+		}
+	};
+	assert.equal(geneCheck(views, 'alex', 'clopidogrel', 'medication'), 'checked');
+	assert.equal(geneCheck(views, 'alex', 'ibuprofen', 'medication'), 'checked', 'CPIC has no gene for it');
+	assert.equal(geneCheck(views, 'alex', 'simvastatin', 'medication'), 'nocall', 'the genome has no call for the CPIC gene');
+	assert.equal(geneCheck(views, 'alex', 'warfarin', 'medication'), 'withheld', 'the genome is withheld from this reader');
+	assert.equal(geneCheck(views, 'alex', 'metformin', 'medication'), 'withheld');
+	for (const l of LANGS) {
+		const table = l.table as Record<string, string>;
+		for (const k of ['med_gc_nocall', 'med_gc_withheld']) assert.ok(table[k]?.trim(), `${l.code} ${k}`);
+	}
 });
 
 test('code chips show the primary code first and every received code once', () => {

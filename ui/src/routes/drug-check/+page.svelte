@@ -4,6 +4,7 @@
 	// of each medicine (a pause and a restart, corrected versions), and the check-a-drug box.
 	import '#lib/components/pages2/pages2.css';
 	import { getDrugCheckView, listRecords } from '#lib/api';
+	import { ApiError } from '#lib/api/core';
 	import type { DrugCheckView, RecordOut } from '#lib/api/types';
 	import DrugCheckCard from '#lib/components/DrugCheckCard.svelte';
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
@@ -17,7 +18,7 @@
 	import { phenotypeText } from '#lib/logic/genome';
 	import { scheduleLine } from '#lib/logic/manual_entry';
 	import { isActionable } from '#lib/logic/health';
-	import { DECISION_RECORDED, codeChips, courseDates, decisionOf, decisionReasonOf, historyGroups, medicationState, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
+	import { DECISION_RECORDED, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
@@ -72,7 +73,8 @@
 	// The name the drug check resolves: the ingredient when the record has one.
 	const drugOf = (r: RecordOut) => s(r, 'ingredient') ?? s(r, 'name') ?? r.title;
 
-	// One drug check per current medicine, for its PGx badges. A drug the check does not know has none;
+	// One drug check per current medicine, for its PGx badges. A drug the check does not know is kept
+	// apart from a check that failed, so its row can say "not assessed" instead of showing nothing;
 	// supplements are not in CPIC, so they are not asked about. Answers carry the profile they were asked
 	// for, so another profile's answers never show here.
 	$effect(() => {
@@ -81,12 +83,37 @@
 		const names = [...new Set(current.filter((r) => s(r, 'kind') !== 'supplement').map(drugOf))].sort();
 		if (!slug || !names.length) return;
 		pgx.run(async () => {
-			const answers = await Promise.all(names.map((n) => getDrugCheckView(slug, n, lang).catch(() => null)));
-			return { slug, views: Object.fromEntries(names.map((n, i) => [n, answers[i]])) };
+			const missing: string[] = [];
+			let cpic: string | null = null;
+			const answers = await Promise.all(
+				names.map((n) =>
+					getDrugCheckView(slug, n, lang).then(
+						(v) => ((cpic ??= v.db_versions?.cpic ?? null), v),
+						(e) => {
+							if (e instanceof ApiError && e.code === 'drug_unknown') {
+								missing.push(n);
+								const d = e.detail?.db_versions as Record<string, unknown> | undefined;
+								if (typeof d?.cpic === 'string') cpic ??= d.cpic;
+							}
+							return null;
+						}
+					)
+				)
+			);
+			return { slug, views: Object.fromEntries(names.map((n, i) => [n, answers[i]])), missing, cpic };
 		}, `${slug}/${lang}/${names.join('|')}`);
 	});
 	const view = (r: RecordOut) => pgxFor(pgx.data, prof?.slug, drugOf(r), r.detail.kind);
 	const badges = (r: RecordOut) => view(r)?.pgx ?? [];
+	// The gene check's state for a row that shows no badge: never a blank row (see geneCheck). "No gene
+	// guidance" only when CPIC names no gene for the drug; no call in the genome, or a genome withheld from
+	// this reader, says not assessed.
+	const checkNote = (r: RecordOut): string | null => {
+		const state = geneCheck(pgx.data, prof?.slug, drugOf(r), r.detail.kind);
+		if (state === 'checked') return badges(r).length ? null : t('med_gc_none');
+		return state === 'pending' ? null : t('med_gc_' + state);
+	};
+	const cpicDate = $derived(pgx.data?.slug === prof?.slug ? (pgx.data?.cpic ?? null) : null);
 	const guided = (r: RecordOut, gene: string) => (view(r)?.guidance ?? []).some((g) => g.source !== 'DPWG' && g.applies_to.startsWith(gene));
 	// Why a version was replaced, in the reader's language when an agent proposal replaced it.
 	const replaced = (r: RecordOut) => {
@@ -112,6 +139,9 @@
 		{#if adding && prof}
 			<!-- `more`: a name typed while the save was on its way stays in the open form -->
 			{#key prof.slug}<ManualEntry profile={prof.slug} kinds={['medication']} onsaved={(_k, _id, more) => (more ? changed() : saved())} oncancel={() => (adding = false)} />{/key}
+		{/if}
+		{#if current.length}
+			<div class="dim" style="font-size:11.5px;margin:-4px 0 6px">{cpicDate ? tf('med_gc_scope', { date: cpicDate }) : t('med_gc_scope_nodate')}</div>
 		{/if}
 		{#if meds.error}
 			<NotReady error={meds.error} onretry={load} />
@@ -151,6 +181,9 @@
 								{#each chips as c (c.key)}<span class="chip mono" title={[t('med_codes'), c.display, c.system].filter(Boolean).join(' · ')}>{c.label} {c.code}</span>{/each}
 								<SourceChip label="" name={r.title} src={r.src} onopen={openSource} />
 							</div>{/if}
+							{#if checkNote(r)}
+								<div class="chips"><span class="pill {geneCheck(pgx.data, prof?.slug, drugOf(r), r.detail.kind) === 'checked' ? 'p-info' : 'p-stale'}"><i aria-hidden="true"></i>{checkNote(r)}</span></div>
+							{/if}
 						</div>
 						{#if canWrite}<div class="acts">
 							<button class="btn sm" onclick={() => ((stopping = stopping === r.id ? null : r.id), (correcting = null), (adding = false))} aria-expanded={stopping === r.id}>{t('me_no_longer')}</button>
