@@ -111,3 +111,14 @@ test('both screens print the scanner layer note through the helper, apart from t
 	// on the review screen the note is its own block, next to the untrusted-text note and not inside it
 	assert.match(review, /\{#if scanNote\}[^{]*<div[^>]*role="note"[^>]*>\{t\('i2_scanner_layer_' \+ scanNote\)\}<\/div>\s*\{\/if\}\s*\{#if untrusted\}/);
 });
+
+test('the review screen also shows the scanner layer note in the archive panel and on a scan waiting for values', () => {
+	const review = readFileSync(new URL('../src/routes/import-review/+page.svelte', import.meta.url), 'utf8');
+	// an archive PDF replaces the rows card with the archive panel: the note shows there too
+	const archive = review.slice(review.indexOf('<div class="archive-panel">'), review.indexOf('{:else}', review.indexOf('<div class="archive-panel">')));
+	assert.match(archive, /\{#if scanNote\}[^{]*role="note"[^>]*>\{t\('i2_scanner_layer_' \+ scanNote\)\}/);
+	// with OCR off, a scan with such a layer is only a pending_document item, typed in by hand: its form says why
+	const entry = review.slice(review.indexOf('{#if entering === it.id && prof}'), review.indexOf('<ManualEntry'));
+	assert.match(entry, /scannerLayerNote\(summary\?\.flags, [^)]*pages_info[^)]*\)/);
+	assert.match(entry, /role="note"[^>]*>\{t\('i2_scanner_layer_' \+ /);
+});
