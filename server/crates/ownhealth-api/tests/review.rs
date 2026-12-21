@@ -951,6 +951,212 @@ async fn test_a_chosen_date_order_clears_the_unclear_order_problem() -> R {
     Ok(())
 }
 
+/// A document on `who`'s profile whose printed dates read two ways, kept in `flags.date_order` as the
+/// import keeps them (`birth` printed under the birth label, `11/03/2025 08:15` under the collection
+/// label, read day first), and one candidate row per `(value, observation fields, more checks)`,
+/// dated 11 March, matched to the profile and held for its dates. Returns the document and the rows.
+async fn two_way_document(
+    a: &App,
+    who: &str,
+    birth: Option<&str>,
+    rows: Vec<(&str, Value, Vec<ownhealth_core::acceptance::Check>)>,
+) -> anyhow::Result<(Uuid, Vec<Uuid>)> {
+    use ownhealth_core::acceptance::Check;
+    use ownhealth_core::review::{self, CandidateIn};
+    let mut tx = a.rt.pool.begin().await?;
+    let (doc, boxes) = lab_document(&mut tx, a, who).await?;
+    sqlx::query("update document set flags = flags || $2 where id = $1")
+        .bind(doc)
+        .bind(json!({"date_order": {
+            "printed": {"birth": birth, "collected": "11/03/2025 08:15", "reported": null},
+            "short_year": false,
+            "read_as": "day_first",
+            "unclear": true,
+            "chosen": null,
+        }}))
+        .execute(&mut *tx)
+        .await?;
+    let run = review::create_extraction_run(&mut tx, doc, "rules:test", "1", b"x", None, None).await?;
+    let mut ids = Vec::new();
+    for (value, mut extra, more) in rows {
+        if let Some(m) = extra.as_object_mut() {
+            m.insert("day".into(), json!("2025-03-11"));
+        }
+        let mut checks = vec![Check::pass("loinc"), Check::fail("dates", "date_invalid")];
+        checks.extend(more);
+        let r = review::submit_candidate(
+            &mut tx,
+            run,
+            &CandidateIn {
+                page_no: 1,
+                bbox: boxes[0],
+                cells: json!({}),
+                row_conf: 0.95,
+                observation: lane_i::obs(a.family.profile(who), value, extra),
+                effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
+                checks,
+            },
+            "rules_text",
+            "matched",
+            0.95,
+            false,
+        )
+        .await?;
+        ids.push(r.review_item_id.ok_or_else(|| anyhow::anyhow!("the row is held"))?);
+    }
+    tx.commit().await?;
+    Ok((doc, ids))
+}
+
+/// #438: the import matched the profile on the birth date as it read it. When the chosen order reads
+/// the printed birth date as another day than the profile's, the rows are not this person's until a
+/// person says so: they stay held. The order that reads the birth date as the profile's releases them.
+#[tokio::test]
+async fn test_a_date_order_that_misreads_the_birth_date_holds_the_rows() -> R {
+    let a = app().await?;
+    sqlx::query("update profile set birth_date = '1979-05-04' where id = $1")
+        .bind(a.family.profile("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+    // `04/05/1979` is 4 May day first (the profile's birth date) and 5 April month first
+    let (doc, rows) = two_way_document(&a, "alex", Some("04/05/1979"), vec![("97", json!({}), vec![])]).await?;
+    let path = "/review/date-order";
+    let (s, v) = a
+        .post("alex", path, Some(json!({"document_id": doc, "order": "month_first"})))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["dates"]["ok"], true, "the dates pass in this order: {v}");
+    assert_eq!(
+        (v["released"].clone(), v["held"].clone()),
+        (json!([]), json!([rows[0]])),
+        "a row whose birth date no longer matches the profile is never accepted: {v}"
+    );
+    assert_eq!(status_of(&a, rows[0]).await?, "open");
+    let reasons: Vec<String> = sqlx::query_scalar("select reasons from review_item where id = $1")
+        .bind(rows[0])
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert!(reasons.contains(&"identity_mismatch".to_string()), "{reasons:?}");
+    // the order that reads the profile's birth date releases the row
+    let (s, v) = a
+        .post("alex", path, Some(json!({"document_id": doc, "order": "day_first"})))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["released"], json!([rows[0]]), "{v}");
+    Ok(())
+}
+
+/// #438: a duplicate or conflict check the import made on the old date says nothing about the new
+/// one. A row held for a result stored on 11 March is released on 3 November when nothing is stored
+/// for that day.
+#[tokio::test]
+async fn test_a_date_order_checks_duplicates_on_the_new_date_only() -> R {
+    use ownhealth_core::acceptance::Check;
+    let a = app().await?;
+    let (doc, rows) = two_way_document(
+        &a,
+        "alex",
+        None,
+        vec![("97", json!({}), vec![Check::fail("duplicate", "duplicate")])],
+    )
+    .await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            "/review/date-order",
+            Some(json!({"document_id": doc, "order": "month_first"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["released"],
+        json!([rows[0]]),
+        "a duplicate found on the old date holds nothing on the new one: {v}"
+    );
+    Ok(())
+}
+
+/// #438 (CWE-200): the answer to a date-order choice names only the rows the caller may see. Alex is a
+/// caregiver on Carmen without read:sensitive: a sensitive row is dated again, but never accepted and
+/// never listed, whether the order changes or stays.
+#[tokio::test]
+async fn test_a_date_order_names_no_row_the_caller_cannot_see() -> R {
+    let a = app().await?;
+    let (doc, rows) = two_way_document(
+        &a,
+        "carmen",
+        None,
+        vec![
+            ("97", json!({}), vec![]),
+            ("98", json!({"sensitivity": ["sexual_health"]}), vec![]),
+        ],
+    )
+    .await?;
+    let (plain, hidden) = (rows[0], rows[1]);
+    let path = "/review/date-order";
+    for changed in [true, false] {
+        let (s, v) = a
+            .post("alex", path, Some(json!({"document_id": doc, "order": "month_first"})))
+            .await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["changed"], changed, "{v}");
+        assert_eq!(v["held"], json!([]), "no hidden row is named: {v}");
+        let released = if changed { json!([plain]) } else { json!([]) };
+        assert_eq!(v["released"], released, "{v}");
+    }
+    assert_eq!(status_of(&a, hidden).await?, "open");
+    Ok(())
+}
+
+/// #453: the day a person picked for a report stays with it. A later import of the same report keeps
+/// `flags.dates.chosen` and the collection date the accepted rows took, where it read the extraction's
+/// date again before.
+#[tokio::test]
+async fn test_a_later_import_keeps_the_day_picked_for_the_report() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let doc = unclear_order_report(&a).await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            "/review/bulk-accept",
+            Some(json!({"document_id": doc, "collected_on": "2025-03-12"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["accepted"].as_array().is_some_and(|r| !r.is_empty()),
+        "a row held only for its dates takes the day: {v}"
+    );
+    let picked = || async {
+        let (on, chosen): (String, Value) = sqlx::query_as(
+            "select to_char(collected_at at time zone 'UTC', 'YYYY-MM-DD'), \
+             coalesce(flags->'dates'->'chosen', 'null'::jsonb) from document where id = $1",
+        )
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        anyhow::Ok((on, chosen))
+    };
+    assert_eq!(picked().await?, ("2025-03-12".to_string(), json!("2025-03-12")));
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_ingest_pdf::import_pdf(&mut tx, &a.rt.blobs, doc, true).await?;
+    tx.commit().await?;
+    assert_eq!(
+        picked().await?,
+        ("2025-03-12".to_string(), json!("2025-03-12")),
+        "the import read 11 March from the page again"
+    );
+    let dates = dates_flag(&a, doc).await?;
+    assert!(
+        dates["problems"]
+            .as_array()
+            .is_some_and(|p| p.contains(&json!("date_order_unclear"))),
+        "the problems are read again: {dates}"
+    );
+    Ok(())
+}
+
 /// Carmen's connection to her hospital.
 async fn carmen_source(a: &App) -> anyhow::Result<Uuid> {
     let fam = &a.family;
@@ -5038,8 +5244,10 @@ async fn cycle_373_review_list_batches_only_returned_page_without_off_page_break
     Ok(())
 }
 
-/// Issue 378: the values rederive held for review (`payload.held`) are lab values like the rows it
-/// rewrote: a reviewer without read:labs keeps the item but not the old and proposed values.
+/// Issue 378: the rows rederive held for review (`payload.held`) are lab results like the rows it
+/// rewrote. A reader with read:labs sees each held row with the value it keeps, read now: a value an
+/// older item saved (here a refused `97000`) never shows. A reviewer without read:labs keeps the item
+/// but is told of no held row at all.
 #[tokio::test]
 async fn rederive_held_values_show_only_with_the_scopes_of_the_row() -> R {
     let a = app().await?;
@@ -5068,7 +5276,7 @@ async fn rederive_held_values_show_only_with_the_scopes_of_the_row() -> R {
     assert_eq!(s, StatusCode::OK, "{full}");
     assert_eq!(
         full["payload"]["held"][0]["changed"]["value_canonical"],
-        json!(["97", "97000"]),
+        json!(["97", null]),
         "{full}"
     );
     sqlx::query("update profile_grant set role = 'guardian', categories = $3 where user_id = $1 and profile_id = $2")
@@ -5079,12 +5287,64 @@ async fn rederive_held_values_show_only_with_the_scopes_of_the_row() -> R {
         .await?;
     let (s, limited) = a.get("sam", &format!("/review/{id}")).await?;
     assert_eq!(s, StatusCode::OK, "{limited}");
-    let row = &limited["payload"]["held"][0];
-    assert!(row.is_object(), "{limited}");
-    assert!(
-        row.get("changed").is_none(),
-        "held lab values shown without read:labs: {row}"
+    assert_eq!(
+        limited["payload"]["held"],
+        json!([]),
+        "held rows named without read:labs: {limited}"
     );
+    Ok(())
+}
+
+/// Issue 378 (CWE-200): a held row is named only to a reader who may read it. Alex is a caregiver on
+/// Carmen, with read:labs and without read:sensitive: of Carmen's two held rows he is told of the
+/// plain one, with its value, and of nothing about the sensitive one.
+#[tokio::test]
+async fn rederive_held_rows_name_only_what_the_reader_may_read() -> R {
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut tx = a.rt.pool.begin().await?;
+    let mut stored = Vec::new();
+    for (value, extra) in [("97", json!({})), ("98", json!({"sensitivity": ["sexual_health"]}))] {
+        let src = ownhealth_core::provenance::SrcIn::manual(None);
+        stored.push(
+            ownhealth_core::observations::commit_observation(
+                &mut tx,
+                &lane_i::obs(carmen, value, extra),
+                &ownhealth_core::provenance::SrcRef::New(src),
+                ownhealth_core::observations::CommitOptions::new("person"),
+            )
+            .await?
+            .id,
+        );
+    }
+    tx.commit().await?;
+    let held: Vec<Value> = stored
+        .iter()
+        .map(|id| json!({"old": id.to_string(), "reason": "implausible"}))
+        .collect();
+    let id = item(
+        &a,
+        "carmen",
+        "rederive_diff",
+        Some(json!({"rows": [], "held": held})),
+        json!({}),
+    )
+    .await?;
+    let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let shown: Vec<Value> = v["payload"]["held"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| h["old"].clone())
+        .collect();
+    assert_eq!(shown, [json!(stored[0].to_string())], "{v}");
+    assert_eq!(
+        v["payload"]["held"][0]["changed"]["value_canonical"],
+        json!(["97", null]),
+        "{v}"
+    );
+    assert!(!v.to_string().contains(&stored[1].to_string()), "{v}");
     Ok(())
 }
 

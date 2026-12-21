@@ -3543,15 +3543,18 @@ async fn test_rederive_never_publishes_an_implausible_value() -> R {
     .await?;
     assert_eq!(kept.try_get::<String, _>("status")?, "current");
     assert_eq!(kept.try_get::<Option<Decimal>, _>("value_canonical")?, Some(d("14")));
-    // the refusal waits for a person: the profile's re-derivation item lists the kept row
+    // the refusal waits for a person: the profile's re-derivation item names the kept row, and no
+    // value of it: a reader that does not filter the item has no lab value to show
     let held: Value =
         sqlx::query_scalar("select payload->'held' from review_item where kind = 'rederive_diff' and profile_id = $1")
             .bind(alex)
             .fetch_one(&mut *tx)
             .await?;
-    assert_eq!(held[0]["old"], json!(c.id.to_string()), "{held}");
-    assert_eq!(held[0]["reason"], "implausible", "{held}");
-    assert_eq!(held[0]["changed"]["value_canonical"], json!(["14", "1.4"]), "{held}");
+    assert_eq!(
+        held,
+        json!([{"old": c.id.to_string(), "reason": "implausible"}]),
+        "a held notice keeps no lab value"
+    );
 
     // a row whose analyte a reviewer pinned keeps its identity, never an unchecked value
     let mut pinned = o.clone();
@@ -3575,5 +3578,26 @@ async fn test_rederive_never_publishes_an_implausible_value() -> R {
     .await?;
     assert_eq!(kept.try_get::<String, _>("status")?, "current");
     assert_eq!(kept.try_get::<Option<Decimal>, _>("value_canonical")?, Some(d("14")));
+    // the second run held the first row again: a run again, as after a crash, adds no second notice
+    // for a row and version already listed
+    let notices: Vec<String> = sqlx::query_scalar(
+        "select h->>'old' from review_item ri cross join lateral jsonb_array_elements(ri.payload->'held') h \
+         where ri.kind = 'rederive_diff' and ri.profile_id = $1 order by ri.created_at, h->>'old'",
+    )
+    .bind(alex)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut want = vec![c.id.to_string(), p.id.to_string()];
+    want.sort();
+    let mut got = notices.clone();
+    got.sort();
+    assert_eq!(got, want, "one notice per held row: {notices:?}");
+    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 0);
+    let items: i64 =
+        sqlx::query_scalar("select count(*) from review_item where kind = 'rederive_diff' and profile_id = $1")
+            .bind(alex)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(items, 2, "a run that holds only rows already listed adds no item");
     Ok(())
 }

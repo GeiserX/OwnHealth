@@ -248,6 +248,7 @@ struct RederiveObsRow {
     document_id: Option<Uuid>,
     doc_filename: Option<String>,
     is_sensitive: bool,
+    value_canonical: Option<String>,
 }
 
 /// Attach observation and document context to a `rederive_diff` payload so the review UI can show
@@ -259,11 +260,11 @@ async fn enrich_rederive_diff(
     profile_id: Uuid,
     payload: &mut Value,
 ) -> R<()> {
-    // the rows rederive rewrote, and the rows it held for review (issue 378): both carry stored
-    // values, shown under the same reader rules
-    for key in ["rows", "held"] {
+    // the rows rederive rewrote, and the rows it held for review (issue 378), under the same reader
+    // rules. A held row is named only to a caller who may read it, with its stored value read now
+    for (key, held) in [("rows", false), ("held", true)] {
         if let Some(rows) = payload.get_mut(key).and_then(Value::as_array_mut) {
-            enrich_rederive_rows(&mut *conn, perms, profile_id, rows).await?;
+            enrich_rederive_rows(&mut *conn, perms, profile_id, rows, held).await?;
         }
     }
     Ok(())
@@ -273,11 +274,15 @@ async fn enrich_rederive_rows(
     conn: &mut PgConnection,
     perms: &[Permission],
     profile_id: Uuid,
-    rows: &mut [Value],
+    rows: &mut Vec<Value>,
+    held: bool,
 ) -> R<()> {
     // the saved before-and-after pairs are lab values: they show only with the scopes that would show
     // the row itself, while the item and its Dismiss stay for every reviewer
     let Some(perm) = perms.iter().find(|p| p.profile.id == profile_id && p.has("read:labs")) else {
+        if held {
+            rows.clear();
+        }
         rows.iter_mut().for_each(drop_changed);
         return Ok(());
     };
@@ -294,6 +299,9 @@ async fn enrich_rederive_rows(
         }
     }
     if ids.is_empty() {
+        if held {
+            rows.clear();
+        }
         rows.iter_mut().for_each(drop_changed);
         return Ok(());
     }
@@ -302,7 +310,8 @@ async fn enrich_rederive_rows(
     let may_read_sensitive = perm.may_read_sensitive("read:labs");
     let fetched: Vec<RederiveObsRow> = sqlx::query_as(
         "select o.id, o.printed_name, o.alias_group, o.loinc, o.effective_at, \
-                o.document_id, d.filename as doc_filename, o.sensitivity <> '{}' as is_sensitive \
+                o.document_id, d.filename as doc_filename, o.sensitivity <> '{}' as is_sensitive, \
+                o.value_canonical::text as value_canonical \
          from observation o \
          left join document d on d.id = o.document_id and d.profile_id = o.profile_id \
          where o.profile_id = $1 and o.id = any($2) and ($3 or o.sensitivity = '{}')",
@@ -325,10 +334,29 @@ async fn enrich_rederive_rows(
     let mut readable_docs: HashMap<Uuid, bool> = HashMap::new();
     let mut read_labs = false;
     let mut read_sensitive = false;
+    if held {
+        // a held row the caller may not read is not named to them at all (CWE-200)
+        rows.retain(|row| {
+            row.get("old")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .is_some_and(|id| by_id.contains_key(&id))
+        });
+    }
     for row in rows.iter_mut() {
         let Some(obj) = row.as_object_mut() else {
             continue;
         };
+        if held {
+            // the value the row keeps, read now; the refused one is never saved (#378)
+            let kept = obj
+                .get("old")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .and_then(|id| by_id.get(&id))
+                .and_then(|o| o.value_canonical.clone());
+            obj.insert("changed".into(), json!({"value_canonical": [kept, Value::Null]}));
+        }
         if let Some(c) = obj.get_mut("changed").and_then(Value::as_object_mut) {
             mask_group_pair(c.get_mut("alias_group"), &groups_shown);
         }
@@ -1311,7 +1339,8 @@ fn body_document_id(e: &mut Errors, body: &Map<String, Value>) -> Option<Uuid> {
 /// dates and pass every other check are accepted in the caller's name, as the import would have
 /// accepted them. Accepted and rejected rows stay as they are. The same order again changes nothing.
 /// Needs `review` on the document's profile and the document's category on the caller's own grant,
-/// like a bulk accept; a row the caller's own grant does not show is dated again but never accepted.
+/// like a bulk accept; a row the caller's own grant does not show is dated again, but never accepted
+/// and never named in `held` or `released`.
 async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
     use ownhealth_ingest_pdf::classify::DateOrder;
     let principal = &caller.0;

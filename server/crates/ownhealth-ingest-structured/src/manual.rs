@@ -475,10 +475,15 @@ pub async fn prepare_manual_observation(
     normalize::apply_derived_identity(&mut obs, &derived_identity, input.loinc, is_text_result, input.previous);
     // A code the person typed, or one the source sent that this correction keeps, is the row's own.
     // A later correction cannot tell it from one an alias or a unit note gave, so it is pinned: the
-    // row keeps it and the method it names (issue 397).
-    let typed_code = input.loinc.is_some_and(|l| !l.trim().is_empty());
+    // row keeps it and the method it names (issue 397). The form sends the row's code back with every
+    // correction: that echo is typed only when it changes the code, and keeps a pin the row had.
+    let typed_code = input
+        .loinc
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .is_some_and(|l| input.previous.is_none_or(|p| p.loinc.as_deref() != Some(l)));
     if obs.loinc.is_some()
-        && (typed_code || (received && !identity_changed))
+        && (typed_code || keep_prev_identity || (received && !identity_changed))
         && let Some(b) = obs.ref_basis.as_mut()
     {
         b.keep_identity = true;

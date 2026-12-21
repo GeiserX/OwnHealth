@@ -1091,7 +1091,7 @@
 									</div>
 								{/each}
 								{#if rdiff.held.length}
-									<!-- kept rows: the stored value stands, the proposed one was refused and never applied -->
+									<!-- kept rows: the stored value stands; the refused one was never applied, nor saved (#378) -->
 									<div class="rdiff-held" data-held>
 										<div style="font-size:11.5px;color:var(--watch)">{t('i2_rd_held_h')}</div>
 										{#each rdiff.heldGroups as g (g.key)}
@@ -1117,7 +1117,7 @@
 																<dt>{kindWord('i2_rd_f_', c.field)}</dt>
 																<dd>
 																	<span>{t('i2_rd_kept')} · {c.before ?? '—'}</span>
-																	<span class="dim">{t('i2_rd_refused')} · {c.after ?? '—'}</span>
+																	{#if c.after !== null}<span class="dim">{t('i2_rd_refused')} · {c.after}</span>{/if}
 																</dd>
 															{/each}
 														</dl>

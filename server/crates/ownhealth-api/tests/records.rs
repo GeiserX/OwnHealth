@@ -628,6 +628,50 @@ async fn a_typed_code_survives_a_unit_only_correction() -> R {
     Ok(())
 }
 
+/// Issue 397: the correction form sends the row's code back with every correction. That echo is not a
+/// code the person typed: a code an alias gave stays unpinned, so a later alias change still reaches
+/// the row on rederive, and a code the person typed stays pinned.
+#[tokio::test]
+async fn an_echoed_code_pins_only_a_row_that_was_pinned() -> R {
+    let a = app().await?;
+    let row_of = |v: &Value| Uuid::parse_str(v["id"].as_str().unwrap_or_default());
+    for (typed, day) in [(false, "2026-03-02"), (true, "2026-03-03")] {
+        let mut body = json!({"name": "Glucosa", "value": "92", "unit": "mg/dL", "date": day});
+        if typed {
+            body["loinc"] = json!("2345-7");
+        }
+        let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+        assert_eq!(s, StatusCode::CREATED, "{first}");
+        let entry = get_observation(&mut *a.rt.pool.acquire().await?, row_of(&first)?)
+            .await?
+            .expect("the entry");
+        let pinned =
+            |o: &ownhealth_core::observations::Observation| o.ref_basis.as_ref().is_some_and(|b| b.keep_identity);
+        assert!(entry.loinc.is_some(), "the name gives a code: {:?}", entry.loinc);
+        assert_eq!(pinned(&entry), typed, "{:?}", entry.ref_basis);
+        let (s, fixed) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({"name": "Glucosa", "value": "93", "unit": "mg/dL", "date": day, "loinc": entry.loinc,
+                   "corrects": first["id"], "reason": "typo"}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{fixed}");
+        let row = get_observation(&mut *a.rt.pool.acquire().await?, row_of(&fixed)?)
+            .await?
+            .expect("the correction");
+        assert_eq!(row.loinc, entry.loinc);
+        assert_eq!(
+            pinned(&row),
+            typed,
+            "an echoed code changes no pin: {:?}",
+            row.ref_basis
+        );
+    }
+    Ok(())
+}
+
 /// A correction from the biomarker screen names only the day it shows: the corrected value keeps the
 /// time it was drawn, so two draws on one day keep their order. A correction to another day is dated
 /// that day.

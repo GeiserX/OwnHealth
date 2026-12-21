@@ -122,22 +122,24 @@ pub struct DateOrderChange {
     pub dates: Check,
     /// Rows that waited only for their dates and are now accepted.
     pub released: Vec<Uuid>,
-    /// Rows still waiting for a person, with their new dates and reasons.
+    /// Rows the caller may see that still wait for a person, with their new dates and reasons.
     pub held: Vec<Uuid>,
 }
 
 /// Choose the order of the printed dates of `document_id`, under the document's change lock, by a
 /// caller who may review it. Stores the choice, dates the document's open candidate rows again in it,
-/// and accepts in `user_id`'s name each row that `may_release` admits and that the import's own rule
+/// and accepts in `user_id`'s name each row that `may_see` admits and that the import's own rule
 /// would now auto-accept, unless the same or a different value is already stored for its new date.
 /// Accepted and rejected rows stay as they are. A second call with the same order changes nothing.
+/// Only rows `may_see` admits are named in the answer: a row the caller cannot see is dated again,
+/// never accepted, and never listed.
 pub async fn set_date_order(
     conn: &mut PgConnection,
     document_id: Uuid,
     order: DateOrder,
     user_id: Uuid,
     threshold: f64,
-    may_release: &(dyn Fn(&ReviewItem) -> bool + Sync),
+    may_see: &(dyn Fn(&ReviewItem) -> bool + Sync),
 ) -> Result<DateOrderChange> {
     let row = sqlx::query("select profile_id, flags, provider_name from document where id = $1")
         .bind(document_id)
@@ -155,6 +157,9 @@ pub async fn set_date_order(
         .await?;
     let c = reading(&stored.printed, stored.short_year, order);
     let (when, dates, date_flags) = date_check(&c, birth);
+    // the import matched the person on the birth date as it read it then: a birth date the chosen
+    // order reads as another day than the profile's is not this person's until a person says so
+    let birth_mismatch = matches!((c.birth_date, birth), (Some(read), Some(own)) if read != own);
     let open: Vec<ReviewItem> = sqlx::query_as(
         "select * from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open' \
          order by created_at, id",
@@ -171,7 +176,7 @@ pub async fn set_date_order(
         held: Vec::new(),
     };
     if !out.changed {
-        out.held = open.iter().map(|i| i.id).collect();
+        out.held = open.iter().filter(|i| may_see(i)).map(|i| i.id).collect();
         return Ok(out);
     }
     // `flags.dates` (#453) follows the dates check in the chosen order, as the import writes it: the
@@ -196,10 +201,15 @@ pub async fn set_date_order(
             serde_json::from_value(payload.get("checks").cloned().unwrap_or(Value::Null)).unwrap_or_default();
         // only rows the PDF import dated carry its `dates` check; any other row is not this choice's
         let Some(slot) = checks.iter_mut().find(|ch| ch.name == "dates") else {
-            out.held.push(item.id);
+            if may_see(&item) {
+                out.held.push(item.id);
+            }
             continue;
         };
         *slot = dates.clone();
+        // a stored result the import found on the old date says nothing about the new one: the
+        // duplicate and conflict checks are made again below, on the new date
+        checks.retain(|ch| !matches!(ch.name.as_str(), "duplicate" | "conflict"));
         let mut obs = ObservationIn::from_json(payload.get("observation").cloned().unwrap_or(Value::Null))?;
         if let Some(w) = when {
             obs.effective_at = w.and_utc().fixed_offset();
@@ -218,24 +228,24 @@ pub async fn set_date_order(
             }
         }
         let text = |p: &Map<String, Value>, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let (allowance, identity) = (text(&payload, "allowance"), text(&payload, "identity"));
+        let allowance = text(&payload, "allowance");
+        let identity = if birth_mismatch {
+            "mismatch".to_string()
+        } else {
+            text(&payload, "identity")
+        };
         let row_conf = payload
             .get("row_conf")
             .and_then(Value::as_f64)
             .or(item.row_conf.map(f64::from))
             .unwrap_or(0.0);
-        let mut release = auto_accept(row_conf, &checks, &allowance, &identity, threshold).auto
-            && may_release(&item)
-            && !ownhealth_core::review::archive_pdf(&item);
-        if release {
-            // the import's dedup at the new date: a result already stored for it waits for a person
-            if let Some(check) = stored_for_date(&mut *conn, &obs, provider.as_deref(), time_known, document_id).await?
-            {
-                checks.push(check);
-                release = false;
-            }
+        // the import's dedup at the new date: a result already stored for it waits for a person
+        if let Some(check) = stored_for_date(&mut *conn, &obs, provider.as_deref(), time_known, document_id).await? {
+            checks.push(check);
         }
         let decision = auto_accept(row_conf, &checks, &allowance, &identity, threshold);
+        let visible = may_see(&item);
+        let release = decision.auto && visible && !ownhealth_core::review::archive_pdf(&item);
         payload.insert("observation".into(), serde_json::to_value(&obs)?);
         payload.insert("checks".into(), serde_json::to_value(&checks)?);
         payload.insert("why_not".into(), json!(decision.why_not));
@@ -255,7 +265,7 @@ pub async fn set_date_order(
         if release {
             ownhealth_core::review::accept(&mut *conn, item.id, user_id, None).await?;
             out.released.push(item.id);
-        } else {
+        } else if visible {
             out.held.push(item.id);
         }
     }
