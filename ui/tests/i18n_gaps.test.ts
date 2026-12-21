@@ -84,3 +84,9 @@ test('a count of one reads as one: each count message has its singular and is sa
 		}
 	}
 });
+
+test('the German singular of a withheld count names what is withheld (#490)', () => {
+	const de = LANGS.find((l) => l.code === 'de')!.table as Record<string, string>;
+	assert.match(de.gap_withheld_one, /^\{n\} weiterer Eintrag braucht \{scopes\}/);
+	assert.match(de.gap_withheld, /^\{n\} weitere brauchen \{scopes\}/);
+});

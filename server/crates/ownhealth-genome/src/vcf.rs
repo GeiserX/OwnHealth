@@ -26,6 +26,10 @@ pub struct Record {
     pub pos: i64,
     /// 1-based closed end: INFO/END, else POS + len(REF) - 1 (pysam's `stop`).
     pub end: i64,
+    /// The last base the record may touch, for gating lookups: INFO/END when given; else, for a
+    /// symbolic allele such as `<DEL>`, POS + |SVLEN|, or `UNKNOWN_REACH` when neither is given (the
+    /// file does not say how far it goes); else `end`.
+    pub reach: i64,
     /// None for `.`.
     pub id: Option<String>,
     pub reference: String,
@@ -35,6 +39,10 @@ pub struct Record {
     /// The first sample's values, None when the file has no sample column.
     pub sample: Option<Vec<String>>,
 }
+
+/// The reach of a symbolic allele with neither END nor SVLEN: past every contig, so a gate withholds it
+/// whenever a withheld gene lies anywhere after it.
+pub const UNKNOWN_REACH: i64 = i64::MAX;
 
 impl Record {
     pub fn parse(line: &str) -> Option<Record> {
@@ -49,11 +57,33 @@ impl Record {
         } else {
             cols[4].split(',').map(str::to_string).collect()
         };
-        let info_end = cols[7]
-            .split(';')
-            .find_map(|kv| kv.strip_prefix("END="))
-            .and_then(|v| v.parse::<i64>().ok());
+        let info = |key: &str| cols[7].split(';').find_map(|kv| kv.strip_prefix(key));
+        let info_end = info("END=").and_then(|v| v.parse::<i64>().ok());
         let end = info_end.unwrap_or(pos + reference.len().max(1) as i64 - 1);
+        // SVLEN has one value per allele (Number=A) and is negative for a deletion. A symbolic allele
+        // whose length is missing (`.`), unparsable or unrepresentable has an unknown reach; a file that
+        // writes one SVLEN for several alleles applies it to each. The longest reach counts.
+        let lens: Vec<&str> = info("SVLEN=").map_or_else(Vec::new, |v| v.split(',').collect());
+        let reach_of = |i: usize| -> i64 {
+            let raw = match lens.len() {
+                n if n == alts.len() => lens.get(i),
+                1 => lens.first(),
+                _ => None,
+            };
+            raw.and_then(|n| n.parse::<i64>().ok())
+                .and_then(i64::checked_abs)
+                .map_or(UNKNOWN_REACH, |len| pos.saturating_add(len))
+        };
+        let reach = match info_end {
+            Some(e) => e.max(pos),
+            None => alts
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.starts_with('<') && *a != "<NON_REF>" && *a != "<*>")
+                .map(|(i, _)| reach_of(i))
+                .max()
+                .map_or(end, |r| r.max(end)),
+        };
         let format = cols
             .get(8)
             .map_or_else(Vec::new, |f| f.split(':').map(str::to_string).collect());
@@ -62,6 +92,7 @@ impl Record {
             chrom: cols[0].to_string(),
             pos,
             end,
+            reach,
             id: (cols[2] != ".").then(|| cols[2].to_string()),
             reference,
             alts,
@@ -267,10 +298,11 @@ impl VcfFile {
                 if line.starts_with('#') {
                     continue;
                 }
+                // By reach: a structural variant sized by SVLEN ends past its own `end`.
                 if let Some(rec) = Record::parse(&line)
                     && rec.chrom == name
                     && rec.pos <= end
-                    && rec.end >= start
+                    && rec.reach >= start
                 {
                     out.push(rec);
                 }
@@ -279,14 +311,18 @@ impl VcfFile {
         Ok(Some(out))
     }
 
-    /// The first of `names` the index knows, fetched; empty when none is known.
+    /// Every one of `names` the index knows, fetched and merged in position order; empty when none is
+    /// known. A file may write one chromosome as both `17` and `chr17`: taking only the first spelling
+    /// it knows would let one record under that spelling hide every record under the other.
     pub fn fetch(&mut self, names: &[String], start: i64, end: i64) -> io::Result<Vec<Record>> {
+        let mut out = Vec::new();
         for name in names {
             if let Some(records) = self.fetch_contig(name, start, end)? {
-                return Ok(records);
+                out.extend(records);
             }
         }
-        Ok(Vec::new())
+        out.sort_by_key(|r| r.pos);
+        Ok(out)
     }
 }
 
@@ -328,7 +364,30 @@ pub fn write_indexed(header: &[String], lines: &[String]) -> io::Result<(Vec<u8>
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_LINE, read_line_bounded};
+    use super::{MAX_LINE, Record, UNKNOWN_REACH, read_line_bounded};
+
+    #[test]
+    fn a_symbolic_allele_reaches_as_far_as_end_or_svlen_says() {
+        let reach = |alt: &str, info: &str| {
+            Record::parse(&format!("chr1\t1000\t.\tN\t{alt}\t50\tPASS\t{info}\tGT\t0/1")).map(|r| (r.end, r.reach))
+        };
+        assert_eq!(reach("<DEL>", "END=3000;SVLEN=-9000"), Some((3000, 3000)));
+        // pysam's stop stays POS + len(REF) - 1; only the reach follows SVLEN.
+        assert_eq!(reach("<DEL>", "SVTYPE=DEL;SVLEN=-1500"), Some((1000, 2500)));
+        assert_eq!(reach("<DUP>,<DEL>", "SVLEN=200,-1500"), Some((1000, 2500)));
+        assert_eq!(reach("<DEL>", "SVTYPE=DEL"), Some((1000, UNKNOWN_REACH)));
+        assert_eq!(reach("A", "SVLEN=-1500"), Some((1000, 1000)));
+        assert_eq!(reach("<NON_REF>", "."), Some((1000, 1000)));
+        // A missing or unrepresentable length of a symbolic allele leaves its reach unknown; a sequence
+        // allele's `.` does not.
+        assert_eq!(reach("<DUP>,<DEL>", "SVLEN=100,."), Some((1000, UNKNOWN_REACH)));
+        assert_eq!(reach("A,<DEL>", "SVLEN=.,-1500"), Some((1000, 2500)));
+        assert_eq!(
+            reach("<DEL>", "SVLEN=-9223372036854775808"),
+            Some((1000, UNKNOWN_REACH))
+        );
+        assert_eq!(reach("<DUP>,<DEL>", "SVLEN=-1500"), Some((1000, 2500)));
+    }
 
     #[test]
     fn a_line_past_the_bound_is_refused() {

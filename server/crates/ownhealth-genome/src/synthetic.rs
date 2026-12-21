@@ -518,6 +518,8 @@ pub struct VcfRow {
     pub dp: i64,
     pub gq: i64,
     pub end: Option<i64>,
+    /// INFO/SVLEN of a symbolic allele written without END.
+    pub svlen: Option<i64>,
 }
 
 impl VcfRow {
@@ -532,6 +534,7 @@ impl VcfRow {
             dp: 30,
             gq: 60,
             end: None,
+            svlen: None,
         }
     }
 
@@ -553,6 +556,11 @@ impl VcfRow {
 
     pub fn block_end(mut self, end: i64) -> VcfRow {
         self.end = Some(end);
+        self
+    }
+
+    pub fn svlen(mut self, len: i64) -> VcfRow {
+        self.svlen = Some(len);
         self
     }
 }
@@ -601,7 +609,11 @@ pub fn write_vcf(name: &str, rows: &[VcfRow], sample: &str) -> io::Result<RawFil
                     "GT:DP:GQ:MIN_DP",
                     format!("{}:{}:{}:{}", r.gt, r.dp, r.gq, r.dp),
                 ),
-                None => (".".to_string(), "GT:DP:GQ", format!("{}:{}:{}", r.gt, r.dp, r.gq)),
+                None => (
+                    r.svlen.map_or_else(|| ".".to_string(), |n| format!("SVLEN={n}")),
+                    "GT:DP:GQ",
+                    format!("{}:{}:{}", r.gt, r.dp, r.gq),
+                ),
             };
             [
                 r.chrom.as_str(),

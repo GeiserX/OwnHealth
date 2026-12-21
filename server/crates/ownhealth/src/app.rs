@@ -416,6 +416,25 @@ impl Background {
     }
 }
 
+/// Queue the re-derivation of every profile whose stored lab rows an earlier normalizer or table
+/// version derived (issue 391), so an upgrade that reads a name or a unit anew moves the rows stored
+/// before it. The job workers, here or in `ownhealth worker`, run them. A failure is logged and the
+/// start goes on: the next start queues them again.
+async fn rederive_outdated(rt: &Runtime) {
+    let queued = async {
+        let mut conn = rt.pool.acquire().await?;
+        ownhealth_normalize::enqueue_outdated(&mut conn).await
+    };
+    match queued.await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            profiles = n,
+            "queued the re-derivation of rows an earlier version derived"
+        ),
+        Err(e) => tracing::warn!(error = %e, "could not queue the re-derivation of rows an earlier version derived"),
+    }
+}
+
 /// The lifespan steps before serving: migrations, the demo seed, the job workers.
 pub async fn start(rt: &Runtime) -> Result<Background, Error> {
     if rt.settings.run_migrations {
@@ -438,6 +457,7 @@ pub async fn start(rt: &Runtime) -> Result<Background, Error> {
     if rt.settings.demo {
         demo::seed_demo(&rt.pool, &rt.settings, &rt.blobs, false).await?;
     }
+    rederive_outdated(rt).await;
     let (stop, rx) = watch::channel(false);
     let mut workers = if rt.settings.run_jobs {
         let mut w = jobs::start_workers(&rt.job_context(), rx.clone());

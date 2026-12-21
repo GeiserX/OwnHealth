@@ -190,6 +190,24 @@
       "it": "Non valutato",
       "pt": "Não avaliado"
     },
+    "side.not_read": {
+      "en": "Not assessed: part of the file is not read yet",
+      "es": "No evaluado: parte del archivo aún no se ha leído",
+      "de": "Nicht untersucht: ein Teil der Datei ist noch nicht gelesen",
+      "fr": "Non évalué : une partie du fichier n'est pas encore lue",
+      "ca": "No avaluat: part del fitxer encara no s'ha llegit",
+      "it": "Non valutato: parte del file non è ancora stata letta",
+      "pt": "Não avaliado: parte do ficheiro ainda não foi lida"
+    },
+    "import_again": {
+      "en": "The genome file of {name} holds structural findings that an older OwnHealth did not read. Importing the same file again reads them; until then, the genes they name read as not assessed.",
+      "es": "El archivo genómico de {name} contiene hallazgos estructurales que una versión anterior de OwnHealth no leyó. Importar de nuevo el mismo archivo los lee; hasta entonces, los genes que nombran figuran como no evaluados.",
+      "de": "Die Genomdatei von {name} enthält strukturelle Befunde, die eine ältere OwnHealth-Version nicht gelesen hat. Ein erneuter Import derselben Datei liest sie; bis dahin gelten die betroffenen Gene als nicht untersucht.",
+      "fr": "Le fichier génomique de {name} contient des résultats structurels qu'une ancienne version d'OwnHealth n'a pas lus. Un nouvel import du même fichier les lit ; d'ici là, les gènes concernés figurent comme non évalués.",
+      "ca": "El fitxer genòmic de {name} conté troballes estructurals que una versió anterior d'OwnHealth no va llegir. Una nova importació del mateix fitxer les llegeix; fins aleshores, els gens afectats figuren com a no avaluats.",
+      "it": "Il file genomico di {name} contiene risultati strutturali che una versione precedente di OwnHealth non ha letto. Una nuova importazione dello stesso file li legge; fino ad allora, i geni interessati risultano non valutati.",
+      "pt": "O ficheiro genómico de {name} contém resultados estruturais que uma versão anterior do OwnHealth não leu. Uma nova importação do mesmo ficheiro lê-os; até lá, os genes em causa figuram como não avaliados."
+    },
     "side.no_genome": {
       "en": "No genome data",
       "es": "Sin datos genómicos",

@@ -99,7 +99,9 @@ test('a diagnosis can be resolved with no date and marked as suspected, and an a
 	await expect(penicillin.locator('.chip')).toHaveCount(0);
 
 	// a drug check lists it as a suspicion too
-	await page.goto('/drug-check?lang=es&drug=clopidogrel');
+	await page.goto('/drug-check?lang=es');
+	await page.getByRole('textbox', { name: 'Nombre del fármaco, por ejemplo clopidogrel' }).fill('clopidogrel');
+	await page.getByRole('textbox', { name: 'Nombre del fármaco, por ejemplo clopidogrel' }).press('Enter');
 	const allergies = page.locator('section', { has: page.getByRole('heading', { name: 'Alergias e intolerancias' }) });
 	await expect(allergies.locator('div', { hasText: 'Látex sintético' }).locator('.chip')).toHaveText('sospecha, sin confirmar');
 });
