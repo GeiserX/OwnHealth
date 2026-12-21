@@ -214,6 +214,8 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 		const row = rows.get(key);
 		if (!row) {
 			const first = { ...f, hla_markers: [marker] };
+			// The first marker raises the row's call state as every later one does, so the order never matters.
+			if (marker.present === true) (first as HlaLike).call_state = 'alt';
 			rows.set(key, first);
 			out.push(first);
 			continue;

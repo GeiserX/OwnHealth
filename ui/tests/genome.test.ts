@@ -139,6 +139,21 @@ test('one HLA row per gene: the typing once, every tested allele, the lowest con
 	assert.equal(rows[2].hla_markers?.length, 1);
 });
 
+test('an HLA row reads alt when any marker is present, the first one included, in any order', () => {
+	const hla = (id: string, marker: string, present: boolean) => ({
+		id,
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'medium',
+		call_state: null,
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker, present }
+	});
+	const markers = [hla('f_1', 'HLA-B*57:01', true), hla('f_2', 'HLA-B*58:01', false)];
+	assert.equal(groupHla(markers)[0].call_state, 'alt');
+	assert.equal(groupHla([...markers].reverse())[0].call_state, 'alt');
+	assert.equal(markers[0].call_state, null, 'the finding itself is not changed');
+});
+
 test('an HLA row keeps each marker source and every typing whole', () => {
 	const hla = (id: string, src: string, marker: string, alleles: string[]) => ({
 		id,
