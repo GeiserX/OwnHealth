@@ -108,12 +108,13 @@ fi
 
 say "Starting OwnHealth"
 docker compose up -d
-# The address and port Compose published for the app's 8080, as `docker compose port` reports them.
-published=$(docker compose port app 8080 2>/dev/null | tail -1)
-if [ -z "$published" ]; then
+# The address and port Compose published for the app's 8080, as `docker compose port` reports them. A
+# failed lookup prints its own error and then this diagnostic, instead of a silent exit under set -e.
+if ! ports=$(docker compose port app 8080) || [ -z "$ports" ]; then
   echo "Compose did not publish the app's port 8080. Look at: docker compose ps -a; docker compose logs app" >&2
   exit 1
 fi
+published=$(printf '%s\n' "$ports" | tail -1)
 port=${published##*:}
 host=${published%:*}
 case $host in ''|0.0.0.0|'[::]'|::) host=127.0.0.1 ;; esac

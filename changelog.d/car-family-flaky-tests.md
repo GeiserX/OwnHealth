@@ -1,0 +1,1 @@
+- **A file landing that is stopped partway no longer finishes its hold.** A stopped landing now ends before it writes to the database, and three tests that failed now and then on a busy runner were fixed at their cause: the dropped-landing check, the MCP latency budget and the genome leak check in the review queue.

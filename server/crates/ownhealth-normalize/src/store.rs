@@ -322,6 +322,40 @@ pub async fn has_fhir_bounds(conn: &mut PgConnection, obs_id: Uuid) -> Result<bo
     .await?)
 }
 
+/// The rows a stored observation's timing came from: itself, and each row it superseded for as long
+/// as the instant and its zone stayed the same. `$1` is the observation's id.
+const SAME_TIMING_CHAIN: &str = "with recursive chain (id, src_id, supersedes, effective_at, off) as ( \
+         select id, src_id, supersedes, effective_at, effective_offset_minutes from observation \
+         where id = $1 and effective_precision = 'exact' \
+         union \
+         select p.id, p.src_id, p.supersedes, p.effective_at, p.effective_offset_minutes \
+         from observation p join chain c on p.id = c.supersedes \
+         where p.effective_precision = 'exact' and p.effective_at = c.effective_at \
+           and p.effective_offset_minutes is not distinct from c.off \
+     )";
+
+/// True when `obs_id`'s exact time is a FHIR measurement instant: it, or a row it corrected without
+/// moving that time, came from `fhir_import`. A value-only correction keeps the instant it was sent
+/// with, so duplicates are still matched by instant, never by wall clock (#433).
+pub async fn fhir_timing(conn: &mut PgConnection, obs_id: Uuid) -> Result<bool> {
+    // only constant text is formatted in: the id is bound
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        "{SAME_TIMING_CHAIN} select exists (select 1 from chain c join src s on s.id = c.src_id \
+         where s.kind = 'fhir_import')"
+    )))
+    .bind(obs_id)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// Whether a row keeps the exact time, zone included, of the stored row it corrects.
+fn same_instant(timing: EffectiveTiming, old: &Observation) -> bool {
+    timing.precision() == ownhealth_core::observations::EffectivePrecision::Exact
+        && old.effective_precision == "exact"
+        && timing.at() == old.effective_at
+        && old.effective_offset_minutes == i16::try_from(timing.at().offset().local_minus_utc() / 60).ok()
+}
+
 /// Whether a stored row's code came from its source: a structured import, or a FHIR file a person
 /// accepted. Replay and corrections keep such a code, and the method it names, as received.
 pub fn received(accepted_by: &str, src_kind: Option<&str>) -> bool {
@@ -680,7 +714,13 @@ async fn normalize_with_previous(
         derived.alias_group.clone_from(&old.alias_group);
         derived.method.clone_from(&old.method);
     }
-    checks.extend(duplicates(&mut *conn, row, &derived, &pv, received.is_some(), reviewer).await?);
+    // A correction that keeps a FHIR reading's instant keeps its FHIR timing too (#433).
+    let fhir = match previous {
+        _ if received.is_some() => true,
+        Some(old) if same_instant(row.timing, old) => fhir_timing(&mut *conn, old.id).await?,
+        _ => false,
+    };
+    checks.extend(duplicates(&mut *conn, row, &derived, &pv, fhir, reviewer).await?);
     let mut basis = resolved.basis().clone();
     if keep_prev_identity {
         basis.keep_identity = true;
@@ -776,10 +816,11 @@ async fn duplicates(
     reviewer: Option<&Permission>,
 ) -> Result<Vec<Check>> {
     let (profile_id, effective_at, document_id) = (row.profile_id, row.timing.at(), row.document_id);
-    // Two exact FHIR times match only by instant. Other sources also match by the same wall-clock
-    // time when at least one side is stored at +00:00 (a PDF prints its time without a zone and is
-    // stored there); two times with real, different zones never match by wall clock. Any other
-    // pair matches by calendar day. A legacy row ('unspecified', on either side) has no zone, so no
+    // Two exact FHIR times match only by instant, also after a correction kept a FHIR row's instant
+    // (the chain below, as `fhir_timing` reads it for the incoming row). Other sources also match by
+    // the same wall-clock time when at least one side is stored at +00:00 (a PDF prints its time
+    // without a zone and is stored there); two times with real, different zones never match by wall
+    // clock. Any other pair matches by calendar day. A legacy row ('unspecified', on either side) has no zone, so no
     // day rule is right for it: it keeps the old rule, 24 hours either side of the incoming
     // instant, bound as fixed instants so the session's time zone never changes the window.
     let rows: Vec<Accepted> = sqlx::query_as(
@@ -789,7 +830,16 @@ async fn duplicates(
          and superseded_at is null and case \
            when effective_precision = 'unspecified' or $4 = 'unspecified' then effective_at between $5 and $6 \
            when effective_precision = 'exact' and $4 = 'exact' then effective_at = $3 \
-             or ((not $10 or not exists (select 1 from src where src.id = observation.src_id and src.kind = 'fhir_import')) \
+             or ((not $10 or not exists ( \
+                 with recursive chain (id, src_id, supersedes, effective_at, off) as ( \
+                   select observation.id, observation.src_id, observation.supersedes, observation.effective_at, \
+                     observation.effective_offset_minutes \
+                   union \
+                   select p.id, p.src_id, p.supersedes, p.effective_at, p.effective_offset_minutes \
+                   from observation p join chain c on p.id = c.supersedes \
+                   where p.effective_precision = 'exact' and p.effective_at = c.effective_at \
+                     and p.effective_offset_minutes is not distinct from c.off) \
+                 select 1 from chain c join src s on s.id = c.src_id where s.kind = 'fhir_import')) \
                and (effective_offset_minutes = 0 or $9 = 0) \
                and (effective_at at time zone 'UTC') + effective_offset_minutes * interval '1 minute' = $7) \
            else effective_date = $8 end \

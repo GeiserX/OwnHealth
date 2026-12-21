@@ -242,6 +242,9 @@ async fn status(
 struct Shown {
     src: HashMap<String, Value>,
     labs: HashMap<Uuid, DocIssuer>,
+    /// The lab a person named on a value typed by hand, by source: their own words, read with the
+    /// value's own scope, never a document's issuer.
+    typed_labs: HashMap<String, String>,
 }
 
 impl Shown {
@@ -253,12 +256,21 @@ impl Shown {
             .into_iter()
             .collect();
         let labs = document_issuers(&mut *conn, &docs_of(rows.iter().copied())).await?;
+        let typed_labs: Vec<(String, String)> =
+            sqlx::query_as("select id, lab from src where id = any($1) and kind = 'manual' and lab is not null")
+                .bind(&src_ids)
+                .fetch_all(&mut *conn)
+                .await?;
         let src = src_labels(&mut *conn, perm, &src_ids)
             .await?
             .into_iter()
             .map(|(id, label)| (id, json!(label)))
             .collect();
-        Ok(Shown { src, labs })
+        Ok(Shown {
+            src,
+            labs,
+            typed_labs: typed_labs.into_iter().collect(),
+        })
     }
 
     /// The source label of row `r`.
@@ -268,10 +280,14 @@ impl Shown {
 
     /// The lab of row `r` as `perm` may see it.
     fn lab(&self, perm: &Permission, r: &Observation) -> Value {
-        r.document_id
-            .and_then(|d| self.labs.get(&d))
-            .and_then(|i| i.shown(perm))
-            .map_or(Value::Null, |l| json!(l))
+        match r.document_id {
+            Some(d) => self
+                .labs
+                .get(&d)
+                .and_then(|i| i.shown(perm))
+                .map_or(Value::Null, |l| json!(l)),
+            None => self.typed_labs.get(&r.src_id).map_or(Value::Null, |l| json!(l)),
+        }
     }
 }
 

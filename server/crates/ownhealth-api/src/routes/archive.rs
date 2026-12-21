@@ -195,7 +195,9 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
         // the LOINC code it picks for the group, so CA 125's printed U/mL reads as [arb'U]/mL there too.
         use ownhealth_normalize::resolve;
         // Text it cannot read is not an empty cell: a ratio or an INR takes no unit from it (issue 383).
-        let (printed, unread) = ownhealth_normalize::units::read_unit_cell(None, lab.unit.as_deref());
+        // A unit code the row states is read first, as the structured import reads its source (#431).
+        let (printed, unread) =
+            ownhealth_normalize::units::read_unit_cell(lab.unit_code.as_deref(), lab.unit.as_deref());
         let specimen = resolve::specimen_code(lab.specimen.as_deref())
             .or_else(|| resolve::specimen_from_name(&ownhealth_normalize::tables::fold(&lab.name)).map(String::from));
         let methods = resolve::group_methods(&lab.alias_group);
@@ -300,6 +302,10 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
     })
 }
 
+/// The reasons that hold an archive PDF row only for its unit (text the normalizer cannot read, or a
+/// unit of another dimension). Such a row can still cite a saved reading that matches it exactly.
+const HELD_FOR_UNIT: [&str; 2] = ["unit_dimension_mismatch", "unit_unconvertible"];
+
 pub(super) fn is_sidecar(doc: &Doc) -> bool {
     doc.row
         .get("flags")
@@ -351,18 +357,28 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
         entry.document_id = Some(id);
         if identity == Some("mismatch") {
             entry.outcome = Outcome::SourceUnavailable;
-        } else if item.reasons.iter().all(|reason| reason == "identity_missing") {
+        } else if item
+            .reasons
+            .iter()
+            .all(|reason| reason == "identity_missing" || HELD_FOR_UNIT.contains(&reason.as_str()))
+        {
+            // A row held for its unit is still compared, so it can cite a saved reading it matches
+            // exactly. It is never saved as a new reading from here, and a match needs its own approval.
+            let held = item
+                .reasons
+                .iter()
+                .any(|reason| HELD_FOR_UNIT.contains(&reason.as_str()));
             entry.identity_confirmed =
-                identity == Some("matched") && item.row_conf.is_some_and(|confidence| confidence >= 0.95);
+                !held && identity == Some("matched") && item.row_conf.is_some_and(|confidence| confidence >= 0.95);
             entry.lab = Some(lab.clone());
-            candidates.push((entries.len(), lab));
+            candidates.push((entries.len(), lab, held));
         }
         entry.pdf = Some(item);
         entries.push(entry);
     }
     let comparisons: Vec<_> = candidates
         .iter()
-        .map(|(index, lab)| ComparisonInput {
+        .map(|(index, lab, _)| ComparisonInput {
             kind: RecordKind::Observation,
             lab: Some(lab),
             provider,
@@ -372,13 +388,16 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
         })
         .collect();
     let compared = archive::compare_many(conn, perm, &comparisons).await?;
-    for ((index, _), comparison) in candidates.iter().zip(compared.rows) {
+    for ((index, _, held), comparison) in candidates.iter().zip(compared.rows) {
         let entry = &mut entries[*index];
         entry.outcome = comparison.outcome;
         entry.matches = comparison.matches;
         entry.matches_truncated = comparison.matches_truncated;
         if entry.outcome == Outcome::Unmatched {
-            if !perm.may_read_sensitive("read:labs") {
+            if *held {
+                // nothing saved to cite: the row stays held for a person, as before
+                entry.outcome = Outcome::Skipped;
+            } else if !perm.may_read_sensitive("read:labs") {
                 entry.outcome = Outcome::Skipped;
                 entry.reasons.push("needs_scope".into());
             } else if !entry.identity_confirmed {
