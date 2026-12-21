@@ -107,6 +107,10 @@
 		try {
 			await withdrawGenomeFinding(slug, id, wdReason.trim());
 			if (draft) withdrawing = draftAfterSubmit(withdrawing, draft);
+			if (lookedUp === slug) {
+				lookup.clear();
+				lookedUp = null;
+			}
 			load();
 		} catch (e) {
 			actionError = errText(e);
@@ -122,6 +126,10 @@
 		actionError = null;
 		try {
 			await restoreGenomeFinding(slug, w.fact_id, w.withdrawal_id);
+			if (lookedUp === slug) {
+				lookup.clear();
+				lookedUp = null;
+			}
 			load();
 		} catch (e) {
 			actionError = errText(e);
