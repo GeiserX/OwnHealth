@@ -323,6 +323,40 @@ async fn add_password(
     let rule = email::add_pdf_password(&mut tx, &sb, id, &password, b.label.as_deref()).await?;
     // the sender's locked PDFs already waiting in review get the new password at once
     let unlocked = email::retry_locked(&mut tx, &rt.blobs, &sb, id).await?;
+    write_audit(
+        &mut tx,
+        &AuditEvent {
+            actor_id: p.user_id,
+            tool: Some("inbox".into()),
+            profile_id: Some(profile),
+            resource_type: Some("pdf_password_rule".into()),
+            resource_ids: Some(vec![rule.to_string()]),
+            ..AuditEvent::new("user", "ui", "pdf_password.add")
+        },
+    )
+    .await?;
+    // the unlocked copies are imports, recorded like an upload or a share: one row per profile, as a
+    // copy lands in the profile its original was released to
+    let imported: Vec<(Option<Uuid>, Vec<String>)> = sqlx::query_as(
+        "select profile_id, array_agg(id::text order by id) from document where id = any($1) group by profile_id",
+    )
+    .bind(&unlocked)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (profile_id, ids) in imported {
+        write_audit(
+            &mut tx,
+            &AuditEvent {
+                actor_id: p.user_id,
+                tool: Some("inbox".into()),
+                profile_id,
+                resource_type: Some("document".into()),
+                resource_ids: Some(ids),
+                ..AuditEvent::new("user", "ui", "import")
+            },
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(answer(
         StatusCode::CREATED,
