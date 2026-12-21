@@ -470,12 +470,18 @@ async fn import_locked(
     )
     .await?;
     let (effective_at, date_check, date_flags) = effective_at(&ext, &profile);
-    // what the dates check found, for the person who picks the date (#453); gone once it passes
-    sqlx::query("update document set flags = (flags - 'dates') || $1 where id = $2")
-        .bind(date_flags.map_or_else(|| json!({}), |d| json!({"dates": d})))
-        .bind(document_id)
-        .execute(&mut *conn)
-        .await?;
+    // what the dates check found, for the person who picks the date (#453); gone once it passes. The
+    // day a person picked for the report (`chosen`, with the rows they accepted on it) stays, as the
+    // collection date `update_document` kept for it
+    sqlx::query(
+        "update document set flags = (flags - 'dates') || case when flags->'dates' ? 'chosen' \
+         then jsonb_build_object('dates', coalesce($1::jsonb->'dates', '{}'::jsonb) \
+           || jsonb_build_object('chosen', flags->'dates'->'chosen')) else $1::jsonb end where id = $2",
+    )
+    .bind(date_flags.map_or_else(|| json!({}), |d| json!({"dates": d})))
+    .bind(document_id)
+    .execute(&mut *conn)
+    .await?;
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
     let (effective_precision, timing) = printed_timing(&ext.cls);
@@ -1054,7 +1060,8 @@ async fn update_document(
     sqlx::query(
         "update document set pages = $1, doc_type = coalesce(doc_type, $2), language = $3, \
          provider_name = coalesce(provider_name, $4), provider_fingerprint = $5, report_status = $6, \
-         collected_at = $7, reported_at = $8, identity_name_hash = $9, identity_birth_date = $10, \
+         collected_at = case when flags->'dates' ? 'chosen' then collected_at else $7 end, reported_at = $8, \
+         identity_name_hash = $9, identity_birth_date = $10, \
          identity_match = $11, flags = flags || $12 where id = $13",
     )
     .bind(ext.pdf.pages.len() as i32)
@@ -1856,7 +1863,7 @@ pub(crate) fn date_check(
     }
     let detail = if problems.contains(&"date_missing") && (problems.len() == 1 || c.short_year_date) {
         if c.short_year_date {
-            "a date prints a two-digit year, so no collection date was read".to_string()
+            crate::classify::SHORT_YEAR_NO_DATE.to_string()
         } else {
             crate::classify::date_problem_text("date_missing").to_string()
         }

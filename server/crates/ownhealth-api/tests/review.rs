@@ -1108,6 +1108,55 @@ async fn test_a_date_order_names_no_row_the_caller_cannot_see() -> R {
     Ok(())
 }
 
+/// #453: the day a person picked for a report stays with it. A later import of the same report keeps
+/// `flags.dates.chosen` and the collection date the accepted rows took, where it read the extraction's
+/// date again before.
+#[tokio::test]
+async fn test_a_later_import_keeps_the_day_picked_for_the_report() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let doc = unclear_order_report(&a).await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            "/review/bulk-accept",
+            Some(json!({"document_id": doc, "collected_on": "2025-03-12"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["accepted"].as_array().is_some_and(|r| !r.is_empty()),
+        "a row held only for its dates takes the day: {v}"
+    );
+    let picked = || async {
+        let (on, chosen): (String, Value) = sqlx::query_as(
+            "select to_char(collected_at at time zone 'UTC', 'YYYY-MM-DD'), \
+             coalesce(flags->'dates'->'chosen', 'null'::jsonb) from document where id = $1",
+        )
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        anyhow::Ok((on, chosen))
+    };
+    assert_eq!(picked().await?, ("2025-03-12".to_string(), json!("2025-03-12")));
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_ingest_pdf::import_pdf(&mut tx, &a.rt.blobs, doc, true).await?;
+    tx.commit().await?;
+    assert_eq!(
+        picked().await?,
+        ("2025-03-12".to_string(), json!("2025-03-12")),
+        "the import read 11 March from the page again"
+    );
+    let dates = dates_flag(&a, doc).await?;
+    assert!(
+        dates["problems"]
+            .as_array()
+            .is_some_and(|p| p.contains(&json!("date_order_unclear"))),
+        "the problems are read again: {dates}"
+    );
+    Ok(())
+}
+
 /// Carmen's connection to her hospital.
 async fn carmen_source(a: &App) -> anyhow::Result<Uuid> {
     let fam = &a.family;

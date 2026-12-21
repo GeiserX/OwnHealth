@@ -968,6 +968,22 @@ impl Classification {
     }
 }
 
+/// The import's `dates` check detail when a two-digit year left no collection date.
+pub const SHORT_YEAR_NO_DATE: &str = "a date prints a two-digit year, so no collection date was read";
+
+/// Every code [`date_problem_text`] says in English, for the wording gate.
+pub const DATE_PROBLEMS: [&str; 9] = [
+    "date_missing",
+    "date_future",
+    "report_future",
+    "before_birth",
+    "after_report",
+    "report_only",
+    "mixed_date_formats",
+    "date_order_unclear",
+    "short_year_date",
+];
+
 /// A [`Classification::date_problems`] code in English, for the check's `detail`.
 pub fn date_problem_text(code: &str) -> &'static str {
     match code {
