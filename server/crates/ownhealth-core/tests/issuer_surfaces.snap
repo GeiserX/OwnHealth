@@ -160,6 +160,13 @@ extractor: &str,
 "insert into extraction_run (document_id, engine, engine_version, extractor, extractor_version, config_hash) \
 .bind(extractor)
 
+== ownhealth-ingest-pdf/src/date_order.rs
+-- reads the document's provider only to match an already stored result at the new date, as the import does; never shown
+let row = sqlx::query("select profile_id, flags, provider_name from document where id = $1")
+let provider: Option<String> = row.try_get("provider_name")?;
+-- redates the citation label the import already wrote into the held row's src, in the same form; review reads need the document's scope
+src.insert("label".into(), json!(label));
+
 == ownhealth-ingest-pdf/src/extract.rs
 -- names the extractor of an extraction run when it is written
 pub fn extractor(&self) -> &str {
