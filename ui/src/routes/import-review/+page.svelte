@@ -40,7 +40,7 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
-	import { isGenomeDocument, uploadStartsOpen } from '#lib/logic/documents';
+	import { isGenomeDocument, scannerLayerNote, uploadStartsOpen } from '#lib/logic/documents';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
@@ -314,6 +314,8 @@
 		return [...pages].sort((a, b) => a - b);
 	});
 	const paperlessUrl = $derived(paperlessLink(doc.data?.flags));
+	// A scan whose own OCR layer was not used: the sentence the page details allow (scannerLayerNote).
+	const scanNote = $derived(doc.data && doc.data.id === docId ? scannerLayerNote(doc.data.flags, doc.data.pages_info) : null);
 	const untrusted = $derived(!!doc.data?.flags?.possible_injection || flagged.length > 0 || rows.some((r) => r.reasons.includes('possible_injection')));
 	const duplicate = $derived(rows.flatMap((i) => ((i.payload as { checks?: { reason: string | null; detail: string | null }[] }).checks ?? []).filter((c) => c.reason === 'duplicate'))[0] ?? null);
 	// #438: a PDF whose printed dates read as two days; the person picks the reading (logic/date_order.ts).
@@ -759,6 +761,9 @@
 				{#key docId}
 					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
 				{/key}
+				{#if scanNote}
+					<div class="muted" style="font-size:11.5px" role="note">{t('i2_scanner_layer_' + scanNote)}</div>
+				{/if}
 				{#if docProposals.length}
 					<div class="card" style="padding:0">{@render proposals()}</div>
 				{/if}
@@ -921,6 +926,9 @@
 			<div style="padding:10px 12px;display:flex;flex-direction:column;gap:6px">
 				{#if agentCount}
 					<div class="muted" style="font-size:11.5px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> {t('i2_agent_note')}</div>
+				{/if}
+				{#if scanNote}
+					<div class="muted" style="font-size:11.5px" role="note">{t('i2_scanner_layer_' + scanNote)}</div>
 				{/if}
 				{#if untrusted}
 					<div class="muted" style="font-size:11.5px" role="note">
@@ -1161,11 +1169,13 @@
 					{/if}
 					{#if entering === it.id && prof}
 						{@const summary = documentSummary(it.document_id)}
+						{@const entryNote = scannerLayerNote(summary?.flags, doc.data && doc.data.id === it.document_id ? doc.data.pages_info : null)}
 						<tr class="sub"><td colspan="4">
 							<div class="entry">
 								{#if it.document_id && summary && !isGenomeDocument(summary.doc_type)}<img class="scan" src={documentFileUrl(it.document_id)} alt={tf('i2_scan_alt', { doc: docName(it.document_id) || '—' })} />{/if}
 								<div style="min-width:0">
 									<div class="note" style="margin-bottom:6px">{t('i2_scan_d')}{#if enteredIds.length}{' '}<b class="p2ok">{tp('i2_scan_saved', enteredIds.length)}</b>{/if}</div>
+									{#if entryNote}<div class="muted" style="font-size:11.5px;margin-bottom:6px" role="note">{t('i2_scanner_layer_' + entryNote)}</div>{/if}
 									<ManualEntry
 										profile={prof.slug}
 										kinds={['observation', 'medication', 'immunization']}

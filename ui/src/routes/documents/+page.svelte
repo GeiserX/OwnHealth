@@ -14,7 +14,7 @@
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { day, plain } from '#lib/components/pages2/fmt';
-	import { documentYears } from '#lib/logic/documents';
+	import { documentYears, scannerLayerNote } from '#lib/logic/documents';
 	import { docsFilter } from '#lib/logic/search';
 	import { cgmDoc } from '#lib/logic/cgm_import';
 	import { t } from '#lib/i18n/index.svelte';
@@ -172,6 +172,7 @@
 							<td class="doc">
 								<DocumentFileLink id={d.id} label={plain(d.filename) || d.id.slice(0, 8)} docType={d.doc_type} profile={prof} />
 								<div class="dim tab">{provider ?? '—'} · {t('i2_pages')}: {d.pages ?? '—'}</div>
+								{#if scannerLayerNote(d.flags)}<div class="dim snip" title={t('i2_scanner_layer_unused')}>{t('i2_scanner_layer_unused')}</div>{/if}
 								{#if d.snippet}<div class="dim snip">{plain(d.snippet).replace(/<\/?b>/g, '')}</div>{/if}
 							</td>
 							<td class="wide" data-label={t('i2_provider')}>{provider ?? '—'}</td>

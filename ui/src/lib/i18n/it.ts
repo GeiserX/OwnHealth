@@ -1222,6 +1222,8 @@ export const it: Table = {
 	i2_imported: "Importato",
 	i2_flag_possible_injection: "testo non affidabile",
 	i2_flag_hidden_text: "testo nascosto",
+	i2_scanner_layer_unused: "Livello OCR del documento non utilizzato",
+	i2_scanner_layer_read: "Livello OCR del documento non utilizzato; pagina letta dall'OCR di OwnHealth",
 	i2_retract: "Ritira",
 	i2_retract_d: "I suoi valori escono dalla cartella; il file resta fino a una pulizia.",
 	i2_dt_lab_report: "Referto di laboratorio",

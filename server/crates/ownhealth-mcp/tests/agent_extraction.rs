@@ -67,10 +67,90 @@ async fn scanned_page(w: &World) -> anyhow::Result<Uuid> {
     Ok(doc.id)
 }
 
+/// A scanned LabNorte page as a scanner with built-in OCR saves it: one page image with the
+/// scanner's reading over it as invisible text (text render mode 3), and with `stamp` a visible line
+/// printed on top, as a portal's e-signature footer is. Imported with OCR off. The file is written
+/// by hand because the slip generator of `ownhealth-ingest-pdf`'s tests is not a dependency here.
+async fn scan_with_its_own_ocr_layer(w: &World, stamp: Option<&str>) -> anyhow::Result<Uuid> {
+    let stream = |dict: &str, data: &str| format!("<< {dict} /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources \
+         << /Font << /F1 5 0 R >> /XObject << /Im0 6 0 R >> >> >>"
+            .to_string(),
+        stream(
+            "",
+            &format!(
+                "q 595 0 0 842 0 0 cm /Im0 Do Q BT /F1 10 Tf 3 Tr 56 700 Td (Glucosa 92 mg/dL) Tj ET{}",
+                stamp.map_or(String::new(), |s| format!(" BT /F1 7 Tf 0 Tr 40 30 Td ({s}) Tj ET"))
+            ),
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 \
+             /Filter /ASCIIHexDecode",
+            "ff>",
+        ),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for offset in offsets {
+        pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    pdf.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .bytes(),
+    );
+    let sha =
+        w.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &pdf)?;
+    let mut c = w.conn().await?;
+    let mut d = NewDocument::upload(
+        w.family.household_id,
+        Some(w.pid("alex")),
+        &sha,
+        "application/pdf",
+        pdf.len() as i64,
+    );
+    d.filename = Some("escaneo.pdf");
+    let doc = create_document(&mut c, &d).await?;
+    // the `ocr` profile is off: the scan waits as a pending document
+    import_pdf_opts(
+        &mut c,
+        &w.rt.blobs,
+        doc.id,
+        false,
+        ImportOptions {
+            threshold: 0.95,
+            ocr: false,
+        },
+    )
+    .await?;
+    Ok(doc.id)
+}
+
 /// What lane C's OCR pass leaves on a page: a word layer of origin `ocr`.
 async fn ocr_words(w: &World, doc: Uuid, words: &[(&str, [f64; 4])]) -> R {
-    let layer = json!({"words": words.iter().map(|(t, b)| json!({
-        "text": t, "x0": b[0], "top": b[1], "x1": b[2], "bottom": b[3]})).collect::<Vec<_>>()});
+    let words = words
+        .iter()
+        .map(|(t, b)| json!({"text": t, "x0": b[0], "top": b[1], "x1": b[2], "bottom": b[3]}))
+        .collect();
+    ocr_layer(w, doc, words).await
+}
+
+/// A word layer of origin `ocr` holding exactly `words` (a word may carry a `hidden` mark).
+async fn ocr_layer(w: &World, doc: Uuid, words: Vec<Value>) -> R {
+    let layer = json!({"words": words});
     let sha = w.rt.blobs.put_bytes(
         ownhealth_core::blobs::BlobOwner::Reference,
         layer.to_string().as_bytes(),
@@ -98,6 +178,22 @@ async fn review_item(w: &World, handle: &str) -> anyhow::Result<Value> {
             .fetch_one(&w.db.pool)
             .await?,
     )
+}
+
+/// The review item of one proposed row, "Glucosa 92 mg/dL" on page 1 of `doc`.
+async fn proposed_glucose(w: &World, c: &Client, doc: Uuid) -> anyhow::Result<Value> {
+    let r = c
+        .call(
+            "propose",
+            json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": doc.to_string(), "rows": [
+                {"name": "Glucosa", "value": 92, "unit": "mg/dL", "date": "2026-11-03", "page": 1},
+            ]}}),
+        )
+        .await?;
+    anyhow::ensure!(!r.is_error, "{}", r.raw);
+    let it = review_item(w, r.sc["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+    anyhow::ensure!(it["payload"]["rows"].as_array().map(Vec::len) == Some(1), "{it}");
+    Ok(it)
 }
 
 fn extraction_token() -> Tok {
@@ -264,6 +360,97 @@ async fn an_agent_extracts_a_scanned_page_using_only_mcp() -> R {
     .fetch_one(&w.db.pool)
     .await?;
     assert_eq!(open, 3);
+    Ok(())
+}
+
+/// A scan that brings another tool's invisible text layer has stored words, but all of them are
+/// hidden and none can confirm a value. Until OwnHealth's own OCR reads the page, a proposal for it
+/// is told the page has no word layer, not that its value is missing from the page.
+#[tokio::test]
+async fn a_proposal_for_a_scan_with_only_hidden_words_reports_no_word_layer() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let doc = scan_with_its_own_ocr_layer(&w, None).await?;
+    let tok = w.token(extraction_token()).await?;
+    let c = w.connect_real(&tok).await?;
+    // the stored word layer holds the scanner's words, all of them hidden
+    let stored = ownhealth_ingest_pdf::page_words(&mut *w.conn().await?, &w.rt.blobs, doc, 1).await?;
+    assert!(
+        !stored.is_empty() && stored.iter().all(|word| word.hidden.is_some()),
+        "{stored:?}"
+    );
+
+    let it = proposed_glucose(&w, &c, doc).await?;
+    let row = &it["payload"]["rows"][0];
+    assert_eq!(row["grounding"], "ungrounded_no_word_layer", "{it}");
+    assert!(
+        row["checks"].to_string().contains("the page has no word layer yet"),
+        "{it}"
+    );
+    Ok(())
+}
+
+/// The same scan with a visible stamp printed on it stores a word a reader can see, but on a page
+/// whose text layer was not proven: the stamp confirms nothing either, so the page still has no
+/// word layer for a proposal.
+#[tokio::test]
+async fn a_proposal_for_a_stamped_scan_reports_no_word_layer() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let doc = scan_with_its_own_ocr_layer(&w, Some("Documento firmado electronicamente")).await?;
+    let tok = w.token(extraction_token()).await?;
+    let c = w.connect_real(&tok).await?;
+    let stored = ownhealth_ingest_pdf::page_words(&mut *w.conn().await?, &w.rt.blobs, doc, 1).await?;
+    assert!(
+        stored.iter().any(|word| word.hidden.is_none()) && stored.iter().any(|word| word.hidden.is_some()),
+        "the stamp is stored as a visible word beside the hidden layer: {stored:?}"
+    );
+    let word_layer: String = sqlx::query_scalar("select word_layer from document_page where document_id = $1")
+        .bind(doc)
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(word_layer, "none");
+
+    let it = proposed_glucose(&w, &c, doc).await?;
+    assert_eq!(
+        it["payload"]["rows"][0]["grounding"], "ungrounded_no_word_layer",
+        "{it}"
+    );
+    Ok(())
+}
+
+/// The other side of the rule: a page with a proven word layer still says the value was not found
+/// when it is not among the words a reader can see, even if a hidden word spells it.
+#[tokio::test]
+async fn a_value_only_hidden_words_spell_is_not_found_on_a_page_with_a_word_layer() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let doc = scanned_page(&w).await?;
+    let word = |text: &str, x0: f64, top: f64, hidden: Option<&str>| json!({"text": text, "x0": x0, "top": top, "x1": x0 + 40.0, "bottom": top + 10.0, "hidden": hidden});
+    ocr_layer(
+        &w,
+        doc,
+        vec![
+            word("Ferritina", 56.0, 150.0, None),
+            word("45", 300.0, 150.0, None),
+            word("ng/mL", 345.0, 150.0, None),
+            word("Glucosa", 56.0, 166.0, Some("white_on_white")),
+            word("92", 300.0, 166.0, Some("white_on_white")),
+            word("mg/dL", 345.0, 166.0, Some("white_on_white")),
+        ],
+    )
+    .await?;
+    let tok = w.token(extraction_token()).await?;
+    let c = w.connect_real(&tok).await?;
+    let it = proposed_glucose(&w, &c, doc).await?;
+    let row = &it["payload"]["rows"][0];
+    assert_eq!(row["grounding"], "ungrounded", "{it}");
+    assert!(
+        row["checks"]
+            .to_string()
+            .contains("value not found on the page word layer"),
+        "{it}"
+    );
     Ok(())
 }
 
