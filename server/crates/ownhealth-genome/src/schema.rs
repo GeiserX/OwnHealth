@@ -23,6 +23,8 @@ const VARIANT_CATEGORIES: [&str; 3] = ["monogenic_pathogenic", "acmg_sf", "carri
 const SINGLE_SITE_CATEGORIES: [&str; 2] = ["trait", "risk_marker"];
 const IMPUTED_R2_MEDIUM: f64 = 0.9;
 const MAX_TERM_TOKENS: usize = 6;
+/// The longest GRCh38 contig position. Facts use GRCh38 coordinates, so a variant's whole extent must fit here.
+pub const GRCH38_MAX_POS: i64 = 248_956_422;
 
 // Python's `$` also matches before one final newline; `\n?\z` keeps that.
 static CONTROL: LazyLock<Regex> = LazyLock::new(|| re(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"));
@@ -347,7 +349,9 @@ fn span_errors(at: &str, fact: &Value) -> Vec<String> {
         };
         let pos = int_of(v.get("pos"));
         // A variant reaches from pos to its end, or over its REF bases: it is in a span when it overlaps it.
-        let (_, end) = variant_extent(v);
+        let Some((_, end)) = checked_variant_extent(v) else {
+            continue;
+        };
         for (label, overlap) in &checks {
             if overlap(&chrom, pos, end).is_empty() {
                 errors.push(format!(
@@ -361,11 +365,42 @@ fn span_errors(at: &str, fact: &Value) -> Vec<String> {
     errors
 }
 
+fn extent_errors(at: &str, fact: &Value) -> Vec<String> {
+    arr(fact, "variants")
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| checked_variant_extent(v).is_none())
+        .map(|(j, _)| {
+            format!(
+                "{at}.variants[{j}]: position and variant extent must stay within GRCh38 coordinates 1..={GRCH38_MAX_POS}"
+            )
+        })
+        .collect()
+}
+
+fn checked_variant_extent(v: &Value) -> Option<(i64, i64)> {
+    let pos = int_of(v.get("pos"));
+    if !(1..=GRCH38_MAX_POS).contains(&pos) {
+        return None;
+    }
+    let ref_len: i64 = s(v, "ref").map_or(1, |r| r.len().max(1)).try_into().ok()?;
+    let over_ref = pos.checked_add(ref_len.checked_sub(1)?)?;
+    if over_ref > GRCH38_MAX_POS {
+        return None;
+    }
+    let end = v.get("end").map_or(pos, |e| int_of(Some(e)));
+    if !(pos..=GRCH38_MAX_POS).contains(&end) {
+        return None;
+    }
+    Some((pos, end.max(over_ref)))
+}
+
 /// The bases a fact's variant covers: from `pos` to its `end` (a structural variant), and at least over
 /// its REF bases (a sequence deletion such as `AC>A` covers both). Gating and validation both use it.
 pub(crate) fn variant_extent(v: &Value) -> (i64, i64) {
     let pos = int_of(v.get("pos"));
-    let over_ref = pos + s(v, "ref").map_or(1, |r| r.len().max(1) as i64) - 1;
+    let ref_len: i64 = s(v, "ref").map_or(1, |r| r.len().max(1)).try_into().unwrap_or(i64::MAX);
+    let over_ref = pos.saturating_add(ref_len.saturating_sub(1));
     let end = v.get("end").map_or(pos, |e| int_of(Some(e)));
     (pos, end.max(over_ref).max(pos))
 }
@@ -698,6 +733,7 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
         if assay == "chip_imputed" {
             errors.extend(imputed_errors(&at, fact));
         }
+        errors.extend(extent_errors(&at, fact));
         errors.extend(id_errors(&at, fact));
         errors.extend(span_errors(&at, fact));
         errors.extend(sv_errors(&at, fact, structural, chip));
