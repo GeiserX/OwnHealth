@@ -1806,7 +1806,7 @@ export const fr: Table = {
 	g_lim_unknown_not_negative: "not_on_array et not_covered signifient inconnu, pas négatif.",
 	g_lim_one_position: "Cette recherche couvre une seule position ; elle ne teste pas les autres variants du gène.",
 	g_lim_withheld_minor: "Réservé : la règle des mineurs retient ce site jusqu'à la majorité de la personne.",
-	g_lim_withheld_sensitive: "Réservé : ce site se trouve dans un gène sensible et ce profil n'affiche pas les résultats sensibles.",
+	g_lim_withheld_sensitive: "Réservé : ce site se trouve dans un gène sensible ou à proximité, et ce profil n'affiche pas les résultats sensibles.",
 	err_not_found: "Cela n'existe plus. Rechargez la page.",
 	err_blob_missing: "Un fichier enregistré manque, l'opération est donc impossible. La personne qui administre le serveur peut restaurer le fichier depuis une sauvegarde.",
 	err_upload_removed: "Cet envoi a été retiré, son examen ne peut donc pas être ajouté. Envoyez à nouveau le disque pour l'ajouter.",

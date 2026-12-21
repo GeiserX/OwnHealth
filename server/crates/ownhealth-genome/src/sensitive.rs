@@ -159,5 +159,8 @@ mod tests {
         assert_eq!(norm_chrom("23").as_deref(), Some("chrX"));
         assert_eq!(norm_chrom("MT").as_deref(), Some("chrM"));
         assert_eq!(norm_chrom("ChrM").as_deref(), Some("chrM"));
+        assert_eq!(norm_chrom("07").as_deref(), Some("chr7"));
+        assert_eq!(norm_chrom("chr007").as_deref(), Some("chr7"));
+        assert_eq!(norm_chrom("023").as_deref(), Some("chrX"));
     }
 }

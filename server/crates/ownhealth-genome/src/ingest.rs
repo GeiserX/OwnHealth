@@ -23,6 +23,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::blocking;
+pub use crate::extents::{Backfill, backfill_record_extents};
 use crate::schema::{ChipSites, all_facts, chip_site_errors, validate_facts};
 use crate::sensitive::is_sensitive_gene;
 use crate::vcf::VcfFile;
@@ -250,6 +251,7 @@ fn chip_errors(blobs: &BlobStore, owner: BlobOwner, doc: &Value, has_sites: bool
     let index = blobs.open_seek(owner, s(f, "index_sha256").unwrap_or_default())?;
     let vf = VcfFile::from_readers(data, index)?;
     let vf = RefCell::new(vf);
+    // Under every name the index has for the chromosome (`chr7`, `7`, `07`), as the lookups read it.
     let probed = |chrom: &str, pos: i64| -> bool {
         vf.try_borrow_mut().is_ok_and(|mut vf| {
             vf.fetch_chrom(chrom, pos, pos)
@@ -551,6 +553,29 @@ pub async fn import(
     .bind(imported_at)
     .fetch_one(&mut *conn)
     .await?;
+
+    // Where the long records of the calls VCF and the gVCF reach, for the lookups (#467). A file that does
+    // not read to its end as a VCF matching its sha256 refuses the import.
+    let hex_of = |c: &str| raw.get(c).map(hex::encode);
+    crate::extents::store_extents(
+        &mut *conn,
+        blobs,
+        BlobOwner::Profile(profile_id),
+        dataset_id,
+        hex_of("vcf_blob"),
+        hex_of("gvcf_blob"),
+    )
+    .await
+    .map_err(|e| match e {
+        Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            import_error(format!("a raw genome file could not be read to the end ({e})"))
+        }
+        e => e,
+    })?;
+    sqlx::query("update genome_dataset set extents_scanned_at = now() where id = $1")
+        .bind(dataset_id)
+        .execute(&mut *conn)
+        .await?;
 
     for c in arr(&doc, "coverage") {
         sqlx::query(

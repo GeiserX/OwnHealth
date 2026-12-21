@@ -1806,7 +1806,7 @@ export const ca: Table = {
 	g_lim_unknown_not_negative: "not_on_array i not_covered volen dir desconegut, no negatiu.",
 	g_lim_one_position: "Aquesta cerca cobreix una sola posició; no comprova altres variants del gen.",
 	g_lim_withheld_minor: "Retingut: la regla de menors reserva aquest lloc fins que la persona sigui adulta.",
-	g_lim_withheld_sensitive: "Retingut: aquest lloc és en un gen sensible i aquest perfil no mostra troballes sensibles.",
+	g_lim_withheld_sensitive: "Retingut: aquest lloc és en un gen sensible o a prop d'un, i aquest perfil no mostra troballes sensibles.",
 	err_not_found: "Ja no existeix. Torna a carregar la pàgina.",
 	err_blob_missing: "Falta un fitxer desat, així que no es pot fer. Qui administra el servidor el pot recuperar d'una còpia de seguretat.",
 	err_upload_removed: "Aquesta pujada s'ha tret, així que no se'n pot afegir l'estudi. Torna a pujar el disc per afegir-lo.",
