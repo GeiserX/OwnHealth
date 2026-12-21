@@ -336,6 +336,54 @@ async fn an_oidc_step_up_comes_back_to_the_page_that_asked() -> R {
 }
 
 #[tokio::test]
+async fn a_failed_oidc_step_up_also_comes_back_to_the_page_that_asked() -> R {
+    let env = Env::new(false).await?;
+    let idp = Fake::start().await?;
+    let mut owner = idp.wire(&env, env.anon());
+    assert_eq!(idp.go(&mut owner, "sub-sam", "mode=login").await?.0.location(), "/");
+    let uid: uuid::Uuid = sqlx::query_scalar("select id from app_user")
+        .fetch_one(env.pool())
+        .await?;
+    let mut stale = idp.wire(&env, env.login(uid, false, "oidc").await?);
+    let asked = "/api/auth/oidc/login?mode=step_up&return=%2Fsettings%3Ftab%3Dtokens";
+
+    // the person said no at the provider
+    let r = stale.get(asked).await?;
+    let state = query(&r.location())["state"].clone();
+    let r = stale
+        .get(&format!("/api/auth/oidc/callback?error=access_denied&state={state}"))
+        .await?;
+    assert_eq!(r.location(), "/settings?tab=tokens&auth_error=oidc_access_denied");
+    // its state is used up
+    let r = stale
+        .get(&format!("/api/auth/oidc/callback?error=access_denied&state={state}"))
+        .await?;
+    assert_eq!(r.location(), "/login?auth_error=oidc_access_denied");
+
+    // the provider refused the code
+    let r = stale.get(asked).await?;
+    let (cb, _) = idp.authorize(&r.location(), "sub-sam");
+    let r = stale
+        .get(&format!(
+            "/api/auth/oidc/callback?{}",
+            cb.replace("code=code-", "code=unknown-")
+        ))
+        .await?;
+    assert_eq!(r.location(), "/settings?tab=tokens&auth_error=oidc_failed");
+    assert!(!stale.step_up_fresh().await?);
+
+    // a callback in a browser that did not start the step-up learns nothing of its page
+    let r = stale.get(asked).await?;
+    let state = query(&r.location())["state"].clone();
+    let mut other = idp.wire(&env, env.login(uid, false, "oidc").await?);
+    let r = other
+        .get(&format!("/api/auth/oidc/callback?error=access_denied&state={state}"))
+        .await?;
+    assert_eq!(r.location(), "/login?auth_error=oidc_access_denied");
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_callback_only_counts_in_the_browser_that_started_it() -> R {
     let env = Env::new(false).await?;
     let idp = Fake::start().await?;

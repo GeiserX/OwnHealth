@@ -204,7 +204,7 @@
 	const list = (xs: (string | number)[]) => new Intl.ListFormat(i18n.lang, { type: 'conjunction' }).format(xs.map(String));
 	const grid = $derived(g?.pgx_grid ?? []);
 	// A top-bar search hands its term over in page state (page.state.q), never in the address (#490), so
-	// a gene or an rsID reaches no link, bookmark or browser history, and a reload drops it. An rsID opens
+	// a gene or an rsID reaches no copied link, bookmark or history list, and a reload drops it. An rsID opens
 	// the lookup with it and runs it (when this access reads raw calls); a gene is found on the page, its
 	// grid cell and finding rows marked, or said missing.
 	const query = $derived(genomeQuery(page.state.q));
