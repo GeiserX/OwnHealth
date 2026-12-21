@@ -2,6 +2,14 @@
 import type { Table } from './langs.ts';
 
 export const pt: Table = {
+	i2_recheck_unavailable: "O conteúdo FHIR guardado não é suficiente para uma nova verificação.",
+	i2_recheck_button: "Nova verificação",
+	i2_recheck_results: "Verificações atuais",
+	i2_recheck_manual: "O item permanece aberto. A aprovação é manual.",
+	i2_recheck_clear: "Nenhuma verificação falhou.",
+	i2_recheck_exact: "Hora exata",
+	i2_recheck_date: "Apenas data",
+	i2_recheck_unspecified: "Hora não especificada",
 	// ---- Health log: pregnancy_episode ----
 	hl_sensitive_only: "O teu acesso não inclui registos sensíveis, e cada entrada aqui é um deles.",
 	hl_pregnancy_episode_title: "Gravidezes",
@@ -478,6 +486,7 @@ export const pt: Table = {
 	household: "Agregado familiar",
 	views: "Vistas",
 	search: "Pesquisar valores, documentos, genes, medicamentos…",
+	sg_all: "Pesquisar «{q}»",
 	asof: "À data de",
 	toreview: "Por rever",
 	nav_dash: "Saúde num relance",
@@ -955,6 +964,8 @@ export const pt: Table = {
 	i2_reason_identity_missing: "Não foi encontrado o nome do doente no documento",
 	i2_identity_hint: "Se o relatório for desta pessoa, as linhas aceites ficam neste perfil. Se for de outra pessoa, rejeita o documento.",
 	i2_select_all: "Escolher todas as linhas",
+	i2_sa_more_one: "«Escolher todas as linhas» abrange as linhas mostradas. Este documento tem mais 1 item aberto, que aparecerá aqui quando resolver estes.",
+	i2_sa_more: "«Escolher todas as linhas» abrange as linhas mostradas. Este documento tem mais {n} itens abertos, que aparecerão aqui quando resolver estes.",
 	i2_reason_date_invalid: "A data de colheita falta ou é estranha",
 	i2_reason_duplicate: "Já está no processo",
 	i2_reason_conflict: "Contradiz um valor já registado",
@@ -1418,6 +1429,7 @@ export const pt: Table = {
 	me_f_name: "Nome tal como aparece",
 	me_f_value: "Valor",
 	me_f_unit: "Unidade",
+	me_f_lab: "Laboratório",
 	me_f_date: "Data",
 	me_f_med: "Medicamento",
 	me_f_strength: "Dosagem",
@@ -3318,6 +3330,7 @@ export const pt: Table = {
 	me_f_stop_lbl: "Até",
 	dc_for_agents: "Para agentes",
 	dc_ex_clopidogrel: "clopidogrel",
+	dc_cpic_hash: "SHA-256 dos dados CPIC incluídos de onde vêm estes resultados: {hash}",
 	dc_ex_codeine: "codeína",
 	dc_ex_warfarin: "varfarina",
 	dc_ex_simvastatin: "sinvastatina",

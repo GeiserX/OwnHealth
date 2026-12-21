@@ -2324,6 +2324,26 @@ async fn pages_keep_rows_stamped_ahead_of_the_database_clock() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn the_first_page_day_uses_the_pinned_stamp_floor() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    w.exec(
+        "insert into stamp_floor (backend, newest) values (pg_backend_pid(), '2099-02-03T04:05:06Z') \
+         on conflict (backend) do update set newest = greatest(stamp_floor.newest, excluded.newest)",
+    )
+    .await?;
+    let page = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "condition", "limit": 1}),
+        )
+        .await?
+        .ok();
+    assert_eq!(page["as_of"], "2099-02-03");
+    Ok(())
+}
+
 /// Every table with a record stamp, and each stamp, the trigger that feeds the current view's
 /// floor does not cover for inserts and for updates (migration 1840).
 async fn stamps_missing_from_the_floor(conn: &mut sqlx::PgConnection) -> anyhow::Result<(i64, Vec<String>)> {

@@ -3680,6 +3680,34 @@ fn mmol_range() -> Value {
     json!([{"low": ucum(3.9, "mmol/L", "mmol/L"), "high": ucum(5.5, "mmol/L", "mmol/L")}])
 }
 
+#[tokio::test]
+async fn recheck_does_not_restore_a_cleared_fhir_unit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let sent = glucose("synthetic-cleared-unit", 90.0, json!([]));
+    let mut held = hold_reviewed_rows(&mut tx, &env, &fam, "cleared-unit", "urn:labnorte", &sent).await?;
+    let permission = ownhealth_core::access::effective_permission(
+        &mut tx,
+        &ownhealth_core::access::Principal::session(fam.user("alex"), fam.household_id),
+        fam.profile("alex"),
+    )
+    .await?;
+    let item = &mut held[0];
+    for cleared in [false, true] {
+        if cleared {
+            let obs = &mut item.payload["observation"];
+            obs["printed_unit"] = Value::Null;
+            obs["unit_ucum"] = Value::Null;
+            obs["ref_basis"]["unit_cleared"] = json!(true);
+        }
+        let result = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, item, &permission).await?;
+        let reasons = result["reasons"].as_array().expect("reasons");
+        assert_eq!(reasons.contains(&json!("unit_dimension_mismatch")), cleared, "{result}");
+    }
+    Ok(())
+}
+
 async fn bounds(
     conn: &mut PgConnection,
     id: Uuid,
@@ -4322,5 +4350,306 @@ async fn a_lab_carrying_only_the_relative_restriction_is_held_not_stored_unlabel
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0].payload["resource_type"], "Observation", "{held:?}");
     assert!(items(&mut tx, docs[1], Some("fhir_unmapped")).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn diastolic_file_imports_keep_the_reported_time_gaps() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let start = chrono::DateTime::parse_from_rfc3339("2026-02-01T09:00:00Z")?;
+    for (index, (first, second, seconds)) in [
+        (77, 83, 3 * 3600 + 50 * 60),
+        (77, 79, 16 * 3600 + 46 * 60),
+        (89, 78, 4 * 60),
+        (81, 86, 23 * 3600 + 52 * 60),
+        (92, 100, 53),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = start + chrono::Duration::days(index as i64 * 3);
+        for (side, value, delta) in [(0, first, 0), (1, second, seconds)] {
+            let id = format!("diastolic-{index}-{side}");
+            let time = (at + chrono::Duration::seconds(delta)).to_rfc3339();
+            let bundle = lab_bundle(&id, &[(&id, "8462-4", value, "mm[Hg]", &time)])?;
+            let doc = store_doc(
+                &mut tx,
+                &env.blobs,
+                &fam,
+                "alex",
+                &serde_json::to_vec(&bundle)?,
+                &id,
+                JSON,
+            )
+            .await?;
+            let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+            assert_eq!((summary.accepted, summary.queued), (1, 0), "{id}: {summary:?}");
+        }
+    }
+    assert_eq!(obs(&mut tx, fam.profile("alex")).await?.len(), 10);
+    Ok(())
+}
+
+/// UTC is a real offset. Equal local clock times do not make two FHIR instants equal.
+#[tokio::test]
+async fn fhir_exact_times_compare_by_instant_including_utc() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    for (stored, incoming, value, reason) in [
+        ("2026-02-01T09:00:00Z", "2026-02-01T09:00:00+01:00", 83, None),
+        ("2026-02-01T09:00:00+01:00", "2026-02-01T09:00:00+00:00", 83, None),
+        (
+            "2026-02-01T09:00:00Z",
+            "2026-02-01T10:00:00+01:00",
+            83,
+            Some("conflict"),
+        ),
+        (
+            "2026-02-01T09:00:00Z",
+            "2026-02-01T10:00:00+01:00",
+            77,
+            Some("duplicate"),
+        ),
+        ("2026-02-01T09:00:00Z", "2026-02-01T09:00:53Z", 77, None),
+        ("2026-11-01T01:30:00-04:00", "2026-11-01T01:30:00-05:00", 83, None),
+    ] {
+        let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+        for (id, at, number) in [("first", stored, 77), ("second", incoming, value)] {
+            let bundle = lab_bundle(id, &[(id, "8462-4", number, "mm[Hg]", at)])?;
+            let doc = store_doc(
+                &mut sp,
+                &env.blobs,
+                &fam,
+                "alex",
+                &serde_json::to_vec(&bundle)?,
+                id,
+                JSON,
+            )
+            .await?;
+            let summary = import_fhir(&mut sp, &env.blobs, doc).await?;
+            let expected = if id == "first" { None } else { reason };
+            assert_eq!(
+                summary.queued,
+                i64::from(expected.is_some()),
+                "{stored} / {incoming}: {summary:?}"
+            );
+            if let Some(reason) = expected {
+                assert!(summary.reasons.contains_key(reason), "{summary:?}");
+            }
+        }
+        sp.rollback().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_uncertain_times_and_implausible_pressures_still_wait() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    for case in ["date", "issued", "invalid", "missing", "implausible", "legacy"] {
+        let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+        let at = "2026-02-01T09:00:00Z";
+        let first = lab_bundle("first", &[("first", "8462-4", 77, "mm[Hg]", at)])?;
+        let doc = store_doc(
+            &mut sp,
+            &env.blobs,
+            &fam,
+            "alex",
+            &serde_json::to_vec(&first)?,
+            "first",
+            JSON,
+        )
+        .await?;
+        if case == "legacy" {
+            // A pre-timing record is inserted through the store, with its real source preserved.
+            let source = ownhealth_core::provenance::SrcIn {
+                profile_id: Some(fam.profile("alex")),
+                document_id: Some(doc),
+                import_ref: Some("first/Observation/first".into()),
+                ..ownhealth_core::provenance::SrcIn::new("fhir_import")
+            };
+            let row = ownhealth_normalize::normalize_row(
+                &mut sp,
+                &ownhealth_normalize::RowIn {
+                    profile_id: fam.profile("alex"),
+                    printed_name: "8462-4",
+                    printed_value: "77",
+                    printed_unit: Some("mm[Hg]"),
+                    printed_range: None,
+                    printed_flag: None,
+                    timing: ownhealth_core::observations::EffectiveTiming::new(
+                        chrono::DateTime::parse_from_rfc3339(at)?,
+                        ownhealth_core::observations::EffectivePrecision::Unspecified,
+                    ),
+                    lang: "en",
+                    specimen: None,
+                    provider: None,
+                    loinc: Some("8462-4"),
+                    method: None,
+                    document_id: Some(doc),
+                },
+            )
+            .await?;
+            ownhealth_core::observations::commit_observation(
+                &mut sp,
+                &row.observation,
+                &ownhealth_core::provenance::SrcRef::New(source),
+                ownhealth_core::observations::CommitOptions::new("import"),
+            )
+            .await?;
+        } else {
+            let summary = import_fhir(&mut sp, &env.blobs, doc).await?;
+            assert_eq!(summary.accepted, 1, "{summary:?}");
+        }
+        let number = if case == "implausible" { 1 } else { 83 };
+        let mut bundle = lab_bundle(
+            "second",
+            &[("second", "8462-4", number, "mm[Hg]", "2026-02-01T10:00:00Z")],
+        )?;
+        let resource = &mut bundle["entry"][1]["resource"];
+        if case == "date" {
+            resource["effectiveDateTime"] = json!("2026-02-01");
+        }
+        if case == "issued" || case == "invalid" || case == "missing" {
+            resource
+                .as_object_mut()
+                .expect("Observation object")
+                .shift_remove("effectiveDateTime");
+            if case != "missing" {
+                resource["issued"] = json!("2026-02-01T10:00:00Z");
+            }
+            if case == "invalid" {
+                resource["effectiveDateTime"] = json!("bad-time");
+            }
+        }
+        let doc = store_doc(
+            &mut sp,
+            &env.blobs,
+            &fam,
+            "alex",
+            &serde_json::to_vec(&bundle)?,
+            "second",
+            JSON,
+        )
+        .await?;
+        let summary = import_fhir(&mut sp, &env.blobs, doc).await?;
+        assert_eq!(summary.queued, 1, "{case}: {summary:?}");
+        assert!(
+            summary.reasons.contains_key(if case == "implausible" {
+                "implausible"
+            } else if case == "missing" {
+                "date_invalid"
+            } else {
+                "conflict"
+            }),
+            "{case}: {summary:?}"
+        );
+        sp.rollback().await?;
+    }
+    Ok(())
+}
+
+async fn import_diastolic(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &ownhealth_core::demo::Family,
+    id: &str,
+    at: &str,
+    value: u32,
+) -> anyhow::Result<ownhealth_core::ingest::ImportSummary> {
+    let bundle = lab_bundle(id, &[(id, "8462-4", value, "mm[Hg]", at)])?;
+    let doc = store_doc(conn, &env.blobs, fam, "alex", &serde_json::to_vec(&bundle)?, id, JSON).await?;
+    Ok(import_fhir(conn, &env.blobs, doc).await?)
+}
+
+/// Correct only the value of a stored reading, keeping its time, as the correction screen does. The
+/// readings in `others` are other measurements: no duplicate or conflict check may name one.
+async fn correct_value(
+    conn: &mut PgConnection,
+    fam: &ownhealth_core::demo::Family,
+    id: Uuid,
+    value: &str,
+    others: &[Uuid],
+) -> R {
+    use ownhealth_core::observations::{correct_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let old = get_observation(&mut *conn, id).await?.expect("the stored reading");
+    let row = ownhealth_normalize::RowIn {
+        profile_id: old.profile_id,
+        printed_name: &old.printed_name,
+        printed_value: value,
+        printed_unit: old.printed_unit.as_deref(),
+        printed_range: old.printed_ref_range.as_deref(),
+        printed_flag: None,
+        timing: old.timing(),
+        lang: "en",
+        specimen: old.specimen.as_deref(),
+        provider: None,
+        loinc: old.loinc.as_deref(),
+        method: old.method.as_deref(),
+        document_id: old.document_id,
+    };
+    let fixed = ownhealth_normalize::normalize_correction(&mut *conn, &row, &old, None).await?;
+    // a correction is always checked against the row it replaces too; only the others matter here
+    let held: Vec<_> = fixed
+        .checks
+        .iter()
+        .filter(|c| !c.ok && ["conflict", "duplicate"].contains(&c.name.as_str()))
+        .filter(|c| {
+            let detail = c.detail.as_deref().unwrap_or_default();
+            others.iter().any(|other| detail.contains(&other.to_string()))
+        })
+        .collect();
+    assert!(held.is_empty(), "the correction is held: {held:?}");
+    let user = fam.user("alex");
+    let src = SrcRef::New(SrcIn::manual(Some(user)));
+    correct_observation(&mut *conn, &old, fixed.observation, &src, "typo", user, &old.timing()).await?;
+    Ok(())
+}
+
+/// A value-only correction keeps a FHIR reading's instant, and its FHIR timing with it (#433): a
+/// reading at the same wall-clock time but another instant stays a separate measurement, whether
+/// it arrives after the correction or was already stored when the correction is made. The corrected
+/// reading is stored at +00:00, where a reading of another source also matches by wall clock; the
+/// other reading is an hour earlier, so a conflict with it is the one a check names first.
+#[tokio::test]
+async fn a_value_only_correction_keeps_the_fhir_instant_for_the_duplicate_check() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let diastolic = |rows: Vec<Obs>| {
+        rows.into_iter()
+            .filter(|o| o.loinc.as_deref() == Some("8462-4"))
+            .collect::<Vec<_>>()
+    };
+    for corrected_first in [true, false] {
+        let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+        let first = import_diastolic(&mut sp, &env, &fam, "first", "2026-02-01T09:00:00Z", 77).await?;
+        assert_eq!((first.accepted, first.queued), (1, 0), "{first:?}");
+        let stored = diastolic(obs(&mut sp, fam.profile("alex")).await?);
+        if corrected_first {
+            correct_value(&mut sp, &fam, stored[0].id, "78", &[]).await?;
+        }
+        let second = import_diastolic(&mut sp, &env, &fam, "second", "2026-02-01T09:00:00+01:00", 83).await?;
+        assert_eq!(
+            (second.accepted, second.queued),
+            (1, 0),
+            "corrected first: {corrected_first}: {second:?}"
+        );
+        if !corrected_first {
+            let others: Vec<Uuid> = diastolic(obs(&mut sp, fam.profile("alex")).await?)
+                .into_iter()
+                .map(|o| o.id)
+                .filter(|id| *id != stored[0].id)
+                .collect();
+            assert_eq!(others.len(), 1, "{others:?}");
+            correct_value(&mut sp, &fam, stored[0].id, "78", &others).await?;
+        }
+        sp.rollback().await?;
+    }
     Ok(())
 }

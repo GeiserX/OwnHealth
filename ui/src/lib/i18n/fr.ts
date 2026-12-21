@@ -2,6 +2,14 @@
 import type { Table } from './langs.ts';
 
 export const fr: Table = {
+	i2_recheck_unavailable: "Le contenu FHIR enregistré ne suffit pas pour une nouvelle vérification.",
+	i2_recheck_button: "Nouvelle vérification",
+	i2_recheck_results: "Vérifications actuelles",
+	i2_recheck_manual: "L’élément reste ouvert. La validation est manuelle.",
+	i2_recheck_clear: "Aucune vérification échouée.",
+	i2_recheck_exact: "Heure exacte",
+	i2_recheck_date: "Date seule",
+	i2_recheck_unspecified: "Heure non précisée",
 	// ---- Health log: pregnancy_episode ----
 	hl_sensitive_only: "Votre accès ne comprend pas les données sensibles, et chaque entrée ici en est une.",
 	hl_pregnancy_episode_title: "Grossesses",
@@ -478,6 +486,7 @@ export const fr: Table = {
 	household: "Foyer",
 	views: "Vues",
 	search: "Rechercher valeurs, documents, gènes, médicaments…",
+	sg_all: "Rechercher « {q} »",
 	asof: "Au",
 	toreview: "À vérifier",
 	nav_dash: "Santé en un coup d'œil",
@@ -955,6 +964,8 @@ export const fr: Table = {
 	i2_reason_identity_missing: "Aucun nom de patient trouvé dans le document",
 	i2_identity_hint: "Si le compte rendu est celui de cette personne, les lignes acceptées restent dans ce profil. S'il est celui de quelqu'un d'autre, rejetez le document.",
 	i2_select_all: "Sélectionner toutes les lignes",
+	i2_sa_more_one: "« Sélectionner toutes les lignes » couvre les lignes affichées. Ce document a encore {n} élément ouvert ; il s’affichera ici une fois celles-ci traitées.",
+	i2_sa_more: "« Sélectionner toutes les lignes » couvre les lignes affichées. Ce document a encore {n} éléments ouverts ; ils s’afficheront ici une fois celles-ci traitées.",
 	i2_reason_date_invalid: "La date de prélèvement manque ou est étrange",
 	i2_reason_duplicate: "Déjà dans le dossier",
 	i2_reason_conflict: "Contredit une valeur déjà enregistrée",
@@ -1418,6 +1429,7 @@ export const fr: Table = {
 	me_f_name: "Nom tel qu'imprimé",
 	me_f_value: "Valeur",
 	me_f_unit: "Unité",
+	me_f_lab: "Laboratoire",
 	me_f_date: "Date",
 	me_f_med: "Médicament",
 	me_f_strength: "Dosage",
@@ -3318,6 +3330,7 @@ export const fr: Table = {
 	me_f_stop_lbl: "Jusqu'au",
 	dc_for_agents: "Pour les agents",
 	dc_ex_clopidogrel: "clopidogrel",
+	dc_cpic_hash: "SHA-256 des données CPIC fournies dont viennent ces résultats : {hash}",
 	dc_ex_codeine: "codéine",
 	dc_ex_warfarin: "warfarine",
 	dc_ex_simvastatin: "simvastatine",

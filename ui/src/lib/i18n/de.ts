@@ -2,6 +2,14 @@
 import type { Table } from './langs.ts';
 
 export const de: Table = {
+	i2_recheck_unavailable: "Der gespeicherte FHIR-Inhalt reicht für eine erneute Prüfung nicht aus.",
+	i2_recheck_button: "Neue Prüfung",
+	i2_recheck_results: "Aktuelle Prüfungen",
+	i2_recheck_manual: "Der Eintrag bleibt offen. Die Freigabe erfolgt manuell.",
+	i2_recheck_clear: "Keine fehlgeschlagenen Prüfungen.",
+	i2_recheck_exact: "Genaue Uhrzeit",
+	i2_recheck_date: "Nur Datum",
+	i2_recheck_unspecified: "Uhrzeit nicht angegeben",
 	// ---- Health log: pregnancy_episode ----
 	hl_sensitive_only: "Dein Zugriff umfasst keine sensiblen Einträge, und jeder Eintrag hier ist einer.",
 	hl_pregnancy_episode_title: "Schwangerschaften",
@@ -478,6 +486,7 @@ export const de: Table = {
 	household: "Haushalt",
 	views: "Ansichten",
 	search: "Werte, Dokumente, Gene, Arzneimittel suchen…",
+	sg_all: "Nach „{q}“ suchen",
 	asof: "Stand",
 	toreview: "Zu prüfen",
 	nav_dash: "Gesundheit auf einen Blick",
@@ -955,6 +964,8 @@ export const de: Table = {
 	i2_reason_identity_missing: "Kein Patientenname im Dokument gefunden",
 	i2_identity_hint: "Ist der Bericht von dieser Person, bleiben die angenommenen Zeilen in diesem Profil. Ist er von jemand anderem, lehne das Dokument ab.",
 	i2_select_all: "Alle Zeilen auswählen",
+	i2_sa_more_one: "„Alle Zeilen auswählen“ gilt für die angezeigten Zeilen. Dieses Dokument hat noch 1 offenen Eintrag; er erscheint hier, sobald diese erledigt sind.",
+	i2_sa_more: "„Alle Zeilen auswählen“ gilt für die angezeigten Zeilen. Dieses Dokument hat noch {n} offene Einträge; sie erscheinen hier, sobald diese erledigt sind.",
 	i2_reason_date_invalid: "Das Entnahmedatum fehlt oder ist seltsam",
 	i2_reason_duplicate: "Schon in der Akte",
 	i2_reason_conflict: "Widerspricht einem schon erfassten Wert",
@@ -1418,6 +1429,7 @@ export const de: Table = {
 	me_f_name: "Name wie gedruckt",
 	me_f_value: "Wert",
 	me_f_unit: "Einheit",
+	me_f_lab: "Labor",
 	me_f_date: "Datum",
 	me_f_med: "Arzneimittel",
 	me_f_strength: "Stärke",
@@ -3318,6 +3330,7 @@ export const de: Table = {
 	me_f_stop_lbl: "Bis",
 	dc_for_agents: "Für Agenten",
 	dc_ex_clopidogrel: "Clopidogrel",
+	dc_cpic_hash: "SHA-256 der mitgelieferten CPIC-Daten, aus denen diese Ergebnisse stammen: {hash}",
 	dc_ex_codeine: "Codein",
 	dc_ex_warfarin: "Warfarin",
 	dc_ex_simvastatin: "Simvastatin",

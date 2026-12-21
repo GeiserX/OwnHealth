@@ -1073,6 +1073,8 @@ struct ManualIn {
     corrects: Option<Uuid>,
     /// A correction that says the value has no range: the old range, its bounds and its flag go.
     clear_range: bool,
+    /// The lab the person names; a correction that leaves it out keeps the corrected value's lab.
+    lab: Option<String>,
     reason: Option<String>,
 }
 
@@ -1173,6 +1175,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
     let loinc = text("loinc", false, 0, usize::MAX, false);
     let value_code = text("value_code", true, 1, 40, false);
     let corrects = text("corrects", false, 0, usize::MAX, false);
+    let lab = text("lab", true, 0, 120, false).filter(|l| !l.is_empty());
     let precision_raw = text("effective_precision", true, 1, 20, false);
     let value_cmp = match value_cmp_raw.as_deref().filter(|s| !s.is_empty()) {
         None => None,
@@ -1454,6 +1457,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         value_code,
         corrects: corrects_id,
         clear_range,
+        lab,
         reason,
     })
 }
@@ -1527,9 +1531,20 @@ async fn manual_observation(
     };
     let obs = prepared.observation;
     let warnings = prepared.warnings;
+    // the lab the person named, or for a correction that names none, the corrected value's own
+    let lab = match (&body.lab, &previous) {
+        (Some(lab), _) => Some(lab.clone()),
+        (None, Some(prev)) => sqlx::query_scalar::<_, Option<String>>("select lab from src where id = $1")
+            .bind(&prev.src_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten(),
+        (None, None) => None,
+    };
     let src_in = SrcIn {
         profile_id: Some(perm.profile.id),
         label: Some("manual".into()),
+        lab,
         ..SrcIn::manual(Some(user_id))
     };
     let src = SrcRef::New(src_in.clone());

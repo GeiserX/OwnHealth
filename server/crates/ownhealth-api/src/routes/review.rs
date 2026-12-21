@@ -8,6 +8,7 @@
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
+//! POST /api/review/{id}/recheck        current FHIR Observation checks; no approval
 //! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0}
 //! ```
 //!
@@ -57,6 +58,27 @@ pub fn router() -> Router<Runtime> {
         .route("/review/{item_id}/reject", post(reject))
         .route("/review/{item_id}/reopen", post(reopen))
         .route("/review/{item_id}/dismiss", post(dismiss))
+        .route("/review/{item_id}/recheck", post(recheck))
+}
+
+async fn recheck(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<String>) -> R<Json<Value>> {
+    let item_id = uuid_path("item_id", &item_id)?;
+    let mut tx = rt.pool.begin().await?;
+    let item = lock_changeable_item(&mut tx, &caller.0, item_id).await?;
+    let permission = review_permission(&mut tx, &caller.0, item.profile_id.ok_or_else(no_item)?)
+        .await?
+        .own_only();
+    let result = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, &item, &permission)
+        .await
+        .map_err(|error| match error {
+            Error::Review(ref message) if message == ownhealth_ingest_structured::fhir::RECHECK_UNAVAILABLE => {
+                ApiError::new(StatusCode::CONFLICT, "recheck_unavailable", message)
+            }
+            error => ApiError::from(error),
+        })?;
+    audit(&mut tx, &caller.0, &item, "read").await?;
+    tx.commit().await?;
+    Ok(Json(result))
 }
 
 const OUT_KEYS: [&str; 17] = [

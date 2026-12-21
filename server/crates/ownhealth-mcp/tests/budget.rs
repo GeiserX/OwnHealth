@@ -200,6 +200,30 @@ async fn as_of_answers_what_the_store_knew() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn later_legacy_pages_report_the_day_of_the_cursor_cutoff() -> R {
+    let w = world().await?;
+    big(&w).await?;
+    // a stamp floor ahead of the clock, so the pinned cutoff and the current clock fall on different days
+    w.exec(
+        "insert into stamp_floor (backend, newest) values (pg_backend_pid(), '2099-02-03T04:05:06Z') \
+         on conflict (backend) do update set newest = greatest(stamp_floor.newest, excluded.newest)",
+    )
+    .await?;
+    let c = w.connect(&w.token(carmen_tok()).await?).await?;
+    let args = json!({"profile": "carmen", "query": "Analito", "detail": "full"});
+    let first = c.call_tool("search_observations", args.clone()).await?.ok();
+    assert!(first["next_cursor"].is_string(), "{first}");
+    let mut next = args;
+    next["cursor"] = first["next_cursor"].clone();
+    let second = c.call_tool("search_observations", next).await?.ok();
+    assert_eq!(
+        second["as_of"], "2099-02-03",
+        "a later page reports the day its cursor pinned"
+    );
+    Ok(())
+}
+
 /// The demo household seeded into the world, and a token on one of its profiles.
 async fn demo_world() -> anyhow::Result<World> {
     let w = world().await?;

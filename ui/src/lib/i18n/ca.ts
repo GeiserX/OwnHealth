@@ -2,6 +2,14 @@
 import type { Table } from './langs.ts';
 
 export const ca: Table = {
+	i2_recheck_unavailable: "El contingut FHIR desat no és suficient per tornar a comprovar aquest element.",
+	i2_recheck_button: "Nova comprovació",
+	i2_recheck_results: "Comprovacions actuals",
+	i2_recheck_manual: "L’element continua obert. L’aprovació és manual.",
+	i2_recheck_clear: "Cap comprovació fallida.",
+	i2_recheck_exact: "Hora exacta",
+	i2_recheck_date: "Només data",
+	i2_recheck_unspecified: "Hora no especificada",
 	// ---- Health log: pregnancy_episode ----
 	hl_sensitive_only: "El teu accés no inclou registres sensibles, i tot el que hi ha aquí ho és.",
 	hl_pregnancy_episode_title: "Embarassos",
@@ -478,6 +486,7 @@ export const ca: Table = {
 	household: "Llar",
 	views: "Vistes",
 	search: "Cerca valors, documents, gens, fàrmacs…",
+	sg_all: "Cercar «{q}»",
 	asof: "A data de",
 	toreview: "Per revisar",
 	nav_dash: "Salut d'un cop d'ull",
@@ -955,6 +964,8 @@ export const ca: Table = {
 	i2_reason_identity_missing: "No s'ha trobat el nom del pacient al document",
 	i2_identity_hint: "Si l'informe és d'aquesta persona, les files acceptades queden en aquest perfil. Si és d'una altra persona, rebutja el document.",
 	i2_select_all: "Triar totes les files",
+	i2_sa_more_one: "«Triar totes les files» cobreix les files que es veuen. Aquest document té 1 element obert més, que apareixerà aquí quan resolguis aquests.",
+	i2_sa_more: "«Triar totes les files» cobreix les files que es veuen. Aquest document té {n} elements oberts més, que apareixeran aquí quan resolguis aquests.",
 	i2_reason_date_invalid: "La data d'extracció falta o és estranya",
 	i2_reason_duplicate: "Ja és a l'historial",
 	i2_reason_conflict: "Contradiu un valor ja registrat",
@@ -1418,6 +1429,7 @@ export const ca: Table = {
 	me_f_name: "Nom tal com apareix",
 	me_f_value: "Valor",
 	me_f_unit: "Unitat",
+	me_f_lab: "Laboratori",
 	me_f_date: "Data",
 	me_f_med: "Medicament",
 	me_f_strength: "Concentració",
@@ -3318,6 +3330,7 @@ export const ca: Table = {
 	me_f_stop_lbl: "Fins a",
 	dc_for_agents: "Per a agents",
 	dc_ex_clopidogrel: "clopidogrel",
+	dc_cpic_hash: "SHA-256 de les dades CPIC incloses d'on surten aquests resultats: {hash}",
 	dc_ex_codeine: "codeïna",
 	dc_ex_warfarin: "warfarina",
 	dc_ex_simvastatin: "simvastatina",
