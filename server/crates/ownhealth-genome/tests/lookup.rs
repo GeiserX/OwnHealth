@@ -65,21 +65,21 @@ fn state(out: &Value) -> String {
     calls[0]["call_state"].as_str().unwrap_or_default().to_string()
 }
 
-/// Removes only dataset-specific `src` ids in `calls` and `records` so two genomes' full answer
+/// Normalises only dataset-specific `src` ids in `calls` and `records` so two genomes' full answer
 /// JSON values can be compared directly.
 fn strip_src(v: &mut Value) {
     for key in ["calls", "records"] {
         if let Some(items) = v.get_mut(key).and_then(Value::as_array_mut) {
             for item in items {
-                if let Some(obj) = item.as_object_mut() {
-                    obj.shift_remove("src");
+                if item.get("src").is_some() {
+                    item["src"] = json!("<src>");
                 }
             }
         }
     }
 }
 
-/// Full lookup answer as `Result<Value, Value>` with only dataset-specific `src` ids removed.
+/// Full lookup answer as `Result<Value, Value>` with only `src` ids normalised.
 async fn whole_answer(
     e: &Env,
     c: &mut PgConnection,
