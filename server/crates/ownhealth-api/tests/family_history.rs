@@ -2684,6 +2684,139 @@ async fn withdrawing_a_descendant_link_removes_its_editor_even_while_other_links
     Ok(())
 }
 
+/// Tomás from Alex's file and from Sam's, Sam listed as his editor and one evidence file on him:
+/// (Alex's link, Sam's file, Tomás, the evidence).
+async fn tomas_on_alex_and_sam(a: &App) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::family::intake;
+    use ownhealth_core::review;
+    let (alex, sam, user) = (a.family.profile("alex"), a.family.profile("sam"), a.family.user("alex"));
+    let_alex_import_for_sam(a).await?;
+    let tomas = |server: &str| {
+        json!({"fullUrl": format!("https://fhir.{server}.example/r4/FamilyMemberHistory/tomas"), "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": "1951",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}})
+    };
+    upload_relatives(a, alex, vec![tomas("one")]).await?;
+    let file = upload_relatives(a, sam, vec![tomas("two")]).await?;
+    let mut c = a.db.pool.acquire().await?;
+    let id: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'family_link' and status = 'open'",
+    )
+    .bind(file)
+    .fetch_one(&mut *c)
+    .await?;
+    let item = review::get_item(&mut c, id).await?.expect("link item");
+    let digest = intake::preview(&mut c, &item, user, None).await?["digest"].clone();
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    review::accept(&mut tx, id, user, Some(&json!({"digest_seen": digest}))).await?;
+    tx.commit().await?;
+    let ancestor: Uuid = sqlx::query_scalar("select ancestor_id from family_link_visible where profile_id = $1")
+        .bind(sam)
+        .fetch_one(&mut *c)
+        .await?;
+    let link: Uuid =
+        sqlx::query_scalar("select member_id from family_link_visible where profile_id = $1 and ancestor_id = $2")
+            .bind(alex)
+            .bind(ancestor)
+            .fetch_one(&mut *c)
+            .await?;
+    let evidence = Uuid::new_v4();
+    let bytes = b"Fictional parish register page for Tomas";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Pending(evidence), bytes)?;
+    sqlx::query(
+        "insert into family_ancestor_document (id, ancestor_id, blob_sha256, mime, size_bytes)
+         values ($1, $2, decode($3, 'hex'), 'application/octet-stream', $4)",
+    )
+    .bind(evidence)
+    .bind(ancestor)
+    .bind(&sha)
+    .bind(bytes.len() as i64)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query("insert into family_ancestor_editor (ancestor_id, user_id) values ($1, $2)")
+        .bind(ancestor)
+        .bind(a.family.user("sam"))
+        .execute(&mut *c)
+        .await?;
+    Ok((link, file, ancestor, evidence))
+}
+
+/// A link whose file was withdrawn stays current, only dormant: the file can come back and the link
+/// shows again. So the relative keeps its evidence and the link keeps its editor whatever order the
+/// file and the last link that shows leave in (#477).
+#[tokio::test]
+async fn a_dormant_link_keeps_the_relatives_evidence_and_editor_in_either_order() -> R {
+    ownhealth_ingest_structured::register();
+    for file_first in [true, false] {
+        let a = app().await?;
+        let (link, file, ancestor, evidence) = tomas_on_alex_and_sam(&a).await?;
+        let sam = a.family.profile("sam");
+        let shown: i64 = count(
+            &a,
+            "select count(*) from family_link_visible where ancestor_id = $1",
+            ancestor,
+        )
+        .await?;
+        assert_eq!(shown, 2, "positive control: Alex and Sam both show Tomás");
+        let retract_file = async {
+            let (status, body) = send(
+                &a,
+                "sam",
+                "POST",
+                &format!("/documents/{file}/retract"),
+                Some(json!({"reason": "synthetic withdrawal"})),
+            )
+            .await?;
+            anyhow::ensure!(status == StatusCode::OK, "{body}");
+            Ok::<_, anyhow::Error>(())
+        };
+        let unlink_alex = async {
+            let (status, body) = send(&a, "alex", "DELETE", &format!("/profiles/alex/family/{link}"), None).await?;
+            anyhow::ensure!(status == StatusCode::OK, "{body}");
+            Ok::<_, anyhow::Error>(())
+        };
+        if file_first {
+            retract_file.await?;
+            unlink_alex.await?;
+        } else {
+            unlink_alex.await?;
+            retract_file.await?;
+        }
+        // positive control: Sam's link is current and shows nowhere, so only its currency keeps it
+        let dormant: (i64, i64) = sqlx::query_as(
+            "select (select count(*) from family_member where profile_id = $1 and ancestor_id = $2
+                     and status = 'current' and unlinked_at is null),
+                    (select count(*) from family_link_visible where ancestor_id = $2)",
+        )
+        .bind(sam)
+        .bind(ancestor)
+        .fetch_one(&a.db.pool)
+        .await?;
+        assert_eq!(dormant, (1, 0), "file first: {file_first}");
+        let kept = count(
+            &a,
+            "select count(*) from family_ancestor_document where id = $1 and revoked_at is null",
+            evidence,
+        )
+        .await?;
+        let editors = count(
+            &a,
+            "select count(*) from family_ancestor_editor where user_id = $1",
+            a.family.user("sam"),
+        )
+        .await?;
+        assert_eq!(
+            (kept, editors),
+            (1, 1),
+            "a dormant link lost the evidence or the editor (file first: {file_first})"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_staged_evidence_picker_audits_its_returned_ids() -> R {
     let a = app().await?;
