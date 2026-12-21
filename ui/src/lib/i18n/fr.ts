@@ -2459,6 +2459,7 @@ export const fr: Table = {
 	due_draw_info: "Information, pas conseil : le médecin décide quoi prescrire. Chaque ligne montre les valeurs dont elle vient et renvoie à sa source.",
 	gen_grid_t: "Pharmacogènes (CPIC)",
 	gen_grid_d: "Une case par gène que le CPIC relie à un médicament : le résultat, ou pourquoi il n'y en a pas.",
+	gen_q_none: "Aucun résultat ni fiche de gène de cette page ne mentionne {gene}.",
 	gen_grid_no_finding: "analysé · aucun résultat dans le fichier",
 	gen_grid_not_assessed: "non évalué",
 	gen_grid_not_in_map: "aucune information de couverture pour ce gène",
