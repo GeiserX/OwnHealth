@@ -3193,6 +3193,70 @@ async fn a_correction_of_a_report_value_cannot_name_a_lab() -> R {
     Ok(())
 }
 
+/// Values typed by hand are compared by the lab they name, as imported ones are by their report's
+/// issuer: inside one lab the last change is judged against the RCV; a switch to another lab is marked
+/// and not judged, on the chart and in the rules engine alike.
+#[tokio::test]
+async fn a_lab_switch_between_hand_typed_values_is_not_judged_as_a_change() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/manual-observations";
+    let ldl = |value: &str, date: &str, lab: &str| {
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": value,
+               "effective_at": format!("{date}T08:00:00+00:00"), "lab": lab})
+    };
+    for (date, v) in [
+        ("2026-01-10", "100"),
+        ("2026-03-10", "102"),
+        ("2026-05-10", "101"),
+        ("2026-07-10", "140"),
+    ] {
+        let (s, out) = post(&a, "alex", uri, ldl(v, date, "Synthetic Lab North")).await?;
+        assert_eq!(s, StatusCode::CREATED, "{out}");
+        assert_eq!(out["alias_group"], "ldl_c", "{out}");
+    }
+    let (s, t) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c&window=all&lang=en").await?;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    // the positive control: one lab, so the last change is judged
+    assert_eq!(
+        (&t["stats"]["exceeds_rcv"], &t["stats"]["method_change"]),
+        (&json!(true), &json!(false)),
+        "{t}"
+    );
+    let (s, out) = post(&a, "alex", uri, ldl("104", "2026-09-10", "Synthetic Lab South")).await?;
+    assert_eq!(s, StatusCode::CREATED, "{out}");
+    let (s, t) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c&window=all&lang=en").await?;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(
+        (&t["stats"]["exceeds_rcv"], &t["stats"]["method_change"]),
+        (&Value::Null, &json!(true)),
+        "{t}"
+    );
+    assert!(t["stats"]["baseline"].is_null(), "{t}");
+    let last = t["points"]
+        .as_array()
+        .and_then(|p| p.last())
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        (&last["lab"], &last["method_change"]),
+        (&json!("Synthetic Lab South"), &json!(true)),
+        "{t}"
+    );
+    // the rules engine reads the same labs
+    let mut conn = a.rt.pool.acquire().await?;
+    let pack = ownhealth_rules::load_pack()?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).expect("date");
+    let ev =
+        ownhealth_rules::engine::evaluate(&mut conn, a.family.profile("alex"), day, &pack, None, Some("ldl_c")).await?;
+    let labs: Vec<Option<String>> = ev
+        .marker("ldl_c")
+        .map(|m| m.points.iter().map(|p| p.lab.clone()).collect())
+        .unwrap_or_default();
+    assert_eq!(labs.last(), Some(&Some("Synthetic Lab South".to_string())), "{labs:?}");
+    assert_eq!(labs.first(), Some(&Some("Synthetic Lab North".to_string())), "{labs:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_a_current_row_of_the_same_precision_takes_a_repeated_entry() -> R {
     let a = app().await?;

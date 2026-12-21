@@ -177,7 +177,8 @@ pub struct Point {
     pub flag: Option<String>,
     pub loinc: Option<String>,
     pub method: Option<String>,
-    /// the lab that printed it (document.provider_name); None for a value with no document
+    /// the lab that printed it (document.provider_name), or for a value typed by hand the lab the
+    /// person named (src.lab); None when neither names one
     pub lab: Option<String>,
     pub src: String,
     /// src.kind: 'manual' for a value typed by hand, which is not a lab draw of its own
@@ -460,7 +461,8 @@ async fn load_points(
          o.printed_value, o.printed_unit, o.unit_ucum, o.printed_ref_range, o.ref_low, o.ref_high, \
          {basis} as ref_basis, \
          o.interpretation, o.printed_flag, o.method, o.src_id, o.derivation_version, \
-         cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, s.import_ref, d.provider_name as lab, \
+         cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, s.import_ref, \
+         case when o.document_id is not null then d.provider_name when s.kind = 'manual' then s.lab end as lab, \
          case when s.kind = 'fhir_import' then {sent} end as source_fhir \
          from observation o join src s on s.id = o.src_id left join document d on d.id = o.document_id \
          where {} order by o.effective_at, o.recorded_at, o.id",
