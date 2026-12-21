@@ -258,6 +258,17 @@ async fn set_contact(
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("manage_grants")).await?;
     sessions::require_step_up(&mut tx, &caller.0, sessions::STEP_UP_SECONDS).await?;
+    // the caller's own account, open, FOR SHARE until this commits: closing it
+    // (`household::delete_account`) locks it before removing the contacts, so it either waits for this
+    // contact and removes it, or closes first and this is refused
+    let caller_open: Option<i32> =
+        sqlx::query_scalar("select 1 from app_user where id = $1 and disabled_at is null for share")
+            .bind(caller.0.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if caller_open.is_none() {
+        return Err(ApiError::unauthenticated().into());
+    }
     // a login of this household, open (locked FOR SHARE against concurrent invitee removal),
     // and not someone who already owns the profile
     let open: Option<i32> = sqlx::query_scalar(
