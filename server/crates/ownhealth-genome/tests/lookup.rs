@@ -1587,6 +1587,47 @@ async fn scanned_at(c: &mut PgConnection, p: Uuid) -> anyhow::Result<Option<chro
     )
 }
 
+/// Seeds a WGS dataset as if it had been imported before the plain-input rule: imports plain facts,
+/// writes the non-plain raw blobs directly, points `genome_dataset` at them, clears
+/// `extents_scanned_at`, and runs the extent backfill so the dataset's extents go through the scan.
+async fn seed_legacy_raw(
+    e: &Env,
+    c: &mut PgConnection,
+    slug: &str,
+    sample: &str,
+    fp: &str,
+    raw: &[(String, synthetic::RawFile)],
+) -> R {
+    let doc = facts(sample, "wgs", &fp.repeat(37));
+    e.seed(c, slug, &doc, &[]).await?;
+    let p = e.profile(slug);
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(p);
+    let claim = ownhealth_core::blobs::Claim::unclaimed("test: legacy raw fixture");
+    for (role, file) in raw {
+        let data_sha = e.blobs.write_bytes(&claim, owner, &file.data)?;
+        let index_sha = e.blobs.write_bytes(&claim, owner, &file.index)?;
+        let (data_col, index_col) = match role.as_str() {
+            "calls_vcf" => ("vcf_blob", "tbi_blob"),
+            "gvcf" => ("gvcf_blob", "gvcf_tbi_blob"),
+            "chip_sites" => ("sites_blob", "sites_tbi_blob"),
+            other => panic!("unknown raw role {other}"),
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update genome_dataset set {data_col} = decode($2, 'hex'), {index_col} = decode($3, 'hex') \
+             where profile_id = $1 and status = 'current'"
+        )))
+        .bind(p)
+        .bind(&data_sha)
+        .bind(&index_sha)
+        .execute(&mut *c)
+        .await?;
+    }
+    unscan(c, p).await?;
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!(done.failed, 0, "legacy extent backfill failed");
+    Ok(())
+}
+
 /// A made-up line over 1 MiB inside APOE on chr19 is valid VCF: the import and the backfill still store
 /// every extent of the file, so a long withheld deletion on chr17 keeps a site unknown.
 #[tokio::test]
@@ -1600,8 +1641,11 @@ async fn a_long_line_on_one_chromosome_keeps_the_extents_of_another() -> R {
         VcfRow::new("chr19", 44_908_684, "T", "C", "0/1").id(&"x".repeat(1_100_000)),
     ];
     let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
-    let seeded = try_seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[block]).await?;
-    assert_eq!(seeded, Ok(()), "a long line is valid VCF");
+    let raw = [
+        ("calls_vcf".to_string(), write_vcf("carmen.vcf.gz", &calls, "SAMPLE")?),
+        ("gvcf".to_string(), write_vcf("carmen.g.vcf.gz", &[block], "SAMPLE")?),
+    ];
+    seed_legacy_raw(&e, &mut c, "carmen", "DL-01", "2", &raw).await?;
     let p = e.profile("carmen");
     assert_eq!(
         state(&look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?),
@@ -1837,7 +1881,7 @@ async fn a_long_annotation_inside_a_withheld_gene_extends_no_record() -> R {
                 l.to_string()
             }
         })?;
-        seed_raw(&e, &mut c, slug, sample, fp, vec![("calls_vcf".to_string(), calls)]).await?;
+        seed_legacy_raw(&e, &mut c, slug, sample, fp, &[("calls_vcf".to_string(), calls)]).await?;
         answers.push(answer(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await);
     }
     assert_eq!(answers[0], Ok("ref".to_string()));
@@ -1874,7 +1918,17 @@ async fn a_long_line_in_the_flank_breaks_no_lookup_past_it() -> R {
     ] {
         let calls: Vec<VcfRow> = extra.iter().cloned().chain([call.clone()]).collect();
         let gvcf: Vec<VcfRow> = extra.iter().cloned().chain([block.clone()]).collect();
-        seed_wgs(&e, &mut c, slug, sample, fp, &calls, &gvcf).await?;
+        let raw = [
+            (
+                "calls_vcf".to_string(),
+                write_vcf(&format!("{slug}.vcf.gz"), &calls, "SAMPLE")?,
+            ),
+            (
+                "gvcf".to_string(),
+                write_vcf(&format!("{slug}.g.vcf.gz"), &gvcf, "SAMPLE")?,
+            ),
+        ];
+        seed_legacy_raw(&e, &mut c, slug, sample, fp, &raw).await?;
         let p = e.profile(slug);
         let at_site = answer(&e, &mut c, p, &closed(), hgvs(&chr17(site))).await;
         let in_region = match lookup_variant(&mut c, &e.blobs, p, &closed(), &region(&q)).await {
@@ -1977,13 +2031,13 @@ async fn a_zero_padded_pos_hides_no_deletion_from_the_scan() -> R {
             l.replacen(&format!("\t{start}\t"), &format!("\t{}{start}\t", "0".repeat(zeros)), 1)
         })?;
         let gvcf = write_vcf(&format!("{slug}.g.vcf.gz"), std::slice::from_ref(&block), "SAMPLE")?;
-        seed_raw(
+        seed_legacy_raw(
             &e,
             &mut c,
             slug,
             sample,
             fp,
-            vec![("calls_vcf".to_string(), calls), ("gvcf".to_string(), gvcf)],
+            &[("calls_vcf".to_string(), calls), ("gvcf".to_string(), gvcf)],
         )
         .await?;
         answers.push(answer(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await);
