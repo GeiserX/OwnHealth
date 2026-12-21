@@ -1123,20 +1123,20 @@ async fn regions_and_sites_read_the_matching_genbank_contig_only() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
     let rows = [
-        VcfRow::new("CM000679.2", 43_000_000, "A", "G", "0/1"),
-        VcfRow::new("CM000679.2", 43_100_000, "A", "G", "0/1"),
-        VcfRow::new("chr17_KI270857v1_alt", 43_100_001, "A", "G", "0/1"),
+        VcfRow::new("CM000679.2", 42_900_000, "A", "G", "0/1"),
+        VcfRow::new("CM000679.2", 42_900_002, "A", "G", "0/1"),
+        VcfRow::new("chr17_KI270857v1_alt", 42_900_003, "A", "G", "0/1"),
     ];
     let raw = vec![("calls_vcf".to_string(), write_vcf("m.vcf.gz", &rows, "SAMPLE")?)];
     seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
     let p = e.profile("carmen");
-    let shut = look(&e, &mut c, p, &closed(), region("chr017:43000000-43100001")).await?;
+    let shut = look(&e, &mut c, p, &closed(), region("chr017:42900000-42900001")).await?;
     assert_eq!(shut["records"].as_array().map(Vec::len), Some(1), "{shut}");
-    assert_eq!(shut["records"][0]["pos"], 43_000_000);
+    assert_eq!(shut["records"][0]["pos"], 42_900_000);
     assert_eq!(shut["records"][0]["chrom"], "chr17");
-    let site = look(&e, &mut c, p, &closed(), hgvs("NC_000017.11:g.43000000A>G")).await?;
+    let site = look(&e, &mut c, p, &closed(), hgvs("NC_000017.11:g.42900000A>G")).await?;
     assert_eq!(state(&site), "alt", "{site}");
-    let opened = look(&e, &mut c, p, &open(), region("chr17:43000000-43100001")).await?;
+    let opened = look(&e, &mut c, p, &open(), region("chr17:42900000-42900003")).await?;
     assert_eq!(opened["records"].as_array().map(Vec::len), Some(2), "{opened}");
     Ok(())
 }
