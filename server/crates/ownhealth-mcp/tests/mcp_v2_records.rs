@@ -3457,15 +3457,44 @@ async fn a_correction_proposal_never_tells_an_agent_without_sensitive_read_of_a_
     Ok(())
 }
 
-/// `text` with what differs between two databases for the same data replaced: each UUID, each
-/// source id and each instant (`generated_at`, `recorded_at`). Nothing else is normalized.
+/// `text`, a JSON answer, with what must differ between two databases for the same data replaced,
+/// and nothing else: each UUID (row ids) becomes `<uuid>`; each value of a `src` field (the source
+/// id) becomes `<src>` and each value of a `version` field (an HMAC of the row id under the token's
+/// id, so random per database) becomes `<version>`, wherever they appear, the text line included;
+/// each RFC 3339 instant (`generated_at`, `recorded_at`) becomes `<instant>`. Field names, counts,
+/// order and every other value are compared as sent.
 fn ids_normalized(text: &str) -> anyhow::Result<String> {
+    let parsed: Value = serde_json::from_str(text)?;
+    let mut text = text.to_owned();
+    for (key, prefix, mark) in [("src", "src_", "<src>"), ("version", "version_", "<version>")] {
+        let mut values = std::collections::BTreeSet::new();
+        field_values(&parsed, key, prefix, &mut values);
+        for value in values {
+            text = text.replace(&value, mark);
+        }
+    }
     let uuid = regex::Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")?;
-    let src = regex::Regex::new(r"\bsrc_[0-9A-Za-z]+")?;
     let instant = regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")?;
-    let text = uuid.replace_all(text, "<uuid>");
-    let text = src.replace_all(&text, "<src>");
+    let text = uuid.replace_all(&text, "<uuid>");
     Ok(instant.replace_all(&text, "<instant>").into_owned())
+}
+
+/// Every string value of a `key` field anywhere in `v` that starts with `prefix`.
+fn field_values(v: &Value, key: &str, prefix: &str, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                match child {
+                    Value::String(s) if k == key && s.starts_with(prefix) => {
+                        out.insert(s.clone());
+                    }
+                    _ => field_values(child, key, prefix, out),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|child| field_values(child, key, prefix, out)),
+        _ => {}
+    }
 }
 
 /// What one pregnancy scenario of [`a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy`]

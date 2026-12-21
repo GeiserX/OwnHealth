@@ -3018,12 +3018,37 @@ async fn a_writer_without_reproductive_read_gets_no_warning_a_pregnancy_decides(
     Ok(())
 }
 
-/// `text` with what differs between two databases for the same data replaced: each UUID and each
-/// source id. Nothing else is normalized.
+/// `text`, a JSON answer, with what must differ between two databases for the same data replaced,
+/// and nothing else: each UUID (row ids) becomes `<uuid>`, and each value of a `src` field (the
+/// source id, `src_` and 8 random characters) becomes `<src>` wherever it appears. Field names,
+/// counts, order and every other value are compared as sent.
 fn ids_normalized(text: &str) -> anyhow::Result<String> {
+    let mut srcs = BTreeSet::new();
+    field_values(&serde_json::from_str(text)?, "src", "src_", &mut srcs);
+    let mut text = text.to_owned();
+    for src in srcs {
+        text = text.replace(&src, "<src>");
+    }
     let uuid = regex::Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")?;
-    let src = regex::Regex::new(r"\bsrc_[0-9A-Za-z]+")?;
-    Ok(src.replace_all(&uuid.replace_all(text, "<uuid>"), "<src>").into_owned())
+    Ok(uuid.replace_all(&text, "<uuid>").into_owned())
+}
+
+/// Every string value of a `key` field anywhere in `v` that starts with `prefix`.
+fn field_values(v: &Value, key: &str, prefix: &str, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                match child {
+                    Value::String(s) if k == key && s.starts_with(prefix) => {
+                        out.insert(s.clone());
+                    }
+                    _ => field_values(child, key, prefix, out),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|child| field_values(child, key, prefix, out)),
+        _ => {}
+    }
 }
 
 /// An answer's status and body exactly as sent.
