@@ -62,6 +62,7 @@ async fn status_calls_with_a_second_writer(warmup: usize, runs: usize) -> anyhow
     }
     stop.store(true, Ordering::Relaxed);
     let background = writer.await??;
+    assert!(background > 0, "the second writer added no audit rows");
     let linked: i64 = sqlx::query_scalar(
         "select count(*) from audit_chain c join audit_event e on e.id = c.event_id where e.tool = 'get_health_status'",
     )
@@ -83,7 +84,9 @@ async fn every_get_health_status_call_links_into_the_chain() -> R {
     Ok(())
 }
 
-#[tokio::test]
+// two workers: on one thread the second writer and the timed calls take turns, so the budget
+// measured the test's own scheduling instead of the server
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "latency budget: runs alone in CI"]
 async fn get_health_status_is_under_300ms_p95_with_the_chain() -> R {
     let mut times = status_calls_with_a_second_writer(WARMUP, TIMED_RUNS).await?;
