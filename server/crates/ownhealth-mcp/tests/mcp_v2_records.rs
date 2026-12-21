@@ -3388,3 +3388,71 @@ async fn a_label_approval_waits_for_a_move_or_retraction_of_its_document_and_app
     }
     Ok(())
 }
+
+/// Issue 432: an agent that may not read reproductive facts (no `read:sensitive`) gets the same
+/// checks for a correction dated inside a recorded pregnancy as for one dated outside it: it is
+/// judged as if no pregnancy were recorded, so `range_parse` never tells it the pregnancy.
+#[tokio::test]
+async fn a_correction_proposal_never_tells_an_agent_without_sensitive_read_of_a_pregnancy() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    let mut stored = Vec::new();
+    for at in ["2025-06-15T12:00:00Z", "2025-06-16T12:00:00Z"] {
+        let row = ObservationIn::from_json(json!({
+            "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic banded marker", "printed_value": "18", "printed_unit": "mg/dL",
+            "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+            "alias_group": "synthetic_banded_marker", "derivation_version": "test", "effective_at": at
+        }))?;
+        let committed = commit_observation(
+            &mut conn,
+            &row,
+            &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+            CommitOptions::new("person"),
+        )
+        .await?;
+        stored.push(committed.id);
+    }
+    log::add(
+        &mut conn,
+        kinds::PREGNANCY_EPISODE,
+        pid,
+        json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    drop(conn);
+    let mcp = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "write:propose"])).await?)
+        .await?;
+    let codes = |queued: &Value| -> Vec<String> {
+        queued["data"]["checks"]
+            .as_array()
+            .map(|c| {
+                c.iter()
+                    .map(|c| c["code"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // the control: a date no pregnancy covers
+    let outside = propose_correction(&mcp, stored[0], json!({"timing": {"date": "2025-06-20"}}))
+        .await?
+        .ok();
+    let inside = propose_correction(&mcp, stored[1], json!({"timing": {"date": "2026-04-10"}}))
+        .await?
+        .ok();
+    assert!(!codes(&inside).contains(&"range_parse".to_string()), "{inside}");
+    assert_eq!(codes(&inside), codes(&outside), "{inside} {outside}");
+    Ok(())
+}

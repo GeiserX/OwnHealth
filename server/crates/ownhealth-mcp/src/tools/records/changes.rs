@@ -864,12 +864,16 @@ async fn observation_input(
             && old.printed_unit.as_deref() == unit
             && old.loinc.as_deref() == loinc
             && requested_code.is_none_or(|code| Some(code) == old_code);
+        // an agent that may not read the profile's reproductive facts is judged without a
+        // recorded pregnancy: the checks it gets back never tell a date a pregnancy covers (issue 432)
+        let reproductive_facts = ctx.permission.may_read_sensitive(category_scope(&category));
         let normalized = normalize_correction_edited(
             conn,
             &inputs,
             old,
             if keep_fields { None } else { corrected_value },
             edited("loinc"),
+            reproductive_facts,
         )
         .await?;
         checks = range_change_checks(&normalized.checks);

@@ -4701,6 +4701,76 @@ async fn rederive_held_values_show_only_with_the_scopes_of_the_row() -> R {
     Ok(())
 }
 
+/// Issue 432: a re-derivation that replaced a result with a version a reader of lab values may not
+/// read (a recorded pregnancy left it unjudged and labelled) lists no entry for it: the link from
+/// the result the reader saw to the labelled version would tell that a sensitive fact changed it.
+/// A pair the reader can read in full is listed as before.
+#[tokio::test]
+async fn a_rederive_entry_never_links_a_result_to_a_version_the_reader_may_not_read() -> R {
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let mut stored = Vec::new();
+    for (value, extra) in [
+        ("97", json!({"day": "2026-09-10"})),
+        ("97", json!({"day": "2026-09-11", "sensitivity": ["reproductive"]})),
+        ("98", json!({"day": "2026-09-12"})),
+        ("98", json!({"day": "2026-09-13"})),
+    ] {
+        let src = ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")));
+        stored.push(
+            ownhealth_core::observations::commit_observation(
+                &mut tx,
+                &lane_i::obs(profile_id, value, extra),
+                &ownhealth_core::provenance::SrcRef::New(src),
+                ownhealth_core::observations::CommitOptions::new("person"),
+            )
+            .await?,
+        );
+    }
+    tx.commit().await?;
+    let [seen, labelled, before, after] = &stored[..] else {
+        panic!("four rows");
+    };
+    let rows = json!([
+        {"old": seen.id.to_string(), "new": labelled.id.to_string(), "src": seen.src_id,
+         "changed": {"interpretation": ["N", null]}},
+        {"old": before.id.to_string(), "new": after.id.to_string(), "src": before.src_id,
+         "changed": {"loinc": [null, "13457-7"]}},
+    ]);
+    let id = item(
+        &a,
+        "alex",
+        "rederive_diff",
+        Some(json!({"rows": rows, "derivation_version": "synthetic"})),
+        json!({}),
+    )
+    .await?;
+    // a reader of lab values without read:sensitive
+    sqlx::query("update profile_grant set role = 'caregiver', categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(profile_id)
+        .bind(&["read:summary", "read:labs"][..])
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, limited) = a.get("sam", &format!("/review/{id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{limited}");
+    let text = limited["payload"].to_string();
+    assert!(
+        !text.contains(&seen.id.to_string()) && !text.contains(&labelled.id.to_string()),
+        "the replacement link shows: {limited}"
+    );
+    // the control: the pair sam may read stays, with its change
+    let listed = limited["payload"]["rows"].as_array().cloned().unwrap_or_default();
+    assert_eq!(listed.len(), 1, "{limited}");
+    assert_eq!(listed[0]["new"], after.id.to_string(), "{limited}");
+    assert_eq!(listed[0]["changed"]["loinc"], json!([null, "13457-7"]), "{limited}");
+    // the owner still sees both
+    let (_, full) = a.get("alex", &format!("/review/{id}")).await?;
+    assert_eq!(full["payload"]["rows"].as_array().map(Vec::len), Some(2), "{full}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn rederive_diff_items_include_observation_and_document_detail() -> R {
     let a = app().await?;

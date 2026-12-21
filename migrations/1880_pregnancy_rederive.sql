@@ -9,6 +9,8 @@
 
 create function oh_pregnancy_rederive() returns trigger language plpgsql as $$
 begin
+  -- held to commit: a result stored meanwhile waits for this episode (below)
+  perform pg_advisory_xact_lock(hashtext('pregnancy:' || new.profile_id));
   insert into job (queue, kind, payload, dedupe_key)
   values ('core', 'normalize.rederive', jsonb_build_object('profile_id', new.profile_id),
           'normalize.rederive:pregnancy:' || new.profile_id || ':' || txid_current())
@@ -28,6 +30,11 @@ create trigger pregnancy_episode_rederive after insert or update on pregnancy_ep
 -- episode here, so the reviewer learns nothing from it.
 create function oh_assumed_not_pregnant_rederive() returns trigger language plpgsql as $$
 begin
+  -- An episode being written in another transaction is invisible to the writer that judged this
+  -- row, and that episode's job may scan before this row commits. The lock waits for that
+  -- transaction to end, so the check below sees its episode; an episode written after this lock
+  -- waits for this row instead, and its job then sees it.
+  perform pg_advisory_xact_lock(hashtext('pregnancy:' || new.profile_id));
   if exists (select 1 from pregnancy_episode p where p.profile_id = new.profile_id
                and p.status = 'current' and p.superseded_at is null
                and coalesce(p.start_on, p.estimated_due_on - 280) <= coalesce(new.effective_date, (new.effective_at at time zone 'UTC')::date)

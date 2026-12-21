@@ -271,7 +271,7 @@ async fn enrich_rederive_rows(
     conn: &mut PgConnection,
     perms: &[Permission],
     profile_id: Uuid,
-    rows: &mut [Value],
+    rows: &mut Vec<Value>,
 ) -> R<()> {
     // the saved before-and-after pairs are lab values: they show only with the scopes that would show
     // the row itself, while the item and its Dismiss stay for every reviewer
@@ -342,7 +342,14 @@ async fn enrich_rederive_rows(
             None
         };
         let Some(obs) = obs else {
-            obj.shift_remove("changed");
+            if named.is_empty() {
+                obj.shift_remove("changed");
+                continue;
+            }
+            // nor through the entry itself: the link from a result the caller saw to a version it
+            // may not read tells that a sensitive fact (a recorded pregnancy) changed that result,
+            // so a reader of lab values sees no trace of it (issue 432)
+            *row = Value::Null;
             continue;
         };
         read_labs = true;
@@ -380,6 +387,7 @@ async fn enrich_rederive_rows(
             }
         }
     }
+    rows.retain(|row| !row.is_null());
     if read_labs {
         perm.record_read(&["read:labs"]);
     }

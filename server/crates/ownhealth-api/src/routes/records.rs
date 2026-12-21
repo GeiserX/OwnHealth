@@ -1480,6 +1480,13 @@ async fn manual_observation(
             loinc: body.loinc.as_deref(),
             value_code: body.value_code.as_deref(),
             previous: previous.as_ref(),
+            // a writer without reproductive read gets no warning a recorded pregnancy decides
+            reproductive_facts: perm.may_read_sensitive(category_scope(
+                body.category
+                    .as_deref()
+                    .or(previous.as_ref().map(|p| p.category.as_str()))
+                    .unwrap_or("laboratory"),
+            )),
         },
     )
     .await
