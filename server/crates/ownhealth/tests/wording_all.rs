@@ -824,7 +824,11 @@ async fn couple_carrier() -> anyhow::Result<Vec<Value>> {
     let mut ines = person("Ines", vec![], vec![("wgs", vec![("PAH", "assessed")])]);
     ines.unread.insert("PAH".into(), false);
     // A whole genome whose stored file is lost: nothing it holds beyond its read findings is known.
-    let mut lena = person("Lena", vec![], vec![("wgs", vec![("PAH", "assessed")])]);
+    let mut lena = person(
+        "Lena",
+        vec![("GJB2", carried("AR", true, false))],
+        vec![("wgs", vec![("PAH", "assessed")])],
+    );
     lena.unreadable = true;
     let mut out = Vec::new();
     // Every row and side template is reached, so a new one cannot slip past the lint.
@@ -848,8 +852,18 @@ async fn couple_carrier() -> anyhow::Result<Vec<Value>> {
         }
     }
     let unreadable_labels: Vec<String> = LANGS.iter().map(|l| text("side.unreadable", l, &[])).collect();
+    let uncertain_texts: Vec<String> = LANGS
+        .iter()
+        .map(|l| text("row.ar_both_uncertain", l, &[("gene", "GJB2")]))
+        .collect();
     for r in out.iter().filter_map(Value::as_array).flatten() {
         used.insert(format!("row.{}", r["kind"].as_str().unwrap_or_default()));
+        if r["text"]
+            .as_str()
+            .is_some_and(|t| uncertain_texts.iter().any(|u| u == t))
+        {
+            used.insert("row.ar_both_uncertain".into());
+        }
         for side in [&r["a"], &r["b"]] {
             if let Some(state) = side["state"].as_str() {
                 let partial = side["coverage"] == "partial" && state == "not_detected";
