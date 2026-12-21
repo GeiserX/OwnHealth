@@ -72,12 +72,14 @@ fn extent_of(h: &LineHead) -> Option<(String, i64, i64)> {
 }
 
 /// Reads one stored file and hands each extent to `emit`. Fails when the bytes do not hash to `sha`, are
-/// not gzip, or do not hold a VCF header with its #CHROM line before the data.
+/// not gzip, or do not hold a VCF header with its #CHROM line before the data. With `strict`, every line
+/// must also pass the canonical-input rule (`MAX_LINE` and `vcf::check_plain_record`).
 fn scan_file(
     blobs: &BlobStore,
     owner: BlobOwner,
     sha: &str,
     file: &'static str,
+    strict: bool,
     emit: &mut dyn FnMut(Extent) -> Result<()>,
 ) -> Result<()> {
     let mut raw = BufReader::new(Hashing {
@@ -89,11 +91,14 @@ fn scan_file(
         return Err(invalid(format!("the stored {file} is not a bgzipped VCF")));
     }
     let mut text = BufReader::new(flate2::bufread::MultiGzDecoder::new(raw));
-    let mut h = LineHead::new(false);
+    let mut h = LineHead::new(strict);
     let mut line = 0u64;
     let mut header_done = false;
     while h.read(&mut text)? {
         line += 1;
+        if strict && h.raw_over {
+            return Err(Error::Invalid(format!("{file} line {line}: line exceeds 1 MiB")));
+        }
         if line == 1 && !h.chrom.starts_with(b"##fileformat=VCF") {
             return Err(invalid(format!("the stored {file} has no ##fileformat line")));
         }
@@ -105,6 +110,10 @@ fn scan_file(
             return Err(invalid(format!(
                 "the stored {file} has a data line before its #CHROM line"
             )));
+        }
+        if strict {
+            crate::vcf::check_plain_record(&h.raw)
+                .map_err(|field| Error::Invalid(format!("{file} line {line}: invalid {field} value")))?;
         }
         if let Some((chrom, pos, reach)) = extent_of(&h) {
             emit((file, chrom, pos, reach))?;
@@ -119,6 +128,11 @@ fn scan_file(
         return Err(invalid(format!("the stored {file} does not match its sha256")));
     }
     Ok(())
+}
+
+/// Checks a raw VCF file (such as `chip_sites`) against the canonical-input rule in one pass.
+pub(crate) fn check_plain_vcf(blobs: &BlobStore, owner: BlobOwner, sha: &str, file: &'static str) -> Result<()> {
+    scan_file(blobs, owner, sha, file, true, &mut |_| Ok(()))
 }
 
 /// Extents gathered into batches for the async side.
@@ -138,7 +152,8 @@ impl Sink {
 
 /// Scans the calls VCF (`vcf`) and the gVCF (`gvcf`, blob sha256 in hex) and stores their extents for the
 /// dataset in `conn`'s transaction, in batches of at most `BATCH` while the files are read. An error
-/// leaves the caller's transaction to roll back.
+/// leaves the caller's transaction to roll back. With `strict`, every line must also pass the
+/// canonical-input rule.
 pub(crate) async fn store_extents(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -146,6 +161,7 @@ pub(crate) async fn store_extents(
     dataset_id: Uuid,
     vcf: Option<String>,
     gvcf: Option<String>,
+    strict: bool,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<Vec<Extent>>(2);
     let store = blobs.clone();
@@ -156,7 +172,7 @@ pub(crate) async fn store_extents(
         };
         for (file, sha) in [("vcf", vcf), ("gvcf", gvcf)] {
             let Some(sha) = sha else { continue };
-            scan_file(&store, owner, &sha, file, &mut |e| {
+            scan_file(&store, owner, &sha, file, strict, &mut |e| {
                 sink.batch.push(e);
                 if sink.batch.len() >= BATCH { sink.send() } else { Ok(()) }
             })?;
@@ -245,7 +261,7 @@ pub async fn backfill_record_extents(pool: &sqlx::PgPool, blobs: &BlobStore) -> 
             .execute(&mut *tx)
             .await?;
         let owner = BlobOwner::Profile(profile_id);
-        if let Err(e) = store_extents(&mut tx, blobs, owner, dataset_id, vcf, gvcf).await {
+        if let Err(e) = store_extents(&mut tx, blobs, owner, dataset_id, vcf, gvcf, false).await {
             tracing::warn!(dataset = %dataset_id, error = %e, "could not read a genome dataset's raw files to store its record extents");
             done.failed += 1;
             continue;

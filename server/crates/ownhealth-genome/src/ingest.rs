@@ -211,7 +211,7 @@ async fn raw_files(
     let mut roles: Vec<&str> = Vec::new();
     for f in files {
         let role = s(f, "role").unwrap_or_default();
-        let Some((_, data_col, index_col)) = RAW_ROLES.iter().find(|(r, _, _)| *r == role) else {
+        let Some(&(role, data_col, index_col)) = RAW_ROLES.iter().find(|(r, _, _)| *r == role) else {
             continue;
         };
         if roles.contains(&role) {
@@ -246,7 +246,7 @@ async fn raw_files(
                 (idx.to_string(), index_label.to_string()),
             ],
         );
-        blocking(move || check_raw_file(&store, BlobOwner::Profile(profile_id), &files)).await?;
+        blocking(move || check_raw_file(&store, BlobOwner::Profile(profile_id), role, &files)).await?;
         columns.insert(data_col, sha256_hex_to_bytes(sha)?);
         columns.insert(index_col, sha256_hex_to_bytes(idx)?);
     }
@@ -255,7 +255,12 @@ async fn raw_files(
 
 /// The stored bytes of a raw file and its index match their sha256, and they open as a bgzipped VCF
 /// with a tabix index. `files` is [(data sha, path), (index sha, index path)].
-fn check_raw_file(blobs: &BlobStore, owner: BlobOwner, files: &[(String, String); 2]) -> Result<()> {
+fn check_raw_file(
+    blobs: &BlobStore,
+    owner: BlobOwner,
+    role: &'static str,
+    files: &[(String, String); 2],
+) -> Result<()> {
     for (want, label) in files {
         // a store that seals refuses a changed file when it opens it: the same answer as a mismatch
         let got = match rehash(blobs, owner, want) {
@@ -274,7 +279,17 @@ fn check_raw_file(blobs: &BlobStore, owner: BlobOwner, files: &[(String, String)
     let invalid_vcf = |e| import_error(format!("{path}: not a bgzipped VCF with a tabix index ({e})"));
     let mut vf = VcfFile::from_readers(data, index).map_err(invalid_vcf)?;
     vf.check_header().map_err(invalid_vcf)?;
-    vf.check_chromosomes().map_err(import_error)
+    vf.check_chromosomes().map_err(import_error)?;
+    // calls_vcf and gvcf are scanned in store_extents; chip_sites has no extent scan, so check it here.
+    if role == "chip_sites" {
+        crate::extents::check_plain_vcf(blobs, owner, sha, "chip_sites").map_err(|e| match e {
+            Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                import_error(format!("a raw genome file could not be read to the end ({e})"))
+            }
+            e => e,
+        })?;
+    }
+    Ok(())
 }
 
 /// Rule 7's site-list check, with the chip_sites file opened when it is on hand.
@@ -291,7 +306,7 @@ fn chip_errors(blobs: &BlobStore, owner: BlobOwner, doc: &Value, has_sites: bool
     let probed = |chrom: &str, pos: i64| -> bool {
         vf.try_borrow_mut().is_ok_and(|mut vf| {
             vf.fetch_chrom(chrom, pos, pos)
-                .is_ok_and(|records| records.iter().any(|r| r.pos == pos))
+                .is_ok_and(|records| records.iter().any(|r| !r.unreadable && r.pos == pos))
         })
     };
     Ok(chip_site_errors(doc, Some(&probed)))
@@ -615,6 +630,7 @@ pub async fn import(
         dataset_id,
         hex_of("vcf_blob"),
         hex_of("gvcf_blob"),
+        true,
     )
     .await
     .map_err(|e| match e {

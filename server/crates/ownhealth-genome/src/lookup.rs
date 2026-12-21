@@ -38,7 +38,7 @@ pub const MAX_REGION_BP: i64 = 1_000_000;
 /// The last position of the longest GRCh38 chromosome (chr1). A query past it is bad input whatever the
 /// files hold: asked of a file, it fails only on a contig the file knows, which would tell whether a
 /// withheld record put that contig there.
-pub const GRCH38_MAX_POS: i64 = 248_956_422;
+pub use crate::vcf::GRCH38_MAX_POS;
 /// How far before a site, near a withheld span, a lookup of a dataset imported before the stored record
 /// extents looks for a withheld record that starts earlier and covers the site (a deletion sized by SVLEN
 /// is indexed at its start alone). A scanned dataset checks its stored extents instead, with no limit.
@@ -356,6 +356,10 @@ fn call_at(
         (Some(vcf), Some(tbi)) => Some(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?),
         _ => None,
     };
+    let unreadable = |records: &[Record]| records.iter().any(|r| r.unreadable && r.pos <= pos && pos <= r.reach);
+    if calls.as_deref().is_some_and(unreadable) || gvcf.as_deref().is_some_and(unreadable) {
+        return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
+    }
     let covered = stored.in_calls
         || stored.in_gvcf
         || calls.as_deref().is_some_and(covers)
@@ -393,6 +397,9 @@ fn call_at(
             return Ok(status("not_on_array", "absent", "not_in_array_calls_no_site_list"));
         };
         let probed = fetch(&mut open(blobs, owner, sites, sites_tbi)?.vf, chrom, pos, pos)?;
+        if probed.iter().any(|r| r.unreadable && r.pos <= pos && pos <= r.reach) {
+            return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
+        }
         // A probed site that reaches into a withheld gene is no site here, like a call.
         if probed.iter().any(|r| r.pos == pos && !withheld(r)) {
             return Ok(status("no_call", "chip_sites", "probed_not_called"));
@@ -999,7 +1006,7 @@ fn region_answer(
         let label = source_label(ds);
         for (s, e) in &parts {
             for rec in fetch(&mut opened.vf, &chrom, *s, *e)? {
-                if is_block(&rec) || !(*s <= rec.pos && rec.pos <= *e) {
+                if rec.unreadable || is_block(&rec) || !(*s <= rec.pos && rec.pos <= *e) {
                     continue;
                 }
                 // A structural variant or a long deletion can start outside every withheld span and

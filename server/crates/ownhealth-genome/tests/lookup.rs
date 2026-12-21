@@ -2575,3 +2575,88 @@ async fn facts_and_records_just_outside_the_flank_answer_normally() -> R {
     assert_eq!(cftr_reg["records"][0]["alts"], json!(["CG"]), "{cftr_reg}");
     Ok(())
 }
+
+// ------------------------------------------------ plain input and legacy long lines (#506) ----
+
+/// A legacy dataset whose raw file has a >1 MiB line reaching the queried site answers `not_covered`
+/// (never an error) under both a closed gate and an open gate, and region queries succeed too.
+#[tokio::test]
+async fn a_long_line_reaching_the_query_answers_not_covered_without_error() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 200_000;
+    let long_call = VcfRow::new("chr17", at, "A", "G", "0/1").id(&"x".repeat(1_100_000));
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    let raw = [
+        (
+            "calls_vcf".to_string(),
+            write_vcf("legacy.vcf.gz", &[long_call], "SAMPLE")?,
+        ),
+        (
+            "gvcf".to_string(),
+            write_vcf("legacy.g.vcf.gz", &[block], "SAMPLE")?,
+        ),
+    ];
+    seed_legacy_raw(&e, &mut c, "carmen", "DL-01", "2", &raw).await?;
+    let p = e.profile("carmen");
+    assert_eq!(
+        answer(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await,
+        Ok("not_covered".to_string())
+    );
+    assert_eq!(
+        answer(&e, &mut c, p, &open(), hgvs(&chr17(at))).await,
+        Ok("not_covered".to_string())
+    );
+    let q = format!("chr17:{}-{}", at - 10, at + 10);
+    let reg_closed = look(&e, &mut c, p, &closed(), region(&q)).await?;
+    assert_eq!(reg_closed["records"], json!([]), "{reg_closed}");
+    let reg_open = look(&e, &mut c, p, &open(), region(&q)).await?;
+    assert_eq!(reg_open["records"], json!([]), "{reg_open}");
+    Ok(())
+}
+
+/// Control: a plain well-formed VCF with symbolic and breakend ALTs still imports and answers.
+#[tokio::test]
+async fn plain_vcf_with_symbolic_and_breakend_alts_imports_and_answers() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let snv_pos = span - 200_000;
+    let del_pos = span - 190_000;
+    let dup_pos = span - 180_000;
+    let bnd_pos = span - 170_000;
+    let ref_pos = span - 210_000;
+    let calls = [
+        VcfRow::new("chr17", snv_pos, "A", "G", "0/1"),
+        VcfRow::new("chr17", del_pos, "N", "<DEL>", "0/1").svlen(-500),
+        VcfRow::new("chr17", dup_pos, "N", "<DUP:TANDEM>", "0/1").block_end(dup_pos + 400),
+        VcfRow::new("chr17", bnd_pos, "N", "N]chr17:43100000]", "0/1"),
+    ];
+    let gvcf = [VcfRow::new("chr17", ref_pos - 50, "N", "<NON_REF>", "0/0").block_end(ref_pos + 50)];
+    assert_eq!(
+        try_seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &gvcf).await?,
+        Ok(())
+    );
+    let p = e.profile("carmen");
+    assert_eq!(
+        answer(&e, &mut c, p, &closed(), hgvs(&chr17(snv_pos))).await,
+        Ok("alt".to_string())
+    );
+    assert_eq!(
+        answer(&e, &mut c, p, &closed(), hgvs(&chr17(ref_pos))).await,
+        Ok("ref".to_string())
+    );
+    let reg = format!("chr17:{}-{}", bnd_pos - 5, bnd_pos + 5);
+    assert_eq!(
+        look(&e, &mut c, p, &closed(), region(&reg)).await?["records"],
+        json!([])
+    );
+    assert_eq!(
+        look(&e, &mut c, p, &open(), region(&reg)).await?["records"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    Ok(())
+}
