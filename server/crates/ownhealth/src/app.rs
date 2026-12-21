@@ -123,11 +123,21 @@ pub async fn requeue_dead_removals(rt: &Runtime) {
 
 /// Store the record extents of genome datasets imported before the import stored them (#467), in the
 /// background, so their lookups stop using the 1 Mb look-back. Safe when the app and a worker both run it;
-/// a dataset it cannot read keeps the look-back and is tried again at the next start.
-pub fn genome_extents_backfill(rt: &Runtime) {
+/// a dataset it cannot read keeps the look-back and is tried again at the next start. Stops promptly when
+/// `stop` signals shutdown.
+pub fn genome_extents_backfill(rt: &Runtime, mut stop: watch::Receiver<bool>) -> JoinHandle<()> {
     let (pool, blobs) = (rt.pool.clone(), rt.blobs.clone());
     tokio::spawn(async move {
-        match ownhealth_genome::ingest::backfill_record_extents(&pool, &blobs).await {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancel.clone();
+        let watcher = tokio::spawn(async move {
+            if *stop.borrow() || stop.changed().await.is_ok() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let res = ownhealth_genome::ingest::backfill_record_extents_until(&pool, &blobs, cancel).await;
+        watcher.abort();
+        match res {
             Ok(done) if done.scanned == 0 && done.failed == 0 => {}
             Ok(done) => tracing::info!(
                 scanned = done.scanned,
@@ -138,7 +148,7 @@ pub fn genome_extents_backfill(rt: &Runtime) {
                 tracing::warn!(error = %e, "could not store the record extents of genome datasets imported earlier")
             }
         }
-    });
+    })
 }
 
 /// Clean abandoned spools, unkeyed files, expired assistant staging and dead upload removals every 10 minutes.
@@ -479,12 +489,9 @@ pub async fn start(rt: &Runtime) -> Result<Background, Error> {
     }
     rederive_outdated(rt).await;
     let (stop, rx) = watch::channel(false);
-    if rt.settings.run_jobs {
-        // Not awaited at shutdown: each dataset is stored in its own transaction, so a stop loses no work.
-        genome_extents_backfill(rt);
-    }
     let mut workers = if rt.settings.run_jobs {
         let mut w = jobs::start_workers(&rt.job_context(), rx.clone());
+        w.push(genome_extents_backfill(rt, rx.clone()));
         w.push(tokio::spawn(ownhealth_core::sources::scheduler_loop(
             rt.job_context(),
             rx.clone(),

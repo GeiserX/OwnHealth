@@ -23,7 +23,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::blocking;
-pub use crate::extents::{Backfill, backfill_record_extents};
+pub use crate::extents::{Backfill, backfill_record_extents, backfill_record_extents_until};
 use crate::schema::{ChipSites, all_facts, chip_site_errors, validate_facts};
 use crate::sensitive::is_sensitive_gene;
 use crate::vcf::VcfFile;
