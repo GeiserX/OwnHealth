@@ -64,8 +64,7 @@ point.insert("src_label".into(), issuers.src_label(r));
 "src_label": Value::Null,
 "src_label": Value::Null,
 -- the raw lab only keys the method-change comparison; it is never shown
-let lab = r.document_id.and_then(|d| labs_before.get(&d)).and_then(DocIssuer::raw);
-let lab = r.document_id.and_then(|d| labs.get(&d)).and_then(DocIssuer::raw);
+Some(d) => issuers.get(&d).and_then(DocIssuer::raw),
 -- shown_group comes from issuer::groups_shown
 "alias_group": shown_group,
 -- a medication annotation's own name and strength
@@ -406,7 +405,8 @@ let group = item.get("lab").map(text).unwrap_or_default();
 
 == ownhealth-rules/src/engine.rs
 -- marks a change of lab on a series; never shown
-cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, s.import_ref, d.provider_name as lab, \
+"case when o.document_id is not null then d.provider_name when s.kind = 'manual' then s.lab end"
+"d.provider_name"
 lab: r.try_get("lab")?,
 -- the raw group of a pending or corrected row; rendering.rs names it through GroupsShown::group_shown (groups_of)
 .map(|(g, at, src)| json!({"group": g, "date": iso(at.date_naive()), "src": src}))
