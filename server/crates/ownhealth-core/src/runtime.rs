@@ -73,6 +73,9 @@ mod tests {
             let upstream_host = proxy_url
                 .host_str()
                 .ok_or_else(|| anyhow::anyhow!("test database URL has no host"))?
+                // An IPv6 host comes back as "[::1]"; the socket address needs it bare.
+                .trim_start_matches('[')
+                .trim_end_matches(']')
                 .to_owned();
             let upstream_port = proxy_url.port().unwrap_or(5432);
 
