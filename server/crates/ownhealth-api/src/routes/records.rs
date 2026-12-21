@@ -1509,20 +1509,16 @@ async fn manual_observation(
     } else {
         None
     };
-    // A correction that names only the stored value's day keeps the stored time and precision: the
-    // biomarker screen corrects what was measured, never when, and sends only the day it shows.
-    let kept_time = previous.as_ref().and_then(|prev| {
+    // A correction that names only the stored value's day keeps the stored timing, whatever its
+    // precision: the biomarker screen corrects what was measured, never when, and sends only the day
+    // it shows. A value with no stated time keeps none, rather than taking that day's noon.
+    let kept_timing = previous.as_ref().and_then(|prev| {
         let same_day = [prev.local_date(), prev.effective_at.date_naive()].contains(&effective_at.date_naive());
-        // only an exact stored time has one to keep
-        prev.effective_at_with_offset()
-            .filter(|_| body.effective_precision == EffectivePrecision::Date && same_day)
+        (body.effective_precision == EffectivePrecision::Date && same_day).then(|| prev.timing())
     });
-    let (effective_at, precision) = match kept_time {
-        Some(at) => (at, EffectivePrecision::Exact),
-        None => (effective_at, body.effective_precision),
-    };
     // one timing judges the range and is stored, for a new entry and a correction alike
-    let timing = EffectiveTiming::new(effective_at, precision);
+    let timing = kept_timing.unwrap_or_else(|| EffectiveTiming::new(effective_at, body.effective_precision));
+    let effective_at = timing.at();
     let prepared = match prepare_manual_observation(
         &mut tx,
         &ManualBuildIn {
@@ -1577,7 +1573,10 @@ async fn manual_observation(
                 );
             }
             let reason = body.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("corrected");
-            correct_observation(&mut tx, &previous, obs, &src, reason, user_id, &timing).await?
+            let committed = correct_observation(&mut tx, &previous, obs, &src, reason, user_id, &timing).await?;
+            // the value's journal notes follow it to the corrected row, as they do for an MCP correction
+            ownhealth_core::notes::copy_journal_notes(&mut tx, &previous, &committed.src_id, None).await?;
+            committed
         }
         None => {
             // the same entry already stored exactly as typed (a result saved twice): cite this entry as

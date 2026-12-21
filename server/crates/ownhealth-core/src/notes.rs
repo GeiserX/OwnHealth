@@ -25,8 +25,8 @@ use crate::blobs::{BlobOwner, BlobStore};
 use crate::documents::page_words::{lines, read_words};
 use crate::error::{Error, Result, is_unique_violation};
 use crate::lifecycle;
-use crate::observations::SENSITIVITY;
-use crate::provenance::{SrcRef, ensure_src};
+use crate::observations::{Observation, SENSITIVITY};
+use crate::provenance::{SrcIn, SrcRef, create_src, ensure_src, get_src};
 
 /// Note kinds introduced by MCP v2.
 pub const NOTE_KINDS: [&str; 7] = [
@@ -2107,4 +2107,58 @@ mod tests {
         assert!(resolve_quote_excerpt(&page, "42", "no match").is_err());
         assert!(resolve_quote_excerpt(&page, "   ", "no match").is_err());
     }
+}
+
+/// Carry the current journal notes of a corrected observation to its replacement, so the corrected
+/// value keeps them, whichever path made the correction. `replaced` names a note the correction
+/// rewrites itself: it is left behind. Returns false when that note is no longer current (edited or
+/// removed while the correction waited), and then copies nothing.
+pub async fn copy_journal_notes(
+    conn: &mut PgConnection,
+    old: &Observation,
+    replacement_src: &str,
+    replaced: Option<Uuid>,
+) -> Result<bool> {
+    let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "select id, src_id from note where profile_id = $1 and attach_to = $2 \
+         and status = 'current' and kind = 'journal' for share",
+    )
+    .bind(old.profile_id)
+    .bind(&old.src_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if let Some(replaced) = replaced
+        && !notes.iter().any(|(id, _)| *id == replaced)
+    {
+        return Ok(false);
+    }
+    for (id, original_src) in notes {
+        if Some(id) == replaced {
+            continue;
+        }
+        // Keep other facts' restrictions on their sources. A note that shared the old
+        // observation's source needs a distinct citation once its attachment changes.
+        let note_src = match original_src {
+            Some(id) if id == old.src_id => {
+                let stored = get_src(conn, &id)
+                    .await?
+                    .ok_or_else(|| Error::NotFound("No such source.".into()))?;
+                let mut source: SrcIn = serde_json::from_value(serde_json::Value::Object(stored))?;
+                source.id = None;
+                Some(create_src(conn, &source).await?)
+            }
+            source => source,
+        };
+        sqlx::query(
+            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, recorded_at, src_id, sensitivity) \
+             select profile_id, kind, author_kind, author_id, lang, $1, body, effective_at, recorded_at, $2, sensitivity \
+             from note where id = $3",
+        )
+        .bind(replacement_src)
+        .bind(note_src)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(true)
 }

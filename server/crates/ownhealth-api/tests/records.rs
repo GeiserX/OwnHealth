@@ -2637,6 +2637,95 @@ async fn clearing_the_range_of_a_fhir_reading_keeps_its_carried_unit_code() -> R
 }
 
 #[tokio::test]
+async fn a_correction_on_the_biomarkers_page_keeps_the_values_notes() -> R {
+    let a = app().await?;
+    let (s, first) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic noted marker", "value": "4,2", "unit": "mg/dL",
+            "effective_at": "2026-03-02T08:30:00+01:00", "note": "synthetic note kept through a correction"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let (s, fixed) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic noted marker", "value": "4,3", "unit": "mg/dL",
+            "effective_at": "2026-03-02", "corrects": first["id"], "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{fixed}");
+    let attached: Vec<String> = sqlx::query_scalar(
+        "select attach_to from note where body = 'synthetic note kept through a correction' \
+         and status = 'current' and kind = 'journal'",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    let new_src = fixed["src"].as_str().unwrap_or_default().to_string();
+    assert!(!new_src.is_empty(), "{fixed}");
+    assert!(
+        attached.contains(&new_src),
+        "the corrected value keeps its note: {attached:?} vs {new_src}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_same_day_correction_leaves_a_value_with_no_stated_time_undated() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    // a value whose source gave no time (a FHIR month, a report with no collection date)
+    let old = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic undated marker", "printed_value": "60", "value_num": "60",
+            "alias_group": "synthetic_undated_marker", "derivation_version": "test",
+            "effective_at": "2026-03-01T00:00:00Z",
+        }))?,
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    drop(conn);
+    let before = fixpoint_row(&a, pid, "Synthetic undated marker").await?;
+    assert_eq!(before.id, old.id);
+    assert_eq!(before.effective_precision, "unspecified");
+
+    // the biomarkers page sends the day it shows with the corrected value
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic undated marker", "value": "61",
+            "effective_at": "2026-03-01", "corrects": old.id, "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{out}");
+    let after = fixpoint_row(&a, pid, "Synthetic undated marker").await?;
+    assert_ne!(after.id, old.id);
+    assert_eq!(
+        (after.effective_precision.as_str(), after.effective_at),
+        ("unspecified", before.effective_at),
+        "a value with no stated time is not given one"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
     let a = app().await?;
     // 1/160 against >=1/80 -> N; 1/40 against >=1/80 -> A
