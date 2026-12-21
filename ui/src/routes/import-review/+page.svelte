@@ -546,7 +546,12 @@
 		if (rdiff) {
 			const preview = rdiff.names.slice(0, 3).join(', ');
 			const extra = rdiff.names.length > 3 ? ` +${rdiff.names.length - 3}` : '';
-			const base = tp('i2_rd_t', rdiff.rows.length, { n: fmtNum(rdiff.rows.length) });
+			// what the update changed, then what it kept for a person to check
+			const counts = [
+				rdiff.rows.length ? tp('i2_rd_t', rdiff.rows.length, { n: fmtNum(rdiff.rows.length) }) : '',
+				rdiff.held.length ? tp('i2_rd_held_t', rdiff.held.length, { n: fmtNum(rdiff.held.length) }) : ''
+			].filter(Boolean);
+			const base = counts.join(' · ');
 			return preview ? `${base} · ${preview}${extra}` : base;
 		}
 		return t('i2_kind_' + i.kind);
@@ -1024,6 +1029,43 @@
 										{/each}
 									</div>
 								{/each}
+								{#if rdiff.held.length}
+									<!-- kept rows: the stored value stands, the proposed one was refused and never applied -->
+									<div class="rdiff-held" data-held>
+										<div style="font-size:11.5px;color:var(--watch)">{t('i2_rd_held_h')}</div>
+										{#each rdiff.heldGroups as g (g.key)}
+											<div class="rdiff-g">
+												<div class="rdiff-doc dim">
+													{#if g.document_name || (g.document_id && docName(g.document_id))}
+														{plain(g.document_name || docName(g.document_id))}
+													{:else if g.src}
+														<span class="mono">{g.src}</span>
+													{:else}
+														{t('i2_rd_nodoc')}
+													{/if}
+												</div>
+												{#each g.rows as r (r.id)}
+													<div class="rdiff-r">
+														<div class="rdiff-h">
+															<b>{r.name}</b>
+															{#if r.effective_at}<span class="dim num">{day(r.effective_at)}</span>{/if}
+															{#if r.trendHref}<a class="btn sm" href={r.trendHref}>{t('i2_rd_trend')}</a>{/if}
+														</div>
+														<dl class="mcp-change-fields">
+															{#each r.changes as c (c.field)}
+																<dt>{kindWord('i2_rd_f_', c.field)}</dt>
+																<dd>
+																	<span>{t('i2_rd_kept')} · {c.before ?? '—'}</span>
+																	<span class="dim">{t('i2_rd_refused')} · {c.after ?? '—'}</span>
+																</dd>
+															{/each}
+														</dl>
+													</div>
+												{/each}
+											</div>
+										{/each}
+									</div>
+								{/if}
 							</div>
 						</td></tr>
 					{/if}
