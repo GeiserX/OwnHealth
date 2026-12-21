@@ -1869,6 +1869,64 @@ async fn test_a_held_fhir_resource_shows_only_with_its_scope_and_read_sensitive(
     Ok(())
 }
 
+/// #499: a held row names the connection or lab that sent it, in its source label and its alias
+/// group. A reviewer who may not see that issuer sees neither, as on the row once it is accepted; a
+/// reader of the issuer sees both as stored.
+#[tokio::test]
+async fn test_a_held_row_shows_its_issuer_only_to_a_reader_of_it() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("carmen");
+    let observation = serde_json::to_value(lane_i::obs(
+        pid,
+        "72",
+        json!({"category": "vital-signs", "printed_name": "Pulso", "printed_unit": "/min", "unit_ucum": "/min",
+               "unit_canonical": "/min", "loinc": "8867-4", "alias_group": "pulso@labnorte",
+               "printed_ref_range": null, "ref_high": null}),
+    ))?;
+    let payload = json!({"observation": observation, "src": {"kind": "fhir_import", "profile_id": pid.to_string(),
+                         "label": "Hospital LabNorte · Observation · 2026-09-14"}});
+    let id = item(&a, "carmen", "candidate_row", Some(payload), json!({})).await?;
+    let seen = |grant: &'static [&'static str]| {
+        let a = &a;
+        async move {
+            alex_on_carmen(a, grant).await?;
+            let (s, one) = a.get("alex", &format!("/review/{id}")).await?;
+            assert_eq!(s, StatusCode::OK, "{grant:?}: {one}");
+            let (s, queue) = a.get("alex", "/review?profile=carmen").await?;
+            assert_eq!(s, StatusCode::OK, "{queue}");
+            let listed = queue["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|i| i["id"] == json!(id))
+                .cloned()
+                .unwrap_or(Value::Null);
+            assert_eq!(
+                listed["payload"], one["payload"],
+                "{grant:?}: the list and the item agree"
+            );
+            anyhow::Ok((
+                one["payload"]["src"]["label"].clone(),
+                one["payload"]["observation"]["alias_group"].clone(),
+            ))
+        }
+    };
+    assert_eq!(
+        seen(&["read:summary", "read:vitals"]).await?,
+        (json!("FHIR import · Observation · 2026-09-14"), json!("pulso@provider")),
+        "a reviewer of vitals who may not read lab reports"
+    );
+    assert_eq!(
+        seen(&["read:summary", "read:vitals", "read:labs"]).await?,
+        (
+            json!("Hospital LabNorte · Observation · 2026-09-14"),
+            json!("pulso@labnorte")
+        ),
+        "a reader of lab reports sees the issuer as stored"
+    );
+    Ok(())
+}
+
 /// #328 review round 4: a relative an export marked restricted (the generic restriction, no category
 /// label) is as sensitive in review as a labelled one. A `FamilyMemberHistory` a file import held
 /// unmapped shows its resource only with read:sensitive, a held relative (`member`) that carries the
