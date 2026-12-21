@@ -1137,12 +1137,13 @@ pub fn archive_screen(r: &Value) -> Option<Mapped> {
     }
 }
 
-/// A visit. One that was cancelled or entered in error never happened; one still planned waits in
-/// review as stored. The reason is the first reasonCode, else the visit type; the provider is the
-/// service provider, else the first participant, as received.
+/// A visit. One that was cancelled, entered in error, or a no-show never happened; one with an
+/// unknown, unlisted, or missing status waits in review for a person to pick its status. The
+/// reason is the first reasonCode, else the visit type; the provider is the service provider, else
+/// the first participant, as received.
 pub fn encounter(r: &Value, profile_id: Uuid) -> Mapped {
     let received_status = status(r);
-    if let Some(s @ ("entered-in-error" | "cancelled")) = received_status.as_deref() {
+    if let Some(s @ ("entered-in-error" | "cancelled" | "noshow")) = received_status.as_deref() {
         return skip(&format!("status_{s}"));
     }
     if not_current(r) {
@@ -1153,6 +1154,17 @@ pub fn encounter(r: &Value, profile_id: Uuid) -> Mapped {
         return unmapped("Encounter without a start date");
     };
     let mut checks = Vec::new();
+    let visit_status = visit_status_of(received_status.as_deref());
+    if visit_status.is_none() {
+        let detail = match received_status.as_deref() {
+            Some(s) => format!("Encounter status {s:?} does not say whether the visit took place"),
+            None => "Encounter has no status".into(),
+        };
+        checks.push(Check {
+            detail: Some(detail),
+            ..Check::fail("visit_status", "unmapped")
+        });
+    }
     let raw_end = get_truthy(period, "end");
     let mut end = parse_datetime(raw_end);
     let problem = if raw_end.is_some() && end.is_none() {
@@ -1197,7 +1209,7 @@ pub fn encounter(r: &Value, profile_id: Uuid) -> Mapped {
             reason_text: first_text("reasonCode").or_else(|| first_text("type")),
             prep: None,
             // validation reads the status: only a planned visit can start on a future day
-            visit_status: Some(visit_status_of(received_status.as_deref()).into()),
+            visit_status: visit_status.map(Into::into),
             outcome: None,
         }),
         checks,
@@ -2568,6 +2580,108 @@ mod tests {
             enc(json!({"meta": {"tag": [tag("superseded"), tag("current")]}})),
             Mapped::Record { .. }
         ));
+    }
+
+    fn encounter_with_status(status: Option<&str>) -> Mapped {
+        let mut r = json!({
+            "resourceType": "Encounter",
+            "class": {"code": "AMB"},
+            "period": {"start": "2026-05-12"}
+        });
+        if let Some(s) = status {
+            r["status"] = json!(s);
+        }
+        encounter(&r, Uuid::nil())
+    }
+
+    fn assert_encounter_maps_to_visit_status(received: &str, expected: &str) {
+        let Mapped::Record { record, checks } = encounter_with_status(Some(received)) else {
+            panic!("expected a visit for Encounter status {received:?}");
+        };
+        let RecordIn::Visit(v) = *record else {
+            panic!("expected a VisitIn");
+        };
+        assert!(checks.is_empty(), "unexpected checks for {received:?}: {checks:?}");
+        assert_eq!(v.visit_status.as_deref(), Some(expected));
+    }
+
+    fn assert_encounter_held_for_status(received: Option<&str>) {
+        let Mapped::Record { record, checks } = encounter_with_status(received) else {
+            panic!("expected a held visit for Encounter status {received:?}");
+        };
+        let RecordIn::Visit(v) = *record else {
+            panic!("expected a VisitIn");
+        };
+        assert_eq!(v.visit_status, None, "must not default {received:?} to a visit status");
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "visit_status" && !c.ok && c.reason.as_deref() == Some("unmapped")),
+            "expected a failing visit_status check for {received:?}, got {checks:?}"
+        );
+    }
+
+    #[test]
+    fn planned_encounter_maps_to_planned_visit() {
+        assert_encounter_maps_to_visit_status("planned", "planned");
+    }
+
+    #[test]
+    fn arrived_encounter_maps_to_completed_visit() {
+        assert_encounter_maps_to_visit_status("arrived", "completed");
+    }
+
+    #[test]
+    fn triaged_encounter_maps_to_completed_visit() {
+        assert_encounter_maps_to_visit_status("triaged", "completed");
+    }
+
+    #[test]
+    fn in_progress_encounter_maps_to_completed_visit() {
+        assert_encounter_maps_to_visit_status("in-progress", "completed");
+    }
+
+    #[test]
+    fn onleave_encounter_maps_to_completed_visit() {
+        assert_encounter_maps_to_visit_status("onleave", "completed");
+    }
+
+    #[test]
+    fn finished_encounter_maps_to_completed_visit() {
+        assert_encounter_maps_to_visit_status("finished", "completed");
+    }
+
+    #[test]
+    fn cancelled_encounter_is_skipped() {
+        assert_eq!(encounter_with_status(Some("cancelled")), skip("status_cancelled"));
+    }
+
+    #[test]
+    fn entered_in_error_encounter_is_skipped() {
+        assert_eq!(
+            encounter_with_status(Some("entered-in-error")),
+            skip("status_entered-in-error")
+        );
+    }
+
+    #[test]
+    fn noshow_encounter_is_skipped() {
+        assert_eq!(encounter_with_status(Some("noshow")), skip("status_noshow"));
+    }
+
+    #[test]
+    fn unknown_encounter_status_is_held_for_review() {
+        assert_encounter_held_for_status(Some("unknown"));
+    }
+
+    #[test]
+    fn unlisted_encounter_status_is_held_for_review() {
+        assert_encounter_held_for_status(Some("discontinued"));
+    }
+
+    #[test]
+    fn missing_encounter_status_is_held_for_review() {
+        assert_encounter_held_for_status(None);
     }
 
     #[test]

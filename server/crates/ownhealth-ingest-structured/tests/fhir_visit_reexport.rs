@@ -8,7 +8,7 @@ use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, list_records, supersede_record};
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
-use ownhealth_ingest_structured::fhir::{HELD_FUTURE_VISIT, import_fhir};
+use ownhealth_ingest_structured::fhir::{HELD_FUTURE_VISIT, HELD_UNKNOWN_VISIT_STATUS, import_fhir};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -168,6 +168,33 @@ async fn a_held_future_visit_is_refused_as_it_came_and_accepted_with_its_real_da
             .await?;
     assert_eq!(status, "completed");
     assert!(start.starts_with("2026-05-10"), "{start}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_encounter_with_unknown_status_waits_for_review_and_keeps_its_received_status() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut enc = encounter("2026-05-12T10:00:00+02:00")?;
+    enc["status"] = json!("unknown");
+    let (doc, summary) = import(&mut tx, &env, &fam, ISSUER, "unknown-status", enc).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    let refused = review::accept(&mut tx, held[0].id, fam.user("alex"), None)
+        .await
+        .expect_err("an encounter with unknown status must not be accepted silently");
+    assert_eq!(refused.coded_code(), Some(HELD_UNKNOWN_VISIT_STATUS), "{refused}");
+    let edits = json!({"visit_status": "completed"});
+    let id = review::accept(&mut tx, held[0].id, fam.user("alex"), Some(&edits)).await?[0];
+    let (status, fhir_status): (String, String) =
+        sqlx::query_as("select visit_status, fhir->>'status' from encounter where id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(status, "completed");
+    assert_eq!(fhir_status, "unknown");
     Ok(())
 }
 

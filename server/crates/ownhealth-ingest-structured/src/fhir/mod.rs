@@ -2535,6 +2535,10 @@ const FOLLOW_VISIT_EDITS: &str = "follow_visit_edits";
 /// date or make it planned.
 pub const HELD_FUTURE_VISIT: &str = "visit_future_day";
 
+/// The refusal of a held visit whose Encounter status was unknown, unlisted, or missing: review
+/// must choose a visit status before accepting it.
+pub const HELD_UNKNOWN_VISIT_STATUS: &str = "visit_status_unknown";
+
 async fn held_version(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -2676,15 +2680,29 @@ async fn accept_fhir_item(
     } else {
         mapping::reversed_end_check(&mut record)
     };
-    if let RecordIn::Visit(visit) = &record
-        && visit.needs_planned_status()
-    {
-        return Err(Error::coded(
-            HELD_FUTURE_VISIT,
-            "A visit that took place cannot start on a future day. Accept it with its real date, or as planned.",
-            json!({"field": "period_start"}),
-            false,
-        ));
+    if let RecordIn::Visit(visit) = &record {
+        let held_status = payload.get("checks").and_then(Value::as_array).is_some_and(|checks| {
+            checks.iter().any(|c| {
+                c.get("name").and_then(Value::as_str) == Some("visit_status")
+                    && c.get("ok").and_then(Value::as_bool) == Some(false)
+            })
+        });
+        if held_status && visit.visit_status.is_none() {
+            return Err(Error::coded(
+                HELD_UNKNOWN_VISIT_STATUS,
+                "This Encounter did not say whether the visit took place. Accept it with a visit status.",
+                json!({"field": "visit_status"}),
+                false,
+            ));
+        }
+        if visit.needs_planned_status() {
+            return Err(Error::coded(
+                HELD_FUTURE_VISIT,
+                "A visit that took place cannot start on a future day. Accept it with its real date, or as planned.",
+                json!({"field": "period_start"}),
+                false,
+            ));
+        }
     }
     record.validate()?;
     // a visit whose period was edited: the stored resource carries the edited period, so the export

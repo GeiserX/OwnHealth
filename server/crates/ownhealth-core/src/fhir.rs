@@ -1033,8 +1033,12 @@ pub fn procedure(p: &ProcedureIn) -> Value {
     ])
 }
 
-/// A visit status and the Encounter status that says it. Any other visit took place: `finished`.
+/// A visit status and the FHIR R4 Encounter status that exports it. Any other visit took place:
+/// `finished`.
 const ENCOUNTER_STATUSES: [(&str, &str); 2] = [("planned", "planned"), ("cancelled", "cancelled")];
+
+/// FHIR R4 Encounter statuses that mean the visit took place.
+const COMPLETED_ENCOUNTER_STATUSES: [&str; 5] = ["arrived", "triaged", "in-progress", "onleave", "finished"];
 
 pub(crate) fn encounter_status(v: &VisitIn) -> &'static str {
     ENCOUNTER_STATUSES
@@ -1043,13 +1047,15 @@ pub(crate) fn encounter_status(v: &VisitIn) -> &'static str {
         .map_or("finished", |&(_, status)| status)
 }
 
-/// The visit status a received Encounter status says, the reverse of [`encounter_status`]. Any
-/// other status, or none, is a visit that took place: `completed`.
-pub fn visit_status_of(encounter_status: Option<&str>) -> &'static str {
-    ENCOUNTER_STATUSES
-        .iter()
-        .find(|(_, status)| encounter_status == Some(*status))
-        .map_or("completed", |&(visit, _)| visit)
+/// The visit status a received FHIR R4 Encounter status says: `planned`, `cancelled`, or
+/// `completed` for statuses that mean the visit took place (`arrived`, `triaged`, `in-progress`,
+/// `onleave`, `finished`). Returns `None` for `unknown`, unlisted values, or a missing status.
+pub fn visit_status_of(encounter_status: Option<&str>) -> Option<&'static str> {
+    let status = encounter_status?;
+    if let Some(&(visit, _)) = ENCOUNTER_STATUSES.iter().find(|(_, s)| *s == status) {
+        return Some(visit);
+    }
+    COMPLETED_ENCOUNTER_STATUSES.contains(&status).then_some("completed")
 }
 
 /// A visit as a FHIR R4 Encounter. R4 needs a class: a visit typed by hand is ambulatory (AMB).
