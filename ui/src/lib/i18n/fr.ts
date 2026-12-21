@@ -472,6 +472,7 @@ export const fr: Table = {
 	err_oidc_not_fresh: "Le fournisseur d'identité n'a pas confirmé une connexion récente : l'étape n'est pas confirmée. Rien n'a changé et l'action peut être relancée.",
 	err_oidc_misconfigured: "La connexion via le fournisseur d'identité n'est pas correctement configurée sur ce serveur. Rien n'a changé.",
 	err_birth_date_changed: "La date de naissance du profil a changé pendant que cet export attendait la vérification. Vérifiez les dates affichées maintenant, puis confirmez à nouveau si l'élément le propose encore, ou écartez l'export.",
+	stepup_done: "Vous avez confirmé que c'est bien vous. Refaites l'action demandée pour la terminer.",
 	err_member_enrolled: "Ce membre a déjà configuré sa connexion : il ne peut plus être renommé ni retiré ici.",
 	err_name_taken: "Un autre identifiant utilise déjà ce nom. Choisissez un autre nom.",
 	err_parent_link_changed: "Quelqu'un a modifié le lien parent de ce proche pendant votre modification. L'arbre affiche maintenant les liens actuels. Appuyez sur Annuler, rouvrez ce proche et choisissez à nouveau le lien pour appliquer votre changement.",

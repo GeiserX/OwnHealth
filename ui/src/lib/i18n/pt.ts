@@ -472,6 +472,7 @@ export const pt: Table = {
 	err_oidc_not_fresh: "O fornecedor de identidade não confirmou um início de sessão recente, por isso o passo não foi confirmado. Nada mudou e a ação pode ser repetida.",
 	err_oidc_misconfigured: "O início de sessão através do fornecedor de identidade não está bem configurado neste servidor. Nada mudou.",
 	err_birth_date_changed: "A data de nascimento do perfil mudou enquanto esta exportação esperava revisão. Verifica as datas mostradas agora e confirma de novo se o item ainda o permitir, ou descarta a exportação.",
+	stepup_done: "Confirmaste que és tu. Repete o que pediste para o concluir.",
 	err_member_enrolled: "Este membro já configurou o seu início de sessão, por isso já não pode ser renomeado nem removido aqui.",
 	err_name_taken: "Outro início de sessão já usa este nome. Escolhe outro nome.",
 	err_parent_link_changed: "Alguém alterou a ligação de pai ou mãe deste familiar enquanto a editavas. A árvore mostra agora as ligações atuais. Carrega em Cancelar, abre de novo o familiar e escolhe outra vez a ligação para aplicar a tua alteração.",

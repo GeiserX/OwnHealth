@@ -619,6 +619,9 @@ pub fn finding_out(row: &FindingRow) -> Value {
                 "hgvs_c",
                 "hgvs_p",
                 "clinvar_variation_id",
+                "end",
+                "sv_type",
+                "copy_number",
             ] {
                 if let Some(x) = v.get(k).filter(|x| !x.is_null()) {
                     out.insert(k.into(), x.clone());

@@ -89,8 +89,8 @@ pub async fn carrier_couple(rt: &Runtime, principal: &Principal, a: &str, b: &st
         }
         gates.push(gate);
     }
-    let person_a = couple::load_person(&mut tx, pa.profile.id, &pa.profile.display_name).await?;
-    let person_b = couple::load_person(&mut tx, pb.profile.id, &pb.profile.display_name).await?;
+    let person_a = couple::load_person(&mut tx, &rt.blobs, pa.profile.id, &pa.profile.display_name).await?;
+    let person_b = couple::load_person(&mut tx, &rt.blobs, pb.profile.id, &pb.profile.display_name).await?;
     let joined = couple::join(&person_a, &person_b, &gates[0], &gates[1], lang)?;
     write_audit(&mut tx, &event(principal, &pa, &pb, &joined.a_used, joined.withheld)).await?;
     write_audit(&mut tx, &event(principal, &pb, &pa, &joined.b_used, joined.withheld)).await?;
@@ -103,6 +103,7 @@ pub async fn carrier_couple(rt: &Runtime, principal: &Principal, a: &str, b: &st
         "rules": couple::rules_version(),
         "rows": joined.rows,
         "withheld": {"sensitive": joined.withheld},
+        "import_again": joined.import_again,
         "counsel": couple::text("counsel", lang, &[]),
         "notice": NOTICE,
     }))

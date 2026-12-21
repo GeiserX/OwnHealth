@@ -185,20 +185,34 @@ pub(super) fn apply_revision(
 }
 
 /// Whether user `h.user_id` holds shared relative `h.ancestor_id`, as its creator (`h.creator`) or
-/// as a listed editor. A user holds the relative through a profile that has a current link to it.
+/// as a listed editor. A user holds the relative through a profile that has a link to it.
 /// The creator holds it through any profile they can write (owner, guardian or caregiver, never
 /// emergency access). An editor holds it only through a profile they own, because an editor grant
 /// goes to the account of a linked profile. `can_edit` and `prune_links` both apply this one rule.
+/// `holds_relative!()` counts the links a profile shows now (`family_link_visible`): who may edit
+/// now. `holds_relative!(current)` counts every current link, a dormant one too (its file left and
+/// can come back): who keeps a grant.
 macro_rules! holds_relative {
     () => {
-        "exists (
-            select 1 from family_link_visible hm join profile hp on hp.id = hm.profile_id
+        holds_relative!(@ "family_link_visible")
+    };
+    (current) => {
+        holds_relative!(@ "(select m.profile_id, m.ancestor_id from family_member m
+                            where m.ancestor_id is not null and m.status = 'current' and m.unlinked_at is null)")
+    };
+    (@ $links:literal) => {
+        concat!(
+            "exists (
+            select 1 from ",
+            $links,
+            " hm join profile hp on hp.id = hm.profile_id
             where hm.ancestor_id = h.ancestor_id
               and (hp.user_id = h.user_id or (h.creator and exists (
                 select 1 from profile_grant hg where hg.profile_id = hp.id and hg.user_id = h.user_id
                 and hg.role in ('owner', 'guardian', 'caregiver') and not hg.break_glass
                 and (hg.expires_at is null or hg.expires_at > now()))))
           )"
+        )
     };
 }
 
@@ -491,8 +505,11 @@ pub async fn lock_profile_links_for_delete(conn: &mut PgConnection, profile: Uui
     Ok(ancestors)
 }
 
-/// Remove editor grants whose user no longer holds the relative (`holds_relative`), and retire the
-/// evidence of a relative with no current link.
+/// Remove editor grants whose user no longer holds the relative through a current link
+/// (`holds_relative!(current)`), and retire the evidence of a relative with no current link. A
+/// dormant link counts: its file left, but the file can come back and the link shows again, so the
+/// relative keeps its evidence and the link keeps its editor whatever order the file and the other
+/// links leave in. Who may edit now still follows the links a profile shows (`can_edit`).
 pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household: Uuid) -> Result<()> {
     if ancestors.is_empty() {
         return Ok(());
@@ -501,7 +518,7 @@ pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household:
         "delete from family_ancestor_editor e where e.ancestor_id = any($1)
          and not exists (
              select 1 from (select e.ancestor_id, e.user_id, false as creator) h where ",
-        holds_relative!(),
+        holds_relative!(current),
         ")"
     ))
     .bind(ancestors)
@@ -510,7 +527,8 @@ pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household:
     let revoked = sqlx::query_as(
         "update family_ancestor_document d set revoked_at = now()
          where d.ancestor_id = any($1) and d.revoked_at is null
-         and not exists (select 1 from family_link_visible m where m.ancestor_id = d.ancestor_id)
+         and not exists (select 1 from family_member m where m.ancestor_id = d.ancestor_id
+                         and m.status = 'current' and m.unlinked_at is null)
          returning d.id, encode(d.blob_sha256, 'hex')",
     )
     .bind(ancestors)

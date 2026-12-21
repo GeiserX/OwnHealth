@@ -398,6 +398,72 @@ async fn sender_and_password_routes_never_return_a_password() -> R {
     Ok(())
 }
 
+/// A password added for a sender opens the sender's locked PDF waiting in review. The audit log keeps
+/// both: the password rule added, and the unlocked copy imported, like an upload or a share.
+#[tokio::test]
+async fn adding_a_password_that_opens_a_waiting_pdf_is_audited_with_its_import() -> R {
+    let env = env().await?;
+    let source = mailbox(&env, 1).await?;
+    let raw = Mail::new("ln-al8@labnorte.example", LAB)
+        .auth(format!(
+            "{TRUSTED}; dkim=pass header.d=labnorte.example; spf=pass smtp.mailfrom={LAB}"
+        ))
+        .attach(
+            "LN-20261102-AL8.pdf",
+            "application/pdf",
+            fixture("A-email/labnorte-locked-12345678Z.pdf")?,
+        )
+        .build();
+    let mut tx = env.pool().begin().await?;
+    let s = sources::get_source(&mut tx, source)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no source"))?;
+    let out = email::ingest_message(&mut tx, &env.rt.blobs, Some(&sb(&env)?), &s, &raw, None).await?;
+    tx.commit().await?;
+    assert_eq!(
+        out.document_ids.len(),
+        1,
+        "no password yet, so only the locked original: {out:?}"
+    );
+    let rule = {
+        let mut c = env.pool().acquire().await?;
+        email::list_rules(&mut c, source).await?[0].id
+    };
+
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex
+        .post(
+            &format!("/api/senders/{rule}/pdf-passwords"),
+            &json!({"password": "12345678Z", "label": "DNI de Alex"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json);
+    let pw = r.json["id"].as_str().unwrap_or_default().to_string();
+    let unlocked: Vec<String> = serde_json::from_value(r.json["unlocked_document_ids"].clone())?;
+    assert_eq!(unlocked.len(), 1, "{:?}", r.json);
+
+    let rows = |action: &'static str| {
+        sqlx::query_as::<_, (Option<String>, Option<Vec<String>>, Option<Uuid>)>(
+            "select resource_type, resource_ids, profile_id from audit_event where action = $1",
+        )
+        .bind(action)
+        .fetch_all(env.pool())
+    };
+    assert_eq!(
+        rows("pdf_password.add").await?,
+        vec![(
+            Some("pdf_password_rule".into()),
+            Some(vec![pw]),
+            Some(env.profile("alex"))
+        )]
+    );
+    assert_eq!(
+        rows("import").await?,
+        vec![(Some("document".into()), Some(unlocked), Some(env.profile("alex")))]
+    );
+    Ok(())
+}
+
 /// Held mail belongs to one household: another household's manager neither lists it nor deletes or
 /// releases it.
 #[tokio::test]
