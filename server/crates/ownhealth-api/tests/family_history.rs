@@ -4838,6 +4838,155 @@ async fn a_file_move_asks_about_the_conflict_it_leaves_behind() -> R {
     Ok(())
 }
 
+/// Tomás from three servers with three death years: Alex's file, then Lucía's, then one on
+/// `decider` whose value the reviewer took each time. Answers the deciding file and Tomás.
+async fn tomas_decided_on(a: &App, decider: Uuid) -> anyhow::Result<(Uuid, Uuid)> {
+    use ownhealth_core::family::intake;
+    use ownhealth_core::review;
+    let (alex, lucia, user) = (
+        a.family.profile("alex"),
+        a.family.profile("lucia"),
+        a.family.user("alex"),
+    );
+    let tomas = |server: &str, died: &str| {
+        json!({"fullUrl": format!("https://fhir.{server}.example/r4/FamilyMemberHistory/tomas"), "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": died,
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}})
+    };
+    upload_relatives(a, alex, vec![tomas("one", "1951")]).await?;
+    let mut c = a.db.pool.acquire().await?;
+    let mut decided = None;
+    for (profile, server, died) in [(lucia, "two", "1950"), (decider, "three", "1949")] {
+        let doc = upload_relatives(a, profile, vec![tomas(server, died)]).await?;
+        let id: Uuid = sqlx::query_scalar(
+            "select id from review_item where document_id = $1 and kind = 'family_link' and status = 'open'",
+        )
+        .bind(doc)
+        .fetch_one(&mut *c)
+        .await?;
+        let item = review::get_item(&mut c, id).await?.expect("link item");
+        let digest = intake::preview(&mut c, &item, user, None).await?["digest"].clone();
+        let mut tx = sqlx::Connection::begin(&mut *c).await?;
+        review::accept(
+            &mut tx,
+            id,
+            user,
+            Some(&json!({"digest_seen": digest, "choices": {"death": "take"}})),
+        )
+        .await?;
+        tx.commit().await?;
+        decided = Some(doc);
+    }
+    let open: i64 =
+        sqlx::query_scalar("select count(*) from review_item where kind = 'family_conflict' and status = 'open'")
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(open, 0, "positive control: the chosen value settles the relative");
+    let ancestor: Uuid = sqlx::query_scalar(
+        "select distinct ancestor_id from family_member where profile_id = $1 and ancestor_id is not null",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    Ok((decided.expect("the deciding file"), ancestor))
+}
+
+/// A profile delete takes the profile's files out of the shared history, as a file move does, so it
+/// checks the relatives they fed for conflicts: when the deleted profile's file held the value a
+/// reviewer chose, the values left behind disagree, and each profile that still shows the relative
+/// is asked to choose again (#476).
+#[tokio::test]
+async fn a_profile_delete_asks_about_the_conflict_its_files_leave_behind() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let (decided, ancestor) = tomas_decided_on(&a, carmen).await?;
+    let on_carmen: i64 =
+        sqlx::query_scalar("select count(*) from family_publication where document_id = $1 and profile_id = $2")
+            .bind(decided)
+            .bind(carmen)
+            .fetch_one(&a.db.pool)
+            .await?;
+    assert!(on_carmen > 0, "positive control: Carmen's file decided");
+
+    let mut tx = a.db.pool.begin().await?;
+    ownhealth_auth::household::delete_profile(&mut tx, carmen).await?;
+    tx.commit().await?;
+    let showing: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct profile_id from family_link_visible where ancestor_id = $1 order by profile_id",
+    )
+    .bind(ancestor)
+    .fetch_all(&a.db.pool)
+    .await?;
+    assert!(!showing.is_empty(), "positive control: Tomás still shows somewhere");
+    let asked: Vec<(Uuid, String, Value)> = sqlx::query_as(
+        "select profile_id, payload->>'ancestor_id', payload->'fields' from review_item \
+         where kind = 'family_conflict' and status = 'open' order by profile_id",
+    )
+    .fetch_all(&a.db.pool)
+    .await?;
+    let want: Vec<(Uuid, String, Value)> = showing
+        .iter()
+        .map(|p| (*p, ancestor.to_string(), json!(["death"])))
+        .collect();
+    assert_eq!(asked, want, "1951 and 1950 disagree and nobody chose between them");
+    Ok(())
+}
+
+/// A profile delete that takes away one side of a dispute closes the items that asked about it:
+/// the files left agree, so the question on the other profile is settled (#476).
+#[tokio::test]
+async fn a_profile_delete_settles_the_conflict_its_files_caused() -> R {
+    use ownhealth_core::family::intake::SETTLED;
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let (decided, ancestor) = tomas_decided_on(&a, alex).await?;
+    // the deciding file is withdrawn: Alex's 1951 and Lucía's 1950 disagree, and both are asked
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/documents/{decided}/retract"),
+        Some(json!({"reason": "synthetic withdrawal"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let asked: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "select profile_id, id from review_item where kind = 'family_conflict' and status = 'open' \
+         and payload->>'ancestor_id' = $1::text order by profile_id",
+    )
+    .bind(ancestor)
+    .fetch_all(&a.db.pool)
+    .await?;
+    let mut both = vec![alex, lucia];
+    both.sort();
+    let profiles: Vec<Uuid> = asked.iter().map(|(p, _)| *p).collect();
+    assert_eq!(profiles, both, "positive control: both profiles are asked");
+    let alex_item = asked
+        .iter()
+        .find(|(p, _)| *p == alex)
+        .map(|(_, i)| *i)
+        .expect("Alex's item");
+
+    let mut tx = a.db.pool.begin().await?;
+    ownhealth_auth::household::delete_profile(&mut tx, lucia).await?;
+    tx.commit().await?;
+    let left: (String, Option<String>) =
+        sqlx::query_as("select status, decision_reason from review_item where id = $1")
+            .bind(alex_item)
+            .fetch_one(&a.db.pool)
+            .await?;
+    assert_eq!(
+        left,
+        ("rejected".to_string(), Some(SETTLED.to_string())),
+        "only Alex's 1951 is left, so nothing is in dispute"
+    );
+    Ok(())
+}
+
 /// Every write of the shared history advances the household's history head in its own transaction,
 /// so a family read inside a read committed transaction, which trusts equal heads before and after its
 /// statements, sees it: an unlink of a shared relative and a profile delete that takes that profile's
