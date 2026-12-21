@@ -345,7 +345,7 @@ fn rule9_gated_facts_sit_inside_the_fixed_spans() {
 #[test]
 fn variant_extent_rejects_out_of_bounds_coordinates() {
     let mut doc = synthetic::alex_facts();
-    doc["facts"][0]["variants"][0]["pos"] = json!(i64::MAX);
+    doc["facts"][0]["variants"][0]["pos"] = json!(schema::GRCH38_MAX_POS + 1);
     doc["facts"][0]["variants"][0]["ref"] = json!("A");
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| errors(&doc)));
     assert!(checked.is_ok(), "coordinate validation panicked");
