@@ -3200,8 +3200,10 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
         tx.commit().await?;
         // the version these rules applied: a start queues a profile again until a worker of this
         // version has run it (`enqueue_outdated`)
+        // `archive_rows`: this worker also derives the queued archive PDF rows again (#424), which
+        // an older worker of the same version did not
         Ok(Some(
-            json!({"changed": changed, "derivation_version": derivation_version()}),
+            json!({"changed": changed, "derivation_version": derivation_version(), "archive_rows": "refreshed"}),
         ))
     })
 }
@@ -3210,7 +3212,11 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
 /// (issue 391): one per profile that has a current lab row derived under another
 /// `derivation_version`. A profile is queued once per version: a row a re-derivation leaves
 /// unchanged keeps its old version (rows are immutable), and its job, done or still waiting, keeps
-/// the next start from queueing that profile again. Returns how many jobs it queued.
+/// the next start from queueing that profile again. A profile with open Clinical Archive PDF rows is
+/// queued too, until a worker that derives those rows again has run it for this version: an older
+/// worker moved the saved readings on and left the queued rows on the old tables, so no saved
+/// reading is outdated and only such a job brings the rows back to matching them (#424). Returns
+/// how many jobs it queued.
 pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     let version = derivation_version();
     // Two starts at once: the lock holds the check and the inserts in one transaction, so the second
@@ -3229,7 +3235,16 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
          and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
            and j.dedupe_key = 'normalize.rederive:' || $1 || ':' || o.profile_id::text \
            and (j.state in ('queued', 'running') \
-             or (j.state = 'done' and j.result->>'derivation_version' = $1)))",
+             or (j.state = 'done' and j.result->>'derivation_version' = $1))) \
+         union \
+         select r.profile_id from review_item r \
+         where r.kind = 'candidate_row' and r.status = 'open' and r.payload->'archive_pdf' = 'true'::jsonb \
+         and r.profile_id is not null \
+         and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
+           and j.dedupe_key = 'normalize.rederive:' || $1 || ':' || r.profile_id::text \
+           and (j.state in ('queued', 'running') \
+             or (j.state = 'done' and j.result->>'derivation_version' = $1 \
+               and j.result->>'archive_rows' = 'refreshed')))",
     )
     .bind(&version)
     .fetch_all(&mut *tx)
