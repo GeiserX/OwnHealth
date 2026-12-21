@@ -2151,3 +2151,326 @@ async fn an_unplaced_curated_site_is_rejected_before_storage() -> R {
 fn a_signed_chromosome_is_rejected_by_clinvar() {
     assert_eq!(ownhealth_genome::clinvar::contig_rank("+7"), None);
 }
+
+// ------------------------------------------------ flank facts and records (#505) ----
+
+/// Normalises only dataset-specific `src` ids in `calls` and `records` so two genomes' full answer
+/// JSON values can be compared directly.
+fn strip_src(v: &mut Value) {
+    for key in ["calls", "records"] {
+        if let Some(items) = v.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items {
+                if item.get("src").is_some() {
+                    item["src"] = json!("<src>");
+                }
+            }
+        }
+    }
+}
+
+/// Full lookup answer as `Result<Value, Value>` with only `src` ids normalised.
+async fn whole_answer(
+    e: &Env,
+    c: &mut PgConnection,
+    p: Uuid,
+    gate: &Gate,
+    q: VariantQuery<'_>,
+) -> anyhow::Result<Result<Value, Value>> {
+    match try_look(e, c, p, gate, q).await? {
+        Ok(mut out) => {
+            strip_src(&mut out);
+            Ok(Ok(out))
+        }
+        Err(err) => Ok(Err(err.as_value())),
+    }
+}
+
+/// A made-up single-site trait fact with optional transcript HGVS on `chrom`.
+#[allow(clippy::too_many_arguments)]
+fn flank_trait_fact(
+    chrom: &str,
+    gene: &str,
+    vrs: &str,
+    rsid: &str,
+    hgvs_c: Option<&str>,
+    pos: i64,
+    alt: &str,
+) -> Value {
+    let mut variant = json!({
+        "chrom": chrom,
+        "pos": pos,
+        "ref": "A",
+        "alt": alt,
+        "vrs_id": vrs,
+        "rsid": rsid,
+        "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"},
+    });
+    if let Some(h) = hgvs_c {
+        variant["hgvs_c"] = json!(h);
+    }
+    json!({
+        "id": ownhealth_genome::fact_id("trait", gene, vrs),
+        "category": "trait",
+        "gene": gene,
+        "variants": [variant],
+        "value": {"trait": "synthetic marker", "call": "present"},
+        "summary": "A synthetic marker near a withheld gene.",
+        "evidence": {"level": "E3", "native": "synthetic"},
+        "confidence": {"level": "low", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    })
+}
+
+/// Case 1 (rsID): a private trait fact inside BRCA1's 100 kb flank must not resolve an uncurated
+/// rsID under a closed gate. Genome A (no fact) and Genome B (fact in the flank) return the same
+/// whole answer JSON (`rsid_unknown`).
+#[tokio::test]
+async fn a_flank_fact_does_not_resolve_an_uncurated_rsid() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let pos = span - 50_000;
+    assert!(spans_overlapping("chr17", pos, pos).is_empty(), "outside BRCA1");
+    assert!(
+        !spans_overlapping("chr17", pos - FLANK, pos + FLANK).is_empty(),
+        "inside the BRCA1 flank"
+    );
+    let fact = flank_trait_fact("chr17", "NBR2", "ga4gh:VA.flank-rsid", "rs999000101", None, pos, "G");
+    let mut answers = Vec::new();
+    for (slug, sample, fp, extra) in [
+        ("carmen", "DL-01", "2", vec![]),
+        ("lucia", "DL-02", "1", vec![fact]),
+    ] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        if let Some(all) = doc["facts"].as_array_mut() {
+            all.extend(extra);
+        }
+        e.seed(&mut c, slug, &doc, &[]).await?;
+        answers.push(whole_answer(&e, &mut c, e.profile(slug), &closed(), rsid("rs999000101")).await?);
+    }
+    assert_eq!(answers[1], answers[0], "flank fact changed the closed rsID answer");
+    assert_eq!(answers[0].as_ref().err().map(|v| &v["code"]), Some(&json!("rsid_unknown")));
+    let opened = look(&e, &mut c, e.profile("lucia"), &open(), rsid("rs999000101")).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    Ok(())
+}
+
+/// Case 1 (transcript HGVS): a private trait fact inside BRCA1's 100 kb flank must not resolve
+/// transcript HGVS under a closed gate. Genome A and Genome B return the same whole answer JSON
+/// (`hgvs_unresolved`).
+#[tokio::test]
+async fn a_flank_fact_does_not_resolve_transcript_hgvs() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let pos = span - 50_000;
+    assert!(spans_overlapping("chr17", pos, pos).is_empty(), "outside BRCA1");
+    assert!(
+        !spans_overlapping("chr17", pos - FLANK, pos + FLANK).is_empty(),
+        "inside the BRCA1 flank"
+    );
+    let query = "NM_999999.1:c.42A>G";
+    let fact = flank_trait_fact("chr17", "NBR2", "ga4gh:VA.flank-hgvs", "rs999000102", Some(query), pos, "G");
+    let mut answers = Vec::new();
+    for (slug, sample, fp, extra) in [
+        ("carmen", "DL-01", "2", vec![]),
+        ("lucia", "DL-02", "1", vec![fact]),
+    ] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        if let Some(all) = doc["facts"].as_array_mut() {
+            all.extend(extra);
+        }
+        e.seed(&mut c, slug, &doc, &[]).await?;
+        answers.push(whole_answer(&e, &mut c, e.profile(slug), &closed(), hgvs(query)).await?);
+    }
+    assert_eq!(answers[1], answers[0], "flank fact changed the closed HGVS answer");
+    assert_eq!(answers[0].as_ref().err().map(|v| &v["code"]), Some(&json!("hgvs_unresolved")));
+    let opened = look(&e, &mut c, e.profile("lucia"), &open(), hgvs(query)).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    Ok(())
+}
+
+/// Case 2 (region and site): a two-base substitution anchored 1 bp before BRCA1's flank reaches
+/// into the flank with its second base. Two genomes that differ only at that second base (`CG` vs
+/// `CT`) return the same whole answer JSON under a closed gate (only `src` ids are normalised).
+#[tokio::test]
+async fn a_record_ending_in_the_flank_is_withheld_from_region_answers() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let anchor = span - FLANK - 1;
+    assert!(
+        spans_overlapping("chr17", anchor - FLANK, anchor + FLANK).is_empty(),
+        "anchor is outside the flank"
+    );
+    assert!(
+        !spans_overlapping("chr17", (anchor + 1) - FLANK, (anchor + 1) + FLANK).is_empty(),
+        "second base is inside the flank"
+    );
+    let q = format!("chr17:{}-{}", anchor - 10, anchor);
+    let mut region_answers = Vec::new();
+    let mut site_answers = Vec::new();
+    for (slug, sample, fp, alt) in [("carmen", "DL-01", "2", "CG"), ("lucia", "DL-02", "1", "CT")] {
+        let row = VcfRow::new("chr17", anchor, "AA", alt, "0/1");
+        seed_wgs(&e, &mut c, slug, sample, fp, &[row], &[]).await?;
+        let p = e.profile(slug);
+        region_answers.push(whole_answer(&e, &mut c, p, &closed(), region(&q)).await?);
+        site_answers.push(whole_answer(&e, &mut c, p, &closed(), hgvs(&chr17(anchor))).await?);
+    }
+    assert_eq!(region_answers[1], region_answers[0], "record ending in the flank changed the closed region answer");
+    assert_eq!(region_answers[0].as_ref().ok().map(|v| &v["records"]), Some(&json!([])));
+    assert_eq!(site_answers[1], site_answers[0], "record ending in the flank changed the closed site answer");
+    let open_a = look(&e, &mut c, e.profile("carmen"), &open(), region(&q)).await?;
+    let open_b = look(&e, &mut c, e.profile("lucia"), &open(), region(&q)).await?;
+    assert_eq!(open_a["records"][0]["alts"], json!(["CG"]), "{open_a}");
+    assert_eq!(open_b["records"][0]["alts"], json!(["CT"]), "{open_b}");
+    Ok(())
+}
+
+/// Carrier-flank variant under the minor gate (10 kb around CFTR): both a fact inside the carrier
+/// flank and a two-base substitution ending inside it stay hidden, so two genomes that differ only
+/// inside the flank return the same whole answer JSON (only `src` ids are normalised).
+#[tokio::test]
+async fn a_carrier_flank_fact_and_record_stay_hidden_under_the_minor_gate() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let minor = Gate::new(true, true);
+    let carrier_flank = 10_000;
+    let cftr = carrier_spans_overlapping("chr7", 117_559_590, 117_559_590)
+        .into_iter()
+        .find(|s| s.gene == "CFTR")
+        .map_or(0, |s| s.start);
+    let fact_pos = cftr - 5_000;
+    let anchor = cftr - carrier_flank - 1;
+    assert!(
+        carrier_spans_overlapping("chr7", fact_pos, fact_pos).is_empty()
+            && spans_overlapping("chr7", fact_pos - FLANK, fact_pos + FLANK).is_empty(),
+        "outside CFTR and every sensitive flank"
+    );
+    assert!(
+        !carrier_spans_overlapping("chr7", fact_pos - carrier_flank, fact_pos + carrier_flank).is_empty(),
+        "inside the CFTR carrier flank"
+    );
+    assert!(
+        carrier_spans_overlapping("chr7", anchor - carrier_flank, anchor + carrier_flank).is_empty()
+            && spans_overlapping("chr7", anchor - FLANK, anchor + FLANK).is_empty(),
+        "anchor is outside every flank"
+    );
+    let fact = flank_trait_fact("chr7", "ASZ1", "ga4gh:VA.cftr-flank-rsid", "rs999000104", None, fact_pos, "G");
+    let q = format!("chr7:{}-{}", anchor - 10, anchor);
+    let mut rsid_answers = Vec::new();
+    let mut region_answers = Vec::new();
+    for (slug, sample, fp, alt, extra) in [
+        ("carmen", "DL-01", "2", "CG", vec![]),
+        ("lucia", "DL-02", "1", "CT", vec![fact]),
+    ] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        if let Some(all) = doc["facts"].as_array_mut() {
+            all.extend(extra);
+        }
+        let raw = vec![(
+            "calls_vcf".to_string(),
+            write_vcf(
+                &format!("{slug}.vcf.gz"),
+                &[VcfRow::new("chr7", anchor, "AA", alt, "0/1")],
+                "SAMPLE",
+            )?,
+        )];
+        let (doc, att) = synthetic::with_files(&doc, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+        e.seed(&mut c, slug, &doc, &att).await?;
+        let p = e.profile(slug);
+        rsid_answers.push(whole_answer(&e, &mut c, p, &minor, rsid("rs999000104")).await?);
+        region_answers.push(whole_answer(&e, &mut c, p, &minor, region(&q)).await?);
+    }
+    assert_eq!(rsid_answers[1], rsid_answers[0], "carrier flank fact changed the minor rsID answer");
+    assert_eq!(rsid_answers[0].as_ref().err().map(|v| &v["code"]), Some(&json!("rsid_unknown")));
+    assert_eq!(
+        region_answers[1], region_answers[0],
+        "record ending in the carrier flank changed the minor region answer"
+    );
+    assert_eq!(region_answers[0].as_ref().ok().map(|v| &v["records"]), Some(&json!([])));
+    let open_a = look(&e, &mut c, e.profile("carmen"), &open(), region(&q)).await?;
+    let open_b = look(&e, &mut c, e.profile("lucia"), &open(), region(&q)).await?;
+    assert_eq!(open_a["records"][0]["alts"], json!(["CG"]), "{open_a}");
+    assert_eq!(open_b["records"][0]["alts"], json!(["CT"]), "{open_b}");
+    Ok(())
+}
+
+/// Control: a fact and a two-base record whose full extents sit just outside the sensitive flank
+/// (adult gate) and just outside the carrier flank (minor gate) still answer normally.
+#[tokio::test]
+async fn facts_and_records_just_outside_the_flank_answer_normally() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let carrier_flank = 10_000;
+    let cftr = carrier_spans_overlapping("chr7", 117_559_590, 117_559_590)
+        .into_iter()
+        .find(|s| s.gene == "CFTR")
+        .map_or(0, |s| s.start);
+    let brca_fact_pos = span - FLANK - 1;
+    let brca_mnv_pos = span - FLANK - 2;
+    let cftr_fact_pos = cftr - carrier_flank - 1;
+    let cftr_mnv_pos = cftr - carrier_flank - 2;
+
+    let brca_hgvs = "NM_999999.1:c.99A>G";
+    let brca_fact = flank_trait_fact(
+        "chr17",
+        "NBR2",
+        "ga4gh:VA.brca-outside",
+        "rs999000105",
+        Some(brca_hgvs),
+        brca_fact_pos,
+        "G",
+    );
+    let cftr_fact = flank_trait_fact("chr7", "ASZ1", "ga4gh:VA.cftr-outside", "rs999000106", None, cftr_fact_pos, "G");
+    let brca_fid = brca_fact["id"].as_str().unwrap_or_default().to_string();
+    let cftr_fid = cftr_fact["id"].as_str().unwrap_or_default().to_string();
+
+    let mut doc = facts("DL-01", "wgs", &"2".repeat(37));
+    if let Some(all) = doc["facts"].as_array_mut() {
+        all.push(brca_fact);
+        all.push(cftr_fact);
+    }
+    let rows = [
+        VcfRow::new("chr7", cftr_mnv_pos, "AA", "CG", "0/1"),
+        VcfRow::new("chr7", cftr_fact_pos, "A", "G", "0/1"),
+        VcfRow::new("chr17", brca_mnv_pos, "AA", "CG", "0/1"),
+        VcfRow::new("chr17", brca_fact_pos, "A", "G", "0/1"),
+    ];
+    let raw = vec![("calls_vcf".to_string(), write_vcf("outside.vcf.gz", &rows, "SAMPLE")?)];
+    let (doc, att) = synthetic::with_files(&doc, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+    e.seed(&mut c, "carmen", &doc, &att).await?;
+    let p = e.profile("carmen");
+
+    let by_rsid = look(&e, &mut c, p, &closed(), rsid("rs999000105")).await?;
+    assert!(by_rsid["withheld"].is_null(), "{by_rsid}");
+    assert_eq!(state(&by_rsid), "alt", "{by_rsid}");
+    assert_eq!(by_rsid["cited_by_findings"], json!([brca_fid]), "{by_rsid}");
+
+    let by_hgvs = look(&e, &mut c, p, &closed(), hgvs(brca_hgvs)).await?;
+    assert!(by_hgvs["withheld"].is_null(), "{by_hgvs}");
+    assert_eq!(state(&by_hgvs), "alt", "{by_hgvs}");
+
+    let brca_reg = look(
+        &e,
+        &mut c,
+        p,
+        &closed(),
+        region(&format!("chr17:{}-{}", brca_mnv_pos - 5, brca_mnv_pos)),
+    )
+    .await?;
+    assert_eq!(brca_reg["records"].as_array().map(Vec::len), Some(1), "{brca_reg}");
+    assert_eq!(brca_reg["records"][0]["alts"], json!(["CG"]), "{brca_reg}");
+
+    let minor = Gate::new(true, true);
+    let cftr_rsid = look(&e, &mut c, p, &minor, rsid("rs999000106")).await?;
+    assert!(cftr_rsid["withheld"].is_null(), "{cftr_rsid}");
+    assert_eq!(state(&cftr_rsid), "alt", "{cftr_rsid}");
+    assert_eq!(cftr_rsid["cited_by_findings"], json!([cftr_fid]), "{cftr_rsid}");
+
+    let cftr_reg = look(&e, &mut c, p, &minor, region(&format!("chr7:{}-{}", cftr_mnv_pos - 5, cftr_mnv_pos))).await?;
+    assert_eq!(cftr_reg["records"].as_array().map(Vec::len), Some(1), "{cftr_reg}");
+    assert_eq!(cftr_reg["records"][0]["alts"], json!(["CG"]), "{cftr_reg}");
+    Ok(())
+}

@@ -332,9 +332,9 @@ fn call_at(
             .collect()
     };
     // A withheld record that starts before the site may cover it. The stored extents say so for a scanned
-    // dataset; one imported before them looks back near a withheld span.
+    // dataset; one imported before them looks back near a withheld span or its flank.
     let from = if stored.scanned
-        || gated_spans(
+        || flanked_spans(
             gate,
             chrom,
             pos.saturating_sub(LOOKBACK_BP),
@@ -557,8 +557,9 @@ async fn resolve(
     )))
 }
 
-/// Whether a fact's variant stays clear of every span the gate withholds, over its whole extent: from
-/// `pos` to its `end` (a structural variant), and at least over its REF bases. A breakend never is.
+/// Whether a fact's variant stays clear of every span the gate withholds and its flank, over its
+/// whole extent: from `pos` to its `end` (a structural variant), and at least over its REF bases.
+/// A breakend never is.
 fn fact_open(gate: &Gate, v: &Value) -> bool {
     // A breakend names a mate that may sit in a withheld gene anywhere, as a raw breakend record does.
     if span_reason(gate).is_some() && v.get("alt").and_then(Value::as_str).is_some_and(is_breakend_alt) {
@@ -568,7 +569,7 @@ fn fact_open(gate: &Gate, v: &Value) -> bool {
         return false;
     };
     let (pos, end) = variant_extent(v);
-    gated_spans(gate, &chrom, pos, end).is_empty()
+    flanked_spans(gate, &chrom, pos, end).is_empty()
 }
 
 fn span_reason(gate: &Gate) -> Option<&'static str> {
@@ -616,10 +617,11 @@ fn unplaced(query: &str, gate: &Gate) -> Answer {
     }
 }
 
-/// Whether the gate withholds this record: it reaches into a withheld span, or it is a breakend, whose
-/// mate may sit in a withheld gene anywhere in the genome (breakends are not parsed further).
+/// Whether the gate withholds this record: it reaches into a withheld span or its flank, or it is a
+/// breakend, whose mate may sit in a withheld gene anywhere in the genome (breakends are not parsed
+/// further).
 fn withheld_record(gate: &Gate, chrom: &str, rec: &Record) -> bool {
-    span_reason(gate).is_some() && (rec.is_breakend() || !gated_spans(gate, chrom, rec.pos, rec.reach).is_empty())
+    span_reason(gate).is_some() && (rec.is_breakend() || !flanked_spans(gate, chrom, rec.pos, rec.reach).is_empty())
 }
 
 /// The spans this gate withholds whose flank reaches [start, end], each with its flank: `FLANK_BP` for
@@ -646,8 +648,8 @@ fn flanked_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<(&'stati
 }
 
 /// Per dataset, what its stored record extents say at `pos` while the gate withholds spans: whether it
-/// was scanned, and whether a stored record that reaches a withheld span covers the site, in its calls
-/// VCF or its gVCF. Postgres reduces the extents to these flags; no extent row is fetched.
+/// was scanned, and whether a stored record that reaches a withheld span or its flank covers the site,
+/// in its calls VCF or its gVCF. Postgres reduces the extents to these flags; no extent row is fetched.
 async fn stored_at(
     conn: &mut PgConnection,
     datasets: &[DatasetRow],
@@ -659,10 +661,10 @@ async fn stored_at(
         return Ok(HashMap::new());
     }
     let ids: Vec<Uuid> = datasets.iter().map(|d| d.id).collect();
-    // Every span the gate withholds on this chromosome: an extent that overlaps one is withheld.
-    let (starts, ends): (Vec<i64>, Vec<i64>) = gated_spans(gate, chrom, 1, i64::MAX)
+    // Every span and flank the gate withholds on this chromosome: an extent that overlaps one is withheld.
+    let (starts, ends): (Vec<i64>, Vec<i64>) = flanked_spans(gate, chrom, 1, i64::MAX)
         .iter()
-        .map(|s| (s.start, s.end))
+        .map(|(s, flank)| (s.start.saturating_sub(*flank).max(1), s.end.saturating_add(*flank)))
         .unzip();
     let rows: Vec<(Uuid, bool, bool, bool)> = sqlx::query_as(
         "select d.id, d.extents_scanned_at is not null, \
@@ -745,7 +747,7 @@ pub async fn lookup(
     }
     let current: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
     // Flagged findings never participate, even in resolving an identifier. An otherwise visible
-    // finding that overlaps a protected span cannot supply a call, annotation or variant either.
+    // finding that overlaps a protected span or its flank cannot supply a call, annotation or variant either.
     let (rows, excluded): (Vec<_>, Vec<_>) = visible_rows(&mut *conn, profile_id, None)
         .await?
         .into_iter()
