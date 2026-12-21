@@ -11,7 +11,7 @@
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
-	import { searchTarget } from '#lib/logic/search';
+	import { searchNav, searchTarget } from '#lib/logic/search';
 	import { SUGGEST_MIN, boundRows, docSuggestions, keptWhileAsking, markerSuggestions, medSuggestions, moveActive, suggestKey, viewSuggestions, type Suggestion, type SuggestKind } from '#lib/logic/suggest';
 	import { currentProfile } from '#lib/state/app.svelte';
 
@@ -118,7 +118,9 @@
 	function pick(s: Suggestion) {
 		open = false;
 		activeId = null;
-		goto(s.href);
+		// a Documents or Genome term travels in page state, not in the address (searchNav)
+		const to = searchNav(s.href);
+		goto(to.url, { state: to.state });
 	}
 
 	function onkeydown(e: KeyboardEvent) {

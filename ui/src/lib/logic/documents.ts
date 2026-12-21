@@ -37,12 +37,3 @@ export function uploadStartsOpen(
 	shown.add(slug);
 	return !queue.items.length && !openingDocument;
 }
-
-/** The address of this page with the search term set to `q`, or without one when `q` is blank. */
-export function withDocsQuery(url: { href: string }, q: string): string {
-	const u = new URL(url.href);
-	const v = q.trim();
-	if (v) u.searchParams.set('q', v);
-	else u.searchParams.delete('q');
-	return u.pathname + u.search + u.hash;
-}

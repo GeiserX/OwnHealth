@@ -1,10 +1,10 @@
-// The top-bar search sends a gene or an rsID to /genome?q=… (#486): the page uses the term.
+// The top-bar search sends a gene or an rsID to Genome (#486), in page state, not the address (#490).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { genomeQuery, lookupKey } from '../src/lib/logic/genome.ts';
 import { latestRunner, type LoadState } from '../src/lib/logic/loader.ts';
-import { searchTarget } from '../src/lib/logic/search.ts';
+import { searchNav, searchTarget } from '../src/lib/logic/search.ts';
 
 const page = () => readFileSync(new URL('../src/routes/genome/+page.svelte', import.meta.url), 'utf8');
 
@@ -20,15 +20,16 @@ test('a term is read as an rsID to look up, a gene to find, or nothing', () => {
 test('every term the top bar sends here asks the page for something, unless it only names the page', () => {
 	for (const term of ['rs4244285', 'CYP2C19', 'apoe', 'HFE']) {
 		const to = searchTarget(term);
-		assert.ok(to?.startsWith('/genome?q='), `${term} -> ${to}`);
-		assert.notEqual(genomeQuery(new URL(to!, 'https://h').searchParams.get('q')), null, term);
+		const nav = searchNav(to!);
+		assert.equal(nav.url, '/genome', `${term} -> ${to}`);
+		assert.notEqual(genomeQuery(nav.state.q), null, term);
 	}
-	assert.equal(genomeQuery(new URL(searchTarget('genome')!, 'https://h').searchParams.get('q')), null);
+	assert.equal(genomeQuery(searchNav(searchTarget('genome')!).state.q), null);
 });
 
-test('the genome page reads ?q=: an rsID runs the lookup, a gene is marked or said missing', () => {
+test('the genome page reads the handed-over term: an rsID runs the lookup, a gene is marked or said missing', () => {
 	const s = page();
-	assert.match(s, /const query = \$derived\(genomeQuery\(page\.url\.searchParams\.get\('q'\)\)\);/);
+	assert.match(s, /const query = \$derived\(genomeQuery\(page\.state\.q\)\);/);
 	assert.match(s, /if \(!q \|\| !\('rsid' in q\) \|\| !slug \|\| !canRaw\) return;\s*untrack\(\(\) => \{\s*rsid = q\.rsid;\s*lookupOpen = true;\s*runLookup\(slug, q\.rsid\);/);
 	assert.match(s, /<li class="gcell"[^>]*class:qhit=\{geneHit\(r\.gene\)\}>/);
 	assert.match(s, /<tr id="f-\{f\.id\}"[^>]*class:qhit=\{geneHit\(f\.gene\)\}>/);

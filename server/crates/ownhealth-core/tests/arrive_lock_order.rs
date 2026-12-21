@@ -63,6 +63,36 @@ async fn wait_behind(pool: &PgPool, pid: i32, blocker: i32) -> Result<()> {
     Ok(())
 }
 
+/// The answer of `call`, run on backend `pid`, when the backend never waits for a lock before it. A
+/// lock wait seen first is an error, and so is no answer in 60 s: an ordering check with a hang guard,
+/// never a wall-clock budget for "at once".
+async fn answers_without_waiting<T>(pool: &PgPool, pid: i32, call: impl std::future::Future<Output = T>) -> Result<T> {
+    let waits = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("select cardinality(pg_catalog.pg_blocking_pids($1)) > 0")
+                .bind(pid)
+                .fetch_one(pool)
+                .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            biased;
+            answer = call => Ok(answer),
+            seen = waits => {
+                seen?;
+                anyhow::bail!("backend {pid} waited for a lock before it answered")
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("backend {pid} gave no answer and no lock wait in 60 s"))?
+}
+
 /// The advisory locks backend `pid` holds.
 async fn advisory_locks(pool: &PgPool, pid: i32) -> Result<i64> {
     Ok(sqlx::query_scalar(
@@ -123,14 +153,15 @@ async fn an_export_arrival_holds_no_file_claim_while_it_waits_for_its_export_key
             Ok::<_, ownhealth_core::Error>(removed)
         })
     };
-    let removed = tokio::time::timeout(Duration::from_secs(5), removal)
+    let removed = answers_without_waiting(&db.pool, removing_pid, removal)
         .await
         .with_context(|| format!("the removal (backend {removing_pid}) waited behind the arrival's claim"))???;
     assert!(matches!(removed, Removed::Done(_)), "{removed:?}");
 
     // The move claims the file it brings, and never waits for the removal or the arrival.
-    tokio::time::timeout(
-        Duration::from_secs(5),
+    answers_without_waiting(
+        &db.pool,
+        moving_pid,
         claim(&mut moving, BlobOwner::Profile(alex), &sha, ClaimMode::Write),
     )
     .await

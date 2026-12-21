@@ -472,6 +472,7 @@ export const it: Table = {
 	err_oidc_not_fresh: "Il provider di identità non ha confermato un accesso recente, quindi il passaggio non è stato confermato. Non è cambiato nulla e l'azione si può ripetere.",
 	err_oidc_misconfigured: "L'accesso tramite il provider di identità non è configurato correttamente su questo server. Non è cambiato nulla.",
 	err_birth_date_changed: "La data di nascita del profilo è cambiata mentre questa esportazione attendeva la revisione. Controlla le date mostrate ora, poi conferma di nuovo se l'elemento lo consente ancora, o scarta l'esportazione.",
+	stepup_done: "Hai confermato che sei tu. Ripeti l'azione richiesta per completarla.",
 	err_member_enrolled: "Questo membro ha già configurato il suo accesso, quindi non può più essere rinominato o rimosso qui.",
 	err_name_taken: "Un altro accesso usa già questo nome. Scegli un nome diverso.",
 	err_parent_link_changed: "Qualcuno ha cambiato il legame genitoriale di questo parente mentre lo modificavi. L'albero ora mostra i legami attuali. Premi Annulla, riapri il parente e scegli di nuovo il legame per applicare la tua modifica.",

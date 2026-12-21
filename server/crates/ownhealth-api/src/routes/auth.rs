@@ -1456,10 +1456,22 @@ fn quote(s: &str) -> String {
 }
 
 fn back(path: &str, error: Option<&str>) -> Response {
+    let sep = if path.contains('?') { '&' } else { '?' };
     match error {
-        Some(e) => redirect(&format!("{path}?auth_error={}", quote(e)), &[]),
+        Some(e) => redirect(&format!("{path}{sep}auth_error={}", quote(e)), &[]),
         None => redirect(path, &[]),
     }
+}
+
+/// A page of this app to come back to after an OIDC step-up: no other host, no API route, nothing
+/// a Location header cannot carry.
+fn return_path(p: &str) -> Option<&str> {
+    let ok = p.len() <= 512
+        && p.starts_with('/')
+        && !p.starts_with("//")
+        && !p.starts_with("/api/")
+        && p.bytes().all(|b| b.is_ascii_graphic() && b != b'\\');
+    ok.then_some(p)
 }
 
 async fn session_principal(conn: &mut PgConnection, settings: &Settings, meta: &Meta) -> R<Option<Principal>> {
@@ -1487,6 +1499,11 @@ async fn oidc_login(State(rt): State<Runtime>, meta: Meta, Query(q): Params, o: 
             require_fresh_to_add_login(&mut tx, &p).await?;
         }
         (user_id, session_id) = (p.user_id, sessions::session_id(&p));
+        // a step-up comes back to the page that asked for it
+        let back_to = q.get("return").map(String::as_str).and_then(return_path);
+        if let Some(r) = back_to.filter(|_| mode == "step_up") {
+            data.insert("return".into(), json!(r));
+        }
     } else if mode == "enroll" {
         let invite = q.get("invite").cloned().unwrap_or_default();
         if household::peek_invite(&mut tx, &invite).await?.is_none() {
@@ -1569,11 +1586,15 @@ async fn oidc_callback(
 
 async fn oidc_outcome(tx: &mut PgConnection, settings: &Settings, meta: &Meta, res: &oidc::OidcResult) -> R {
     let ch = &res.challenge;
+    let home = match res.mode.as_str() {
+        "step_up" => ch.text("return").and_then(return_path).unwrap_or("/"),
+        _ => "/",
+    };
     if matches!(res.mode.as_str(), "link" | "step_up") {
         // and in the session that started it
         let p = session_principal(&mut *tx, settings, meta).await?;
         if p.is_none() || ch.session_id.is_none() || p.as_ref().and_then(sessions::session_id) != ch.session_id {
-            return Ok(back("/", Some("oidc_wrong_user")));
+            return Ok(back(home, Some("oidc_wrong_user")));
         }
     }
     let owner: Option<Uuid> =
@@ -1635,17 +1656,19 @@ async fn oidc_outcome(tx: &mut PgConnection, settings: &Settings, meta: &Meta, r
         _ => {
             // step_up: the same person at the provider, and a login the provider just asked for
             let (Some(owner), Some(sid)) = (owner, ch.session_id) else {
-                return Ok(back("/", Some("oidc_wrong_user")));
+                return Ok(back(home, Some("oidc_wrong_user")));
             };
             if Some(owner) != ch.user_id {
-                return Ok(back("/", Some("oidc_wrong_user")));
+                return Ok(back(home, Some("oidc_wrong_user")));
             }
             match res.auth_time {
                 Some(t) if Utc::now().timestamp() - t <= STEP_UP_SECONDS => {}
-                _ => return Ok(back("/", Some("oidc_not_fresh"))),
+                _ => return Ok(back(home, Some("oidc_not_fresh"))),
             }
             sessions::mark_step_up(tx, sid).await?;
-            Ok(back("/", None))
+            // the page says the step-up is done, so the person repeats what they asked for
+            let sep = if home.contains('?') { '&' } else { '?' };
+            Ok(back(&format!("{home}{sep}step_up=done"), None))
         }
     }
 }

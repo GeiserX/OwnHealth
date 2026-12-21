@@ -941,6 +941,15 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     // before the profile and its links.
     ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     let ancestors = ownhealth_core::family::ancestors::lock_profile_links_for_delete(&mut *conn, profile_id).await?;
+    // The profile's files feed shared relatives through publications that go with it. Those
+    // relatives resolve again from what is left, so their conflicts are checked as a file move or a
+    // retraction checks them: a value the files settled may be in dispute again, and a dispute the
+    // files caused may be over.
+    let mut fed: Vec<Uuid> =
+        sqlx::query_scalar("select distinct ancestor_id from family_publication where profile_id = $1")
+            .bind(profile_id)
+            .fetch_all(&mut *conn)
+            .await?;
     let candidates = profile_blobs(&mut *conn, profile_id).await?;
     // The credentials the profile's inboxes keep (a mailbox password, a Nightscout token) and the PDF
     // passwords of the sender rules that file mail to it, as removing the inbox does: the source and
@@ -1129,6 +1138,10 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
         .execute(&mut *conn)
         .await?;
     ownhealth_core::family::ancestors::prune_links(&mut *conn, &ancestors, household_id).await?;
+    fed.extend(&ancestors);
+    fed.sort();
+    fed.dedup();
+    ownhealth_core::family::intake::flag_conflicts(&mut *conn, household_id, &fed).await?;
     let mut orphans = Vec::new();
     for sha in candidates {
         let sha = hex::encode(sha);

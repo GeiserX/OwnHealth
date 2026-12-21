@@ -6,7 +6,10 @@
 //! "a finding in this gene is listed under Findings" (any other current finding there, never read as
 //! not detected); "not detected" (a carrier or ACMG SF coverage row of a sequencing source); "not
 //! detected, coverage not stated" (a sequencing source with no such row); "not assessed beyond the
-//! probed sites" (a chip); "not assessed"; or "no genome data" (no current dataset).
+//! probed sites" (a chip); "not assessed"; or "no genome data" (no current dataset). A gene named by a
+//! structural finding that the dataset's own stored file holds but that was never read (an OwnHealth
+//! that predates `structural_facts` skipped it) is "not assessed" with a hint to import the file again,
+//! never "not detected"; such a finding in a sensitive gene withholds the row as a read one would.
 //!
 //! A 1 in 4 figure is printed only when both sides carry a variant in the same AR gene and both are
 //! confirmed: a sequencing assay (WGS, WES, long reads) with a confidence above `unconfirmed`, or a
@@ -17,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
+use ownhealth_core::blobs::{BlobError, BlobOwner, BlobStore};
 use ownhealth_core::{Error, Result};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -156,6 +160,8 @@ pub enum Absent {
         assay: String,
     },
     NotAssessed,
+    /// The dataset's stored file holds a structural finding in the gene that was never read.
+    NotRead,
     /// No current dataset at all.
     NoGenome,
 }
@@ -168,7 +174,7 @@ impl Absent {
             Absent::NotDetected { partial: true, .. } => 1,
             Absent::NotStated { .. } => 2,
             Absent::ProbedOnly { .. } => 3,
-            Absent::NotAssessed => 4,
+            Absent::NotAssessed | Absent::NotRead => 4,
             Absent::NoGenome => 5,
         }
     }
@@ -200,6 +206,9 @@ pub struct Person {
     /// Per current dataset: assay and the gene coverage rows that count (`coverage_counts`), gene upper
     /// case -> state. Empty when the person has no current dataset.
     pub coverage: Vec<(String, HashMap<String, String>)>,
+    /// Genes (upper case) of structural findings a current dataset's stored file holds but that were
+    /// never read, and whether any of them is sensitive.
+    pub unread: BTreeMap<String, bool>,
 }
 
 impl Person {
@@ -235,6 +244,7 @@ impl Person {
         match (self.carried.get(gene), self.other.get(gene)) {
             (Some(c), _) => Side::Carrier(c),
             (None, Some(o)) => Side::Other(o),
+            (None, None) if self.unread.contains_key(gene) => Side::Absent(Absent::NotRead),
             (None, None) => Side::Absent(self.absent(gene)),
         }
     }
@@ -269,8 +279,61 @@ fn is_carrier_row(r: &FindingRow) -> Option<String> {
     inheritance_of(&r.category, &gene, declared)
 }
 
+/// The structural findings each of `datasets` holds in its stored file but has no finding row for:
+/// gene (upper case) -> whether any is sensitive. A reader that predates `structural_facts` skipped
+/// them and still stored the whole file, so the file says what was left unread.
+async fn unread_structural(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    profile_id: Uuid,
+    datasets: &[Uuid],
+) -> Result<BTreeMap<String, bool>> {
+    const KEY: &[u8] = b"\"structural_facts\"";
+    let files: Vec<(Uuid, String)> =
+        sqlx::query_as("select id, encode(facts_blob, 'hex') from genome_dataset where id = any($1)")
+            .bind(datasets)
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut out: BTreeMap<String, bool> = BTreeMap::new();
+    for (dataset_id, sha) in files {
+        // A file the store lost cannot be read again either: there is nothing to point at.
+        let bytes = match blobs.get_bytes(BlobOwner::Profile(profile_id), &sha) {
+            Ok(b) => b,
+            Err(BlobError::NotFound) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if !bytes.windows(KEY.len()).any(|w| w == KEY) {
+            continue;
+        }
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let read: BTreeSet<String> = sqlx::query_scalar("select fact_id from genome_finding where dataset_id = $1")
+            .bind(dataset_id)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+        for f in doc["structural_facts"].as_array().into_iter().flatten() {
+            let Some(gene) = f["gene"]
+                .as_str()
+                .map(|g| g.trim().to_uppercase())
+                .filter(|g| !g.is_empty())
+            else {
+                continue;
+            };
+            if read.contains(f["id"].as_str().unwrap_or_default()) {
+                continue;
+            }
+            let sensitive = f["sensitivity"]["level"] == "sensitive" || is_sensitive_gene(Some(&gene));
+            *out.entry(gene).or_default() |= sensitive;
+        }
+    }
+    Ok(out)
+}
+
 /// Read one profile's carrier facts and gene coverage. `name` is how the texts call this person.
-pub async fn load_person(conn: &mut PgConnection, profile_id: Uuid, name: &str) -> Result<Person> {
+pub async fn load_person(conn: &mut PgConnection, blobs: &BlobStore, profile_id: Uuid, name: &str) -> Result<Person> {
     let mut carried: BTreeMap<String, Carried> = BTreeMap::new();
     let mut other: BTreeMap<String, Other> = BTreeMap::new();
     for r in visible_rows(&mut *conn, profile_id, None).await? {
@@ -334,11 +397,13 @@ pub async fn load_person(conn: &mut PgConnection, profile_id: Uuid, name: &str) 
         })
         .collect();
     other.retain(|g, _| !carried.contains_key(g));
+    let unread = unread_structural(&mut *conn, blobs, profile_id, &ids).await?;
     Ok(Person {
         name: name.to_string(),
         carried,
         other,
         coverage,
+        unread,
     })
 }
 
@@ -385,6 +450,12 @@ fn side_out(side: &Side<'_>, lang: &str) -> Value {
         Side::Absent(Absent::NotStated { assay }) => plain("not_stated", Some(assay), json!("not_stated")),
         Side::Absent(Absent::ProbedOnly { assay }) => plain("probed_only", Some(assay), json!("partial")),
         Side::Absent(Absent::NotAssessed) => plain("not_assessed", None, json!("not_assessed")),
+        Side::Absent(Absent::NotRead) => {
+            let mut out = plain("not_assessed", None, json!("not_assessed"));
+            out["label"] = json!(text("side.not_read", lang, &[]));
+            out["hint"] = json!("import_again");
+            out
+        }
         Side::Absent(Absent::NoGenome) => plain("no_genome", None, Value::Null),
     }
 }
@@ -440,6 +511,9 @@ pub struct Couple {
     /// Fact ids and src ids shown, per side.
     pub a_used: (Vec<String>, Vec<String>),
     pub b_used: (Vec<String>, Vec<String>),
+    /// One text per person whose stored file holds structural findings never read (none in a gene
+    /// withheld from this view): importing the file again reads them.
+    pub import_again: Vec<String>,
 }
 
 /// Join two people gene by gene. `gate_a` and `gate_b` are each side's gate for the caller.
@@ -468,8 +542,12 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
             })
             .collect();
         let inheritance = carried.first().map(|c| c.inheritance.clone()).unwrap_or_default();
-        let sensitive =
-            carried.iter().any(|c| c.sensitive) || others.iter().any(|o| o.sensitive) || is_sensitive_gene(Some(gene));
+        // An unread structural finding counts as a read one would: a sensitive one withholds the row.
+        let unread_sensitive = [a, b].iter().any(|p| p.unread.get(gene.as_str()) == Some(&true));
+        let sensitive = carried.iter().any(|c| c.sensitive)
+            || others.iter().any(|o| o.sensitive)
+            || unread_sensitive
+            || is_sensitive_gene(Some(gene));
         if sensitive && !open {
             out.withheld += 1;
             rows.push((
@@ -526,6 +604,14 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
     }
     rows.sort_by(|x, y| (x.0, &x.1).cmp(&(y.0, &y.1)));
     out.rows = rows.into_iter().map(|(_, _, v)| v).collect();
+    // Said for any unread gene the view may name, whether or not a row shows it: a person may carry
+    // only what was not read, and then no row names the gene at all.
+    for p in [a, b] {
+        if p.unread.values().any(|sensitive| !sensitive || open) {
+            out.import_again
+                .push(text("import_again", lang, &[("name", p.name.as_str())]));
+        }
+    }
     Ok(out)
 }
 
@@ -550,6 +636,7 @@ mod tests {
             name: name.into(),
             carried: genes.iter().map(|(g, c)| ((*g).to_string(), c.clone())).collect(),
             other: BTreeMap::new(),
+            unread: BTreeMap::new(),
             coverage: coverage
                 .iter()
                 .map(|(assay, genes)| {
