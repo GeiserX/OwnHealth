@@ -422,7 +422,11 @@ pub async fn supersede_appointment(
     let mut input = input.clone();
     input.validate()?;
     check_accepted_by(accepted_by)?;
-    let prev = lifecycle::lock_current(&mut *conn, APPOINTMENT_TABLE, previous_id).await?;
+    // One transaction (a savepoint inside the caller's) that takes the record-writer lock before the
+    // row lock, as an archive batch takes them: the other way round the two wait for each other.
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    crate::lock_set::lock_record_writers(&mut tx, input.profile_id, &[APPOINTMENT_TABLE]).await?;
+    let prev = lifecycle::lock_current(&mut tx, APPOINTMENT_TABLE, previous_id).await?;
     if prev.get("profile_id").and_then(Value::as_str) != Some(input.profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle("appointment belongs to another profile".into()));
     }
@@ -430,11 +434,13 @@ pub async fn supersede_appointment(
         input.visit_id = previous_link(&prev, "visit_id");
     }
     let reason = clean_opt_text(Some(reason)).unwrap_or_else(|| "corrected".into());
-    lifecycle::mark_superseded(&mut *conn, APPOINTMENT_TABLE, previous_id, Some(&reason)).await?;
+    lifecycle::mark_superseded(&mut tx, APPOINTMENT_TABLE, previous_id, Some(&reason)).await?;
     let mut opts = CarePlanOptions::new(accepted_by, correction.include_sensitive);
     opts.supersedes = Some(previous_id);
     opts.keep_link = correction.keep_link;
-    add_appointment(conn, &input, src, opts).await
+    let committed = add_appointment(&mut tx, &input, src, opts).await?;
+    tx.commit().await?;
+    Ok(committed)
 }
 
 pub async fn retract_appointment(conn: &mut PgConnection, appointment_id: Uuid, reason: &str) -> Result<()> {
@@ -576,7 +582,11 @@ pub async fn supersede_supplement_plan(
     let mut input = input.clone();
     input.validate()?;
     check_accepted_by(accepted_by)?;
-    let prev = lifecycle::lock_current(&mut *conn, SUPPLEMENT_PLAN_TABLE, previous_id).await?;
+    // One transaction (a savepoint inside the caller's) that takes the record-writer lock before the
+    // row lock, as an archive batch takes them: the other way round the two wait for each other.
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    crate::lock_set::lock_record_writers(&mut tx, input.profile_id, &[SUPPLEMENT_PLAN_TABLE]).await?;
+    let prev = lifecycle::lock_current(&mut tx, SUPPLEMENT_PLAN_TABLE, previous_id).await?;
     if prev.get("profile_id").and_then(Value::as_str) != Some(input.profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle("supplement_plan belongs to another profile".into()));
     }
@@ -584,11 +594,13 @@ pub async fn supersede_supplement_plan(
         input.course_id = previous_link(&prev, "course_id");
     }
     let reason = clean_opt_text(Some(reason)).unwrap_or_else(|| "corrected".into());
-    lifecycle::mark_superseded(&mut *conn, SUPPLEMENT_PLAN_TABLE, previous_id, Some(&reason)).await?;
+    lifecycle::mark_superseded(&mut tx, SUPPLEMENT_PLAN_TABLE, previous_id, Some(&reason)).await?;
     let mut opts = CarePlanOptions::new(accepted_by, correction.include_sensitive);
     opts.supersedes = Some(previous_id);
     opts.keep_link = correction.keep_link;
-    add_supplement_plan(conn, &input, src, opts).await
+    let committed = add_supplement_plan(&mut tx, &input, src, opts).await?;
+    tx.commit().await?;
+    Ok(committed)
 }
 
 pub async fn retract_supplement_plan(conn: &mut PgConnection, plan_id: Uuid, reason: &str) -> Result<()> {
