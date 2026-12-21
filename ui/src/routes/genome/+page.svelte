@@ -17,7 +17,9 @@
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
-	import { genomeEmpty, gridCall, limitLines, releaseParts, resultCell as resultCellOf, svNote } from '#lib/logic/genome';
+	import { genomeEmpty, genomeQuery, gridCall, limitLines, releaseParts, resultCell as resultCellOf, svNote } from '#lib/logic/genome';
+	import { page } from '$app/state';
+	import { tick, untrack } from 'svelte';
 	import { reinterpText } from '#lib/logic/inbox';
 	import { currentProfile } from '#lib/state/app.svelte';
 
@@ -128,6 +130,26 @@
 	// The PGx gene grid: one box per CPIC gene, with its call or why there is none.
 	const list = (xs: (string | number)[]) => new Intl.ListFormat(i18n.lang, { type: 'conjunction' }).format(xs.map(String));
 	const grid = $derived(g?.pgx_grid ?? []);
+	// A top-bar search lands here with ?q=: an rsID opens the lookup with it and runs it (when this access
+	// reads raw calls); a gene is found on the page, its grid cell and finding rows marked, or said missing.
+	const query = $derived(genomeQuery(page.url.searchParams.get('q')));
+	const qGene = $derived(query && 'gene' in query ? query.gene : null);
+	const geneHit = (gene: string | null | undefined) => !!qGene && (gene ?? '').toUpperCase() === qGene;
+	const qMissing = $derived(!!qGene && !!g && !grid.some((r) => geneHit(r.gene)) && !g.findings.some((f) => geneHit(f.gene)));
+	$effect(() => {
+		const q = query;
+		const slug = prof?.slug;
+		if (!q || !('rsid' in q) || !slug || !canRaw) return;
+		untrack(() => {
+			rsid = q.rsid;
+			lookupOpen = true;
+			lookup.run(() => lookupVariant(slug, q.rsid) as Promise<Lookup>);
+		});
+	});
+	$effect(() => {
+		if (!qGene || !g) return;
+		tick().then(() => document.querySelector('.qhit')?.scrollIntoView({ block: 'center' }));
+	});
 	const staleNote = $derived.by(() => {
 		const rows = grid.filter((r) => r.stale);
 		if (!rows.length) return '';
@@ -239,6 +261,7 @@
 			</div>
 		{/each}
 	</div>
+	{#if qMissing}<div class="note" role="status" style="margin-bottom:12px">{tf('gen_q_none', { gene: qGene ?? '' })}</div>{/if}
 	{#if grid.length}
 		<section class="card pgxgrid" aria-labelledby="pgx-grid-h">
 			<div class="gh"><h2 id="pgx-grid-h">{t('gen_grid_t')}</h2><span class="dim">{t('gen_grid_d')}</span></div>
@@ -247,7 +270,7 @@
 			{#if grid.some((r) => r.actionable)}<div class="glegend dim"><span class="swatch" aria-hidden="true"></span>{t('gen_grid_legend')}</div>{/if}
 			<ul class="ggrid">
 				{#each grid as r (r.gene)}
-					<li class="gcell" class:act={r.actionable} class:none={r.status !== 'found'}>
+					<li class="gcell" class:act={r.actionable} class:none={r.status !== 'found'} class:qhit={geneHit(r.gene)}>
 						<div class="gname">
 							{#if r.fact_ids.length && findingById(r.fact_ids[0])}<a href="#f-{r.fact_ids[0]}"><b>{r.gene}</b></a>{:else}<b>{r.gene}</b>{/if}
 							{#if r.stale}<span class="pill p-stale" title={staleTitle(r.stale)}><i aria-hidden="true"></i>{t('gen_stale')}</span>{/if}
@@ -270,7 +293,7 @@
 			</thead>
 			<tbody>
 				{#each g.findings as f (f.id)}
-					<tr id="f-{f.id}" class:sens={f.sensitive}>
+					<tr id="f-{f.id}" class:sens={f.sensitive} class:qhit={geneHit(f.gene)}>
 						<td><span class="chip" title={f.category}>{catLabel(f.category)}</span></td>
 						<td><b>{f.gene ?? '—'}</b></td>
 						<td class="mono muted">{variantCell(f)}</td>
@@ -448,6 +471,10 @@
 		display: grid;
 		grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
 		gap: 8px;
+	}
+	.qhit {
+		outline: 2px solid var(--acc, #6ea8fe);
+		outline-offset: -2px;
 	}
 	.gcell {
 		border: 1px solid var(--line);

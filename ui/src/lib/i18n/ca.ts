@@ -2458,6 +2458,7 @@ export const ca: Table = {
 	due_draw_info: "Informació, no consell: el metge decideix què demana. Cada línia mostra els valors d'on surt i enllaça la seva font.",
 	gen_grid_t: "Farmacogens (CPIC)",
 	gen_grid_d: "Un requadre per cada gen que CPIC relaciona amb un medicament: el resultat, o per què no n'hi ha.",
+	gen_q_none: "Cap troballa ni fitxa de gen d'aquesta pàgina esmenta {gene}.",
 	gen_grid_no_finding: "analitzat · sense resultat al fitxer",
 	gen_grid_not_assessed: "no avaluat",
 	gen_grid_not_in_map: "no hi ha informació de cobertura per a aquest gen",

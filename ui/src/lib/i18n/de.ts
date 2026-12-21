@@ -2458,6 +2458,7 @@ export const de: Table = {
 	due_draw_info: "Information, keine Beratung: Die Ärztin oder der Arzt entscheidet, was angefordert wird. Jede Zeile zeigt die Werte, aus denen sie stammt, und verlinkt ihre Quelle.",
 	gen_grid_t: "Pharmakogene (CPIC)",
 	gen_grid_d: "Ein Feld pro Gen, das CPIC mit einem Arzneimittel verbindet: das Ergebnis oder warum es keines gibt.",
+	gen_q_none: "Kein Befund und keine Genkarte auf dieser Seite nennt {gene}.",
 	gen_grid_no_finding: "analysiert · kein Ergebnis in der Datei",
 	gen_grid_not_assessed: "nicht bewertet",
 	gen_grid_not_in_map: "keine Angaben zur Abdeckung für dieses Gen",
