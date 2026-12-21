@@ -86,6 +86,7 @@ pub async fn check_drug(call: &mut Call<'_>) -> ToolResult<Answer> {
             // a name outside the drug table never resolves on a retry, so say what to change
             Error::NotFound(_) => match ownhealth_rules::unknown_drug_help(&drug) {
                 Ok((drug_count, suggestions)) => {
+                    let versions = ownhealth_rules::drug_db_versions().unwrap_or(Value::Null);
                     let near = if suggestions.is_empty() {
                         String::new()
                     } else {
@@ -104,6 +105,8 @@ pub async fn check_drug(call: &mut Call<'_>) -> ToolResult<Answer> {
                     )
                     .with("drug_count", json!(drug_count))
                     .with("suggestions", json!(suggestions))
+                    // which CPIC data the name was not found in, as the REST answer says
+                    .with("db_versions", versions)
                     .into()
                 }
                 Err(other) => Fail::from(other),

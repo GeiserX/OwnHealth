@@ -461,6 +461,13 @@ async fn check_drug() -> R {
     assert!(message.contains(&format!("knows {n} drugs")), "{message}");
     assert!(!message.contains("drugs with CPIC"), "{message}");
     assert_eq!(e["suggestions"], json!([]));
+    // and names the CPIC data it was not found in, by date and hash, as the REST answer does
+    assert_eq!(e["db_versions"]["cpic"], "2026-11-07", "{e}");
+    assert_eq!(
+        e["db_versions"]["cpic_sha256"],
+        ownhealth_rules::cpic_snapshot_sha256(),
+        "{e}"
+    );
     let e = c
         .call("check_drug", json!({"profile": "alex", "drug": "omeprasol"}))
         .await?
