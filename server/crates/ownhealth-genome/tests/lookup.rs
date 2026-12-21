@@ -2588,3 +2588,40 @@ async fn an_uncurated_rsid_answers_the_same_with_or_without_a_protected_fact() -
     assert_eq!(state(&opened), "alt", "{opened}");
     Ok(())
 }
+
+/// Under an open gate (`span_reason(gate)` is `None`), an explicit call in the calls VCF answers
+/// without opening the gVCF, so a missing gVCF blob does not break direct calls. Under a closed
+/// gate, the early cross-file coverage check still reads the gVCF.
+#[tokio::test]
+async fn an_open_gate_direct_call_does_not_open_a_missing_gvcf() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pos = 94_781_859;
+    let query_rsid = "rs999000109";
+    load_ref_sites(&mut c, &[site(query_rsid, "chr10", i32::try_from(pos)?, "G")], "test").await?;
+    let raw = vec![(
+        "calls_vcf".to_string(),
+        write_vcf("direct.vcf.gz", &[VcfRow::new("chr10", pos, "G", "A", "0/1")], "SAMPLE")?,
+    )];
+    seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
+    let p = e.profile("carmen");
+    // Point gvcf_blob / gvcf_tbi_blob at hashes absent from the blob store.
+    sqlx::query(
+        "update genome_dataset set gvcf_blob = decode(repeat('00', 32), 'hex'), \
+         gvcf_tbi_blob = decode(repeat('11', 32), 'hex') where profile_id = $1",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+
+    let opened = look(&e, &mut c, p, &open(), rsid(query_rsid)).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    assert_eq!(opened["calls"][0]["basis"], "vcf", "{opened}");
+
+    let shut = lookup_variant(&mut c, &e.blobs, p, &closed(), &rsid(query_rsid)).await;
+    assert!(
+        shut.is_err(),
+        "closed gate still checks the gVCF early and surfaces the missing blob: {shut:?}"
+    );
+    Ok(())
+}

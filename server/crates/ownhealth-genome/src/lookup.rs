@@ -346,11 +346,25 @@ fn call_at(
     } else {
         (pos - LOOKBACK_BP).max(1)
     };
-    // Every raw file is read, and the stored extents checked, before anything answers: a withheld record
-    // in the gVCF that covers the site keeps the calls VCF, and the facts file, from answering too.
-    let gvcf = match (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) {
-        (Some(gvcf), Some(gvcf_tbi)) => Some(fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, from, pos)?),
-        _ => None,
+    let load_gvcf = || -> Result<Option<Vec<Record>>> {
+        match (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) {
+            (Some(gvcf), Some(gvcf_tbi)) => Ok(Some(fetch(
+                &mut open(blobs, owner, gvcf, gvcf_tbi)?.vf,
+                chrom,
+                from,
+                pos,
+            )?)),
+            _ => Ok(None),
+        }
+    };
+    // Under a closed gate, every raw file is read (and the stored extents checked) before anything
+    // answers: a withheld record in the gVCF that covers the site keeps the calls VCF, and the
+    // facts file, from answering too. Under an open gate, nothing is withheld, so the gVCF is
+    // opened only if direct-call selection needs the fallback.
+    let gvcf = if span_reason(gate).is_some() {
+        load_gvcf()?
+    } else {
+        None
     };
     let calls = match (ds.vcf.as_deref(), ds.tbi.as_deref()) {
         (Some(vcf), Some(tbi)) => Some(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?),
@@ -405,6 +419,11 @@ fn call_at(
         let reason = c.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("not_assessed");
         return Ok(status("not_covered", "coverage_map", reason));
     }
+    let gvcf = match gvcf {
+        Some(records) => Some(records),
+        None if span_reason(gate).is_none() => load_gvcf()?,
+        None => None,
+    };
     let Some(gvcf) = gvcf else {
         return Ok(status("no_call", "absent", "variant_only_vcf_absence_unknown"));
     };
