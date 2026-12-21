@@ -1,0 +1,1 @@
+- **Country from the browser, picked by name.** First-run setup no longer fills in Spain for everyone: the country starts from the browser's region (none when the browser names only a language), and setup, Family and Settings pick it from a list of country names in the reader's language instead of a two-letter box. It decides which country's screenings Due lists (#440).

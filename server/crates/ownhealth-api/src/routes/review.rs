@@ -8,6 +8,7 @@
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
+//! POST /api/review/{id}/recheck        current FHIR Observation checks; no approval
 //! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0}
 //! ```
 //!
@@ -57,6 +58,27 @@ pub fn router() -> Router<Runtime> {
         .route("/review/{item_id}/reject", post(reject))
         .route("/review/{item_id}/reopen", post(reopen))
         .route("/review/{item_id}/dismiss", post(dismiss))
+        .route("/review/{item_id}/recheck", post(recheck))
+}
+
+async fn recheck(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<String>) -> R<Json<Value>> {
+    let item_id = uuid_path("item_id", &item_id)?;
+    let mut tx = rt.pool.begin().await?;
+    let item = lock_changeable_item(&mut tx, &caller.0, item_id).await?;
+    let permission = review_permission(&mut tx, &caller.0, item.profile_id.ok_or_else(no_item)?)
+        .await?
+        .own_only();
+    let result = ownhealth_ingest_structured::fhir::recheck_observation(&mut tx, &item, &permission)
+        .await
+        .map_err(|error| match error {
+            Error::Review(ref message) if message == ownhealth_ingest_structured::fhir::RECHECK_UNAVAILABLE => {
+                ApiError::new(StatusCode::CONFLICT, "recheck_unavailable", message)
+            }
+            error => ApiError::from(error),
+        })?;
+    audit(&mut tx, &caller.0, &item, "read").await?;
+    tx.commit().await?;
+    Ok(Json(result))
 }
 
 const OUT_KEYS: [&str; 17] = [
@@ -200,12 +222,178 @@ async fn item_out(
     if intake::is_family_kind(&item.kind) {
         out.insert("result_ids".into(), Value::Null);
     }
+    if item.kind == "rederive_diff"
+        && let Some(pid) = item.profile_id
+        && let Some(payload) = out.get_mut("payload")
+    {
+        enrich_rederive_diff(conn, perms, pid, payload).await?;
+    }
     // v0.2: the documents the proposing token read before the proposal; only on items that have them,
     // so the 0.2.0 item shape is unchanged everywhere else
     if let Some(docs) = full.get("context_documents").filter(|v| !v.is_null()) {
         out.insert("context_documents".into(), docs.clone());
     }
     Ok(Some(Value::Object(out)))
+}
+
+#[derive(sqlx::FromRow)]
+struct RederiveObsRow {
+    id: Uuid,
+    printed_name: String,
+    alias_group: String,
+    loinc: Option<String>,
+    effective_at: DateTime<Utc>,
+    document_id: Option<Uuid>,
+    doc_filename: Option<String>,
+    is_sensitive: bool,
+}
+
+/// Attach observation and document context to a `rederive_diff` payload so the review UI can show
+/// what changed per document and link each row to its biomarker trend, including for items stored
+/// before this detail was shown. Only enriches rows the caller's scopes allow reading.
+async fn enrich_rederive_diff(
+    conn: &mut PgConnection,
+    perms: &[Permission],
+    profile_id: Uuid,
+    payload: &mut Value,
+) -> R<()> {
+    let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    // the saved before-and-after pairs are lab values: they show only with the scopes that would show
+    // the row itself, while the item and its Dismiss stay for every reviewer
+    let Some(perm) = perms.iter().find(|p| p.profile.id == profile_id && p.has("read:labs")) else {
+        rows.iter_mut().for_each(drop_changed);
+        return Ok(());
+    };
+    let mut ids: Vec<Uuid> = Vec::with_capacity(rows.len());
+    for row in rows.iter() {
+        for key in ["new", "old"] {
+            if let Some(id) = row
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+            {
+                ids.push(id);
+            }
+        }
+    }
+    if ids.is_empty() {
+        rows.iter_mut().for_each(drop_changed);
+        return Ok(());
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let may_read_sensitive = perm.may_read_sensitive("read:labs");
+    let fetched: Vec<RederiveObsRow> = sqlx::query_as(
+        "select o.id, o.printed_name, o.alias_group, o.loinc, o.effective_at, \
+                o.document_id, d.filename as doc_filename, o.sensitivity <> '{}' as is_sensitive \
+         from observation o \
+         left join document d on d.id = o.document_id and d.profile_id = o.profile_id \
+         where o.profile_id = $1 and o.id = any($2) and ($3 or o.sensitivity = '{}')",
+    )
+    .bind(profile_id)
+    .bind(&ids)
+    .bind(may_read_sensitive)
+    .fetch_all(&mut *conn)
+    .await?;
+    let by_id: HashMap<Uuid, RederiveObsRow> = fetched.into_iter().map(|r| (r.id, r)).collect();
+    let mut groups_shown: Vec<String> = by_id.values().map(|o| o.alias_group.clone()).collect();
+    for row in rows.iter() {
+        if let Some(c) = row.get("changed").and_then(Value::as_object) {
+            collect_group_pair(c.get("alias_group"), &mut groups_shown);
+        }
+    }
+    let groups_shown =
+        ownhealth_core::issuer::shown_groups(&mut *conn, perm, profile_id, groups_shown.iter().map(String::as_str))
+            .await?;
+    let mut readable_docs: HashMap<Uuid, bool> = HashMap::new();
+    let mut read_labs = false;
+    let mut read_sensitive = false;
+    for row in rows.iter_mut() {
+        let Some(obj) = row.as_object_mut() else {
+            continue;
+        };
+        if let Some(c) = obj.get_mut("changed").and_then(Value::as_object_mut) {
+            mask_group_pair(c.get_mut("alias_group"), &groups_shown);
+        }
+        let obs = ["new", "old"]
+            .into_iter()
+            .filter_map(|k| obj.get(k).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()))
+            .find_map(|id| by_id.get(&id));
+        let Some(obs) = obs else {
+            obj.shift_remove("changed");
+            continue;
+        };
+        read_labs = true;
+        if obs.is_sensitive {
+            read_sensitive = true;
+        }
+        obj.entry("printed_name".to_string())
+            .or_insert_with(|| json!(obs.printed_name));
+        obj.insert("alias_group".into(), json!(groups_shown.group_shown(&obs.alias_group)));
+        if let Some(loinc) = &obs.loinc {
+            obj.entry("loinc".to_string()).or_insert_with(|| json!(loinc));
+        }
+        obj.entry("effective_at".to_string())
+            .or_insert_with(|| json!(obs.effective_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
+        if let Some(doc_id) = obs.document_id {
+            let can_read = if let Some(&cached) = readable_docs.get(&doc_id) {
+                cached
+            } else {
+                let allowed = match document_reader(conn, perms, doc_id).await? {
+                    Some((doc_perm, scope)) => {
+                        doc_perm.record_read(&[scope]);
+                        true
+                    }
+                    None => false,
+                };
+                readable_docs.insert(doc_id, allowed);
+                allowed
+            };
+            if can_read {
+                obj.entry("document_id".to_string())
+                    .or_insert_with(|| json!(doc_id.to_string()));
+                if let Some(name) = &obs.doc_filename {
+                    obj.entry("document_name".to_string()).or_insert_with(|| json!(name));
+                }
+            }
+        }
+    }
+    if read_labs {
+        perm.record_read(&["read:labs"]);
+    }
+    if read_sensitive {
+        perm.record_read(&["read:sensitive"]);
+    }
+    Ok(())
+}
+
+/// Remove a `rederive_diff` row's saved change pairs, for a caller who may not read the row.
+fn drop_changed(row: &mut Value) {
+    if let Some(obj) = row.as_object_mut() {
+        obj.shift_remove("changed");
+    }
+}
+
+fn collect_group_pair(val: Option<&Value>, out: &mut Vec<String>) {
+    if let Some(arr) = val.and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                out.push(s.to_string());
+            }
+        }
+    }
+}
+
+fn mask_group_pair(val: Option<&mut Value>, groups: &ownhealth_core::issuer::GroupsShown) {
+    if let Some(arr) = val.and_then(Value::as_array_mut) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                *v = json!(groups.group_shown(s));
+            }
+        }
+    }
 }
 
 /// The caller's permission on the profile document `doc` is on now and the scope it needs, when the

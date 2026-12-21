@@ -475,6 +475,10 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
     }
     // the worker comes for the due hold while the landing still waits
     let ran_while_landing = run_removals(&f).await?;
+    assert_eq!(
+        ran_while_landing, 0,
+        "removal worker processed hold row {hold_id} while landing was still in flight"
+    );
     // Release the FIFO writer now that the hold probe has run.
     let _ = go_tx.send(());
     let writer_res = match tokio::time::timeout(std::time::Duration::from_secs(10), done_rx).await {
@@ -504,14 +508,17 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
         Some("queued"),
         "expected hold row {hold_id} to stay queued before cleanup"
     );
-    // the hold runs once the landing's transaction is gone. Watch for the whole window, never stopping
-    // at a moment the file is missing: a landing left running on its own thread publishes it later
-    let mut ran_after = 0;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        ran_after += run_removals(&f).await?;
+    // Wait for the aborted landing's rolled-back transaction to release its lock on the hold row,
+    // then run the removal worker to clean up the staged file.
+    let unlock_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while hold_is_locked(&f, hold_id).await? {
+        anyhow::ensure!(
+            std::time::Instant::now() < unlock_deadline,
+            "aborted landing did not release its lock on hold row {hold_id} within 30s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+    let ran_after = run_removals(&f).await?;
     let state_after_cleanup: Option<String> = sqlx::query_scalar("select state from job where id = $1")
         .bind(hold_id)
         .fetch_optional(&f.db.pool)

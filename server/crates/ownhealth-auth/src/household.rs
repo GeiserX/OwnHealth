@@ -35,7 +35,7 @@ pub const INVITE_TTL_DAYS: i64 = 7;
 const SETUP_LOCK: i64 = 0x0E_0600;
 
 pub fn can_manage(perm: &Permission) -> bool {
-    perm.role == "owner" || (perm.role == "guardian" && perm.profile.user_id.is_none())
+    perm.can_manage()
 }
 
 pub fn require_manage(perm: Permission) -> Result<Permission> {
@@ -273,8 +273,41 @@ fn invite_invalid(message: &str) -> AuthError {
     AuthError::refused("invite_invalid", message)
 }
 
+/// Lock the invited user's `app_user` row `FOR UPDATE` before enrollment consumes any challenge of
+/// theirs. Removing an invitee locks that row first and then deletes their challenges, so enrollment
+/// takes the same order: whichever comes second waits for the other instead of deadlocking with it. An
+/// invite whose user was removed meanwhile answers `invite_invalid`. A code that names no live invite
+/// is left to the consumption that follows, which refuses it.
+pub async fn lock_invitee(conn: &mut PgConnection, code: &str) -> AuthResult<()> {
+    let Some(user_id) = peek_invite(&mut *conn, code).await?.and_then(|ch| ch.user_id) else {
+        return Ok(());
+    };
+    let active: Option<bool> = sqlx::query_scalar("select disabled_at is null from app_user where id = $1 for update")
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if active != Some(true) {
+        return Err(invite_invalid("This invite link expired or was already used."));
+    }
+    Ok(())
+}
+
+/// Whether another password login already uses `name`, compared without case: on an install that
+/// enrolls with a password, the name is the login identifier.
+pub async fn password_name_taken(conn: &mut PgConnection, name: &str, user_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from app_user where lower(display_name) = lower($1) and id <> $2 \
+         and password_hash is not null)",
+    )
+    .bind(name)
+    .bind(user_id)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Consume the invite; claim its profile if it names one. Returns the invited user's id.
 pub async fn redeem_invite(conn: &mut PgConnection, code: &str) -> AuthResult<Uuid> {
+    lock_invitee(&mut *conn, code).await?;
     let ch = match challenges::consume(&mut *conn, &sha256(code), &["invite"]).await {
         Ok(ch) => ch,
         Err(AuthError::Refused { .. }) => {
@@ -908,6 +941,15 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     // before the profile and its links.
     ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     let ancestors = ownhealth_core::family::ancestors::lock_profile_links_for_delete(&mut *conn, profile_id).await?;
+    // The profile's files feed shared relatives through publications that go with it. Those
+    // relatives resolve again from what is left, so their conflicts are checked as a file move or a
+    // retraction checks them: a value the files settled may be in dispute again, and a dispute the
+    // files caused may be over.
+    let mut fed: Vec<Uuid> =
+        sqlx::query_scalar("select distinct ancestor_id from family_publication where profile_id = $1")
+            .bind(profile_id)
+            .fetch_all(&mut *conn)
+            .await?;
     let candidates = profile_blobs(&mut *conn, profile_id).await?;
     // The credentials the profile's inboxes keep (a mailbox password, a Nightscout token) and the PDF
     // passwords of the sender rules that file mail to it, as removing the inbox does: the source and
@@ -1096,6 +1138,10 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
         .execute(&mut *conn)
         .await?;
     ownhealth_core::family::ancestors::prune_links(&mut *conn, &ancestors, household_id).await?;
+    fed.extend(&ancestors);
+    fed.sort();
+    fed.dedup();
+    ownhealth_core::family::intake::flag_conflicts(&mut *conn, household_id, &fed).await?;
     let mut orphans = Vec::new();
     for sha in candidates {
         let sha = hex::encode(sha);
@@ -1345,7 +1391,8 @@ pub async fn orphaned_profiles(
 
 /// Close a login. Reviewed facts keep pointing at the user id (clinical rows are immutable), so the
 /// user row stays, disabled and renamed; every way in (passkeys, sessions, tokens, codes, OIDC link,
-/// password, grants) is removed and their own profile becomes unclaimed.
+/// password, grants) is removed and their own profile becomes unclaimed. On a profile they were the
+/// last owner of, break-glass ends: open requests are cancelled or revoked and contacts removed.
 ///
 /// Refused while a profile would be left with nobody to manage it: delete it or grant someone first.
 pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Value> {
@@ -1353,6 +1400,18 @@ pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResul
     if !orphaned.is_empty() {
         return Err(last_manager(orphaned));
     }
+    // Break-glass on a profile this login is the last owner of would run on with nobody told and nobody
+    // able to stop it (cancel, revoke and contacts need an owner). It ends here, as removing each
+    // contact would end it: open requests cancelled or revoked, contacts removed.
+    let last_owned: Vec<Uuid> = sqlx::query_scalar(
+        "select g.profile_id from profile_grant g where g.user_id = $1 and g.role = 'owner' \
+         and not g.break_glass and not exists (select 1 from profile_grant o where o.profile_id = g.profile_id \
+         and o.user_id <> $1 and o.role = 'owner' and not o.break_glass \
+         and (o.expires_at is null or o.expires_at > now())) order by g.profile_id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
     for sql in [
         "delete from passkey where user_id = $1",
         "delete from recovery_code where user_id = $1",
@@ -1365,6 +1424,20 @@ pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResul
          password_hash = null where id = $1",
     ] {
         sqlx::query(sql).bind(user_id).execute(&mut *conn).await?;
+    }
+    for profile in last_owned {
+        // contact rows first, then their requests: the order `remove_contact` and `request` lock in
+        let contacts: Vec<Uuid> = sqlx::query_scalar(
+            "with gone as (delete from break_glass_contact where profile_id = $1 returning contact_user_id) \
+             select contact_user_id from gone union select contact_user_id from break_glass_request \
+             where profile_id = $1 and status in ('requested', 'active') order by 1",
+        )
+        .bind(profile)
+        .fetch_all(&mut *conn)
+        .await?;
+        for contact in contacts {
+            ownhealth_core::break_glass::end_open(&mut *conn, profile, contact, user_id).await?;
+        }
     }
     // The creator administers the ACL. Closing that login retires the grants while leaving
     // descendants' links and the ancestor's history intact. The closed user's own grants also end.

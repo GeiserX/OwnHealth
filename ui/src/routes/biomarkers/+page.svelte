@@ -17,6 +17,7 @@
 	import ObservationFix from '#lib/components/ObservationFix.svelte';
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
+	import LabFlagChip from '#lib/components/LabFlagChip.svelte';
 	import { statusLabelKey } from '#lib/logic/health';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { buildBars, changeMarkLabel, labsOf, layoutEventLabels, layoutMarks, measKey, niceStep } from '#lib/logic/axis';
@@ -27,8 +28,9 @@
 
 	const profile = $derived(currentProfile());
 	const code = $derived(page.url.searchParams.get('code'));
-	// ?q= from the top-bar search filters the list.
-	const query = $derived(page.url.searchParams.get('q') ?? '');
+	// The top-bar term filters the list. It comes in page state (page.state.q), never in the address
+	// (#490), so a lab name reaches no link, bookmark or browser history; a reload drops it.
+	const query = $derived(page.state.q ?? '');
 	// 'direct' / 'calculated' and other method words, translated when the dict knows them.
 	const methodLabel = (m: string) => {
 		const k = 'h1_method_' + m.toLowerCase();
@@ -43,7 +45,8 @@
 	// v0.3 calculators: published formulas on this profile's labs (read:labs), computed on read.
 	const calcs = new Loader<Calculators>();
 	let unitIdx = $state(0);
-	let adding = $state(false);
+	// ?add=1 (the first-run card's "Add a value by hand") opens the form at once
+	let adding = $state(page.url.searchParams.get('add') === '1');
 	// the value being corrected or withdrawn from the table, and what the last change did
 	let fixing = $state<{ id: string; mode: 'correct' | 'retract' } | null>(null);
 	let fixed = $state('');
@@ -288,7 +291,7 @@
 			{#if profile && profile.role !== 'viewer'}<button class="btn" onclick={() => (adding = !adding)} aria-expanded={adding}>{t('me_add_value')}</button>{/if}
 		</div>
 	</div>
-	{#if adding && profile}
+	{#if adding && profile && canWrite}
 		<div class="card" style="margin-bottom:12px">
 			<h3>{t('me_add_value')}</h3>
 			<!-- a form belongs to one profile: another profile gets a fresh one -->
@@ -320,7 +323,7 @@
 							</td>
 							<td>
 								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} hasData={true} />
-								{:else if g.latest.interpretation}<span class="flag" style={ABN.has(g.latest.interpretation) ? `color:${C.out};border-color:${C.out}` : g.latest.interpretation === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{g.latest.interpretation}</span>
+								{:else if g.latest.interpretation}<LabFlagChip code={g.latest.interpretation} />
 								{:else if !dash.data && dash.loading}<span class="dim" role="status">{t('loading')}</span>
 								{:else if !dash.data && dash.error}<span class="dim" title={t('h1_na')}>?</span>
 								{:else}<StatusChip status="nodata" hasData={true} />{/if}
@@ -371,7 +374,7 @@
 				<div class="card" style="padding:12px 14px 6px">
 					<div style="display:flex;align-items:center;gap:6px 16px;margin-bottom:4px;flex-wrap:wrap">
 						<div class="kv"><span class="big num">{fmtPtVal(last)}</span>{#if last.unit}<span class="muted">{unitLabel(last.unit)}</span>{/if}</div>
-						{#if marker}<StatusChip status={marker.status} hasData={true} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{:else}<StatusChip status="nodata" hasData={true} />{/if}
+						{#if marker}<StatusChip status={marker.status} hasData={true} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<LabFlagChip code={last.flag} />{:else}<StatusChip status="nodata" hasData={true} />{/if}
 						<span class="muted" style="font-size:12px"><span class="num" style="white-space:nowrap">{last.date}</span> · <SourceChip label={last.src_label ?? last.src} src={last.src} onopen={openSource} /></span>
 						{#if (trends.data?.length ?? 0) > 1}
 							<div class="seg" role="group" aria-label={t('h1_th_value')} style="margin-left:auto">
@@ -499,7 +502,7 @@
 									<td>{p.lab ?? '—'}</td>
 									<td>
 										{#if p.status && p.status !== 'nodata'}<StatusChip status={p.status} />
-										{:else if p.flag}<span class="flag" style={ABN.has(p.flag) ? `color:${C.out};border-color:${C.out}` : p.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{p.flag}</span>
+										{:else if p.flag}<LabFlagChip code={p.flag} />
 										{:else}<span class="dim">—</span>{/if}
 									</td>
 									<td><SourceChip label={p.src_label ?? p.src} src={p.src} onopen={openSource} /></td>
@@ -659,7 +662,7 @@
 {#if tip && numPts[tip.i]}
 	{@const p = numPts[tip.i]}
 	<Tip x={tip.x} y={tip.y}>
-		<b>{fmtPtVal(p)}{#if p.unit}&nbsp;{unitLabel(p.unit)}{/if}</b>{#if p.status && p.status !== 'nodata'}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<span class="flag">{p.flag}</span>{/if}<br />
+		<b>{fmtPtVal(p)}{#if p.unit}&nbsp;{unitLabel(p.unit)}{/if}</b>{#if p.status && p.status !== 'nodata'}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<LabFlagChip code={p.flag} />{/if}<br />
 		<span class="mono">{p.printed}</span><br />
 		<span class="num" style="white-space:nowrap">{p.date}</span> · {p.lab ?? '—'}{p.method ? ' · ' + methodLabel(p.method) : ''}<br />
 		<span class="dim">{t('h1_printed_range')} {rangeOf(p)}{p.loinc ? ' · LOINC ' + p.loinc : ''}</span><br />

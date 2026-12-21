@@ -54,17 +54,10 @@ You need Docker with Compose v2. OwnHealth runs as one app container, a single R
 ```sh
 git clone https://github.com/GeiserX/OwnHealth.git
 cd OwnHealth
-cp .env.example .env
-openssl rand -hex 32     # paste as OWNHEALTH_DB_PASSWORD in .env
-openssl rand -hex 32     # paste as OWNHEALTH_APP_DB_PASSWORD in .env
-openssl rand -hex 48     # paste as OWNHEALTH_SECRET_KEY in .env
-mkdir -m 700 secrets && openssl rand -base64 32 | tr -d '\n' > secrets/secrets_key && chmod 644 secrets/secrets_key
-                         # seals every profile's files and inbox secrets: keep a copy with your backups
-mkdir -p inbox keyring/ownhealth   # the watched folder, and the profile keys: never version keyring/
-docker compose run --rm --no-deps --user 0 --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE --entrypoint sh app -c 'chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring'
-                         # the app runs as user 10001: this gives it both folders (Linux, Docker Desktop, colima)
-docker compose up -d
+bash scripts/setup.sh
 ```
+
+The script writes `.env` with fresh secrets, the key file `secrets/secrets_key`, the `inbox` and `keyring` folders, starts the app and waits until it answers. It never replaces a secret that is already set. Keep a copy of `secrets/secrets_key` and the `keyring` folder off the machine: backups cannot be read without them. On a Mac, clone under your home folder, which Docker shares by default. The same steps by hand are in [docs/quickstart.md](docs/quickstart.md).
 
 Open http://localhost:8080, create your account with a passkey, and import a lab report under **Import & review**. To have reports arrive by themselves, add a mailbox, the folder, Paperless-ngx or a phone under **Inbox**; the [recipes](docs/recipes/README.md) cover each one.
 

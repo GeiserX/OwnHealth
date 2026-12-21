@@ -1,6 +1,7 @@
 //! v0.3 Insight family history: the relatives' table, its link to a relative's own profile, the REST
 //! routes and the pedigree, each test on its own throwaway database as a browser session.
 
+use anyhow::Context as _;
 use axum::body::Body;
 use http::{Request, StatusCode, header};
 use ownhealth_auth::sessions::{COOKIE, create_session};
@@ -2436,8 +2437,6 @@ async fn let_alex_import_for_sam(a: &App) -> R {
 /// retraction finishes while another transaction holds their shared relatives.
 #[tokio::test]
 async fn document_retraction_never_waits_on_or_withdraws_a_shared_relative() -> R {
-    use std::time::Duration;
-
     let a = app().await?;
     let alex = a.family.profile("alex");
     use ownhealth_core::documents::{NewDocument, create_document};
@@ -2493,6 +2492,9 @@ async fn document_retraction_never_waits_on_or_withdraws_a_shared_relative() -> 
         .bind(vec![smaller, larger])
         .execute(&mut *old)
         .await?;
+    let old_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *old)
+        .await?;
     let pool = a.db.pool.clone();
     let retraction = tokio::spawn(async move {
         let mut tx = pool.begin().await?;
@@ -2501,9 +2503,9 @@ async fn document_retraction_never_waits_on_or_withdraws_a_shared_relative() -> 
         tx.commit().await?;
         Ok::<_, anyhow::Error>(())
     });
-    let finished = tokio::time::timeout(Duration::from_secs(5), retraction).await;
+    let finished = answers_without_waiting_behind(&a.db.pool, old_pid, retraction).await;
     old.rollback().await?;
-    finished.map_err(|_| anyhow::anyhow!("the retraction waited on a shared relative"))???;
+    finished.context("the retraction waited on a shared relative")???;
     let current: i64 =
         sqlx::query_scalar("select count(*) from family_member where id = any($1) and status = 'current'")
             .bind(vec![smaller, larger])
@@ -2679,6 +2681,139 @@ async fn withdrawing_a_descendant_link_removes_its_editor_even_while_other_links
         .await?,
         0
     );
+    Ok(())
+}
+
+/// Tomás from Alex's file and from Sam's, Sam listed as his editor and one evidence file on him:
+/// (Alex's link, Sam's file, Tomás, the evidence).
+async fn tomas_on_alex_and_sam(a: &App) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::family::intake;
+    use ownhealth_core::review;
+    let (alex, sam, user) = (a.family.profile("alex"), a.family.profile("sam"), a.family.user("alex"));
+    let_alex_import_for_sam(a).await?;
+    let tomas = |server: &str| {
+        json!({"fullUrl": format!("https://fhir.{server}.example/r4/FamilyMemberHistory/tomas"), "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": "1951",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}})
+    };
+    upload_relatives(a, alex, vec![tomas("one")]).await?;
+    let file = upload_relatives(a, sam, vec![tomas("two")]).await?;
+    let mut c = a.db.pool.acquire().await?;
+    let id: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'family_link' and status = 'open'",
+    )
+    .bind(file)
+    .fetch_one(&mut *c)
+    .await?;
+    let item = review::get_item(&mut c, id).await?.expect("link item");
+    let digest = intake::preview(&mut c, &item, user, None).await?["digest"].clone();
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    review::accept(&mut tx, id, user, Some(&json!({"digest_seen": digest}))).await?;
+    tx.commit().await?;
+    let ancestor: Uuid = sqlx::query_scalar("select ancestor_id from family_link_visible where profile_id = $1")
+        .bind(sam)
+        .fetch_one(&mut *c)
+        .await?;
+    let link: Uuid =
+        sqlx::query_scalar("select member_id from family_link_visible where profile_id = $1 and ancestor_id = $2")
+            .bind(alex)
+            .bind(ancestor)
+            .fetch_one(&mut *c)
+            .await?;
+    let evidence = Uuid::new_v4();
+    let bytes = b"Fictional parish register page for Tomas";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Pending(evidence), bytes)?;
+    sqlx::query(
+        "insert into family_ancestor_document (id, ancestor_id, blob_sha256, mime, size_bytes)
+         values ($1, $2, decode($3, 'hex'), 'application/octet-stream', $4)",
+    )
+    .bind(evidence)
+    .bind(ancestor)
+    .bind(&sha)
+    .bind(bytes.len() as i64)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query("insert into family_ancestor_editor (ancestor_id, user_id) values ($1, $2)")
+        .bind(ancestor)
+        .bind(a.family.user("sam"))
+        .execute(&mut *c)
+        .await?;
+    Ok((link, file, ancestor, evidence))
+}
+
+/// A link whose file was withdrawn stays current, only dormant: the file can come back and the link
+/// shows again. So the relative keeps its evidence and the link keeps its editor whatever order the
+/// file and the last link that shows leave in (#477).
+#[tokio::test]
+async fn a_dormant_link_keeps_the_relatives_evidence_and_editor_in_either_order() -> R {
+    ownhealth_ingest_structured::register();
+    for file_first in [true, false] {
+        let a = app().await?;
+        let (link, file, ancestor, evidence) = tomas_on_alex_and_sam(&a).await?;
+        let sam = a.family.profile("sam");
+        let shown: i64 = count(
+            &a,
+            "select count(*) from family_link_visible where ancestor_id = $1",
+            ancestor,
+        )
+        .await?;
+        assert_eq!(shown, 2, "positive control: Alex and Sam both show Tomás");
+        let retract_file = async {
+            let (status, body) = send(
+                &a,
+                "sam",
+                "POST",
+                &format!("/documents/{file}/retract"),
+                Some(json!({"reason": "synthetic withdrawal"})),
+            )
+            .await?;
+            anyhow::ensure!(status == StatusCode::OK, "{body}");
+            Ok::<_, anyhow::Error>(())
+        };
+        let unlink_alex = async {
+            let (status, body) = send(&a, "alex", "DELETE", &format!("/profiles/alex/family/{link}"), None).await?;
+            anyhow::ensure!(status == StatusCode::OK, "{body}");
+            Ok::<_, anyhow::Error>(())
+        };
+        if file_first {
+            retract_file.await?;
+            unlink_alex.await?;
+        } else {
+            unlink_alex.await?;
+            retract_file.await?;
+        }
+        // positive control: Sam's link is current and shows nowhere, so only its currency keeps it
+        let dormant: (i64, i64) = sqlx::query_as(
+            "select (select count(*) from family_member where profile_id = $1 and ancestor_id = $2
+                     and status = 'current' and unlinked_at is null),
+                    (select count(*) from family_link_visible where ancestor_id = $2)",
+        )
+        .bind(sam)
+        .bind(ancestor)
+        .fetch_one(&a.db.pool)
+        .await?;
+        assert_eq!(dormant, (1, 0), "file first: {file_first}");
+        let kept = count(
+            &a,
+            "select count(*) from family_ancestor_document where id = $1 and revoked_at is null",
+            evidence,
+        )
+        .await?;
+        let editors = count(
+            &a,
+            "select count(*) from family_ancestor_editor where user_id = $1",
+            a.family.user("sam"),
+        )
+        .await?;
+        assert_eq!(
+            (kept, editors),
+            (1, 1),
+            "a dormant link lost the evidence or the editor (file first: {file_first})"
+        );
+    }
     Ok(())
 }
 
@@ -3163,6 +3298,43 @@ async fn wait_for_any_lock_wait(pool: &sqlx::PgPool, blocker_pid: i32) -> R {
         );
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
+}
+
+/// The answer of `call`, made while backend `holder` holds its locks, when it answers without waiting
+/// behind them. A lock wait behind `holder` seen before the answer is an error, and so is no answer in
+/// 60 s: an ordering check with a hang guard, never a wall-clock budget for "at once".
+async fn answers_without_waiting_behind<T>(
+    pool: &sqlx::PgPool,
+    holder: i32,
+    call: impl std::future::Future<Output = T>,
+) -> anyhow::Result<T> {
+    let waits = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where wait_event_type = 'Lock' \
+                 and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if blocked {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::select! {
+            biased;
+            answer = call => Ok(answer),
+            seen = waits => {
+                seen?;
+                anyhow::bail!("a lock wait behind backend {holder} came before the answer")
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("no answer and no lock wait behind backend {holder} in 60 s"))?
 }
 
 #[tokio::test]
@@ -4838,6 +5010,155 @@ async fn a_file_move_asks_about_the_conflict_it_leaves_behind() -> R {
     Ok(())
 }
 
+/// Tomás from three servers with three death years: Alex's file, then Lucía's, then one on
+/// `decider` whose value the reviewer took each time. Answers the deciding file and Tomás.
+async fn tomas_decided_on(a: &App, decider: Uuid) -> anyhow::Result<(Uuid, Uuid)> {
+    use ownhealth_core::family::intake;
+    use ownhealth_core::review;
+    let (alex, lucia, user) = (
+        a.family.profile("alex"),
+        a.family.profile("lucia"),
+        a.family.user("alex"),
+    );
+    let tomas = |server: &str, died: &str| {
+        json!({"fullUrl": format!("https://fhir.{server}.example/r4/FamilyMemberHistory/tomas"), "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": died,
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}})
+    };
+    upload_relatives(a, alex, vec![tomas("one", "1951")]).await?;
+    let mut c = a.db.pool.acquire().await?;
+    let mut decided = None;
+    for (profile, server, died) in [(lucia, "two", "1950"), (decider, "three", "1949")] {
+        let doc = upload_relatives(a, profile, vec![tomas(server, died)]).await?;
+        let id: Uuid = sqlx::query_scalar(
+            "select id from review_item where document_id = $1 and kind = 'family_link' and status = 'open'",
+        )
+        .bind(doc)
+        .fetch_one(&mut *c)
+        .await?;
+        let item = review::get_item(&mut c, id).await?.expect("link item");
+        let digest = intake::preview(&mut c, &item, user, None).await?["digest"].clone();
+        let mut tx = sqlx::Connection::begin(&mut *c).await?;
+        review::accept(
+            &mut tx,
+            id,
+            user,
+            Some(&json!({"digest_seen": digest, "choices": {"death": "take"}})),
+        )
+        .await?;
+        tx.commit().await?;
+        decided = Some(doc);
+    }
+    let open: i64 =
+        sqlx::query_scalar("select count(*) from review_item where kind = 'family_conflict' and status = 'open'")
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(open, 0, "positive control: the chosen value settles the relative");
+    let ancestor: Uuid = sqlx::query_scalar(
+        "select distinct ancestor_id from family_member where profile_id = $1 and ancestor_id is not null",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    Ok((decided.expect("the deciding file"), ancestor))
+}
+
+/// A profile delete takes the profile's files out of the shared history, as a file move does, so it
+/// checks the relatives they fed for conflicts: when the deleted profile's file held the value a
+/// reviewer chose, the values left behind disagree, and each profile that still shows the relative
+/// is asked to choose again (#476).
+#[tokio::test]
+async fn a_profile_delete_asks_about_the_conflict_its_files_leave_behind() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let (decided, ancestor) = tomas_decided_on(&a, carmen).await?;
+    let on_carmen: i64 =
+        sqlx::query_scalar("select count(*) from family_publication where document_id = $1 and profile_id = $2")
+            .bind(decided)
+            .bind(carmen)
+            .fetch_one(&a.db.pool)
+            .await?;
+    assert!(on_carmen > 0, "positive control: Carmen's file decided");
+
+    let mut tx = a.db.pool.begin().await?;
+    ownhealth_auth::household::delete_profile(&mut tx, carmen).await?;
+    tx.commit().await?;
+    let showing: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct profile_id from family_link_visible where ancestor_id = $1 order by profile_id",
+    )
+    .bind(ancestor)
+    .fetch_all(&a.db.pool)
+    .await?;
+    assert!(!showing.is_empty(), "positive control: Tomás still shows somewhere");
+    let asked: Vec<(Uuid, String, Value)> = sqlx::query_as(
+        "select profile_id, payload->>'ancestor_id', payload->'fields' from review_item \
+         where kind = 'family_conflict' and status = 'open' order by profile_id",
+    )
+    .fetch_all(&a.db.pool)
+    .await?;
+    let want: Vec<(Uuid, String, Value)> = showing
+        .iter()
+        .map(|p| (*p, ancestor.to_string(), json!(["death"])))
+        .collect();
+    assert_eq!(asked, want, "1951 and 1950 disagree and nobody chose between them");
+    Ok(())
+}
+
+/// A profile delete that takes away one side of a dispute closes the items that asked about it:
+/// the files left agree, so the question on the other profile is settled (#476).
+#[tokio::test]
+async fn a_profile_delete_settles_the_conflict_its_files_caused() -> R {
+    use ownhealth_core::family::intake::SETTLED;
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let (decided, ancestor) = tomas_decided_on(&a, alex).await?;
+    // the deciding file is withdrawn: Alex's 1951 and Lucía's 1950 disagree, and both are asked
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/documents/{decided}/retract"),
+        Some(json!({"reason": "synthetic withdrawal"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let asked: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "select profile_id, id from review_item where kind = 'family_conflict' and status = 'open' \
+         and payload->>'ancestor_id' = $1::text order by profile_id",
+    )
+    .bind(ancestor)
+    .fetch_all(&a.db.pool)
+    .await?;
+    let mut both = vec![alex, lucia];
+    both.sort();
+    let profiles: Vec<Uuid> = asked.iter().map(|(p, _)| *p).collect();
+    assert_eq!(profiles, both, "positive control: both profiles are asked");
+    let alex_item = asked
+        .iter()
+        .find(|(p, _)| *p == alex)
+        .map(|(_, i)| *i)
+        .expect("Alex's item");
+
+    let mut tx = a.db.pool.begin().await?;
+    ownhealth_auth::household::delete_profile(&mut tx, lucia).await?;
+    tx.commit().await?;
+    let left: (String, Option<String>) =
+        sqlx::query_as("select status, decision_reason from review_item where id = $1")
+            .bind(alex_item)
+            .fetch_one(&a.db.pool)
+            .await?;
+    assert_eq!(
+        left,
+        ("rejected".to_string(), Some(SETTLED.to_string())),
+        "only Alex's 1951 is left, so nothing is in dispute"
+    );
+    Ok(())
+}
+
 /// Every write of the shared history advances the household's history head in its own transaction,
 /// so a family read inside a read committed transaction, which trusts equal heads before and after its
 /// statements, sees it: an unlink of a shared relative and a profile delete that takes that profile's
@@ -5004,13 +5325,14 @@ async fn an_accept_checks_its_caller_before_the_history_head_whatever_the_kind()
         let rt = a.rt.clone();
         async move { send_with_secret(rt, secret, "POST", &format!("/review/{id}/accept"), Some(json!({}))).await }
     };
-    let at_once = Duration::from_secs(3);
-    let missing = tokio::time::timeout(at_once, accept(outsider.clone(), Uuid::new_v4())).await??;
+    let missing = answers_without_waiting_behind(&a.db.pool, pid, accept(outsider.clone(), Uuid::new_v4()))
+        .await
+        .context("an unknown id: the outsider waited on the history head")??;
     assert_eq!(missing.0, StatusCode::NOT_FOUND, "{}", missing.1);
     for (kind, id) in &items {
-        let got = tokio::time::timeout(at_once, accept(outsider.clone(), *id))
+        let got = answers_without_waiting_behind(&a.db.pool, pid, accept(outsider.clone(), *id))
             .await
-            .map_err(|_| anyhow::anyhow!("{kind}: the outsider waited on the history head"))??;
+            .with_context(|| format!("{kind}: the outsider waited on the history head"))??;
         assert_eq!(got, missing, "{kind}");
     }
     // positive control: Alex, who may accept the first item, waits on the head
@@ -5069,5 +5391,256 @@ async fn an_unassigned_identity_item_takes_the_history_head_before_its_move() ->
         .fetch_one(&mut *c)
         .await?;
     assert_eq!(owner, Some(lucia));
+    Ok(())
+}
+
+/// A shared relative reaches a child's profile that has no login, when the caller is its guardian, so
+/// one copy of the relative serves every descendant (#413). A profile the caller only cares for stays
+/// out of reach, and a profile with no login cannot become an editor.
+#[tokio::test]
+async fn a_guardian_shares_a_relative_with_a_managed_profile_without_a_login() -> R {
+    let a = app().await?;
+    let body = json!({
+        "relationship": "FTH", "shared": true, "display_name": "Ansel Valegrove",
+        "born_date": "1950-03", "death_date": "2020"
+    });
+    let (status, created) = send(&a, "alex", "POST", "/profiles/alex/family", Some(body)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("created link id");
+    let share = format!("/profiles/alex/family/{id}/descendants");
+
+    // carmen has no login and alex only cares for her: no share
+    let (status, reply) = send(
+        &a,
+        "alex",
+        "POST",
+        &share,
+        Some(json!({"profile": "carmen", "relationship": "HUSB"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(
+        send(&a, "alex", "GET", "/profiles/carmen/family", None).await?.1["items"],
+        json!([])
+    );
+
+    // lucia has no login and alex is her guardian: no editor for her, but the link goes through
+    let editor = json!({"profile": "lucia", "relationship": "PGRFTH", "editor": true});
+    let (status, reply) = send(&a, "alex", "POST", &share, Some(editor)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(
+        send(&a, "alex", "GET", "/profiles/lucia/family", None).await?.1["items"],
+        json!([])
+    );
+    let (status, reply) = send(
+        &a,
+        "alex",
+        "POST",
+        &share,
+        Some(json!({"profile": "lucia", "relationship": "PGRFTH"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (status, lucia) = send(&a, "alex", "GET", "/profiles/lucia/family", None).await?;
+    assert_eq!(status, StatusCode::OK, "{lucia}");
+    let row = &lucia["items"][0];
+    assert_eq!(row["relationship"], "PGRFTH");
+    assert_eq!(row["display_name"], "Ansel Valegrove");
+    assert_ne!(row["id"], created["id"]);
+    // sam, lucia's other guardian, reads the same one relative there
+    let (_, from_sam) = send(&a, "sam", "GET", "/profiles/lucia/family", None).await?;
+    assert_eq!(from_sam["items"][0]["id"], row["id"]);
+
+    // a correction from alex's link reaches lucia's: one copy, not two
+    let change = json!({
+        "relationship": "FTH", "shared_revision": created["shared_revision"],
+        "display_name": "Ansel Valegrove", "deceased": true, "notes": "Corrected once for everyone."
+    });
+    let (status, edited) = send(&a, "alex", "PUT", &format!("/profiles/alex/family/{id}"), Some(change)).await?;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let (_, lucia) = send(&a, "alex", "GET", "/profiles/lucia/family", None).await?;
+    assert_eq!(lucia["items"][0]["notes"], "Corrected once for everyone.");
+    Ok(())
+}
+
+/// A guardian's own grant still manages the profile while the guardian also holds an open
+/// break-glass request on it: the emergency access adds reads, it does not take the grant away.
+#[tokio::test]
+async fn a_guardian_with_an_open_emergency_request_still_shares_with_a_managed_profile() -> R {
+    let a = app().await?;
+    let (lucia, alex) = (a.family.profile("lucia"), a.family.user("alex"));
+    sqlx::query("insert into break_glass_contact (profile_id, contact_user_id) values ($1, $2)")
+        .bind(lucia)
+        .bind(alex)
+        .execute(&a.db.pool)
+        .await?;
+    sqlx::query(
+        "insert into break_glass_request (profile_id, contact_user_id, categories, reason, requested_at, \
+         activates_at, owner_feed_at, status, activated_at, expires_at) \
+         values ($1, $2, array['read:summary'], 'Test request', now() - interval '3 days', \
+         now() - interval '1 day', now() - interval '2 days', 'active', now() - interval '1 day', \
+         now() + interval '13 days')",
+    )
+    .bind(lucia)
+    .bind(alex)
+    .execute(&a.db.pool)
+    .await?;
+    let (id, ancestor) = shared_relative_of_alex(&a).await?;
+    let share = format!("/profiles/alex/family/{id}/descendants");
+    let (status, reply) = send(
+        &a,
+        "alex",
+        "POST",
+        &share,
+        Some(json!({"profile": "lucia", "relationship": "PGRFTH"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert_eq!(links_on(&a, lucia, ancestor).await?, 1);
+    Ok(())
+}
+
+/// Alex's shared relative, ready to share on: its link id and its ancestor.
+async fn shared_relative_of_alex(a: &App) -> anyhow::Result<(String, Uuid)> {
+    let body = json!({
+        "relationship": "FTH", "shared": true, "display_name": "Orrin Talbrook",
+        "born_date": "1948-07", "death_date": "2019"
+    });
+    let (status, created) = send(a, "alex", "POST", "/profiles/alex/family", Some(body)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("created link id").to_string();
+    let ancestor: Uuid = sqlx::query_scalar("select ancestor_id from family_member where id = $1")
+        .bind(Uuid::parse_str(&id)?)
+        .fetch_one(&a.db.pool)
+        .await?;
+    Ok((id, ancestor))
+}
+
+/// Wait until some backend waits on a lock `blocker` holds. False when `task` ends first: then it
+/// never waited for `blocker`.
+async fn waits_behind<T>(pool: &sqlx::PgPool, blocker: i32, task: &tokio::task::JoinHandle<T>) -> anyhow::Result<bool> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))",
+        )
+        .bind(blocker)
+        .fetch_one(pool)
+        .await?;
+        if blocked > 0 {
+            return Ok(true);
+        }
+        if task.is_finished() {
+            return Ok(false);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for a lock wait behind pid {blocker}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+async fn links_on(a: &App, profile: Uuid, ancestor: Uuid) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "select count(*) from family_member where profile_id = $1 and ancestor_id = $2 and status = 'current'",
+    )
+    .bind(profile)
+    .bind(ancestor)
+    .fetch_one(&a.db.pool)
+    .await?)
+}
+
+/// A share to a profile without a login rests on the caller's guardian grant on it. When that grant
+/// is revoked while the share is on its way, the share waits for the revocation and is then refused,
+/// as if it had come after it: no link reaches the profile the caller no longer manages.
+#[tokio::test]
+async fn a_share_to_a_managed_profile_waits_for_a_revocation_of_the_grant_and_is_refused() -> R {
+    let a = app().await?;
+    let (id, ancestor) = shared_relative_of_alex(&a).await?;
+    let lucia = a.family.profile("lucia");
+    let alex = a.family.user("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, alex, None, None, "passkey").await?;
+    drop(c);
+
+    // the revocation has run and not committed yet: the share still reads alex as lucia's guardian
+    let mut revoke = a.db.pool.begin().await?;
+    let revoker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *revoke)
+        .await?;
+    assert!(ownhealth_core::access::revoke_grant(&mut revoke, alex, lucia).await?);
+
+    let (rt, uri) = (a.rt.clone(), format!("/profiles/alex/family/{id}/descendants"));
+    let share = tokio::spawn(async move {
+        let body = json!({"profile": "lucia", "relationship": "PGRFTH"});
+        send_with_secret(rt, secret, "POST", &uri, Some(body)).await
+    });
+    assert!(
+        waits_behind(&a.db.pool, revoker, &share).await?,
+        "the share went through without waiting for the revocation of the grant it rests on"
+    );
+    revoke.commit().await?;
+
+    let (status, reply) = share.await??;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(links_on(&a, lucia, ancestor).await?, 0);
+    Ok(())
+}
+
+/// The other order: a share that holds the caller's grant commits its link first, and the revocation
+/// waits for it, then removes the grant.
+#[tokio::test]
+async fn a_revocation_waits_for_a_share_that_holds_the_grant() -> R {
+    let a = app().await?;
+    let (id, ancestor) = shared_relative_of_alex(&a).await?;
+    let lucia = a.family.profile("lucia");
+    let alex = a.family.user("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, alex, None, None, "passkey").await?;
+    drop(c);
+
+    // hold the share once it has its locks: the shared relative's row comes after the grant
+    let mut gate = a.db.pool.begin().await?;
+    let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid() from family_ancestor where id = $1 for update")
+        .bind(ancestor)
+        .fetch_one(&mut *gate)
+        .await?;
+    let (rt, uri) = (a.rt.clone(), format!("/profiles/alex/family/{id}/descendants"));
+    let share = tokio::spawn(async move {
+        let body = json!({"profile": "lucia", "relationship": "PGRFTH"});
+        send_with_secret(rt, secret, "POST", &uri, Some(body)).await
+    });
+    assert!(waits_behind(&a.db.pool, gate_pid, &share).await?, "share ended early");
+    let sharer: i32 = sqlx::query_scalar(
+        "select pid from pg_stat_activity where wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))",
+    )
+    .bind(gate_pid)
+    .fetch_one(&a.db.pool)
+    .await?;
+
+    let pool = a.db.pool.clone();
+    let revoke = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let revoked = ownhealth_core::access::revoke_grant(&mut tx, alex, lucia).await?;
+        tx.commit().await?;
+        anyhow::Ok(revoked)
+    });
+    assert!(
+        waits_behind(&a.db.pool, sharer, &revoke).await?,
+        "the revocation went through while a share still rested on the grant"
+    );
+    gate.rollback().await?;
+
+    let (status, reply) = share.await??;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(revoke.await??);
+    assert_eq!(links_on(&a, lucia, ancestor).await?, 1);
+    let grants: i64 = sqlx::query_scalar("select count(*) from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(alex)
+        .bind(lucia)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert_eq!(grants, 0);
     Ok(())
 }

@@ -53,7 +53,7 @@ pub use store::{
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.6";
+pub const NORMALIZER_VERSION: &str = "0.1.7";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -774,7 +774,12 @@ async fn derive_measurement(
     // (a ratio, an INR, a pH) takes its canonical unit only when nothing is printed; unread text may
     // be a flag, part of a range or a unit we do not know yet, so the row waits in review as any
     // other test's would.
-    let raw_unit = non_empty(x.unit_ucum).or(non_empty(x.printed_unit));
+    // A placeholder code (`-`, `--`, `.`) is no code, as `read_unit_cell` reads it (issue 448): the
+    // display beside it is the unit text, so a method note there (`mg/dL (calc)`) still names the
+    // method.
+    let raw_unit = non_empty(x.unit_ucum)
+        .filter(|code| !units::is_absent_unit(Some(*code)))
+        .or(non_empty(x.printed_unit));
     let (printed_ucum, unread) = units::read_unit_cell(x.unit_ucum, x.printed_unit);
     let effective_unit = |group: &str, code: Option<&tables::LoincCode>| {
         resolve::effective_unit(group, printed_ucum.as_deref(), unread, code)
@@ -1047,7 +1052,9 @@ pub fn interpretation(x: &JudgeIn<'_>) -> (Option<String>, Vec<Check>) {
 }
 
 fn plausibility(v: Decimal, g: &tables::Group, unit: &str) -> Vec<Check> {
-    let inside = |x: Decimal| g.plaus_low.is_none_or(|lo| x >= lo) && g.plaus_high.is_none_or(|hi| x <= hi);
+    let inside = |x: Decimal| {
+        (g.plaus_low.is_none_or(|lo| x >= lo) || (g.zero_ok && x.is_zero())) && g.plaus_high.is_none_or(|hi| x <= hi)
+    };
     if inside(v) {
         return vec![ok("plausibility")];
     }

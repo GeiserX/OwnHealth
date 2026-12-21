@@ -57,7 +57,9 @@ fn genotype(v: &Value) -> Option<&Map<String, Value>> {
 }
 
 /// One call_state for a finding: alt if any cited site is alt, else the first unknown state, else ref.
-/// A diplotype without listed sites (CYP2D6 from reads) is ref only when both alleles are *1.
+/// A finding with no cited site takes the `value.call_state` its producer wrote (schema rule 1:
+/// OwnGenome writes it on every PGx and HLA call, `ref` for `Reference/Reference` or CYP2C19 `*38/*38`).
+/// Only a file without it falls back to the diplotype: ref only when both alleles are *1.
 pub fn finding_call_state(fact: &Value) -> Option<&'static str> {
     let states: Vec<&str> = arr(fact, "variants")
         .iter()
@@ -72,6 +74,10 @@ pub fn finding_call_state(fact: &Value) -> Option<&'static str> {
             return Some(u);
         }
         return Some("ref");
+    }
+    let stated = fact.get("value").and_then(|v| s(v, "call_state"));
+    if let Some(state) = crate::CALL_STATES.iter().find(|c| Some(**c) == stated) {
+        return Some(state);
     }
     let diplotype = fact.get("value").and_then(|v| s(v, "diplotype")).map(str::trim);
     if let Some(d) = diplotype.filter(|d| !d.is_empty()) {
@@ -735,6 +741,29 @@ mod tests {
             Some("alt")
         );
         assert_eq!(finding_call_state(&json!({"value": {}})), None);
+    }
+
+    #[test]
+    fn a_call_with_no_cited_site_takes_the_stated_call_state() {
+        // OwnGenome's PGx calls: no sites, the producer's own call state.
+        for (diplotype, state) in [
+            ("Reference/Reference", "ref"),
+            ("*38/*38", "ref"),
+            ("*1/Unknown", "no_call"),
+            ("*4/*4", "alt"),
+        ] {
+            let fact = json!({"value": {"diplotype": diplotype, "call_state": state}});
+            assert_eq!(finding_call_state(&fact), Some(state), "{diplotype}");
+        }
+        // An HLA marker carries no diplotype at all.
+        let hla = json!({"value": {"marker": "HLA-B*58:01", "present": false, "call_state": "ref"}});
+        assert_eq!(finding_call_state(&hla), Some("ref"));
+        // Cited sites still decide when there are any.
+        let cited = json!({"variants": [{"genotype": {"call_state": "alt"}}], "value": {"call_state": "ref"}});
+        assert_eq!(finding_call_state(&cited), Some("alt"));
+        // A word outside the five states is not a call state: the diplotype rule decides.
+        let odd = json!({"value": {"diplotype": "*1/*1", "call_state": "reference"}});
+        assert_eq!(finding_call_state(&odd), Some("ref"));
     }
 
     #[test]

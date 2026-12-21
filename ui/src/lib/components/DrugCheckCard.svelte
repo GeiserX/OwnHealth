@@ -3,7 +3,8 @@
 	// The check-a-drug box of the Medications screen (mockup #drug-check): gene × drug from OwnGenome
 	// findings, phenoconversion by current medicines, relevant labs and allergies, with CPIC guidance
 	// quoted verbatim, and DPWG text from the genome file beside it. Quotes, never advice. The drug
-	// comes from ?drug= so a check is a link.
+	// lives in page state (page.state.drug), never in the address (#490): a drug name reaches no link,
+	// bookmark or browser history, and a reload drops it.
 	import '#lib/components/pages2/pages2.css';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -24,7 +25,7 @@
 	// `refresh` counts the changes to the medicines on the page: each one asks the check again.
 	let { refresh = 0 }: { refresh?: number } = $props();
 	const prof = $derived(currentProfile());
-	const drug = $derived(page.url.searchParams.get('drug') ?? '');
+	const drug = $derived(page.state.drug ?? '');
 	let query = $state('');
 	$effect(() => {
 		query = drug;
@@ -46,10 +47,14 @@
 		allergies.run(async () => (await listRecords(slug, 'allergy')).items, slug);
 	});
 
+	// Ask about `name`: a new navigation with the drug in page state, so the same drug asks again.
+	function checkDrug(name: string) {
+		goto(page.url.pathname, { state: { drug: name } });
+	}
 	function submit(e: SubmitEvent) {
 		e.preventDefault();
 		const q = query.trim();
-		if (q) goto(`?drug=${encodeURIComponent(q)}`);
+		if (q) checkDrug(q);
 	}
 	const c = $derived(drug ? check.data : null);
 	const unknown = $derived(check.error instanceof ApiError && check.error.code === 'drug_unknown');
@@ -93,7 +98,7 @@
 			{t('i2_drug_empty')}
 			<div class="p2row" style="justify-content:center;margin-top:8px">
 				<!-- the drug's name in the reader's language; the link asks for the table's own name -->
-				{#each EXAMPLES as ex (ex)}<a class="chip" href="?drug={ex}">{t('dc_ex_' + ex)}</a>{/each}
+				{#each EXAMPLES as ex (ex)}<a class="chip" href={page.url.pathname} onclick={(e) => { e.preventDefault(); checkDrug(ex); }}>{t('dc_ex_' + ex)}</a>{/each}
 			</div>
 		</div>
 	</div>
@@ -105,7 +110,7 @@
 			{#if unknownHelp.near.length}
 				<div class="p2row" style="justify-content:center;margin-top:8px">
 					<span class="muted" style="font-size:12.5px">{t('i2_drug_near')}</span>
-					{#each unknownHelp.near as ex (ex)}<a class="chip" href="?drug={encodeURIComponent(ex)}">{ex}</a>{/each}
+					{#each unknownHelp.near as ex (ex)}<a class="chip" href={page.url.pathname} onclick={(e) => { e.preventDefault(); checkDrug(ex); }}>{ex}</a>{/each}
 				</div>
 			{/if}
 		</div>
@@ -239,7 +244,7 @@
 			</section>
 			{#if c.limitations.length}
 				<section class="card">
-					<h3>{t('i2_limits')}<span class="r">CPIC {c.db_versions.cpic ?? ''}</span></h3>
+					<h3>{t('i2_limits')}<span class="r">CPIC {c.db_versions.cpic ?? ''}{#if c.db_versions.cpic_sha256}{' · '}<span class="mono" title={tf('dc_cpic_hash', { hash: c.db_versions.cpic_sha256 })}>{c.db_versions.cpic_sha256.slice(0, 12)}</span>{/if}</span></h3>
 					{#each c.limitations as l (l)}<div class="note" style="margin-bottom:4px">{l}</div>{/each}
 				</section>
 			{/if}

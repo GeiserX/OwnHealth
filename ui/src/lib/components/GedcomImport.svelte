@@ -130,7 +130,7 @@
 						<li class="dim">{t('gd_none')}</li>
 					{/each}
 				</ul>
-				{#if preview.people.length > shown.length}<div class="dim" style="font-size:11.5px">{tf('gd_more', { n: preview.people.length - shown.length })}</div>{/if}
+				{#if preview.people.length > shown.length}<div class="dim" style="font-size:11.5px">{tp('gd_more', preview.people.length - shown.length)}</div>{/if}
 				<div class="p2row" style="margin-top:8px">
 					<button class="btn pri" onclick={propose} disabled={busy || me == null}>{t('gd_propose')}</button>
 					<button class="btn" onclick={() => { reset(); file = null; }} disabled={busy}>{t('gd_cancel')}</button>

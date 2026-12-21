@@ -1219,20 +1219,172 @@ const FOLDERS: [&str; 16] = [
     "chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring",
 ];
 
-/// The docs give the same command the live test runs.
+/// The setup script and the quickstart's steps by hand give the same command the live test runs, and
+/// the README sends people to the script.
 #[test]
 fn the_quickstart_gives_the_app_its_folders_with_the_tested_command() -> R {
     let (script, args) = FOLDERS.split_last().expect("FOLDERS is not empty");
     let command = format!("docker compose {} '{script}'", args.join(" "));
-    for doc in ["docs/quickstart.md", "README.md"] {
+    for doc in ["docs/quickstart.md", "scripts/setup.sh"] {
         let text = std::fs::read_to_string(root().join(doc))?;
-        assert!(text.contains(&command), "{doc} lacks `{command}`");
+        assert!(
+            join_continued_lines(&text).contains(&command),
+            "{doc} lacks `{command}`"
+        );
+    }
+    for doc in ["docs/quickstart.md", "scripts/setup.sh", "README.md"] {
+        let text = std::fs::read_to_string(root().join(doc))?;
         assert!(
             !text.contains("sudo chown 10001"),
             "{doc} still sends people to sudo chown"
         );
     }
+    let readme = std::fs::read_to_string(root().join("README.md"))?;
+    assert!(
+        readme.contains("bash scripts/setup.sh"),
+        "README.md does not send people to scripts/setup.sh"
+    );
     Ok(())
+}
+
+/// The setup script takes the project name, base URL and published port from Compose itself, so a
+/// `.env` that interpolates (`OWNHEALTH_HTTP_PORT=${PORT:-8080}`) names the same keyring folder and
+/// waits on the same port as `docker compose up`, instead of a hand parse of `.env`.
+#[test]
+fn the_setup_script_reads_its_values_from_compose_not_from_env_text() -> R {
+    let script = std::fs::read_to_string(root().join("scripts/setup.sh"))?;
+    for needle in [
+        "config=$(docker compose config",
+        "sed -n 's/^name: //p'",
+        "OWNHEALTH_BASE_URL: ",
+        "docker compose port app 8080",
+        "http://$host:$port/readyz",
+    ] {
+        assert!(script.contains(needle), "scripts/setup.sh lacks `{needle}`");
+    }
+    for needle in ["env_value", "^$1=\" .env", "127.0.0.1:$port/readyz"] {
+        assert!(
+            !script.contains(needle),
+            "scripts/setup.sh still parses .env by hand: `{needle}`"
+        );
+    }
+    Ok(())
+}
+
+/// Stand-ins for `docker` and `curl`, so the setup script runs end to end with no Docker: the fake
+/// Compose answers for `$PORT` the way the real one resolves `OWNHEALTH_HTTP_PORT=${PORT:-8080}`, and
+/// the fake curl writes each readiness request to `$CURL_LOG`.
+const FAKE_DOCKER: &str = r#"#!/bin/sh
+[ "$1" = compose ] || exit 1
+shift
+case "$1" in
+  version|run|up) exit 0 ;;
+  config) printf 'name: ohtest\nservices:\n  app:\n    environment:\n      OWNHEALTH_BASE_URL: "http://localhost:%s"\n' "${PORT:-8080}" ;;
+  port) if [ -n "${FAIL_PORT:-}" ]; then echo "no container found for app" >&2; exit 1; fi; echo "0.0.0.0:${PORT:-8080}" ;;
+  *) exit 1 ;;
+esac
+"#;
+const FAKE_CURL: &str = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CURL_LOG\"\n";
+
+/// Runs scripts/setup.sh in a fresh folder whose `.env` sets the port by interpolation, with the fake
+/// tools first on PATH. Returns the folder, the run's output and the readiness requests made.
+#[cfg(unix)]
+fn run_setup_with_fakes(fail_port: bool) -> anyhow::Result<(tempfile::TempDir, Output, String)> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let (bin, scripts) = (dir.path().join("bin"), dir.path().join("scripts"));
+    std::fs::create_dir_all(&bin)?;
+    std::fs::create_dir_all(&scripts)?;
+    std::fs::copy(root().join("scripts/setup.sh"), scripts.join("setup.sh"))?;
+    std::fs::write(dir.path().join("compose.yaml"), "services: {}\n")?;
+    std::fs::write(
+        dir.path().join(".env.example"),
+        "OWNHEALTH_HTTP_PORT=${PORT:-8080}\nOWNHEALTH_DB_PASSWORD=\nOWNHEALTH_APP_DB_PASSWORD=\nOWNHEALTH_SECRET_KEY=\n",
+    )?;
+    for (name, body) in [("docker", FAKE_DOCKER), ("curl", FAKE_CURL)] {
+        let path = bin.join(name);
+        std::fs::write(&path, body)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let log = dir.path().join("curl.log");
+    let mut cmd = Command::new("bash");
+    cmd.arg(scripts.join("setup.sh"))
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH")?))
+        .env("PORT", "18123")
+        .env("CURL_LOG", &log)
+        .env_remove("FAIL_PORT")
+        .env_remove("COMPOSE_PROJECT_NAME");
+    if fail_port {
+        cmd.env("FAIL_PORT", "1");
+    }
+    let out = cmd.output()?;
+    let requests = std::fs::read_to_string(&log).unwrap_or_default();
+    Ok((dir, out, requests))
+}
+
+/// With `OWNHEALTH_HTTP_PORT=${PORT:-8080}` and PORT=18123, the script waits on the port Compose
+/// published and names the keyring after Compose's project, never after the text in `.env`.
+#[cfg(unix)]
+#[test]
+fn the_setup_script_waits_on_the_port_compose_published() -> R {
+    let (dir, out, requests) = run_setup_with_fakes(false)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "setup failed: {stderr}");
+    assert!(
+        requests.contains("http://127.0.0.1:18123/readyz"),
+        "setup did not wait on the published port: {requests:?}"
+    );
+    assert!(
+        !requests.contains("${"),
+        "setup used the unresolved .env text: {requests:?}"
+    );
+    assert!(
+        dir.path().join("keyring/ohtest").is_dir(),
+        "no keyring folder named after the project"
+    );
+    Ok(())
+}
+
+/// A failed `docker compose port` ends with Compose's error and the script's diagnostic, not with a
+/// silent exit, and no readiness wait starts.
+#[cfg(unix)]
+#[test]
+fn a_failed_port_lookup_says_why_setup_stopped() -> R {
+    let (_dir, out, requests) = run_setup_with_fakes(true)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "setup went on without a published port");
+    assert!(
+        stderr.contains("no container found for app"),
+        "Compose's own error is hidden: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("Compose did not publish the app's port 8080"),
+        "no diagnostic: {stderr:?}"
+    );
+    assert!(requests.is_empty(), "setup waited without a port: {requests:?}");
+    Ok(())
+}
+
+/// A shell text with each backslash-newline continuation joined to the next line, less that line's
+/// indent. Every other newline stays, so a command broken inside its quoted script does not match.
+fn join_continued_lines(text: &str) -> String {
+    let mut out = String::new();
+    let mut continued = false;
+    for line in text.lines() {
+        let line = if continued { line.trim_start() } else { line };
+        match line.strip_suffix('\\') {
+            Some(head) => {
+                out.push_str(head);
+                continued = true;
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+                continued = false;
+            }
+        }
+    }
+    out
 }
 
 fn bring_up(case: &str, compose: &Path, env_file: &Path, extra: &str) -> R {

@@ -15,6 +15,7 @@
         "derivation_version": "string",
         "rows": {
           "[]": {
+            "alias_group": "string",
             "changed": {
               "alias_group": {
                 "[]": "string"
@@ -44,8 +45,11 @@
                 }
               }
             },
+            "effective_at": "datetime_Z",
+            "loinc": "string",
             "new": "uuid",
             "old": "uuid",
+            "printed_name": "string",
             "src": "src_id"
           }
         }

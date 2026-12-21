@@ -13,6 +13,8 @@
 //! | 5 | Dependent rows by id: `source`, `genome_dataset`, then `imaging_study` |
 //! | 6 | Review items by id; a staged transfer after its proposal (`documents::import_transfer`) |
 //! | 7 | A held mail's `quarantine_item` row, for its release (`quarantine::lock_held`) |
+//! | 8 | Record-writer advisory locks, by profile and record table ([`lock_record_writers`]) |
+//! | 9 | Saved record versions (`observation`, `condition`, `appointment` and the other record tables): an archive batch's citation links (`archive::link_many`), a correction's old version (`lifecycle::lock_current`) |
 //!
 //! A path never waits for a lock of a lower step while it holds one of a higher step, and within a
 //! step it takes rows in key order. The order a path writes in, or answers in, is its own: a bulk
@@ -34,7 +36,8 @@
 //!   this crate, so another crate cannot take such a set without that read.
 //! - A one-step helper, which takes locks of one kind and answers what it found: [`lock_profile`],
 //!   [`lock_profiles`], [`lock_exports`], [`lock_blob`], [`lock_source`], [`lock_rows`] (rows only,
-//!   steps 3 to 7), [`lock_document`], [`lock_study`] and [`lock_imaging_upload`], and the file claims
+//!   steps 3 to 7), [`lock_document`], [`lock_study`], [`lock_imaging_upload`] and
+//!   [`lock_record_writers`], and the file claims
 //!   of `blobs` (`blobs::claim`, `blobs::claim_folders`). A row helper answers [`RowLock`], which a
 //!   caller cannot drop unread.
 //!
@@ -92,7 +95,9 @@
 //! [`own_rows_only`] for the demo seed. Rows of one table that two plans take one after the other are not
 //! refused: each plan sorts its own, and a ClinVar diff locks the earlier alerts of each variant in turn
 //! under its dataset lock. Source, dataset, study and review-item rows do not close the order (see
-//! `Rank::closes_the_order`).
+//! `Rank::closes_the_order`). Step 9 rows are taken outside this file and not recorded: a path that
+//! saves a version of a record it locked (a correction) takes the writer lock of its table first, so
+//! it never waits for that lock while it holds a row an archive batch waits for.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -166,6 +171,7 @@ pub struct LockSet {
     studies: BTreeSet<Uuid>,
     review_items: BTreeSet<Uuid>,
     quarantine_items: BTreeSet<Uuid>,
+    writers: BTreeSet<(Uuid, String)>,
 }
 
 fn stronger<K: Ord, M: Ord + Copy>(map: &mut BTreeMap<K, M>, key: K, mode: M) {
@@ -367,6 +373,7 @@ impl LockSet {
         self.studies.extend(&other.studies);
         self.review_items.extend(&other.review_items);
         self.quarantine_items.extend(&other.quarantine_items);
+        self.writers.extend(other.writers.iter().cloned());
     }
 
     /// Whether holding this set holds every lock of `other`, each in at least its mode.
@@ -388,6 +395,7 @@ impl LockSet {
             && other.studies.is_subset(&self.studies)
             && other.review_items.is_subset(&self.review_items)
             && other.quarantine_items.is_subset(&self.quarantine_items)
+            && other.writers.is_subset(&self.writers)
     }
 
     /// Take every lock of the set in the global order, in `conn`'s open transaction (an error when it has
@@ -611,6 +619,15 @@ impl LockSet {
             }
             held.missing_rows.extend(ids.keys().filter(|id| !found.contains(id)));
         }
+        for (profile, table) in &self.writers {
+            let rank = Rank::Writer(*profile, table.clone());
+            order.check(&rank, 0)?;
+            sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(writer_key(*profile, table))
+                .execute(&mut *conn)
+                .await?;
+            order.record(rank, 0);
+        }
         Ok(held)
     }
 }
@@ -657,6 +674,7 @@ enum Rank {
     Blob(Uuid, String),
     Plain(String),
     Row(Step, Uuid),
+    Writer(Uuid, String),
 }
 
 impl Rank {
@@ -683,6 +701,7 @@ impl Rank {
             Rank::Blob(..) => 4,
             Rank::Plain(_) => 5,
             Rank::Row(step, _) => 6 + *step as u8,
+            Rank::Writer(..) => 6 + Step::QuarantineItem as u8 + 1,
         }
     }
 
@@ -696,6 +715,7 @@ impl Rank {
             Rank::Blob(id, sha) => format!("blob {id} {sha}"),
             Rank::Plain(sha) => format!("plain {sha}"),
             Rank::Row(step, id) => format!("{step:?} {id}"),
+            Rank::Writer(id, table) => format!("writer {id} {table}"),
         }
     }
 
@@ -711,6 +731,7 @@ impl Rank {
             "copy" => Rank::Copy,
             "blob" => Rank::Blob(id()?, words_rest(key, 2)?),
             "plain" => Rank::Plain(words_rest(key, 1)?),
+            "writer" => Rank::Writer(id()?, words_rest(key, 2)?),
             step => Rank::Row(
                 match step {
                     "Document" => Step::Document,
@@ -1014,6 +1035,10 @@ fn export_key(profile: Uuid, kind: &str) -> String {
     format!("ownhealth:exports:{kind}:{profile}")
 }
 
+fn writer_key(profile: Uuid, table: &str) -> String {
+    format!("ownhealth:records:{table}:{profile}")
+}
+
 /// What [`LockSet::acquire`] found while it locked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Held {
@@ -1286,6 +1311,24 @@ pub async fn lock_exports(conn: &mut PgConnection, profile: Uuid, kind: &str) ->
     Ok(())
 }
 
+/// Take `profile`'s record-writer lock of each record table in `tables`, in name order: the turn of every
+/// path that saves a new version of a record of that table (`records::add_record` and the care-plan
+/// writers), and of a check that compares saved records and must see none appear before it commits (an
+/// archive batch's citation links). The locks are the last advisory locks of the review order, before
+/// only the saved record rows of step 9, and are held until the transaction ends. Outside a transaction the caller opens one: an advisory transaction lock taken
+/// there would end with its own statement.
+pub async fn lock_record_writers(conn: &mut PgConnection, profile: Uuid, tables: &[&str]) -> Result<()> {
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let mut set = LockSet::new();
+    for table in tables {
+        set.writers.insert((profile, (*table).to_owned()));
+    }
+    set.acquire(conn).await?;
+    Ok(())
+}
+
 /// Whether this transaction holds the export key of `profile`'s `kind` exports. Reads the server's
 /// lock table, so it answers in release builds too, where no order is recorded.
 pub async fn holds_export(conn: &mut PgConnection, profile: Uuid, kind: &str) -> Result<bool> {
@@ -1536,8 +1579,37 @@ mod tests {
             Rank::Copy,
             Rank::Blob(id(2), "ab".into()),
             Rank::Row(Step::QuarantineItem, id(3)),
+            Rank::Writer(id(2), "medication_statement".into()),
         ] {
             assert_eq!(Rank::parse(&rank.key()), Some(rank));
+        }
+    }
+
+    #[test]
+    fn a_record_writer_lock_is_the_last_of_the_order() {
+        for check in [Check::Plan, Check::Helper] {
+            let mut order = HeldOrder {
+                held: BTreeMap::new(),
+                changed: false,
+                check,
+                refused: false,
+            };
+            order
+                .take(Rank::Profile(id(1), None), RowMode::Share as u8)
+                .expect("nothing is held yet");
+            order
+                .take(Rank::Row(Step::Document, id(5)), RowMode::Update as u8)
+                .expect("a document after its profile");
+            order
+                .take(Rank::Row(Step::ReviewItem, id(6)), RowMode::Update as u8)
+                .expect("a review item after the document");
+            order
+                .take(Rank::Writer(id(1), "condition".into()), 0)
+                .expect("a record writer lock after every row");
+            assert!(
+                Rank::Writer(id(1), "condition".into()).tier() > Rank::Row(Step::QuarantineItem, id(1)).tier(),
+                "the writer locks rank after every row"
+            );
         }
     }
 

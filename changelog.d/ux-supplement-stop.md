@@ -1,0 +1,1 @@
+- **Stop a supplement and mark it "not buying again" in one form.** The "No longer taken" form of a supplement has a "Not buying it again" box with an optional reason. It records the same decision as the Supplements card, so the person no longer has to find that card further down the page.

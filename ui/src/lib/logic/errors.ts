@@ -4,6 +4,8 @@
 
 // Common causes, matched on the message after its 'XxxError: ' prefix. Order matters: first match wins.
 const PATTERNS: [RegExp, string][] = [
+	// a pedigree save whose parent link another writer changed meanwhile (logic/pedigree.ts saveMemberAndParentLink)
+	[/^Parent link changed concurrently/i, 'err_parent_link_changed'],
 	[/^pdf_password:/i, 'ir_pdf_password'],
 	[/^Detach the documents in a separate request, then make this relative shared\.$/, 'err_family_promotion_separate_detach'],
 	[/^A relative from an imported file stays on this profile and cannot be shared\. It can be added again as a new shared relative\.$/, 'err_family_promotion_imported'],
@@ -98,7 +100,16 @@ export function errorName(message: string): string | null {
  * The dict key that says this error in plain words, or null to show the server's own message.
  * `has` tells whether a key exists in the dict.
  */
+// Raw genome data is refused with the same code as any unknown file, but the person needs to hear what to
+// run instead, so these messages win over the code.
+const BEFORE_CODE: [RegExp, string][] = [
+	[/OwnHealth does not analyse raw genome data/i, 'err_genome_raw'],
+	[/a VCF that is not bgzipped/i, 'err_genome_raw'],
+	[/a VCF or index on its own/i, 'err_genome_vcf_alone'],
+];
+
 export function errKey(code: string | null | undefined, message: string, has: (k: string) => boolean): string | null {
+	for (const [re, key] of BEFORE_CODE) if (re.test(message) && has(key)) return key;
 	if (code && has('err_' + code)) return 'err_' + code;
 	if (errorName(message) === 'PasswordError') return 'err_pdf_password';
 	const m = stripErrorName(message);

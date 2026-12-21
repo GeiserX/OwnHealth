@@ -2387,6 +2387,174 @@ async fn batch_approval_rechecks_an_exact_record_saved_while_it_waited() -> R {
 }
 
 #[tokio::test]
+async fn batch_approval_waits_for_a_record_writer_and_sees_the_record_it_saved() -> R {
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+    use std::time::Duration;
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let condition = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": app.family.profile("alex"), "text": "Dermatitis", "onset": "2026-09-14"}),
+    )?;
+    let manual = || SrcRef::New(SrcIn::manual(Some(app.family.user("alex"))));
+    add_record(
+        &mut *app.rt.pool.acquire().await?,
+        &condition,
+        &manual(),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let (file, _) = original(&app).await?;
+    let row = json!({
+        "kind":"condition", "source":{"sha256": file["sha256"], "page":1},
+        "fields":{"text":"Dermatitis", "onset":"2026-09-14"}
+    });
+    let path = sidecar_path(&app, &[lab_row(&file["sha256"], "92"), row]).await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][1]["outcome"], "exact", "{preview}");
+    // A second identical condition is saved and not yet committed: its writer holds the profile's
+    // condition writer lock, so the batch's recheck waits for it and then sees two matches.
+    let mut writer = app.rt.pool.begin().await?;
+    add_record(&mut writer, &condition, &manual(), RecordOptions::new("person")).await?;
+    let (result, committed) = tokio::join!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]}))),
+        async {
+            let wait = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "select exists (select 1 from pg_locks waiting join pg_locks held using (database, classid, objid, objsubid)
+                         where waiting.locktype = 'advisory' and held.locktype = 'advisory'
+                         and held.pid = pg_backend_pid() and not waiting.granted)",
+                    ).fetch_one(&mut *writer).await?;
+                    if waiting {
+                        break Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            writer.commit().await?;
+            anyhow::ensure!(
+                matches!(wait, Ok(Ok(()))),
+                "Batch approval did not wait for the record writer"
+            );
+            anyhow::Ok(())
+        }
+    );
+    committed?;
+    assert_eq!(result?.0, StatusCode::CONFLICT);
+    assert_eq!(app.count("select count(*) from corroborated_fact").await?, 0);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    Ok(())
+}
+
+/// Wait until a backend of this database waits for a lock of one of `events` (`pg_stat_activity`
+/// names a row lock `transactionid` or `tuple`, an advisory lock `advisory`), `pid` alone when given.
+async fn lock_wait(pool: &sqlx::PgPool, pid: Option<i32>, events: &[&str]) -> anyhow::Result<()> {
+    use std::time::Duration;
+    let events: Vec<String> = events.iter().map(|event| (*event).to_owned()).collect();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and pid <> pg_backend_pid() and ($1::int is null or pid = $1) \
+                 and wait_event_type = 'Lock' and wait_event = any($2))",
+            )
+            .bind(pid)
+            .bind(&events)
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("no backend waited for the lock")?
+}
+
+#[tokio::test]
+async fn a_correction_waits_for_a_batch_that_holds_the_record_writer_lock() -> R {
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+    let app = app().await?;
+    let lab = saved_lab(&app, "92").await?;
+    let condition = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": app.family.profile("alex"), "text": "Dermatitis", "onset": "2026-09-14"}),
+    )?;
+    let manual = || SrcRef::New(SrcIn::manual(Some(app.family.user("alex"))));
+    let saved = add_record(
+        &mut *app.rt.pool.acquire().await?,
+        &condition,
+        &manual(),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let (file, _) = original(&app).await?;
+    let row = json!({
+        "kind":"condition", "source":{"sha256": file["sha256"], "page":1},
+        "fields":{"text":"Dermatitis", "onset":"2026-09-14"}
+    });
+    let path = sidecar_path(&app, &[lab_row(&file["sha256"], "92"), row]).await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_eq!(preview["rows"][1]["outcome"], "exact", "{preview}");
+    // The gate holds the lab row, the first record the batch links: the batch takes the condition
+    // writer lock in its recheck, then stops at the lab row before it reaches the condition row.
+    let mut gate = app.rt.pool.begin().await?;
+    sqlx::query("select 1 from observation where id = $1 for update")
+        .bind(lab)
+        .execute(&mut *gate)
+        .await?;
+    let corrected = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": app.family.profile("alex"), "text": "Contact dermatitis", "onset": "2026-09-14"}),
+    )?;
+    let mut correction = app.rt.pool.begin().await?;
+    let correction_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *correction)
+        .await?;
+    let (batch, corrected, released) = tokio::join!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]}))),
+        async {
+            // Started once the batch holds the writer lock. Taking the condition row first, it would
+            // then wait for that lock while the batch waits for the row: a deadlock the server ends
+            // by aborting one of them. Taking the writer lock first, it waits for the batch alone.
+            lock_wait(&app.rt.pool, None, &["transactionid", "tuple"]).await?;
+            let committed =
+                supersede_record(&mut correction, saved.id, &corrected, &manual(), "person", "corrected").await?;
+            correction.commit().await?;
+            anyhow::Ok(committed)
+        },
+        async {
+            lock_wait(&app.rt.pool, None, &["transactionid", "tuple"]).await?;
+            lock_wait(&app.rt.pool, Some(correction_pid), &["advisory"]).await?;
+            gate.rollback().await?;
+            anyhow::Ok(())
+        }
+    );
+    released?;
+    let corrected = corrected.context("the correction")?;
+    assert_eq!(batch?, (StatusCode::OK, json!({"accepted":2})));
+    assert_eq!(
+        app.count("select count(*) from archive_record_source where record_kind = 'condition'")
+            .await?,
+        1
+    );
+    let superseded: String = sqlx::query_scalar("select status from condition where id = $1")
+        .bind(saved.id)
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_eq!(superseded, "superseded");
+    let current: String = sqlx::query_scalar("select status from condition where id = $1")
+        .bind(corrected.id)
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_eq!(current, "current");
+    Ok(())
+}
+
+#[tokio::test]
 async fn archive_mode_refuses_to_read_a_removed_fhir_file_again() -> R {
     use ownhealth_core::jobs::{JobContext, run_one};
     ownhealth_ingest_structured::register();
@@ -2424,5 +2592,86 @@ async fn archive_mode_refuses_to_read_a_removed_fhir_file_again() -> R {
             .await?,
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pdf_row_held_for_its_unit_can_still_cite_an_exact_saved_reading() -> R {
+    let app = app().await?;
+    let (file, _) = original(&app).await?;
+    let doc: Uuid = serde_json::from_value(file["document_id"].clone())?;
+    // the row is held for its unit (text the normalizer cannot read on a test with no unit of its own),
+    // on a page whose identity is confirmed: only the unit holds it
+    sqlx::query(
+        "update review_item set reasons = array_append(reasons, 'unit_dimension_mismatch'), row_conf = 0.99 \
+         where document_id = $1",
+    )
+    .bind(doc)
+    .execute(&app.rt.pool)
+    .await?;
+    sqlx::query("update document set identity_match = 'matched' where id = $1")
+        .bind(doc)
+        .execute(&app.rt.pool)
+        .await?;
+    let path = format!("/documents/{doc}/archive");
+    // nothing saved to cite: it stays held, and is never saved as a new reading from here
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "skipped", "{preview}");
+    let key = preview["rows"][0]["key"].clone();
+    let (status, _) = app
+        .post("alex", &path, Some(json!({"version":preview["version"], "key":key})))
+        .await?;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(app.count("select count(*) from observation").await?, 0);
+
+    // a saved reading it matches exactly: the row is compared, and the match needs its own approval
+    let target = saved_lab(&app, "92").await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "identity", "{preview}");
+    assert_eq!(preview["rows"][0]["matches"][0]["id"], json!(target), "{preview}");
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":0}))
+    );
+    assert_eq!(
+        app.post(
+            "alex",
+            &path,
+            Some(json!({"version":preview["version"], "key":preview["rows"][0]["key"], "target":target}))
+        )
+        .await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    assert_eq!(app.count("select count(*) from observation_link").await?, 1);
+    assert_eq!(app.count("select count(*) from observation").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sidecar_row_reads_the_unit_code_it_states_as_the_structured_import_does() -> R {
+    let app = app().await?;
+    // a structured result kept its received code ({INR}) beside display text nobody can read
+    let saved = ObservationIn::from_json(json!({
+        "profile_id": app.family.profile("alex"),
+        "source_kind": "self_reported", "printed_name": "INR",
+        "printed_value": "1.1", "value_num": "1.1", "printed_unit": "xyz", "unit_ucum": "{INR}",
+        "loinc": "6301-6", "derivation_version": "test", "alias_group": "inr",
+        "effective_at": "2026-09-15T00:00:00Z",
+    }))?;
+    store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    let (file, _) = original(&app).await?;
+    let row = |code: Option<&str>| {
+        let mut lab = json!({"alias_group":"inr", "date":"2026-09-15", "name":"INR", "value":"1.1", "unit":"xyz"});
+        if let Some(code) = code {
+            lab["unit_code"] = json!(code);
+        }
+        json!({"source": {"sha256": file["sha256"], "page": 1}, "kind": "observation", "lab": lab})
+    };
+    let preview = sidecar_preview(&app, &[row(Some("{INR}")), row(None), row(Some("-"))]).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    // the printed text alone, or a placeholder code, still reads as no unit
+    assert_ne!(preview["rows"][1]["outcome"], "exact", "{preview}");
+    assert_ne!(preview["rows"][2]["outcome"], "exact", "{preview}");
     Ok(())
 }

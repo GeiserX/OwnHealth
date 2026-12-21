@@ -357,6 +357,39 @@ async fn migration_1801_updates_the_rule_after_1800_was_applied() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn migration_1850_seeds_and_closes_the_stamp_floor() -> R {
+    let db = TestDb::empty().await?;
+    let all = migrate::embedded()?;
+    let before: Vec<_> = all.iter().filter(|m| m.version <= 1830).cloned().collect();
+    migrate::migrate(&db.pool, &before).await?;
+    sqlx::query("create table stamp_seed_probe (id integer primary key, recorded_at timestamptz not null)")
+        .execute(&db.pool)
+        .await?;
+    let to_1840: Vec<_> = all.iter().filter(|m| m.version <= 1840).cloned().collect();
+    migrate::migrate(&db.pool, &to_1840).await?;
+    sqlx::raw_sql(
+        "alter table stamp_seed_probe disable trigger user;
+         insert into stamp_seed_probe values (1, '2099-02-03T04:05:06Z');
+         alter table stamp_seed_probe enable trigger user;",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert!(migrate::migrate(&db.pool, &all).await?.contains(&1850));
+    let seeded: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select max(newest) from stamp_floor")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(seeded.to_rfc3339(), "2099-02-03T04:05:06+00:00");
+    let (security_definer, config): (bool, Option<Vec<String>>) = sqlx::query_as(
+        "select prosecdef, proconfig from pg_proc where oid = 'public.oh_note_stamp_floor()'::regprocedure",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(security_definer);
+    assert_eq!(config, Some(vec!["search_path=pg_catalog, pg_temp".into()]));
+    Ok(())
+}
+
 // ------------------------------------------------------------ observations ----
 
 #[tokio::test]
@@ -419,6 +452,168 @@ async fn a_document_value_keeps_its_page_and_bbox() -> R {
     );
     let bbox: Vec<f64> = serde_json::from_value(resolved.src["bbox"].clone())?;
     assert_eq!(bbox, boxes[0].to_vec());
+    Ok(())
+}
+
+/// A successor keeps the pages cited for the version it replaces (#424): every path that supersedes
+/// a value (a correction, an amended report, re-derivation) goes through one writer, so a cited
+/// page stays evidence for the current row, and a page with another sample still marks it as one.
+#[tokio::test]
+async fn a_superseded_value_passes_its_cited_pages_to_its_successor() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let p = f.profile("alex");
+    let glucose = |v: &str| obs_with(p, v, "glucose", "2345-7", "2026-09-14");
+    let first = commit_observation(
+        &mut c,
+        &glucose("95"),
+        &manual_src().into(),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    // a page of another sample, cited for the first version
+    let (doc, _) = lab_document(&mut c, &blobs, &f, "alex").await?;
+    sqlx::query("update document set flags = flags || '{\"sample_hash\": \"sample-b\"}' where id = $1")
+        .bind(doc)
+        .execute(&mut *c)
+        .await?;
+    let cited = ownhealth_core::provenance::create_src(
+        &mut c,
+        &SrcIn {
+            profile_id: Some(p),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.1, 0.4, 0.2]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    ownhealth_core::dedup::link_observation(&mut c, first.id, &cited, Some(doc)).await?;
+    let linked_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("select linked_at from observation_link where observation_id = $1")
+            .bind(first.id)
+            .fetch_one(&mut *c)
+            .await?;
+
+    let next = supersede_observation(
+        &mut c,
+        first.id,
+        &glucose("95.0"),
+        &manual_src().into(),
+        "auto",
+        "rederive",
+        None,
+    )
+    .await?;
+    let links: Vec<(String, Option<Uuid>, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as("select src_id, document_id, linked_at from observation_link where observation_id = $1")
+            .bind(next.id)
+            .fetch_all(&mut *c)
+            .await?;
+    assert_eq!(links, vec![(cited.clone(), Some(doc), linked_at)]);
+    // the sample check a PDF import runs (ingest-pdf `has_different_sample`) still sees sample-b
+    let other_sample: bool = sqlx::query_scalar(
+        "select exists (select 1 from document d join ( \
+             select document_id from observation where id = $1 \
+             union select document_id from observation_link where observation_id = $1 \
+         ) s on s.document_id = d.id where d.flags->>'sample_hash' <> $2)",
+    )
+    .bind(next.id)
+    .bind("sample-a")
+    .fetch_one(&mut *c)
+    .await?;
+    assert!(other_sample, "the successor lost the cited page of another sample");
+    // and a chain keeps them: the next version gets them from this one
+    let third = supersede_observation(
+        &mut c,
+        next.id,
+        &glucose("96"),
+        &manual_src().into(),
+        "person",
+        "typo",
+        None,
+    )
+    .await?;
+    let n: i64 = sqlx::query_scalar("select count(*) from observation_link where observation_id = $1")
+        .bind(third.id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(n, 1);
+    Ok(())
+}
+
+/// A citation lands only on a live value (#469). One written while a supersession runs either holds the
+/// row until it commits, and the successor then gets it, or finds the row already replaced and is
+/// refused, so a page confirmed by a PDF import is never left on a superseded version alone.
+#[tokio::test]
+async fn a_citation_lands_on_a_live_value_and_reaches_its_successor() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let p = f.profile("alex");
+    let glucose = move |v: &str| obs_with(p, v, "glucose", "2345-7", "2026-09-14");
+    let first = commit_observation(
+        &mut c,
+        &glucose("95"),
+        &manual_src().into(),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let next = supersede_observation(
+        &mut c,
+        first.id,
+        &glucose("96"),
+        &manual_src().into(),
+        "person",
+        "typo",
+        None,
+    )
+    .await?;
+
+    // already replaced: not live, and a citation on it is refused
+    assert!(!ownhealth_core::dedup::lock_live_observation(&mut c, first.id).await?);
+    let late = ownhealth_core::provenance::create_src(&mut c, &manual_src()).await?;
+    let refused = ownhealth_core::dedup::link_observation(&mut c, first.id, &late, None).await;
+    assert!(matches!(refused, Err(Error::Lifecycle(_))), "{refused:?}");
+
+    // cited first, inside an open transaction: the supersession waits for it, then carries the page
+    let mut a = db.pool.acquire().await?;
+    let mut tx = a.begin().await?;
+    let cited = ownhealth_core::provenance::create_src(&mut tx, &manual_src()).await?;
+    ownhealth_core::dedup::link_observation(&mut tx, next.id, &cited, None).await?;
+    let pool = db.pool.clone();
+    let replace = tokio::spawn(async move {
+        let mut b = pool.acquire().await.map_err(ownhealth_core::Error::from)?;
+        supersede_observation(
+            &mut b,
+            next.id,
+            &glucose("97"),
+            &manual_src().into(),
+            "person",
+            "typo",
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !replace.is_finished(),
+        "the supersession did not wait for the citation's transaction"
+    );
+    tx.commit().await?;
+    let third = replace.await??;
+    let carried: Vec<String> = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
+        .bind(third.id)
+        .fetch_all(&mut *c)
+        .await?;
+    assert_eq!(
+        carried,
+        vec![cited],
+        "the successor lost the page cited while it was being replaced"
+    );
     Ok(())
 }
 
