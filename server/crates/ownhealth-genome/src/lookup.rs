@@ -329,19 +329,17 @@ fn call_at(
     let (chrom, pos, alt) = (site.chrom.as_str(), site.pos, site.alt_str());
     // A record that reaches into a withheld gene is dropped before any record is picked, as in a
     // region answer: a call, a structural variant that starts outside the gene, and a gVCF reference
-    // block alike. When a withheld record covers the site, whether it starts here or earlier, the site
-    // reads as unknown: no other allele at the position stands in for it, and no reference block
-    // speaks for it, or it would read ref where the person carries the variant. `before`: such a record
-    // is already known (the stored extents, or the calls VCF). Returns the records left and whether one
-    // covers the site.
-    let open_to_gate = |records: Vec<Record>, before: bool| -> (Vec<Record>, bool) {
-        let withheld = |r: &Record| !gated_spans(gate, chrom, r.pos, r.reach).is_empty();
-        let covered = before || records.iter().any(|r| withheld(r) && r.pos <= pos && pos <= r.reach);
-        let open = records
+    // block alike. When a withheld record covers the site, whether it starts here or earlier and in
+    // either file, the site reads as unknown: no other record at the position (a call, even 0/0)
+    // stands in for it, and no reference block speaks for it, or it would read ref where the person
+    // carries the variant. `covered`: such a record is known (the stored extents or either file).
+    let withheld = |r: &Record| withheld_record(gate, chrom, r);
+    let covers = |records: &[Record]| records.iter().any(|r| withheld(r) && r.pos <= pos && pos <= r.reach);
+    let open_to_gate = |records: Vec<Record>, covered: bool| -> Vec<Record> {
+        records
             .into_iter()
             .filter(|r| !withheld(r) && !(covered && r.pos == pos && !is_block(r)))
-            .collect();
-        (open, covered)
+            .collect()
     };
     // A withheld record that starts before the site may cover it. The stored extents say so for a scanned
     // dataset; one imported before them looks back near a withheld span.
@@ -377,10 +375,15 @@ fn call_at(
         }
         return Ok(status("not_covered", "absent", "raw_genome_not_on_file"));
     };
-    let (calls, withheld_in_calls) = open_to_gate(
-        fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?,
-        stored.in_calls,
-    );
+    let calls = fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?;
+    // The gVCF is read before any call is picked: a withheld record there that covers the site keeps
+    // the calls VCF from answering too.
+    let gvcf = match (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) {
+        (Some(gvcf), Some(gvcf_tbi)) => Some(fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, from, pos)?),
+        _ => None,
+    };
+    let covered = stored.in_calls || stored.in_gvcf || covers(&calls) || gvcf.as_deref().is_some_and(covers);
+    let calls = open_to_gate(calls, covered);
     if let Some(rec) = pick(&calls, pos, alt) {
         return Ok(from_record(rec, "vcf"));
     }
@@ -390,10 +393,7 @@ fn call_at(
         };
         let probed = fetch(&mut open(blobs, owner, sites, sites_tbi)?.vf, chrom, pos, pos)?;
         // A probed site that reaches into a withheld gene is no site here, like a call.
-        if probed
-            .iter()
-            .any(|r| r.pos == pos && gated_spans(gate, chrom, r.pos, r.reach).is_empty())
-        {
+        if probed.iter().any(|r| r.pos == pos && !withheld(r)) {
             return Ok(status("no_call", "chip_sites", "probed_not_called"));
         }
         return Ok(status("not_on_array", "chip_sites", "not_probed"));
@@ -404,19 +404,16 @@ fn call_at(
         let reason = c.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("not_assessed");
         return Ok(status("not_covered", "coverage_map", reason));
     }
-    let (Some(gvcf), Some(gvcf_tbi)) = (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) else {
+    let Some(gvcf) = gvcf else {
         return Ok(status("no_call", "absent", "variant_only_vcf_absence_unknown"));
     };
-    let (records, withheld_here) = open_to_gate(
-        fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, from, pos)?,
-        withheld_in_calls || stored.in_gvcf,
-    );
+    let records = open_to_gate(gvcf, covered);
     if let Some(rec) = pick(&records, pos, alt) {
         return Ok(from_record(rec, "gvcf"));
     }
     // A withheld record covers the site (in the calls VCF or here): no reference block speaks for the
     // site either. It reads as a gVCF without a block here, which is unknown.
-    if withheld_here {
+    if covered {
         return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
     }
     let Some(block) = records.iter().find(|r| is_block(r) && r.pos <= pos && pos <= r.end) else {
@@ -592,6 +589,12 @@ fn gated_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<&'static G
     hits
 }
 
+/// Whether the gate withholds this record: it reaches into a withheld span, or it is a breakend, whose
+/// mate may sit in a withheld gene anywhere in the genome (breakends are not parsed further).
+fn withheld_record(gate: &Gate, chrom: &str, rec: &Record) -> bool {
+    span_reason(gate).is_some() && (rec.is_breakend() || !gated_spans(gate, chrom, rec.pos, rec.reach).is_empty())
+}
+
 /// The spans this gate withholds whose flank reaches [start, end], each with its flank: `FLANK_BP` for
 /// the sensitive genes, and under the minor gate `MINOR_CARRIER_FLANK_BP` for the carrier-panel genes.
 fn flanked_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<(&'static GeneSpan, i64)> {
@@ -617,7 +620,7 @@ fn flanked_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<(&'stati
 
 /// Per dataset, what its stored record extents say at `pos` while the gate withholds spans: whether it
 /// was scanned, and whether a stored record that reaches a withheld span covers the site, in its calls
-/// VCF or its gVCF.
+/// VCF or its gVCF. Postgres reduces the extents to these flags; no extent row is fetched.
 async fn stored_at(
     conn: &mut PgConnection,
     datasets: &[DatasetRow],
@@ -625,40 +628,43 @@ async fn stored_at(
     chrom: &str,
     pos: i64,
 ) -> Result<HashMap<Uuid, Stored>> {
-    let mut out: HashMap<Uuid, Stored> = HashMap::new();
     if span_reason(gate).is_none() {
-        return Ok(out);
+        return Ok(HashMap::new());
     }
     let ids: Vec<Uuid> = datasets.iter().map(|d| d.id).collect();
-    let scanned: Vec<Uuid> =
-        sqlx::query_scalar("select id from genome_dataset where id = any($1) and extents_scanned_at is not null")
-            .bind(&ids)
-            .fetch_all(&mut *conn)
-            .await?;
-    for id in scanned {
-        out.entry(id).or_default().scanned = true;
-    }
-    let covering: Vec<(Uuid, String, i64, i64)> = sqlx::query_as(
-        "select dataset_id, file, pos, reach from genome_record_extent where dataset_id = any($1) and chrom = $2 \
-         and pos <= $3 and reach >= $3",
+    // Every span the gate withholds on this chromosome: an extent that overlaps one is withheld.
+    let (starts, ends): (Vec<i64>, Vec<i64>) = gated_spans(gate, chrom, 1, i64::MAX)
+        .iter()
+        .map(|s| (s.start, s.end))
+        .unzip();
+    let rows: Vec<(Uuid, bool, bool, bool)> = sqlx::query_as(
+        "select d.id, d.extents_scanned_at is not null, \
+         coalesce(bool_or(x.file = 'vcf'), false), coalesce(bool_or(x.file = 'gvcf'), false) \
+         from genome_dataset d left join genome_record_extent x on x.dataset_id = d.id and x.chrom = $2 \
+         and x.pos <= $3 and x.reach >= $3 and exists (select 1 from \
+         unnest(cast($4 as bigint[]), cast($5 as bigint[])) as s(a, b) where x.pos <= s.b and x.reach >= s.a) \
+         where d.id = any($1) group by d.id, d.extents_scanned_at",
     )
     .bind(&ids)
     .bind(chrom)
     .bind(pos)
+    .bind(&starts)
+    .bind(&ends)
     .fetch_all(&mut *conn)
     .await?;
-    for (id, file, start, reach) in covering {
-        if gated_spans(gate, chrom, start, reach).is_empty() {
-            continue;
-        }
-        let s = out.entry(id).or_default();
-        if file == "vcf" {
-            s.in_calls = true;
-        } else {
-            s.in_gvcf = true;
-        }
-    }
-    Ok(out)
+    Ok(rows
+        .into_iter()
+        .map(|(id, scanned, in_calls, in_gvcf)| {
+            (
+                id,
+                Stored {
+                    scanned,
+                    in_calls,
+                    in_gvcf,
+                },
+            )
+        })
+        .collect())
 }
 
 /// The contract: exactly five values, always.
@@ -967,8 +973,9 @@ fn region_answer(
                     continue;
                 }
                 // A structural variant or a long deletion can start outside every withheld span and
-                // still reach into one: the whole record is withheld, and nothing says it was there.
-                if !gated_spans(gate, &chrom, rec.pos, rec.reach).is_empty() {
+                // still reach into one, and a breakend can name a mate inside one: the whole record is
+                // withheld, and nothing says it was there.
+                if withheld_record(gate, &chrom, &rec) {
                     continue;
                 }
                 let mut entry = Map::new();

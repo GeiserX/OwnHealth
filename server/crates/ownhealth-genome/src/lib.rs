@@ -7,6 +7,7 @@
 pub mod clinvar;
 pub mod clinvar_fetch;
 pub mod couple;
+mod extents;
 pub mod findings;
 pub mod ingest;
 pub mod lookup;

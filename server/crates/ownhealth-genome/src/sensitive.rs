@@ -78,7 +78,17 @@ pub fn norm_chrom(chrom: &str) -> String {
     {
         c = rest;
     }
-    let up = c.to_uppercase();
+    let mut up = c.to_uppercase();
+    // A numeric name written with leading zeros (`07`, `chr07`) is that chromosome: it matches the fixed
+    // spans and is stored the same way.
+    if !up.is_empty() && up.bytes().all(|b| b.is_ascii_digit()) {
+        let trimmed = up.trim_start_matches('0');
+        up = if trimmed.is_empty() {
+            "0".into()
+        } else {
+            trimmed.to_string()
+        };
+    }
     let mapped = match up.as_str() {
         "23" | "25" => "X",
         "24" => "Y",
@@ -130,5 +140,8 @@ mod tests {
         assert_eq!(norm_chrom("23"), "chrX");
         assert_eq!(norm_chrom("MT"), "chrM");
         assert_eq!(norm_chrom("ChrM"), "chrM");
+        assert_eq!(norm_chrom("07"), "chr7");
+        assert_eq!(norm_chrom("chr007"), "chr7");
+        assert_eq!(norm_chrom("023"), "chrX");
     }
 }

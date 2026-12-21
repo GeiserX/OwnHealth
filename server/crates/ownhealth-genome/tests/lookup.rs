@@ -898,13 +898,18 @@ async fn a_withheld_deletion_starting_earlier_keeps_its_covered_sites_unknown() 
 }
 
 /// A deletion in the curated index is withheld before any file is read when it could reach a
-/// withheld gene: two people, one with the deletion and one without, get the same answer.
+/// withheld gene, even outside the flank: two people, one with the deletion and one without, get the
+/// same answer.
 #[tokio::test]
 async fn a_symbolic_query_near_a_withheld_gene_answers_the_same_for_everyone() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
     let span = brca1_span();
-    let del = span - 1_000;
+    let del = span - 150_000;
+    assert!(
+        spans_overlapping("chr17", del - FLANK, del + FLANK).is_empty(),
+        "outside the flank"
+    );
     load_ref_sites(
         &mut c,
         &[RefSite {
@@ -915,7 +920,7 @@ async fn a_symbolic_query_near_a_withheld_gene_answers_the_same_for_everyone() -
     )
     .await?;
     let block = VcfRow::new("chr17", del - 100, "N", "<NON_REF>", "0/0").block_end(del + 100);
-    let deletion = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-1_500);
+    let deletion = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-151_000);
     let mut answers = Vec::new();
     for (slug, sample, fp, gvcf) in [
         ("carmen", "DL-01", "2", vec![block.clone(), deletion.clone()]),
@@ -1382,5 +1387,239 @@ async fn the_backfill_stores_the_extents_of_an_older_dataset() -> R {
     let again = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
     assert_eq!((again.scanned, again.failed), (0, 0));
     assert_eq!(extents().fetch_all(&mut *c).await?, want);
+    Ok(())
+}
+
+// ------------------------------------------------ review of the stored extents (#467) ----
+
+/// Seeds a WGS genome and returns whether the import went through.
+async fn try_seed_wgs(
+    e: &Env,
+    c: &mut PgConnection,
+    slug: &str,
+    sample: &str,
+    fp: &str,
+    calls: &[VcfRow],
+    gvcf: &[VcfRow],
+) -> anyhow::Result<Result<(), String>> {
+    let mut raw = vec![(
+        "calls_vcf".to_string(),
+        write_vcf(&format!("{slug}.vcf.gz"), calls, "SAMPLE")?,
+    )];
+    if !gvcf.is_empty() {
+        raw.push((
+            "gvcf".to_string(),
+            write_vcf(&format!("{slug}.g.vcf.gz"), gvcf, "SAMPLE")?,
+        ));
+    }
+    let (doc, att) = synthetic::with_files(
+        &facts(sample, "wgs", &fp.repeat(37)),
+        &e.blobs,
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &raw,
+    )?;
+    Ok(e.seed(c, slug, &doc, &att).await.map(|_| ()).map_err(|x| x.to_string()))
+}
+
+/// Takes the profile's datasets back to before the stored extents: none stored, none scanned.
+async fn unscan(c: &mut PgConnection, p: Uuid) -> R {
+    sqlx::query(
+        "delete from genome_record_extent where dataset_id in (select id from genome_dataset where profile_id = $1)",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query("update genome_dataset set extents_scanned_at = null where profile_id = $1")
+        .bind(p)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+async fn scanned_at(c: &mut PgConnection, p: Uuid) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    Ok(
+        sqlx::query_scalar("select extents_scanned_at from genome_dataset where profile_id = $1")
+            .bind(p)
+            .fetch_one(&mut *c)
+            .await?,
+    )
+}
+
+/// A made-up line over 1 MiB inside APOE on chr19 is valid VCF: the import and the backfill still store
+/// every extent of the file, so a long withheld deletion on chr17 keeps a site unknown.
+#[tokio::test]
+async fn a_long_line_on_one_chromosome_keeps_the_extents_of_another() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 200_000;
+    let calls = [
+        VcfRow::new("chr17", at - 1_200_000, "N", "<DEL>", "0/1").svlen(-1_500_000),
+        VcfRow::new("chr19", 44_908_684, "T", "C", "0/1").id(&"x".repeat(1_100_000)),
+    ];
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    let seeded = try_seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[block]).await?;
+    assert_eq!(seeded, Ok(()), "a long line is valid VCF");
+    let p = e.profile("carmen");
+    assert_eq!(
+        state(&look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?),
+        "not_covered"
+    );
+    unscan(&mut c, p).await?;
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((done.scanned, done.failed), (1, 0));
+    assert_eq!(
+        state(&look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?),
+        "not_covered"
+    );
+    Ok(())
+}
+
+/// A withheld deletion over a site keeps the site unknown whichever file holds it: a gVCF deletion
+/// keeps an explicit 0/0 call in the calls VCF from reading ref, and a calls-VCF deletion keeps a 0/0
+/// record in the gVCF from reading ref.
+#[tokio::test]
+async fn a_withheld_deletion_in_either_file_keeps_a_zero_zero_call_from_reading_ref() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 200_000;
+    let deletion = VcfRow::new("chr17", at - 1_200_000, "N", "<DEL>", "0/1").svlen(-1_500_000);
+    let call = VcfRow::new("chr17", at, "A", "G", "0/0");
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    for (slug, sample, fp, calls, gvcf) in [
+        (
+            "carmen",
+            "DL-01",
+            "2",
+            vec![call.clone()],
+            vec![deletion.clone(), block.clone()],
+        ),
+        (
+            "lucia",
+            "DL-02",
+            "1",
+            vec![deletion.clone()],
+            vec![call.clone(), block.clone()],
+        ),
+    ] {
+        seed_wgs(&e, &mut c, slug, sample, fp, &calls, &gvcf).await?;
+        let p = e.profile(slug);
+        let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+        assert_eq!(state(&shut), "not_covered", "{slug}: {shut}");
+        let opened = look(&e, &mut c, p, &open(), hgvs(&chr17(at))).await?;
+        assert_eq!(state(&opened), "ref", "{slug}: {opened}");
+    }
+    Ok(())
+}
+
+/// A breakend anchored outside every flank can name a mate inside BRCA1: a closed region over the anchor
+/// leaves it out, and a site lookup there does not show it.
+#[tokio::test]
+async fn a_breakend_is_left_out_of_closed_answers() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let anchor = span - 150_000;
+    let calls = [
+        VcfRow::new("chr17", anchor, "N", "N]chr17:43100000]", "0/1"),
+        VcfRow::new("chr17", anchor + 1_000, "A", "G", "0/1"),
+    ];
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[]).await?;
+    let p = e.profile("carmen");
+    let q = format!("chr17:{}-{}", anchor - 10, anchor + 1_010);
+    let pos = |out: &Value| -> Vec<i64> {
+        out["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["pos"].as_i64())
+            .collect()
+    };
+    let shut = look(&e, &mut c, p, &closed(), region(&q)).await?;
+    assert_eq!(pos(&shut), vec![anchor + 1_000], "{shut}");
+    assert!(!shut.to_string().contains("43100000"), "{shut}");
+    let site = look(&e, &mut c, p, &closed(), hgvs(&chr17(anchor))).await?;
+    assert_ne!(state(&site), "alt", "{site}");
+    assert!(!site.to_string().contains("43100000"), "{site}");
+    let opened = look(&e, &mut c, p, &open(), region(&q)).await?;
+    assert_eq!(pos(&opened), vec![anchor, anchor + 1_000], "{opened}");
+    Ok(())
+}
+
+/// A chromosome written with a leading zero (`07`, `chr07`) is that chromosome: a minor's region over
+/// CFTR spelled `chr07` is clipped, and a record under contig `07` is not listed.
+#[tokio::test]
+async fn a_zero_padded_chromosome_meets_the_same_spans() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let calls = [VcfRow::new("07", 117_559_590, "A", "G", "0/1")];
+    seed_wgs(&e, &mut c, "lucia", "DL-02", "1", &calls, &[]).await?;
+    let minor = Gate::new(true, true);
+    let out = look(
+        &e,
+        &mut c,
+        e.profile("lucia"),
+        &minor,
+        region("chr07:117559000-117560000"),
+    )
+    .await?;
+    assert_eq!(out["records"], json!([]), "{out}");
+    let genes: Vec<&Value> = out["clipped"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| &c["gene"])
+        .collect();
+    assert_eq!(genes, vec![&json!("CFTR")], "{out}");
+    Ok(())
+}
+
+/// The backfill leaves a dataset whose genome-facts document was retracted alone.
+#[tokio::test]
+async fn the_backfill_skips_a_retracted_dataset() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &[far_snv(span)], &[]).await?;
+    let p = e.profile("carmen");
+    unscan(&mut c, p).await?;
+    sqlx::query(
+        "update document set status = 'retracted', status_reason = 'test' where id = \
+         (select document_id from genome_dataset where profile_id = $1)",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((done.scanned, done.failed), (0, 0));
+    assert!(scanned_at(&mut c, p).await?.is_none());
+    Ok(())
+}
+
+/// A stored file that is no VCF (an empty bgzip stream here) is never marked scanned with no extents:
+/// it keeps the look-back and counts as failed.
+#[tokio::test]
+async fn the_backfill_does_not_mark_a_file_without_a_vcf_header_scanned() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &[far_snv(span)], &[]).await?;
+    let p = e.profile("carmen");
+    let (empty, _) = ownhealth_genome::vcf::write_indexed(&[], &[])?;
+    let sha = e.blobs.write_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test: a new household that no other transaction sees"),
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &empty,
+    )?;
+    unscan(&mut c, p).await?;
+    sqlx::query("update genome_dataset set vcf_blob = decode($2, 'hex') where profile_id = $1")
+        .bind(p)
+        .bind(&sha)
+        .execute(&mut *c)
+        .await?;
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((done.scanned, done.failed), (0, 1));
+    assert!(scanned_at(&mut c, p).await?.is_none());
     Ok(())
 }

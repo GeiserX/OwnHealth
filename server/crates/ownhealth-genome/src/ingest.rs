@@ -23,9 +23,10 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::blocking;
+pub use crate::extents::{Backfill, backfill_record_extents};
 use crate::schema::{ChipSites, all_facts, chip_site_errors, validate_facts};
 use crate::sensitive::{is_sensitive_gene, norm_chrom};
-use crate::vcf::{Record, VcfFile};
+use crate::vcf::VcfFile;
 
 /// role -> (data column, index column)
 pub const RAW_ROLES: [(&str, &str, &str); 3] = [
@@ -556,21 +557,24 @@ pub async fn import(
     .fetch_one(&mut *conn)
     .await?;
 
-    // Where the long records of the calls VCF and the gVCF reach, for the lookups (#467).
-    let extents = {
-        let hex_of = |c: &str| raw.get(c).map(hex::encode);
-        let (store, vcf, gvcf) = (blobs.clone(), hex_of("vcf_blob"), hex_of("gvcf_blob"));
-        let owner = BlobOwner::Profile(profile_id);
-        blocking(move || scan_extents(&store, owner, vcf.as_deref(), gvcf.as_deref()))
-            .await
-            .map_err(|e| match e {
-                Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    import_error(format!("a raw genome file could not be read to the end ({e})"))
-                }
-                e => e,
-            })?
-    };
-    insert_extents(&mut *conn, dataset_id, &extents).await?;
+    // Where the long records of the calls VCF and the gVCF reach, for the lookups (#467). A file that does
+    // not read to its end as a VCF matching its sha256 refuses the import.
+    let hex_of = |c: &str| raw.get(c).map(hex::encode);
+    crate::extents::store_extents(
+        &mut *conn,
+        blobs,
+        BlobOwner::Profile(profile_id),
+        dataset_id,
+        hex_of("vcf_blob"),
+        hex_of("gvcf_blob"),
+    )
+    .await
+    .map_err(|e| match e {
+        Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            import_error(format!("a raw genome file could not be read to the end ({e})"))
+        }
+        e => e,
+    })?;
     sqlx::query("update genome_dataset set extents_scanned_at = now() where id = $1")
         .bind(dataset_id)
         .execute(&mut *conn)
@@ -608,129 +612,6 @@ pub async fn import(
         summary.reasons.insert("sensitivity_raised_by_gene_list".into(), raised);
     }
     Ok(summary)
-}
-
-/// One record that reaches past its REF bases: (file, normalized chrom, POS, reach).
-type Extent = (&'static str, String, i64, i64);
-
-/// A cheap first look at a VCF data line: only a record that is no reference block, with a symbolic ALT
-/// or with END or SVLEN in INFO, can reach past its REF bases. Every other line is skipped unparsed.
-fn may_reach_past_ref(line: &str) -> bool {
-    let mut cols = line.splitn(9, '\t');
-    let (Some(alt), Some(info)) = (cols.nth(4), cols.nth(2)) else {
-        return false;
-    };
-    let block_alt = |a: &str| a == "<NON_REF>" || a == "<*>";
-    if alt == "." || alt.split(',').all(block_alt) {
-        return false;
-    }
-    alt.split(',').any(|a| a.starts_with('<') && !block_alt(a)) || info.contains("END=") || info.contains("SVLEN=")
-}
-
-/// The extents of the records of the calls VCF (`vcf`) and the gVCF (`gvcf`, blob sha256 in hex) that
-/// reach past their REF bases, reference blocks excepted: a tabix index places such a record by its
-/// start (or END) alone, so a lookup cannot find it from a site it covers. Each file is read front to
-/// back; a sealed blob is decrypted as it is read, never copied to disk.
-pub(crate) fn scan_extents(
-    blobs: &BlobStore,
-    owner: BlobOwner,
-    vcf: Option<&str>,
-    gvcf: Option<&str>,
-) -> Result<Vec<Extent>> {
-    let mut out = Vec::new();
-    for (file, sha) in [("vcf", vcf), ("gvcf", gvcf)] {
-        let Some(sha) = sha else { continue };
-        let mut reader = crate::clinvar::text_reader(blobs.open_seek(owner, sha)?)?;
-        let mut line = String::new();
-        while crate::clinvar::next_line(&mut reader, &mut line)? {
-            if line.starts_with('#') || !may_reach_past_ref(&line) {
-                continue;
-            }
-            if let Some(rec) = Record::parse(&line)
-                && rec.pos >= 1
-                && rec.reaches_past_ref()
-            {
-                out.push((file, norm_chrom(&rec.chrom), rec.pos, rec.reach));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Stores `extents` for the dataset, in batches.
-async fn insert_extents(conn: &mut PgConnection, dataset_id: Uuid, extents: &[Extent]) -> Result<()> {
-    for batch in extents.chunks(10_000) {
-        let files: Vec<&str> = batch.iter().map(|e| e.0).collect();
-        let chroms: Vec<&str> = batch.iter().map(|e| e.1.as_str()).collect();
-        let starts: Vec<i64> = batch.iter().map(|e| e.2).collect();
-        let reaches: Vec<i64> = batch.iter().map(|e| e.3).collect();
-        sqlx::query(
-            "insert into genome_record_extent (dataset_id, file, chrom, pos, reach) select $1, f, c, p, r \
-             from unnest(cast($2 as text[]), cast($3 as text[]), cast($4 as bigint[]), cast($5 as bigint[])) \
-             as x(f, c, p, r)",
-        )
-        .bind(dataset_id)
-        .bind(&files)
-        .bind(&chroms)
-        .bind(&starts)
-        .bind(&reaches)
-        .execute(&mut *conn)
-        .await?;
-    }
-    Ok(())
-}
-
-/// What [`backfill_record_extents`] did: datasets scanned, and datasets whose files could not be read
-/// (they keep the look-back and are tried again at the next start).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Backfill {
-    pub scanned: usize,
-    pub failed: usize,
-}
-
-/// Stores the record extents of the current datasets imported before the import stored them (#467), so
-/// their lookups stop using the 1 Mb look-back. Safe to repeat and safe when two processes run it: the
-/// files are read outside any transaction, then one short transaction claims the dataset only while its
-/// `extents_scanned_at` is still null, and a process that finds it claimed writes nothing.
-pub async fn backfill_record_extents(pool: &sqlx::PgPool, blobs: &BlobStore) -> Result<Backfill> {
-    let todo: Vec<(Uuid, Uuid, Option<String>, Option<String>)> = sqlx::query_as(
-        "select id, profile_id, encode(vcf_blob, 'hex'), encode(gvcf_blob, 'hex') from genome_dataset \
-         where extents_scanned_at is null and status = 'current' order by imported_at, id",
-    )
-    .fetch_all(pool)
-    .await?;
-    let mut done = Backfill::default();
-    for (dataset_id, profile_id, vcf, gvcf) in todo {
-        let store = blobs.clone();
-        let owner = BlobOwner::Profile(profile_id);
-        let extents = match blocking(move || scan_extents(&store, owner, vcf.as_deref(), gvcf.as_deref())).await {
-            Ok(x) => x,
-            Err(e) => {
-                tracing::warn!(dataset = %dataset_id, error = %e, "could not read a genome dataset's raw files to store its record extents");
-                done.failed += 1;
-                continue;
-            }
-        };
-        let mut tx = pool.begin().await?;
-        let claimed = sqlx::query(
-            "update genome_dataset set extents_scanned_at = now() where id = $1 and extents_scanned_at is null",
-        )
-        .bind(dataset_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if claimed == 0 {
-            continue;
-        }
-        sqlx::query("delete from genome_record_extent where dataset_id = $1")
-            .bind(dataset_id)
-            .execute(&mut *tx)
-            .await?;
-        insert_extents(&mut tx, dataset_id, &extents).await?;
-        tx.commit().await?;
-        done.scanned += 1;
-    }
-    Ok(done)
 }
 
 /// Where [`insert_facts`] writes: the dataset, its profile and document, and the provenance its finding

@@ -44,6 +44,44 @@ pub struct Record {
 /// whenever a withheld gene lies anywhere after it.
 pub const UNKNOWN_REACH: i64 = i64::MAX;
 
+/// An ALT that names a breakend mate (`G]17:198982]`, `[13:123457[A`).
+pub fn is_breakend_alt(alt: &str) -> bool {
+    alt.contains('[') || alt.contains(']')
+}
+
+/// pysam's `stop` and the reach (see [`Record::reach`]) of a record at `pos` with `ref_len` REF bases,
+/// these ALT alleles and this INFO text.
+pub fn end_and_reach(pos: i64, ref_len: usize, alts: &[&str], info: &str) -> (i64, i64) {
+    let field = |key: &str| info.split(';').find_map(|kv| kv.strip_prefix(key));
+    let info_end = field("END=").and_then(|v| v.parse::<i64>().ok());
+    let end = info_end.unwrap_or(pos.saturating_add(ref_len.max(1) as i64 - 1));
+    // SVLEN has one value per allele (Number=A) and is negative for a deletion. A symbolic allele whose
+    // length is missing (`.`), unparsable or unrepresentable has an unknown reach; a file that writes one
+    // SVLEN for several alleles applies it to each. The longest reach counts.
+    let lens: Vec<&str> = field("SVLEN=").map_or_else(Vec::new, |v| v.split(',').collect());
+    let reach_of = |i: usize| -> i64 {
+        let raw = match lens.len() {
+            n if n == alts.len() => lens.get(i),
+            1 => lens.first(),
+            _ => None,
+        };
+        raw.and_then(|n| n.parse::<i64>().ok())
+            .and_then(i64::checked_abs)
+            .map_or(UNKNOWN_REACH, |len| pos.saturating_add(len))
+    };
+    let reach = match info_end {
+        Some(e) => e.max(pos),
+        None => alts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.starts_with('<') && **a != "<NON_REF>" && **a != "<*>")
+            .map(|(i, _)| reach_of(i))
+            .max()
+            .map_or(end, |r| r.max(end)),
+    };
+    (end, reach)
+}
+
 impl Record {
     pub fn parse(line: &str) -> Option<Record> {
         let cols: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
@@ -52,38 +90,13 @@ impl Record {
         }
         let pos: i64 = cols[1].parse().ok()?;
         let reference = cols[3].to_string();
-        let alts = if cols[4] == "." {
+        let alts: Vec<String> = if cols[4] == "." {
             Vec::new()
         } else {
             cols[4].split(',').map(str::to_string).collect()
         };
-        let info = |key: &str| cols[7].split(';').find_map(|kv| kv.strip_prefix(key));
-        let info_end = info("END=").and_then(|v| v.parse::<i64>().ok());
-        let end = info_end.unwrap_or(pos + reference.len().max(1) as i64 - 1);
-        // SVLEN has one value per allele (Number=A) and is negative for a deletion. A symbolic allele
-        // whose length is missing (`.`), unparsable or unrepresentable has an unknown reach; a file that
-        // writes one SVLEN for several alleles applies it to each. The longest reach counts.
-        let lens: Vec<&str> = info("SVLEN=").map_or_else(Vec::new, |v| v.split(',').collect());
-        let reach_of = |i: usize| -> i64 {
-            let raw = match lens.len() {
-                n if n == alts.len() => lens.get(i),
-                1 => lens.first(),
-                _ => None,
-            };
-            raw.and_then(|n| n.parse::<i64>().ok())
-                .and_then(i64::checked_abs)
-                .map_or(UNKNOWN_REACH, |len| pos.saturating_add(len))
-        };
-        let reach = match info_end {
-            Some(e) => e.max(pos),
-            None => alts
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| a.starts_with('<') && *a != "<NON_REF>" && *a != "<*>")
-                .map(|(i, _)| reach_of(i))
-                .max()
-                .map_or(end, |r| r.max(end)),
-        };
+        let alt_refs: Vec<&str> = alts.iter().map(String::as_str).collect();
+        let (end, reach) = end_and_reach(pos, reference.len(), &alt_refs, cols[7]);
         let format = cols
             .get(8)
             .map_or_else(Vec::new, |f| f.split(':').map(str::to_string).collect());
@@ -101,15 +114,14 @@ impl Record {
         })
     }
 
+    /// A breakend (an ALT that names a mate with `[` or `]`): its mate may sit anywhere in the genome.
+    pub fn is_breakend(&self) -> bool {
+        self.alts.iter().any(|a| is_breakend_alt(a))
+    }
+
     /// A gVCF reference block: no ALT, or only `<NON_REF>` / `<*>`.
     pub fn is_block(&self) -> bool {
         self.alts.is_empty() || self.alts.iter().all(|a| a == "<NON_REF>" || a == "<*>")
-    }
-
-    /// Whether the record reaches past its REF bases (SVLEN, END or a symbolic allele of unknown length)
-    /// and is no reference block: the records a tabix index may not place by their reach.
-    pub fn reaches_past_ref(&self) -> bool {
-        !self.is_block() && self.reach > self.pos.saturating_add(self.reference.len().max(1) as i64 - 1)
     }
 
     /// REF then ALT (pysam's `alleles`).
