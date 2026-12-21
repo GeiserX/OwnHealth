@@ -31,7 +31,7 @@ use crate::findings::{
 };
 use crate::schema::{int_of, py_repr, variant_extent};
 use crate::sensitive::{GeneSpan, carrier_spans_overlapping, norm_chrom, spans_overlapping};
-use crate::vcf::{Record, UNKNOWN_REACH, VcfFile};
+use crate::vcf::{Record, UNKNOWN_REACH, VcfFile, is_breakend_alt};
 use crate::{CALL_STATES, Gate, VariantQuery, blocking};
 
 pub const MAX_REGION_BP: i64 = 1_000_000;
@@ -143,17 +143,6 @@ fn bad(message: impl Into<String>) -> GenomeQueryError {
     GenomeQueryError::new("bad_input", message, None)
 }
 
-fn contig_names(chrom: &str) -> Vec<String> {
-    let c = norm_chrom(chrom);
-    let bare = c[3..].to_string();
-    let mut out = vec![c, bare.clone()];
-    if bare == "M" {
-        out.push("MT".into());
-        out.push("chrMT".into());
-    }
-    out
-}
-
 /// A raw file the dataset row names but the store lost is the server's fault, not a 404: the person
 /// gets "the server failed" and the operator's log says a raw genome file is missing.
 fn raw_reader(blobs: &BlobStore, owner: BlobOwner, sha: &str) -> Result<BlobReader> {
@@ -177,8 +166,9 @@ fn open(blobs: &BlobStore, owner: BlobOwner, data: &str, index: &str) -> Result<
     Ok(Opened { vf })
 }
 
+/// The records under every name the file's index has for `chrom` (`chr7`, `7`, `07`, ...).
 fn fetch(vf: &mut VcfFile, chrom: &str, start: i64, end: i64) -> Result<Vec<Record>> {
-    Ok(vf.fetch(&contig_names(chrom), start, end)?)
+    Ok(vf.fetch_chrom(chrom, start, end)?)
 }
 
 fn is_block(rec: &Record) -> bool {
@@ -356,7 +346,26 @@ fn call_at(
     } else {
         (pos - LOOKBACK_BP).max(1)
     };
-    let (Some(vcf), Some(tbi)) = (ds.vcf.as_deref(), ds.tbi.as_deref()) else {
+    // Every raw file is read, and the stored extents checked, before anything answers: a withheld record
+    // in the gVCF that covers the site keeps the calls VCF, and the facts file, from answering too.
+    let gvcf = match (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) {
+        (Some(gvcf), Some(gvcf_tbi)) => Some(fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, from, pos)?),
+        _ => None,
+    };
+    let calls = match (ds.vcf.as_deref(), ds.tbi.as_deref()) {
+        (Some(vcf), Some(tbi)) => Some(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?),
+        _ => None,
+    };
+    let covered = stored.in_calls
+        || stored.in_gvcf
+        || calls.as_deref().is_some_and(covers)
+        || gvcf.as_deref().is_some_and(covers);
+    let Some(calls) = calls else {
+        // A withheld record covers the site: the site is unknown, and a cited fact does not read in its
+        // place, as no call does.
+        if covered {
+            return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
+        }
         // A cited structural fact is gated on its whole span, as a record is (the caller already drops
         // such facts; this keeps the fallback safe on its own).
         if let Some(v) = cited.filter(|v| fact_open(gate, v)) {
@@ -375,14 +384,6 @@ fn call_at(
         }
         return Ok(status("not_covered", "absent", "raw_genome_not_on_file"));
     };
-    let calls = fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?;
-    // The gVCF is read before any call is picked: a withheld record there that covers the site keeps
-    // the calls VCF from answering too.
-    let gvcf = match (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) {
-        (Some(gvcf), Some(gvcf_tbi)) => Some(fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, from, pos)?),
-        _ => None,
-    };
-    let covered = stored.in_calls || stored.in_gvcf || covers(&calls) || gvcf.as_deref().is_some_and(covers);
     let calls = open_to_gate(calls, covered);
     if let Some(rec) = pick(&calls, pos, alt) {
         return Ok(from_record(rec, "vcf"));
@@ -562,8 +563,12 @@ async fn resolve(
 }
 
 /// Whether a fact's variant stays clear of every span the gate withholds, over its whole extent: from
-/// `pos` to its `end` (a structural variant), and at least over its REF bases.
+/// `pos` to its `end` (a structural variant), and at least over its REF bases. A breakend never is.
 fn fact_open(gate: &Gate, v: &Value) -> bool {
+    // A breakend names a mate that may sit in a withheld gene anywhere, as a raw breakend record does.
+    if span_reason(gate).is_some() && v.get("alt").and_then(Value::as_str).is_some_and(is_breakend_alt) {
+        return false;
+    }
     let chrom = norm_chrom(v.get("chrom").and_then(Value::as_str).unwrap_or_default());
     let (pos, end) = variant_extent(v);
     gated_spans(gate, &chrom, pos, end).is_empty()

@@ -502,6 +502,47 @@ fn imputed_chip_with_typed_carrier() -> Value {
     doc
 }
 
+/// Rule 7 reads a site list whose index writes chromosome 7 as `07` as it reads one that writes `chr7`:
+/// the typed CFTR carrier site is found either way, so the import answers the same.
+#[tokio::test]
+async fn chip_imputed_typed_sites_are_found_under_a_zero_padded_contig() -> R {
+    let mut results = Vec::new();
+    for contig in ["chr7", "07"] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let doc = imputed_chip_with_typed_carrier();
+        let mut sites: Vec<VcfRow> = Vec::new();
+        for f in doc["facts"].as_array().into_iter().flatten() {
+            for v in f["variants"].as_array().into_iter().flatten() {
+                let chrom = v["chrom"].as_str().unwrap_or_default();
+                sites.push(VcfRow::new(
+                    if chrom == "chr7" { contig } else { chrom },
+                    v["pos"].as_i64().unwrap_or_default(),
+                    v["ref"].as_str().unwrap_or_default(),
+                    v["alt"].as_str().unwrap_or_default(),
+                    "0/0",
+                ));
+            }
+        }
+        let raw = vec![
+            (
+                "calls_vcf".to_string(),
+                synthetic::write_vcf("c.vcf.gz", &sites, "SAMPLE")?,
+            ),
+            (
+                "chip_sites".to_string(),
+                synthetic::write_vcf("s.vcf.gz", &sites, "SAMPLE")?,
+            ),
+        ];
+        let (facts, att) = synthetic::with_files(&doc, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+        let seeded = e.seed(&mut c, "lucia", &facts, &att).await;
+        results.push(seeded.map(|_| ()).map_err(|err| err.to_string()));
+    }
+    assert_eq!(results[0], Ok(()));
+    assert_eq!(results[1], results[0], "the site list under 07 was not read");
+    Ok(())
+}
+
 /// Rule 7: a site marked imputed: false must be in the chip_sites file; without that file a carrier
 /// fact from chip_imputed is rejected.
 #[tokio::test]

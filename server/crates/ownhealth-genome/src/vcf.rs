@@ -18,6 +18,8 @@ use noodles::csi::binning_index::index::header::Builder as HeaderBuilder;
 use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
 use noodles::tabix;
 
+use crate::sensitive::norm_chrom;
+
 /// One VCF data line, as pysam showed it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
@@ -82,13 +84,370 @@ pub fn end_and_reach(pos: i64, ref_len: usize, alts: &[&str], info: &str) -> (i6
     (end, reach)
 }
 
+/// POS as written: an optional sign, any number of leading zeros, then an i64 (what `str::parse` takes).
+/// The extent scan and the lookups read POS with this one rule, so a record one of them reads never
+/// vanishes from the other.
+pub fn parse_pos(text: &[u8]) -> Option<i64> {
+    let (negative, digits) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let first = digits.iter().position(|&b| b != b'0').unwrap_or(digits.len());
+    let significant = &digits[first..];
+    if significant.len() > 20 {
+        return None;
+    }
+    let n: i128 = if significant.is_empty() {
+        0
+    } else {
+        std::str::from_utf8(significant).ok()?.parse().ok()?
+    };
+    i64::try_from(if negative { -n } else { n }).ok()
+}
+
+/// The longest CHROM kept by [`LineHead`]: a longer name matches no contig.
+const HEAD_NAME: usize = 256;
+/// The most POS bytes kept after the leading zeros: a longer number is no i64.
+const HEAD_POS: usize = 32;
+/// The longest END or SVLEN value kept; a longer one cannot be read, and the record's reach is unknown.
+const HEAD_FIELD: usize = 1 << 20;
+/// The most ALT alleles kept; with more, the record's reach is unknown.
+const HEAD_ALTS: usize = 1 << 20;
+
+/// What decides where an ALT allele lets a record reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AltKind {
+    /// A sequence, a breakend or any other text.
+    Plain,
+    /// `<DEL>` and other symbolic alleles.
+    Symbolic,
+    /// `<NON_REF>` or `<*>`.
+    Block,
+    /// `.`: no ALT when it stands alone.
+    Dot,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum InfoState {
+    /// Reading an entry's key.
+    #[default]
+    Key,
+    End,
+    Svlen,
+    /// An entry the reach does not depend on.
+    Skip,
+}
+
+/// The fields of one VCF data line that say where its record is and how far it reaches: CHROM, POS,
+/// the length of REF, the kind of each ALT, and the first INFO END and SVLEN values. A line of any
+/// length is read; every other field, an ID or an annotation however long and whatever its encoding,
+/// streams past unkept and changes nothing. With `keep_raw` the line itself is kept too, up to
+/// `MAX_LINE`, for a caller that parses a line it needs.
+#[derive(Debug, Default)]
+pub(crate) struct LineHead {
+    /// Columns on the line.
+    pub(crate) cols: usize,
+    pub(crate) chrom: Vec<u8>,
+    /// CHROM longer than `HEAD_NAME`.
+    pub(crate) chrom_over: bool,
+    /// POS without its leading zeros.
+    pos: Vec<u8>,
+    pos_bytes: usize,
+    pos_zero: bool,
+    pos_bad: bool,
+    pub(crate) ref_len: usize,
+    alts: Vec<AltKind>,
+    tok: [u8; 9],
+    tok_len: usize,
+    key: Vec<u8>,
+    info: InfoState,
+    end: Option<Vec<u8>>,
+    svlen: Option<Vec<u8>>,
+    /// More ALT alleles than `HEAD_ALTS`.
+    alts_over: bool,
+    /// An END or SVLEN value longer than `HEAD_FIELD`.
+    field_over: bool,
+    cr: usize,
+    keep_raw: bool,
+    pub(crate) raw: Vec<u8>,
+    /// The line is longer than `MAX_LINE`; `raw` holds its start only.
+    pub(crate) raw_over: bool,
+}
+
+impl LineHead {
+    pub(crate) fn new(keep_raw: bool) -> LineHead {
+        LineHead {
+            keep_raw,
+            ..LineHead::default()
+        }
+    }
+
+    /// Empty again, keeping the buffers.
+    fn reset(&mut self) {
+        let mut fresh = LineHead::new(self.keep_raw);
+        for (mine, theirs) in [
+            (&mut self.chrom, &mut fresh.chrom),
+            (&mut self.pos, &mut fresh.pos),
+            (&mut self.key, &mut fresh.key),
+            (&mut self.raw, &mut fresh.raw),
+        ] {
+            mine.clear();
+            std::mem::swap(mine, theirs);
+        }
+        self.alts.clear();
+        std::mem::swap(&mut self.alts, &mut fresh.alts);
+        *self = fresh;
+    }
+
+    /// Reads one line; false at the end of the input.
+    pub(crate) fn read(&mut self, r: &mut dyn BufRead) -> io::Result<bool> {
+        self.reset();
+        let mut any = false;
+        loop {
+            let buf = r.fill_buf()?;
+            if buf.is_empty() {
+                if any {
+                    self.finish();
+                }
+                return Ok(any);
+            }
+            any = true;
+            let newline = buf.iter().position(|&b| b == b'\n');
+            let take = newline.map_or(buf.len(), |i| i + 1);
+            for &b in &buf[..newline.unwrap_or(buf.len())] {
+                self.feed(b);
+            }
+            if self.keep_raw {
+                let room = (MAX_LINE as usize + 1).saturating_sub(self.raw.len());
+                self.raw.extend_from_slice(&buf[..take.min(room)]);
+                self.raw_over |= self.raw.len() as u64 > MAX_LINE;
+            }
+            r.consume(take);
+            if newline.is_some() {
+                self.finish();
+                return Ok(true);
+            }
+        }
+    }
+
+    /// One byte of the line. Carriage returns wait: at the end of the line they are dropped, as
+    /// [`Record::parse`] trims them.
+    fn feed(&mut self, b: u8) {
+        if b == b'\r' {
+            self.cr += 1;
+            return;
+        }
+        for _ in 0..std::mem::take(&mut self.cr) {
+            self.step(b'\r');
+        }
+        self.step(b);
+    }
+
+    fn finish(&mut self) {
+        self.cr = 0;
+        self.end_column();
+    }
+
+    fn end_column(&mut self) {
+        match self.cols {
+            4 => self.end_alt(),
+            7 => self.end_entry(),
+            _ => {}
+        }
+        self.cols += 1;
+    }
+
+    fn step(&mut self, b: u8) {
+        if b == b'\t' {
+            self.end_column();
+            return;
+        }
+        match self.cols {
+            0 => {
+                if self.chrom.len() < HEAD_NAME {
+                    self.chrom.push(b);
+                } else {
+                    self.chrom_over = true;
+                }
+            }
+            1 => {
+                let first = self.pos_bytes == 0;
+                self.pos_bytes += 1;
+                let leading = self.pos.iter().all(|&c| c == b'+' || c == b'-');
+                if (b == b'+' || b == b'-') && !first {
+                    self.pos_bad = true;
+                } else if b == b'0' && leading {
+                    self.pos_zero = true;
+                } else if self.pos.len() < HEAD_POS {
+                    self.pos.push(b);
+                } else {
+                    self.pos_bad = true;
+                }
+            }
+            3 => self.ref_len = self.ref_len.saturating_add(1),
+            4 => {
+                if b == b',' {
+                    self.end_alt();
+                } else {
+                    if let Some(slot) = self.tok.get_mut(self.tok_len) {
+                        *slot = b;
+                    }
+                    self.tok_len = self.tok_len.saturating_add(1);
+                }
+            }
+            7 => self.info_byte(b),
+            _ => {}
+        }
+    }
+
+    fn end_alt(&mut self) {
+        let t = &self.tok[..self.tok_len.min(self.tok.len())];
+        let kind = if self.tok_len == 1 && t == b"." {
+            AltKind::Dot
+        } else if (self.tok_len == 9 && t == b"<NON_REF>") || (self.tok_len == 3 && t == b"<*>") {
+            AltKind::Block
+        } else if t.first() == Some(&b'<') {
+            AltKind::Symbolic
+        } else {
+            AltKind::Plain
+        };
+        if self.alts.len() < HEAD_ALTS {
+            self.alts.push(kind);
+        } else {
+            self.alts_over = true;
+        }
+        self.tok_len = 0;
+    }
+
+    fn info_byte(&mut self, b: u8) {
+        if b == b';' {
+            self.end_entry();
+            return;
+        }
+        let value = match self.info {
+            InfoState::Skip => return,
+            InfoState::Key => {
+                self.key.push(b);
+                let k = self.key.as_slice();
+                self.info = if k == b"END=" {
+                    if self.end.is_none() {
+                        self.end = Some(Vec::new());
+                        InfoState::End
+                    } else {
+                        InfoState::Skip
+                    }
+                } else if k == b"SVLEN=" {
+                    if self.svlen.is_none() {
+                        self.svlen = Some(Vec::new());
+                        InfoState::Svlen
+                    } else {
+                        InfoState::Skip
+                    }
+                } else if b"END=".starts_with(k) || b"SVLEN=".starts_with(k) {
+                    InfoState::Key
+                } else {
+                    InfoState::Skip
+                };
+                return;
+            }
+            InfoState::End => self.end.as_mut(),
+            InfoState::Svlen => self.svlen.as_mut(),
+        };
+        if let Some(v) = value {
+            if v.len() < HEAD_FIELD {
+                v.push(b);
+            } else {
+                self.field_over = true;
+                self.info = InfoState::Skip;
+            }
+        }
+    }
+
+    fn end_entry(&mut self) {
+        self.key.clear();
+        self.info = InfoState::Key;
+    }
+
+    /// A header line (`#`).
+    pub(crate) fn is_header(&self) -> bool {
+        self.chrom.first() == Some(&b'#')
+    }
+
+    /// POS, read by [`parse_pos`].
+    pub(crate) fn pos(&self) -> Option<i64> {
+        if self.pos_bad {
+            return None;
+        }
+        if self.pos_zero && self.pos.iter().all(|&c| c == b'+' || c == b'-') {
+            let mut p = self.pos.clone();
+            p.push(b'0');
+            return parse_pos(&p);
+        }
+        parse_pos(&self.pos)
+    }
+
+    /// The fields the reach depends on could not all be read.
+    pub(crate) fn unreadable(&self) -> bool {
+        self.alts_over || self.field_over
+    }
+
+    /// A gVCF reference block or a line with no ALT, as [`Record::is_block`] says.
+    pub(crate) fn is_block(&self) -> bool {
+        !self.alts_over
+            && (self.alts == [AltKind::Dot]
+                || (!self.alts.is_empty() && self.alts.iter().all(|k| *k == AltKind::Block)))
+    }
+
+    /// Only a symbolic ALT, END or SVLEN can take a record past its REF bases.
+    pub(crate) fn may_reach_past_ref(&self) -> bool {
+        self.unreadable() || self.end.is_some() || self.svlen.is_some() || self.alts.contains(&AltKind::Symbolic)
+    }
+
+    /// pysam's `stop` and the reach of the record at `pos`, the same as [`Record::parse`] gives for this
+    /// line; the reach is unknown when its fields could not be read.
+    pub(crate) fn end_and_reach(&self, pos: i64) -> (i64, i64) {
+        if self.unreadable() {
+            return (pos, UNKNOWN_REACH);
+        }
+        let alts: Vec<&str> = if self.alts == [AltKind::Dot] {
+            Vec::new()
+        } else {
+            self.alts
+                .iter()
+                .map(|k| match k {
+                    AltKind::Symbolic => "<S>",
+                    AltKind::Block => "<*>",
+                    AltKind::Plain | AltKind::Dot => "N",
+                })
+                .collect()
+        };
+        let mut info = String::new();
+        if let Some(v) = &self.end {
+            info.push_str("END=");
+            info.push_str(&String::from_utf8_lossy(v));
+        }
+        if let Some(v) = &self.svlen {
+            if !info.is_empty() {
+                info.push(';');
+            }
+            info.push_str("SVLEN=");
+            info.push_str(&String::from_utf8_lossy(v));
+        }
+        end_and_reach(pos, self.ref_len, &alts, &info)
+    }
+}
+
 impl Record {
     pub fn parse(line: &str) -> Option<Record> {
         let cols: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
         if cols.len() < 8 {
             return None;
         }
-        let pos: i64 = cols[1].parse().ok()?;
+        let pos = parse_pos(cols[1].as_bytes())?;
         let reference = cols[3].to_string();
         let alts: Vec<String> = if cols[4] == "." {
             Vec::new()
@@ -310,19 +669,30 @@ impl VcfFile {
         let interval: Interval = (to_pos(start)..=to_pos(end.max(start))).into();
         let chunks = self.index.query(id, interval)?;
         let mut out = Vec::new();
-        let mut line = String::new();
+        let mut head = LineHead::new(true);
         for chunk in chunks {
             self.reader.seek(chunk.start())?;
             while self.reader.virtual_position() < chunk.end() {
-                line.clear();
-                if read_line_bounded(&mut self.reader, &mut line)? == 0 {
+                if !head.read(&mut self.reader)? {
                     break;
                 }
-                if line.starts_with('#') {
+                // CHROM, POS and the reach decide first, so a line the query does not need (another
+                // record of the bin, however long or oddly encoded) is passed over and raises nothing.
+                if head.is_header() || head.cols < 8 || head.chrom != name.as_bytes() {
                     continue;
                 }
+                let Some(pos) = head.pos() else { continue };
                 // By reach: a structural variant sized by SVLEN ends past its own `end`.
-                if let Some(rec) = Record::parse(&line)
+                if pos > end || head.end_and_reach(pos).1 < start {
+                    continue;
+                }
+                if head.raw_over {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a VCF line longer than 1 MiB",
+                    ));
+                }
+                if let Some(rec) = Record::parse(&String::from_utf8_lossy(&head.raw))
                     && rec.chrom == name
                     && rec.pos <= end
                     && rec.reach >= start
@@ -346,6 +716,28 @@ impl VcfFile {
         }
         out.sort_by_key(|r| r.pos);
         Ok(out)
+    }
+    /// The index's own names for `chrom`: every sequence name it knows that is the same chromosome once
+    /// normalised (`7`, `chr7`, `07`, `chr07`, `MT` for `chrM`).
+    pub fn names_for(&self, chrom: &str) -> Vec<String> {
+        let want = norm_chrom(chrom);
+        self.index.header().map_or_else(Vec::new, |h| {
+            h.reference_sequence_names()
+                .iter()
+                .filter_map(|n| {
+                    let bytes: &[u8] = n;
+                    std::str::from_utf8(bytes).ok()
+                })
+                .filter(|n| norm_chrom(n) == want)
+                .map(str::to_string)
+                .collect()
+        })
+    }
+
+    /// [`VcfFile::fetch`] under every name the index has for `chrom`.
+    pub fn fetch_chrom(&mut self, chrom: &str, start: i64, end: i64) -> io::Result<Vec<Record>> {
+        let names = self.names_for(chrom);
+        self.fetch(&names, start, end)
     }
 }
 

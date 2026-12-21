@@ -6,10 +6,12 @@
 //! the lookups check that list. Datasets imported before the list existed are scanned by a backfill.
 //!
 //! The scan reads each file front to back as it is stored (a sealed blob is decrypted as it is read,
-//! never copied to disk), checks its sha256 and its VCF header, and keeps only CHROM, POS, the length of
-//! REF, ALT and INFO of each line, so a line of any length reads. A record whose ALT or INFO is too long
-//! to keep reaches to the end of its contig: the scan fails closed for that record, and only from its
-//! POS on its own contig. Extents go to Postgres in bounded batches while the file is read.
+//! never copied to disk) and checks its sha256 and its VCF header. Of each line it keeps only what the
+//! reach depends on (CHROM, POS, the length of REF, the kind of each ALT, INFO END and SVLEN; see
+//! `vcf::LineHead`), so a line of any length reads and no other field, however long, extends a record.
+//! A record whose END, SVLEN or ALT list is too long to read reaches to the end of its contig, from its
+//! POS; one whose POS cannot be read reaches over its whole contig. Extents go to Postgres in bounded
+//! batches while the file is read.
 
 use std::io::{self, BufRead, BufReader, Read};
 
@@ -21,13 +23,8 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::sensitive::norm_chrom;
-use crate::vcf::{UNKNOWN_REACH, end_and_reach};
+use crate::vcf::{LineHead, UNKNOWN_REACH};
 
-/// The most ALT or INFO bytes kept of one line (1 MiB each); a longer one reaches to the end of the
-/// contig.
-const KEEP: usize = 1 << 20;
-/// The most CHROM or POS bytes kept: a longer name or number matches no contig and no position.
-const NAME: usize = 256;
 /// Extents per insert.
 const BATCH: usize = 10_000;
 
@@ -48,109 +45,27 @@ impl<R: Read> Read for Hashing<R> {
     }
 }
 
-/// The columns of one line the scan needs.
-#[derive(Default)]
-struct Head {
-    cols: usize,
-    chrom: Vec<u8>,
-    pos: Vec<u8>,
-    ref_len: usize,
-    alt: Vec<u8>,
-    info: Vec<u8>,
-    /// CHROM or POS longer than `NAME`.
-    bad_name: bool,
-    /// ALT or INFO longer than `KEEP`.
-    too_long: bool,
-}
-
-impl Head {
-    /// Empty again, keeping the buffers.
-    fn reset(&mut self) {
-        for v in [&mut self.chrom, &mut self.pos, &mut self.alt, &mut self.info] {
-            v.clear();
-        }
-        (self.cols, self.ref_len, self.bad_name, self.too_long) = (0, 0, false, false);
-    }
-}
-
-/// Appends what fits of `seg` under `cap`; true when some did not fit.
-fn keep(dst: &mut Vec<u8>, cap: usize, seg: &[u8]) -> bool {
-    let room = cap.saturating_sub(dst.len());
-    dst.extend_from_slice(&seg[..seg.len().min(room)]);
-    seg.len() > room
-}
-
-/// Reads one line of any length into `h`; false at the end of the input.
-fn read_head(r: &mut dyn BufRead, h: &mut Head) -> io::Result<bool> {
-    h.reset();
-    let mut col = 0;
-    let mut any = false;
-    loop {
-        let buf = r.fill_buf()?;
-        if buf.is_empty() {
-            h.cols = col + 1;
-            return Ok(any);
-        }
-        any = true;
-        let cut = buf.iter().position(|&b| b == b'\t' || b == b'\n');
-        let seg = &buf[..cut.unwrap_or(buf.len())];
-        match col {
-            0 => h.bad_name |= keep(&mut h.chrom, NAME, seg),
-            1 => h.bad_name |= keep(&mut h.pos, NAME, seg),
-            3 => h.ref_len = h.ref_len.saturating_add(seg.len()),
-            4 => h.too_long |= keep(&mut h.alt, KEEP, seg),
-            7 => h.too_long |= keep(&mut h.info, KEEP, seg),
-            _ => {}
-        }
-        let stop = cut.map(|i| buf[i]);
-        let used = seg.len() + usize::from(stop.is_some());
-        r.consume(used);
-        match stop {
-            Some(b'\n') => {
-                h.cols = col + 1;
-                return Ok(true);
-            }
-            Some(_) => col += 1,
-            None => {}
-        }
-    }
-}
-
 fn invalid(message: String) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidData, message))
 }
 
 /// The extent of one data line, if its record reaches past its REF bases.
-fn extent_of(h: &Head) -> Option<(String, i64, i64)> {
-    // A record a lookup can never return: fewer than 8 columns, or a CHROM or POS that is no name or
-    // number. Record::parse refuses the same lines.
-    if h.cols < 8 || h.bad_name {
+fn extent_of(h: &LineHead) -> Option<(String, i64, i64)> {
+    // A line a lookup can never return: fewer than 8 columns, or a CHROM that names no contig.
+    // Record::parse and the lookup's contig match refuse the same lines.
+    if h.cols < 8 || h.chrom_over {
         return None;
     }
     let chrom = norm_chrom(std::str::from_utf8(&h.chrom).ok()?);
-    let pos = std::str::from_utf8(&h.pos)
-        .ok()?
-        .parse::<i64>()
-        .ok()
-        .filter(|p| *p >= 1)?;
-    fn text(b: &[u8]) -> Option<&str> {
-        std::str::from_utf8(b).ok().map(|t| t.trim_end_matches('\r'))
-    }
-    let (Some(alt), Some(info), false) = (text(&h.alt), text(&h.info), h.too_long) else {
-        // Too long, or not text: how far it reaches is unknown, so it reaches to the end of the contig.
-        return Some((chrom, pos, UNKNOWN_REACH));
+    // A POS the scan cannot read, though the lookups might: nothing on this contig may be trusted to end
+    // anywhere, so the record reaches over the whole contig.
+    let Some(pos) = h.pos().filter(|p| *p >= 1) else {
+        return Some((chrom, 1, UNKNOWN_REACH));
     };
-    let block_alt = |a: &str| a == "<NON_REF>" || a == "<*>";
-    if alt == "." || alt.split(',').all(block_alt) {
+    if h.is_block() || !h.may_reach_past_ref() {
         return None;
     }
-    // Only a symbolic ALT, END or SVLEN can reach past REF; every other line is done here.
-    let symbolic = alt.split(',').any(|a| a.starts_with('<') && !block_alt(a));
-    if !symbolic && !info.contains("END=") && !info.contains("SVLEN=") {
-        return None;
-    }
-    let alts: Vec<&str> = alt.split(',').collect();
-    let (_, reach) = end_and_reach(pos, h.ref_len, &alts, info);
+    let (_, reach) = h.end_and_reach(pos);
     let ref_end = pos.saturating_add(h.ref_len.max(1) as i64 - 1);
     (reach > ref_end).then_some((chrom, pos, reach))
 }
@@ -173,10 +88,10 @@ fn scan_file(
         return Err(invalid(format!("the stored {file} is not a bgzipped VCF")));
     }
     let mut text = BufReader::new(flate2::bufread::MultiGzDecoder::new(raw));
-    let mut h = Head::default();
+    let mut h = LineHead::new(false);
     let mut line = 0u64;
     let mut header_done = false;
-    while read_head(&mut text, &mut h)? {
+    while h.read(&mut text)? {
         line += 1;
         if line == 1 && !h.chrom.starts_with(b"##fileformat=VCF") {
             return Err(invalid(format!("the stored {file} has no ##fileformat line")));
@@ -353,35 +268,93 @@ pub async fn backfill_record_extents(pool: &sqlx::PgPool, blobs: &BlobStore) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vcf::Record;
 
-    fn head(line: &[u8]) -> Head {
-        let mut h = Head::default();
+    fn head(line: &[u8]) -> LineHead {
+        let mut h = LineHead::new(false);
         let mut r: &[u8] = line;
-        assert!(read_head(&mut r, &mut h).unwrap_or(false));
+        assert!(h.read(&mut r).unwrap_or(false));
         h
     }
 
     #[test]
-    fn a_long_line_reads_and_an_overlong_field_reaches_to_the_end_of_its_contig() {
+    fn only_the_reach_fields_decide_an_extent() {
         // A sample column of 3 MiB is skipped.
         let long_sample = format!(
             "chr19\t44908684\t.\tT\tC\t50\tPASS\t.\tGT:X\t0/1:{}\n",
             "a".repeat(3 << 20)
         );
         assert_eq!(extent_of(&head(long_sample.as_bytes())), None);
-        let del = b"07\t1000\t.\tN\t<DEL>\t50\tPASS\tSVLEN=-1500\tGT\t0/1\n";
-        assert_eq!(extent_of(&head(del)), Some(("chr7".into(), 1000, 2500)));
+        // So is an INFO annotation of 2 MiB, or one that is no UTF-8, on an SNV.
+        let long_note = format!(
+            "chr17\t43100000\t.\tA\tG\t50\tPASS\tNOTE={}\tGT\t0/1\n",
+            "a".repeat(2 << 20)
+        );
+        assert_eq!(extent_of(&head(long_note.as_bytes())), None);
+        assert_eq!(
+            extent_of(&head(b"chr17\t43100000\t.\tA\tG\t50\tPASS\tNOTE=\xff\xfe\tGT\t0/1\n")),
+            None
+        );
+        // Beside a long annotation, SVLEN still sizes a deletion.
         let long_info = format!(
             "chr17\t1000\t.\tN\t<DEL>\t50\tPASS\tX={};SVLEN=-10\tGT\t0/1\n",
-            "a".repeat(KEEP)
+            "a".repeat(2 << 20)
         );
         assert_eq!(
             extent_of(&head(long_info.as_bytes())),
+            Some(("chr17".into(), 1000, 1010))
+        );
+        // An SVLEN too long to read leaves the reach unknown.
+        let long_svlen = format!(
+            "chr17\t1000\t.\tN\t<DEL>\t50\tPASS\tSVLEN={}\tGT\t0/1\n",
+            "1".repeat(2 << 20)
+        );
+        assert_eq!(
+            extent_of(&head(long_svlen.as_bytes())),
             Some(("chr17".into(), 1000, UNKNOWN_REACH))
+        );
+        let del = b"07\t1000\t.\tN\t<DEL>\t50\tPASS\tSVLEN=-1500\tGT\t0/1\n";
+        assert_eq!(extent_of(&head(del)), Some(("chr7".into(), 1000, 2500)));
+        // A POS with 300 leading zeros is the same POS.
+        let padded = format!(
+            "chr7\t{}1000\t.\tN\t<DEL>\t50\tPASS\tSVLEN=-1500\tGT\t0/1\n",
+            "0".repeat(300)
+        );
+        assert_eq!(extent_of(&head(padded.as_bytes())), Some(("chr7".into(), 1000, 2500)));
+        // A POS that is no number reaches over its whole contig.
+        assert_eq!(
+            extent_of(&head(b"chr7\t10x0\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n")),
+            Some(("chr7".into(), 1, UNKNOWN_REACH))
         );
         let block = b"chr1\t100\t.\tN\t<NON_REF>\t.\t.\tEND=500\tGT\t0/0\n";
         assert_eq!(extent_of(&head(block)), None);
         // A deletion with a REF of 4 bases reaches no further than its REF.
         assert_eq!(extent_of(&head(b"chr1\t100\t.\tACGT\tA\t.\t.\t.\n")), None);
+    }
+
+    #[test]
+    fn the_head_reads_pos_and_reach_as_the_record_parser_does() {
+        let lines = [
+            "chr1\t100\t.\tACGT\tA\t.\t.\t.\tGT\t0/1\n",
+            "chr1\t100\t.\tN\t<NON_REF>\t.\t.\tEND=500\tGT\t0/0\r\n",
+            "chr1\t100\t.\tN\t<DEL>,<DUP>\t.\t.\tSVLEN=-50,70\tGT\t0/1\n",
+            "chr1\t100\t.\tN\t<DEL>,C\t.\t.\tSVLEN=-50\tGT\t0/1\n",
+            "chr1\t100\t.\tN\t<DEL>\t.\t.\tSVLEN=.\tGT\t0/1\n",
+            "chr1\t100\t.\tN\t<DEL>\t.\t.\tXEND=9;END=300;END=900\n",
+            "chr1\t100\t.\tN\t.\t.\t.\tEND=300\n",
+            "chr1\t00100\t.\tN\tN]chr17:43100000]\t.\t.\t.\n",
+            "chr1\t+0100\t.\tN\t<INS>\t.\t.\tSVLEN=+20\n",
+            "chr1\t0\t.\tN\t<DEL>\t.\t.\tEND=10\n",
+        ];
+        for line in lines {
+            let rec = Record::parse(line);
+            let h = head(line.as_bytes());
+            let ours = h.pos().map(|p| (p, h.end_and_reach(p)));
+            assert_eq!(ours, rec.as_ref().map(|r| (r.pos, (r.end, r.reach))), "{line}");
+            assert_eq!(h.is_block(), rec.as_ref().is_some_and(Record::is_block), "{line}");
+        }
+        assert_eq!(head(b"chr1\t-007\t.\tN\tA\t.\t.\t.\n").pos(), Some(-7));
+        assert_eq!(head(b"chr1\t0-7\t.\tN\tA\t.\t.\t.\n").pos(), None);
+        assert_eq!(head(b"chr1\t000\t.\tN\tA\t.\t.\t.\n").pos(), Some(0));
     }
 }

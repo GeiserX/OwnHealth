@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::blocking;
 pub use crate::extents::{Backfill, backfill_record_extents};
 use crate::schema::{ChipSites, all_facts, chip_site_errors, validate_facts};
-use crate::sensitive::{is_sensitive_gene, norm_chrom};
+use crate::sensitive::is_sensitive_gene;
 use crate::vcf::VcfFile;
 
 /// role -> (data column, index column)
@@ -248,18 +248,13 @@ fn chip_errors(blobs: &BlobStore, owner: BlobOwner, doc: &Value, has_sites: bool
     let index = blobs.open_seek(owner, s(f, "index_sha256").unwrap_or_default())?;
     let vf = VcfFile::from_readers(data, index)?;
     let vf = RefCell::new(vf);
+    // Under every name the index has for the chromosome (`chr7`, `7`, `07`), as the lookups read it.
     let probed = |chrom: &str, pos: i64| -> bool {
-        let c = norm_chrom(chrom);
         let Ok(mut vf) = vf.try_borrow_mut() else {
             return false;
         };
-        for name in [c.clone(), c[3..].to_string()] {
-            match vf.fetch_contig(&name, pos, pos) {
-                Ok(Some(records)) => return records.iter().any(|r| r.pos == pos),
-                Ok(None) | Err(_) => continue,
-            }
-        }
-        false
+        vf.fetch_chrom(chrom, pos, pos)
+            .is_ok_and(|records| records.iter().any(|r| r.pos == pos))
     };
     Ok(chip_site_errors(doc, Some(&probed)))
 }
