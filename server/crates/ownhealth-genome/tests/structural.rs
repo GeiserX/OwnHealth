@@ -266,7 +266,9 @@ async fn a_corrupt_facts_file_is_not_checked_never_a_negative() -> R {
 
     // Store non-JSON bytes in the blob store and point Alex's dataset at them: the file is present,
     // so unread_structural reaches the JSON parse failure branch.
-    let corrupt_sha = e.blobs.put_bytes(BlobOwner::Profile(e.profile("alex")), b"{not valid json")?;
+    let corrupt_sha = e
+        .blobs
+        .put_bytes(BlobOwner::Profile(e.profile("alex")), b"{not valid json")?;
     let updated = sqlx::query(
         "update genome_dataset set facts_blob = decode($1, 'hex') where profile_id = $2 and status = 'current'",
     )
