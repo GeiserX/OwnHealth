@@ -74,7 +74,7 @@
 					classification: form.basis
 				};
 				if (body.end_on && body.end_on < body.start_on) {
-					error = t('cp_end_before_start');
+					error = t('err_date_range');
 					return;
 				}
 				await savePeriod(profile, body, row?.id, row ? reason.trim() : undefined);

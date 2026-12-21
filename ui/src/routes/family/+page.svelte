@@ -370,8 +370,8 @@
 										{#if renaming?.id === m.user_id}
 											<form class="p2row" style="gap:4px;align-items:center" use:appForm onsubmit={saveMemberName}>
 												<input type="text" required maxlength="80" autocomplete="off" aria-label={t('fm_member_rename')} bind:value={renaming.name} style="min-width:120px;max-width:180px" />
-												<button class="btn sm pri" type="submit" disabled={busy || !renaming.name.trim()}>{t('save')}</button>
-												<button class="btn sm" type="button" onclick={() => (renaming = null)}>{t('cancel')}</button>
+												<button class="btn sm pri" type="submit" disabled={busy || !renaming.name.trim()}>{t('fam_save')}</button>
+												<button class="btn sm" type="button" onclick={() => (renaming = null)}>{t('i2_cancel')}</button>
 											</form>
 										{:else}
 											{matrixRowLabel(m, hh.data.members, cols, t('h1_you'))}{#if m.invite_pending}<span class="dim">{' · ' + t('h1_invite_pending')}</span>{:else if m.enrolled === false}<span class="dim">{' · ' + t('h1_invite_expired')}</span>{/if}
@@ -380,7 +380,7 @@
 													{#if removing === m.user_id && m.can_remove}
 														<span class="dim" style="font-size:11px">{tf('fm_member_remove_confirm', { name: m.display_name })}</span>
 														<button class="btn sm danger" type="button" disabled={busy} onclick={() => confirmRemoveMember(m.user_id)}>{t('fm_member_remove')}</button>
-														<button class="btn sm" type="button" onclick={() => (removing = null)}>{t('cancel')}</button>
+														<button class="btn sm" type="button" onclick={() => (removing = null)}>{t('i2_cancel')}</button>
 													{:else}
 														{#if m.can_manage}<button class="btn sm" type="button" disabled={busy} onclick={() => { removing = null; renaming = { id: m.user_id, name: m.display_name }; }}>{t('fm_member_rename')}</button>{/if}
 														{#if m.can_remove}<button class="btn sm" type="button" disabled={busy} onclick={() => { renaming = null; removing = m.user_id; }}>{t('fm_member_remove')}</button>{/if}
