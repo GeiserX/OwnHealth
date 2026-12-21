@@ -90,13 +90,8 @@ async fn a_read_as_of_before_the_withdrawal_still_cites_the_finding() -> R {
     Ok(())
 }
 
-/// A cursor taken before a withdrawal (or a restore) of the profile is refused: its pages read the
-/// store as of the first page, which would still show the finding. The agent starts over.
-#[tokio::test]
-async fn a_cursor_from_before_a_withdrawal_is_refused() -> R {
-    let w = world().await?;
-    let alex = w.pid("alex");
-    let mut c = w.conn().await?;
+/// Enough observations of Alex that a search for "Analito" answers in more than one page.
+async fn many_results(c: &mut sqlx::PgConnection, alex: Uuid) -> R {
     for i in 0..300 {
         let o = obs(
             &format!("Analito {i} de prueba"),
@@ -106,8 +101,19 @@ async fn a_cursor_from_before_a_withdrawal_is_refused() -> R {
             None,
             &format!("2026-03-1{}", i % 9),
         );
-        add_obs(&mut c, alex, o, None).await?;
+        add_obs(&mut *c, alex, o, None).await?;
     }
+    Ok(())
+}
+
+/// A cursor taken before a withdrawal (or a restore) of the profile is refused: its pages read the
+/// store as of the first page, which would still show the finding. The agent starts over.
+#[tokio::test]
+async fn a_cursor_from_before_a_withdrawal_is_refused() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    many_results(&mut c, alex).await?;
     let fact_id: String = sqlx::query_scalar("select fact_id from genome_finding where src_id = $1")
         .bind(w.s("slco1b1"))
         .fetch_one(&mut *c)
@@ -126,5 +132,32 @@ async fn a_cursor_from_before_a_withdrawal_is_refused() -> R {
     assert_eq!(e["code"], "bad_input", "{e}");
     // A fresh call works.
     cl.call_tool("search_observations", args).await?.ok();
+    Ok(())
+}
+
+/// A withdrawal whose transaction began before the first page and commits after it is a change after
+/// the first page: its cursor is refused, though the withdrawal's transaction started before the page.
+#[tokio::test]
+async fn a_withdrawal_in_flight_at_the_first_page_refuses_its_cursor() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    many_results(&mut c, alex).await?;
+    let fact_id: String = sqlx::query_scalar("select fact_id from genome_finding where src_id = $1")
+        .bind(w.s("slco1b1"))
+        .fetch_one(&mut *c)
+        .await?;
+    let cl = w.connect(&w.tok().await?).await?;
+    let args = json!({"profile": "alex", "query": "Analito"});
+    let mut tx = w.db.pool.begin().await?;
+    ownhealth_genome::withdrawal::withdraw(&mut tx, alex, &fact_id, "a lab artefact", None).await?;
+    let first = cl.call_tool("search_observations", args.clone()).await?.ok();
+    let cursor = first["next_cursor"].as_str().map(str::to_string);
+    assert!(cursor.is_some(), "{first}");
+    tx.commit().await?;
+    let mut next = args;
+    next["cursor"] = json!(cursor);
+    let e = cl.call_tool("search_observations", next).await?.err();
+    assert_eq!(e["code"], "bad_input", "{e}");
     Ok(())
 }

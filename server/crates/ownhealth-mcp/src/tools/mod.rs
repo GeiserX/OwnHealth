@@ -619,6 +619,23 @@ pub async fn committed_cutoff(
     profile_id: Uuid,
     at: DateTime<FixedOffset>,
 ) -> ToolResult<DateTime<FixedOffset>> {
+    writers_cutoff(
+        conn,
+        ownhealth_core::cycle_history::CYCLE_WRITE_LOCK_CLASSID,
+        profile_id,
+        at,
+    )
+    .await
+}
+
+/// The latest cutoff `at` or earlier that no writer in flight on `profile_id` under the per-profile
+/// shared advisory lock `classid` can fall before (see [`committed_cutoff`]).
+async fn writers_cutoff(
+    conn: &mut PgConnection,
+    classid: i32,
+    profile_id: Uuid,
+    at: DateTime<FixedOffset>,
+) -> ToolResult<DateTime<FixedOffset>> {
     let writer: Option<DateTime<Utc>> = sqlx::query_scalar(
         "select min(a.xact_start) \
          from pg_stat_activity a \
@@ -632,7 +649,7 @@ pub async fn committed_cutoff(
            and l.objsubid = 2 \
            and l.granted",
     )
-    .bind(ownhealth_core::cycle_history::CYCLE_WRITE_LOCK_CLASSID)
+    .bind(classid)
     .bind(profile_id)
     .fetch_one(conn)
     .await?;
@@ -1283,7 +1300,18 @@ async fn run(
     if as_of.at.is_none() {
         // Pin the cutoff and its day together, so every page of a paginated answer reports the
         // same store even when the floor is ahead of the current clock.
-        let cutoff = current_cutoff(&mut *conn).await?;
+        let mut cutoff = current_cutoff(&mut *conn).await?;
+        // Before any withdrawal or restore of a genome finding in flight on the profile: one that
+        // commits after this page then stamps later than the cutoff, and its next page is refused.
+        if let Some(p) = perm.as_ref() {
+            cutoff = writers_cutoff(
+                &mut *conn,
+                ownhealth_genome::withdrawal::WRITE_LOCK_CLASSID,
+                p.profile.id,
+                cutoff,
+            )
+            .await?;
+        }
         as_of.day = cutoff.date_naive();
         as_of.label = as_of.day.to_string();
         as_of.at = Some(cutoff);

@@ -9,13 +9,30 @@
 use chrono::{DateTime, Utc};
 use ownhealth_core::{Error, Result};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::findings::{FindingRow, finding_out, rows_withdrawn, visible_rows};
 
 /// The longest reason kept, in characters (the cap of every free-text field of the facts file).
 pub const REASON_MAX: usize = 2000;
+
+/// Advisory lock classid every withdrawal and restore takes in shared mode, with `objid =
+/// pg_catalog.hashtext(profile_id::text)`, before it stamps `withdrawn_at` or `restored_at` with
+/// `clock_timestamp()`. MCP pins a first page's cutoff before the start of any such writer in flight
+/// on the profile, so a withdrawal that commits after the first page always stamps later than that
+/// cutoff and [`changed_since`] refuses the next page.
+pub const WRITE_LOCK_CLASSID: i32 = 0x4f48_4757; // "OHGW"
+
+/// Mark this transaction as an in-flight withdrawal writer of `profile_id` (see [`WRITE_LOCK_CLASSID`]).
+async fn claim_write(conn: &mut PgConnection, profile_id: Uuid) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock_shared($1, pg_catalog.hashtext($2::text))")
+        .bind(WRITE_LOCK_CLASSID)
+        .bind(profile_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
 
 /// Whether this database holds the withdrawal table. A backup check builds each profile's state on the
 /// restored dump before any migration runs, so a dump from before migration 0302 has no such table; in
@@ -88,6 +105,8 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
 
 /// Whether a withdrawal of the profile began or ended after `at`. A paged read pinned at `at` then no
 /// longer holds the findings the person allows now: its next page is refused rather than resumed.
+/// `at` must be pinned before every withdrawal writer in flight (see [`WRITE_LOCK_CLASSID`]); then a
+/// change that commits after the read always stamps later than `at`.
 pub async fn changed_since(conn: &mut PgConnection, profile_id: Uuid, at: DateTime<Utc>) -> Result<bool> {
     if !on_file(&mut *conn).await? {
         return Ok(false);
@@ -159,15 +178,19 @@ pub async fn withdraw(
             None => Error::NotFound(format!("{fact_id}: not a genome finding of this profile")),
         });
     }
+    // The stamp is taken under the writer lock and at the statement's own instant, never the
+    // transaction's start, so a paged read pinned before this writer sees it as a later change.
+    let mut tx = conn.begin().await?;
+    claim_write(&mut tx, profile_id).await?;
     let (id, at): (Uuid, DateTime<Utc>) = sqlx::query_as(
-        "insert into genome_finding_withdrawal (profile_id, fact_id, reason, withdrawn_by) \
-         values ($1, $2, $3, $4) returning id, withdrawn_at",
+        "insert into genome_finding_withdrawal (profile_id, fact_id, reason, withdrawn_by, withdrawn_at) \
+         values ($1, $2, $3, $4, clock_timestamp()) returning id, withdrawn_at",
     )
     .bind(profile_id)
     .bind(fact_id)
     .bind(&reason)
     .bind(actor)
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         // Two withdrawals raced past the check above; the open-withdrawal index kept the first.
@@ -178,6 +201,7 @@ pub async fn withdraw(
             e.into()
         }
     })?;
+    tx.commit().await?;
     Ok(json!({"fact_id": fact_id, "withdrawal_id": id, "reason": reason, "withdrawn_at": at.to_rfc3339()}))
 }
 
@@ -193,16 +217,21 @@ pub async fn restore(
     actor: Option<Uuid>,
 ) -> Result<Value> {
     check_fact_id(fact_id)?;
+    // stamped as a withdrawal is: under the writer lock, at the statement's own instant
+    let mut tx = conn.begin().await?;
+    claim_write(&mut tx, profile_id).await?;
     let at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "update genome_finding_withdrawal set restored_at = greatest(now(), withdrawn_at), restored_by = $4 \
-         where id = $3 and profile_id = $1 and fact_id = $2 and restored_at is null returning restored_at",
+        "update genome_finding_withdrawal set restored_at = greatest(clock_timestamp(), withdrawn_at), \
+         restored_by = $4 where id = $3 and profile_id = $1 and fact_id = $2 and restored_at is null \
+         returning restored_at",
     )
     .bind(profile_id)
     .bind(fact_id)
     .bind(withdrawal_id)
     .bind(actor)
-    .fetch_optional(&mut *conn)
+    .fetch_optional(&mut *tx)
     .await?;
+    tx.commit().await?;
     if let Some(at) = at {
         return Ok(json!({"fact_id": fact_id, "withdrawal_id": withdrawal_id, "restored_at": at.to_rfc3339()}));
     }
