@@ -1836,10 +1836,10 @@ async fn a_zero_padded_pos_hides_no_deletion_from_the_scan() -> R {
     let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
     let mut answers = Vec::new();
     for (slug, sample, fp, zeros) in [("carmen", "DL-01", "2", 0), ("lucia", "DL-02", "1", 300)] {
-        let calls = edited_vcf(&format!("{slug}.vcf.gz"), &[deletion.clone()], |l| {
+        let calls = edited_vcf(&format!("{slug}.vcf.gz"), std::slice::from_ref(&deletion), |l| {
             l.replacen(&format!("\t{start}\t"), &format!("\t{}{start}\t", "0".repeat(zeros)), 1)
         })?;
-        let gvcf = write_vcf(&format!("{slug}.g.vcf.gz"), &[block.clone()], "SAMPLE")?;
+        let gvcf = write_vcf(&format!("{slug}.g.vcf.gz"), std::slice::from_ref(&block), "SAMPLE")?;
         seed_raw(
             &e,
             &mut c,
