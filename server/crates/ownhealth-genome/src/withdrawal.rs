@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-use crate::findings::{FindingRow, finding_out, rows_withdrawn, visible_rows};
+use crate::findings::{FindingRow, dedupe, finding_out, rows_withdrawn, visible_rows};
 
 /// The longest reason kept, in characters (the cap of every free-text field of the facts file).
 pub const REASON_MAX: usize = 2000;
@@ -295,16 +295,12 @@ pub async fn list_withdrawn(
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
-    let rows = rows_withdrawn(&mut *conn, profile_id).await?;
+    let rows = dedupe(rows_withdrawn(&mut *conn, profile_id).await?);
     let mut out = Vec::new();
     let mut hidden = 0;
     for (id, fact_id, reason, at) in &reasons {
-        // The newest source of the finding speaks for it, as on the page.
-        let Some(row) = rows
-            .iter()
-            .filter(|r| &r.fact_id == fact_id)
-            .max_by_key(|r| r.imported_at)
-        else {
+        // The effective source of the finding speaks for it, as on the page.
+        let Some(row) = rows.iter().find(|r| &r.fact_id == fact_id) else {
             continue;
         };
         if withheld(row) {

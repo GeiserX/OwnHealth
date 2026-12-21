@@ -29,7 +29,7 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind, majority, set_genome_switches};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::{Error, Result as CoreResult};
-use ownhealth_genome::findings::{current_rows_of, visible_rows};
+use ownhealth_genome::findings::{current_rows_of, dedupe, visible_rows};
 use ownhealth_genome::{EVIDENCE, FindingsQuery, Gate, NOTICE, VariantQuery, gate_for, withheld_reason};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -406,10 +406,10 @@ async fn finding_writer(
         .require(&mut *tx, p, Some("read:genome"), Some("write"))
         .await?;
     let gate = gate(rt, &mut *tx, &perm, principal).await?;
-    // Only the finding's current rows count: an older sensitive row superseded by a normal one does not
-    // hide the finding the page shows.
-    let withheld = current_rows_of(&mut *tx, perm.profile.id, fact_id)
-        .await?
+    // Apply the same effective-row selection as the overview: a lower-confidence sensitive source
+    // does not block withdrawing or restoring a higher-confidence normal row, while effectively
+    // withheld findings stay inaccessible.
+    let withheld = dedupe(current_rows_of(&mut *tx, perm.profile.id, fact_id).await?)
         .iter()
         .any(|r| withheld_reason(r, &gate).is_some());
     if withheld {
