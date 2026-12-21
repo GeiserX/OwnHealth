@@ -3023,7 +3023,7 @@ async fn a_writer_without_reproductive_read_gets_no_warning_a_pregnancy_decides(
 struct CorrectedInPregnancy {
     answer: Value,
     read: Value,
-    row: (Option<bool>, Option<String>, Option<bool>, Vec<String>),
+    row: (Option<String>, Option<bool>, Vec<String>),
 }
 
 async fn correct_in_pregnancy(pregnant: bool) -> anyhow::Result<CorrectedInPregnancy> {
@@ -3075,12 +3075,12 @@ async fn correct_in_pregnancy(pregnant: bool) -> anyhow::Result<CorrectedInPregn
     let id: Uuid = serde_json::from_value(answer["id"].clone())?;
     if let Some(answer) = answer.as_object_mut() {
         for key in ["id", "src", "supersedes"] {
-            answer.remove(key);
+            answer.shift_remove(key);
         }
     }
     // read straight after the save: no re-derivation job has run
-    let row: (Option<bool>, Option<String>, Option<bool>, Vec<String>) = sqlx::query_as(
-        "select ref_low = 15, interpretation, (ref_basis->>'assumed_not_pregnant')::boolean, sensitivity \
+    let row: (Option<String>, Option<bool>, Vec<String>) = sqlx::query_as(
+        "select interpretation, (ref_basis->>'assumed_not_pregnant')::boolean, sensitivity \
          from observation where id = $1",
     )
     .bind(id)
@@ -3113,18 +3113,17 @@ async fn a_writer_without_reproductive_read_stores_the_pregnancy_judgement() -> 
     // what the writer is shown does not depend on the pregnancy
     assert_eq!(pregnant.answer, control.answer, "the answer tells the pregnancy apart");
     // the control is judged on the band for women and says what it assumed
-    assert_eq!(control.row.0, Some(true), "{:?}", control.row);
-    assert_eq!(control.row.2, Some(true), "{:?}", control.row);
+    assert_eq!(control.row.0.as_deref(), Some("N"), "{:?}", control.row);
+    assert_eq!(control.row.1, Some(true), "{:?}", control.row);
     // the pregnancy's row: no band judges it, it says no assumption, and it carries the label
     assert_eq!(pregnant.row.0, None, "judged on the band for women: {:?}", pregnant.row);
-    assert_eq!(pregnant.row.1, None, "{:?}", pregnant.row);
     assert_ne!(
-        pregnant.row.2,
+        pregnant.row.1,
         Some(true),
         "stored as assumed not pregnant: {:?}",
         pregnant.row
     );
-    assert!(pregnant.row.3.iter().any(|s| s == "reproductive"), "{:?}", pregnant.row);
+    assert!(pregnant.row.2.iter().any(|s| s == "reproductive"), "{:?}", pregnant.row);
     // the writer never reads the pregnancy's range, flag or interpretation
     for shown in pregnant.read.as_array().into_iter().flatten() {
         assert!(

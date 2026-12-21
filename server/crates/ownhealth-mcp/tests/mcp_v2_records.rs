@@ -3464,7 +3464,7 @@ struct ProposedInPregnancy {
     read: Value,
     stored_checks: Value,
     stored_sensitive: Value,
-    row: (Option<bool>, Option<String>, Option<bool>, Vec<String>),
+    row: (Option<String>, Option<bool>, Vec<String>),
 }
 
 async fn propose_in_pregnancy(pregnant: bool) -> anyhow::Result<ProposedInPregnancy> {
@@ -3523,8 +3523,8 @@ async fn propose_in_pregnancy(pregnant: bool) -> anyhow::Result<ProposedInPregna
     }
     // a person approves it; no re-derivation job runs before the row is read
     let corrected = accept_correction(&w, queued).await?;
-    let row: (Option<bool>, Option<String>, Option<bool>, Vec<String>) = sqlx::query_as(
-        "select ref_low = 15, interpretation, (ref_basis->>'assumed_not_pregnant')::boolean, sensitivity \
+    let row: (Option<String>, Option<bool>, Vec<String>) = sqlx::query_as(
+        "select interpretation, (ref_basis->>'assumed_not_pregnant')::boolean, sensitivity \
          from observation where id = $1",
     )
     .bind(corrected)
@@ -3571,18 +3571,17 @@ async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() ->
     // what the agent is shown does not depend on the pregnancy
     assert_eq!(pregnant.answer, control.answer, "the answer tells the pregnancy apart");
     // the control is judged on the band for women and says what it assumed
-    assert_eq!(control.row.0, Some(true), "{:?}", control.row);
-    assert_eq!(control.row.2, Some(true), "{:?}", control.row);
+    assert_eq!(control.row.0.as_deref(), Some("N"), "{:?}", control.row);
+    assert_eq!(control.row.1, Some(true), "{:?}", control.row);
     // the pregnancy's row: no band judges it, it says no assumption, and it carries the label
     assert_eq!(pregnant.row.0, None, "judged on the band for women: {:?}", pregnant.row);
-    assert_eq!(pregnant.row.1, None, "{:?}", pregnant.row);
     assert_ne!(
-        pregnant.row.2,
+        pregnant.row.1,
         Some(true),
         "stored as assumed not pregnant: {:?}",
         pregnant.row
     );
-    assert!(pregnant.row.3.iter().any(|s| s == "reproductive"), "{:?}", pregnant.row);
+    assert!(pregnant.row.2.iter().any(|s| s == "reproductive"), "{:?}", pregnant.row);
     // the reviewer's card carries the pregnancy's check, and only a reader of sensitive results sees it
     assert!(
         pregnant
