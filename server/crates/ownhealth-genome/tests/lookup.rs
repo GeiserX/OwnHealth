@@ -72,7 +72,7 @@ fn strip_src(v: &mut Value) {
         if let Some(items) = v.get_mut(key).and_then(Value::as_array_mut) {
             for item in items {
                 if let Some(obj) = item.as_object_mut() {
-                    obj.remove("src");
+                    obj.shift_remove("src");
                 }
             }
         }
