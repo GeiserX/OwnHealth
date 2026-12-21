@@ -45,15 +45,15 @@ pub mod units;
 
 pub use store::{
     AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
-    ValueSource, add_alias, age_at, carried_ucum_for, derive_canonical_fields, explicit_ucum, has_fhir_bounds, judge,
-    known_sex, normalize_correction, normalize_correction_edited, normalize_pdf_row, normalize_received_row,
-    normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text, range_language, read_basis, received,
-    rederive, register, register_sent_ranges, report_provider, resolve_stored_range, resource_language, row_received,
-    stored_basis, stored_value_ucum, value_ucum,
+    ValueSource, add_alias, age_at, carried_ucum_for, derive_canonical_fields, enqueue_outdated, explicit_ucum,
+    has_fhir_bounds, judge, known_sex, normalize_correction, normalize_correction_edited, normalize_pdf_row,
+    normalize_received_row, normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text, range_language,
+    read_basis, received, rederive, register, register_sent_ranges, report_provider, resolve_stored_range,
+    resource_language, row_received, stored_basis, stored_value_ucum, value_ucum,
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.7";
+pub const NORMALIZER_VERSION: &str = "0.1.8";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -1051,6 +1051,14 @@ pub fn interpretation(x: &JudgeIn<'_>) -> (Option<String>, Vec<Check>) {
     (interp.map(String::from), checks)
 }
 
+/// True when `value`, in the canonical unit of `alias_group`, is outside that group's plausibility
+/// limits (the `plausibility` check a derivation runs). An unknown group checks nothing.
+pub(crate) fn implausible_in(alias_group: &str, value: Decimal) -> bool {
+    tables::groups()
+        .get(alias_group)
+        .is_some_and(|g| plausibility(value, g, "").iter().any(|c| !c.ok))
+}
+
 fn plausibility(v: Decimal, g: &tables::Group, unit: &str) -> Vec<Check> {
     let inside = |x: Decimal| {
         (g.plaus_low.is_none_or(|lo| x >= lo) || (g.zero_ok && x.is_zero())) && g.plaus_high.is_none_or(|hi| x <= hi)
@@ -1275,6 +1283,7 @@ mod tests {
             unit_cleared: false,
             unit_display_only: false,
             keep_method: false,
+            method_derived: false,
         };
         let (low, high) = (Some(Decimal::from(70)), Some(Decimal::from(100)));
         let mg = basis(Some("mg/dL"));
