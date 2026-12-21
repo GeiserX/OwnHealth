@@ -2237,10 +2237,7 @@ async fn a_flank_fact_does_not_resolve_an_uncurated_rsid() -> R {
     );
     let fact = flank_trait_fact("chr17", "NBR2", "ga4gh:VA.flank-rsid", "rs999000101", None, pos, "G");
     let mut answers = Vec::new();
-    for (slug, sample, fp, extra) in [
-        ("carmen", "DL-01", "2", vec![]),
-        ("lucia", "DL-02", "1", vec![fact]),
-    ] {
+    for (slug, sample, fp, extra) in [("carmen", "DL-01", "2", vec![]), ("lucia", "DL-02", "1", vec![fact])] {
         let mut doc = facts(sample, "wgs", &fp.repeat(37));
         if let Some(all) = doc["facts"].as_array_mut() {
             all.extend(extra);
@@ -2249,7 +2246,10 @@ async fn a_flank_fact_does_not_resolve_an_uncurated_rsid() -> R {
         answers.push(whole_answer(&e, &mut c, e.profile(slug), &closed(), rsid("rs999000101")).await?);
     }
     assert_eq!(answers[1], answers[0], "flank fact changed the closed rsID answer");
-    assert_eq!(answers[0].as_ref().err().map(|v| &v["code"]), Some(&json!("rsid_unknown")));
+    assert_eq!(
+        answers[0].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("rsid_unknown"))
+    );
     let opened = look(&e, &mut c, e.profile("lucia"), &open(), rsid("rs999000101")).await?;
     assert_eq!(state(&opened), "alt", "{opened}");
     Ok(())
@@ -2270,12 +2270,17 @@ async fn a_flank_fact_does_not_resolve_transcript_hgvs() -> R {
         "inside the BRCA1 flank"
     );
     let query = "NM_999999.1:c.42A>G";
-    let fact = flank_trait_fact("chr17", "NBR2", "ga4gh:VA.flank-hgvs", "rs999000102", Some(query), pos, "G");
+    let fact = flank_trait_fact(
+        "chr17",
+        "NBR2",
+        "ga4gh:VA.flank-hgvs",
+        "rs999000102",
+        Some(query),
+        pos,
+        "G",
+    );
     let mut answers = Vec::new();
-    for (slug, sample, fp, extra) in [
-        ("carmen", "DL-01", "2", vec![]),
-        ("lucia", "DL-02", "1", vec![fact]),
-    ] {
+    for (slug, sample, fp, extra) in [("carmen", "DL-01", "2", vec![]), ("lucia", "DL-02", "1", vec![fact])] {
         let mut doc = facts(sample, "wgs", &fp.repeat(37));
         if let Some(all) = doc["facts"].as_array_mut() {
             all.extend(extra);
@@ -2284,7 +2289,10 @@ async fn a_flank_fact_does_not_resolve_transcript_hgvs() -> R {
         answers.push(whole_answer(&e, &mut c, e.profile(slug), &closed(), hgvs(query)).await?);
     }
     assert_eq!(answers[1], answers[0], "flank fact changed the closed HGVS answer");
-    assert_eq!(answers[0].as_ref().err().map(|v| &v["code"]), Some(&json!("hgvs_unresolved")));
+    assert_eq!(
+        answers[0].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("hgvs_unresolved"))
+    );
     let opened = look(&e, &mut c, e.profile("lucia"), &open(), hgvs(query)).await?;
     assert_eq!(state(&opened), "alt", "{opened}");
     Ok(())
@@ -2317,9 +2325,15 @@ async fn a_record_ending_in_the_flank_is_withheld_from_region_answers() -> R {
         region_answers.push(whole_answer(&e, &mut c, p, &closed(), region(&q)).await?);
         site_answers.push(whole_answer(&e, &mut c, p, &closed(), hgvs(&chr17(anchor))).await?);
     }
-    assert_eq!(region_answers[1], region_answers[0], "record ending in the flank changed the closed region answer");
+    assert_eq!(
+        region_answers[1], region_answers[0],
+        "record ending in the flank changed the closed region answer"
+    );
     assert_eq!(region_answers[0].as_ref().ok().map(|v| &v["records"]), Some(&json!([])));
-    assert_eq!(site_answers[1], site_answers[0], "record ending in the flank changed the closed site answer");
+    assert_eq!(
+        site_answers[1], site_answers[0],
+        "record ending in the flank changed the closed site answer"
+    );
     let open_a = look(&e, &mut c, e.profile("carmen"), &open(), region(&q)).await?;
     let open_b = look(&e, &mut c, e.profile("lucia"), &open(), region(&q)).await?;
     assert_eq!(open_a["records"][0]["alts"], json!(["CG"]), "{open_a}");
@@ -2356,7 +2370,15 @@ async fn a_carrier_flank_fact_and_record_stay_hidden_under_the_minor_gate() -> R
             && spans_overlapping("chr7", anchor - FLANK, anchor + FLANK).is_empty(),
         "anchor is outside every flank"
     );
-    let fact = flank_trait_fact("chr7", "ASZ1", "ga4gh:VA.cftr-flank-rsid", "rs999000104", None, fact_pos, "G");
+    let fact = flank_trait_fact(
+        "chr7",
+        "ASZ1",
+        "ga4gh:VA.cftr-flank-rsid",
+        "rs999000104",
+        None,
+        fact_pos,
+        "G",
+    );
     let q = format!("chr7:{}-{}", anchor - 10, anchor);
     let mut rsid_answers = Vec::new();
     let mut region_answers = Vec::new();
@@ -2382,8 +2404,14 @@ async fn a_carrier_flank_fact_and_record_stay_hidden_under_the_minor_gate() -> R
         rsid_answers.push(whole_answer(&e, &mut c, p, &minor, rsid("rs999000104")).await?);
         region_answers.push(whole_answer(&e, &mut c, p, &minor, region(&q)).await?);
     }
-    assert_eq!(rsid_answers[1], rsid_answers[0], "carrier flank fact changed the minor rsID answer");
-    assert_eq!(rsid_answers[0].as_ref().err().map(|v| &v["code"]), Some(&json!("rsid_unknown")));
+    assert_eq!(
+        rsid_answers[1], rsid_answers[0],
+        "carrier flank fact changed the minor rsID answer"
+    );
+    assert_eq!(
+        rsid_answers[0].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("rsid_unknown"))
+    );
     assert_eq!(
         region_answers[1], region_answers[0],
         "record ending in the carrier flank changed the minor region answer"
@@ -2423,7 +2451,15 @@ async fn facts_and_records_just_outside_the_flank_answer_normally() -> R {
         brca_fact_pos,
         "G",
     );
-    let cftr_fact = flank_trait_fact("chr7", "ASZ1", "ga4gh:VA.cftr-outside", "rs999000106", None, cftr_fact_pos, "G");
+    let cftr_fact = flank_trait_fact(
+        "chr7",
+        "ASZ1",
+        "ga4gh:VA.cftr-outside",
+        "rs999000106",
+        None,
+        cftr_fact_pos,
+        "G",
+    );
     let brca_fid = brca_fact["id"].as_str().unwrap_or_default().to_string();
     let cftr_fid = cftr_fact["id"].as_str().unwrap_or_default().to_string();
 
@@ -2469,7 +2505,14 @@ async fn facts_and_records_just_outside_the_flank_answer_normally() -> R {
     assert_eq!(state(&cftr_rsid), "alt", "{cftr_rsid}");
     assert_eq!(cftr_rsid["cited_by_findings"], json!([cftr_fid]), "{cftr_rsid}");
 
-    let cftr_reg = look(&e, &mut c, p, &minor, region(&format!("chr7:{}-{}", cftr_mnv_pos - 5, cftr_mnv_pos))).await?;
+    let cftr_reg = look(
+        &e,
+        &mut c,
+        p,
+        &minor,
+        region(&format!("chr7:{}-{}", cftr_mnv_pos - 5, cftr_mnv_pos)),
+    )
+    .await?;
     assert_eq!(cftr_reg["records"].as_array().map(Vec::len), Some(1), "{cftr_reg}");
     assert_eq!(cftr_reg["records"][0]["alts"], json!(["CG"]), "{cftr_reg}");
     Ok(())
