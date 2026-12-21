@@ -40,6 +40,11 @@ use crate::vcf::{MAX_LINE, Record};
 const WORDING: &str = include_str!("../../../../data/genome/clinvar_alerts.json");
 /// An upgrade alerts from this many ClinVar review stars.
 pub const ALERT_MIN_STARS: i16 = 1;
+/// A dataset's snapshot row for a record no comparison has told yet, because only withdrawn findings
+/// named it at the dataset's first comparison: the genome file stays its baseline, so the first
+/// comparison after a restore reads it as a first comparison would. Never a classification: the
+/// current-classification read skips it.
+const FACTS_BASELINE: &str = "ownhealth:facts_file";
 /// Fact categories that state a P/LP variant.
 pub const PLP_CATEGORIES: [&str; 3] = ["monogenic_pathogenic", "acmg_sf", "carrier"];
 pub const EVENT_KINDS: [&str; 7] = [
@@ -932,7 +937,7 @@ async fn diff_dataset(
     let first_run = prev_date.is_none();
     let release_from = match prev_date {
         Some(d) => Some(d.to_string()),
-        None => facts_release,
+        None => facts_release.clone(),
     };
     let release_to = date.to_string();
     let profile = get_profile(&mut tx, ds.profile_id)
@@ -957,15 +962,22 @@ async fn diff_dataset(
         // A record only withdrawn findings name makes no event while they are withdrawn, and its
         // baseline stays what it was before: after a restore, an unchanged release is no change, and a
         // change made meanwhile is still told against what was known before.
+        // With no baseline yet, a first comparison keeps the genome file as the baseline; a later one
+        // leaves the record out, as a record the previous release did not carry.
         if !named.is_empty() && named.iter().all(|s| s.withdrawn) {
-            let (sig, stars) = prev
-                .get(&c.variation_id)
-                .cloned()
-                .unwrap_or_else(|| (c.significance.clone(), c.stars));
-            snapshot.push((c.variation_id, c.gene.clone(), sig, stars));
+            match prev.get(&c.variation_id) {
+                Some((sig, stars)) => snapshot.push((c.variation_id, c.gene.clone(), sig.clone(), *stars)),
+                None if first_run => snapshot.push((c.variation_id, c.gene.clone(), FACTS_BASELINE.into(), 0)),
+                None => {}
+            }
             continue;
         }
         snapshot.push((c.variation_id, c.gene.clone(), c.significance.clone(), c.stars));
+        // A record whose baseline is still the genome file is compared as on a first comparison.
+        let from_facts = prev.get(&c.variation_id).is_some_and(|(sig, _)| sig == FACTS_BASELINE);
+        let first_run = first_run || from_facts;
+        let prev_class = prev.get(&c.variation_id).filter(|_| !from_facts);
+        let release_from = if from_facts { &facts_release } else { &release_from };
         let mut matches: Vec<&FactSite> = named.into_iter().filter(|s| !s.withdrawn).collect();
         matches.sort_by_key(|s| !s.plp);
         let fact = matches.first().copied();
@@ -975,17 +987,14 @@ async fn diff_dataset(
                 stars: f.stars,
             })
         } else {
-            prev.get(&c.variation_id).map(|(sig, stars)| Before {
+            prev_class.map(|(sig, stars)| Before {
                 class: class_of(sig),
                 stars: Some(*stars),
             })
         };
         let new_class = class_of(&c.significance);
         // A move inside one class (Pathogenic to Likely_pathogenic, same stars) is still a change.
-        let moved = !first_run
-            && prev
-                .get(&c.variation_id)
-                .is_some_and(|(sig, _)| !same_significance(sig, &c.significance));
+        let moved = !first_run && prev_class.is_some_and(|(sig, _)| !same_significance(sig, &c.significance));
         let Some(kind) =
             event_kind(old.as_ref(), new_class, c.stars, first_run).or(moved.then_some("significance_changed"))
         else {
@@ -1011,7 +1020,7 @@ async fn diff_dataset(
             None => json!({"in_previous_release": false}),
             Some(o) => {
                 let mut m = json!({"class": o.class, "stars": o.stars});
-                if !first_run && let Some((sig, _)) = prev.get(&c.variation_id) {
+                if !first_run && let Some((sig, _)) = prev_class {
                     m["significance"] = json!(sig);
                 }
                 if let Some(f) = fact {
@@ -1036,7 +1045,7 @@ async fn diff_dataset(
         .bind(carrier)
         .bind(&old_json)
         .bind(&new_json)
-        .bind(&release_from)
+        .bind(release_from)
         .bind(&release_to)
         .bind(alerted)
         .fetch_one(&mut *tx)
@@ -1186,10 +1195,11 @@ pub async fn now_by_variation(
         "select c.variation_id, c.significance, c.stars, c.release_date, c.gene from clinvar_carried c \
          join genome_dataset d on d.id = c.dataset_id where d.profile_id = $1 and d.status = 'current' \
          and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
-         and c.release_date <= $2 order by c.release_date, c.variation_id",
+         and c.release_date <= $2 and c.significance <> $3 order by c.release_date, c.variation_id",
     )
     .bind(profile_id)
     .bind(as_of)
+    .bind(FACTS_BASELINE)
     .fetch_all(conn)
     .await?;
     Ok(rows

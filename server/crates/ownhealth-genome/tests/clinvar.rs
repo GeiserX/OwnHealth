@@ -880,6 +880,50 @@ async fn a_change_made_while_withdrawn_is_told_after_the_restore() -> R {
     Ok(())
 }
 
+/// Alex's CFTR carrier finding: a P/LP finding his calls VCF carries, ClinVar record 7105.
+async fn cftr_fact(c: &mut PgConnection, alex: Uuid) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar(
+        "select fact_id from genome_finding where profile_id = $1 and gene = 'CFTR' and status = 'current' limit 1",
+    )
+    .bind(alex)
+    .fetch_one(c)
+    .await?)
+}
+
+/// A P/LP finding withdrawn before the dataset's first ClinVar comparison keeps the genome file as its
+/// baseline: a downgrade made while it was withdrawn is told after the restore, as the first comparison
+/// would have told it.
+#[tokio::test]
+async fn a_finding_withdrawn_before_the_first_comparison_keeps_the_imported_baseline() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    seed_alex(&e, &mut c).await?;
+    let alex = e.profile("alex");
+    let cftr = cftr_fact(&mut c, alex).await?;
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &cftr, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+    // The first comparison: CFTR's record went from Pathogenic (the genome file) to a VUS.
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &cftr, wid, None).await?;
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+    let kinds: Vec<(String, Option<String>)> = sqlx::query_as(
+        "select kind, release_from from genome_event where profile_id = $1 and variation_id = 7105 order by release_to",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(
+        kinds,
+        vec![("downgraded_from_plp".to_string(), Some("2026-09-28".to_string()))]
+    );
+    Ok(())
+}
+
 /// Retract Alex's genome file of `assay` the way the retract route does: the open items of the file
 /// are handed over or dismissed, then the file is retracted.
 /// A retraction of the assay's genome file, in one transaction as the route runs it.
