@@ -190,6 +190,15 @@
       "it": "Non valutato",
       "pt": "Não avaliado"
     },
+    "side.unreadable": {
+      "en": "Not checked: the stored genome file cannot be read",
+      "es": "No comprobado: el archivo genómico guardado no se puede leer",
+      "de": "Nicht geprüft: die gespeicherte Genomdatei kann nicht gelesen werden",
+      "fr": "Non vérifié : le fichier génomique enregistré ne peut pas être lu",
+      "ca": "No comprovat: el fitxer genòmic desat no es pot llegir",
+      "it": "Non verificato: il file genomico salvato non può essere letto",
+      "pt": "Não verificado: o ficheiro genómico guardado não pode ser lido"
+    },
     "side.not_read": {
       "en": "Not assessed: part of the file is not read yet",
       "es": "No evaluado: parte del archivo aún no se ha leído",
@@ -198,6 +207,15 @@
       "ca": "No avaluat: part del fitxer encara no s'ha llegit",
       "it": "Non valutato: parte del file non è ancora stata letta",
       "pt": "Não avaliado: parte do ficheiro ainda não foi lida"
+    },
+    "import_again_unreadable": {
+      "en": "The stored genome file of {name} can no longer be read, so the genes with no finding for {name} are not checked: this is not a negative result, and no risk figure rests on it. Importing the same file again lets OwnHealth read it.",
+      "es": "El archivo genómico guardado de {name} ya no se puede leer, así que los genes sin hallazgo de {name} no están comprobados: no es un resultado negativo y ninguna cifra de riesgo se basa en él. Importar de nuevo el mismo archivo permite a OwnHealth leerlo.",
+      "de": "Die gespeicherte Genomdatei von {name} kann nicht mehr gelesen werden, daher sind die Gene ohne Befund bei {name} nicht geprüft: Das ist kein negatives Ergebnis, und keine Risikozahl stützt sich darauf. Ein erneuter Import derselben Datei lässt OwnHealth sie lesen.",
+      "fr": "Le fichier génomique enregistré de {name} ne peut plus être lu, donc les gènes sans résultat pour {name} ne sont pas vérifiés : ce n'est pas un résultat négatif, et aucun chiffre de risque ne repose dessus. Un nouvel import du même fichier permet à OwnHealth de le lire.",
+      "ca": "El fitxer genòmic desat de {name} ja no es pot llegir, així que els gens sense troballa de {name} no estan comprovats: no és un resultat negatiu i cap xifra de risc s'hi basa. Una nova importació del mateix fitxer permet a OwnHealth llegir-lo.",
+      "it": "Il file genomico salvato di {name} non può più essere letto, quindi i geni senza risultato per {name} non sono verificati: non è un risultato negativo e nessuna cifra di rischio si basa su di esso. Una nuova importazione dello stesso file permette a OwnHealth di leggerlo.",
+      "pt": "O ficheiro genómico guardado de {name} já não pode ser lido, por isso os genes sem resultado de {name} não estão verificados: não é um resultado negativo e nenhum valor de risco se baseia nele. Uma nova importação do mesmo ficheiro permite ao OwnHealth lê-lo."
     },
     "import_again": {
       "en": "The genome file of {name} holds structural findings that an older OwnHealth did not read. Importing the same file again reads them; until then, the genes they name read as not assessed.",

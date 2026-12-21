@@ -4,7 +4,8 @@
 mod common;
 
 use common::{R, env};
-use ownhealth_genome::couple::{join, load_person};
+use ownhealth_core::blobs::BlobOwner;
+use ownhealth_genome::couple::{join, load_person, text};
 use ownhealth_genome::{Gate, fact_id, synthetic};
 use serde_json::{Value, json};
 
@@ -171,5 +172,127 @@ async fn an_unread_structural_finding_is_never_read_as_not_detected() -> R {
         .unwrap_or_default();
     assert!(matches!(row["a"]["state"].as_str(), Some("carrier")), "{row}");
     assert!(couple.import_again.is_empty(), "{:?}", couple.import_again);
+    Ok(())
+}
+
+/// A current dataset whose stored file the store lost may hold structural findings that were never read,
+/// in any gene. That side is "not checked" with the hint to import the file again, never "not detected",
+/// even where the file's coverage says the gene was assessed.
+#[tokio::test]
+async fn a_lost_facts_file_is_not_checked_never_a_negative() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let cn = "ga4gh:CN.synthetic-smn1-exon7-del";
+    let mut alex_doc = synthetic::alex_facts();
+    for row in alex_doc["coverage"].as_array_mut().into_iter().flatten() {
+        if row["id"] == "SMN1" {
+            row["state"] = json!("assessed");
+            if let Some(o) = row.as_object_mut() {
+                o.shift_remove("reason");
+            }
+        }
+    }
+    e.seed(&mut c, "alex", &alex_doc, &[]).await?;
+    e.seed(&mut c, "sam", &with(synthetic::sam_facts(), smn1_deletion(cn)), &[])
+        .await?;
+    let open = Gate::new(true, false);
+    let smn1 = |rows: &[Value]| rows.iter().find(|r| r["gene"] == "SMN1").cloned().unwrap_or_default();
+    let sam = load_person(&mut c, &e.blobs, e.profile("sam"), "Sam").await?;
+
+    // Positive control: with its file in the store, Alex's whole genome reads SMN1 as not detected.
+    let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
+    let row = smn1(&join(&alex, &sam, &open, &open, "en")?.rows);
+    assert_eq!(row["a"]["state"], "not_detected", "{row}");
+
+    // The store loses Alex's facts file.
+    let sha: String = sqlx::query_scalar(
+        "select encode(facts_blob, 'hex') from genome_dataset where profile_id = $1 and status = 'current'",
+    )
+    .bind(e.profile("alex"))
+    .fetch_one(&mut *c)
+    .await?;
+    assert!(e.blobs.delete(BlobOwner::Profile(e.profile("alex")), &sha)?);
+    let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
+    let couple = join(&alex, &sam, &open, &open, "en")?;
+    let row = smn1(&couple.rows);
+    assert_eq!(row["a"]["state"], "not_assessed", "{row}");
+    assert_eq!(row["a"]["label"], text("side.unreadable", "en", &[]), "{row}");
+    assert_eq!(row["a"]["hint"], "import_again", "{row}");
+    assert_eq!(row["kind"], "ar_one_not_assessed", "{row}");
+    assert!(!row.to_string().contains("not_detected"), "{row}");
+    assert_eq!(couple.import_again.len(), 1, "{:?}", couple.import_again);
+    assert!(couple.import_again[0].contains("Alex"), "{:?}", couple.import_again);
+    Ok(())
+}
+
+/// A current dataset whose stored file is present in the store but no longer parses as JSON may hold
+/// structural findings that were never read, in any gene. That side is "not checked" with the hint to
+/// import the file again, never "not detected", and no 1 in 4 figure rests on it.
+#[tokio::test]
+async fn a_corrupt_facts_file_is_not_checked_never_a_negative() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let cn = "ga4gh:CN.synthetic-smn1-exon7-del";
+    let mut alex_doc = synthetic::alex_facts();
+    for row in alex_doc["coverage"].as_array_mut().into_iter().flatten() {
+        if row["id"] == "SMN1" {
+            row["state"] = json!("assessed");
+            if let Some(o) = row.as_object_mut() {
+                o.shift_remove("reason");
+            }
+        }
+    }
+    let cftr_fact = common::fact_mut(&mut alex_doc, "CFTR").clone();
+    let mut sam_doc = with(synthetic::sam_facts(), smn1_deletion(cn));
+    sam_doc["assay"] = json!({"type": "wgs", "build": "GRCh38", "platform": "Illumina 30x (synthetic)"});
+    if let Some(facts) = sam_doc["facts"].as_array_mut() {
+        facts.push(cftr_fact);
+    }
+    e.seed(&mut c, "alex", &alex_doc, &[]).await?;
+    e.seed(&mut c, "sam", &sam_doc, &[]).await?;
+    let open = Gate::new(true, false);
+    let by_gene = |rows: &[Value], gene: &str| rows.iter().find(|r| r["gene"] == gene).cloned().unwrap_or_default();
+    let sam = load_person(&mut c, &e.blobs, e.profile("sam"), "Sam").await?;
+
+    // Positive control: with a valid stored file, Alex's whole genome reads SMN1 as not detected and
+    // CFTR gives the 1 in 4 figure.
+    let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
+    let before = join(&alex, &sam, &open, &open, "en")?;
+    let smn1 = by_gene(&before.rows, "SMN1");
+    assert_eq!(smn1["a"]["state"], "not_detected", "{smn1}");
+    let cftr = by_gene(&before.rows, "CFTR");
+    assert_eq!(cftr["kind"], "ar_both", "{cftr}");
+    assert_eq!(cftr["risk"], "1/4", "{cftr}");
+
+    // Store non-JSON bytes in the blob store and point Alex's dataset at them: the file is present,
+    // so unread_structural reaches the JSON parse failure branch.
+    let corrupt_sha = e
+        .blobs
+        .put_bytes(BlobOwner::Profile(e.profile("alex")), b"{not valid json")?;
+    let updated = sqlx::query(
+        "update genome_dataset set facts_blob = decode($1, 'hex') where profile_id = $2 and status = 'current'",
+    )
+    .bind(&corrupt_sha)
+    .bind(e.profile("alex"))
+    .execute(&mut *c)
+    .await?;
+    assert_eq!(updated.rows_affected(), 1);
+
+    let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
+    let couple = join(&alex, &sam, &open, &open, "en")?;
+    let smn1 = by_gene(&couple.rows, "SMN1");
+    assert_eq!(smn1["a"]["state"], "not_assessed", "{smn1}");
+    assert_eq!(smn1["a"]["label"], text("side.unreadable", "en", &[]), "{smn1}");
+    assert_eq!(smn1["a"]["hint"], "import_again", "{smn1}");
+    assert_eq!(smn1["kind"], "ar_one_not_assessed", "{smn1}");
+    for r in &couple.rows {
+        assert_ne!(r["a"]["state"], "not_detected", "{r}");
+        assert!(!r.to_string().contains("not_detected"), "{r}");
+    }
+    let cftr = by_gene(&couple.rows, "CFTR");
+    assert_eq!(cftr["kind"], "ar_both_no_figure", "{cftr}");
+    assert_eq!(cftr["risk"], Value::Null, "{cftr}");
+    assert_eq!(couple.import_again.len(), 1, "{:?}", couple.import_again);
+    assert!(couple.import_again[0].contains("Alex"), "{:?}", couple.import_again);
     Ok(())
 }
