@@ -545,6 +545,78 @@ async fn a_superseded_value_passes_its_cited_pages_to_its_successor() -> R {
     Ok(())
 }
 
+/// A citation lands only on a live value (#469). One written while a supersession runs either holds the
+/// row until it commits, and the successor then gets it, or finds the row already replaced and is
+/// refused, so a page confirmed by a PDF import is never left on a superseded version alone.
+#[tokio::test]
+async fn a_citation_lands_on_a_live_value_and_reaches_its_successor() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let p = f.profile("alex");
+    let glucose = move |v: &str| obs_with(p, v, "glucose", "2345-7", "2026-09-14");
+    let first = commit_observation(
+        &mut c,
+        &glucose("95"),
+        &manual_src().into(),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let next = supersede_observation(
+        &mut c,
+        first.id,
+        &glucose("96"),
+        &manual_src().into(),
+        "person",
+        "typo",
+        None,
+    )
+    .await?;
+
+    // already replaced: not live, and a citation on it is refused
+    assert!(!ownhealth_core::dedup::lock_live_observation(&mut c, first.id).await?);
+    let late = ownhealth_core::provenance::create_src(&mut c, &manual_src()).await?;
+    let refused = ownhealth_core::dedup::link_observation(&mut c, first.id, &late, None).await;
+    assert!(matches!(refused, Err(Error::Lifecycle(_))), "{refused:?}");
+
+    // cited first, inside an open transaction: the supersession waits for it, then carries the page
+    let mut a = db.pool.acquire().await?;
+    let mut tx = a.begin().await?;
+    let cited = ownhealth_core::provenance::create_src(&mut tx, &manual_src()).await?;
+    ownhealth_core::dedup::link_observation(&mut tx, next.id, &cited, None).await?;
+    let pool = db.pool.clone();
+    let replace = tokio::spawn(async move {
+        let mut b = pool.acquire().await.map_err(ownhealth_core::Error::from)?;
+        supersede_observation(
+            &mut b,
+            next.id,
+            &glucose("97"),
+            &manual_src().into(),
+            "person",
+            "typo",
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !replace.is_finished(),
+        "the supersession did not wait for the citation's transaction"
+    );
+    tx.commit().await?;
+    let third = replace.await??;
+    let carried: Vec<String> = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
+        .bind(third.id)
+        .fetch_all(&mut *c)
+        .await?;
+    assert_eq!(
+        carried,
+        vec![cited],
+        "the successor lost the page cited while it was being replaced"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn rows_are_immutable_and_corrections_supersede() -> R {
     let db = TestDb::new().await?;

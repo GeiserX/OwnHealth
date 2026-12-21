@@ -5071,3 +5071,254 @@ async fn an_unassigned_identity_item_takes_the_history_head_before_its_move() ->
     assert_eq!(owner, Some(lucia));
     Ok(())
 }
+
+/// A shared relative reaches a child's profile that has no login, when the caller is its guardian, so
+/// one copy of the relative serves every descendant (#413). A profile the caller only cares for stays
+/// out of reach, and a profile with no login cannot become an editor.
+#[tokio::test]
+async fn a_guardian_shares_a_relative_with_a_managed_profile_without_a_login() -> R {
+    let a = app().await?;
+    let body = json!({
+        "relationship": "FTH", "shared": true, "display_name": "Ansel Valegrove",
+        "born_date": "1950-03", "death_date": "2020"
+    });
+    let (status, created) = send(&a, "alex", "POST", "/profiles/alex/family", Some(body)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("created link id");
+    let share = format!("/profiles/alex/family/{id}/descendants");
+
+    // carmen has no login and alex only cares for her: no share
+    let (status, reply) = send(
+        &a,
+        "alex",
+        "POST",
+        &share,
+        Some(json!({"profile": "carmen", "relationship": "HUSB"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(
+        send(&a, "alex", "GET", "/profiles/carmen/family", None).await?.1["items"],
+        json!([])
+    );
+
+    // lucia has no login and alex is her guardian: no editor for her, but the link goes through
+    let editor = json!({"profile": "lucia", "relationship": "PGRFTH", "editor": true});
+    let (status, reply) = send(&a, "alex", "POST", &share, Some(editor)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(
+        send(&a, "alex", "GET", "/profiles/lucia/family", None).await?.1["items"],
+        json!([])
+    );
+    let (status, reply) = send(
+        &a,
+        "alex",
+        "POST",
+        &share,
+        Some(json!({"profile": "lucia", "relationship": "PGRFTH"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (status, lucia) = send(&a, "alex", "GET", "/profiles/lucia/family", None).await?;
+    assert_eq!(status, StatusCode::OK, "{lucia}");
+    let row = &lucia["items"][0];
+    assert_eq!(row["relationship"], "PGRFTH");
+    assert_eq!(row["display_name"], "Ansel Valegrove");
+    assert_ne!(row["id"], created["id"]);
+    // sam, lucia's other guardian, reads the same one relative there
+    let (_, from_sam) = send(&a, "sam", "GET", "/profiles/lucia/family", None).await?;
+    assert_eq!(from_sam["items"][0]["id"], row["id"]);
+
+    // a correction from alex's link reaches lucia's: one copy, not two
+    let change = json!({
+        "relationship": "FTH", "shared_revision": created["shared_revision"],
+        "display_name": "Ansel Valegrove", "deceased": true, "notes": "Corrected once for everyone."
+    });
+    let (status, edited) = send(&a, "alex", "PUT", &format!("/profiles/alex/family/{id}"), Some(change)).await?;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let (_, lucia) = send(&a, "alex", "GET", "/profiles/lucia/family", None).await?;
+    assert_eq!(lucia["items"][0]["notes"], "Corrected once for everyone.");
+    Ok(())
+}
+
+/// A guardian's own grant still manages the profile while the guardian also holds an open
+/// break-glass request on it: the emergency access adds reads, it does not take the grant away.
+#[tokio::test]
+async fn a_guardian_with_an_open_emergency_request_still_shares_with_a_managed_profile() -> R {
+    let a = app().await?;
+    let (lucia, alex) = (a.family.profile("lucia"), a.family.user("alex"));
+    sqlx::query("insert into break_glass_contact (profile_id, contact_user_id) values ($1, $2)")
+        .bind(lucia)
+        .bind(alex)
+        .execute(&a.db.pool)
+        .await?;
+    sqlx::query(
+        "insert into break_glass_request (profile_id, contact_user_id, categories, reason, requested_at, \
+         activates_at, owner_feed_at, status, activated_at, expires_at) \
+         values ($1, $2, array['read:summary'], 'Test request', now() - interval '3 days', \
+         now() - interval '1 day', now() - interval '2 days', 'active', now() - interval '1 day', \
+         now() + interval '13 days')",
+    )
+    .bind(lucia)
+    .bind(alex)
+    .execute(&a.db.pool)
+    .await?;
+    let (id, ancestor) = shared_relative_of_alex(&a).await?;
+    let share = format!("/profiles/alex/family/{id}/descendants");
+    let (status, reply) = send(
+        &a,
+        "alex",
+        "POST",
+        &share,
+        Some(json!({"profile": "lucia", "relationship": "PGRFTH"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert_eq!(links_on(&a, lucia, ancestor).await?, 1);
+    Ok(())
+}
+
+/// Alex's shared relative, ready to share on: its link id and its ancestor.
+async fn shared_relative_of_alex(a: &App) -> anyhow::Result<(String, Uuid)> {
+    let body = json!({
+        "relationship": "FTH", "shared": true, "display_name": "Orrin Talbrook",
+        "born_date": "1948-07", "death_date": "2019"
+    });
+    let (status, created) = send(a, "alex", "POST", "/profiles/alex/family", Some(body)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("created link id").to_string();
+    let ancestor: Uuid = sqlx::query_scalar("select ancestor_id from family_member where id = $1")
+        .bind(Uuid::parse_str(&id)?)
+        .fetch_one(&a.db.pool)
+        .await?;
+    Ok((id, ancestor))
+}
+
+/// Wait until some backend waits on a lock `blocker` holds. False when `task` ends first: then it
+/// never waited for `blocker`.
+async fn waits_behind<T>(pool: &sqlx::PgPool, blocker: i32, task: &tokio::task::JoinHandle<T>) -> anyhow::Result<bool> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))",
+        )
+        .bind(blocker)
+        .fetch_one(pool)
+        .await?;
+        if blocked > 0 {
+            return Ok(true);
+        }
+        if task.is_finished() {
+            return Ok(false);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for a lock wait behind pid {blocker}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+async fn links_on(a: &App, profile: Uuid, ancestor: Uuid) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "select count(*) from family_member where profile_id = $1 and ancestor_id = $2 and status = 'current'",
+    )
+    .bind(profile)
+    .bind(ancestor)
+    .fetch_one(&a.db.pool)
+    .await?)
+}
+
+/// A share to a profile without a login rests on the caller's guardian grant on it. When that grant
+/// is revoked while the share is on its way, the share waits for the revocation and is then refused,
+/// as if it had come after it: no link reaches the profile the caller no longer manages.
+#[tokio::test]
+async fn a_share_to_a_managed_profile_waits_for_a_revocation_of_the_grant_and_is_refused() -> R {
+    let a = app().await?;
+    let (id, ancestor) = shared_relative_of_alex(&a).await?;
+    let lucia = a.family.profile("lucia");
+    let alex = a.family.user("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, alex, None, None, "passkey").await?;
+    drop(c);
+
+    // the revocation has run and not committed yet: the share still reads alex as lucia's guardian
+    let mut revoke = a.db.pool.begin().await?;
+    let revoker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *revoke)
+        .await?;
+    assert!(ownhealth_core::access::revoke_grant(&mut revoke, alex, lucia).await?);
+
+    let (rt, uri) = (a.rt.clone(), format!("/profiles/alex/family/{id}/descendants"));
+    let share = tokio::spawn(async move {
+        let body = json!({"profile": "lucia", "relationship": "PGRFTH"});
+        send_with_secret(rt, secret, "POST", &uri, Some(body)).await
+    });
+    assert!(
+        waits_behind(&a.db.pool, revoker, &share).await?,
+        "the share went through without waiting for the revocation of the grant it rests on"
+    );
+    revoke.commit().await?;
+
+    let (status, reply) = share.await??;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(links_on(&a, lucia, ancestor).await?, 0);
+    Ok(())
+}
+
+/// The other order: a share that holds the caller's grant commits its link first, and the revocation
+/// waits for it, then removes the grant.
+#[tokio::test]
+async fn a_revocation_waits_for_a_share_that_holds_the_grant() -> R {
+    let a = app().await?;
+    let (id, ancestor) = shared_relative_of_alex(&a).await?;
+    let lucia = a.family.profile("lucia");
+    let alex = a.family.user("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, alex, None, None, "passkey").await?;
+    drop(c);
+
+    // hold the share once it has its locks: the shared relative's row comes after the grant
+    let mut gate = a.db.pool.begin().await?;
+    let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid() from family_ancestor where id = $1 for update")
+        .bind(ancestor)
+        .fetch_one(&mut *gate)
+        .await?;
+    let (rt, uri) = (a.rt.clone(), format!("/profiles/alex/family/{id}/descendants"));
+    let share = tokio::spawn(async move {
+        let body = json!({"profile": "lucia", "relationship": "PGRFTH"});
+        send_with_secret(rt, secret, "POST", &uri, Some(body)).await
+    });
+    assert!(waits_behind(&a.db.pool, gate_pid, &share).await?, "share ended early");
+    let sharer: i32 = sqlx::query_scalar(
+        "select pid from pg_stat_activity where wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))",
+    )
+    .bind(gate_pid)
+    .fetch_one(&a.db.pool)
+    .await?;
+
+    let pool = a.db.pool.clone();
+    let revoke = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let revoked = ownhealth_core::access::revoke_grant(&mut tx, alex, lucia).await?;
+        tx.commit().await?;
+        anyhow::Ok(revoked)
+    });
+    assert!(
+        waits_behind(&a.db.pool, sharer, &revoke).await?,
+        "the revocation went through while a share still rested on the grant"
+    );
+    gate.rollback().await?;
+
+    let (status, reply) = share.await??;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(revoke.await??);
+    assert_eq!(links_on(&a, lucia, ancestor).await?, 1);
+    let grants: i64 = sqlx::query_scalar("select count(*) from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(alex)
+        .bind(lucia)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert_eq!(grants, 0);
+    Ok(())
+}
