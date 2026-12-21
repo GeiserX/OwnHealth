@@ -745,6 +745,9 @@ pub async fn supersede_record_with_decision(
     let table = new.table();
     // One transaction (a savepoint inside the caller's), as in `supersede_observation`.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    // The writer lock comes before the row lock, as an archive batch takes them: the other way round
+    // the two wait for each other until the server aborts one.
+    crate::lock_set::lock_record_writers(&mut tx, new.common().profile_id, &[table]).await?;
     let old = lifecycle::lock_current(&mut tx, table, old_id).await?;
     if old.get("profile_id").and_then(Value::as_str) != Some(new.common().profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle(

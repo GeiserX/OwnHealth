@@ -2447,6 +2447,113 @@ async fn batch_approval_waits_for_a_record_writer_and_sees_the_record_it_saved()
     Ok(())
 }
 
+/// Wait until a backend of this database waits for a lock of one of `events` (`pg_stat_activity`
+/// names a row lock `transactionid` or `tuple`, an advisory lock `advisory`), `pid` alone when given.
+async fn lock_wait(pool: &sqlx::PgPool, pid: Option<i32>, events: &[&str]) -> anyhow::Result<()> {
+    use std::time::Duration;
+    let events: Vec<String> = events.iter().map(|event| (*event).to_owned()).collect();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and pid <> pg_backend_pid() and ($1::int is null or pid = $1) \
+                 and wait_event_type = 'Lock' and wait_event = any($2))",
+            )
+            .bind(pid)
+            .bind(&events)
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("no backend waited for the lock")?
+}
+
+#[tokio::test]
+async fn a_correction_waits_for_a_batch_that_holds_the_record_writer_lock() -> R {
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+    let app = app().await?;
+    let lab = saved_lab(&app, "92").await?;
+    let condition = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": app.family.profile("alex"), "text": "Dermatitis", "onset": "2026-09-14"}),
+    )?;
+    let manual = || SrcRef::New(SrcIn::manual(Some(app.family.user("alex"))));
+    let saved = add_record(
+        &mut *app.rt.pool.acquire().await?,
+        &condition,
+        &manual(),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let (file, _) = original(&app).await?;
+    let row = json!({
+        "kind":"condition", "source":{"sha256": file["sha256"], "page":1},
+        "fields":{"text":"Dermatitis", "onset":"2026-09-14"}
+    });
+    let path = sidecar_path(&app, &[lab_row(&file["sha256"], "92"), row]).await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_eq!(preview["rows"][1]["outcome"], "exact", "{preview}");
+    // The gate holds the lab row, the first record the batch links: the batch takes the condition
+    // writer lock in its recheck, then stops at the lab row before it reaches the condition row.
+    let mut gate = app.rt.pool.begin().await?;
+    sqlx::query("select 1 from observation where id = $1 for update")
+        .bind(lab)
+        .execute(&mut *gate)
+        .await?;
+    let corrected = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": app.family.profile("alex"), "text": "Contact dermatitis", "onset": "2026-09-14"}),
+    )?;
+    let mut correction = app.rt.pool.begin().await?;
+    let correction_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *correction)
+        .await?;
+    let (batch, corrected, released) = tokio::join!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]}))),
+        async {
+            // Started once the batch holds the writer lock. Taking the condition row first, it would
+            // then wait for that lock while the batch waits for the row: a deadlock the server ends
+            // by aborting one of them. Taking the writer lock first, it waits for the batch alone.
+            lock_wait(&app.rt.pool, None, &["transactionid", "tuple"]).await?;
+            let committed =
+                supersede_record(&mut correction, saved.id, &corrected, &manual(), "person", "corrected").await?;
+            correction.commit().await?;
+            anyhow::Ok(committed)
+        },
+        async {
+            lock_wait(&app.rt.pool, None, &["transactionid", "tuple"]).await?;
+            lock_wait(&app.rt.pool, Some(correction_pid), &["advisory"]).await?;
+            gate.rollback().await?;
+            anyhow::Ok(())
+        }
+    );
+    released?;
+    let corrected = corrected.context("the correction")?;
+    assert_eq!(batch?, (StatusCode::OK, json!({"accepted":2})));
+    assert_eq!(
+        app.count("select count(*) from archive_record_source where record_kind = 'condition'")
+            .await?,
+        1
+    );
+    let superseded: String = sqlx::query_scalar("select status from condition where id = $1")
+        .bind(saved.id)
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_eq!(superseded, "superseded");
+    let current: String = sqlx::query_scalar("select status from condition where id = $1")
+        .bind(corrected.id)
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_eq!(current, "current");
+    Ok(())
+}
+
 #[tokio::test]
 async fn archive_mode_refuses_to_read_a_removed_fhir_file_again() -> R {
     use ownhealth_core::jobs::{JobContext, run_one};
