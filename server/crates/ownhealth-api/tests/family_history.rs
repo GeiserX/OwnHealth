@@ -5141,6 +5141,43 @@ async fn a_guardian_shares_a_relative_with_a_managed_profile_without_a_login() -
     Ok(())
 }
 
+/// A guardian's own grant still manages the profile while the guardian also holds an open
+/// break-glass request on it: the emergency access adds reads, it does not take the grant away.
+#[tokio::test]
+async fn a_guardian_with_an_open_emergency_request_still_shares_with_a_managed_profile() -> R {
+    let a = app().await?;
+    let (lucia, alex) = (a.family.profile("lucia"), a.family.user("alex"));
+    sqlx::query("insert into break_glass_contact (profile_id, contact_user_id) values ($1, $2)")
+        .bind(lucia)
+        .bind(alex)
+        .execute(&a.db.pool)
+        .await?;
+    sqlx::query(
+        "insert into break_glass_request (profile_id, contact_user_id, categories, reason, requested_at, \
+         activates_at, owner_feed_at, status, activated_at, expires_at) \
+         values ($1, $2, array['read:summary'], 'Test request', now() - interval '3 days', \
+         now() - interval '1 day', now() - interval '2 days', 'active', now() - interval '1 day', \
+         now() + interval '13 days')",
+    )
+    .bind(lucia)
+    .bind(alex)
+    .execute(&a.db.pool)
+    .await?;
+    let (id, ancestor) = shared_relative_of_alex(&a).await?;
+    let share = format!("/profiles/alex/family/{id}/descendants");
+    let (status, reply) = send(
+        &a,
+        "alex",
+        "POST",
+        &share,
+        Some(json!({"profile": "lucia", "relationship": "PGRFTH"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert_eq!(links_on(&a, lucia, ancestor).await?, 1);
+    Ok(())
+}
+
 /// Alex's shared relative, ready to share on: its link id and its ancestor.
 async fn shared_relative_of_alex(a: &App) -> anyhow::Result<(String, Uuid)> {
     let body = json!({
