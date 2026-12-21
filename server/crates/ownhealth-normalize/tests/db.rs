@@ -2152,6 +2152,101 @@ async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged_and_labelle
     Ok(())
 }
 
+/// Issue 432: a result judged while a pregnancy is being recorded in another transaction cannot see
+/// it, and that pregnancy's re-derivation may scan before the result commits. The result's own
+/// trigger waits for the pregnancy's transaction, so it sees the pregnancy and queues the profile
+/// again: two jobs, the pregnancy's and the result's.
+#[tokio::test]
+async fn a_result_stored_while_a_pregnancy_commits_is_queued_for_rederivation() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let db = TestDb::new().await?;
+    let f = family(&mut *db.pool.acquire().await?).await?;
+    let sam = f.profile("sam");
+    let mut episode = db.pool.begin().await?;
+    log::add(
+        &mut episode,
+        kinds::PREGNANCY_EPISODE,
+        sam,
+        json!({"start_on": "2026-04-01", "estimated_due_on": "2027-01-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    let mut result = db.pool.begin().await?;
+    let n = row_with(
+        &mut result,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"),
+        Opt {
+            profile: Some("sam"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        n.observation.ref_basis.as_ref().map(|b| b.assumed_not_pregnant),
+        Some(true),
+        "the result's writer cannot see the pregnancy yet"
+    );
+    let stored = tokio::spawn(async move {
+        commit(&mut result, &n, None).await?;
+        result.commit().await?;
+        anyhow::Ok(())
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    episode.commit().await?;
+    stored.await??;
+    let queued: i64 = sqlx::query_scalar(
+        "select count(*) from job where kind = 'normalize.rederive' \
+         and dedupe_key like 'normalize.rederive:pregnancy:' || $1::text || ':%'",
+    )
+    .bind(sam)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(queued, 2, "the result was never queued against the pregnancy");
+    Ok(())
+}
+
+/// Issue 432: a pregnancy's re-derivation that ran out of retries is queued again at the next
+/// start, unless a re-derivation of that profile was queued or ran since.
+#[tokio::test]
+async fn a_pregnancy_rederivation_that_died_is_queued_again_at_start() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let sam = f.profile("sam");
+    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
+    sqlx::query(
+        "insert into job (queue, kind, payload, dedupe_key, state, attempts, max_attempts, finished_at) \
+         values ('core', 'normalize.rederive', jsonb_build_object('profile_id', $1::text), \
+                 'normalize.rederive:pregnancy:' || $1::text || ':1', 'dead', 5, 5, now())",
+    )
+    .bind(sam)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(enqueue_outdated(&mut tx).await?, 1);
+    let queued: Value = sqlx::query_scalar(
+        "select payload from job where kind = 'normalize.rederive' and state = 'queued' \
+         and dedupe_key like 'normalize.rederive:pregnancy:%'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(queued, json!({"profile_id": sam.to_string()}));
+    // queued, then done: a later start has nothing to repair
+    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
+    sqlx::query("update job set state = 'done', finished_at = now() where state = 'queued'")
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn titre_on_shipped_titr_code_is_accepted_without_review() -> R {
     let db = TestDb::new().await?;

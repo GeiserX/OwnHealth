@@ -318,6 +318,12 @@
 	function pickAll(on: boolean) {
 		for (const id of tickable) checked[id] = on;
 	}
+	// The queue brings the first page of open items, so a long document can have open items not loaded
+	// yet: the box then says it covers the rows shown, not the whole document.
+	const notLoaded = $derived.by(() => {
+		const d = (queue.data?.docs ?? []).find((x) => x.id === docId);
+		return d ? Math.max(0, d.open_review - items.filter((i) => i.document_id === docId).length) : 0;
+	});
 	// A reason every row of the document carries (the patient on the report is not this profile's) is said
 	// once above the rows, with what to do about it, instead of on each row or nowhere.
 	const docReasons = $derived(documentReasons(rows));
@@ -529,7 +535,12 @@
 		if (rdiff) {
 			const preview = rdiff.names.slice(0, 3).join(', ');
 			const extra = rdiff.names.length > 3 ? ` +${rdiff.names.length - 3}` : '';
-			const base = tp('i2_rd_t', rdiff.rows.length, { n: fmtNum(rdiff.rows.length) });
+			// what the update changed, then what it kept for a person to check
+			const counts = [
+				rdiff.rows.length ? tp('i2_rd_t', rdiff.rows.length, { n: fmtNum(rdiff.rows.length) }) : '',
+				rdiff.held.length ? tp('i2_rd_held_t', rdiff.held.length, { n: fmtNum(rdiff.held.length) }) : ''
+			].filter(Boolean);
+			const base = counts.join(' · ');
 			return preview ? `${base} · ${preview}${extra}` : base;
 		}
 		return t('i2_kind_' + i.kind);
@@ -781,10 +792,11 @@
 			{/each}
 			<div class="xr h">
 				{#if tickable.length}
-					<input type="checkbox" checked={allPicked} indeterminate={picked.length > 0 && !allPicked} onchange={(e) => pickAll(e.currentTarget.checked)} aria-label={t('i2_select_all')} title={t('i2_select_all')} />
-					<span class="sa-l" aria-hidden="true">{t('i2_select_all')}</span>
+					<input id="i2-select-all" type="checkbox" checked={allPicked} indeterminate={picked.length > 0 && !allPicked} onchange={(e) => pickAll(e.currentTarget.checked)} aria-label={t('i2_select_all')} title={t('i2_select_all')} />
+					<label class="sa-l" for="i2-select-all" aria-hidden="true">{t('i2_select_all')}</label>
 				{:else}<span></span>{/if}
 				<span aria-hidden="true">{t('i2_h_name')}</span><span aria-hidden="true">{t('i2_h_loinc')}</span><span aria-hidden="true">{t('i2_h_value')}</span><span aria-hidden="true">{t('i2_h_conf')}</span><span aria-hidden="true" style="text-align:right">{t('i2_h_act')}</span></div>
+			{#if tickable.length && notLoaded}<div class="note" role="note" style="margin:6px 12px">{tp('i2_sa_more', notLoaded, { n: fmtNum(notLoaded) })}</div>{/if}
 			{#each rows as it (it.id)}
 				<ReviewRow
 					item={it}
@@ -1006,6 +1018,43 @@
 										{/each}
 									</div>
 								{/each}
+								{#if rdiff.held.length}
+									<!-- kept rows: the stored value stands, the proposed one was refused and never applied -->
+									<div class="rdiff-held" data-held>
+										<div style="font-size:11.5px;color:var(--watch)">{t('i2_rd_held_h')}</div>
+										{#each rdiff.heldGroups as g (g.key)}
+											<div class="rdiff-g">
+												<div class="rdiff-doc dim">
+													{#if g.document_name || (g.document_id && docName(g.document_id))}
+														{plain(g.document_name || docName(g.document_id))}
+													{:else if g.src}
+														<span class="mono">{g.src}</span>
+													{:else}
+														{t('i2_rd_nodoc')}
+													{/if}
+												</div>
+												{#each g.rows as r (r.id)}
+													<div class="rdiff-r">
+														<div class="rdiff-h">
+															<b>{r.name}</b>
+															{#if r.effective_at}<span class="dim num">{day(r.effective_at)}</span>{/if}
+															{#if r.trendHref}<a class="btn sm" href={r.trendHref}>{t('i2_rd_trend')}</a>{/if}
+														</div>
+														<dl class="mcp-change-fields">
+															{#each r.changes as c (c.field)}
+																<dt>{kindWord('i2_rd_f_', c.field)}</dt>
+																<dd>
+																	<span>{t('i2_rd_kept')} · {c.before ?? '—'}</span>
+																	<span class="dim">{t('i2_rd_refused')} · {c.after ?? '—'}</span>
+																</dd>
+															{/each}
+														</dl>
+													</div>
+												{/each}
+											</div>
+										{/each}
+									</div>
+								{/if}
 							</div>
 						</td></tr>
 					{/if}

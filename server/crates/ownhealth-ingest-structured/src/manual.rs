@@ -53,6 +53,10 @@ pub struct ManualBuildIn<'a> {
     pub loinc: Option<&'a str>,
     pub value_code: Option<&'a str>,
     pub previous: Option<&'a Observation>,
+    /// Whether the writer may read the profile's reproductive facts. One who may not is judged as
+    /// if no pregnancy were recorded, so no warning it gets back depends on one; migration 1880
+    /// re-derives the stored row with the profile's facts (issue 432).
+    pub reproductive_facts: bool,
 }
 
 /// What kind of value a person typed by hand.
@@ -279,7 +283,8 @@ pub async fn prepare_manual_observation(
             .unwrap_or_default();
     let ctx =
         normalize::JudgingContext::of_profile(&mut *conn, input.profile_id, input.timing, sex.as_deref(), birth_date)
-            .await?;
+            .await?
+            .with_reproductive_facts(input.reproductive_facts);
 
     let (printed_value, value_num, value_cmp, text_code, value_text) = match &parsed_value {
         Some(ManualValueKind::Numeric {
@@ -543,6 +548,8 @@ pub async fn add_manual_observation_with_warnings(
             loinc: m.loinc,
             value_code: m.value_code,
             previous: previous.as_ref(),
+            // the person writes on their own behalf here, with every fact of the profile
+            reproductive_facts: true,
         },
     )
     .await?;

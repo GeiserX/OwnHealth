@@ -4529,6 +4529,94 @@ async fn a_pregnancy_later_in_the_bundle_still_covers_an_earlier_observation() -
     Ok(())
 }
 
+/// Issue 432: a result imported while a recorded pregnancy covered it stores no range (none of the
+/// sent ranges judges it). Once the pregnancy is retracted, a re-derivation picks the general
+/// range the resource sent, as a fresh import of it would, and says it assumed no pregnancy.
+#[tokio::test]
+async fn a_retracted_pregnancy_brings_back_the_sent_general_range() -> R {
+    use ownhealth_core::health_log::{self as log, kinds};
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(fam.profile("alex"))
+        .execute(&mut *tx)
+        .await?;
+    let episode = record_pregnancy(&mut tx, &fam).await?;
+    let sent = glucose_with_pregnancy_range("synthetic-pregnancy-retract", 95.0);
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "pregnancy-retract", "urn:labnorte", &sent).await?;
+    let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+    let (flag, low, high, basis) = bounds(&mut tx, row).await?;
+    assert_eq!((flag, low, high), (None, None, None), "{basis}");
+
+    log::retract(
+        &mut tx,
+        kinds::PREGNANCY_EPISODE,
+        fam.profile("alex"),
+        episode,
+        "synthetic",
+    )
+    .await?;
+    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
+    let (now, _, _, _) = current_of(&mut tx, row).await?;
+    let (flag, low, high, basis) = bounds(&mut tx, now).await?;
+    assert_eq!(
+        (flag.as_deref(), low, high),
+        (Some("N"), Some(70.0), Some(100.0)),
+        "{basis}"
+    );
+    assert_eq!(basis["assumed_not_pregnant"], true, "{basis}");
+    // a fixpoint: a second pass changes nothing
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?,
+        0
+    );
+    Ok(())
+}
+
+/// Issue 432: a result stored before the importer read pregnancy ranges has no mark that its
+/// resource sent one. A re-derivation reads the resource again, so a pregnancy recorded later still
+/// leaves it unjudged and labelled, as a fresh import would.
+#[tokio::test]
+async fn a_result_stored_before_pregnancy_ranges_were_read_follows_a_recorded_pregnancy() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(fam.profile("alex"))
+        .execute(&mut *tx)
+        .await?;
+    let sent = glucose_with_pregnancy_range("synthetic-pregnancy-legacy", 95.0);
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "pregnancy-legacy", "urn:labnorte", &sent).await?;
+    let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+    // as stored before the importer marked pregnancy ranges (rows are immutable: bypass the trigger)
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "update observation set ref_basis = ref_basis - 'pregnancy_range_sent' - 'assumed_not_pregnant' \
+         where id = $1",
+    )
+    .bind(row)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("set local session_replication_role = origin")
+        .execute(&mut *tx)
+        .await?;
+    let (flag, _, _, basis) = bounds(&mut tx, row).await?;
+    assert_eq!(flag.as_deref(), Some("N"), "{basis}");
+    assert_eq!(basis.get("pregnancy_range_sent"), None, "{basis}");
+
+    record_pregnancy(&mut tx, &fam).await?;
+    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
+    let (now, flag, labels, basis) = current_of(&mut tx, row).await?;
+    assert_ne!(now, row, "the row was re-derived");
+    assert_eq!(flag, None, "judged although pregnant: {basis}");
+    assert!(labels.contains(&"reproductive".to_string()), "{labels:?}");
+    assert_eq!(basis["pregnancy_range_sent"], true, "{basis}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn diastolic_file_imports_keep_the_reported_time_gaps() -> R {
     let env = Env::new().await?;

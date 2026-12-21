@@ -103,10 +103,48 @@ test('falls back cleanly when a stored payload has only old, new, src and change
 	assert.equal(diff.groups[0].src, 'src-legacy');
 });
 
+test('an item whose every proposal was held still opens, and shows the held rows apart from the changes', () => {
+	const held = {
+		old: 'obs-held-1',
+		src: 'src-held',
+		reason: 'implausible',
+		printed_name: 'Synthetic Potassium',
+		alias_group: 'potassium',
+		document_id: 'doc-9',
+		document_name: 'panel_gamma.pdf',
+		changed: { value_canonical: ['4.1', '4100'] }
+	};
+	const only = rederiveDiff(item({ derivation_version: 'norm@3', held: [held] }));
+	assert.ok(only, 'a held-only item has values to inspect');
+	assert.equal(only.rows.length, 0);
+	assert.equal(only.held.length, 1);
+	assert.deepEqual(only.held[0].changes, [{ field: 'value_canonical', before: '4.1', after: '4100' }]);
+	assert.equal(only.heldGroups[0].document_name, 'panel_gamma.pdf');
+	assert.deepEqual(only.names, ['Synthetic Potassium']);
+
+	const mixed = rederiveDiff(
+		item({
+			rows: [{ old: 'obs-a', new: 'obs-b', src: 'src-a', printed_name: 'Synthetic Sodium', changed: { unit_ucum: ['mmol/l', 'mmol/L'] } }],
+			held: [held]
+		})
+	);
+	assert.ok(mixed);
+	assert.deepEqual(
+		mixed.rows.map((r) => r.id),
+		['obs-b']
+	);
+	assert.deepEqual(
+		mixed.held.map((r) => r.id),
+		['obs-held-1']
+	);
+	assert.ok(!mixed.groups.some((g) => g.rows.some((r) => r.id === 'obs-held-1')), 'a held row is never listed as a change');
+});
+
 test('ignores other review kinds or empty payloads', () => {
 	assert.equal(rederiveDiff(item({ rows: [{ old: 'a', new: 'b', changed: { loinc: [null, '1'] } }] }, 'job_failed')), null);
 	assert.equal(rederiveDiff(item({})), null);
 	assert.equal(rederiveDiff(item({ rows: [] })), null);
+	assert.equal(rederiveDiff(item({ rows: [], held: [] })), null);
 });
 
 test('every rederive_diff UI label exists in en and es', () => {
@@ -124,7 +162,12 @@ test('every rederive_diff UI label exists in en and es', () => {
 		'i2_rd_f_unit_canonical',
 		'i2_rd_f_value_canonical',
 		'i2_rd_f_method',
-		'i2_rd_f_interpretation'
+		'i2_rd_f_interpretation',
+		'i2_rd_held_t',
+		'i2_rd_held_t_one',
+		'i2_rd_held_h',
+		'i2_rd_kept',
+		'i2_rd_refused'
 	]) {
 		assert.ok(en[k] && es[k] && en[k] !== es[k], k);
 	}

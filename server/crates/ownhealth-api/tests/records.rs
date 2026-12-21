@@ -2483,6 +2483,7 @@ async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
             loinc: None,
             value_code: None,
             previous: None,
+            reproductive_facts: true,
         },
     )
     .await?
@@ -2864,6 +2865,89 @@ async fn a_repeated_entry_never_reuses_a_row_the_writer_cannot_read() -> R {
     assert_eq!(s, StatusCode::CREATED, "{second}");
     assert!(second.get("linked").is_none(), "{second}");
     assert_ne!(second["id"], first["id"]);
+    Ok(())
+}
+
+/// Issue 432: a writer who may not read reproductive facts (Alex on Carmen: no read:sensitive) is
+/// judged as if no pregnancy were recorded, so a correction dated inside a recorded pregnancy gets
+/// the same warnings as one dated outside it, never "a recorded pregnancy covers this date". The
+/// stored row says it assumed no pregnancy, so migration 1880 queues its re-derivation with
+/// Carmen's facts.
+#[tokio::test]
+async fn a_writer_without_reproductive_read_gets_no_warning_a_pregnancy_decides() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut conn = a.rt.pool.acquire().await?;
+    let mut stored = Vec::new();
+    for at in ["2025-06-15T12:00:00Z", "2025-06-16T12:00:00Z"] {
+        let row = commit_observation(
+            &mut conn,
+            &ObservationIn::from_json(json!({
+                "profile_id": carmen, "category": "laboratory", "source_kind": "clinical",
+                "printed_name": "Synthetic banded marker", "printed_value": "18", "printed_unit": "mg/dL",
+                "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+                "alias_group": "synthetic_banded_marker", "derivation_version": "test", "effective_at": at
+            }))?,
+            &SrcRef::New(SrcIn::manual(None)),
+            CommitOptions::new("import"),
+        )
+        .await?;
+        stored.push(row.id);
+    }
+    log::add(
+        &mut conn,
+        kinds::PREGNANCY_EPISODE,
+        carmen,
+        json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    drop(conn);
+    let correct = async |id: Uuid, at: &str| -> anyhow::Result<Value> {
+        let (s, out) = post(
+            &a,
+            "alex",
+            "/profiles/carmen/manual-observations",
+            json!({"name": "Synthetic banded marker", "value": "18", "unit": "mg/dL",
+                   "effective_at": at, "corrects": id}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{out}");
+        Ok(out)
+    };
+    let reasons = |out: &Value| -> Vec<String> {
+        out["warnings"]
+            .as_array()
+            .map(|w| {
+                w.iter()
+                    .map(|c| c["reason"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // the control: a date no pregnancy covers is judged on the band for women, the assumption said
+    let outside = correct(stored[0], "2025-06-20T12:00:00Z").await?;
+    assert_eq!(reasons(&outside), ["assumed_not_pregnant"], "{outside}");
+    let inside = correct(stored[1], "2026-04-10T12:00:00Z").await?;
+    assert_eq!(
+        reasons(&inside),
+        reasons(&outside),
+        "a warning tells the pregnancy apart: {inside}"
+    );
+    // the stored row says what it assumed, so migration 1880 re-derives it with Carmen's facts
+    let assumed: Option<bool> =
+        sqlx::query_scalar("select (ref_basis->>'assumed_not_pregnant')::boolean from observation where id = $1")
+            .bind(serde_json::from_value::<Uuid>(inside["id"].clone())?)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(assumed, Some(true));
     Ok(())
 }
 
@@ -5433,8 +5517,6 @@ struct Fix {
     ref_high: Option<i64>,
     /// the stored flag and high bound after this step, when the case pins them
     want_flag: Option<Option<&'static str>>,
-    /// override `want_flag` on `Fixer::Mcp` only (for pre-existing MCP `printed_flag` inheritance)
-    mcp_want_flag: Option<Option<&'static str>>,
     want_high: Option<Option<i64>>,
 }
 
@@ -5446,7 +5528,6 @@ const FIX: Fix = Fix {
     at: None,
     ref_high: None,
     want_flag: None,
-    mcp_want_flag: None,
     want_high: None,
 };
 
@@ -6359,11 +6440,8 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 Fix {
                     value: "5.1",
                     unit: Some("mmol/L"),
-                    // Assert None for Http and Structured, and Some("N") for MCP which
-                    // pre-existingly inherits `old.printed_flag` when `fields.flag` is omitted
-                    // (#370; ownhealth-mcp/src/tools/records/changes.rs:215-221, :741; :732 on main).
+                    // every writer drops the flag printed beside the old value, MCP too (#370)
                     want_flag: Some(None),
-                    mcp_want_flag: Some(Some("N")),
                     want_high: Some(None),
                     ..FIX
                 },
@@ -7726,12 +7804,7 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
                     break;
                 }
                 let row = fixpoint_row(&a, pid, tc.printed_name()).await?;
-                let expected_flag = if matches!(actual_fixer, Fixer::Mcp) {
-                    fix.mcp_want_flag.or(fix.want_flag)
-                } else {
-                    fix.want_flag
-                };
-                if let Some(flag) = expected_flag
+                if let Some(flag) = fix.want_flag
                     && row.interpretation.as_deref() != flag
                 {
                     failures.push(format!("{what} fix {n}: flag {:?}, want {flag:?}", row.interpretation));

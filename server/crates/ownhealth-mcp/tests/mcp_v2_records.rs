@@ -2293,6 +2293,61 @@ async fn a_printed_range_and_flag_can_be_added_corrected_and_cleared() -> R {
     Ok(())
 }
 
+/// A printed flag belongs to the value printed beside it (#370): a correction of the value or the
+/// unit that leaves `flag` out drops it, as hand entry and structured corrections do, so 5.1 mmol/L
+/// never shows the "N" printed beside 95 mg/dL. A flag sent with the correction wins, and an edit
+/// that keeps the value and unit keeps the flag.
+#[tokio::test]
+async fn a_value_or_unit_correction_drops_the_flag_printed_beside_the_old_value() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let queued = add_observation(
+        &mcp,
+        json!({"name": "Synthetic count", "value": "95", "unit": "mg/dL", "range": "70 - 100", "flag": "N",
+               "category": "lab", "timing": {"date": "2024-03-03"}}),
+    )
+    .await?
+    .ok();
+    let first = accept_correction(&w, queued).await?;
+    let flag = async |id| -> anyhow::Result<Option<String>> {
+        let saved = get_observation(&mut *w.conn().await?, id).await?;
+        Ok(saved.ok_or_else(|| anyhow::anyhow!("observation {id}"))?.printed_flag)
+    };
+    assert_eq!(flag(first).await?.as_deref(), Some("N"));
+
+    // only the printed range changes, the value and unit stay: the flag stays
+    let queued = propose_correction(&mcp, first, json!({"range": "70 - 110"}))
+        .await?
+        .ok();
+    let kept = accept_correction(&w, queued).await?;
+    assert_eq!(flag(kept).await?.as_deref(), Some("N"));
+
+    // a new value and unit with no flag: the old flag goes
+    let queued = propose_correction(&mcp, kept, json!({"value": "5.1", "unit": "mmol/L"}))
+        .await?
+        .ok();
+    let second = accept_correction(&w, queued).await?;
+    let corrected = get_observation(&mut *w.conn().await?, second)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected"))?;
+    assert_eq!(corrected.printed_flag, None);
+    assert_ne!(
+        corrected.interpretation.as_deref(),
+        Some("N"),
+        "{:?}",
+        corrected.interpretation
+    );
+
+    // a new value with a flag sent: the sent flag is stored
+    let queued = propose_correction(&mcp, second, json!({"value": "6.2", "flag": "H"}))
+        .await?
+        .ok();
+    let third = accept_correction(&w, queued).await?;
+    assert_eq!(flag(third).await?.as_deref(), Some("H"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn printed_range_and_flag_reject_blank_edits() -> R {
     let w = world().await?;
@@ -3331,5 +3386,73 @@ async fn a_label_approval_waits_for_a_move_or_retraction_of_its_document_and_app
             "{change}: the medication was added with a label it can no longer name"
         );
     }
+    Ok(())
+}
+
+/// Issue 432: an agent that may not read reproductive facts (no `read:sensitive`) gets the same
+/// checks for a correction dated inside a recorded pregnancy as for one dated outside it: it is
+/// judged as if no pregnancy were recorded, so `range_parse` never tells it the pregnancy.
+#[tokio::test]
+async fn a_correction_proposal_never_tells_an_agent_without_sensitive_read_of_a_pregnancy() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    let mut stored = Vec::new();
+    for at in ["2025-06-15T12:00:00Z", "2025-06-16T12:00:00Z"] {
+        let row = ObservationIn::from_json(json!({
+            "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic banded marker", "printed_value": "18", "printed_unit": "mg/dL",
+            "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+            "alias_group": "synthetic_banded_marker", "derivation_version": "test", "effective_at": at
+        }))?;
+        let committed = commit_observation(
+            &mut conn,
+            &row,
+            &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+            CommitOptions::new("person"),
+        )
+        .await?;
+        stored.push(committed.id);
+    }
+    log::add(
+        &mut conn,
+        kinds::PREGNANCY_EPISODE,
+        pid,
+        json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    drop(conn);
+    let mcp = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "write:propose"])).await?)
+        .await?;
+    let codes = |queued: &Value| -> Vec<String> {
+        queued["data"]["checks"]
+            .as_array()
+            .map(|c| {
+                c.iter()
+                    .map(|c| c["code"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // the control: a date no pregnancy covers
+    let outside = propose_correction(&mcp, stored[0], json!({"timing": {"date": "2025-06-20"}}))
+        .await?
+        .ok();
+    let inside = propose_correction(&mcp, stored[1], json!({"timing": {"date": "2026-04-10"}}))
+        .await?
+        .ok();
+    assert!(!codes(&inside).contains(&"range_parse".to_string()), "{inside}");
+    assert_eq!(codes(&inside), codes(&outside), "{inside} {outside}");
     Ok(())
 }

@@ -1275,6 +1275,9 @@ pub async fn supersede_observation_with_options(
         },
     )
     .await?;
+    // The pages cited for the old version cite its successor too (#424): a reviewer's approved
+    // citation stays shown, and a PDF import still sees the other sample a cited page carries.
+    crate::dedup::carry_observation_links(&mut tx, old_id, committed.id).await?;
     tx.commit().await?;
     Ok(committed)
 }
