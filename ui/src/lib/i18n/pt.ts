@@ -3338,6 +3338,7 @@ export const pt: Table = {
 	me_f_stop_lbl: "Até",
 	dc_for_agents: "Para agentes",
 	dc_ex_clopidogrel: "clopidogrel",
+	dc_cpic_hash: "SHA-256 dos dados CPIC incluídos de onde vêm estes resultados: {hash}",
 	dc_ex_codeine: "codeína",
 	dc_ex_warfarin: "varfarina",
 	dc_ex_simvastatin: "sinvastatina",
