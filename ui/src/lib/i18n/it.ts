@@ -993,6 +993,7 @@ export const it: Table = {
 	i2_dp_d: "Le date di questo referto non danno un giorno di prelievo affidabile. Scegli il giorno: le righe che aspettavano solo per le date vengono accettate con quel giorno, e il documento lo conserva.",
 	i2_dp_day: "Giorno del prelievo",
 	i2_dp_accept: "Accetta con questo giorno ({n})",
+	i2_dp_accept_doc: "Accetta con questo giorno (tutto il documento)",
 	i2_dp_date_missing: "Nessuna data di prelievo trovata",
 	i2_dp_date_future: "La data di prelievo è nel futuro",
 	i2_dp_report_future: "La data del referto è nel futuro",

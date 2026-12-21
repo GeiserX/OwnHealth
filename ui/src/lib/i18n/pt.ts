@@ -993,6 +993,7 @@ export const pt: Table = {
 	i2_dp_d: "As datas deste relatório não dão um dia de colheita fiável. Escolhe o dia: as linhas que só esperavam pelas datas são aceites com esse dia, e o documento guarda-o.",
 	i2_dp_day: "Dia da colheita",
 	i2_dp_accept: "Aceitar com este dia ({n})",
+	i2_dp_accept_doc: "Aceitar com este dia (todo o documento)",
 	i2_dp_date_missing: "Não foi encontrada a data de colheita",
 	i2_dp_date_future: "A data de colheita está no futuro",
 	i2_dp_report_future: "A data do relatório está no futuro",

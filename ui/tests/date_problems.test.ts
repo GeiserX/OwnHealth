@@ -1,8 +1,9 @@
 // #453: a lab PDF held for its dates says what is wrong with them in plain words, in every language,
 // and lets the person pick the collection day the held rows are accepted on.
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { DATE_PROBLEMS, bulkAcceptBody, datePick, pickableDay } from '../src/lib/logic/date_problems.ts';
+import { DATE_PROBLEMS, bulkAcceptBody, dayAccept, datePick, pickableDay, utcDay } from '../src/lib/logic/date_problems.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const held = { reasons: ['date_invalid'], row_conf: 0.95 };
@@ -34,12 +35,45 @@ test('the order choice comes first while it is on the page for an unclear order'
 	assert.deepEqual(datePick({ dates: { problems: ['mixed_date_formats'] } }, [held], 0.9, true)?.problems, ['mixed_date_formats']);
 });
 
-test('no picker without a date problem, or without a row that waits for its dates alone', () => {
+test('no date problems without a date problem, or without a row held for its dates', () => {
 	assert.equal(datePick({ dates: { problems: [] } }, [held], 0.9, false), null);
 	assert.equal(datePick({ dates: { problems: ['a_code_from_a_newer_server'] } }, [held], 0.9, false), null);
 	assert.equal(datePick({}, [held], 0.9, false), null);
 	assert.equal(datePick(null, [held], 0.9, false), null);
-	assert.equal(datePick({ dates: { problems: ['date_missing'] } }, [clean, otherPerson], 0.9, false), null);
+	assert.equal(datePick({ dates: { problems: ['date_missing'] } }, [clean], 0.9, false), null);
+});
+
+test('the problems still show when every held row also waits for something else; the accept is not offered', () => {
+	const pick = datePick({ dates: { problems: ['date_future'] } }, [otherPerson, otherPerson], 0.9, false);
+	assert.deepEqual(pick, { problems: ['date_future'], chosen: '', rows: 0 });
+	assert.deepEqual(dayAccept(pick!, 0), { offered: false, n: 0 });
+});
+
+test('the accept counts the rows only when the whole document is loaded', () => {
+	assert.deepEqual(dayAccept({ rows: 3 }, 0), { offered: true, n: 3 });
+	// rows past the first page of the queue: the server takes them too, so no count is promised
+	assert.deepEqual(dayAccept({ rows: 3 }, 40), { offered: true, n: null });
+	assert.deepEqual(dayAccept({ rows: 0 }, 40), { offered: true, n: null });
+});
+
+test('today is read when asked, so a page left open past UTC midnight allows the new day', () => {
+	const before = utcDay(new Date('2026-12-21T23:59:59Z'));
+	const after = utcDay(new Date('2026-12-22T00:00:01Z'));
+	assert.equal(before, '2026-12-21');
+	assert.equal(after, '2026-12-22');
+	assert.ok(!pickableDay('2026-12-22', before));
+	assert.ok(pickableDay('2026-12-22', after));
+	assert.equal(utcDay(), new Date().toISOString().slice(0, 10));
+});
+
+test('Import & review reads today again, reloads the document after a dated accept, and counts only a whole document', () => {
+	const page = readFileSync(new URL('../src/routes/import-review/+page.svelte', import.meta.url), 'utf8');
+	assert.ok(!/const todayUtc\s*=/.test(page), 'todayUtc is not fixed at page load');
+	assert.match(page, /let todayUtc = \$state\(utcDay\(\)\)/);
+	assert.match(page, /todayUtc = utcDay\(\);\s*\/\/[^\n]*\n\s*if \(id && pickableDay\(day, todayUtc\)\)/);
+	assert.match(page, /await bulkAccept\(id, THRESHOLD, day\);\s*reloadDoc\(\);/);
+	assert.match(page, /dayAccept\(dayPick, notLoaded\)/);
+	assert.match(page, /dayOffer\.n == null \? t\('i2_dp_accept_doc'\) : tf\('i2_dp_accept', \{ n: dayOffer\.n \}\)/);
 });
 
 test('only a real day up to today can be sent', () => {
@@ -57,10 +91,11 @@ test('bulk accept sends the picked day only when there is one', () => {
 });
 
 test('every date problem and the picker have their words in every language', () => {
-	const keys = ['i2_dp_title', 'i2_dp_d', 'i2_dp_day', 'i2_dp_accept', ...DATE_PROBLEMS.map((p) => `i2_dp_${p}`)];
+	const keys = ['i2_dp_title', 'i2_dp_d', 'i2_dp_day', 'i2_dp_accept', 'i2_dp_accept_doc', ...DATE_PROBLEMS.map((p) => `i2_dp_${p}`)];
 	for (const l of LANGS) {
 		const table = l.table as Record<string, string>;
 		for (const k of keys) assert.ok(table[k]?.trim(), `${l.code} ${k}`);
 		assert.ok(table.i2_dp_accept.includes('{n}'), `${l.code} i2_dp_accept counts the rows`);
+		assert.ok(!table.i2_dp_accept_doc.includes('{n}'), `${l.code} i2_dp_accept_doc promises no count`);
 	}
 });

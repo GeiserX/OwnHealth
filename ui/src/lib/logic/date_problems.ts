@@ -21,16 +21,18 @@ export interface DatePick {
 	problems: DateProblem[];
 	/** The day picked before (`flags.dates.chosen`), else ''. */
 	chosen: string;
-	/** The rows an accept on the picked day takes: those held only for their dates, and clean ones. */
+	/** The loaded rows an accept on the picked day takes: those held only for their dates, and clean ones. */
 	rows: number;
 }
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * The day picker for a document, or null. It shows only while a row waits for its dates alone and the
- * dates have a problem. While the page offers the order choice (logic/date_order.ts) for an unclear
- * order, that choice comes first: it may settle every date, and the server then reads the problems again.
+ * The date problems of a document and its day picker, or null. They show while a row is held for its
+ * dates and the dates have a problem, also when that row waits for something else too: the problems still
+ * need their words, and dayAccept decides apart whether the accept is offered. While the page offers the
+ * order choice (logic/date_order.ts) for an unclear order, that choice comes first: it may settle every
+ * date, and the server then reads the problems again.
  */
 export function datePick(
 	flags: Record<string, unknown> | null | undefined,
@@ -42,9 +44,25 @@ export function datePick(
 	if (!d || typeof d !== 'object' || !Array.isArray(d.problems)) return null;
 	const problems = DATE_PROBLEMS.filter((p) => (d.problems as unknown[]).includes(p));
 	if (!problems.length || (orderChoiceShown && problems.includes('date_order_unclear'))) return null;
-	if (!rows.some((r) => r.reasons.length && r.reasons.every((x) => x === 'date_invalid'))) return null;
+	if (!rows.some((r) => r.reasons.includes('date_invalid'))) return null;
 	const n = rows.filter((r) => r.reasons.every((x) => x === 'date_invalid') && (r.row_conf ?? 0) >= minRowConf).length;
 	return { problems, chosen: typeof d.chosen === 'string' && DAY.test(d.chosen) ? d.chosen : '', rows: n };
+}
+
+/**
+ * The accept on the picked day: whether the page offers it, and the count its label states. The server
+ * accepts across the whole document, while the page holds only the first page of the queue. So with rows
+ * not loaded (`notLoaded`, the document's open items minus the loaded ones) the count is unknown (null)
+ * and the label names the whole document instead; the accept is offered, as those rows may qualify.
+ */
+export function dayAccept(pick: Pick<DatePick, 'rows'>, notLoaded: number): { offered: boolean; n: number | null } {
+	if (notLoaded > 0) return { offered: true, n: null };
+	return { offered: pick.rows > 0, n: pick.rows };
+}
+
+/** Today's date in UTC (`YYYY-MM-DD`), read when called: a page left open past UTC midnight reads the new day. */
+export function utcDay(now: Date = new Date()): string {
+	return now.toISOString().slice(0, 10);
 }
 
 /**
