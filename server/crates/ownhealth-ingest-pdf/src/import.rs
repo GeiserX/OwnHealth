@@ -469,7 +469,13 @@ async fn import_locked(
         Some(ocr_in.map_or(ENGINE_VERSION, |o| o.engine_version.as_str())),
     )
     .await?;
-    let (effective_at, date_check) = effective_at(&ext, &profile);
+    let (effective_at, date_check, date_flags) = effective_at(&ext, &profile);
+    // what the dates check found, for the person who picks the date (#453); gone once it passes
+    sqlx::query("update document set flags = (flags - 'dates') || $1 where id = $2")
+        .bind(date_flags.map_or_else(|| json!({}), |d| json!({"dates": d})))
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
     let (effective_precision, timing) = printed_timing(&ext.cls);
@@ -1827,48 +1833,49 @@ pub(crate) fn printed_timing(cls: &crate::classify::Classification) -> (Effectiv
     }
 }
 
-fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check) {
-    let (when, check) = date_check(&ext.cls, profile.birth_date);
+/// The stored date of the document's rows, its dates check and its `flags.dates`.
+fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check, Option<Value>) {
+    let (when, check, dates) = date_check(&ext.cls, profile.birth_date);
     let eff = when.map_or_else(|| Utc::now().fixed_offset(), |w| w.and_utc().fixed_offset());
-    (eff, check)
+    (eff, check, dates)
 }
 
-/// The collection instant of a classified page (its report date when no collection date is printed)
-/// and the import's `dates` check on it.
+/// The collection instant of a classified page (its report date when no collection date is printed),
+/// the import's `dates` check on it, and the document's `flags.dates` (#453). A failed check says
+/// each problem in English in `detail`; its codes ([`crate::classify::Classification::date_problems`])
+/// go to `flags.dates.problems`. None when the dates pass: the document then keeps no `flags.dates`.
+/// The two readings of an unclear order live only in `flags.date_order` (#438).
 pub(crate) fn date_check(
     c: &crate::classify::Classification,
     profile_birth: Option<chrono::NaiveDate>,
-) -> (Option<NaiveDateTime>, Check) {
-    let Some(when) = c.collected_at.or(c.reported_at) else {
-        return (
-            None,
-            Check {
-                name: "dates".into(),
-                ok: false,
-                reason: Some("date_invalid".into()),
-                detail: Some(
-                    if c.short_year_date {
-                        "a date prints a two-digit year, so no collection date was read"
-                    } else {
-                        "no collection date found"
-                    }
-                    .into(),
-                ),
-            },
-        );
-    };
+) -> (Option<NaiveDateTime>, Check, Option<Value>) {
+    let when = c.collected_at.or(c.reported_at);
     let problems = c.date_problems(profile_birth, Utc::now().naive_utc());
     if problems.is_empty() {
-        return (Some(when), Check::pass("dates"));
+        return (when, Check::pass("dates"), None);
     }
+    let detail = if problems.contains(&"date_missing") && (problems.len() == 1 || c.short_year_date) {
+        if c.short_year_date {
+            "a date prints a two-digit year, so no collection date was read".to_string()
+        } else {
+            crate::classify::date_problem_text("date_missing").to_string()
+        }
+    } else {
+        problems
+            .iter()
+            .map(|p| crate::classify::date_problem_text(p))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
     (
-        Some(when),
+        when,
         Check {
             name: "dates".into(),
             ok: false,
             reason: Some("date_invalid".into()),
-            detail: Some(problems.join("; ")),
+            detail: Some(detail),
         },
+        Some(json!({"problems": problems})),
     )
 }
 

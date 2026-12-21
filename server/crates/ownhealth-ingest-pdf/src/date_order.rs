@@ -154,7 +154,7 @@ pub async fn set_date_order(
         .fetch_one(&mut *conn)
         .await?;
     let c = reading(&stored.printed, stored.short_year, order);
-    let (when, dates) = date_check(&c, birth);
+    let (when, dates, date_flags) = date_check(&c, birth);
     let open: Vec<ReviewItem> = sqlx::query_as(
         "select * from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open' \
          order by created_at, id",
@@ -174,14 +174,18 @@ pub async fn set_date_order(
         out.held = open.iter().map(|i| i.id).collect();
         return Ok(out);
     }
+    // `flags.dates` (#453) follows the dates check in the chosen order, as the import writes it: the
+    // problems left, or no `flags.dates` once the dates pass (an unclear order is settled now)
     sqlx::query(
-        "update document set flags = jsonb_set(jsonb_set(flags, '{date_order,chosen}', to_jsonb($2::text)), \
-         '{date_order,read_as}', to_jsonb($2::text)), collected_at = $3, reported_at = $4 where id = $1",
+        "update document set flags = (jsonb_set(jsonb_set(flags, '{date_order,chosen}', to_jsonb($2::text)), \
+         '{date_order,read_as}', to_jsonb($2::text)) - 'dates') || $5, collected_at = $3, reported_at = $4 \
+         where id = $1",
     )
     .bind(document_id)
     .bind(order.as_str())
     .bind(c.collected_at.map(|d| d.and_utc()))
     .bind(c.reported_at.map(|d| d.and_utc()))
+    .bind(date_flags.map_or_else(|| json!({}), |d| json!({"dates": d})))
     .execute(&mut *conn)
     .await?;
     let (precision, timing) = printed_timing(&c);
@@ -339,11 +343,7 @@ mod tests {
         assert!(month.date_problems(Some(d(1979, 5, 5)), now).is_empty());
         // a two-digit year stays flagged whatever the order
         let short = reading(&p, true, DateOrder::MonthFirst);
-        assert!(
-            short
-                .date_problems(None, now)
-                .contains(&"a date prints a two-digit year")
-        );
+        assert!(short.date_problems(None, now).contains(&"short_year_date"));
     }
 
     /// #438: the flag keeps the printed values and both readings when a value reads two ways, and

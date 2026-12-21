@@ -916,39 +916,71 @@ impl Classification {
         self.date_order_unclear = unclear;
     }
 
-    /// What is wrong with the dates as read, for the import's dates check: a collection after `now`
-    /// or a report on a later day, a collection before the profile's birth or after the report, only
-    /// a report date, an unclear order, a two-digit year. A date read in the wrong order (`12/03/2026`
-    /// beside a report on `11/14/2026`) usually fails one of them.
+    /// What is wrong with the dates as read, for the import's dates check, as codes
+    /// ([`date_problem_text`] says each in English): a collection after `now` (`date_future`) or a
+    /// report on a later day (`report_future`), a collection before the profile's birth
+    /// (`before_birth`) or after the report (`after_report`), only a report date (`report_only`), no
+    /// date at all (`date_missing`), a page that mixes day-first and month-first dates
+    /// (`mixed_date_formats`), an order nothing settles (`date_order_unclear`), a two-digit year
+    /// (`short_year_date`). A date read in the wrong order (`12/03/2026` beside a report on
+    /// `11/14/2026`) usually fails one of them.
     pub fn date_problems(&self, profile_birth: Option<NaiveDate>, now: NaiveDateTime) -> Vec<&'static str> {
         let mut problems = Vec::new();
+        if self.date_order_unclear && self.page_dates == PageDates::Conflict {
+            // the page proves both orders, so no date read from it is evidence of anything else
+            // (a missing, future or out-of-order date there only follows from the order forced)
+            problems.push("mixed_date_formats");
+            if self.short_year_date {
+                problems.push("short_year_date");
+            }
+            return problems;
+        }
         let when = self.collected_at.or(self.reported_at);
+        if when.is_none() {
+            problems.push("date_missing");
+        }
         if when.is_some_and(|w| w > now) {
-            problems.push("collection date in the future");
+            problems.push("date_future");
         }
         if self.collected_at.is_some() && self.reported_at.is_some_and(|r| r.date() > now.date()) {
-            problems.push("report date in the future");
+            problems.push("report_future");
         }
         if let (Some(b), Some(w)) = (profile_birth, when)
             && w.date() < b
         {
-            problems.push("collection date before birth");
+            problems.push("before_birth");
         }
         if let (Some(a), Some(b)) = (self.collected_at, self.reported_at)
             && a > b
         {
-            problems.push("collection date after report date");
+            problems.push("after_report");
         }
         if self.collected_at.is_none() && self.reported_at.is_some() {
-            problems.push("only a report date was found");
+            problems.push("report_only");
         }
         if self.date_order_unclear {
-            problems.push("the page does not show whether its dates print the day or the month first");
+            problems.push("date_order_unclear");
         }
         if self.short_year_date {
-            problems.push("a date prints a two-digit year");
+            problems.push("short_year_date");
         }
         problems
+    }
+}
+
+/// A [`Classification::date_problems`] code in English, for the check's `detail`.
+pub fn date_problem_text(code: &str) -> &'static str {
+    match code {
+        "date_missing" => "no collection date found",
+        "date_future" => "collection date in the future",
+        "report_future" => "report date in the future",
+        "before_birth" => "collection date before birth",
+        "after_report" => "collection date after report date",
+        "report_only" => "only a report date was found",
+        "mixed_date_formats" => "the page mixes day-first and month-first dates",
+        "date_order_unclear" => "the page does not show whether its dates print the day or the month first",
+        "short_year_date" => "a date prints a two-digit year",
+        _ => "the dates need review",
     }
 }
 
@@ -1634,16 +1666,16 @@ mod tests {
         c.settle_date_order(None, None);
         assert!(!c.date_order_unclear);
         let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
-        assert_eq!(c.date_problems(None, now), vec!["collection date after report date"]);
+        assert_eq!(c.date_problems(None, now), vec!["after_report"]);
         // read on 20 November, the same page also has its collection in the future
         let early = d(2026, 11, 20).and_hms_opt(9, 0, 0).expect("time");
-        assert!(c.date_problems(None, early).contains(&"collection date in the future"));
+        assert!(c.date_problems(None, early).contains(&"date_future"));
         // a report on a later day than the import, and a collection before the birth date
         let mut c = classify(&report_with(&["Collected: 11/03/2026 08:15", "Reported: 12/24/2026"]));
         c.settle_date_order(None, None);
         assert_eq!(
             c.date_problems(Some(d(2026, 11, 4)), now),
-            vec!["report date in the future", "collection date before birth"]
+            vec!["report_future", "before_birth"]
         );
     }
 
@@ -1657,6 +1689,27 @@ mod tests {
         c.settle_date_order(Some(d(1985, 4, 12)), Some("US"));
         assert_eq!((c.birth_date, c.collected_at), (None, None));
         assert!(!classify(&report_with(&["Collected: 11/03/2026 08:15"])).short_year_date);
+    }
+
+    /// #453: the dates check names its problems as codes.
+    #[test]
+    fn test_date_problems_are_codes() {
+        let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
+        let mut c = classify(&us_report("11/03/2026", "1985-04-12"));
+        c.settle_date_order(None, None);
+        assert_eq!(c.date_problems(None, now), vec!["date_order_unclear"]);
+        c.settle_date_order(None, Some("US"));
+        assert!(c.date_problems(None, now).is_empty());
+
+        let mut mixed = classify(&report_with(&["Collected: 11/25/2026 08:15", "Reported: 26/11/2026"]));
+        mixed.settle_date_order(None, Some("US"));
+        assert_eq!(mixed.date_problems(None, now), vec!["mixed_date_formats"]);
+        assert_eq!(
+            date_problem_text("mixed_date_formats"),
+            "the page mixes day-first and month-first dates"
+        );
+        let none = classify(&report_with(&["Nothing dated here"]));
+        assert_eq!(none.date_problems(None, now), vec!["date_missing"]);
     }
 
     /// #438: only a real calendar date proves an order. A zero part (`14.0.2026`) or an impossible
@@ -1694,10 +1747,7 @@ mod tests {
             let c = classify(&report_with(&lines));
             assert!(c.short_year_date, "{lines:?}");
             let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
-            assert!(
-                c.date_problems(None, now).contains(&"a date prints a two-digit year"),
-                "{lines:?}"
-            );
+            assert!(c.date_problems(None, now).contains(&"short_year_date"), "{lines:?}");
         }
     }
 
