@@ -170,6 +170,9 @@ export interface HlaLike {
 	sensitive?: boolean;
 	confidence?: string | null;
 	call_state?: string | null;
+	confirm_clinically?: boolean;
+	evidence?: string | null;
+	drugs?: string[] | null;
 	value?: Record<string, unknown> | null;
 	src?: string;
 }
@@ -191,12 +194,13 @@ const CONFIDENCE_RANK: Record<string, number> = { unconfirmed: 0, low: 1, medium
 /**
  * OwnGenome writes one HLA finding per tested allele (HLA-B*58:01, *57:01, *15:02), each with the same typing.
  * The table shows one row per HLA gene: the typing once, then every tested allele. The row keeps the lowest
- * confidence of its markers and reads `alt` when any marker is present. Each marker keeps its own source and
- * typing; the row's own `value` is its first finding's. Every other finding passes unchanged, in its place.
+ * confidence of its markers, reads `alt` when any marker is present, keeps `confirm_clinically` when any
+ * finding requires it, unions `drugs`, and collects every distinct `evidence` level. Each marker keeps its own
+ * source and typing; the row's own `value` is its first finding's. Every other finding passes unchanged, in its place.
  */
-export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?: HlaMarker[] })[] {
-	const out: (F & { hla_markers?: HlaMarker[] })[] = [];
-	const rows = new Map<string, F & { hla_markers: HlaMarker[] }>();
+export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?: HlaMarker[]; hla_evidences?: string[] })[] {
+	const out: (F & { hla_markers?: HlaMarker[]; hla_evidences?: string[] })[] = [];
+	const rows = new Map<string, F & { hla_markers: HlaMarker[]; hla_evidences: string[] }>();
 	for (const f of findings) {
 		if (f.category !== 'hla' || !f.gene) {
 			out.push(f);
@@ -213,7 +217,12 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 		const key = `${f.gene}|${f.sensitive ? 1 : 0}`;
 		const row = rows.get(key);
 		if (!row) {
-			const first = { ...f, hla_markers: [marker] };
+			const first = {
+				...f,
+				...(f.drugs ? { drugs: [...f.drugs] } : {}),
+				hla_markers: [marker],
+				hla_evidences: f.evidence ? [f.evidence] : []
+			};
 			// The first marker raises the row's call state as every later one does, so the order never matters.
 			if (marker.present === true) (first as HlaLike).call_state = 'alt';
 			rows.set(key, first);
@@ -221,10 +230,17 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 			continue;
 		}
 		row.hla_markers.push(marker);
-		// The row is our own copy: lower its confidence and raise its call state, never the finding's.
+		if (f.evidence && !row.hla_evidences.includes(f.evidence)) row.hla_evidences.push(f.evidence);
+		// The row is our own copy: aggregate conservatively without mutating the input finding.
 		const r: HlaLike = row;
 		if ((CONFIDENCE_RANK[f.confidence ?? ''] ?? 9) < (CONFIDENCE_RANK[r.confidence ?? ''] ?? 9)) r.confidence = f.confidence;
 		if (marker.present === true) r.call_state = 'alt';
+		if (f.confirm_clinically) r.confirm_clinically = true;
+		if (f.drugs?.length) {
+			const drugs = [...(r.drugs ?? [])];
+			for (const d of f.drugs) if (!drugs.includes(d)) drugs.push(d);
+			r.drugs = drugs;
+		}
 	}
 	return out;
 }
