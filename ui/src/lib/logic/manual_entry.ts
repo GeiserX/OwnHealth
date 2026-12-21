@@ -486,6 +486,16 @@ export function correctionValue(value: number | null, comparator: Comparator | n
 	return (comparator ?? '') + digits;
 }
 
+/**
+ * The lab a value correction sends: the lab typed in the form when it differs from the stored one, else
+ * nothing, so the server keeps the stored lab. An emptied field also sends nothing: a correction keeps
+ * the lab it does not name.
+ */
+export function correctionLab(typed: string, stored: string | null | undefined): string | undefined {
+	const lab = trimSpace(typed);
+	return lab && lab !== trimSpace(stored ?? '') ? lab : undefined;
+}
+
 /** The value a manual observation sends: a number as typed (trimmed), so the stored printed value is what the person saw; its comparator travels apart. */
 export function manualValueToSend(raw: string, parsed: ParsedManualValue): string {
 	return parsed.kind === 'number' ? trimSpace(raw) : raw;

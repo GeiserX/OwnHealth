@@ -1500,6 +1500,11 @@ async fn manual_observation(
                 perm.has(scope) && (row.sensitivity.is_empty() || perm.may_read_sensitive(scope))
             })
             .ok_or_else(|| unknown("No such observation."))?;
+        // a value read from a report shows the report's issuer as its lab: a lab typed on its correction
+        // would be stored and never shown, so it is refused instead of dropped
+        if row.document_id.is_some() && body.lab.is_some() {
+            return Err(bad_input("The lab of a value read from a report is the report's issuer.").into());
+        }
         Some(row)
     } else {
         None
@@ -1577,15 +1582,19 @@ async fn manual_observation(
         None => {
             // the same entry already stored exactly as typed (a result saved twice): cite this entry as
             // one more source of that row instead of storing a copy. Only a current row the caller may
-            // read is reused; another time, precision, range or flag is a new fact, stored as before.
-            let same =
-                ownhealth_core::dedup::same_manual_observations(&mut tx, &obs, body.effective_precision.as_str())
-                    .await?
-                    .into_iter()
-                    .find(|row| {
-                        let scope = category_scope(&row.category);
-                        perm.has(scope) && (row.sensitivity.is_empty() || perm.may_read_sensitive(scope))
-                    });
+            // read is reused; another time, precision, range, flag or lab is a new fact, stored as before.
+            let same = ownhealth_core::dedup::same_manual_observations(
+                &mut tx,
+                &obs,
+                body.effective_precision.as_str(),
+                src_in.lab.as_deref(),
+            )
+            .await?
+            .into_iter()
+            .find(|row| {
+                let scope = category_scope(&row.category);
+                perm.has(scope) && (row.sensitivity.is_empty() || perm.may_read_sensitive(scope))
+            });
             // the row is cited only while it is still live (locked until commit); one replaced since
             // it was found is not reused, and the entry is stored as its own row
             let same = match same {

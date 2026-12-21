@@ -3099,6 +3099,100 @@ async fn the_same_result_typed_twice_is_linked_not_stored_again() -> R {
     Ok(())
 }
 
+/// The same value typed for two labs is two readings, each shown with its lab; typed again for the
+/// same lab (in other case and spacing) it is linked to that lab's row.
+#[tokio::test]
+async fn the_same_result_typed_for_another_lab_is_stored_as_its_own_reading() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/manual-observations";
+    let body = |lab: &str| {
+        json!({
+            "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+            "effective_at": "2026-03-02T08:30:00+01:00", "lab": lab
+        })
+    };
+    let (s, north) = post(&a, "alex", uri, body("Synthetic Lab North")).await?;
+    assert_eq!(s, StatusCode::CREATED, "{north}");
+    let (s, south) = post(&a, "alex", uri, body("Synthetic Lab South")).await?;
+    assert_eq!(s, StatusCode::CREATED, "another lab is another reading: {south}");
+    assert!(south.get("linked").is_none(), "{south}");
+    assert_ne!(south["id"], north["id"]);
+    let (s, again) = post(&a, "alex", uri, body("  synthetic lab north ")).await?;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(again["linked"], true, "{again}");
+    assert_eq!(again["id"], north["id"]);
+    let group = north["alias_group"].as_str().unwrap_or_default().to_string();
+    let (s, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}&window=all")).await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    let mut labs: Vec<String> = trend["points"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| p["lab"].as_str().map(str::to_string))
+        .collect();
+    labs.sort();
+    assert_eq!(labs, ["Synthetic Lab North", "Synthetic Lab South"], "{trend}");
+    Ok(())
+}
+
+/// A value read from a report shows the report's issuer as its lab, so a lab typed on its correction
+/// would be stored and never shown: it is refused, and the same correction without a lab is saved.
+#[tokio::test]
+async fn a_correction_of_a_report_value_cannot_name_a_lab() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let document: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, language) \
+         values ($1, $2, $3, 'informe.pdf', 'application/pdf', 10, 'lab_report', 'es') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(profile_id)
+    .bind(vec![9u8; 32])
+    .fetch_one(&mut *conn)
+    .await?;
+    let original = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": profile_id, "category": "laboratory", "source_kind": "clinical",
+            "document_id": document, "printed_name": "Synthetic marker", "printed_value": "4.2",
+            "value_num": "4.2", "printed_unit": "mg/dL", "alias_group": "synthetic",
+            "derivation_version": "test", "effective_at": "2026-03-01T00:00:00Z"
+        }))?,
+        &SrcRef::New(SrcIn {
+            import_ref: Some("synthetic-import:report-lab".into()),
+            ..SrcIn::new("fhir_import")
+        }),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    let fix = |extra: Value| {
+        let mut b = json!({
+            "name": "Synthetic marker", "value": "4.3", "unit": "mg/dL", "date": "2026-03-01",
+            "corrects": original.id, "reason": "Synthetic correction"
+        });
+        b.as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        b
+    };
+    let uri = "/profiles/alex/manual-observations";
+    let (s, refused) = post(&a, "alex", uri, fix(json!({"lab": "Synthetic Lab South"}))).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let current: i64 = sqlx::query_scalar("select count(*) from observation where id = $1 and status = 'current'")
+        .bind(original.id)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(current, 1, "the refused correction left the value as it was");
+    let (s, saved) = post(&a, "alex", uri, fix(json!({}))).await?;
+    assert_eq!(s, StatusCode::CREATED, "{saved}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_a_current_row_of_the_same_precision_takes_a_repeated_entry() -> R {
     let a = app().await?;

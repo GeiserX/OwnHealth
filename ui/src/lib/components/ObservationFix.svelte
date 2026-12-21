@@ -5,7 +5,7 @@
 	import { onMount } from 'svelte';
 	import { addManualObservation, retractObservation, searchObservations } from '#lib/api';
 	import type { ObservationOut, TrendPoint } from '#lib/api/types';
-	import { correctionValue, rangeClearing } from '#lib/logic/manual_entry';
+	import { correctionLab, correctionValue, rangeClearing } from '#lib/logic/manual_entry';
 	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
@@ -31,6 +31,8 @@
 	let reason = $state('');
 	let value = $state('');
 	let unit = $state('');
+	// the lab the value names; a value read from a report shows the report's issuer, which a correction keeps
+	let lab = $state('');
 	// A range that is wrong (a printed interval read as a normal range) goes with its flag: the
 	// correction says the value has none. Offered only when the value has a range.
 	let clearRange = $state(false);
@@ -52,6 +54,7 @@
 				if (found) {
 					value = correctionValue(found.value, found.comparator, found.printed.value);
 					unit = found.printed.unit ?? '';
+					lab = found.lab ?? '';
 				} else error = t('err_not_found');
 			})
 			.catch((e) => (error = errText(e)));
@@ -81,6 +84,7 @@
 					unit: unit.trim() || null,
 					effective_at: row.date,
 					loinc: row.loinc,
+					lab: correctionLab(lab, row.lab),
 					corrects: row.id,
 					...clearing.field,
 					reason: reason.trim()
@@ -108,6 +112,8 @@
 		<input autocomplete="off" id="{uid}-v" class="p2in" style="width:8em" bind:value required maxlength="200" disabled={!row} />
 		<label class="p2lbl" for="{uid}-u">{t('me_f_unit')}</label>
 		<input autocomplete="off" id="{uid}-u" class="p2in" style="width:7em" bind:value={unit} maxlength="40" disabled={!row} />
+		<label class="p2lbl" for="{uid}-l">{t('me_f_lab')}</label>
+		<input autocomplete="off" id="{uid}-l" class="p2in" style="width:12em" bind:value={lab} maxlength="120" disabled={!row} />
 		{#if hasRange}
 			<label class="muted" style="flex-basis:100%;font-size:12px;display:flex;gap:6px;align-items:center"
 				><input type="checkbox" bind:checked={clearRange} disabled={!row || busy} />{t('bio_fix_clear_range')}</label

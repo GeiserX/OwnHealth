@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionLab, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
@@ -361,6 +361,15 @@ test('validateRefRange validates numeric bounds and text ranges', () => {
 	assert.equal(displayComparator('>'), '>');
 	assert.equal(displayComparator('>=' ), '≥');
 	assert.equal(displayComparator(null), '');
+});
+
+test('a value correction sends the lab only when the person changed it', () => {
+	assert.equal(correctionLab('Synthetic Lab South', 'Synthetic Lab North'), 'Synthetic Lab South');
+	assert.equal(correctionLab('  Synthetic Lab South ', null), 'Synthetic Lab South', 'a lab added to a value with none');
+	assert.equal(correctionLab('Synthetic Lab North', 'Synthetic Lab North'), undefined, 'unchanged: the stored lab stays');
+	assert.equal(correctionLab(' Synthetic Lab North ', 'Synthetic Lab North'), undefined, 'spaces alone are no change');
+	assert.equal(correctionLab('', 'Synthetic Lab North'), undefined, 'an emptied field keeps the stored lab');
+	assert.equal(correctionLab('', null), undefined);
 });
 
 test('a correction uses the reported number and comparator, keeping nonnumeric text and exact digits', () => {
