@@ -5,7 +5,7 @@
 	import { onMount } from 'svelte';
 	import { addManualObservation, retractObservation, searchObservations } from '#lib/api';
 	import type { ObservationOut, TrendPoint } from '#lib/api/types';
-	import { correctionValue } from '#lib/logic/manual_entry';
+	import { correctionValue, rangeClearing } from '#lib/logic/manual_entry';
 	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
@@ -74,6 +74,7 @@
 				await retractObservation(profile, point.id, reason.trim());
 				done(t('bio_done_retract'));
 			} else if (row) {
+				const clearing = rangeClearing(clearRange);
 				const saved = await addManualObservation(profile, {
 					name: row.printed.name,
 					value: value.trim(),
@@ -81,11 +82,10 @@
 					effective_at: row.date,
 					loinc: row.loinc,
 					corrects: row.id,
-					...(clearRange ? { clear_range: true } : {}),
+					...clearing.field,
 					reason: reason.trim()
 				});
-				// a server that does not know `clear_range` saves the correction and keeps the range
-				if (clearRange && saved.range_cleared !== true) {
+				if (clearing.kept(saved)) {
 					error = t('bio_fix_clear_range_kept');
 					return;
 				}
@@ -110,7 +110,7 @@
 		<input autocomplete="off" id="{uid}-u" class="p2in" style="width:7em" bind:value={unit} maxlength="40" disabled={!row} />
 		{#if hasRange}
 			<label class="muted" style="flex-basis:100%;font-size:12px;display:flex;gap:6px;align-items:center"
-				><input type="checkbox" bind:checked={clearRange} disabled={!row} />{t('bio_fix_clear_range')}</label
+				><input type="checkbox" bind:checked={clearRange} disabled={!row || busy} />{t('bio_fix_clear_range')}</label
 			>
 		{/if}
 	{:else}

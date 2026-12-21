@@ -325,6 +325,8 @@ pub async fn prepare_manual_observation(
     let resolved_unit = unit_input.and_then(normalize::UnitInput::resolve);
     let keep_prev_identity = prev_with_basis.as_ref().is_some_and(|(_, b)| b.keep_identity) && !identity_changed;
     let prev_reexpressed = prev_with_basis.as_ref().is_some_and(|(_, b)| b.reexpressed);
+    // where the method came from belongs to the row, not to its range: a new or a cleared range keeps it
+    let prev_method_derived = prev_with_basis.as_ref().is_some_and(|(_, b)| b.method_derived);
 
     // A typed range (text or bounds) is read now on a typed basis using the same typed-range
     // reader as the review path; a correction without one keeps the previous range on the basis it
@@ -360,6 +362,7 @@ pub async fn prepare_manual_observation(
         }
         basis.carried_ucum = carried_ucum;
         basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
+        basis.method_derived = prev_method_derived;
         let typed = normalize::RangeInput::fresh(Some(&text), value_num, source_ucum.as_deref(), unit, &basis);
         let resolved = normalize::resolve_stored_range(&typed, &ctx)?;
         (basis, Some(resolved), Some(text))
@@ -381,6 +384,7 @@ pub async fn prepare_manual_observation(
         }
         basis.carried_ucum = carried_ucum;
         basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
+        basis.method_derived = prev_method_derived;
         (basis, None, None)
     };
     let effective_range = resolved.as_ref().and_then(|r| r.range().cloned());
