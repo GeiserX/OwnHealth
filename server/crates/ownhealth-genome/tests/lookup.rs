@@ -1060,8 +1060,13 @@ async fn a_position_past_every_chromosome_is_bad_input() -> R {
     )];
     seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
     for q in ["chr17:600000000-600000000", "chr3:600000000-600000000"] {
-        let out = try_look(&e, &mut c, e.profile("carmen"), &closed(), region(q)).await?;
-        assert_eq!(out.as_ref().err().map(|x| x.code), Some("bad_input"), "{q}: {out:?}");
+        // an internal error here is the bug: the caller must get bad_input, not a failed lookup
+        let out = try_look(&e, &mut c, e.profile("carmen"), &closed(), region(q)).await;
+        let code = match &out {
+            Ok(Err(x)) => Some(x.code),
+            _ => None,
+        };
+        assert_eq!(code, Some("bad_input"), "{q}: {out:?}");
     }
     Ok(())
 }
