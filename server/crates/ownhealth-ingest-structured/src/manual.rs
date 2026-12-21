@@ -53,6 +53,9 @@ pub struct ManualBuildIn<'a> {
     pub loinc: Option<&'a str>,
     pub value_code: Option<&'a str>,
     pub previous: Option<&'a Observation>,
+    /// A correction that says the value has no reference range: the previous range, its bounds and
+    /// the flag they gave are not carried over.
+    pub clear_range: bool,
 }
 
 /// What kind of value a person typed by hand.
@@ -360,7 +363,7 @@ pub async fn prepare_manual_observation(
         let typed = normalize::RangeInput::fresh(Some(&text), value_num, source_ucum.as_deref(), unit, &basis);
         let resolved = normalize::resolve_stored_range(&typed, &ctx)?;
         (basis, Some(resolved), Some(text))
-    } else if let Some((prev, mut basis)) = prev_with_basis {
+    } else if let Some((prev, mut basis)) = prev_with_basis.filter(|_| !input.clear_range) {
         if identity_changed {
             basis.keep_identity = false;
         }
@@ -371,11 +374,14 @@ pub async fn prepare_manual_observation(
         let resolved = normalize::resolve_stored_range(&stored, &ctx)?;
         (basis, Some(resolved), prev.printed_ref_range.clone())
     } else {
-        (
-            normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang),
-            None,
-            None,
-        )
+        // no range, or a cleared one: the row still keeps what its unit and identity carried, as above
+        let mut basis = normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang);
+        if keep_prev_identity {
+            basis.keep_identity = true;
+        }
+        basis.carried_ucum = carried_ucum;
+        basis.reexpressed = prev_reexpressed && basis.carried_ucum.is_some();
+        (basis, None, None)
     };
     let effective_range = resolved.as_ref().and_then(|r| r.range().cloned());
     let mut warnings = resolved.as_ref().map(|r| r.warnings()).unwrap_or_default();
@@ -538,6 +544,7 @@ pub async fn add_manual_observation_with_warnings(
             loinc: m.loinc,
             value_code: m.value_code,
             previous: previous.as_ref(),
+            clear_range: false,
         },
     )
     .await?;
