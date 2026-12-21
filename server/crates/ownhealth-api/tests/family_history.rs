@@ -5644,3 +5644,93 @@ async fn a_revocation_waits_for_a_share_that_holds_the_grant() -> R {
     assert_eq!(grants, 0);
     Ok(())
 }
+
+/// The family file that decided Tomás's death year moves from Alex to Lucía: deleting Lucía's
+/// profile takes the file with it, and Alex keeps the review items it left him, with no link to the
+/// deleted file.
+#[tokio::test]
+async fn deleting_the_profile_a_family_file_moved_to_keeps_the_former_profile_history() -> R {
+    use ownhealth_core::family::intake;
+    use ownhealth_core::review;
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let (alex, lucia, user) = (
+        a.family.profile("alex"),
+        a.family.profile("lucia"),
+        a.family.user("alex"),
+    );
+    let tomas = |server: &str, died: &str| {
+        json!({"fullUrl": format!("https://fhir.{server}.example/r4/FamilyMemberHistory/tomas"), "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": died,
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}})
+    };
+    upload_relatives(&a, alex, vec![tomas("one", "1951")]).await?;
+    let mut c = a.db.pool.acquire().await?;
+    let mut decided = None;
+    for (profile, server, died) in [(lucia, "two", "1950"), (alex, "three", "1949")] {
+        let doc = upload_relatives(&a, profile, vec![tomas(server, died)]).await?;
+        let id: Uuid = sqlx::query_scalar(
+            "select id from review_item where document_id = $1 and kind = 'family_link' and status = 'open'",
+        )
+        .bind(doc)
+        .fetch_one(&mut *c)
+        .await?;
+        let item = review::get_item(&mut c, id).await?.expect("link item");
+        let digest = intake::preview(&mut c, &item, user, None).await?["digest"].clone();
+        let mut tx = sqlx::Connection::begin(&mut *c).await?;
+        review::accept(
+            &mut tx,
+            id,
+            user,
+            Some(&json!({"digest_seen": digest, "choices": {"death": "take"}})),
+        )
+        .await?;
+        tx.commit().await?;
+        decided = Some(doc);
+    }
+    drop(c);
+    let decided = decided.expect("the deciding file");
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/documents/{decided}/assign"),
+        Some(json!({"profile": "lucia"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items: Vec<(Uuid, String)> =
+        sqlx::query_as("select id, status from review_item where document_id = $1 and profile_id = $2 order by id")
+            .bind(decided)
+            .bind(alex)
+            .fetch_all(&a.db.pool)
+            .await?;
+    assert!(!items.is_empty(), "the move left Alex no review item for the file");
+
+    let mut tx = a.db.pool.begin().await?;
+    let res = ownhealth_auth::household::delete_profile(&mut tx, lucia).await;
+    assert!(
+        res.is_ok(),
+        "deleting the profile the family file moved to failed: {res:?}"
+    );
+    tx.commit().await?;
+
+    let gone: bool = sqlx::query_scalar("select not exists (select 1 from document where id = $1)")
+        .bind(decided)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert!(gone, "the moved file outlived its profile");
+    let ids: Vec<Uuid> = items.iter().map(|(id, _)| *id).collect();
+    let kept: Vec<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
+        "select id, status, document_id from review_item where id = any($1) and profile_id = $2 order by id",
+    )
+    .bind(&ids)
+    .bind(alex)
+    .fetch_all(&a.db.pool)
+    .await?;
+    let expected: Vec<(Uuid, String, Option<Uuid>)> = items.into_iter().map(|(id, s)| (id, s, None)).collect();
+    assert_eq!(kept, expected, "Alex's review items changed or went with the file");
+    Ok(())
+}

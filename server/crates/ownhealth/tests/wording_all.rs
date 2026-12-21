@@ -100,6 +100,16 @@ const SOURCES: &[(&str, Source)] = &[
     ("shl_receive", |_| {
         Box::pin(async { Ok(vec![ownhealth_ingest_structured::shl_receive::phrases()]) })
     }),
+    ("pdf_dates", |_| {
+        Box::pin(async {
+            use ownhealth_ingest_pdf::classify::{DATE_PROBLEMS, SHORT_YEAR_NO_DATE, date_problem_text};
+            let mut words: Vec<Value> = DATE_PROBLEMS.iter().map(|c| json!(date_problem_text(c))).collect();
+            words.push(json!(date_problem_text("")));
+            words.push(json!(SHORT_YEAR_NO_DATE));
+            words.push(json!(ownhealth_ingest_pdf::date_order::NO_PRINTED_DATES));
+            Ok(words)
+        })
+    }),
     ("session_report", |_| Box::pin(async { session_report_words() })),
     ("reviewed_document_transfer", |_| {
         Box::pin(async { dict_words("i2_transfer_") })
