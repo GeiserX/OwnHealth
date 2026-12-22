@@ -1,0 +1,1 @@
+- **The review queue shows the lab or connection behind a held row only to who may see it.** A held row's source label and alias group now follow the same rule as the accepted row. A reviewer without the scope of the row's document sees "FHIR import" or "Lab report" and `name@provider` instead. (#499)
