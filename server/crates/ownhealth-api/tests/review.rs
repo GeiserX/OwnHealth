@@ -5984,6 +5984,67 @@ async fn a_rederivation_of_a_result_a_pregnancy_band_could_judge_needs_read_sens
     Ok(())
 }
 
+/// Issue 517: a recheck of a held result answers a reviewer without read:sensitive the same before and
+/// after a pregnancy is recorded, whether they manage the profile or not, also when the source sent a
+/// flag that the general range contradicts. A reviewer with it is told that no range judges.
+#[tokio::test]
+async fn a_recheck_tells_of_a_pregnancy_only_with_read_sensitive() -> R {
+    let a = app().await?;
+    let item = carmen_held_glucose(&a).await?;
+    let high = json!([{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation",
+        "code": "H"}]}]);
+    sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{observation,fhir,interpretation}', $2) where id = $1",
+    )
+    .bind(item)
+    .bind(high)
+    .execute(&a.rt.pool)
+    .await?;
+    let recheck = async |role: &str, scopes: &[&str]| -> anyhow::Result<Value> {
+        sqlx::query("update profile_grant set role = $3 where user_id = $1 and profile_id = $2")
+            .bind(a.family.user("alex"))
+            .bind(a.family.profile("carmen"))
+            .bind(role)
+            .execute(&a.rt.pool)
+            .await?;
+        alex_on_carmen(&a, scopes).await?;
+        let (s, v) = a.post("alex", &format!("/review/{item}/recheck"), None).await?;
+        assert_eq!(s, StatusCode::OK, "{role}: {v}");
+        Ok(v)
+    };
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    let roles = ["guardian", "caregiver"];
+    let mut before = Vec::new();
+    for role in roles {
+        before.push(recheck(role, &lab).await?);
+    }
+    // the general range contradicts the sent flag: a check only a picked range gives
+    assert!(
+        before[0]["reasons"].to_string().contains("flag_mismatch"),
+        "{}",
+        before[0]
+    );
+    carmen_pregnancy(&a).await?;
+    for (role, before) in roles.into_iter().zip(&before) {
+        assert_eq!(
+            &recheck(role, &lab).await?,
+            before,
+            "{role}: the recheck tells the pregnancy apart"
+        );
+        let told = recheck(role, &full).await?;
+        let range: Vec<&Value> = told["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|check| check["name"] == "range")
+            .map(|check| &check["reason"])
+            .collect();
+        assert_eq!(range, [&json!("range_parse")], "{role}: {told}");
+    }
+    Ok(())
+}
+
 /// What Alex, who manages Carmen's profile without read:sensitive, is shown in one scenario of
 /// [`a_held_result_judged_in_a_pregnancy_reads_the_same_without_read_sensitive`]: the review list,
 /// the held item and a recheck of it, the checks the item stores, and Carmen's results once the
@@ -6104,12 +6165,6 @@ async fn a_held_result_judged_in_a_pregnancy_reads_the_same_without_read_sensiti
         "{full}"
     );
     assert_eq!(full["payload"]["observation"]["interpretation"], Value::Null, "{full}");
-    // a recheck says the same to that reviewer
-    let (s, recheck) = a
-        .post("alex", &format!("/review/{}/recheck", pregnant.item), None)
-        .await?;
-    assert_eq!(s, StatusCode::OK, "{recheck}");
-    assert_eq!(range_reasons(&recheck["checks"]), [json!("range_parse")], "{recheck}");
     // where no pregnancy is recorded that reviewer is shown the judgement as stored
     let a = &control.app;
     alex_on_carmen(a, &["read:summary", "read:labs", "read:sensitive"]).await?;

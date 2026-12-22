@@ -107,6 +107,11 @@ pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem, per
     }
     let source = normalize::ValueSource::new(true, Some(resource), Some(reference), row.loinc.as_deref())
         .with_carried_ucum(basis.as_ref());
+    // a reviewer without read:sensitive for the result's category gets the checks of a judgement
+    // made as if no pregnancy were recorded: a flag check depends on the range picked too
+    let held = &item.payload["observation"];
+    let category = held["category"].as_str().unwrap_or("laboratory");
+    let reads_sensitive = permission.may_read_sensitive(ownhealth_core::observations::category_scope(category));
     let (_, normalized) = normalize_observation(
         conn,
         &permission.profile,
@@ -115,7 +120,7 @@ pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem, per
         &row,
         resource,
         Some(permission),
-        true,
+        reads_sensitive,
     )
     .await?;
     let mut checks = row.checks.clone();
@@ -154,9 +159,7 @@ pub async fn recheck_observation(conn: &mut PgConnection, item: &ReviewItem, per
     }
     // a reviewer without read:sensitive for the result's category gets no range check that a
     // recorded pregnancy decides, as the item itself shows them none (issue 432)
-    let held = &item.payload["observation"];
-    let category = held["category"].as_str().unwrap_or("laboratory");
-    if !permission.may_read_sensitive(ownhealth_core::observations::category_scope(category))
+    if !reads_sensitive
         && normalize::pregnancy_band_could_judge(
             held["printed_ref_range"].as_str(),
             basis.as_ref(),

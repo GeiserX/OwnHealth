@@ -2126,6 +2126,31 @@ async fn profile_export_writes_pregnancies_as_episode_of_care_for_the_patient() 
     Ok(())
 }
 
+/// Issue 517: a result left unjudged changes only the component its value came from.
+#[test]
+fn a_result_left_unjudged_keeps_the_flags_of_other_components() {
+    let flag = |code: &str| {
+        json!([{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation",
+            "code": code}]}])
+    };
+    let mut resource = json!({"resourceType": "Observation", "component": [
+        {"valueQuantity": {"value": 13.0}, "interpretation": flag("N"), "referenceRange": [{"text": "a", "low": {"value": 12.0}}]},
+        {"valueQuantity": {"value": 2.0}, "interpretation": flag("L"), "referenceRange": [{"text": "b", "low": {"value": 3.0}}]},
+    ]});
+    let sibling = resource["component"][1].clone();
+    let part = Some("Observation/synthetic#component0");
+    ownhealth_normalize::unjudge_fhir(&mut resource, None, Some("H"), part, None);
+    assert_eq!(resource["component"][0]["interpretation"], flag("H"), "{resource}");
+    assert!(
+        resource["component"][0]["referenceRange"][0].get("low").is_none(),
+        "{resource}"
+    );
+    assert_eq!(resource["component"][1], sibling);
+    ownhealth_normalize::unjudge_fhir(&mut resource, None, None, part, None);
+    assert!(resource["component"][0].get("interpretation").is_none(), "{resource}");
+    assert_eq!(resource["component"][1], sibling);
+}
+
 /// Issue 517: a stored result is judged as if no pregnancy were recorded, so the export leaves the
 /// FHIR form of one a recorded pregnancy covers unjudged: no flag and no bounds, with the printed
 /// range kept as text. A result outside the pregnancy is exported as stored.

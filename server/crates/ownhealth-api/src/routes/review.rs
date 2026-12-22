@@ -358,7 +358,6 @@ async fn show_held_row(
                         serde_json::to_value(ownhealth_normalize::pregnancy_unjudged_check()).map_err(Error::from)?,
                     );
                 }
-                return Ok(());
             }
         } else if banded {
             ownhealth_normalize::withhold_held_assessment(observation);
@@ -366,7 +365,8 @@ async fn show_held_row(
             withheld.any = true;
         }
     }
-    // a withheld result's range checks go, with the reasons only they gave
+    // a withheld result's range checks go, with the reasons only they gave; every other failed check
+    // of the item keeps its reason
     if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
         checks.retain(|check| {
             let range = withhold && check.get("name").and_then(Value::as_str) == Some("range");

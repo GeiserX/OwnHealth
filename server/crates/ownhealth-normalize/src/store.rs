@@ -228,49 +228,39 @@ pub fn unjudged_flag(basis: Option<&RefBasis>, printed_flag: Option<&str>) -> Op
 }
 
 /// Leave the FHIR form of a result unjudged for an export, where a recorded pregnancy covers its
-/// date: no flag but the one its source sent (`sent`, [`unjudged_flag`]), and no bounds picked from a
-/// printed range. `stored` is the flag the row holds, which a range may have given in place of the
-/// sent one. The text of a printed range stays, and so do ranges a source sent, which say whom they
-/// apply to, so reading the export back judges the result again.
-pub fn unjudge_fhir(resource: &mut Value, basis: Option<&RefBasis>, stored: Option<&str>, sent: Option<&str>) {
-    let received = basis.is_some_and(|basis| basis.source == BoundsSource::Received);
-    let Some(resource) = resource.as_object_mut() else {
+/// date: no flag but the one its source sent (`sent`, [`unjudged_flag`]), which a range may have
+/// replaced in the stored form, and no bounds picked from a printed range. The text of a printed
+/// range stays, and so do ranges a source sent, which say whom they apply to, so reading the export
+/// back judges the result again. Only the part the row's value came from (`import_ref`, `loinc`)
+/// holds its judgement: another component keeps what its source sent.
+pub fn unjudge_fhir(
+    resource: &mut Value,
+    basis: Option<&RefBasis>,
+    sent: Option<&str>,
+    import_ref: Option<&str>,
+    loinc: Option<&str>,
+) {
+    let Some(part) = ownhealth_core::fhir::value_part_mut(resource, ValuePart::of_import_ref(import_ref), loinc) else {
         return;
     };
-    let flagged = usize::from(resource.contains_key("interpretation"))
-        + resource
-            .get("component")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|part| part.get("interpretation").is_some())
-            .count();
-    // the sent flag takes the place of another one only where it can belong to no other part
-    let flag = sent.filter(|_| flagged == 1);
-    let unjudge = |part: &mut Map<String, Value>| {
-        if sent.is_none() || sent != stored {
-            match (flag, part.get_mut("interpretation")) {
-                (Some(flag), Some(interpretation)) => {
-                    *interpretation = json!([{"coding": [{
-                        "system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation",
-                        "code": flag,
-                    }]}]);
-                }
-                _ => {
-                    part.shift_remove("interpretation");
-                }
-            }
+    match sent {
+        Some(flag) => {
+            let system = "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation";
+            part.insert(
+                "interpretation".into(),
+                json!([{"coding": [{"system": system, "code": flag}]}]),
+            );
         }
-        if !received && let Some(Value::Array(ranges)) = part.get_mut("referenceRange") {
-            for range in ranges.iter_mut().filter_map(Value::as_object_mut) {
-                range.shift_remove("low");
-                range.shift_remove("high");
-            }
+        None => {
+            part.shift_remove("interpretation");
         }
-    };
-    unjudge(resource);
-    if let Some(Value::Array(components)) = resource.get_mut("component") {
-        components.iter_mut().filter_map(Value::as_object_mut).for_each(unjudge);
+    }
+    let received = basis.is_some_and(|basis| basis.source == BoundsSource::Received);
+    if !received && let Some(Value::Array(ranges)) = part.get_mut("referenceRange") {
+        for range in ranges.iter_mut().filter_map(Value::as_object_mut) {
+            range.shift_remove("low");
+            range.shift_remove("high");
+        }
     }
 }
 
@@ -425,8 +415,8 @@ impl JudgingContext {
 
     /// The context a normalization judges with: the profile's facts, a recorded pregnancy included,
     /// unless a delegated reviewer normalizes the row, who learns no sex or age through the range
-    /// picked ([`Self::for_normalization`]). Such a reviewer who may read the profile's sensitive
-    /// results is shown what a recorded pregnancy means, as the item itself shows them.
+    /// picked ([`Self::for_normalization`]). Whether the reviewer may be shown what the pregnancy
+    /// means is the caller's to say ([`Self::with_reproductive_facts`]).
     pub async fn for_review(
         conn: &mut PgConnection,
         profile_id: Uuid,
@@ -437,13 +427,11 @@ impl JudgingContext {
     ) -> Result<Self> {
         if reviewer.is_some_and(|permission| !permission.can_manage()) {
             let ctx = Self::for_normalization(timing, sex_at_birth, birth_date, reviewer);
-            let shown = known_sex(sex_at_birth) != Some("male")
-                && reviewer.is_some_and(|permission| permission.may_read_sensitive("read:labs"));
-            return Ok(if shown {
-                ctx.with_pregnancy(pregnant_on(conn, profile_id, timing.calendar_date()).await?)
-            } else {
-                ctx
-            });
+            // a pregnancy recorded on a male profile judges nothing, whoever reviews
+            if known_sex(sex_at_birth) == Some("male") {
+                return Ok(ctx);
+            }
+            return Ok(ctx.with_pregnancy(pregnant_on(conn, profile_id, timing.calendar_date()).await?));
         }
         Self::of_profile(conn, profile_id, timing, sex_at_birth, birth_date).await
     }
