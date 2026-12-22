@@ -888,7 +888,25 @@ struct ConsentRow {
     revoked_at: Option<DateTime<Utc>>,
 }
 
-async fn consent_row(conn: &mut PgConnection, id: Uuid) -> Result<Option<ConsentRow>> {
+/// Lock a consent for a grant, its default profile first: the token [`issue`] stores points at that profile,
+/// and a deletion or a closure takes the profile before the consent.
+async fn lock_consent(conn: &mut PgConnection, id: Uuid) -> Result<Option<ConsentRow>> {
+    let mut held: Option<Uuid> = None;
+    loop {
+        let default: Option<Uuid> = sqlx::query_scalar("select default_profile from oauth_consent where id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+        // Only the deletion of the default profile changes it, and the lock keeps that away.
+        if default == held {
+            break;
+        }
+        if let Some(profile) = default {
+            ownhealth_core::access::lock_profile_for_key_share(&mut *conn, profile).await?;
+        }
+        held = default;
+    }
     Ok(sqlx::query_as(
         "select id, user_id, client_id, scopes, profile_ids, default_profile, identity_mode, expires_at, revoked_at \
          from oauth_consent where id = $1 for update",
@@ -1051,7 +1069,7 @@ pub async fn exchange_code(
     if let Err(e) = check_resource(resource, canonical) {
         return Ok(Err(e));
     }
-    let Some(c) = consent_row(&mut *conn, consent_id).await?.filter(live) else {
+    let Some(c) = lock_consent(&mut *conn, consent_id).await?.filter(live) else {
         return grant("The consent behind this code was revoked or expired.");
     };
     sqlx::query("update oauth_code set used_at = now() where code_sha256 = $1")
@@ -1071,8 +1089,8 @@ pub async fn refresh(
 ) -> Result<std::result::Result<TokenPair, OAuthError>> {
     let grant = |d: &str| Ok(Err(OAuthError::new("invalid_grant", d)));
     let secret = sha256(refresh_token);
-    // The consent first, then its tokens: a revocation, the deletion of a profile and the closure of the
-    // login take them in that order. A refresh token never changes its consent.
+    // The default profile, the consent, then its tokens: the deletion of a profile and the closure of the
+    // login take them in that order, and a revocation the last two. A refresh token never changes its consent.
     let consent_id: Option<Uuid> =
         sqlx::query_scalar("select consent_id from oauth_refresh_token where secret_sha256 = $1")
             .bind(&secret)
@@ -1081,7 +1099,7 @@ pub async fn refresh(
     let Some(consent_id) = consent_id else {
         return grant("Unknown refresh token.");
     };
-    let consent = consent_row(&mut *conn, consent_id).await?;
+    let consent = lock_consent(&mut *conn, consent_id).await?;
     type RefreshRow = (Uuid, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
     let row: Option<RefreshRow> = sqlx::query_as(
         "select id, expires_at, used_at, revoked_at from oauth_refresh_token where secret_sha256 = $1 for update",

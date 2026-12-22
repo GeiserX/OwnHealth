@@ -353,7 +353,7 @@ async fn new_token_beside_a_deletion(ask: fn(&PgPool) -> JoinHandle<anyhow::Resu
 }
 
 /// An app that asks for its first token while the login closes, for the login's own profile: the closure
-/// detaches that profile late, so the app must hold nothing on it while it waits for the consent.
+/// changes that profile's key late, so it locks it for that first, before the consent both need.
 #[tokio::test]
 async fn a_code_exchange_and_the_closure_of_its_own_profiles_login_both_finish() -> R {
     let env = Env::new(true).await?;
@@ -390,7 +390,7 @@ async fn a_code_exchange_and_the_closure_of_its_own_profiles_login_both_finish()
     Ok(())
 }
 
-/// Deleting a profile takes the relatives it shares, then the tokens that name it. The closing login made
+/// Deleting a profile takes the tokens that name it, then the relatives it shares. The closing login made
 /// one of those relatives and has such a token, but no longer a grant on the profile.
 #[tokio::test]
 async fn a_profile_deletion_and_a_closure_with_a_token_for_it_both_finish() -> R {
