@@ -2126,6 +2126,86 @@ async fn profile_export_writes_pregnancies_as_episode_of_care_for_the_patient() 
     Ok(())
 }
 
+/// Issue 517: a stored result is judged as if no pregnancy were recorded, so the export leaves the
+/// FHIR form of one a recorded pregnancy covers unjudged: no flag and no bounds, with the printed
+/// range kept as text. A result outside the pregnancy is exported as stored.
+#[tokio::test]
+async fn profile_export_leaves_a_result_a_pregnancy_covers_unjudged() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::observations::EffectiveTiming;
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (pregnancy result export)").await?;
+    let pid = family.profile("carmen");
+    let range = "Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0";
+    let mut ids = Vec::new();
+    for at in ["2026-05-12T09:00:00+02:00", "2025-05-12T09:00:00+02:00"] {
+        let n = ownhealth_normalize::normalize_row(
+            &mut tx,
+            &ownhealth_normalize::RowIn {
+                profile_id: pid,
+                printed_name: "Hemoglobina",
+                printed_value: "11,5",
+                printed_unit: Some("g/dL"),
+                printed_range: Some(range),
+                printed_flag: None,
+                timing: EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339(at)?),
+                lang: "es",
+                specimen: None,
+                provider: None,
+                loinc: None,
+                method: None,
+                document_id: None,
+            },
+        )
+        .await?;
+        assert_eq!(n.observation.interpretation.as_deref(), Some("L"));
+        let row = commit_observation(
+            &mut tx,
+            &n.observation,
+            &SrcRef::New(SrcIn::manual(None)),
+            CommitOptions::new("person"),
+        )
+        .await?;
+        ids.push(row.id.to_string());
+    }
+    log::add(
+        &mut tx,
+        kinds::PREGNANCY_EPISODE,
+        pid,
+        json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+            .as_object()
+            .expect("object"),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let fhir = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    let exported = |id: &str| {
+        fhir.iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("{id} is exported: {fhir:?}"))
+    };
+    let (covered, outside) = (exported(&ids[0]), exported(&ids[1]));
+    assert!(covered.get("interpretation").is_none(), "{covered}");
+    assert_eq!(covered["referenceRange"][0]["text"], range, "{covered}");
+    assert!(covered["referenceRange"][0].get("low").is_none(), "{covered}");
+    assert!(covered["referenceRange"][0].get("high").is_none(), "{covered}");
+    assert_eq!(outside["interpretation"][0]["coding"][0]["code"], "L", "{outside}");
+    assert!(outside["referenceRange"][0].get("low").is_some(), "{outside}");
+    Ok(())
+}
+
 /// A daily CSV the export may not carry (sensitive, for a caller without `read:sensitive`) leaves out
 /// its citations everywhere: the raw `src` rows and the FHIR Provenance too.
 #[tokio::test]

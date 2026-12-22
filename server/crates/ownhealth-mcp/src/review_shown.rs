@@ -267,9 +267,9 @@ async fn opens_documents_of(
 /// Whether a re-derivation's item shows to `perm` (issue 432). A reader without read:sensitive for
 /// lab results is shown no entry that names a version it may not read (a sensitive one) or reads
 /// unassessed (one a band for pregnancy could judge, [`ownhealth_normalize::pregnancy_band_could_judge`]).
-/// Recording, correcting or retracting a pregnancy re-derives exactly such rows (migration 1880),
-/// so an item of them alone would tell that reader a pregnancy by existing: it shows only while one
-/// of its entries does. An entry that names no result shows, as before. The rule reads only the
+/// An item of them alone has nothing to show that reader: it shows only while one of its entries
+/// does. A pregnancy never causes one (issue 517). An entry that names no result shows, as before.
+/// The rule reads only the
 /// rows' printed range, basis and labels and the profile's sex, never a pregnancy, so the list,
 /// every count and every decision ask it alike, whether or not a pregnancy is recorded.
 async fn rederive_shows(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<bool> {

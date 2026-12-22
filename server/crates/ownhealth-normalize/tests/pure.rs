@@ -516,7 +516,7 @@ fn test_every_language_has_aliases_for_the_core_panel() {
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();
     assert!(
-        v.starts_with("norm-0.1.8+t") && v.split("+t").nth(1).map(str::len) == Some(8),
+        v.starts_with("norm-0.1.9+t") && v.split("+t").nth(1).map(str::len) == Some(8),
         "{v}"
     );
     // a table edit changes the version, so rederive runs
@@ -1778,7 +1778,8 @@ async fn test_a_placeholder_code_is_no_code_on_import_and_on_replay() {
 /// Issue 432: whether a band for pregnancy could judge a row reads only the row's printed range, its
 /// source's bit and the profile's sex, never a pregnancy record: a Spanish report's trimester band
 /// for a woman or an unknown sex, a range a FHIR source sent beside one for pregnancy; never for a
-/// man, a typed range, a range with no such band, or a row stored before its basis.
+/// man, a typed range or a range with no such band. A row stored before its basis is read by its
+/// printed range, whatever its language.
 #[test]
 fn a_pregnancy_band_could_judge_only_what_the_row_and_the_sex_say() {
     let printed = n::read_basis(
@@ -1796,7 +1797,13 @@ fn a_pregnancy_band_could_judge_only_what_the_row_and_the_sex_say() {
         Some(&printed),
         Some("female")
     ));
-    assert!(!n::pregnancy_band_could_judge(banded, None, Some("female")));
+    assert!(n::pregnancy_band_could_judge(banded, None, Some("female")));
+    assert!(!n::pregnancy_band_could_judge(banded, None, Some("male")));
+    assert!(!n::pregnancy_band_could_judge(
+        Some("Mujeres: 12,0-16,0"),
+        None,
+        Some("female")
+    ));
     let english = n::read_basis(
         n::BoundsSource::Printed,
         units::UnitInput::from_stored(Some("mg/dL")),

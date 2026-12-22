@@ -3166,8 +3166,7 @@ async fn a_repeated_entry_never_reuses_a_row_the_writer_cannot_read() -> R {
 /// Issue 432: a writer who may not read reproductive facts (Alex on Carmen: no read:sensitive) is
 /// judged as if no pregnancy were recorded, so a correction dated inside a recorded pregnancy gets
 /// the same warnings as one dated outside it, never "a recorded pregnancy covers this date". The
-/// stored row says it assumed no pregnancy, so migration 1880 queues its re-derivation with
-/// Carmen's facts.
+/// stored row says it assumed no pregnancy, as every stored row does (issue 517).
 #[tokio::test]
 async fn a_writer_without_reproductive_read_gets_no_warning_a_pregnancy_decides() -> R {
     use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
@@ -3236,13 +3235,13 @@ async fn a_writer_without_reproductive_read_gets_no_warning_a_pregnancy_decides(
         reasons(&outside),
         "a warning tells the pregnancy apart: {inside}"
     );
-    // what is stored is judged with Carmen's facts: no assumption, whatever the writer may read
+    // what is stored never depends on the pregnancy
     let assumed: Option<bool> =
         sqlx::query_scalar("select (ref_basis->>'assumed_not_pregnant')::boolean from observation where id = $1")
             .bind(serde_json::from_value::<Uuid>(inside["id"].clone())?)
             .fetch_one(&a.rt.pool)
             .await?;
-    assert_ne!(assumed, Some(true));
+    assert_eq!(assumed, Some(true));
     Ok(())
 }
 
@@ -3290,7 +3289,7 @@ async fn get_text(a: &App, who: &str, uri: &str) -> anyhow::Result<(StatusCode, 
     Ok((status, String::from_utf8(bytes.to_vec())?))
 }
 
-/// What one pregnancy scenario of [`a_writer_without_reproductive_read_stores_the_pregnancy_judgement`]
+/// What one pregnancy scenario of [`a_correction_stores_the_same_row_whatever_the_pregnancy`]
 /// gave: the writer's answer, its reads of Carmen's results (the list and the trend, as sent, with
 /// only ids normalized), the stored row, and the flag a reader with `read:sensitive` reads.
 struct CorrectedInPregnancy {
@@ -3372,7 +3371,7 @@ async fn correct_in_pregnancy(pregnant: bool) -> anyhow::Result<CorrectedInPregn
     assert_eq!(s, StatusCode::OK, "{list}");
     let (s, trend) = get_text(&a, "alex", &format!("/profiles/carmen/trend?code={group}&window=all")).await?;
     assert_eq!(s, StatusCode::OK, "{trend}");
-    // the same caregiver once granted read:sensitive reads the rows as stored
+    // the same caregiver once granted read:sensitive reads the rows with the pregnancy applied
     sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
         .bind(a.family.user("alex"))
         .bind(carmen)
@@ -3397,13 +3396,13 @@ async fn correct_in_pregnancy(pregnant: bool) -> anyhow::Result<CorrectedInPregn
     })
 }
 
-/// Issue 432: a writer without `read:sensitive` is answered as if no pregnancy were recorded, but
-/// the row it saves is judged with the pregnancy the profile records, at once, before any
-/// re-derivation. The two scenarios differ only by that pregnancy. The writer's answer is the same,
-/// and so are its reads of the results list and the trend, byte for byte once ids are normalized:
-/// it reads the row unassessed in both. A reader with `read:sensitive` reads each row as stored.
+/// Issues 432 and 517: a writer without `read:sensitive` is answered as if no pregnancy were recorded,
+/// and the row it saves is judged that way too. The two scenarios differ only by that pregnancy. The
+/// writer's answer is the same, and so are its reads of the results list and the trend, byte for byte
+/// once ids are normalized: it reads the row unassessed in both. A reader with `read:sensitive` reads
+/// the row unassessed where the pregnancy covers it.
 #[tokio::test]
-async fn a_writer_without_reproductive_read_stores_the_pregnancy_judgement() -> R {
+async fn a_correction_stores_the_same_row_whatever_the_pregnancy() -> R {
     let pregnant = correct_in_pregnancy(true).await?;
     let control = correct_in_pregnancy(false).await?;
     // what the writer is shown does not depend on the pregnancy
@@ -3411,14 +3410,8 @@ async fn a_writer_without_reproductive_read_stores_the_pregnancy_judgement() -> 
     // the control is judged on the band for women and says what it assumed
     assert_eq!(control.row.0.as_deref(), Some("N"), "{:?}", control.row);
     assert_eq!(control.row.1, Some(true), "{:?}", control.row);
-    // the pregnancy's row: no band judges it, and it says no assumption
-    assert_eq!(pregnant.row.0, None, "judged on the band for women: {:?}", pregnant.row);
-    assert_ne!(
-        pregnant.row.1,
-        Some(true),
-        "stored as assumed not pregnant: {:?}",
-        pregnant.row
-    );
+    // and the pregnancy changes nothing that is stored
+    assert_eq!(pregnant.row, control.row, "the stored row depends on the pregnancy");
     // neither row gains a label: no row is hidden because a pregnancy judged it
     assert!(
         pregnant.row.2.is_empty() && control.row.2.is_empty(),
@@ -3443,7 +3436,7 @@ async fn a_writer_without_reproductive_read_stores_the_pregnancy_judgement() -> 
     assert_eq!(rows.len(), 1, "{listed}");
     assert_eq!(rows[0]["interpretation"], Value::Null, "{listed}");
     assert_eq!(rows[0]["printed"]["value"], "22", "{listed}");
-    // a reader with read:sensitive reads each row as stored: the data did not change
+    // a reader with read:sensitive reads the pregnancy's row unassessed, and the other as stored
     assert_eq!(control.sensitive_flag, json!("N"));
     assert_eq!(pregnant.sensitive_flag, Value::Null);
     Ok(())
