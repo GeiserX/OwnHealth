@@ -273,7 +273,7 @@ fn model(
     }
     let refused = |errors: Vec<Value>| Failure::Api(bad_input("Invalid record.").with("errors", json!(errors)));
     lax_record(kind, &mut data, previous).map_err(refused)?;
-    RecordIn::from_json(kind, Value::Object(data)).map_err(|e| match e {
+    RecordIn::from_correction(kind, Value::Object(data), previous).map_err(|e| match e {
         // an end before the start keeps its own code and names both dates
         e @ ownhealth_core::Error::DateRange { .. } => Failure::Api(e.into()),
         e => refused(vec![json!({"msg": e.to_string()})]),

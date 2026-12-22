@@ -615,6 +615,26 @@ export function heldFutureVisit(item: { kind: string; payload: Record<string, un
 	return m[1] > new Date(now.getTime() + offset * 60_000).toISOString().slice(0, 10);
 }
 
+/** What a held FHIR visit says of itself, so a person knows which visit the row asks about: its day, who saw them and why. */
+export function heldVisitDetail(item: { kind: string; payload: Record<string, unknown> }): string {
+	if (item.kind !== 'fhir_unmapped' || item.payload.record_kind !== 'visit') return '';
+	const record = (item.payload.record ?? {}) as Record<string, unknown>;
+	const text = (k: string) => (typeof record[k] === 'string' ? (record[k] as string).trim() : '');
+	return [text('period_start').slice(0, 10), text('provider_name'), text('reason_text')].filter(Boolean).join(' · ');
+}
+
+/**
+ * A held FHIR visit whose source did not say whether it took place. The server refuses it without a
+ * status (`visit_status_unknown`), so the page asks for one. A visit on a future day is
+ * {@link heldFutureVisit}'s: it can only be planned.
+ */
+export function heldWithoutStatus(item: { kind: string; payload: Record<string, unknown> }, now = new Date()): boolean {
+	if (item.kind !== 'fhir_unmapped' || item.payload.record_kind !== 'visit' || heldFutureVisit(item, now)) return false;
+	const record = item.payload.record as { visit_status?: unknown } | undefined;
+	const checks = Array.isArray(item.payload.checks) ? (item.payload.checks as { name?: unknown; ok?: unknown }[]) : [];
+	return !record?.visit_status && checks.some((c) => c?.name === 'visit_status' && c.ok === false);
+}
+
 /**
  * A sync-gap alert's text (source_gap): which connection stopped and what to do, written by the server
  * in es and en. In the reader's language, else in English; empty for any other item or no text.
