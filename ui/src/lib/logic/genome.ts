@@ -173,6 +173,7 @@ export interface HlaLike {
 	confirm_clinically?: boolean;
 	evidence?: string | null;
 	drugs?: string[] | null;
+	stale?: unknown;
 	value?: Record<string, unknown> | null;
 	src?: string;
 }
@@ -236,6 +237,7 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 		if ((CONFIDENCE_RANK[f.confidence ?? ''] ?? 9) < (CONFIDENCE_RANK[r.confidence ?? ''] ?? 9)) r.confidence = f.confidence;
 		if (marker.present === true) r.call_state = 'alt';
 		if (f.confirm_clinically) r.confirm_clinically = true;
+		if (f.stale && !r.stale) r.stale = f.stale;
 		if (f.drugs?.length) {
 			const drugs = [...(r.drugs ?? [])];
 			for (const d of f.drugs) if (!drugs.includes(d)) drugs.push(d);
