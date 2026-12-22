@@ -1,0 +1,27 @@
+# Drug-response sites that a minor's raw lookup may answer although they lie in the 10 kb flank of a
+# carrier-panel gene (docs/design/genomics.md sections 6 and 7). This list is fixed and the same for every
+# minor. It holds only single-base sites which that flank covers: none is inside a withheld gene or in the
+# 100 kb flank of a sensitive gene, and a unit test keeps it so. Of the CPIC allele-definition sites, only
+# these TPMT ones qualify (the flank is NHLRC1's). TPMT guides thiopurine doses:
+# https://cpicpgx.org/guidelines/guideline-for-thiopurines-and-tpmt/
+# Source: CPIC API, https://api.cpicpgx.org/v1/sequence_location?genesymbol=eq.TPMT, read 2026-12-22.
+# Columns: gene, rsid (. when CPIC gives none), chrom, pos (GRCh38, 1-based), ref, alts.
+gene	rsid	chrom	pos	ref	alts
+TPMT	rs1142345	chr6	18130687	T	C,G
+TPMT	rs150900439	chr6	18130694	T	C
+TPMT	rs72552736	chr6	18130725	A	C
+TPMT	rs139392616	chr6	18130729	C	T
+TPMT	rs761990479	chr6	18130730	G	A
+TPMT	rs398122996	chr6	18130758	A	T
+TPMT	rs56161402	chr6	18130762	C	T
+TPMT	rs377085266	chr6	18130772	A	G
+TPMT	rs1800584	chr6	18130781	C	T
+TPMT	rs72556347	chr6	18132136	A	G
+TPMT	rs79901429	chr6	18132147	A	G
+TPMT	.	chr6	18132163	C	T
+TPMT	rs75543815	chr6	18133845	T	A
+TPMT	rs6921269	chr6	18133847	C	A
+TPMT	rs772832951	chr6	18133870	A	G
+TPMT	rs74423290	chr6	18133884	G	C
+TPMT	rs201695576	chr6	18133887	T	C
+TPMT	rs9333570	chr6	18133890	C	T
