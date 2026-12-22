@@ -945,7 +945,7 @@ export const fr: Table = {
 	i2_others: "Autres éléments en attente",
 	i2_others_d: "{n} hors de ce document",
 	i2_ag_t: "Proposition d'agent ({kind}) du jeton « {token} »",
-	i2_ag_clears_schedule: "Si vous acceptez, les jours et les heures enregistrés pour ce médicament sont supprimés : le nouveau texte de prise les remplace.",
+	i2_ag_clears_schedule: "Si vous acceptez, les jours et les heures enregistrés pour ce médicament sont supprimés : le nouveau texte de posologie les remplace.",
 	i2_jf_t: "L'import a échoué : {file}",
 	i2_jf_unlink_t: "Une suppression de profil n'a pas pu aboutir",
 	i2_cr_t: "{name} · {doc}",

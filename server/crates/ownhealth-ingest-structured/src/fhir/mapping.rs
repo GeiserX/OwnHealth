@@ -1422,8 +1422,9 @@ pub fn medication<'a>(r: &'a Value, profile_id: Uuid, resolve: impl Fn(Option<&s
 
 /// The days and times of the one dosage, as our own export writes them (`Timing.repeat.dayOfWeek` and
 /// `timeOfDay`). A schedule holds nothing else, so a timing that says anything more (a period, a
-/// frequency, bounds, "when"), a dose taken as needed, a second dosage or a time with seconds gives
-/// none: part of a schedule would read as the whole one. The text is kept either way.
+/// frequency, bounds, "when", a coded frequency such as QOD), a dose taken as needed, a second dosage
+/// or a time with seconds gives none: part of a schedule would read as the whole one. The text is
+/// kept either way.
 fn med_schedule(dosage: &[Value]) -> Option<Box<MedSchedule>> {
     let [dose] = dosage else { return None };
     if ["asNeededBoolean", "asNeededCodeableConcept", "modifierExtension"]
@@ -1432,12 +1433,15 @@ fn med_schedule(dosage: &[Value]) -> Option<Box<MedSchedule>> {
     {
         return None;
     }
-    let only = |v: &Value, keys: [&str; 2]| {
+    let only = |v: &Value, keys: &[&str]| {
         v.as_object()
             .is_some_and(|m| m.keys().all(|k| keys.contains(&k.as_str())))
     };
-    let timing = dose.get("timing").filter(|t| only(t, ["code", "repeat"]))?;
-    let repeat = timing.get("repeat").filter(|r| only(r, ["dayOfWeek", "timeOfDay"]))?;
+    let timing = dose.get("timing").filter(|t| only(t, &["code", "repeat"]))?;
+    if timing.get("code").is_some_and(|c| !only(c, &["text"])) {
+        return None;
+    }
+    let repeat = timing.get("repeat").filter(|r| only(r, &["dayOfWeek", "timeOfDay"]))?;
     let texts = |key: &str| -> Option<BTreeSet<&str>> {
         match repeat.get(key) {
             None => Some(BTreeSet::new()),

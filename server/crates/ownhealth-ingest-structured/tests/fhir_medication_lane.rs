@@ -274,6 +274,7 @@ fn a_timing_is_read_as_a_schedule_only_when_it_says_nothing_else() -> R {
         timing(json!({"dayOfWeek": "mon"})),
         timing(json!({})),
         json!([{"timing": {"code": {"text": "as printed"}, "event": ["2026-05-01"], "repeat": {"dayOfWeek": ["mon"]}}}]),
+        json!([{"timing": {"code": {"text": "as printed", "coding": [{"code": "QOD"}]}, "repeat": {"timeOfDay": ["08:00:00"]}}}]),
         json!([{"timing": days, "asNeededBoolean": true}]),
         json!([{"timing": days}, {"text": "half a tablet on Sundays"}]),
     ] {
