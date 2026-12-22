@@ -187,13 +187,11 @@ pub fn genome_gate(perm: &Permission, as_of: NaiveDate, age_of_majority: i32) ->
 
 /// The same gate in lane D's shape.
 pub fn lane_gate(perm: &Permission, gate: GenomeGate) -> ownhealth_genome::Gate {
-    ownhealth_genome::Gate {
-        surface: "mcp".into(),
-        genome: perm.has("read:genome"),
-        raw: perm.has("read:genome_raw"),
-        sensitive: gate.include_sensitive,
-        minor: gate.minor,
-    }
+    let mut lane = ownhealth_genome::Gate::new(gate.include_sensitive, gate.minor);
+    lane.surface = "mcp".into();
+    lane.genome = perm.has("read:genome");
+    lane.raw = perm.has("read:genome_raw");
+    lane
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

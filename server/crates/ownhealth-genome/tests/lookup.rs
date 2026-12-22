@@ -331,11 +331,9 @@ async fn bad_queries() -> R {
 async fn facts_only_source_answers_cited_sites() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
-    // The TPMT fact cites rs1142345 at chr6:18130687, 6 kb from NHLRC1 (inside a minor's 10 kb
-    // carrier flank), which now withholds the whole fact under a minor gate; move that fixture
-    // position outside the flank (chr6:18136000) so this test still exercises the facts fallback.
-    let mut doc = synthetic::lucia_facts();
-    doc["facts"][0]["variants"][0]["pos"] = json!(18_136_000);
+    // The TPMT fact cites rs1800460 and rs1142345. The second lies in a minor's carrier flank and is a
+    // catalogued drug-response site, so it does not keep the fact from answering for the first.
+    let doc = synthetic::lucia_facts();
     e.seed(&mut c, "lucia", &doc, &[]).await?;
     let out = look(
         &e,
@@ -1454,6 +1452,112 @@ async fn the_minor_gate_flanks_carrier_genes_by_10_kb_and_sensitive_genes_by_100
             assert_eq!(out["calls"], json!([]), "{q}: {out}");
         } else {
             assert_eq!(state(&out), "alt", "{q}: {out}");
+        }
+    }
+    Ok(())
+}
+
+/// The last base of NHLRC1's padded span, a carrier-panel gene, before the TPMT site rs1142345.
+fn nhlrc1_end() -> i64 {
+    let end = carrier_spans_overlapping("chr6", 18_121_000, 18_121_000)
+        .into_iter()
+        .find(|s| s.gene == "NHLRC1")
+        .map_or(0, |s| s.end);
+    assert!(end > 18_121_000 && end < TPMT_SITE && TPMT_SITE <= end + 10_000);
+    end
+}
+
+/// TPMT rs1142345, a catalogued drug-response site in NHLRC1's 10 kb flank.
+const TPMT_SITE: i64 = 18_130_687;
+
+fn chr6(pos: i64, change: &str) -> String {
+    format!("NC_000006.12:g.{pos}{change}")
+}
+
+/// A child's lookup of a catalogued drug-response site answers although a carrier-panel gene is within
+/// 10 kb (#516). The base beside it, and a region over both, stay withheld.
+#[tokio::test]
+async fn a_minor_reads_a_catalogued_pgx_site_in_a_carrier_flank() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    nhlrc1_end();
+    let ref_site = 18_130_781;
+    let calls = [
+        VcfRow::new("chr6", TPMT_SITE, "T", "C", "0/1"),
+        VcfRow::new("chr6", TPMT_SITE + 1, "A", "G", "0/1"),
+    ];
+    let gvcf = [VcfRow::new("chr6", ref_site - 50, "N", "<NON_REF>", "0/0").block_end(ref_site + 50)];
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &gvcf).await?;
+    e.seed(&mut c, "lucia", &synthetic::lucia_facts(), &[]).await?;
+    let (vcf, facts_only) = (e.profile("carmen"), e.profile("lucia"));
+    let (by_position, beside) = (chr6(TPMT_SITE, "T>C"), chr6(TPMT_SITE + 1, "A>G"));
+    for gate in [Gate::new(false, true), Gate::new(true, true)] {
+        for q in [rsid("rs1142345"), hgvs(&by_position)] {
+            let out = look(&e, &mut c, vcf, &gate, q).await?;
+            assert!(out["withheld"].is_null(), "{gate:?}: {out}");
+            assert_eq!(out["calls"][0]["genotype"], "T/C", "{gate:?}: {out}");
+        }
+        let out = look(&e, &mut c, vcf, &gate, hgvs(&chr6(ref_site, "C>T"))).await?;
+        assert_eq!(state(&out), "ref", "{gate:?}: {out}");
+        let out = look(&e, &mut c, facts_only, &gate, rsid("rs1142345")).await?;
+        assert_eq!(state(&out), "alt", "{gate:?}: {out}");
+        assert_eq!(out["calls"][0]["basis"], "facts_file", "{gate:?}: {out}");
+
+        let out = look(&e, &mut c, vcf, &gate, hgvs(&beside)).await?;
+        assert_eq!(out["withheld"], "withheld_minor", "{gate:?}: {out}");
+        assert_eq!(out["calls"], json!([]), "{gate:?}: {out}");
+        let q = format!("chr6:{}-{}", TPMT_SITE - 5, TPMT_SITE + 5);
+        let out = look(&e, &mut c, vcf, &gate, region(&q)).await?;
+        assert_eq!(out["records"], json!([]), "{gate:?}: {out}");
+        assert_eq!(out["clipped"][0]["gene"], "NHLRC1", "{gate:?}: {out}");
+    }
+    Ok(())
+}
+
+/// A small variant inside the withheld gene beside a catalogued site changes nothing in the whole answer.
+#[tokio::test]
+async fn a_catalogued_pgx_site_tells_nothing_of_the_carrier_gene_beside_it() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let minor = Gate::new(true, true);
+    let inside = nhlrc1_end() - 3_000;
+    let site_call = VcfRow::new("chr6", TPMT_SITE, "T", "C", "0/1");
+    let small = VcfRow::new("chr6", inside, "A", "G", "0/1");
+    let mut answers = Vec::new();
+    for (slug, sample, fp, calls) in [
+        ("carmen", "DL-01", "2", vec![site_call.clone()]),
+        ("lucia", "DL-02", "1", vec![small, site_call]),
+    ] {
+        seed_wgs(&e, &mut c, slug, sample, fp, &calls, &[]).await?;
+        let got = whole_answer(&e, &mut c, e.profile(slug), &minor, rsid("rs1142345")).await?;
+        answers.push(got);
+    }
+    let first = answers[0].as_ref().map_err(|x| anyhow::anyhow!("{x}"))?;
+    assert_eq!(state(first), "alt", "{first}");
+    assert_eq!(answers[0], answers[1]);
+    Ok(())
+}
+
+/// A deletion that reaches from the withheld gene over a catalogued site, in either file, makes the site
+/// unknown: neither its call nor a reference block answers, and no gene is named.
+#[tokio::test]
+async fn a_deletion_from_the_carrier_gene_over_a_catalogued_pgx_site_makes_it_unknown() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let minor = Gate::new(true, true);
+    let inside = nhlrc1_end() - 3_000;
+    let site_call = VcfRow::new("chr6", TPMT_SITE, "T", "C", "0/1");
+    let block = VcfRow::new("chr6", TPMT_SITE - 50, "N", "<NON_REF>", "0/0").block_end(TPMT_SITE + 200);
+    let long = VcfRow::new("chr6", inside, "N", "<DEL>", "0/1").svlen(-(TPMT_SITE + 150 - inside));
+    let covered_ref = chr6(TPMT_SITE + 94, "C>T");
+    let in_calls = (vec![long.clone(), site_call.clone()], vec![block.clone()]);
+    let in_gvcf = (vec![site_call], vec![long, block]);
+    for (slug, sample, fp, (calls, gvcf)) in [("carmen", "DL-01", "2", in_calls), ("lucia", "DL-02", "1", in_gvcf)] {
+        seed_wgs(&e, &mut c, slug, sample, fp, &calls, &gvcf).await?;
+        for q in [rsid("rs1142345"), hgvs(&covered_ref)] {
+            let out = look(&e, &mut c, e.profile(slug), &minor, q).await?;
+            assert_unknown(&out, "not_covered", "gvcf_block", "no_reference_block");
+            assert!(!out.to_string().contains("NHLRC1"), "{slug}: {out}");
         }
     }
     Ok(())

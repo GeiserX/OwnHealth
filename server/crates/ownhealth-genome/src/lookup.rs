@@ -30,7 +30,9 @@ use crate::findings::{
     withheld_reason,
 };
 use crate::schema::{int_of, py_repr, variant_extent};
-use crate::sensitive::{GeneSpan, carrier_spans_overlapping, norm_chrom, spans_overlapping};
+use crate::sensitive::{
+    GeneSpan, carrier_spans_overlapping, norm_chrom, pgx_site_at, pgx_site_by_rsid, spans_overlapping,
+};
 use crate::vcf::{Record, UNKNOWN_REACH, VcfFile, is_breakend_alt};
 use crate::{CALL_STATES, Gate, VariantQuery, blocking};
 
@@ -516,7 +518,8 @@ fn matches_query(v: &Value, rsid: Option<&str>, hgvs: Option<&str>) -> bool {
 /// chrom, pos, ref, alts, gene of a `genome_ref_site` row.
 type RefRow = (String, i32, String, Vec<String>, Option<String>);
 
-/// A site: the person's own facts first, then the curated rsID index. Never a remote lookup.
+/// A site: the person's own facts first, then the curated rsID index, then the catalogued drug-response
+/// sites. Never a remote lookup.
 async fn resolve(
     conn: &mut PgConnection,
     rows: &[FindingRow],
@@ -548,7 +551,18 @@ async fn resolve(
         .bind(rsid)
         .fetch_optional(conn)
         .await?;
-        let Some((chrom, pos, reference, alts, gene)) = row else {
+        let listed = || {
+            let s = pgx_site_by_rsid(rsid)?;
+            let pos = i32::try_from(s.pos).ok()?;
+            Some((
+                s.chrom.clone(),
+                pos,
+                s.reference.clone(),
+                s.alts.clone(),
+                Some(s.gene.clone()),
+            ))
+        };
+        let Some((chrom, pos, reference, alts, gene)) = row.or_else(listed) else {
             return Ok(Err(GenomeQueryError::new(
                 "rsid_unknown",
                 format!("{rsid} is not in the curated rsID index, and remote lookups are off (they leak interest)."),
@@ -606,7 +620,16 @@ fn fact_open(gate: &Gate, v: &Value) -> bool {
         return false;
     };
     let (pos, end) = variant_extent(v);
-    flanked_spans(gate, &chrom, pos, end).is_empty()
+    flanked_spans(&gate_at(gate, &chrom, pos, end), &chrom, pos, end).is_empty()
+}
+
+/// The gate for one variant: at a catalogued drug-response site, which is one base, a minor's gate drops
+/// the flank of the carrier-panel genes. A record or a fact that reaches into a withheld gene stays withheld.
+fn gate_at(gate: &Gate, chrom: &str, pos: i64, end: i64) -> Gate {
+    Gate {
+        at_pgx_site: gate.minor && end <= pos && pgx_site_at(chrom, pos).is_some(),
+        ..gate.clone()
+    }
 }
 
 fn span_reason(gate: &Gate) -> Option<&'static str> {
@@ -649,7 +672,8 @@ fn withheld_record(gate: &Gate, chrom: &str, rec: &Record) -> bool {
 }
 
 /// The spans this gate withholds whose flank reaches [start, end], each with its flank: `FLANK_BP` for
-/// the sensitive genes, and under the minor gate `MINOR_CARRIER_FLANK_BP` for the carrier-panel genes.
+/// the sensitive genes, and under the minor gate `MINOR_CARRIER_FLANK_BP` for the carrier-panel genes (none
+/// at a catalogued drug-response site, see `gate_at`).
 fn flanked_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<(&'static GeneSpan, i64)> {
     if span_reason(gate).is_none() {
         return Vec::new();
@@ -661,11 +685,12 @@ fn flanked_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<(&'stati
         .map(|span| (span, FLANK_BP))
         .collect();
     if gate.minor {
-        let (s, e) = near(MINOR_CARRIER_FLANK_BP);
+        let carrier_flank = if gate.at_pgx_site { 0 } else { MINOR_CARRIER_FLANK_BP };
+        let (s, e) = near(carrier_flank);
         hits.extend(
             carrier_spans_overlapping(chrom, s, e)
                 .into_iter()
-                .map(|span| (span, MINOR_CARRIER_FLANK_BP)),
+                .map(|span| (span, carrier_flank)),
         );
     }
     hits
@@ -810,6 +835,7 @@ pub async fn lookup(
     if !(1..=GRCH38_MAX_POS).contains(&site.pos) {
         return Ok(Err(bad("The position is past the end of every GRCh38 chromosome.")));
     }
+    let gate = &gate_at(gate, &site.chrom, site.pos, site.reach);
     let span_hits = spans_overlapping(&site.chrom, site.pos, site.pos);
     let gene = site
         .gene
@@ -1119,6 +1145,29 @@ mod tests {
         assert!(err.contains("outside the contract"), "{err}");
         call.insert("call_state".into(), json!("alt"));
         assert!(check_call_state(&call).is_ok());
+    }
+
+    /// At a catalogued site only the carrier flank goes: inside a carrier-panel gene, and within 100 kb of a
+    /// sensitive gene, a minor's gate withholds as everywhere else.
+    #[test]
+    fn a_pgx_site_drops_the_carrier_flank_alone() {
+        let minor = Gate::new(true, true);
+        let at = gate_at(&minor, "chr6", 18_130_687, 18_130_687);
+        assert!(at.at_pgx_site && flanked_spans(&at, "chr6", 18_130_687, 18_130_687).is_empty());
+        assert!(!flanked_spans(&minor, "chr6", 18_130_687, 18_130_687).is_empty());
+        assert!(!flanked_spans(&at, "chr6", 18_121_000, 18_130_687).is_empty());
+        assert!(!flanked_spans(&at, "chr7", 117_559_590, 117_559_590).is_empty());
+        let brca = spans_overlapping("chr17", 43_100_000, 43_100_000)
+            .first()
+            .map_or(0, |s| s.start);
+        assert!(!flanked_spans(&at, "chr17", brca - FLANK_BP, brca - FLANK_BP).is_empty());
+        for (gate, pos, end) in [
+            (&minor, 18_130_688, 18_130_688),
+            (&minor, 18_130_687, 18_130_688),
+            (&Gate::new(false, false), 18_130_687, 18_130_687),
+        ] {
+            assert!(!gate_at(gate, "chr6", pos, end).at_pgx_site, "{gate:?} {pos}-{end}");
+        }
     }
 
     #[test]
