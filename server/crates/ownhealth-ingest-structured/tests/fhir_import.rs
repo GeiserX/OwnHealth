@@ -4464,6 +4464,141 @@ async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_record
     Ok(())
 }
 
+/// Issue 432: a range sent only for people who are not pregnant (its SNOMED code, or its text) keeps
+/// that restriction. It judges no result a recorded pregnancy covers; once the pregnancy is
+/// retracted it judges, and the assumption is said.
+#[tokio::test]
+async fn a_range_for_people_who_are_not_pregnant_never_judges_a_recorded_pregnancy() -> R {
+    use ownhealth_core::health_log::{self as log, kinds};
+    let env = Env::new().await?;
+    for (tag, applies) in [
+        (
+            "code",
+            json!({"coding": [{"system": "http://snomed.info/sct", "code": "60001007"}]}),
+        ),
+        ("text", json!({"text": "Not pregnant"})),
+    ] {
+        let mut tx = env.tx().await?;
+        let fam = family(&mut tx).await?;
+        let alex = fam.profile("alex");
+        sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+            .bind(alex)
+            .execute(&mut *tx)
+            .await?;
+        let episode = record_pregnancy(&mut tx, &fam).await?;
+        let sent = glucose(
+            &format!("synthetic-not-pregnant-{tag}"),
+            95.0,
+            json!([{"low": ucum(70.0, "mg/dL", "mg/dL"), "high": ucum(100.0, "mg/dL", "mg/dL"),
+                    "appliesTo": [applies]}]),
+        );
+        let held = hold_reviewed_rows(
+            &mut tx,
+            &env,
+            &fam,
+            &format!("not-pregnant-{tag}"),
+            "urn:labnorte",
+            &sent,
+        )
+        .await?;
+        let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+        let (flag, low, high, basis) = bounds(&mut tx, row).await?;
+        assert_eq!(
+            (flag, low, high),
+            (None, None, None),
+            "{tag}: judged although pregnant: {basis}"
+        );
+        // the bit that hides the row from a reader without read:sensitive, pregnant or not
+        assert_eq!(basis["pregnancy_range_sent"], true, "{tag}: {basis}");
+
+        log::retract(&mut tx, kinds::PREGNANCY_EPISODE, alex, episode, "synthetic").await?;
+        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+        let (now, _, _, _) = current_of(&mut tx, row).await?;
+        let (flag, low, high, basis) = bounds(&mut tx, now).await?;
+        assert_eq!(
+            (flag.as_deref(), low, high),
+            (Some("N"), Some(70.0), Some(100.0)),
+            "{tag}: {basis}"
+        );
+        assert_eq!(basis["assumed_not_pregnant"], true, "{tag}: {basis}");
+        assert_eq!(
+            ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?,
+            0,
+            "{tag}"
+        );
+    }
+    Ok(())
+}
+
+/// Issue 432: a range sent as text only for people who are not pregnant keeps that restriction on
+/// the stored row and in its resource, so an export read back does not judge a recorded pregnancy.
+#[tokio::test]
+async fn a_text_only_range_for_people_who_are_not_pregnant_keeps_saying_so() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(alex)
+        .execute(&mut *tx)
+        .await?;
+    let sent = glucose(
+        "synthetic-not-pregnant-words",
+        95.0,
+        json!([{"text": "70 - 100 mg/dL",
+                "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": "60001007"}]}]}]),
+    );
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "not-pregnant-words", "urn:labnorte", &sent).await?;
+    let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+    let (flag, applies, code): (Option<String>, Option<Value>, Option<String>) = sqlx::query_as(
+        "select interpretation, ref_applies, fhir #>> '{referenceRange,0,appliesTo,0,coding,0,code}' \
+         from observation where id = $1",
+    )
+    .bind(row)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(flag.as_deref(), Some("N"));
+    assert_eq!(applies, Some(json!({"pregnancy": false})));
+    assert_eq!(code.as_deref(), Some("60001007"));
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?, 0);
+    Ok(())
+}
+
+/// Issue 432: a general range on another scale than the value judges nothing, so a result sent with
+/// it beside a range for pregnancy says no assumption, at import and after a re-derivation.
+#[tokio::test]
+async fn a_range_that_cannot_judge_the_value_assumes_nothing_about_a_pregnancy() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(fam.profile("alex"))
+        .execute(&mut *tx)
+        .await?;
+    let sent = glucose(
+        "synthetic-pregnancy-scale",
+        95.0,
+        json!([
+            {"low": ucum(3.9, "mmol/L", "mmol/L"), "high": ucum(5.5, "mmol/L", "mmol/L")},
+            {"high": ucum(5.1, "mmol/L", "mmol/L"),
+             "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": "77386006"}]}]},
+        ]),
+    );
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "pregnancy-scale", "urn:labnorte", &sent).await?;
+    let checks = held[0].payload["checks"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !checks.iter().any(|c| c["reason"] == "assumed_not_pregnant"),
+        "an assumption with no judgement: {checks:?}"
+    );
+    let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
+    let (_, flag, _, basis) = current_of(&mut tx, row).await?;
+    assert_eq!(flag, None, "{basis}");
+    assert_eq!(basis.get("assumed_not_pregnant"), None, "{basis}");
+    assert_eq!(basis["pregnancy_range_sent"], true, "{basis}");
+    Ok(())
+}
+
 /// Issue 432: a pregnancy that a bundle sends after an observation still covers it, because the
 /// importer records pregnancies before it routes observations.
 #[tokio::test]

@@ -217,7 +217,7 @@ pub fn assumed_not_pregnant_check() -> Check {
         ok: true,
         reason: Some("assumed_not_pregnant".into()),
         detail: Some(
-            "assessed as not pregnant: the report gives a range for pregnancy and no pregnancy is \
+            "assessed as not pregnant: the report's range depends on pregnancy and no pregnancy is \
              recorded; record a pregnancy to change this"
                 .into(),
         ),
@@ -277,9 +277,15 @@ impl JudgingContext {
         }
     }
 
-    /// This context for a person whose recorded pregnancy covers the stored date, or not.
+    /// This context for a person whose recorded pregnancy covers the stored date, or not. It never
+    /// changes a judgement for a person whose sex at birth is male: such results are shown to every
+    /// reader as judged ([`pregnancy_band_could_judge`]), so a pregnancy recorded on that profile
+    /// must not be readable from them.
     #[must_use]
     pub fn with_pregnancy(mut self, pregnant: bool) -> Self {
+        if self.pregnancy == Pregnancy::No {
+            return self;
+        }
         if pregnant {
             self.pregnancy = Pregnancy::Recorded;
         } else if self.pregnancy == Pregnancy::Recorded {
@@ -732,6 +738,7 @@ async fn normalize_with_previous(
                 b.inactive = true;
             }
             b.carried_ucum = carried_ucum_for(rc.value_ucum.as_deref(), rc.printed_unit.as_deref());
+            b.pregnancy_range_sent = rc.pregnancy_range_sent;
             b
         }
         (None, None) => read_basis(
@@ -1268,6 +1275,17 @@ pub enum RangeOutcome {
     KeptApplies { applies: Value, band: Option<RefRange> },
 }
 
+impl RangeOutcome {
+    /// The range the value is judged against.
+    fn range(&self) -> Option<&RefRange> {
+        match self {
+            RangeOutcome::None => None,
+            RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) | RangeOutcome::PrintedBand(r) => Some(r),
+            RangeOutcome::Received { band, .. } | RangeOutcome::KeptApplies { band, .. } => band.as_ref(),
+        }
+    }
+}
+
 impl ResolvedRange {
     /// The decision, for callers that report which path was taken.
     pub fn outcome(&self) -> &RangeOutcome {
@@ -1276,11 +1294,7 @@ impl ResolvedRange {
 
     /// The range the value is judged against.
     pub fn range(&self) -> Option<&RefRange> {
-        match &self.outcome {
-            RangeOutcome::None => None,
-            RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) | RangeOutcome::PrintedBand(r) => Some(r),
-            RangeOutcome::Received { band, .. } | RangeOutcome::KeptApplies { band, .. } => band.as_ref(),
-        }
+        self.outcome.range()
     }
 
     /// Numeric lower bound to persist.
@@ -1887,23 +1901,39 @@ pub fn pregnancy_unjudged_check() -> Check {
     fail(
         "range",
         "range_parse",
-        "the report prints a range for pregnancy and a recorded pregnancy covers this date, but its \
+        "the report's range depends on pregnancy and a recorded pregnancy covers this date, but its \
          trimester is not known: no range is picked"
             .into(),
     )
 }
 
+/// Whether `band` is of the kind that judges the value ([`crate::text::interpret`]): bounds a
+/// number, a coded, titre or text band a text.
+fn can_judge(band: &RefRange, numeric_value: bool) -> bool {
+    let bounds = band.low.is_some() || band.high.is_some();
+    band.text_code.is_some()
+        || bounds == numeric_value
+        || (!numeric_value && crate::text::range_titre(&band.text).is_some())
+}
+
 fn decide_with(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>, PregnancyEffect)> {
-    let (outcome, check, unjudged) = decide_outcome(row, ctx)?;
+    let (outcome, mut check, unjudged) = decide_outcome(row, ctx)?;
+    let noted = check
+        .as_ref()
+        .is_some_and(|c| c.reason.as_deref() == Some("assumed_not_pregnant"));
+    // a range that cannot judge the value (it is on another scale, or a number's range beside a
+    // text) assumes nothing about it
+    let judged = outcome.range().is_some_and(|band| can_judge(band, row.numeric_value));
+    if noted && !judged {
+        check = Some(Check::pass("range"));
+    }
     let pregnancy = if unjudged {
         PregnancyEffect::Unjudged
-    } else if check
-        .as_ref()
-        .is_some_and(|c| c.reason.as_deref() == Some("assumed_not_pregnant"))
-        || (row.basis.pregnancy_range_sent_beside()
-            && row.basis.source == BoundsSource::Received
-            && ctx.pregnancy() == Pregnancy::Unknown
-            && !matches!(outcome, RangeOutcome::None))
+    } else if judged
+        && (noted
+            || (row.basis.pregnancy_range_sent_beside()
+                && row.basis.source == BoundsSource::Received
+                && ctx.pregnancy() == Pregnancy::Unknown))
     {
         // a printed range read again, or a received range the source sent beside one for pregnancy
         PregnancyEffect::Assumed
@@ -2120,8 +2150,15 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
         ));
     }
 
-    // a row that stores no numeric bounds never gains them: the band judges it
-    let outcome = picked.map_or(RangeOutcome::None, RangeOutcome::PrintedBand);
+    // a row that stores no numeric bounds never gains them: the band judges it. A range sent as text
+    // only for people who are not pregnant keeps saying so, which its text does not (issue 432)
+    let not_pregnant = row_applies.filter(|a| received && a.get("pregnancy") == Some(&Value::Bool(false)));
+    let outcome = picked.map_or(RangeOutcome::None, |mut band| {
+        if let Some(applies) = not_pregnant {
+            band.applies_to = applies;
+        }
+        RangeOutcome::PrintedBand(band)
+    });
     Ok((outcome, check, false))
 }
 
@@ -3681,8 +3718,11 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
         // version has run it (`enqueue_outdated`)
         // `archive_rows`: this worker also derives the queued archive PDF rows again (#424), which
         // an older worker of the same version did not
+        // `pregnancy`: this worker judges with the pregnancy record (issue 432), which an older
+        // worker did not
         Ok(Some(
-            json!({"changed": changed, "derivation_version": derivation_version(), "archive_rows": "refreshed"}),
+            json!({"changed": changed, "derivation_version": derivation_version(),
+                       "archive_rows": "refreshed", "pregnancy": "judged"}),
         ))
     })
 }
@@ -3748,14 +3788,19 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     }
     // A pregnancy recorded, corrected or retracted queues its profile's re-derivation (migration
     // 1880). One that ran out of retries left rows judged on the old pregnancy record although
-    // their version is current, so the check above never finds them: the profile is queued again,
-    // unless a re-derivation of it was queued or ran since (issue 432).
+    // their version is current, so the check above never finds them. So did one an older worker
+    // finished during an upgrade, with rules that read no pregnancy: its result does not say
+    // `pregnancy`. The profile is queued again, unless a re-derivation of it was queued or ran
+    // with these rules since (issue 432): one that finished before the lost job did may have run
+    // before the pregnancy was committed, whatever their ids.
     let stale: Vec<Uuid> = sqlx::query_scalar(
         "select distinct (d.payload->>'profile_id')::uuid from job d \
-         where d.kind = 'normalize.rederive' and d.state = 'dead' \
+         where d.kind = 'normalize.rederive' \
+         and (d.state = 'dead' or (d.state = 'done' and d.result->>'pregnancy' is distinct from 'judged')) \
          and d.dedupe_key like 'normalize.rederive:pregnancy:%' and d.payload->>'profile_id' is not null \
-         and not exists (select 1 from job j where j.kind = 'normalize.rederive' and j.id > d.id \
-           and j.state in ('queued', 'running', 'done') \
+         and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
+           and ((j.state in ('queued', 'running') and j.id > d.id) \
+             or (j.state = 'done' and j.result->>'pregnancy' = 'judged' and j.finished_at >= d.finished_at)) \
            and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = d.payload->>'profile_id'))",
     )
     .fetch_all(&mut *tx)

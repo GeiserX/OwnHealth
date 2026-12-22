@@ -454,10 +454,22 @@ impl<'a> Judged<'a> {
                 } else {
                     age
                 };
-                let applies_to = match applies.get("sex").and_then(Value::as_str) {
-                    Some("female") => json!([{"coding": [{"system": "http://snomed.info/sct", "code": "248152002", "display": "Female"}]}]),
-                    Some("male") => json!([{"coding": [{"system": "http://snomed.info/sct", "code": "248153007", "display": "Male"}]}]),
-                    _ => Value::Null,
+                let concept = |code: &str, display: &str| {
+                    json!({"coding": [{"system": "http://snomed.info/sct", "code": code, "display": display}]})
+                };
+                let sex = match applies.get("sex").and_then(Value::as_str) {
+                    Some("female") => Some(concept("248152002", "Female")),
+                    Some("male") => Some(concept("248153007", "Male")),
+                    _ => None,
+                };
+                // read back without it, the range would judge a recorded pregnancy (issue 432)
+                let not_pregnant = (applies.get("pregnancy") == Some(&Value::Bool(false)))
+                    .then(|| concept("60001007", "Not pregnant"));
+                let applies_to: Vec<Value> = sex.into_iter().chain(not_pregnant).collect();
+                let applies_to = if applies_to.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Array(applies_to)
                 };
                 (age, applies_to)
             },
@@ -1472,6 +1484,22 @@ mod tests {
         assert_eq!(rr[0]["appliesTo"][0]["coding"][0]["code"], json!("248152002"));
         assert_eq!(rr[0]["extension"][0]["url"], json!(local::REF_BASIS_UNITLESS_EXTENSION));
         assert_eq!(rr[0]["extension"][0]["valueBoolean"], json!(true));
+    }
+
+    /// Issue 432: a range for people who are not pregnant keeps saying so in an export, beside its
+    /// sex, so a reimport does not judge a recorded pregnancy with it.
+    #[test]
+    fn judged_fhir_exports_that_a_range_is_for_people_who_are_not_pregnant() {
+        let (mut obs, timing) = sample_judged_obs();
+        obs.ref_applies = Some(json!({"sex": "female", "pregnancy": false}));
+        let rr = Judged::of_new(&obs, timing).reference_range();
+        let codes: Vec<&str> = rr[0]["appliesTo"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["coding"][0]["code"].as_str())
+            .collect();
+        assert_eq!(codes, ["248152002", "60001007"], "{rr}");
     }
 
     #[test]

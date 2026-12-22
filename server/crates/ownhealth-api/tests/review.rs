@@ -6127,3 +6127,84 @@ async fn a_change_card_shows_the_unassessed_checks_to_a_reviewer_without_read_se
     assert_eq!(listed_payload(&listed), with["payload"], "{listed}");
     Ok(())
 }
+
+/// Issue 432: a reader without read:sensitive is shown a man's results as judged, so a pregnancy
+/// recorded on his profile must not change them: the results list is the same before and after,
+/// once the re-derivation it queues has run.
+#[tokio::test]
+async fn a_pregnancy_recorded_on_a_male_profile_changes_nothing_without_read_sensitive() -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    alex_on_carmen(&a, &["read:summary", "read:labs"]).await?;
+    let mut tx = a.rt.pool.begin().await?;
+    sqlx::query("update profile set sex_at_birth = 'male' where id = $1")
+        .bind(carmen)
+        .execute(&mut *tx)
+        .await?;
+    let n = ownhealth_normalize::normalize_row(
+        &mut tx,
+        &ownhealth_normalize::RowIn {
+            profile_id: carmen,
+            printed_name: "Hemoglobina",
+            printed_value: "13,0",
+            printed_unit: Some("g/dL"),
+            printed_range: Some("Mujeres: 12,0-16,0; Hombres: 13,5-17,5; 3er trimestre: 11,0-14,0"),
+            printed_flag: None,
+            timing: EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00")?),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?;
+    commit_observation(
+        &mut tx,
+        &n.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    tx.commit().await?;
+    let (s, before) = a.get("alex", "/profiles/carmen/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{before}");
+    assert_eq!(before["items"][0]["interpretation"], json!("L"), "{before}");
+    carmen_pregnancy(&a).await?;
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(carmen), None).await?;
+    tx.commit().await?;
+    let (s, after) = a.get("alex", "/profiles/carmen/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{after}");
+    assert_eq!(after["items"], before["items"], "the results tell the pregnancy apart");
+    Ok(())
+}
+
+/// Issue 432: the summary's engine reads a result a band for pregnancy could judge unassessed. The
+/// range picked from those its source sent is part of that judgement (a recorded pregnancy picks
+/// none), so the engine reads no range text either.
+#[tokio::test]
+async fn the_summary_reads_no_picked_range_of_a_result_a_pregnancy_could_judge() -> R {
+    let a = app().await?;
+    let held = carmen_held_glucose(&a).await?;
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_core::review::accept(&mut tx, held, a.family.user("alex"), None).await?;
+    let pack = ownhealth_rules::load_pack()?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 5, 13).expect("date");
+    let carmen = a.family.profile("carmen");
+    let ev = ownhealth_rules::engine::evaluate(&mut tx, carmen, day, &pack, None, None).await?;
+    let point = ev
+        .series
+        .get("glucose")
+        .and_then(|p| p.last())
+        .expect("the glucose result");
+    assert!(point.value.is_some(), "the value itself stays");
+    assert_eq!(
+        (point.ref_text.as_deref(), point.ref_low, point.ref_high),
+        (None, None, None)
+    );
+    Ok(())
+}
