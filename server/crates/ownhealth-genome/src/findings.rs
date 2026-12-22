@@ -27,7 +27,7 @@ use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, hgnc_case, py_str};
+use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
 
@@ -160,7 +160,7 @@ const FINDING_COLUMNS: &str = "select f.id, f.dataset_id, f.fact_id, f.category,
 /// files are one gene to every reader. Only these functions read a `FindingRow`, so no reader sees two.
 fn one_spelling(mut rows: Vec<FindingRow>) -> Vec<FindingRow> {
     for r in &mut rows {
-        r.gene = r.gene.as_deref().map(|g| hgnc_case(&g.to_uppercase()));
+        r.gene = r.gene.as_deref().map(|g| crate::schema::hgnc_case(&g.to_uppercase()));
     }
     rows
 }
@@ -1325,7 +1325,7 @@ pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -
                 .map_or(Value::Null, |c| json!({"state": c["state"], "reason": c["reason"]}));
             let meds = meds.map_or(Value::Null, |m| json!(m.get(&gene).cloned().unwrap_or_default()));
             let mut row = json!({
-                "gene": hgnc_case(&gene), "status": "", "diplotype": null, "phenotype": null,
+                "gene": crate::schema::hgnc_case(&gene), "status": "", "diplotype": null, "phenotype": null,
                 "activity_score": null, "call_state": null, "markers": [], "evidence": null, "confidence": null, "actionable": false,
                 "stale": null, "coverage": coverage, "sv_coverage": sv_coverage, "meds": meds, "fact_ids": [],
                 "src": null,
