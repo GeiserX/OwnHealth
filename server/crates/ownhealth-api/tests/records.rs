@@ -12689,13 +12689,14 @@ async fn a_correction_that_keeps_the_start_of_a_visit_does_not_check_its_day_aga
     Ok(())
 }
 
-/// The same rule for a change an agent proposes. A planned visit on a future day was never checked as
-/// one that took place, so it cannot become completed by keeping its start.
+/// The same rule for a change an agent proposes. The day of a planned visit, or of one saved before
+/// visits had a status, was never checked as a day it took place, so neither becomes completed by
+/// keeping its start.
 #[test]
 fn a_visit_patch_checks_the_day_only_of_a_new_start_or_a_planned_visit() {
     use ownhealth_core::records::prepare_record_patch;
     let ahead = chrono::Utc::now().date_naive() + chrono::Days::new(2);
-    let patch = |status: &str, fields: Value| {
+    let patch = |status: Option<&str>, fields: Value| {
         let previous = json!({"period_start": format!("{ahead}T00:00:00+00:00"), "visit_status": status});
         prepare_record_patch(
             "visit",
@@ -12704,10 +12705,16 @@ fn a_visit_patch_checks_the_day_only_of_a_new_start_or_a_planned_visit() {
             fields.as_object().expect("fields"),
         )
     };
-    let kept = patch("completed", json!({"provider_name": "Synthetic clinic"}));
+    let kept = patch(Some("completed"), json!({"provider_name": "Synthetic clinic"}));
     assert!(kept.is_ok(), "a patch that keeps the start: {kept:?}");
-    assert!(patch("completed", json!({"period_start": format!("{ahead}T10:00:00Z")})).is_err());
-    assert!(patch("planned", json!({"visit_status": "completed"})).is_err());
+    assert!(patch(Some("completed"), json!({"period_start": format!("{ahead}T10:00:00Z")})).is_err());
+    assert!(patch(Some("planned"), json!({"visit_status": "completed"})).is_err());
+    let kept = patch(None, json!({"provider_name": "Synthetic clinic"}));
+    assert!(kept.is_ok(), "a visit with no status keeps its start: {kept:?}");
+    for status in ["completed", "cancelled"] {
+        let settled = patch(None, json!({"visit_status": status}));
+        assert!(settled.is_err(), "no status to {status} on a future day: {settled:?}");
+    }
 }
 
 #[tokio::test]

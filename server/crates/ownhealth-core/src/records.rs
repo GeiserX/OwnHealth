@@ -264,13 +264,20 @@ impl VisitIn {
                 .is_some_and(|start| start.date_naive() > Utc::now().with_timezone(start.offset()).date_naive())
     }
 
-    /// Whether this visit keeps the start of a stored version that was saved as one that took place
-    /// (or was cancelled). Its day was checked then, at the offset it was typed with. The stored start
-    /// comes back in UTC, where a visit later today can already fall on tomorrow, so checking it again
-    /// would refuse a correction of any other field until midnight UTC.
+    /// Whether this correction keeps the start of a stored version whose day needs no new check. A
+    /// completed or cancelled visit had its day checked when it was saved, at the offset it was typed
+    /// with. The stored start comes back in UTC, where a visit later today can already fall on
+    /// tomorrow, so checking it again would refuse a correction of any other field until midnight UTC.
+    /// A visit with no status can be older than the check: it keeps its start only while it still
+    /// says nothing of whether it took place.
     fn keeps_checked_start(&self, previous: &Map<String, Value>) -> bool {
         let stored = |field: &str| previous.get(field).and_then(Value::as_str);
-        stored("visit_status") != Some("planned")
+        let checked = match stored("visit_status") {
+            Some("completed" | "cancelled") => true,
+            None => self.visit_status.is_none(),
+            _ => false,
+        };
+        checked
             && self.period_start.is_some()
             && self.period_start == stored("period_start").and_then(|start| DateTime::parse_from_rfc3339(start).ok())
     }

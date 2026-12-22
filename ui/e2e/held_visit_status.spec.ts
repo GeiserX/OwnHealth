@@ -38,6 +38,8 @@ test('a held past visit asks for its status and is saved with it', async ({ page
 		expect(sql(`select status from review_item where id = '${id}'`)).toBe('accepted');
 		expect(sql(`select visit_status || '|' || status from encounter where provider_name = '${mark}'`)).toBe('completed|current');
 	} finally {
+		// the specs share one database: neither the visit nor its review item stays in it
+		sql(`delete from encounter where provider_name = '${mark}'`);
 		sql(`delete from review_item where id = '${id}'`);
 	}
 });
