@@ -120,7 +120,7 @@ async fn a_withdrawal_and_a_restore_hold_whatever_the_spelling_of_the_gene() -> 
         let (listed, _) = list_withdrawn(&mut c, alex, |_| false).await?;
         assert_eq!(listed.len(), 1, "{gene}, run {n}: {listed:?}");
         assert_eq!(listed[0]["reason"], "not confirmed (made up)");
-        assert_eq!(listed[0]["gene"], gene);
+        assert_eq!(listed[0]["gene"], "C19orf12", "{gene}, run {n}");
     }
     // restored once, it stays restored under both spellings
     restore(&mut c, alex, &id, withdrawal, None).await?;
