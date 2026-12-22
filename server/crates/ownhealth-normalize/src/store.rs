@@ -2442,13 +2442,19 @@ fn sent_pregnancy_repick(
     // never replaced, also beside a range for pregnancy: an inactive range, and bounds its source
     // never sent. Received bounds are stored as sent, so a reviewer typed those before rows had a
     // basis; a row re-derived since then says received, so the numbers tell and not the basis. Nor
-    // the stored range when it is for a sex or an age that is not known now; an older row does not
-    // say whom its range is for, so the sent one with its bounds does
-    let whom = r.ref_applies.clone().or_else(|| {
-        let range = ranges.iter().find(stored)?;
-        range.applies.clone().map(Value::Object)
-    });
-    let unknown = whom.is_some_and(|applies| needs_unknown_demographic(&applies, ctx));
+    // the stored range when it is for a sex or an age that is not known now; a row that does not say
+    // whom its range is for has one for everyone, or is an older row, so every sent one with its
+    // bounds must need that fact
+    let unknown = match &r.ref_applies {
+        Some(applies) => needs_unknown_demographic(applies, ctx),
+        None => {
+            sent_bounds
+                && ranges.iter().filter(stored).all(|range| {
+                    let applies = range.applies.clone().map(Value::Object);
+                    applies.is_some_and(|applies| needs_unknown_demographic(&applies, ctx))
+                })
+        }
+    };
     let keep = basis.inactive || (bounded && !sent_bounds) || unknown;
     let for_some = !basis.inactive
         && (r.basis().is_some() || sent_bounds)
