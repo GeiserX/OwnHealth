@@ -762,3 +762,187 @@ async fn a_reimport_of_the_same_file_fills_in_where_its_files_live() -> R {
     assert!(roles.contains(&"calls_vcf"), "{out}");
     Ok(())
 }
+
+// ------------------------------------------------ canonical-input rule (#506) ----
+
+fn raw_vcf_with_line(line: &[u8]) -> anyhow::Result<(synthetic::RawFile, usize)> {
+    use std::io::Write;
+    let base = [VcfRow::new("chr17", 42_900_000, "A", "G", "0/1")];
+    let valid = synthetic::write_vcf("test.vcf.gz", &base, "SAMPLE")?;
+    let (header, _) = synthetic::vcf_text(&base, "SAMPLE");
+    let mut w = noodles::bgzf::io::Writer::new(Vec::new());
+    for h in &header {
+        writeln!(w, "{h}")?;
+    }
+    w.write_all(line)?;
+    w.write_all(b"\n")?;
+    let data = w.finish()?;
+    Ok((
+        synthetic::RawFile {
+            name: "test.vcf.gz".into(),
+            data,
+            index: valid.index,
+        },
+        header.len() + 1,
+    ))
+}
+
+async fn refused_raw_line(line: &[u8]) -> anyhow::Result<(String, usize)> {
+    let e = env().await?;
+    let (raw_file, line_no) = raw_vcf_with_line(line)?;
+    let raw = [("calls_vcf".to_string(), raw_file)];
+    let (doc, att) = synthetic::with_files(
+        &synthetic::alex_facts(),
+        &e.blobs,
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &raw,
+    )?;
+    let mut tx = e.db.pool.begin().await?;
+    let result = e.seed(&mut tx, "alex", &doc, &att).await;
+    tx.rollback().await?;
+    let mut c = e.conn().await?;
+    assert_eq!(count(&mut c, "genome_dataset", e.profile("alex")).await?, 0);
+    assert!(
+        matches!(result, Err(Error::Invalid(_))),
+        "expected Error::Invalid, got {result:?}"
+    );
+    let msg = match result {
+        Err(Error::Invalid(m)) => m,
+        _ => unreachable!(),
+    };
+    Ok((msg, line_no))
+}
+
+#[tokio::test]
+async fn import_refuses_a_vcf_line_longer_than_one_mib() -> R {
+    let line = format!("chr17\t42900000\t{}\tA\tG\t50\tPASS\t.\tGT\t0/1", "Z".repeat(1_100_000));
+    let (err, line_no) = refused_raw_line(line.as_bytes()).await?;
+    assert!(err.contains(&format!("line {line_no}")), "{err}");
+    assert!(err.contains("line"), "{err}");
+    assert!(!err.contains("ZZZZZZZZ"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_refuses_a_long_or_control_chrom() -> R {
+    let long_chrom = format!("{}17\t42900000\t.\tA\tG\t50\tPASS\t.\tGT\t0/1", "0".repeat(300));
+    let (err, line_no) = refused_raw_line(long_chrom.as_bytes()).await?;
+    assert!(err.contains(&format!("line {line_no}")), "{err}");
+    assert!(err.contains("CHROM"), "{err}");
+    assert!(!err.contains("00000000"), "{err}");
+
+    let nul_chrom = b"chr17\x00evil\t42900000\t.\tA\tG\t50\tPASS\t.\tGT\t0/1";
+    let (err, line_no) = refused_raw_line(nul_chrom).await?;
+    assert!(err.contains(&format!("line {line_no}")), "{err}");
+    assert!(err.contains("CHROM"), "{err}");
+    assert!(!err.contains("evil") && !err.contains('\0'), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_refuses_a_non_plain_pos() -> R {
+    for (bad, needle) in [
+        (&b"chr17\t10bad0\t.\tA\tG\t50\tPASS\t.\tGT\t0/1"[..], "10bad0"),
+        (
+            &b"chr17\t000042900000\t.\tA\tG\t50\tPASS\t.\tGT\t0/1"[..],
+            "000042900000",
+        ),
+        (&b"chr17\t999999999\t.\tA\tG\t50\tPASS\t.\tGT\t0/1"[..], "999999999"),
+    ] {
+        let (err, line_no) = refused_raw_line(bad).await?;
+        assert!(err.contains(&format!("line {line_no}")), "{needle}: {err}");
+        assert!(err.contains("POS"), "{needle}: {err}");
+        assert!(!err.contains(needle), "{needle}: {err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_refuses_a_non_plain_end() -> R {
+    for (bad, needle) in [
+        (
+            &b"chr17\t42900000\t.\tN\t<DEL>\t50\tPASS\tEND=00042900500\tGT\t0/1"[..],
+            "00042900500",
+        ),
+        (
+            &b"chr17\t42900000\t.\tN\t<DEL>\t50\tPASS\tEND=999999999\tGT\t0/1"[..],
+            "999999999",
+        ),
+    ] {
+        let (err, line_no) = refused_raw_line(bad).await?;
+        assert!(err.contains(&format!("line {line_no}")), "{needle}: {err}");
+        assert!(err.contains("END"), "{needle}: {err}");
+        assert!(!err.contains(needle), "{needle}: {err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_refuses_a_non_plain_svlen() -> R {
+    for (bad, needle) in [
+        (
+            &b"chr17\t42900000\t.\tN\t<DEL>\t50\tPASS\tEND=42900010;SVLEN=-00000010\tGT\t0/1"[..],
+            "-00000010",
+        ),
+        (
+            &b"chr17\t42900000\t.\tN\t<DEL>\t50\tPASS\tSVLEN=-999999999\tGT\t0/1"[..],
+            "-999999999",
+        ),
+    ] {
+        let (err, line_no) = refused_raw_line(bad).await?;
+        assert!(err.contains(&format!("line {line_no}")), "{needle}: {err}");
+        assert!(err.contains("SVLEN"), "{needle}: {err}");
+        assert!(!err.contains(needle), "{needle}: {err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_refuses_a_non_plain_ref() -> R {
+    for (bad, needle) in [
+        (
+            &b"chr17\t42900000\t.\tA\xffSECRET\tG\t50\tPASS\t.\tGT\t0/1"[..],
+            "SECRET",
+        ),
+        (&b"chr17\t42900000\t.\tAXYZ\tG\t50\tPASS\t.\tGT\t0/1"[..], "AXYZ"),
+        (&b"chr17\t42900000\t.\t*\tG\t50\tPASS\t.\tGT\t0/1"[..], "*"),
+    ] {
+        let (err, line_no) = refused_raw_line(bad).await?;
+        assert!(err.contains(&format!("line {line_no}")), "{needle}: {err}");
+        assert!(err.contains("REF"), "{needle}: {err}");
+        assert!(!err.contains(needle), "{needle}: {err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_refuses_a_non_plain_alt() -> R {
+    for (bad, needle) in [
+        (
+            &b"chr17\t42900000\t.\tN\t<CUSTOM_SECRET>\t50\tPASS\t.\tGT\t0/1"[..],
+            "CUSTOM_SECRET",
+        ),
+        (
+            &b"chr17\t42900000\t.\tN\tN[chr17:bad_mate\t50\tPASS\t.\tGT\t0/1"[..],
+            "bad_mate",
+        ),
+        (&b"chr17\t42900000\t.\tT\t*A\t50\tPASS\t.\tGT\t0/1"[..], "*A"),
+        (&b"chr17\t42900000\t.\tT\tA*\t50\tPASS\t.\tGT\t0/1"[..], "A*"),
+    ] {
+        let (err, line_no) = refused_raw_line(bad).await?;
+        assert!(err.contains(&format!("line {line_no}")), "{needle}: {err}");
+        assert!(err.contains("ALT"), "{needle}: {err}");
+        assert!(!err.contains(needle), "{needle}: {err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_refuses_a_control_byte_in_info() -> R {
+    let bad = b"chr17\t42900000\t.\tA\tG\t50\tPASS\tNOTE=secret\x07bell\tGT\t0/1";
+    let (err, line_no) = refused_raw_line(bad).await?;
+    assert!(err.contains(&format!("line {line_no}")), "{err}");
+    assert!(err.contains("INFO"), "{err}");
+    assert!(!err.contains("secret") && !err.contains("bell"), "{err}");
+    Ok(())
+}
