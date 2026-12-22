@@ -666,9 +666,26 @@ fn unplaced(query: &str, gate: &Gate) -> Answer {
 
 /// Whether the gate withholds this record: it reaches into a withheld span or its flank, or it is a
 /// breakend, whose mate may sit in a withheld gene anywhere in the genome (breakends are not parsed
-/// further).
+/// further). The exception for a catalogued drug-response site holds for a record that is that one base
+/// alone, wherever the query is, as for a fact. A reference block (one REF base and no ALT allele in its
+/// genotype) spans many bases by design and tells of no variant, so it keeps the gate of the site asked about.
 fn withheld_record(gate: &Gate, chrom: &str, rec: &Record) -> bool {
-    span_reason(gate).is_some() && (rec.breakend || !flanked_spans(gate, chrom, rec.pos, rec.reach).is_empty())
+    if span_reason(gate).is_none() {
+        return false;
+    }
+    if rec.breakend {
+        return true;
+    }
+    let reference_block = !rec.unreadable
+        && is_block(rec)
+        && rec.reference.len() <= 1
+        && rec.genotype().0.iter().flatten().all(|a| *a == 0);
+    let spans = if reference_block {
+        flanked_spans(gate, chrom, rec.pos, rec.reach)
+    } else {
+        flanked_spans(&gate_at(gate, chrom, rec.pos, rec.reach), chrom, rec.pos, rec.reach)
+    };
+    !spans.is_empty()
 }
 
 /// The spans this gate withholds whose flank reaches [start, end], each with its flank: `FLANK_BP` for
@@ -699,6 +716,8 @@ fn flanked_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<(&'stati
 /// Per dataset, what its stored record extents say at `pos` while the gate withholds spans: whether it
 /// was scanned, and whether a stored record that reaches a withheld span or its flank covers the site,
 /// in its calls VCF or its gVCF. Postgres reduces the extents to these flags; no extent row is fetched.
+/// `gate` is the profile's, not a site's: a stored extent is longer than one base and never a reference
+/// block, so the exception for a catalogued drug-response site holds for none of them.
 async fn stored_at(
     conn: &mut PgConnection,
     datasets: &[DatasetRow],
@@ -835,7 +854,7 @@ pub async fn lookup(
     if !(1..=GRCH38_MAX_POS).contains(&site.pos) {
         return Ok(Err(bad("The position is past the end of every GRCh38 chromosome.")));
     }
-    let gate = &gate_at(gate, &site.chrom, site.pos, site.reach);
+    let site_gate = gate_at(gate, &site.chrom, site.pos, site.reach);
     let span_hits = spans_overlapping(&site.chrom, site.pos, site.pos);
     let gene = site
         .gene
@@ -846,7 +865,7 @@ pub async fn lookup(
     // The whole variant asked about, not its first base: a deletion in the curated index that starts
     // before a withheld gene may reach into it, and the person's own files must not decide that. Its
     // flank too: near a withheld gene the answer is the same for every genome, whatever records it hides.
-    let why = if flanked_spans(gate, &site.chrom, site.pos, site.reach.max(site.pos)).is_empty() {
+    let why = if flanked_spans(&site_gate, &site.chrom, site.pos, site.reach.max(site.pos)).is_empty() {
         None
     } else {
         span_reason(gate)
@@ -883,12 +902,21 @@ pub async fn lookup(
             (ds.clone(), cited, cov_by_ds.get(&ds.id).cloned(), at)
         })
         .collect();
-    let (store, at, gate) = (blobs.clone(), site.clone(), gate.clone());
+    let (store, at) = (blobs.clone(), site.clone());
     let answers = blocking(move || {
         per_source
             .iter()
             .map(|(ds, cited, cov, stored)| {
-                call_at(&store, owner, ds, &at, cited.as_ref(), cov.as_ref(), &gate, *stored)
+                call_at(
+                    &store,
+                    owner,
+                    ds,
+                    &at,
+                    cited.as_ref(),
+                    cov.as_ref(),
+                    &site_gate,
+                    *stored,
+                )
             })
             .collect::<Result<Vec<_>>>()
     })
@@ -1168,6 +1196,36 @@ mod tests {
         ] {
             assert!(!gate_at(gate, "chr6", pos, end).at_pgx_site, "{gate:?} {pos}-{end}");
         }
+    }
+
+    /// At a catalogued site the record's own extent decides, not the site asked about; a reference block
+    /// keeps the site's gate.
+    #[test]
+    fn a_pgx_site_opens_one_base_records_and_blocks_alone() {
+        let minor = Gate::new(true, true);
+        let at = gate_at(&minor, "chr6", 18_130_687, 18_130_687);
+        let hidden = |gate: &Gate, line: &str| {
+            let rec = Record::parse(line).unwrap_or_else(|| unreachable!());
+            withheld_record(gate, "chr6", &rec)
+        };
+        let block = "chr6\t18130600\t.\tN\t<NON_REF>\t.\t.\tEND=18130800\tGT\t0/0";
+        assert!(!hidden(&at, block) && hidden(&minor, block));
+        for (line, want) in [
+            ("chr6\t18130600\t.\tN\t<NON_REF>\t.\t.\tEND=18130800\tGT\t./.", false),
+            ("chr6\t18130600\t.\tN\t<NON_REF>\t.\t.\tEND=18130800\tGT\t0/1", true),
+            ("chr6\t18130687\t.\tT\tC\t.\t.\t.\tGT\t0/1", false),
+            ("chr6\t18130687\t.\tT\t.\t.\t.\t.\tGT\t0/0", false),
+            ("chr6\t18130687\t.\tTA\t.\t.\t.\t.\tGT\t0/0", true),
+            ("chr6\t18130687\t.\tT\tC,<NON_REF>\t.\t.\t.\tGT\t0/1", false),
+            ("chr6\t18130687\t.\tTA\tT\t.\t.\t.\tGT\t0/1", true),
+            ("chr6\t18130686\t.\tGT\tG\t.\t.\t.\tGT\t0/1", true),
+            ("chr6\t18130687\t.\tT\t<DEL>\t.\t.\tSVLEN=-50\tGT\t0/1", true),
+            ("chr6\t18130687\t.\tT\tG]chr9:5]\t.\t.\t.\tGT\t0/1", true),
+        ] {
+            assert_eq!(hidden(&at, line), want, "{line}");
+        }
+        // The profile's own gate gives the same answer for a one-base record.
+        assert!(!hidden(&minor, "chr6\t18130687\t.\tT\tC\t.\t.\t.\tGT\t0/1"));
     }
 
     #[test]
