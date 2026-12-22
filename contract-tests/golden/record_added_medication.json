@@ -15,6 +15,7 @@
     "name": "string",
     "prescriber": "null",
     "reason_text": "null",
+    "schedule": "null",
     "schedule_text": "null",
     "sensitivity": {
       "[]": "empty"

@@ -41,11 +41,185 @@ pub struct Record {
     pub format: Vec<String>,
     /// The first sample's values, None when the file has no sample column.
     pub sample: Option<Vec<String>>,
+    /// True for a legacy line past `MAX_LINE` that reached the query: callers fail closed to
+    /// `not_covered` without returning an error.
+    pub unreadable: bool,
+    /// A breakend (an ALT that names a mate with `[` or `]`): its mate may sit anywhere in the genome.
+    /// Known for an unreadable line too, whose `alts` are not kept.
+    pub breakend: bool,
 }
 
 /// The reach of a symbolic allele with neither END nor SVLEN: past every contig, so a gate withholds it
 /// whenever a withheld gene lies anywhere after it.
 pub const UNKNOWN_REACH: i64 = i64::MAX;
+/// The last position of the longest GRCh38 chromosome (chr1).
+pub const GRCH38_MAX_POS: i64 = 248_956_422;
+/// The longest CHROM value accepted at import.
+pub const MAX_CHROM_LEN: usize = 64;
+/// The most digits in a plain GRCh38 coordinate (`GRCH38_MAX_POS` has 9).
+pub const MAX_POS_DIGITS: usize = 9;
+/// The most ALT alleles or comma-separated SVLEN values accepted on one record at import.
+pub const MAX_ALTS: usize = 64;
+/// The longest symbolic ALT token (`<DEL>`, `<DUP:TANDEM>`, `<CN0>`, ...) accepted at import.
+pub const MAX_SYMBOLIC_LEN: usize = 64;
+
+fn is_control(b: u8) -> bool {
+    b < 0x20 || b == 0x7f
+}
+
+fn is_plain_chrom(b: &[u8]) -> bool {
+    !b.is_empty() && b.len() <= MAX_CHROM_LEN && b.iter().all(|&c| (0x21..=0x7e).contains(&c))
+}
+
+fn parse_plain_pos(b: &[u8]) -> Option<i64> {
+    if b.is_empty() || b.len() > MAX_POS_DIGITS || b[0] == b'0' || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let v: i64 = std::str::from_utf8(b).ok()?.parse().ok()?;
+    (1..=GRCH38_MAX_POS).contains(&v).then_some(v)
+}
+
+fn is_plain_bases(b: &[u8]) -> bool {
+    !b.is_empty()
+        && b.iter()
+            .all(|&c| matches!(c, b'A' | b'C' | b'G' | b'T' | b'N' | b'a' | b'c' | b'g' | b't' | b'n'))
+}
+
+fn is_known_symbolic_alt(a: &[u8]) -> bool {
+    if a == b"<NON_REF>" || a == b"<*>" {
+        return true;
+    }
+    if a.len() < 3 || a.len() > MAX_SYMBOLIC_LEN || a.first() != Some(&b'<') || a.last() != Some(&b'>') {
+        return false;
+    }
+    let inner = &a[1..a.len() - 1];
+    let mut parts = inner.split(|&b| b == b':');
+    let Some(base) = parts.next() else {
+        return false;
+    };
+    let known_base = matches!(base, b"DEL" | b"INS" | b"DUP" | b"INV" | b"CNV" | b"BND")
+        || (base.starts_with(b"CN") && base.len() >= 3 && base.len() <= 6 && base[2..].iter().all(u8::is_ascii_digit));
+    known_base
+        && parts.all(|sub| !sub.is_empty() && sub.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))
+}
+
+fn is_plain_mate(mate: &[u8]) -> bool {
+    let Some(colon) = mate.iter().rposition(|&b| b == b':') else {
+        return false;
+    };
+    let (chrom, pos) = (&mate[..colon], &mate[colon + 1..]);
+    is_plain_chrom(chrom) && !chrom.contains(&b'[') && !chrom.contains(&b']') && parse_plain_pos(pos).is_some()
+}
+
+fn is_plain_breakend_alt(a: &[u8]) -> bool {
+    let Some(first) = a.first().copied() else {
+        return false;
+    };
+    let (seq, mate) = if first == b'[' || first == b']' {
+        let rest = &a[1..];
+        let Some(close) = rest.iter().position(|&b| b == first) else {
+            return false;
+        };
+        (&rest[close + 1..], &rest[..close])
+    } else {
+        let Some(last) = a.last().copied().filter(|&b| b == b'[' || b == b']') else {
+            return false;
+        };
+        let before = &a[..a.len() - 1];
+        let Some(open) = before.iter().position(|&b| b == last) else {
+            return false;
+        };
+        (&before[..open], &before[open + 1..])
+    };
+    is_plain_bases(seq) && is_plain_mate(mate)
+}
+
+fn is_plain_alt_allele(a: &[u8]) -> bool {
+    a == b"*" || is_plain_bases(a) || is_known_symbolic_alt(a) || is_plain_breakend_alt(a)
+}
+
+fn is_plain_alt(b: &[u8]) -> bool {
+    if b == b"." {
+        return true;
+    }
+    if b.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    for allele in b.split(|&c| c == b',') {
+        count += 1;
+        if count > MAX_ALTS || !is_plain_alt_allele(allele) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_plain_svlen_item(item: &[u8]) -> bool {
+    if item == b"." || item == b"0" {
+        return true;
+    }
+    let digits = item.strip_prefix(b"-").unwrap_or(item);
+    parse_plain_pos(digits).is_some()
+}
+
+fn is_plain_svlen(v: &[u8]) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    for item in v.split(|&b| b == b',') {
+        count += 1;
+        if count > MAX_ALTS || !is_plain_svlen_item(item) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks one VCF data line against the canonical-input rule (#506). Returns the failing field name
+/// on error, never any bytes from the line.
+pub fn check_plain_record(raw: &[u8]) -> std::result::Result<(), &'static str> {
+    let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let mut cols = line.split(|&b| b == b'\t');
+    let chrom = cols.next().ok_or("record")?;
+    let pos = cols.next().ok_or("record")?;
+    let _id = cols.next().ok_or("record")?;
+    let reference = cols.next().ok_or("record")?;
+    let alt = cols.next().ok_or("record")?;
+    let _qual = cols.next().ok_or("record")?;
+    let _filter = cols.next().ok_or("record")?;
+    let info = cols.next().ok_or("record")?;
+    if !is_plain_chrom(chrom) {
+        return Err("CHROM");
+    }
+    if parse_plain_pos(pos).is_none() {
+        return Err("POS");
+    }
+    if !is_plain_bases(reference) {
+        return Err("REF");
+    }
+    if !is_plain_alt(alt) {
+        return Err("ALT");
+    }
+    for entry in info.split(|&b| b == b';') {
+        if let Some(v) = entry.strip_prefix(b"END=")
+            && parse_plain_pos(v).is_none()
+        {
+            return Err("END");
+        }
+        if let Some(v) = entry.strip_prefix(b"SVLEN=")
+            && !is_plain_svlen(v)
+        {
+            return Err("SVLEN");
+        }
+        if entry.iter().any(|&b| is_control(b)) {
+            return Err("INFO");
+        }
+    }
+    Ok(())
+}
 
 /// An ALT that names a breakend mate (`G]17:198982]`, `[13:123457[A`).
 pub fn is_breakend_alt(alt: &str) -> bool {
@@ -162,6 +336,8 @@ pub(crate) struct LineHead {
     pos_bad: bool,
     pub(crate) ref_len: usize,
     alts: Vec<AltKind>,
+    /// An ALT holds a `[` or `]`, as [`is_breakend_alt`] says.
+    pub(crate) breakend: bool,
     tok: [u8; 9],
     tok_len: usize,
     key: Vec<u8>,
@@ -294,6 +470,7 @@ impl LineHead {
                 if b == b',' {
                     self.end_alt();
                 } else {
+                    self.breakend |= b == b'[' || b == b']';
                     if let Some(slot) = self.tok.get_mut(self.tok_len) {
                         *slot = b;
                     }
@@ -461,6 +638,7 @@ impl Record {
             .get(8)
             .map_or_else(Vec::new, |f| f.split(':').map(str::to_string).collect());
         let sample = cols.get(9).map(|s| s.split(':').map(str::to_string).collect());
+        let breakend = alts.iter().any(|a| is_breakend_alt(a));
         Some(Record {
             chrom: cols[0].to_string(),
             pos,
@@ -471,12 +649,27 @@ impl Record {
             alts,
             format,
             sample,
+            unreadable: false,
+            breakend,
         })
     }
 
-    /// A breakend (an ALT that names a mate with `[` or `]`): its mate may sit anywhere in the genome.
-    pub fn is_breakend(&self) -> bool {
-        self.alts.iter().any(|a| is_breakend_alt(a))
+    /// A placeholder for a legacy line past `MAX_LINE` that reached the query: callers fail closed
+    /// to `not_covered` without returning an error.
+    pub fn unreadable(chrom: String, pos: i64, end: i64, reach: i64, breakend: bool) -> Record {
+        Record {
+            chrom,
+            pos,
+            end,
+            reach,
+            id: None,
+            reference: String::new(),
+            alts: Vec::new(),
+            format: Vec::new(),
+            sample: None,
+            unreadable: true,
+            breakend,
+        }
     }
 
     /// A gVCF reference block: no ALT, or only `<NON_REF>` / `<*>`.
@@ -652,10 +845,19 @@ impl VcfFile {
     pub fn check_header(&mut self) -> io::Result<()> {
         self.reader.seek(bgzf::VirtualPosition::default())?;
         let mut line = String::new();
+        let mut line_no = 0u64;
         let mut first = true;
         loop {
             line.clear();
-            if read_line_bounded(&mut self.reader, &mut line)? == 0 {
+            line_no += 1;
+            let n = read_line_bounded(&mut self.reader, &mut line).map_err(|e| {
+                if e.kind() == io::ErrorKind::InvalidData {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("line {line_no}: {e}"))
+                } else {
+                    e
+                }
+            })?;
+            if n == 0 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "no #CHROM header line"));
             }
             if first && !line.starts_with("##fileformat=VCF") {
@@ -724,19 +926,18 @@ impl VcfFile {
                 }
                 // CHROM, POS and the reach decide first, so a line the query does not need (another
                 // record of the bin, however long or oddly encoded) is passed over and raises nothing.
-                if head.is_header() || head.cols < 8 || head.chrom != name.as_bytes() {
+                if head.is_header() || head.cols < 8 || head.chrom_over || head.chrom != name.as_bytes() {
                     continue;
                 }
                 let Some(pos) = head.pos() else { continue };
                 // By reach: a structural variant sized by SVLEN ends past its own `end`.
-                if pos > end || head.end_and_reach(pos).1 < start {
+                let (rec_end, reach) = head.end_and_reach(pos);
+                if pos > end || reach < start {
                     continue;
                 }
                 if head.raw_over {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "a VCF line longer than 1 MiB",
-                    ));
+                    out.push(Record::unreadable(name.to_string(), pos, rec_end, reach, head.breakend));
+                    continue;
                 }
                 if let Some(rec) = Record::parse(&String::from_utf8_lossy(&head.raw))
                     && rec.chrom == name

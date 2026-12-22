@@ -233,6 +233,11 @@ async fn item_out(
     {
         src.shift_remove("fhir_bundle_key");
     }
+    // a held fact names the issuer that sent it in its source label and alias group: shown on the
+    // terms of its own document, as the accepted row would show it to this reader
+    if let Some(payload) = out.get_mut("payload") {
+        shown_payload_issuer(conn, perms, item, payload).await?;
+    }
     // a shared-relative item never names a target: the preview lists the ones the reader sees, and
     // what an approval wrote shows only in that approval's own answer (round 2, finding 2)
     if let Some(payload) = out.get_mut("payload") {
@@ -253,6 +258,59 @@ async fn item_out(
         out.insert("context_documents".into(), docs.clone());
     }
     Ok(Some(Value::Object(out)))
+}
+
+/// The issuer in a held fact's payload (`src.label`, `observation.alias_group`) as the caller may see
+/// it, through the issuer helpers and judged by the payload's own document. A caller with no
+/// permission on the item's profile sees neither issuer.
+async fn shown_payload_issuer(
+    conn: &mut PgConnection,
+    perms: &[Permission],
+    item: &ReviewItem,
+    payload: &mut Value,
+) -> R<()> {
+    let text = |payload: &Value, at: &str| payload.pointer(at).and_then(Value::as_str).map(str::to_owned);
+    let label = text(payload, "/src/label");
+    let group = text(payload, "/observation/alias_group");
+    if label.is_none() && group.is_none() {
+        return Ok(());
+    }
+    let kind = text(payload, "/src/kind").unwrap_or_default();
+    let doc = ["/src/document_id", "/observation/document_id"]
+        .into_iter()
+        .find_map(|at| text(payload, at).and_then(|d| Uuid::parse_str(&d).ok()))
+        .or(item.document_id);
+    let issuers = match doc {
+        Some(d) => ownhealth_core::issuer::document_issuers(conn, &[d]).await?,
+        None => HashMap::new(),
+    };
+    let issuer = doc.and_then(|d| issuers.get(&d));
+    let perm = item
+        .profile_id
+        .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
+    if let Some(label) = label {
+        let shown = match perm {
+            Some(perm) => ownhealth_core::issuer::src_label_shown(issuer, perm, &kind, &label).into_owned(),
+            None => {
+                ownhealth_core::issuer::src_label_shown(issuer, &ownhealth_core::access::Scopes::new(), &kind, &label)
+                    .into_owned()
+            }
+        };
+        if let Some(v) = payload.pointer_mut("/src/label") {
+            *v = json!(shown);
+        }
+    }
+    if let Some(group) = group {
+        let groups = match (perm, item.profile_id) {
+            (Some(perm), Some(pid)) => ownhealth_core::issuer::held_group(conn, perm, pid, &group, issuer).await?,
+            _ => ownhealth_core::issuer::GroupsShown::default(),
+        };
+        let shown = groups.group_shown(&group).into_owned();
+        if let Some(v) = payload.pointer_mut("/observation/alias_group") {
+            *v = json!(shown);
+        }
+    }
+    Ok(())
 }
 
 /// A result a review item holds (a candidate row, an amended report) was judged with the profile's

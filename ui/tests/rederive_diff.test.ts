@@ -140,6 +140,43 @@ test('an item whose every proposal was held still opens, and shows the held rows
 	assert.ok(!mixed.groups.some((g) => g.rows.some((r) => r.id === 'obs-held-1')), 'a held row is never listed as a change');
 });
 
+test('a change of a range band or basis reads as text, never [object Object]', () => {
+	const diff = rederiveDiff(
+		item({
+			rows: [
+				{
+					old: 'obs-1',
+					new: 'obs-2',
+					src: 'src-1',
+					changed: {
+						alias_group: ['ldl_c', 'ldl_c'],
+						ref_applies: [null, { age_min: 18 }],
+						ref_basis: [
+							{ source: 'printed', unit: 'mg/dL', lang: 'es' },
+							{ source: 'received', unit: 'mmol/L', lang: 'es', inactive: true }
+						]
+					}
+				}
+			]
+		})
+	);
+	assert.ok(diff);
+	const changes = diff.rows[0].changes;
+	const of = (field: string) => changes.find((c) => c.field === field);
+	assert.deepEqual(of('ref_applies'), { field: 'ref_applies', before: null, after: '≥18' });
+	assert.deepEqual(of('ref_basis'), {
+		field: 'ref_basis',
+		before: 'mg/dL · printed',
+		after: 'mmol/L · received · inactive'
+	});
+	assert.ok(!JSON.stringify(changes).includes('[object Object]'), JSON.stringify(changes));
+	// the range fields follow the fields that name the analyte, in a fixed order
+	assert.deepEqual(
+		changes.map((c) => c.field),
+		['alias_group', 'ref_applies', 'ref_basis']
+	);
+});
+
 test('ignores other review kinds or empty payloads', () => {
 	assert.equal(rederiveDiff(item({ rows: [{ old: 'a', new: 'b', changed: { loinc: [null, '1'] } }] }, 'job_failed')), null);
 	assert.equal(rederiveDiff(item({})), null);
@@ -163,6 +200,10 @@ test('every rederive_diff UI label exists in en and es', () => {
 		'i2_rd_f_value_canonical',
 		'i2_rd_f_method',
 		'i2_rd_f_interpretation',
+		'i2_rd_f_ref_low',
+		'i2_rd_f_ref_high',
+		'i2_rd_f_ref_applies',
+		'i2_rd_f_ref_basis',
 		'i2_rd_held_t',
 		'i2_rd_held_t_one',
 		'i2_rd_held_h',

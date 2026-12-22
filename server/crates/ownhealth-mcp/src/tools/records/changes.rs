@@ -6,7 +6,7 @@ use ownhealth_core::observations::{
     CommitOptions, EffectivePrecision, EffectiveTiming, Observation, ObservationIn, SENSITIVITY, category_scope,
     commit_observation, correct_observation, get_observation_for_profile, retract_observation,
 };
-use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, get_src};
+use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::records::{
     self, RecordIn, RecordOptions, add_record, editable_fields, get_record_for_profile, prepare_record_patch,
     retract_record, supersede_record_with_decision,
@@ -175,6 +175,16 @@ fn clinical_schema(kind: &str) -> Value {
             "criticality" => json!({"enum": ["low", "high", "unable-to-assess", null]}),
             "visit_status" => json!({"enum": ["planned", "completed", "cancelled", null]}),
             "dose_number" => json!({"type": ["integer", "null"]}),
+            "schedule" => json!({
+                "type": ["object", "null"],
+                "description": "When it is taken: days of the week, in order from mon to sun, and times of day (24-hour HH:MM), earliest first. Give days, times or both. A new schedule_text does not change it: give this too, or null to clear it.",
+                "additionalProperties": false,
+                "properties": {
+                    "days": {"type": "array", "uniqueItems": true, "items": {"enum": ownhealth_core::records::WEEKDAYS}},
+                    "times": {"type": "array", "uniqueItems": true, "maxItems": 12,
+                              "items": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"}},
+                },
+            }),
             "codes" => json!({
                 "type": ["array", "null"],
                 "items": {
@@ -1176,49 +1186,13 @@ async fn copy_journal_notes(
     replacement_src: &str,
     replaced: Option<Uuid>,
 ) -> ToolResult<()> {
-    let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-        "select id, src_id from note where profile_id = $1 and attach_to = $2 \
-         and status = 'current' and kind = 'journal' for share",
-    )
-    .bind(old.profile_id)
-    .bind(&old.src_id)
-    .fetch_all(&mut *conn)
-    .await?;
     // The note the proposal replaces was edited or removed while it waited: the reviewer would
     // overwrite a text nobody has seen.
-    if let Some(replaced) = replaced
-        && !notes.iter().any(|(id, _)| *id == replaced)
-    {
-        return Err(v2::stale_version().into());
+    if ownhealth_core::notes::copy_journal_notes(conn, old, replacement_src, replaced).await? {
+        Ok(())
+    } else {
+        Err(v2::stale_version().into())
     }
-    for (id, original_src) in notes {
-        if Some(id) == replaced {
-            continue;
-        }
-        // Keep other facts' restrictions on their sources. A note that shared the old
-        // observation's source needs a distinct citation once its attachment changes.
-        let note_src = match original_src {
-            Some(id) if id == old.src_id => {
-                let stored = get_src(conn, &id).await?.ok_or_else(unknown)?;
-                let mut source: SrcIn =
-                    serde_json::from_value(Value::Object(stored)).map_err(ownhealth_core::Error::from)?;
-                source.id = None;
-                Some(create_src(conn, &source).await?)
-            }
-            source => source,
-        };
-        sqlx::query(
-            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, recorded_at, src_id, sensitivity) \
-             select profile_id, kind, author_kind, author_id, lang, $1, body, effective_at, recorded_at, $2, sensitivity \
-             from note where id = $3",
-        )
-        .bind(replacement_src)
-        .bind(note_src)
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
-    }
-    Ok(())
 }
 
 async fn clinical_source(

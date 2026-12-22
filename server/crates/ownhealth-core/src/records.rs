@@ -137,8 +137,13 @@ pub struct MedicationIn {
     /// Every coding the source sent, as received. The primary code stays in `code_system`/`code`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codes: Option<Vec<MedCode>>,
-    // Migration 1101, left out the same way. The person's own choice, never advice; it stays out of
-    // the state body.
+    // Migration 1872. `insert_record` names the column even when this is absent.
+    /// When it is taken, as structure: days of the week and times of day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // boxed: RecordIn holds every kind, and a schedule's two lists would make the medication variant too large
+    pub schedule: Option<Box<MedSchedule>>,
+    // Migration 1101, left out of the column list when absent. The person's own choice, never advice; it
+    // stays out of the state body.
     /// keep | stop | do_not_repurchase
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
@@ -157,6 +162,57 @@ pub const DECISIONS: [&str; 3] = ["keep", "stop", "do_not_repurchase"];
 /// The `status_reason` of a version replaced by a new decision: a code, which the UI says in the
 /// reader's language.
 pub const DECISION_RECORDED: &str = "decision recorded";
+
+/// The days of the week, as a medicine's schedule names them (FHIR `Timing.repeat.dayOfWeek`).
+pub const WEEKDAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/// When a medicine is taken: days of the week (none: every day) and times of day as `HH:MM`
+/// (none: any time). At least one of them is given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MedSchedule {
+    #[serde(default)]
+    pub days: Vec<String>,
+    #[serde(default)]
+    pub times: Vec<String>,
+}
+
+impl MedSchedule {
+    /// Known days, each once and in week order; `HH:MM` times on a 24-hour clock, each once, sorted.
+    pub fn validate(&self) -> Result<()> {
+        if self.days.is_empty() && self.times.is_empty() {
+            return Err(Error::Invalid("schedule: give days, times or both".into()));
+        }
+        let order: Vec<usize> = self
+            .days
+            .iter()
+            .map(|d| WEEKDAYS.iter().position(|w| w == d))
+            .collect::<Option<_>>()
+            .ok_or_else(|| {
+                Error::Invalid("schedule.days: each day is one of mon, tue, wed, thu, fri, sat, sun".into())
+            })?;
+        if order.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::Invalid("schedule.days: each day once, in week order".into()));
+        }
+        let clock = |t: &str| {
+            let b = t.as_bytes();
+            b.len() == 5
+                && b[2] == b':'
+                && t[..2]
+                    .parse::<u8>()
+                    .is_ok_and(|h| h < 24 && b[0].is_ascii_digit() && b[1].is_ascii_digit())
+                && t[3..]
+                    .parse::<u8>()
+                    .is_ok_and(|m| m < 60 && b[3].is_ascii_digit() && b[4].is_ascii_digit())
+        };
+        if self.times.len() > 12 || !self.times.iter().all(|t| clock(t)) {
+            return Err(Error::Invalid("schedule.times: up to 12 times of day as HH:MM".into()));
+        }
+        if self.times.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::Invalid("schedule.times: each time once, in order".into()));
+        }
+        Ok(())
+    }
+}
 
 /// One coding of a medicine as the source sent it (system URL, code, display).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -451,6 +507,9 @@ impl RecordIn {
                     return Err(Error::Invalid("decision: a reason or a day needs a decision".into()));
                 }
                 check("med_status", &m.med_status, &["active", "stopped", "on_hold"])?;
+                if let Some(schedule) = &m.schedule {
+                    schedule.validate()?;
+                }
                 date_range::check("medication", m.started, m.stopped)
             }
             RecordIn::Allergy(a) => match &a.criticality {
@@ -550,6 +609,7 @@ pub fn editable_fields(kind: &str) -> Result<impl Iterator<Item = &'static str>>
             "med_status",
             "reason_text",
             "schedule_text",
+            "schedule",
             "prescriber",
             "codes",
             "decision",
@@ -667,7 +727,7 @@ fn sql_type(column: &str) -> &'static str {
         "sensitivity" => "text[]",
         "onset" | "abatement" | "started" | "stopped" | "occurred" | "performed" | "decision_on" => "date",
         "dose_number" => "int",
-        "codes" => "jsonb",
+        "codes" | "schedule" => "jsonb",
         _ => "text",
     }
 }
@@ -761,7 +821,12 @@ async fn insert_record(
     }
     let cols = record.columns()?;
     // One jsonb parameter holds the typed columns; each is read back with its SQL type.
-    let names: Vec<&String> = cols.keys().collect();
+    let mut names: Vec<&str> = cols.keys().map(String::as_str).collect();
+    // Always named, so an absent schedule is written as null: a writer that leaves the column out is an
+    // older server, and the database keeps the replaced version's days and times for it (migration 1872).
+    if matches!(record, RecordIn::Medication(_)) && !cols.contains_key("schedule") {
+        names.push("schedule");
+    }
     let values: Vec<String> = names
         .iter()
         .map(|c| match sql_type(c) {
@@ -773,7 +838,7 @@ async fn insert_record(
     let sql = format!(
         "insert into {} ({}, src_id, accepted_by, status, supersedes, fhir) values ({}, $2, $3, $4, $5, $6) returning id",
         record.table(),
-        names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "),
+        names.join(", "),
         values.join(", ")
     );
     let id: Uuid = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
@@ -1071,4 +1136,37 @@ pub async fn active_medications(
     };
     out.sort_by_key(key);
     Ok(out)
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::MedSchedule;
+
+    fn sched(days: &[&str], times: &[&str]) -> MedSchedule {
+        MedSchedule {
+            days: days.iter().map(|d| d.to_string()).collect(),
+            times: times.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_schedule_names_known_days_in_order_and_clock_times() {
+        assert!(sched(&["mon", "fri"], &["08:00", "23:59"]).validate().is_ok());
+        assert!(sched(&[], &["00:00"]).validate().is_ok());
+        assert!(sched(&["sun"], &[]).validate().is_ok());
+        for bad in [
+            sched(&[], &[]),
+            sched(&["fri", "mon"], &[]),
+            sched(&["mon", "mon"], &[]),
+            sched(&["monday"], &[]),
+            sched(&[], &["8:00"]),
+            sched(&[], &["24:00"]),
+            sched(&[], &["12:60"]),
+            sched(&[], &["+1:00"]),
+            sched(&[], &["20:00", "08:00"]),
+            sched(&[], &["08:00", "08:00"]),
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+    }
 }

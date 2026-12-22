@@ -25,8 +25,8 @@ use crate::blobs::{BlobOwner, BlobStore};
 use crate::documents::page_words::{lines, read_words};
 use crate::error::{Error, Result, is_unique_violation};
 use crate::lifecycle;
-use crate::observations::SENSITIVITY;
-use crate::provenance::{SrcRef, ensure_src};
+use crate::observations::{Observation, SENSITIVITY};
+use crate::provenance::{SrcIn, SrcRef, create_src, ensure_src, get_src};
 
 /// Note kinds introduced by MCP v2.
 pub const NOTE_KINDS: [&str; 7] = [
@@ -1268,6 +1268,20 @@ async fn insert_quotes(
     Ok(())
 }
 
+/// Copy the quotes of note `from` to note `to`, except one whose document is gone.
+async fn copy_quotes(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
+    sqlx::query(
+        "insert into note_quote (note_id, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped) \
+         select $1, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped \
+         from note_quote where note_id = $2 and document_id is not null order by position",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Store a version's citations, from [`revision_sources`]. Each must be a source of this profile.
 async fn insert_sources(conn: &mut PgConnection, note_id: Uuid, sources: &[String]) -> Result<()> {
     if sources.is_empty() {
@@ -2013,15 +2027,7 @@ pub async fn correct_note(
     .await?;
 
     if keep_quotes {
-        sqlx::query(
-            "insert into note_quote (note_id, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped) \
-             select $1, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped \
-             from note_quote where note_id = $2 and document_id is not null order by position",
-        )
-        .bind(new_id)
-        .bind(note_id)
-        .execute(&mut *conn)
-        .await?;
+        copy_quotes(&mut *conn, note_id, new_id).await?;
     } else {
         insert_quotes(&mut *conn, new_id, &effective_input.quotes, &resolved_quotes).await?;
     }
@@ -2053,6 +2059,71 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
         )));
     }
     lifecycle::retract(&mut *conn, "note", note_id, &reason).await
+}
+
+/// Carry the current journal notes of a corrected observation to its replacement, so the corrected
+/// value keeps them, whichever path made the correction. `replaced` names a note the correction
+/// rewrites itself: it is left behind. Returns false when that note is no longer current (edited or
+/// removed while the correction waited), and then copies nothing.
+pub async fn copy_journal_notes(
+    conn: &mut PgConnection,
+    old: &Observation,
+    replacement_src: &str,
+    replaced: Option<Uuid>,
+) -> Result<bool> {
+    let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "select id, src_id from note where profile_id = $1 and attach_to = $2 \
+         and status = 'current' and kind = 'journal' for share",
+    )
+    .bind(old.profile_id)
+    .bind(&old.src_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if let Some(replaced) = replaced
+        && !notes.iter().any(|(id, _)| *id == replaced)
+    {
+        return Ok(false);
+    }
+    for (id, original_src) in notes {
+        if Some(id) == replaced {
+            continue;
+        }
+        // Keep other facts' restrictions on their sources. A note that shared the old
+        // observation's source needs a distinct citation once its attachment changes.
+        let note_src = match original_src {
+            Some(id) if id == old.src_id => {
+                let stored = get_src(conn, &id)
+                    .await?
+                    .ok_or_else(|| Error::NotFound("No such source.".into()))?;
+                let mut source: SrcIn = serde_json::from_value(serde_json::Value::Object(stored))?;
+                source.id = None;
+                Some(create_src(conn, &source).await?)
+            }
+            source => source,
+        };
+        let copy: Uuid = sqlx::query_scalar(
+            "insert into note (profile_id, kind, title, author_kind, author_id, lang, attach_to, body, visit_id, \
+             relative_ids, appointment_id, effective_at, recorded_at, src_id, sensitivity) \
+             select profile_id, kind, title, author_kind, author_id, lang, $1, body, visit_id, \
+             relative_ids, appointment_id, effective_at, recorded_at, $2, sensitivity \
+             from note where id = $3 returning id",
+        )
+        .bind(replacement_src)
+        .bind(note_src)
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        copy_quotes(&mut *conn, id, copy).await?;
+        sqlx::query(
+            "insert into note_source (note_id, position, src_id) \
+             select $1, position, src_id from note_source where note_id = $2",
+        )
+        .bind(copy)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

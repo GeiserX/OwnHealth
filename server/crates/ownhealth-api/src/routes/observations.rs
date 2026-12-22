@@ -256,21 +256,13 @@ impl Shown {
             .into_iter()
             .collect();
         let labs = document_issuers(&mut *conn, &docs_of(rows.iter().copied())).await?;
-        let typed_labs: Vec<(String, String)> =
-            sqlx::query_as("select id, lab from src where id = any($1) and kind = 'manual' and lab is not null")
-                .bind(&src_ids)
-                .fetch_all(&mut *conn)
-                .await?;
+        let typed_labs = typed_labs(&mut *conn, rows.iter().copied()).await?;
         let src = src_labels(&mut *conn, perm, &src_ids)
             .await?
             .into_iter()
             .map(|(id, label)| (id, json!(label)))
             .collect();
-        Ok(Shown {
-            src,
-            labs,
-            typed_labs: typed_labs.into_iter().collect(),
-        })
+        Ok(Shown { src, labs, typed_labs })
     }
 
     /// The source label of row `r`.
@@ -288,6 +280,43 @@ impl Shown {
                 .map_or(Value::Null, |l| json!(l)),
             None => self.typed_labs.get(&r.src_id).map_or(Value::Null, |l| json!(l)),
         }
+    }
+}
+
+/// The lab a person named on each hand-typed value of `rows` (migration 1871), by source: a value
+/// read from a report has its report's issuer instead, so only rows with no document are asked about.
+async fn typed_labs<'a>(
+    conn: &mut PgConnection,
+    rows: impl IntoIterator<Item = &'a Observation>,
+) -> ApiResult<HashMap<String, String>> {
+    let ids: Vec<String> = rows
+        .into_iter()
+        .filter(|r| r.document_id.is_none())
+        .map(|r| r.src_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let found: Vec<(String, String)> =
+        sqlx::query_as("select id, lab from src where id = any($1) and kind = 'manual' and lab is not null")
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(found.into_iter().collect())
+}
+
+/// The raw lab of row `r` for comparisons: its report's issuer, or the lab a person typed with it.
+/// It never leaves the server; what a point shows is [`Shown::lab`].
+fn raw_lab<'a>(
+    r: &Observation,
+    issuers: &'a HashMap<Uuid, DocIssuer>,
+    typed: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    match r.document_id {
+        Some(d) => issuers.get(&d).and_then(DocIssuer::raw),
+        None => typed.get(&r.src_id).map(String::as_str),
     }
 }
 
@@ -960,6 +989,7 @@ async fn trend(
     // issuer is resolved once the points are chosen ([`Shown`])
     let labs = document_issuers(&mut tx, &docs_of(&rows)).await?;
     let labs_before = document_issuers(&mut tx, &docs_of(&before_window)).await?;
+    let typed = typed_labs(&mut tx, rows.iter().chain(before_window.iter())).await?;
     // a FHIR source's value is in the code it sent; the bounds are checked against that unit
     let fhir_srcs = fhir_import_srcs(&mut tx, &rows).await?;
     let mut points: Vec<Map<String, Value>> = Vec::new();
@@ -1001,7 +1031,7 @@ async fn trend(
             _ if target.is_none() || ucum == target.as_deref() => Some(num),
             _ => None,
         };
-        let lab = r.document_id.and_then(|d| labs_before.get(&d)).and_then(DocIssuer::raw);
+        let lab = raw_lab(r, &labs_before, &typed);
         if let Some(v) = value {
             series.push((method_key(r.method.as_deref(), r.loinc.as_deref(), lab), v));
         }
@@ -1126,7 +1156,7 @@ async fn trend(
         } else {
             status(&mut tx, profile_id, r, day, &cats).await?
         };
-        let lab = r.document_id.and_then(|d| labs.get(&d)).and_then(DocIssuer::raw);
+        let lab = raw_lab(r, &labs, &typed);
         let key = method_key(r.method.as_deref(), r.loinc.as_deref(), lab);
         let method_change = previous_key.as_ref().is_some_and(|k| *k != key);
         if r.value_cmp.is_none() {

@@ -23,7 +23,8 @@ async fn error_bodies_of_the_reads() -> anyhow::Result<()> {
             "/api/profiles/alex/drug-check?drug=notadrug",
             404,
             json!({"detail": {"code": "drug_unknown", "message": "This drug name is not in the drug table.",
-                              "drug_count": 80, "suggestions": []}}),
+                              "drug_count": 80, "suggestions": [],
+                              "db_versions": {"cpic": "2026-11-07", "cpic_sha256": "sha256_hex"}}}),
         ),
         (
             "/api/profiles/alex/genome/variant",
@@ -90,7 +91,14 @@ async fn error_bodies_of_the_reads() -> anyhow::Result<()> {
     ];
     let mut failures = Vec::new();
     for (path, status, want) in cases {
-        let (s, got) = body(&c, path).await?;
+        let (s, mut got) = body(&c, path).await?;
+        // the CPIC snapshot hash changes with the snapshot: its shape is the contract
+        if let Some(h) = got.pointer_mut("/detail/db_versions/cpic_sha256")
+            && h.as_str()
+                .is_some_and(|x| x.len() == 64 && x.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            *h = json!("sha256_hex");
+        }
         if (s, &got) != (status, &want) {
             failures.push(format!("GET {path}: {s} {got}\n    want {status} {want}"));
         }

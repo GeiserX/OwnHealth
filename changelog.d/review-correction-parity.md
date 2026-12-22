@@ -1,0 +1,2 @@
+- **A correction from the biomarkers page keeps the value's notes.** Journal notes on a corrected value now follow it to the corrected row, as they already did for a correction an agent proposed, with their title, their links to visits, appointments and relatives, and what they cite and quote. (#497)
+- **A correction from the biomarkers page no longer dates an undated value.** A value whose source gave no time, such as a FHIR result dated only by month, keeps its stored timing when only its value is corrected. Before, it was stored at 12:00 on the day shown. (#498)

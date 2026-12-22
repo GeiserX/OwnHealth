@@ -1,0 +1,1 @@
+- **An agent's drug check for an unknown drug names its CPIC data.** The MCP `check_drug` error `drug_unknown` now carries `db_versions` (the CPIC snapshot date and `cpic_sha256`), as the REST answer does, so an agent can tell which data the name was missing from.

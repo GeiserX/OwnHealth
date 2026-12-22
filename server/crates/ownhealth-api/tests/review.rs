@@ -1869,6 +1869,202 @@ async fn test_a_held_fhir_resource_shows_only_with_its_scope_and_read_sensitive(
     Ok(())
 }
 
+/// #499: a held row names the connection or lab that sent it, in its source label and its alias
+/// group. A reviewer who may not see that issuer sees neither, as on the row once it is accepted; a
+/// reader of the issuer sees both as stored.
+#[tokio::test]
+async fn test_a_held_row_shows_its_issuer_only_to_a_reader_of_it() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("carmen");
+    let observation = serde_json::to_value(lane_i::obs(
+        pid,
+        "72",
+        json!({"category": "vital-signs", "printed_name": "Pulso", "printed_unit": "/min", "unit_ucum": "/min",
+               "unit_canonical": "/min", "loinc": "8867-4", "alias_group": "pulso@labnorte",
+               "printed_ref_range": null, "ref_high": null}),
+    ))?;
+    let payload = json!({"observation": observation, "src": {"kind": "fhir_import", "profile_id": pid.to_string(),
+                         "label": "Hospital LabNorte · Observation · 2026-09-14"}});
+    let id = item(&a, "carmen", "candidate_row", Some(payload), json!({})).await?;
+    let seen = |grant: &'static [&'static str]| {
+        let a = &a;
+        async move {
+            alex_on_carmen(a, grant).await?;
+            let (s, one) = a.get("alex", &format!("/review/{id}")).await?;
+            assert_eq!(s, StatusCode::OK, "{grant:?}: {one}");
+            let (s, queue) = a.get("alex", "/review?profile=carmen").await?;
+            assert_eq!(s, StatusCode::OK, "{queue}");
+            let listed = queue["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|i| i["id"] == json!(id))
+                .cloned()
+                .unwrap_or(Value::Null);
+            assert_eq!(
+                listed["payload"], one["payload"],
+                "{grant:?}: the list and the item agree"
+            );
+            anyhow::Ok((
+                one["payload"]["src"]["label"].clone(),
+                one["payload"]["observation"]["alias_group"].clone(),
+            ))
+        }
+    };
+    assert_eq!(
+        seen(&["read:summary", "read:vitals"]).await?,
+        (json!("FHIR import · Observation · 2026-09-14"), json!("pulso@provider")),
+        "a reviewer of vitals who may not read lab reports"
+    );
+    assert_eq!(
+        seen(&["read:summary", "read:vitals", "read:labs"]).await?,
+        (
+            json!("Hospital LabNorte · Observation · 2026-09-14"),
+            json!("pulso@labnorte")
+        ),
+        "a reader of lab reports sees the issuer as stored"
+    );
+    Ok(())
+}
+
+/// The first held row of a group is judged by its own document, as its accepted row will be: a reader of
+/// that document sees the lab, with no lab-report right. Once a lab report stands behind the group too,
+/// that reader needs the right for it as well.
+#[tokio::test]
+async fn test_the_first_held_row_of_a_group_is_judged_by_its_own_document() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("carmen");
+    let vitals = |day: &str| {
+        lane_i::obs(
+            pid,
+            "72",
+            json!({"category": "vital-signs", "printed_name": "Pulso", "printed_unit": "/min", "unit_ucum": "/min",
+                   "unit_canonical": "/min", "loinc": "8867-4", "alias_group": "pulso@labnorte",
+                   "printed_ref_range": null, "ref_high": null, "day": day}),
+        )
+    };
+    // a document of no lab type: it needs read:records
+    let doc = carmen_document(&a, "visita.pdf", json!({})).await?;
+    let payload = json!({"observation": serde_json::to_value(vitals("2026-09-14"))?,
+                         "src": {"kind": "fhir_import", "profile_id": pid.to_string(), "document_id": doc,
+                                 "label": "Hospital LabNorte · Observation · 2026-09-14"}});
+    let id = item(&a, "carmen", "candidate_row", Some(payload), json!({})).await?;
+    let group = async |grant: &[&str]| -> anyhow::Result<Value> {
+        alex_on_carmen(&a, grant).await?;
+        let (s, one) = a.get("alex", &format!("/review/{id}")).await?;
+        assert_eq!(s, StatusCode::OK, "{grant:?}: {one}");
+        Ok(one["payload"]["observation"]["alias_group"].clone())
+    };
+    let reads_document = ["read:summary", "read:vitals", "read:records"];
+    assert_eq!(
+        group(&reads_document).await?,
+        "pulso@labnorte",
+        "no row is accepted yet"
+    );
+
+    let lab = carmen_document(&a, "analitica.pdf", json!({})).await?;
+    sqlx::query("update document set doc_type = 'lab_report' where id = $1")
+        .bind(lab)
+        .execute(&a.rt.pool)
+        .await?;
+    let mut accepted = vitals("2026-03-02");
+    accepted.document_id = Some(lab);
+    let mut c = a.conn().await?;
+    ownhealth_core::observations::commit_observation(
+        &mut c,
+        &accepted,
+        &ownhealth_core::provenance::SrcRef::New(lane_i::manual_src()),
+        ownhealth_core::observations::CommitOptions::new("person"),
+    )
+    .await?;
+    drop(c);
+    assert_eq!(
+        group(&reads_document).await?,
+        "pulso@provider",
+        "a lab report the reader may not read"
+    );
+    assert_eq!(
+        group(&["read:summary", "read:vitals", "read:records", "read:labs"]).await?,
+        "pulso@labnorte"
+    );
+    Ok(())
+}
+
+/// #499 with #432: one held row can name its issuer and carry a range a pregnancy decides. Each rule
+/// hides its own part for the reader who lacks its right, and neither undoes the other: a reviewer of
+/// vitals alone sees neither the issuer nor the assessment.
+#[tokio::test]
+async fn test_a_held_row_hides_its_issuer_and_its_pregnancy_assessment_together() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("carmen");
+    let mut observation = serde_json::to_value(lane_i::obs(
+        pid,
+        "72",
+        json!({"category": "vital-signs", "printed_name": "Pulso", "printed_unit": "/min", "unit_ucum": "/min",
+               "unit_canonical": "/min", "loinc": "8867-4", "alias_group": "pulso@labnorte",
+               "printed_ref_range": "60 - 100", "ref_low": "60", "ref_high": "100"}),
+    ))?;
+    observation["ref_basis"] =
+        json!({"source": "received", "unit": "/min", "lang": "en", "pregnancy_range_sent": true});
+    let range_check = json!({"name": "range", "ok": false, "reason": "range_parse"});
+    let payload = json!({"observation": observation, "checks": [range_check],
+                         "src": {"kind": "fhir_import", "profile_id": pid.to_string(),
+                                 "label": "Hospital LabNorte · Observation · 2026-09-14"}});
+    let id = item(&a, "carmen", "candidate_row", Some(payload), json!({})).await?;
+    let hidden_issuer = (json!("FHIR import · Observation · 2026-09-14"), json!("pulso@provider"));
+    let issuer = (
+        json!("Hospital LabNorte · Observation · 2026-09-14"),
+        json!("pulso@labnorte"),
+    );
+    let readers: [(&[&str], bool, bool); 4] = [
+        (&["read:summary", "read:vitals"], false, false),
+        (&["read:summary", "read:vitals", "read:labs"], true, false),
+        (&["read:summary", "read:vitals", "read:sensitive"], false, true),
+        (
+            &["read:summary", "read:vitals", "read:labs", "read:sensitive"],
+            true,
+            true,
+        ),
+    ];
+    for (grant, reads_issuer, reads_sensitive) in readers {
+        alex_on_carmen(&a, grant).await?;
+        let (s, one) = a.get("alex", &format!("/review/{id}")).await?;
+        assert_eq!(s, StatusCode::OK, "{grant:?}: {one}");
+        let (s, queue) = a.get("alex", "/review?profile=carmen").await?;
+        assert_eq!(s, StatusCode::OK, "{grant:?}: {queue}");
+        let listed = queue["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|i| i["id"] == json!(id))
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(
+            listed["payload"], one["payload"],
+            "{grant:?}: the list and the item agree"
+        );
+        let shown = &one["payload"]["observation"];
+        assert_eq!(
+            &(one["payload"]["src"]["label"].clone(), shown["alias_group"].clone()),
+            if reads_issuer { &issuer } else { &hidden_issuer },
+            "{grant:?}: the issuer"
+        );
+        for key in ["ref_low", "ref_high", "printed_ref_range"] {
+            assert_eq!(!shown[key].is_null(), reads_sensitive, "{grant:?}: {key}: {one}");
+        }
+        assert_eq!(
+            one["payload"]["checks"],
+            if reads_sensitive {
+                json!([range_check])
+            } else {
+                json!([])
+            },
+            "{grant:?}: the range check"
+        );
+    }
+    Ok(())
+}
+
 /// #328 review round 4: a relative an export marked restricted (the generic restriction, no category
 /// label) is as sensitive in review as a labelled one. A `FamilyMemberHistory` a file import held
 /// unmapped shows its resource only with read:sensitive, a held relative (`member`) that carries the
