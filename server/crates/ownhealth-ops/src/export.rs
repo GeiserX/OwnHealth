@@ -565,7 +565,7 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
 }
 
 /// A result the archive holds unassessed because of a pregnancy band: its basis, the flag its source
-/// sent, and what names the part of its resource its value came from (its import reference and LOINC
+/// sent when the caller may read it, and what names the part of its resource its value came from (its import reference and LOINC
 /// code).
 struct Unjudged {
     basis: Option<ownhealth_normalize::RefBasis>,
@@ -615,14 +615,17 @@ async fn unjudged_in_pregnancy(
         .filter_map(
             |(id, category, range, basis, printed_flag, day, sex, import_ref, loinc)| {
                 let basis = basis.and_then(|Json(basis)| basis);
-                let unjudged = (!reach.reads_sensitive_result(&category) || days.covers(day))
+                let sensitive = reach.reads_sensitive_result(&category);
+                let unjudged = (!sensitive || days.covers(day))
                     && ownhealth_normalize::pregnancy_band_could_judge(
                         range.as_deref(),
                         basis.as_ref(),
                         sex.as_deref(),
                     );
                 unjudged.then(|| {
-                    let sent = ownhealth_normalize::unjudged_flag(basis.as_ref(), printed_flag.as_deref());
+                    // without sensitive read, no flag at all, as on every other read
+                    let sent = ownhealth_normalize::unjudged_flag(basis.as_ref(), printed_flag.as_deref())
+                        .filter(|_| sensitive);
                     let unjudged = Unjudged {
                         basis,
                         sent,

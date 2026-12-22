@@ -2290,7 +2290,7 @@ async fn an_export_without_read_sensitive_tells_no_pregnancy_apart() -> R {
         .execute(&mut *tx)
         .await?;
     let range = "Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0";
-    let n = ownhealth_normalize::normalize_row(
+    let mut n = ownhealth_normalize::normalize_row(
         &mut tx,
         &ownhealth_normalize::RowIn {
             profile_id: pid,
@@ -2310,6 +2310,10 @@ async fn an_export_without_read_sensitive_tells_no_pregnancy_apart() -> R {
     )
     .await?;
     assert_eq!(n.observation.interpretation.as_deref(), Some("L"));
+    // its source sent a flag of its own, which no reader without read:sensitive is shown either
+    n.observation.printed_flag = Some("H".into());
+    n.observation.ref_basis.as_mut().expect("a lab row has a basis").source =
+        ownhealth_core::observations::BoundsSource::Received;
     commit_observation(
         &mut tx,
         &n.observation,
@@ -2348,6 +2352,8 @@ async fn an_export_without_read_sensitive_tells_no_pregnancy_apart() -> R {
     )
     .await?;
     drop(c);
+    let covered = exported(ExportReach::FULL).await?;
+    assert_eq!(covered["interpretation"][0]["coding"][0]["code"], "H", "{covered}");
     assert_eq!(
         exported(guardian).await?,
         before,
