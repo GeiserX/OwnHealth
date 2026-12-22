@@ -90,6 +90,7 @@ test('clearing a loader drops both the displayed lookup and any in-flight result
 
 test('withdrawing or restoring a finding invalidates the open lookup for that profile', () => {
 	const s = page();
-	assert.match(s, /await withdrawGenomeFinding\(slug, id, wdReason\.trim\(\)\);[\s\S]*?if \(lookedUp === slug\) \{\s*lookup\.clear\(\);\s*lookedUp = null;\s*\}\s*load\(\);/);
+	const withdrawFn = s.slice(s.indexOf('async function withdraw('), s.indexOf('async function restore('));
+	assert.match(withdrawFn, /await withdrawGenomeFinding\(slug, id, wdReason\.trim\(\)\);[\s\S]*?if \(lookedUp === slug\) \{\s*lookup\.clear\(\);\s*lookedUp = null;\s*\}\s*load\(\);/);
 	assert.match(s, /await restoreGenomeFinding\(slug, w\.fact_id, w\.withdrawal_id\);[\s\S]*?if \(lookedUp === slug\) \{\s*lookup\.clear\(\);\s*lookedUp = null;\s*\}\s*load\(\);/);
 });
