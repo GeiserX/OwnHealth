@@ -621,6 +621,7 @@ pub fn carried_records(release: &Path, person: &mut dyn Alleles) -> Result<(Naiv
 /// A variant a current fact cites, with what the fact says about it.
 #[derive(Debug, Clone)]
 struct FactSite {
+    chrom: String,
     key: Key,
     alleles: (String, String),
     variation_id: Option<i64>,
@@ -673,6 +674,7 @@ async fn fact_sites(conn: &mut PgConnection, dataset_id: Uuid) -> Result<Vec<Fac
             };
             let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default();
             out.push(FactSite {
+                chrom: chrom.to_string(),
                 key: (rank, pos),
                 alleles: trim_alleles(s("ref"), s("alt")),
                 variation_id: v.get("clinvar_variation_id").and_then(Value::as_i64),
@@ -1234,10 +1236,21 @@ async fn diff_dataset(
         )
         .await?;
     }
-    // Retain frozen baselines for exclusively-withdrawn records even when this release omits them,
-    // so restoration does not lose the pre-withdrawal comparison baseline. Active findings keep
-    // normal removal when absent from `carried`.
-    for (vid, baseline) in prev_frozen.iter().chain(prev_carried.iter()) {
+    // Retain pending frozen baselines whenever this release omits the record, whether the finding
+    // is still withdrawn or has since been restored: the baseline is consumed only when the record
+    // returns in `carried` and is compared.
+    for (vid, baseline) in &prev_frozen {
+        if !seen.contains(vid) {
+            next_frozen.insert(*vid, baseline.clone());
+        }
+    }
+    // Retain carried baselines for exclusively-withdrawn records even when this release omits them,
+    // so restoration does not lose the pre-withdrawal comparison baseline. Legacy pre-1899 carried
+    // rows have no stored site; when the dataset has a withdrawn allele-only finding and no finding
+    // explicitly names the variation by id, conservatively retain the siteless baseline so omission
+    // behaves as if the release had not happened. Active findings keep normal removal otherwise.
+    let has_withdrawn_allele_only = sites.iter().any(|s| s.withdrawn && s.variation_id.is_none());
+    for (vid, baseline) in &prev_carried {
         if seen.contains(vid) || next_frozen.contains_key(vid) {
             continue;
         }
@@ -1254,8 +1267,39 @@ async fn diff_dataset(
                         .is_some_and(|(key, alleles)| s.key == *key && s.alleles == *alleles)
             })
             .collect();
-        if !named.is_empty() && named.iter().all(|s| s.withdrawn) {
+        if (!named.is_empty() && named.iter().all(|s| s.withdrawn))
+            || (baseline.site.is_none() && named.is_empty() && has_withdrawn_allele_only)
+        {
             next_frozen.insert(*vid, baseline.clone());
+        }
+    }
+    // On a dataset's first comparison, an exclusively-withdrawn finding whose VariationID is
+    // omitted from this release still keeps its imported facts baseline in `next_frozen` (never in
+    // `clinvar_carried`) so a later comparison after restore diffs against the imported class and
+    // stars rather than treating the record as new.
+    if first_run {
+        for s in &sites {
+            let Some(vid) = s.variation_id else {
+                continue;
+            };
+            if seen.contains(&vid) || next_frozen.contains_key(&vid) {
+                continue;
+            }
+            let named: Vec<&FactSite> = sites
+                .iter()
+                .filter(|o| o.variation_id == Some(vid) || (o.key == s.key && o.alleles == s.alleles))
+                .collect();
+            if !named.is_empty() && named.iter().all(|o| o.withdrawn) {
+                next_frozen.insert(
+                    vid,
+                    BaselineRow {
+                        significance: FACTS_BASELINE.into(),
+                        stars: 0,
+                        release_date: None,
+                        site: Some((s.chrom.clone(), s.key.1, s.alleles.0.clone(), s.alleles.1.clone())),
+                    },
+                );
+            }
         }
     }
     sqlx::query("delete from clinvar_carried where dataset_id = $1")
