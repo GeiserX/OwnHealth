@@ -996,16 +996,19 @@ pub async fn execute(
         Ok(v) => Ok(v),
         Err(err) => {
             let mut tx = rt.pool.begin().await?;
-            limits::add_usage(
-                &mut tx,
-                token_id,
-                day,
-                Usage {
+            // The token may be gone: its login closed, or its last profile was deleted, while the call
+            // waited. There is no one left to count for, and the refusal is still the answer.
+            let token: Option<i32> = sqlx::query_scalar("select 1 from api_token where id = $1 for key share")
+                .bind(token_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if token.is_some() {
+                let refused = Usage {
                     calls: 1,
                     ..Usage::default()
-                },
-            )
-            .await?;
+                };
+                limits::add_usage(&mut tx, token_id, day, refused).await?;
+            }
             let mut e = tool_event(principal, if spec.is_some() { name } else { "unknown" }, meta);
             e.result_kind = Some(
                 if DENIED_CODES.contains(&err.code.as_str()) {
