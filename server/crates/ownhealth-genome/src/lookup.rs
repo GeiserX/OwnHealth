@@ -373,7 +373,11 @@ fn call_at(
         (Some(vcf), Some(tbi)) => Some(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?),
         _ => None,
     };
-    let unreadable = |records: &[Record]| records.iter().any(|r| r.unreadable && r.pos <= pos && pos <= r.reach);
+    // A line too long to read keeps the site unknown, unless the gate withholds its record: then `covered`
+    // and the gate's filter decide, as for the same record on a short line, and the answer does not tell
+    // the two apart.
+    let unread = |r: &Record| r.unreadable && !withheld(r);
+    let unreadable = |records: &[Record]| records.iter().any(|r| unread(r) && r.pos <= pos && pos <= r.reach);
     if calls.as_deref().is_some_and(unreadable) || gvcf.as_deref().is_some_and(unreadable) {
         return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
     }
@@ -414,7 +418,7 @@ fn call_at(
             return Ok(status("not_on_array", "absent", "not_in_array_calls_no_site_list"));
         };
         let probed = fetch(&mut open(blobs, owner, sites, sites_tbi)?.vf, chrom, pos, pos)?;
-        if probed.iter().any(|r| r.unreadable && r.pos <= pos && pos <= r.reach) {
+        if unreadable(&probed) {
             return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
         }
         // A probed site that reaches into a withheld gene is no site here, like a call.
