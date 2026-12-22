@@ -1,0 +1,1 @@
+- **An agent that sends a proposal for a profile being deleted gets a clear refusal.** It got "internal error" and the advice to try again. It now learns that its token has no permission there.

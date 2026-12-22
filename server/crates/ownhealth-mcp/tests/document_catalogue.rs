@@ -990,6 +990,35 @@ async fn a_call_waits_for_its_profile_before_it_holds_the_token() -> R {
     Ok(())
 }
 
+/// Poll `call` until it waits for a lock the backend `holder` has.
+async fn until_it_waits<F>(w: &World, holder: i32, mut call: std::pin::Pin<&mut F>, case: &str) -> R
+where
+    F: Future<Output = anyhow::Result<ToolRes>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        tokio::select! {
+            early = call.as_mut() => anyhow::bail!("{case} was answered before it waited: {}", early?.raw),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select from pg_stat_activity where datname = current_database() \
+             and $1 = any(pg_blocking_pids(pid)))",
+        )
+        // outside the transaction, which would keep its first view of the backends
+        .bind(holder)
+        .fetch_one(&w.db.pool)
+        .await?;
+        if waiting {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{case} never waited for its profile"
+        );
+    }
+}
+
 /// A proposal that waits for its profile while the login closes is refused, and so is the retry of an
 /// earlier one: the token that sent that one outlives the login with its receipt, and must do nothing more.
 #[tokio::test]
@@ -1023,28 +1052,7 @@ async fn a_proposal_that_waited_for_a_closing_login_is_refused() -> R {
             .await?;
         let call = mcp.call_tool("propose", args);
         tokio::pin!(call);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            tokio::select! {
-                early = &mut call => anyhow::bail!("{case} was answered before the login closed: {}", early?.raw),
-                () = tokio::time::sleep(Duration::from_millis(20)) => {}
-            }
-            let waiting: bool = sqlx::query_scalar(
-                "select exists (select from pg_stat_activity where datname = current_database() \
-                 and $1 = any(pg_blocking_pids(pid)))",
-            )
-            // outside the transaction, which would keep its first view of the backends
-            .bind(holder)
-            .fetch_one(&w.db.pool)
-            .await?;
-            if waiting {
-                break;
-            }
-            anyhow::ensure!(
-                tokio::time::Instant::now() < deadline,
-                "{case} never waited for its profile"
-            );
-        }
+        until_it_waits(&w, holder, call.as_mut(), case).await?;
         let closed = async {
             ownhealth_auth::household::delete_account(&mut closing, w.user("alex"))
                 .await
@@ -1055,11 +1063,53 @@ async fn a_proposal_that_waited_for_a_closing_login_is_refused() -> R {
         let (closed, response) = tokio::join!(closed, call);
         closed?;
         let response = response?;
-        assert!(response.is_error, "{case}: {}", response.raw);
+        assert_eq!(response.err()["code"], "scope_missing", "{case}: {}", response.raw);
         let saved: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'agent_proposal'")
             .fetch_one(&w.db.pool)
             .await?;
         assert_eq!(saved, 1, "{case}: only the proposal sent before the closure");
+    }
+    Ok(())
+}
+
+/// A proposal that waits for its profile while the profile is deleted is refused as a lost permission, also
+/// when its token went with the profile.
+#[tokio::test]
+async fn a_proposal_that_waited_for_a_deleted_profile_is_refused() -> R {
+    for (case, profiles) in [
+        ("a token for two profiles", vec!["alex", "lucia"]),
+        ("a token for that profile only", vec!["alex"]),
+    ] {
+        let w = world().await?;
+        let token = w
+            .token(Tok {
+                profiles,
+                ..Tok::default()
+            })
+            .await?;
+        let mcp = w.connect(&token).await?;
+        let mut deleting = w.db.pool.begin().await?;
+        ownhealth_core::access::lock_profile_for_update(&mut deleting, w.pid("alex")).await?;
+        let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *deleting)
+            .await?;
+        let call = mcp.call_tool(
+            "propose",
+            json!({"profile": "alex", "kind": "note", "payload": {"text": "Nota de prueba."}}),
+        );
+        tokio::pin!(call);
+        until_it_waits(&w, holder, call.as_mut(), case).await?;
+        let deleted = async {
+            ownhealth_auth::household::delete_profile(&mut deleting, w.pid("alex"))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            deleting.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (deleted, response) = tokio::join!(deleted, call);
+        deleted?;
+        let response = response?;
+        assert_eq!(response.err()["code"], "scope_missing", "{case}: {}", response.raw);
     }
     Ok(())
 }
