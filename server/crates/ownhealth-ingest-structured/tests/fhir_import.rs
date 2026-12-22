@@ -3966,6 +3966,83 @@ async fn a_corrected_sex_keeps_bounds_a_legacy_row_may_not_have_been_sent() -> R
     Ok(())
 }
 
+/// Issue 518: a recorded pregnancy never keeps a range for the other sex when the source sent none
+/// for pregnancy: nothing marks that result unjudged, so the stale range would judge it.
+#[tokio::test]
+async fn a_corrected_sex_clears_the_only_sent_range_also_in_a_pregnancy() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (reviewer, alex) = (fam.user("alex"), fam.profile("alex"));
+    let set_sex = |sex: &'static str| {
+        sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+            .bind(alex)
+            .bind(sex)
+    };
+    set_sex("male").execute(&mut *tx).await?;
+    let male_only = json!([{"high": ucum(80.0, "mg/dL", "mg/dL"),
+        "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": "248153007"}]}]}]);
+    let sent = glucose("synthetic-male-only-pregnant", 60.0, male_only);
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "male-only-pregnant", "urn:labnorte", &sent).await?;
+    let row = review::accept(&mut tx, held[0].id, reviewer, None).await?[0];
+    let first = bounds(&mut tx, row).await?;
+    assert_eq!((first.0.as_deref(), first.2), (Some("N"), Some(80.0)));
+    set_sex("female").execute(&mut *tx).await?;
+    record_pregnancy(&mut tx, &fam).await?;
+    ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+    let current = current_successor(&mut tx, row).await?;
+    let (flag, low, high, basis) = bounds(&mut tx, current).await?;
+    assert_eq!((flag, low, high), (None, None, None), "{basis}");
+    Ok(())
+}
+
+/// Issue 518: a range sent beside one for pregnancy is not picked again over bounds that are not its
+/// source's: those a reviewer typed on a row an older release stored with no basis, and those cleared
+/// with the range kept as evidence only.
+#[tokio::test]
+async fn a_range_sent_beside_one_for_pregnancy_never_replaces_what_a_reviewer_left() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (reviewer, alex) = (fam.user("alex"), fam.profile("alex"));
+    let range = |code: &str, high: f64| {
+        json!({"high": ucum(high, "mg/dL", "mg/dL"),
+            "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": code}]}]})
+    };
+    let ranges = json!([range("248153007", 80.0), range("77386006", 50.0)]);
+    for (id, typed, stored, expected) in [
+        (
+            "synthetic-legacy-typed-beside",
+            Some("70"),
+            "update observation set ref_basis = null where id = $1",
+            Some(70.0),
+        ),
+        (
+            "synthetic-evidence-beside",
+            None,
+            "update observation set ref_high = null, ref_applies = null, interpretation = null, \
+             ref_basis = jsonb_set(ref_basis, '{inactive}', 'true') where id = $1",
+            None,
+        ),
+    ] {
+        let sent = glucose(id, 60.0, ranges.clone());
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let edit = typed.map(|high| json!({"ref_high": high}));
+        let row = review::accept(&mut tx, held[0].id, reviewer, edit.as_ref()).await?[0];
+        as_stored_before(&mut tx, stored, row).await?;
+        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+        let high: Option<f64> = sqlx::query_scalar(
+            "select ref_high::float8 from observation where (id = $1 or supersedes = $1) \
+             and status = 'current' and superseded_at is null",
+        )
+        .bind(row)
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(high, expected, "{id}");
+    }
+    Ok(())
+}
+
 /// Two ranges for everyone with the same numbers in units on two scales disagree: the order they
 /// are sent in never decides the judgment.
 #[tokio::test]
