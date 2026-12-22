@@ -16,11 +16,14 @@ test('a term is read as an rsID to look up, a gene to find, or nothing', () => {
 	assert.deepEqual(genomeQuery('HLA-B'), { gene: 'HLA-B' });
 	for (const q of ['C9orf72', 'c9orf72', 'C9ORF72']) assert.deepEqual(genomeQuery(q), { gene: 'C9orf72' });
 	assert.deepEqual(genomeQuery('zhx1-c8orf76'), { gene: 'ZHX1-C8orf76' });
+	assert.deepEqual(genomeQuery('C9orf12345678901'), { gene: 'C9orf12345678901' });
+	assert.deepEqual(genomeQuery('C9ORF72ABC'), { gene: 'C9ORF72ABC' }); // no such symbol: as typed, in capitals
+	assert.equal(genomeQuery('C9orf72-ABCDEFGHIJKLM'), null); // over 20 characters
 	for (const q of ['genome', 'Genoma', 'gen', 'gene', 'apoe e4', '', null, undefined]) assert.equal(genomeQuery(q), null, String(q));
 });
 
 test('every term the top bar sends here asks the page for something, unless it only names the page', () => {
-	for (const term of ['rs4244285', 'CYP2C19', 'apoe', 'HFE', 'C9orf72', 'c9orf72', 'C19ORF12', 'CXorf38']) {
+	for (const term of ['rs4244285', 'CYP2C19', 'apoe', 'HFE', 'C9orf72', 'c9orf72', 'C19ORF12', 'CXorf38', 'ZHX1-C8orf76', 'C9orf72-AS1', 'C9orf12345678901']) {
 		const to = searchTarget(term);
 		const nav = searchNav(to!);
 		assert.equal(nav.url, '/genome', `${term} -> ${to}`);

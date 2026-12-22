@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::Gate;
 use crate::findings::{FindingRow, coverage_rows, current_datasets, visible_rows};
-use crate::schema::hgnc_case;
+use crate::schema::{hgnc_case, stored_id};
 use crate::sensitive::is_sensitive_gene;
 
 const COUPLE_JSON: &str = include_str!("../../../../data/genome/couple.json");
@@ -336,7 +336,7 @@ async fn unread_structural(
             else {
                 continue;
             };
-            if read.contains(f["id"].as_str().unwrap_or_default()) {
+            if read.contains(&stored_id(f)) {
                 continue;
             }
             let sensitive = f["sensitivity"]["level"] == "sensitive" || is_sensitive_gene(Some(&gene));

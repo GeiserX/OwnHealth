@@ -25,6 +25,14 @@ export function searchNav(href: string): { url: string; state: { q?: string; dru
 	return { url: u.pathname + u.search + u.hash, state: { [key]: v } };
 }
 
+const ORF = '(?:C(?:[1-9]|1\\d|2[0-2]|X|Y)ORF[1-9]\\d*[A-Z]?)';
+const ORF_SYMBOL = new RegExp(`^(?=(?:[A-Z0-9]+-)*${ORF}(?:-|$))(?:${ORF}|[A-Z0-9]+)(?:-(?:${ORF}|[A-Z0-9]+))*$`, 'i');
+
+/** Whether a term is the symbol of an open reading frame gene (C9orf72, C9orf72-AS1, ZHX1-C8orf76), in any letter case. */
+export function isOrfSymbol(term: string): boolean {
+	return term.length <= 20 && ORF_SYMBOL.test(term);
+}
+
 // Where the top-bar search sends a typed term. The term always travels on, so no page opens unfiltered.
 export function searchTarget(term: string): string | null {
 	const v = term.trim();
@@ -32,7 +40,7 @@ export function searchTarget(term: string): string | null {
 	const q = encodeURIComponent(v);
 	const l = v.toLowerCase();
 	if (/clopi|drug|warf|codein|fármaco|farmaco|statin|estatin|omepra|ibupro/.test(l)) return `/drug-check?drug=${q}`;
-	if (/^(apoe|hfe|cyp|gene|gen$|genom|rs\d|c([1-9]|1\d|2[0-2]|x|y)orf[1-9])/.test(l)) return `/genome?q=${q}`;
+	if (/^(apoe|hfe|cyp|gene|gen$|genom|rs\d)/.test(l) || isOrfSymbol(v)) return `/genome?q=${q}`;
 	// Long names match anywhere; short ones (ALT, T4, PCR…) only as a whole word, so 'salt' stays a search.
 	if (/ldl|hdl|chol|colest|hba1c|gluc|ferrit|tsh|vitamin|creat|triglic|trigly|lp\(a\)|lipoprot|hemoglob|plaquet|platelet|leuco|egfr|filtrado|albúm|albumin/.test(l)) return `/biomarkers?q=${q}`;
 	if (/(^|[^\p{L}\d])(lpa|pcr|crp|alt|ast|ggt|vcm|mcv|b12|t4)($|[^\p{L}\d])/u.test(l)) return `/biomarkers?q=${q}`;

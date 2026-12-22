@@ -90,41 +90,69 @@ async fn a_wrong_lowercase_symbol_still_refuses_the_whole_file() -> R {
     Ok(())
 }
 
+/// The file with one more carrier finding at the same place, its gene spelled as `gene`, from run `n`.
+fn run(gene: &str, n: u32) -> Value {
+    let mut doc = with(synthetic::alex_facts(), carrier(gene, "chr19", 29_700_000));
+    doc["provenance"]["generated_utc"] = json!(format!("2026-10-{:02}T09:15:00Z", n + 1));
+    doc
+}
+
 #[tokio::test]
-async fn a_withdrawn_finding_stays_withdrawn_when_a_later_file_respells_its_gene() -> R {
+async fn a_withdrawal_and_a_restore_hold_whatever_the_spelling_of_the_gene() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
     let alex = e.profile("alex");
     let gate = Gate::new(true, false);
-    let old = carrier("C19ORF12", "chr19", 29_700_000);
-    let new = carrier("C19orf12", "chr19", 29_700_000);
-    assert_ne!(old["id"], new["id"]);
-    let id = |f: &Value| f["id"].as_str().unwrap_or_default().to_string();
-    import(&e, &mut c, "alex", &with(synthetic::alex_facts(), old.clone())).await;
-    withdraw(&mut c, alex, &id(&old), "not confirmed (made up)", None).await?;
-
-    import(&e, &mut c, "alex", &with(synthetic::alex_facts(), new.clone())).await;
+    import(&e, &mut c, "alex", &run("C19ORF12", 1)).await;
     let found = by_gene(&e, &mut c, &gate, "C19orf12").await?;
-    assert!(found.findings.is_empty(), "{:?}", found.findings);
-    let (listed, _) = list_withdrawn(&mut c, alex, |_| false).await?;
-    let row = listed
-        .iter()
-        .find(|w| w["fact_id"] == new["id"])
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(row["gene"], "C19orf12", "{listed:?}");
-    assert_eq!(row["reason"], "not confirmed (made up)");
-
-    // the person restores it: a later file does not withdraw it again
-    let withdrawal = row["withdrawal_id"]
+    let id = found.findings[0]["id"].as_str().unwrap_or_default().to_string();
+    let out = withdraw(&mut c, alex, &id, "not confirmed (made up)", None).await?;
+    let withdrawal = out["withdrawal_id"]
         .as_str()
         .unwrap_or_default()
         .parse::<uuid::Uuid>()?;
-    restore(&mut c, alex, &id(&new), withdrawal, None).await?;
-    let mut later = with(synthetic::alex_facts(), new);
-    later["provenance"]["generated_utc"] = json!("2026-12-01T00:00:00Z");
-    import(&e, &mut c, "alex", &later).await;
-    assert_eq!(by_gene(&e, &mut c, &gate, "C19orf12").await?.findings.len(), 1);
+
+    // the next runs respell the gene, there and back: still withdrawn, at every instant
+    for (gene, n) in [("C19orf12", 2), ("C19ORF12", 3), ("C19orf12", 4)] {
+        import(&e, &mut c, "alex", &run(gene, n)).await;
+        let found = by_gene(&e, &mut c, &gate, gene).await?;
+        assert!(found.findings.is_empty(), "{gene}, run {n}: {:?}", found.findings);
+        let (listed, _) = list_withdrawn(&mut c, alex, |_| false).await?;
+        assert_eq!(listed.len(), 1, "{gene}, run {n}: {listed:?}");
+        assert_eq!(listed[0]["reason"], "not confirmed (made up)");
+        assert_eq!(listed[0]["gene"], gene);
+    }
+    // restored once, it stays restored under both spellings
+    restore(&mut c, alex, &id, withdrawal, None).await?;
+    for (gene, n) in [("C19ORF12", 5), ("C19orf12", 6)] {
+        import(&e, &mut c, "alex", &run(gene, n)).await;
+        let found = by_gene(&e, &mut c, &gate, gene).await?;
+        assert_eq!(found.findings.len(), 1, "{gene}, run {n}");
+        assert_eq!(found.findings[0]["id"], id.as_str(), "{gene}, run {n}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_sources_that_spell_a_gene_differently_hold_one_finding() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    import(&e, &mut c, "alex", &run("C19ORF12", 1)).await;
+    let mut other = run("C19orf12", 2);
+    other["subject"]["sample_id"] = json!("AR-02");
+    import(&e, &mut c, "alex", &other).await;
+    let found = by_gene(&e, &mut c, &Gate::new(true, false), "C19orf12").await?;
+    assert_eq!(found.findings.len(), 1, "{:?}", found.findings);
+    assert_eq!(found.findings[0]["n_sources"], 2);
+
+    // one file that holds both spellings of one finding names it twice
+    let mut twice = run("C19ORF12", 3);
+    twice = with(twice, carrier("C19orf12", "chr19", 29_700_000));
+    let err = e.seed(&mut c, "alex", &twice, &[]).await.err().map(|x| x.to_string());
+    assert!(
+        err.as_deref().is_some_and(|x| x.contains("duplicate fact id")),
+        "{err:?}"
+    );
     Ok(())
 }
 
