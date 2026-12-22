@@ -1,0 +1,343 @@
+//! Closing a login beside another request that touches the same rows: both finish, and neither ends as
+//! PostgreSQL's deadlock error (40P01), which a person sees as "Internal error". Each test holds one row
+//! in a third transaction so the two meet at the same place every time.
+
+#[path = "auth_support.rs"]
+mod support;
+
+use axum::http::StatusCode;
+use ownhealth_auth::testing::SoftKey;
+use ownhealth_auth::{household, oauth};
+use ownhealth_core::access::{create_user, set_grant};
+use ownhealth_core::family::{self, MemberIn};
+use ownhealth_core::provenance::{SrcIn, SrcRef};
+use serde_json::json;
+use sqlx::{PgConnection, PgPool};
+use support::Env;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+type R = anyhow::Result<()>;
+
+const CLIENT: &str = "https://agent.example/oauth/client.json";
+const RESOURCE: &str = "https://testserver/mcp";
+const REFRESH: &str = "synthetic-refresh-token";
+
+/// A login of Alex's household with no grant, so nothing refuses its closure.
+async fn marta(env: &Env) -> anyhow::Result<Uuid> {
+    let mut c = env.pool().acquire().await?;
+    Ok(create_user(&mut c, env.fam().household_id, "Marta Rivera", "es", None).await?)
+}
+
+/// A profile without a login, managed by another new login.
+async fn teo(env: &Env) -> anyhow::Result<Uuid> {
+    let mut c = env.pool().acquire().await?;
+    let ana = create_user(&mut c, env.fam().household_id, "Ana Rivera", "es", None).await?;
+    let new = household::RelativeIn {
+        household_id: env.fam().household_id,
+        created_by: ana,
+        display_name: "Teo Rivera",
+        role: "guardian",
+        relationship: Some("child"),
+        ..Default::default()
+    };
+    let (id, _) = household::add_relative(&mut c, &new)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    Ok(id)
+}
+
+/// A token of `user` that names `profile`, on which they hold no grant (it was removed after the token was
+/// made). With `consent`, an app's access token with its refresh token.
+async fn token(c: &mut PgConnection, user: Uuid, profile: Uuid, consent: bool) -> anyhow::Result<Option<Uuid>> {
+    if !consent {
+        sqlx::query(
+            "insert into api_token (user_id, label, prefix, secret_sha256, scopes, profile_ids, expires_at) \
+             values ($1, 'Synthetic', 'oh_pat_synthet1', sha256('synthetic'), '{read:summary}', array[$2], \
+             now() + interval '1 day')",
+        )
+        .bind(user)
+        .bind(profile)
+        .execute(c)
+        .await?;
+        return Ok(None);
+    }
+    sqlx::query(
+        "insert into oauth_client (client_id, client_name, redirect_uris, document, expires_at) \
+         values ($1, 'Agente de prueba', '{https://agent.example/cb}', '{}', now() + interval '1 hour')",
+    )
+    .bind(CLIENT)
+    .execute(&mut *c)
+    .await?;
+    let id: Uuid = sqlx::query_scalar(
+        "insert into oauth_consent (user_id, client_id, scopes, profile_ids, expires_at) \
+         values ($1, $2, '{read:summary}', array[$3], now() + interval '1 day') returning id",
+    )
+    .bind(user)
+    .bind(CLIENT)
+    .bind(profile)
+    .fetch_one(&mut *c)
+    .await?;
+    let access: Uuid = sqlx::query_scalar(
+        "insert into api_token (user_id, label, prefix, secret_sha256, scopes, profile_ids, expires_at, kind, \
+         audience, oauth_client_id, consent_id) values ($1, 'Synthetic', 'oh_at_synthet1', sha256('synthetic'), \
+         '{read:summary}', array[$2], now() + interval '1 hour', 'oauth', $3, $4, $5) returning id",
+    )
+    .bind(user)
+    .bind(profile)
+    .bind(RESOURCE)
+    .bind(CLIENT)
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    sqlx::query(
+        "insert into oauth_refresh_token (consent_id, secret_sha256, access_token_id, expires_at) \
+         values ($1, $2, $3, now() + interval '1 day')",
+    )
+    .bind(id)
+    .bind(ownhealth_auth::sha256(REFRESH))
+    .bind(access)
+    .execute(&mut *c)
+    .await?;
+    Ok(Some(id))
+}
+
+fn close_login(pool: &PgPool, user: Uuid) -> JoinHandle<anyhow::Result<()>> {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        household::delete_account(&mut tx, user)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        tx.commit().await?;
+        Ok(())
+    })
+}
+
+fn delete_profile(pool: &PgPool, profile: Uuid) -> JoinHandle<anyhow::Result<()>> {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        household::delete_profile(&mut tx, profile)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        tx.commit().await?;
+        Ok(())
+    })
+}
+
+/// What `POST /oauth/token` does with a refresh token: true when it answered new tokens.
+fn refresh(pool: &PgPool) -> JoinHandle<anyhow::Result<bool>> {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let answer = oauth::refresh(&mut tx, REFRESH, CLIENT, None, RESOURCE).await?;
+        tx.commit().await?;
+        Ok(answer.is_ok())
+    })
+}
+
+/// Wait until `n` backends of this database wait for a lock, or `task` has ended.
+async fn waiting<T>(pool: &PgPool, n: i64, task: &JoinHandle<T>) -> R {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let now: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity where datname = current_database() \
+                 and cardinality(pg_blocking_pids(pid)) > 0",
+            )
+            .fetch_one(pool)
+            .await?;
+            if now >= n || task.is_finished() {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("fewer than {n} backends waited within 30 s"))??;
+    Ok(())
+}
+
+/// Confirming it is you takes the challenge, then the passkey.
+#[tokio::test]
+async fn a_passkey_step_up_and_a_closure_both_finish() -> R {
+    let env = Env::new(true).await?;
+    let marta = marta(&env).await?;
+    let pool = env.pool().clone();
+    let mut key = SoftKey::default();
+    let mut fresh = env.as_user(marta).await?;
+    let opts = fresh.post0("/api/auth/passkeys/begin").await?.json;
+    let r = fresh
+        .post(
+            "/api/auth/passkeys/finish",
+            &json!({"credential": key.create(&opts, None)}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let mut stale = env.stale(marta).await?;
+    let begin = stale.post0("/api/auth/step-up/begin").await?.json;
+    let body = json!({"credential": key.get(&begin["options"], None, None)});
+    // the closure stops at a recovery code
+    let mut busy = pool.begin().await?;
+    sqlx::query("insert into recovery_code (user_id, code_sha256) values ($1, sha256('synthetic'))")
+        .bind(marta)
+        .execute(&pool)
+        .await?;
+    sqlx::query("select 1 from recovery_code where user_id = $1 for update")
+        .bind(marta)
+        .execute(&mut *busy)
+        .await?;
+    let closing = close_login(&pool, marta);
+    waiting(&pool, 1, &closing).await?;
+    let confirming = tokio::spawn(async move { stale.post("/api/auth/step-up/finish", &body).await });
+    waiting(&pool, 2, &confirming).await?;
+    busy.commit().await?;
+    let (closed, confirmed) = (closing.await?, confirming.await??);
+    assert!(
+        closed.is_ok() && !confirmed.status.is_server_error(),
+        "closure {closed:?}, step-up {} {}",
+        confirmed.status,
+        confirmed.json
+    );
+    Ok(())
+}
+
+/// An app that renews its tokens takes the refresh token and the consent, then the access token.
+#[tokio::test]
+async fn a_token_refresh_and_a_closure_both_finish() -> R {
+    let env = Env::new(true).await?;
+    let (marta, teo) = (marta(&env).await?, teo(&env).await?);
+    let pool = env.pool().clone();
+    let consent = token(&mut *pool.acquire().await?, marta, teo, true).await?;
+    let mut busy = pool.begin().await?;
+    sqlx::query("select 1 from oauth_consent where id = $1 for update")
+        .bind(consent)
+        .execute(&mut *busy)
+        .await?;
+    let refreshing = refresh(&pool);
+    waiting(&pool, 1, &refreshing).await?;
+    let closing = close_login(&pool, marta);
+    waiting(&pool, 2, &closing).await?;
+    busy.commit().await?;
+    let (refreshed, closed) = (refreshing.await?, closing.await?);
+    assert!(
+        refreshed.is_ok() && closed.is_ok(),
+        "refresh {refreshed:?}, closure {closed:?}"
+    );
+    let live: i64 = sqlx::query_scalar("select count(*) from api_token where user_id = $1")
+        .bind(marta)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(live, 0, "no token outlives the login");
+    Ok(())
+}
+
+/// The same refresh beside the deletion of a profile the token names: it takes the tokens, then the consents.
+#[tokio::test]
+async fn a_token_refresh_and_a_profile_deletion_both_finish() -> R {
+    let env = Env::new(true).await?;
+    let (marta, teo) = (marta(&env).await?, teo(&env).await?);
+    let pool = env.pool().clone();
+    let consent = token(&mut *pool.acquire().await?, marta, teo, true).await?;
+    let mut busy = pool.begin().await?;
+    sqlx::query("select 1 from oauth_consent where id = $1 for update")
+        .bind(consent)
+        .execute(&mut *busy)
+        .await?;
+    let refreshing = refresh(&pool);
+    waiting(&pool, 1, &refreshing).await?;
+    let deleting = delete_profile(&pool, teo);
+    waiting(&pool, 2, &deleting).await?;
+    busy.commit().await?;
+    let (refreshed, deleted) = (refreshing.await?, deleting.await?);
+    assert!(
+        refreshed.is_ok() && deleted.is_ok(),
+        "refresh {refreshed:?}, deletion {deleted:?}"
+    );
+    Ok(())
+}
+
+/// Deleting a profile takes the relatives it shares, then the tokens that name it. The closing login made
+/// one of those relatives and has such a token, but no longer a grant on the profile.
+#[tokio::test]
+async fn a_profile_deletion_and_a_closure_with_a_token_for_it_both_finish() -> R {
+    let env = Env::new(true).await?;
+    let (marta, teo) = (marta(&env).await?, teo(&env).await?);
+    let pool = env.pool().clone();
+    let mut c = pool.acquire().await?;
+    token(&mut c, marta, teo, false).await?;
+    let mut relative = MemberIn::new(teo, "GGRFTH");
+    relative.deceased = true;
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(teo),
+        ..SrcIn::manual(Some(marta))
+    });
+    let mut tx = pool.begin().await?;
+    family::ancestors::create(&mut tx, &relative, &src, "person", Some(marta)).await?;
+    tx.commit().await?;
+    // the deletion stops at a document of the profile
+    let document: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, title, mime, size_bytes, doc_type) \
+         values ($1, $2, sha256('synthetic'), 'a.pdf', 'a', 'application/pdf', 10, 'other') returning id",
+    )
+    .bind(env.fam().household_id)
+    .bind(teo)
+    .fetch_one(&mut *c)
+    .await?;
+    let mut busy = pool.begin().await?;
+    sqlx::query("select 1 from document where id = $1 for update")
+        .bind(document)
+        .execute(&mut *busy)
+        .await?;
+    let deleting = delete_profile(&pool, teo);
+    waiting(&pool, 1, &deleting).await?;
+    let closing = close_login(&pool, marta);
+    waiting(&pool, 2, &closing).await?;
+    busy.commit().await?;
+    let (deleted, closed) = (deleting.await?, closing.await?);
+    assert!(
+        deleted.is_ok() && closed.is_ok(),
+        "deletion {deleted:?}, closure {closed:?}"
+    );
+    Ok(())
+}
+
+/// Sharing a relative with a person who may edit it, as `POST .../share` does: the link takes the person's
+/// profile before the relative, so a closure of that person waits there and holds nothing the editor needs.
+#[tokio::test]
+async fn a_relative_shared_with_an_editor_and_their_closure_both_finish() -> R {
+    let env = Env::new(true).await?;
+    let (alex, sam) = (env.user("alex"), env.user("sam"));
+    let pool = env.pool().clone();
+    let mut c = pool.acquire().await?;
+    set_grant(&mut c, alex, env.profile("sam"), "guardian", None, Some(sam), None).await?;
+    sqlx::query("update app_user set oidc_subject = 'synthetic-subject' where id = $1")
+        .bind(sam)
+        .execute(&mut *c)
+        .await?;
+    let src = |profile| {
+        SrcRef::New(SrcIn {
+            profile_id: Some(profile),
+            ..SrcIn::manual(Some(alex))
+        })
+    };
+    let mut relative = MemberIn::new(env.profile("alex"), "GGRFTH");
+    relative.deceased = true;
+    let mut tx = pool.begin().await?;
+    let made = family::ancestors::create(&mut tx, &relative, &src(env.profile("alex")), "person", Some(alex)).await?;
+    let row = family::get(&mut tx, made.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no relative"))?;
+    let ancestor = row.ancestor_id.ok_or_else(|| anyhow::anyhow!("not shared"))?;
+    tx.commit().await?;
+    let mut sharing = pool.begin().await?;
+    let to = env.profile("sam");
+    family::ancestors::link_descendant(&mut sharing, &row, to, "GGRFTH", false, alex, &src(to)).await?;
+    let closing = close_login(&pool, sam);
+    waiting(&pool, 1, &closing).await?;
+    let shared = family::ancestors::set_editor(&mut sharing, ancestor, alex, to, true).await;
+    sharing.commit().await?;
+    let closed = closing.await?;
+    assert!(shared.is_ok() && closed.is_ok(), "share {shared:?}, closure {closed:?}");
+    Ok(())
+}

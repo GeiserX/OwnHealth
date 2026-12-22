@@ -960,6 +960,18 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     // writes advances the household's history head (#305 review round 6), so the head comes first,
     // before the profile and its links.
     ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
+    // Then the profile, and the consents and tokens that name it before its shared relatives: a token
+    // refresh takes the consent before the token, and the closure of a login takes both before the
+    // relatives it made. The updates near the end write these rows.
+    let own = BTreeMap::from([(profile_id, RowMode::Update)]);
+    lock_profiles(&mut *conn, &own, None).await?;
+    for sql in [
+        "select 1 from oauth_consent where $1 = any(profile_ids) or default_profile = $1 \
+         or cardinality(profile_ids) = 0 order by id for update",
+        "select 1 from api_token where $1 = any(profile_ids) or default_profile = $1 order by id for update",
+    ] {
+        sqlx::query(sql).bind(profile_id).execute(&mut *conn).await?;
+    }
     let ancestors = ownhealth_core::family::ancestors::lock_profile_links_for_delete(&mut *conn, profile_id).await?;
     // The profile's files feed shared relatives through publications that go with it. Those
     // relatives resolve again from what is left, so their conflicts are checked as a file move or a
@@ -1457,10 +1469,15 @@ async fn close_login(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Optio
     .fetch_all(&mut *conn)
     .await?;
     for sql in [
+        // The challenge before the passkey, as confirming with a passkey takes them.
+        "delete from auth_challenge where user_id = $1",
         "delete from passkey where user_id = $1",
         "delete from recovery_code where user_id = $1",
+        // The consents before the tokens issued under them, as a token refresh takes them. Revoked, so a
+        // refresh that waited here issues nothing for a closed login.
+        "select 1 from oauth_consent where user_id = $1 order by id for update",
+        "update oauth_consent set revoked_at = now() where user_id = $1 and revoked_at is null",
         "delete from api_token where user_id = $1",
-        "delete from auth_challenge where user_id = $1",
         "update user_session set revoked_at = now() where user_id = $1 and revoked_at is null",
         // The account, before the contacts: naming a contact holds the owner's open account FOR SHARE
         // until it commits, so a contact named now is either visible to the delete below or refused.

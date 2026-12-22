@@ -1,0 +1,1 @@
+- **Closing a login or deleting a profile no longer fails with "Internal error" when another request runs at the same moment.** This could happen while the person confirmed it was them with a passkey, or while a connected app refreshed its access. Both requests now finish, or the later one gets its normal refusal. Closing a login also ends the access it gave to connected apps.
