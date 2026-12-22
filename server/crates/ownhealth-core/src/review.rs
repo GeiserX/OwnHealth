@@ -294,6 +294,10 @@ async fn household_of_profile(conn: &mut PgConnection, profile_id: Uuid) -> Resu
         .await?)
 }
 
+/// The payload key that carries pregnancy-free routing checks for held candidates (issue 432).
+/// Internal to routing and date-order re-evaluation; stripped from public API responses.
+pub const ROUTING_CHECKS_KEY: &str = "routing_checks";
+
 /// What `route_fact` needs about one fact.
 pub struct RouteFact<'a> {
     pub observation: &'a ObservationIn,
@@ -302,6 +306,10 @@ pub struct RouteFact<'a> {
     pub effective_precision: EffectivePrecision,
     pub src: &'a SrcIn,
     pub checks: &'a [Check],
+    /// Checks computed without reproductive facts (issue 432), used for auto-accept,
+    /// `review_item.reasons`, and `why_not` so a recorded pregnancy never decides whether a row
+    /// is held or eligible for bulk accept. `None` uses `checks`.
+    pub routing_checks: Option<&'a [Check]>,
     pub row_conf: f64,
     /// A `SOURCE_ALLOWANCES` value.
     pub allowance: &'a str,
@@ -332,6 +340,7 @@ impl<'a> RouteFact<'a> {
             effective_precision,
             src,
             checks,
+            routing_checks: None,
             row_conf,
             allowance,
             identity,
@@ -375,7 +384,8 @@ fn payload_timing(
 
 /// Apply the auto-accept rule to one fact: commit it, or queue it for a person.
 pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<RouteResult> {
-    let decision = auto_accept(f.row_conf, f.checks, f.allowance, f.identity, f.threshold);
+    let routing_checks = f.routing_checks.unwrap_or(f.checks);
+    let decision = auto_accept(f.row_conf, routing_checks, f.allowance, f.identity, f.threshold);
     if decision.auto {
         let status = if f.provisional { "provisional" } else { "current" };
         let committed = commit_observation(
@@ -401,6 +411,9 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
     payload.insert("observation".into(), serde_json::to_value(f.observation)?);
     payload.insert("src".into(), serde_json::to_value(f.src)?);
     payload.insert("checks".into(), serde_json::to_value(f.checks)?);
+    if let Some(rc) = f.routing_checks {
+        payload.insert(ROUTING_CHECKS_KEY.into(), serde_json::to_value(rc)?);
+    }
     payload.insert("allowance".into(), json!(f.allowance));
     payload.insert("identity".into(), json!(f.identity));
     payload.insert("row_conf".into(), json!(f.row_conf));
@@ -493,6 +506,33 @@ pub async fn submit_candidate(
         conn,
         run_id,
         cand,
+        None,
+        CandidateMode::Standard(allowance),
+        identity,
+        threshold,
+        provisional,
+    )
+    .await
+}
+
+/// Like [`submit_candidate`], routing on `routing_checks` (computed without reproductive facts,
+/// issue 432) while keeping `cand.checks` and `cand.observation` with the full judgement.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_candidate_routed(
+    conn: &mut PgConnection,
+    run_id: Uuid,
+    cand: &CandidateIn,
+    routing_checks: &[Check],
+    allowance: &str,
+    identity: &str,
+    threshold: f64,
+    provisional: bool,
+) -> Result<RouteResult> {
+    submit_candidate_with_mode(
+        conn,
+        run_id,
+        cand,
+        Some(routing_checks),
         CandidateMode::Standard(allowance),
         identity,
         threshold,
@@ -514,6 +554,32 @@ pub async fn submit_archive_candidate(
         conn,
         run_id,
         cand,
+        None,
+        CandidateMode::Archive { timing },
+        identity,
+        threshold,
+        provisional,
+    )
+    .await
+}
+
+/// Like [`submit_archive_candidate`], routing on `routing_checks` (issue 432).
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_archive_candidate_routed(
+    conn: &mut PgConnection,
+    run_id: Uuid,
+    cand: &CandidateIn,
+    routing_checks: &[Check],
+    identity: &str,
+    threshold: f64,
+    provisional: bool,
+    timing: crate::archive::PrintedTiming,
+) -> Result<RouteResult> {
+    submit_candidate_with_mode(
+        conn,
+        run_id,
+        cand,
+        Some(routing_checks),
         CandidateMode::Archive { timing },
         identity,
         threshold,
@@ -527,10 +593,12 @@ enum CandidateMode<'a> {
     Archive { timing: crate::archive::PrintedTiming },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn submit_candidate_with_mode(
     conn: &mut PgConnection,
     run_id: Uuid,
     cand: &CandidateIn,
+    routing_checks: Option<&[Check]>,
     mode: CandidateMode<'_>,
     identity: &str,
     threshold: f64,
@@ -543,7 +611,7 @@ async fn submit_candidate_with_mode(
     let Some(document_id) = document_id else {
         return Err(Error::Review(format!("unknown extraction run {run_id}")));
     };
-    let reasons = failed_reasons(&cand.checks);
+    let reasons = failed_reasons(routing_checks.unwrap_or(&cand.checks));
     let bbox: Vec<f32> = cand.bbox.iter().map(|v| *v as f32).collect();
     let row_id: Uuid = sqlx::query_scalar(
         "insert into candidate_row (extraction_run_id, page_no, bbox, cells, row_conf, reasons) \
@@ -588,6 +656,7 @@ async fn submit_candidate_with_mode(
     let result = route_fact(
         &mut *conn,
         RouteFact {
+            routing_checks,
             threshold,
             provisional,
             candidate_row_id: Some(row_id),
