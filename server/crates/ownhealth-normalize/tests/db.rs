@@ -2418,6 +2418,80 @@ async fn a_pregnancy_rederivation_that_died_is_queued_again_at_start() -> R {
     Ok(())
 }
 
+/// Issue 432: job ids follow the order of the inserts, not of the commits. A re-derivation with a
+/// later id that finished before the pregnancy's own job was lost may never have seen the pregnancy,
+/// so the profile is still queued again.
+#[tokio::test]
+async fn a_rederivation_that_finished_before_a_lost_one_does_not_replace_it() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let sam = f.profile("sam");
+    for (key, state, result, ago) in [
+        ("normalize.rederive:pregnancy:$:1", "dead", Value::Null, "0 minutes"),
+        (
+            "normalize.rederive:other:$",
+            "done",
+            json!({"changed": 0, "pregnancy": "judged"}),
+            "10 minutes",
+        ),
+    ] {
+        sqlx::query(
+            "insert into job (queue, kind, payload, dedupe_key, state, result, attempts, max_attempts, finished_at) \
+             values ('core', 'normalize.rederive', jsonb_build_object('profile_id', $1::text), \
+                     replace($2, '$', $1::text), $3, $4, 5, 5, now() - $5::text::interval)",
+        )
+        .bind(sam)
+        .bind(key)
+        .bind(state)
+        .bind(result)
+        .bind(ago)
+        .execute(&mut *tx)
+        .await?;
+    }
+    assert_eq!(enqueue_outdated(&mut tx).await?, 1, "the earlier run counted");
+    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
+    Ok(())
+}
+
+/// Issue 432: a text result is not judged by a range of numbers, so it says no assumption about a
+/// pregnancy.
+#[tokio::test]
+async fn a_text_result_beside_a_range_of_numbers_assumes_nothing_about_a_pregnancy() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let n = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "Pendiente",
+        Some("g/dL"),
+        Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"),
+        Opt {
+            profile: Some("sam"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        (n.observation.value_num, n.observation.interpretation.as_deref()),
+        (None, None)
+    );
+    assert_eq!(
+        n.observation.ref_basis.as_ref().map(|b| b.assumed_not_pregnant),
+        Some(false)
+    );
+    assert!(
+        !n.checks
+            .iter()
+            .any(|c| c.reason.as_deref() == Some("assumed_not_pregnant")),
+        "{:?}",
+        n.checks
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn titre_on_shipped_titr_code_is_accepted_without_review() -> R {
     let db = TestDb::new().await?;

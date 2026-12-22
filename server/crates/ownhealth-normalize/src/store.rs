@@ -1907,13 +1907,23 @@ pub fn pregnancy_unjudged_check() -> Check {
     )
 }
 
+/// Whether `band` is of the kind that judges the value ([`crate::text::interpret`]): bounds a
+/// number, a coded, titre or text band a text.
+fn can_judge(band: &RefRange, numeric_value: bool) -> bool {
+    let bounds = band.low.is_some() || band.high.is_some();
+    band.text_code.is_some()
+        || bounds == numeric_value
+        || (!numeric_value && crate::text::range_titre(&band.text).is_some())
+}
+
 fn decide_with(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>, PregnancyEffect)> {
     let (outcome, mut check, unjudged) = decide_outcome(row, ctx)?;
     let noted = check
         .as_ref()
         .is_some_and(|c| c.reason.as_deref() == Some("assumed_not_pregnant"));
-    // a range that cannot judge the value (it is on another scale) assumes nothing about it
-    let judged = outcome.range().is_some();
+    // a range that cannot judge the value (it is on another scale, or a number's range beside a
+    // text) assumes nothing about it
+    let judged = outcome.range().is_some_and(|band| can_judge(band, row.numeric_value));
     if noted && !judged {
         check = Some(Check::pass("range"));
     }
@@ -2140,8 +2150,15 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
         ));
     }
 
-    // a row that stores no numeric bounds never gains them: the band judges it
-    let outcome = picked.map_or(RangeOutcome::None, RangeOutcome::PrintedBand);
+    // a row that stores no numeric bounds never gains them: the band judges it. A range sent as text
+    // only for people who are not pregnant keeps saying so, which its text does not (issue 432)
+    let not_pregnant = row_applies.filter(|a| received && a.get("pregnancy") == Some(&Value::Bool(false)));
+    let outcome = picked.map_or(RangeOutcome::None, |mut band| {
+        if let Some(applies) = not_pregnant {
+            band.applies_to = applies;
+        }
+        RangeOutcome::PrintedBand(band)
+    });
     Ok((outcome, check, false))
 }
 
@@ -3774,15 +3791,16 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     // their version is current, so the check above never finds them. So did one an older worker
     // finished during an upgrade, with rules that read no pregnancy: its result does not say
     // `pregnancy`. The profile is queued again, unless a re-derivation of it was queued or ran
-    // with these rules since (issue 432).
+    // with these rules since (issue 432): one that finished before the lost job did may have run
+    // before the pregnancy was committed, whatever their ids.
     let stale: Vec<Uuid> = sqlx::query_scalar(
         "select distinct (d.payload->>'profile_id')::uuid from job d \
          where d.kind = 'normalize.rederive' \
          and (d.state = 'dead' or (d.state = 'done' and d.result->>'pregnancy' is distinct from 'judged')) \
          and d.dedupe_key like 'normalize.rederive:pregnancy:%' and d.payload->>'profile_id' is not null \
-         and not exists (select 1 from job j where j.kind = 'normalize.rederive' and j.id > d.id \
-           and (j.state in ('queued', 'running') \
-             or (j.state = 'done' and j.result->>'pregnancy' = 'judged')) \
+         and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
+           and ((j.state in ('queued', 'running') and j.id > d.id) \
+             or (j.state = 'done' and j.result->>'pregnancy' = 'judged' and j.finished_at >= d.finished_at)) \
            and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = d.payload->>'profile_id'))",
     )
     .fetch_all(&mut *tx)
