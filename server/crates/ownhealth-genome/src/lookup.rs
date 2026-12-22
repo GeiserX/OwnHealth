@@ -667,8 +667,8 @@ fn unplaced(query: &str, gate: &Gate) -> Answer {
 /// Whether the gate withholds this record: it reaches into a withheld span or its flank, or it is a
 /// breakend, whose mate may sit in a withheld gene anywhere in the genome (breakends are not parsed
 /// further). The exception for a catalogued drug-response site holds for a record that is that one base
-/// alone, wherever the query is, as for a fact. A reference block, whose REF is one base, spans many bases by
-/// design and tells of no variant, so it keeps the gate of the site asked about.
+/// alone, wherever the query is, as for a fact. A reference block (one REF base and no ALT allele in its
+/// genotype) spans many bases by design and tells of no variant, so it keeps the gate of the site asked about.
 fn withheld_record(gate: &Gate, chrom: &str, rec: &Record) -> bool {
     if span_reason(gate).is_none() {
         return false;
@@ -676,7 +676,11 @@ fn withheld_record(gate: &Gate, chrom: &str, rec: &Record) -> bool {
     if rec.breakend {
         return true;
     }
-    let spans = if !rec.unreadable && is_block(rec) && rec.reference.len() <= 1 {
+    let reference_block = !rec.unreadable
+        && is_block(rec)
+        && rec.reference.len() <= 1
+        && rec.genotype().0.iter().flatten().all(|a| *a == 0);
+    let spans = if reference_block {
         flanked_spans(gate, chrom, rec.pos, rec.reach)
     } else {
         flanked_spans(&gate_at(gate, chrom, rec.pos, rec.reach), chrom, rec.pos, rec.reach)
@@ -1207,6 +1211,8 @@ mod tests {
         let block = "chr6\t18130600\t.\tN\t<NON_REF>\t.\t.\tEND=18130800\tGT\t0/0";
         assert!(!hidden(&at, block) && hidden(&minor, block));
         for (line, want) in [
+            ("chr6\t18130600\t.\tN\t<NON_REF>\t.\t.\tEND=18130800\tGT\t./.", false),
+            ("chr6\t18130600\t.\tN\t<NON_REF>\t.\t.\tEND=18130800\tGT\t0/1", true),
             ("chr6\t18130687\t.\tT\tC\t.\t.\t.\tGT\t0/1", false),
             ("chr6\t18130687\t.\tT\t.\t.\t.\t.\tGT\t0/0", false),
             ("chr6\t18130687\t.\tTA\t.\t.\t.\t.\tGT\t0/0", true),
