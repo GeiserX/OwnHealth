@@ -3964,6 +3964,60 @@ async fn a_corrected_sex_keeps_bounds_a_legacy_row_may_not_have_been_sent() -> R
     Ok(())
 }
 
+/// Issue 518: only a fact the stored range needs keeps it when the profile lacks it. A sex corrected
+/// with no birth date recorded picks the range for it, also beside one sent for an age; a sex that is
+/// no longer known keeps the range it picked, also beside a general one and one for pregnancy.
+#[tokio::test]
+async fn a_range_stays_only_when_the_fact_it_was_picked_by_is_unknown() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (reviewer, alex) = (fam.user("alex"), fam.profile("alex"));
+    let range = |code: &str, high: f64| {
+        json!({"high": ucum(high, "mg/dL", "mg/dL"),
+            "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": code}]}]})
+    };
+    let (male, female) = (range("248153007", 80.0), range("248152002", 40.0));
+    let child = json!({"high": ucum(50.0, "mg/dL", "mg/dL"), "age": {"high": ucum(12.0, "a", "a")}});
+    let general = json!({"high": ucum(100.0, "mg/dL", "mg/dL")});
+    let born: Option<chrono::NaiveDate> = sqlx::query_scalar("select birth_date from profile where id = $1")
+        .bind(alex)
+        .fetch_one(&mut *tx)
+        .await?;
+    for (id, ranges, sex, expected) in [
+        (
+            "synthetic-sex-beside-age",
+            json!([male, female, child]),
+            Some("female"),
+            40.0,
+        ),
+        (
+            "synthetic-sex-unknown",
+            json!([male, general, range("77386006", 50.0)]),
+            None,
+            80.0,
+        ),
+    ] {
+        let profile = |sex: Option<&'static str>, born: Option<chrono::NaiveDate>| {
+            sqlx::query("update profile set sex_at_birth = $2, birth_date = $3 where id = $1")
+                .bind(alex)
+                .bind(sex)
+                .bind(born)
+        };
+        profile(Some("male"), born).execute(&mut *tx).await?;
+        let sent = glucose(id, 60.0, ranges);
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let row = review::accept(&mut tx, held[0].id, reviewer, None).await?[0];
+        assert_eq!(bounds(&mut tx, row).await?.2, Some(80.0), "{id} as imported");
+        profile(sex, None).execute(&mut *tx).await?;
+        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+        let now = current_of(&mut tx, row).await?.0;
+        let (_, _, high, basis) = bounds(&mut tx, now).await?;
+        assert_eq!(high, Some(expected), "{id}: {basis}");
+    }
+    Ok(())
+}
+
 /// Issue 518: a recorded pregnancy never keeps a range for the other sex when the source sent none
 /// for pregnancy: nothing marks that result unjudged, so the stale range would judge it.
 #[tokio::test]

@@ -2433,24 +2433,24 @@ fn sent_pregnancy_repick(
     // A range sent for a sex or an age is picked again too: a corrected sex at birth or birth date
     // can make another one apply, or none, as a fresh import would find (issue 518). An inactive
     // range is evidence only and stays. A row with no basis does not say whether a reviewer typed or
-    // cleared its bounds: it is picked again only when they are ones its source sent. A sex or an age
-    // a range needs and the profile lacks never clears one, as for a printed range.
+    // cleared its bounds: it is picked again only when they are ones its source sent. A stored range
+    // for a sex or an age the profile no longer has stays, as for a printed range.
     let for_pregnancy = crate::sent_pregnancy_range(&ranges);
     let bounded = r.ref_low.is_some() || r.ref_high.is_some();
-    let sent_bounds = bounded
-        && ranges
-            .iter()
-            .any(|range| (range.low, range.high) == (r.ref_low, r.ref_high));
+    let stored = |range: &&crate::SentRange| bounded && (range.low, range.high) == (r.ref_low, r.ref_high);
+    let sent_bounds = ranges.iter().any(|range| stored(&range));
     // never replaced, also beside a range for pregnancy: an inactive range, and bounds its source
     // never sent. Received bounds are stored as sent, so a reviewer typed those before rows had a
-    // basis; a row re-derived since then says received, so the numbers tell and not the basis
-    let keep = basis.inactive || (bounded && !sent_bounds);
-    let unknown = ranges
-        .iter()
-        .filter_map(|range| range.applies.clone())
-        .any(|applies| needs_unknown_demographic(&Value::Object(applies), ctx));
+    // basis; a row re-derived since then says received, so the numbers tell and not the basis. Nor
+    // the stored range when it is for a sex or an age that is not known now; an older row does not
+    // say whom its range is for, so the sent one with its bounds does
+    let whom = r.ref_applies.clone().or_else(|| {
+        let range = ranges.iter().find(stored)?;
+        range.applies.clone().map(Value::Object)
+    });
+    let unknown = whom.is_some_and(|applies| needs_unknown_demographic(&applies, ctx));
+    let keep = basis.inactive || (bounded && !sent_bounds) || unknown;
     let for_some = !basis.inactive
-        && !unknown
         && (r.basis().is_some() || sent_bounds)
         && ranges.iter().any(|range| {
             let applies = range.applies.as_ref();
