@@ -1563,6 +1563,80 @@ async fn a_deletion_from_the_carrier_gene_over_a_catalogued_pgx_site_makes_it_un
     Ok(())
 }
 
+/// A record longer than one base at a catalogued site stays withheld for a child although it lies outside
+/// the carrier-panel gene, in either file, and makes the site unknown whether it starts there or one base
+/// before. A one-base record and a reference block at the site still answer.
+#[tokio::test]
+async fn a_multibase_record_at_a_catalogued_pgx_site_stays_withheld() -> R {
+    nhlrc1_end();
+    let (minor, adult) = (Gate::new(true, true), Gate::new(true, false));
+    let block = VcfRow::new("chr6", TPMT_SITE - 50, "N", "<NON_REF>", "0/0").block_end(TPMT_SITE + 50);
+    let snv = VcfRow::new("chr6", TPMT_SITE, "T", "C", "0/1");
+    let at_site = VcfRow::new("chr6", TPMT_SITE, "TA", "T", "0/1");
+    let before = VcfRow::new("chr6", TPMT_SITE - 1, "GT", "G", "0/1");
+    // (calls, gVCF, the child's call state)
+    let cases = [
+        (vec![snv.clone()], vec![block.clone()], "alt"),
+        (vec![], vec![block.clone()], "ref"),
+        (vec![at_site.clone()], vec![block.clone()], "not_covered"),
+        (vec![], vec![block.clone(), at_site.clone()], "not_covered"),
+        (vec![before], vec![block.clone()], "not_covered"),
+        (vec![snv, at_site], vec![block], "not_covered"),
+    ];
+    for (i, (calls, gvcf, want)) in cases.iter().enumerate() {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        // Every file needs a record, so a case with no call here has one far away.
+        let mut calls = calls.clone();
+        calls.push(VcfRow::new("chr6", TPMT_SITE + 5_000_000, "A", "G", "0/1"));
+        seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, gvcf).await?;
+        let p = e.profile("carmen");
+        for q in [rsid("rs1142345"), hgvs(&chr6(TPMT_SITE, "T>C"))] {
+            let out = look(&e, &mut c, p, &minor, q).await?;
+            assert!(out["withheld"].is_null(), "case {i}: {out}");
+            assert_eq!(state(&out), *want, "case {i}: {out}");
+            if *want == "not_covered" {
+                assert_unknown(&out, "not_covered", "gvcf_block", "no_reference_block");
+                assert!(!out.to_string().contains("NHLRC1"), "case {i}: {out}");
+            }
+        }
+        if i == 2 {
+            let out = look(&e, &mut c, p, &adult, rsid("rs1142345")).await?;
+            assert_eq!(out["calls"][0]["genotype"], "TA/T", "{out}");
+        }
+    }
+    Ok(())
+}
+
+/// A stored extent that lies in the carrier flank alone and covers a catalogued site is withheld too: the site
+/// reads unknown, not ref. No raw record is there to say so, so the stored extent alone decides.
+#[tokio::test]
+async fn a_stored_extent_in_the_carrier_flank_over_a_catalogued_pgx_site_makes_it_unknown() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (start, end) = (nhlrc1_end() + 2_000, TPMT_SITE + 60);
+    assert!(carrier_spans_overlapping("chr6", start, end).is_empty());
+    let block = VcfRow::new("chr6", TPMT_SITE - 50, "N", "<NON_REF>", "0/0").block_end(TPMT_SITE + 50);
+    let far = VcfRow::new("chr6", TPMT_SITE + 5_000_000, "A", "G", "0/1");
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &[far], &[block]).await?;
+    let (p, minor) = (e.profile("carmen"), Gate::new(true, true));
+    let out = look(&e, &mut c, p, &minor, rsid("rs1142345")).await?;
+    assert_eq!(state(&out), "ref", "{out}");
+    let stored = sqlx::query(
+        "insert into genome_record_extent (dataset_id, file, chrom, pos, reach) \
+         select id, 'vcf', 'chr6', $2, $3 from genome_dataset where profile_id = $1",
+    )
+    .bind(p)
+    .bind(start)
+    .bind(end)
+    .execute(&mut *c)
+    .await?;
+    assert_eq!(stored.rows_affected(), 1);
+    let out = look(&e, &mut c, p, &minor, rsid("rs1142345")).await?;
+    assert_unknown(&out, "not_covered", "gvcf_block", "no_reference_block");
+    Ok(())
+}
+
 /// A region answer clips the withheld span plus its flank: a record in the flank is not listed, a record
 /// outside it is, and the clipped part says where the cut is.
 #[tokio::test]
