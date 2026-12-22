@@ -546,13 +546,14 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
     .await
 }
 
-/// The results a recorded pregnancy leaves unassessed: their basis, and whether the flag stored with
-/// one is its source's own. A stored result is judged as if no pregnancy were recorded (issue 517),
-/// so its FHIR form is left unjudged in the archive ([`ownhealth_normalize::unjudge_fhir`]).
-async fn unjudged_in_pregnancy(
-    conn: &mut PgConnection,
-    profile_id: Uuid,
-) -> Result<HashMap<String, (Option<ownhealth_normalize::RefBasis>, bool)>> {
+/// A result a recorded pregnancy leaves unassessed: its basis, its stored flag and the one its source
+/// sent.
+type Unjudged = (Option<ownhealth_normalize::RefBasis>, Option<String>, Option<String>);
+
+/// The results a recorded pregnancy leaves unassessed, by id. A stored result is judged as if no
+/// pregnancy were recorded (issue 517), so its FHIR form is left unjudged in the archive
+/// ([`ownhealth_normalize::unjudge_fhir`]).
+async fn unjudged_in_pregnancy(conn: &mut PgConnection, profile_id: Uuid) -> Result<HashMap<String, Unjudged>> {
     type Judged = (
         String,
         Option<String>,
@@ -582,8 +583,7 @@ async fn unjudged_in_pregnancy(
                 && ownhealth_normalize::pregnancy_band_could_judge(range.as_deref(), basis.as_ref(), sex.as_deref());
             unjudged.then(|| {
                 let sent = ownhealth_normalize::unjudged_flag(basis.as_ref(), printed_flag.as_deref());
-                let keep_flag = sent.is_some() && sent == flag;
-                (id, (basis, keep_flag))
+                (id, (basis, flag, sent))
             })
         })
         .collect())
@@ -885,9 +885,9 @@ pub async fn export_profile_for<W: Write + Seek>(
             let mut fhir = fhir;
             if table == "observation"
                 && let Some(resource) = fhir.as_mut()
-                && let Some((basis, keep_flag)) = unjudged.get(&id)
+                && let Some((basis, stored, sent)) = unjudged.get(&id)
             {
-                ownhealth_normalize::unjudge_fhir(resource, basis.as_ref(), *keep_flag);
+                ownhealth_normalize::unjudge_fhir(resource, basis.as_ref(), stored.as_deref(), sent.as_deref());
             }
             let mut res = match fhir {
                 Some(Value::Object(m)) => m,

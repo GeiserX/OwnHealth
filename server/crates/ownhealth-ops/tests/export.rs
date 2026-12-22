@@ -2172,6 +2172,39 @@ async fn profile_export_leaves_a_result_a_pregnancy_covers_unjudged() -> R {
         .await?;
         ids.push(row.id.to_string());
     }
+    // a result its source flagged, where the general range stored another flag
+    let mut sent = ownhealth_normalize::normalize_row(
+        &mut tx,
+        &ownhealth_normalize::RowIn {
+            profile_id: pid,
+            printed_name: "Hemoglobina",
+            printed_value: "13,0",
+            printed_unit: Some("g/dL"),
+            printed_range: Some(range),
+            printed_flag: None,
+            timing: EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339("2026-06-12T09:00:00+02:00")?),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?
+    .observation;
+    sent.printed_flag = Some("H".into());
+    let basis = sent.ref_basis.as_mut().expect("a lab row has a basis");
+    basis.source = ownhealth_core::observations::BoundsSource::Received;
+    basis.pregnancy_range_sent = true;
+    assert_eq!(sent.interpretation.as_deref(), Some("N"));
+    let sent = commit_observation(
+        &mut tx,
+        &sent,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
     log::add(
         &mut tx,
         kinds::PREGNANCY_EPISODE,
@@ -2202,6 +2235,8 @@ async fn profile_export_leaves_a_result_a_pregnancy_covers_unjudged() -> R {
     assert!(covered["referenceRange"][0].get("low").is_none(), "{covered}");
     assert!(covered["referenceRange"][0].get("high").is_none(), "{covered}");
     assert_eq!(outside["interpretation"][0]["coding"][0]["code"], "L", "{outside}");
+    let sent = exported(&sent.id.to_string());
+    assert_eq!(sent["interpretation"][0]["coding"][0]["code"], "H", "{sent}");
     assert!(outside["referenceRange"][0].get("low").is_some(), "{outside}");
     Ok(())
 }

@@ -558,9 +558,10 @@ async fn rows(conn: &mut PgConnection, sql: &str, pid: Uuid) -> R<Vec<PgRow>> {
     Ok(sqlx::query(AssertSqlSafe(sql)).bind(pid).fetch_all(conn).await?)
 }
 
-/// What says whether a flagged result is unassessed for a reader: its printed range, basis and
+/// What says which flag a reader is shown of a result: the stored flag, its printed range, basis and
 /// printed flag, and its date.
 type FlaggedRange = (
+    Option<String>,
     Option<String>,
     Option<ownhealth_normalize::RefBasis>,
     Option<String>,
@@ -579,15 +580,13 @@ async fn labs(
     // A result a band for pregnancy could judge is unassessed for a reader without read:sensitive
     // (issue 432), so it is never counted as flagged, pregnant or not. For any other reader it is
     // unassessed on a date a recorded pregnancy covers, but for the flag its source sent (issue 517).
-    // The same statement returns the count and the ranges it is decided on: a result stored between
-    // two reads would be counted.
+    // That flag counts even where the general range stored another one.
     let flag = "o.interpretation in ('L', 'H', 'LL', 'HH', 'A')";
     let sql = format!(
         "select min(o.effective_at)::date as day, count(*) as n, \
-         count(*) filter (where {flag}) as flagged, \
-         coalesce(jsonb_agg(jsonb_build_array(o.printed_ref_range, nullif(o.ref_basis, 'null'), o.printed_flag, \
+         coalesce(jsonb_agg(jsonb_build_array(o.interpretation, o.printed_ref_range, nullif(o.ref_basis, 'null'), o.printed_flag, \
                   coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date))) \
-                  filter (where {flag}), '[]') as flagged_ranges, \
+                  filter (where {flag} or o.printed_flag is not null), '[]') as flags, \
          array_agg(distinct o.document_id order by o.document_id) filter (where o.document_id is not null) as docs, \
          min(o.src_id) as src \
          from observation o \
@@ -613,16 +612,22 @@ async fn labs(
     let mut out = Vec::new();
     for r in found {
         let n: i64 = r.try_get("n")?;
-        let ranges: sqlx::types::Json<Vec<FlaggedRange>> = r.try_get("flagged_ranges")?;
-        let unassessed = ranges
+        let flags: sqlx::types::Json<Vec<FlaggedRange>> = r.try_get("flags")?;
+        let flagged = flags
             .iter()
-            .filter(|(range, basis, printed_flag, day)| {
-                let sent = || ownhealth_normalize::unjudged_flag(basis.as_ref(), printed_flag.as_deref());
-                (!sens || (pregnant.covers(*day) && sent().is_none_or(|f| f == "N")))
-                    && ownhealth_normalize::pregnancy_band_could_judge(range.as_deref(), basis.as_ref(), sex_at_birth)
+            .filter(|(stored, range, basis, printed_flag, day)| {
+                let banded =
+                    ownhealth_normalize::pregnancy_band_could_judge(range.as_deref(), basis.as_ref(), sex_at_birth);
+                let shown = match (banded, sens) {
+                    (true, false) => None,
+                    (true, true) if pregnant.covers(*day) => {
+                        ownhealth_normalize::unjudged_flag(basis.as_ref(), printed_flag.as_deref())
+                    }
+                    _ => stored.clone(),
+                };
+                matches!(shown.as_deref(), Some("L" | "H" | "LL" | "HH" | "A"))
             })
             .count();
-        let flagged = r.try_get::<i64, _>("flagged")? - i64::try_from(unassessed).unwrap_or(i64::MAX);
         let docs: Vec<Uuid> = r.try_get::<Option<Vec<Uuid>>, _>("docs")?.unwrap_or_default();
         let flagged_text = match flagged {
             0 => None,

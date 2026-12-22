@@ -363,14 +363,32 @@ pub fn payload_timing(
     precision: EffectivePrecision,
     instant_edited: bool,
 ) -> EffectiveTiming {
+    timing_at(payload, obs.effective_at, precision, instant_edited)
+}
+
+fn timing_at(
+    payload: &Value,
+    at: chrono::DateTime<chrono::FixedOffset>,
+    precision: EffectivePrecision,
+    instant_edited: bool,
+) -> EffectiveTiming {
     let date = payload
         .get(DATE_KEY)
         .and_then(Value::as_str)
         .and_then(|d| d.parse::<chrono::NaiveDate>().ok());
     match (precision, date) {
-        (EffectivePrecision::Date, Some(date)) if !instant_edited => EffectiveTiming::date_only(obs.effective_at, date),
-        (precision, _) => EffectiveTiming::new(obs.effective_at, precision),
+        (EffectivePrecision::Date, Some(date)) if !instant_edited => EffectiveTiming::date_only(at, date),
+        (precision, _) => EffectiveTiming::new(at, precision),
     }
+}
+
+/// The calendar date a result a review payload holds is stored with when it is accepted as it stands
+/// ([`payload_timing`]): the date its reference range is judged on. An agent's proposed row carries no
+/// precision, so it is dated as an unspecified one. None when the payload holds no readable instant.
+pub fn payload_date(payload: &Value) -> Option<chrono::NaiveDate> {
+    let at = crate::pyjson::parse_datetime(payload.get("observation")?.get("effective_at")?.as_str()?).ok()?;
+    let precision = payload_precision(payload).ok()?;
+    Some(timing_at(payload, at, precision, false).calendar_date())
 }
 
 /// Apply the auto-accept rule to one fact: commit it, or queue it for a person.
@@ -1372,4 +1390,29 @@ pub async fn mark_mcp_change_accepted(
         return Err(Error::Review("This proposal is no longer open.".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A held result is dated as its accept stores it: a date-only fact by the date it carries, an
+    /// exact one by the date at its own offset, any other by the UTC date.
+    #[test]
+    fn a_held_result_has_the_date_its_accept_stores() {
+        let dated = |at: &str, extra: Value| {
+            let mut payload = json!({"observation": {"effective_at": at}});
+            if let (Some(payload), Value::Object(extra)) = (payload.as_object_mut(), extra) {
+                payload.extend(extra);
+            }
+            payload_date(&payload).map(|date| date.to_string())
+        };
+        let is = |date: &str| Some(date.to_string());
+        let carried = json!({"effective_precision": "date", "effective_date": "2026-03-02"});
+        assert_eq!(dated("2026-03-01T23:00:00Z", carried), is("2026-03-02"));
+        let late = "2026-03-02T00:30:00+02:00";
+        assert_eq!(dated(late, json!({"effective_precision": "exact"})), is("2026-03-02"));
+        assert_eq!(dated(late, json!({})), is("2026-03-01"));
+        assert_eq!(payload_date(&json!({"observation": {}})), None);
+    }
 }

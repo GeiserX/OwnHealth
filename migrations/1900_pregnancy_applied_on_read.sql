@@ -13,3 +13,8 @@ drop function oh_pregnancy_judgement_rederive();
 
 drop trigger job_rederive_not_judged on job;
 drop function oh_rederive_not_judged();
+
+-- The jobs those triggers and 1880 queued have nothing left to do: a new normalizer version already
+-- queues every profile with older results once, at start.
+delete from job
+where kind = 'normalize.rederive' and state = 'queued' and dedupe_key like 'normalize.rederive:pregnancy:%';
