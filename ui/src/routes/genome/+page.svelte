@@ -383,7 +383,8 @@
 						<td>
 							{#if f.hla_markers && f.hla_markers.length > 1}
 								<!-- Each tested allele opens its own finding's source: they may come from different genome files. -->
-								<span>{hlaTyping(v(f, 'alleles') as string[] | undefined, f.hla_markers)}</span>{#each f.hla_markers as m (m.id)}{' · '}<button class="lnk" onclick={() => openSource(m.src ?? f.src)} title={t('open_src')}>{hlaMarkerText(m, t)}</button>{/each}
+								{@const typing = hlaTyping(v(f, 'alleles') as string[] | undefined, f.hla_markers)}
+								<span>{typing}</span>{#each f.hla_markers as m, i (m.id)}{typing || i ? ' · ' : ''}<button class="lnk" onclick={() => openSource(m.src ?? f.src)} title={t('open_src')}>{hlaMarkerText(m, t)}</button>{/each}
 							{:else}
 								<button class="lnk" onclick={() => openSource(f.src)} title={t('open_src')}>{rowResult(f)}</button>
 							{/if}
