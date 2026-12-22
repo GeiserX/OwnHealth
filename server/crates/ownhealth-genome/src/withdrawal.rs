@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-use crate::findings::{FindingRow, finding_out, rows_withdrawn, visible_rows};
+use crate::findings::{FindingRow, dedupe, finding_out, rows_withdrawn, visible_rows};
 
 /// The longest reason kept, in characters (the cap of every free-text field of the facts file).
 pub const REASON_MAX: usize = 2000;
@@ -80,11 +80,55 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
         return "false".into();
     }
     let fact = format!("coalesce({event}.fact_id, {event}.old ->> 'fact_id')");
+    let known_sites = format!(
+        "(select chrom, pos, ref_allele, alt_allele from clinvar_carried \
+         where dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
+         and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null \
+         union all \
+         select chrom, pos, ref_allele, alt_allele from clinvar_withdrawn_baseline \
+         where dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
+         and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null)"
+    );
+    let norm_chrom = |expr: &str| {
+        format!(
+            "case when regexp_replace(upper(btrim({expr})), '^CHR', '') = 'MT' then 'M' \
+             else regexp_replace(regexp_replace(upper(btrim({expr})), '^CHR', ''), '^0+([0-9]+)$', '\\1') end"
+        )
+    };
+    let site_match = format!(
+        "exists (select 1 from {known_sites} ks \
+         cross join lateral (select \
+           upper(btrim(coalesce(v ->> 'ref', ''))) as vr, \
+           upper(btrim(coalesce(v ->> 'alt', ''))) as va, \
+           upper(btrim(ks.ref_allele)) as kr, \
+           upper(btrim(ks.alt_allele)) as ka) raw_a \
+         cross join lateral (select \
+           (select max(n) from generate_series(0, greatest(0, least(length(raw_a.vr), length(raw_a.va)) - 1)) as n \
+            where right(raw_a.vr, n) = right(raw_a.va, n)) as vk, \
+           (select max(n) from generate_series(0, greatest(0, least(length(raw_a.kr), length(raw_a.ka)) - 1)) as n \
+            where right(raw_a.kr, n) = right(raw_a.ka, n)) as kk) trim_k \
+         where {v_chrom} = {ks_chrom} \
+         and coalesce(v ->> 'pos', '') ~ '^[0-9]+$' and (v ->> 'pos')::bigint = ks.pos \
+         and left(raw_a.vr, length(raw_a.vr) - trim_k.vk) = left(raw_a.kr, length(raw_a.kr) - trim_k.kk) \
+         and left(raw_a.va, length(raw_a.va) - trim_k.vk) = left(raw_a.ka, length(raw_a.ka) - trim_k.kk))",
+        v_chrom = norm_chrom("coalesce(v ->> 'chrom', '')"),
+        ks_chrom = norm_chrom("ks.chrom"),
+    );
     let cites = |f: &str| {
+        // When a site for the event's variation_id is known in this dataset (from clinvar_carried
+        // or clinvar_withdrawn_baseline), require a verified site-and-allele match using the
+        // comparison's trim_alleles normalisation, never gene alone. Keep the gene fallback only
+        // when no site is known (legacy pre-1899 data has no other link).
         format!(
             "exists (select 1 from jsonb_array_elements(case when jsonb_typeof({f}.fact -> 'variants') = 'array' \
-             then {f}.fact -> 'variants' else '[]'::jsonb end) v where v ->> 'clinvar_variation_id' = \
-             {event}.variation_id::text)"
+             then {f}.fact -> 'variants' else '[]'::jsonb end) v where \
+             v ->> 'clinvar_variation_id' = {event}.variation_id::text \
+             or (v ->> 'clinvar_variation_id' is null \
+             and coalesce(v -> 'genotype' ->> 'call_state', '') = 'alt' \
+             and ({site_match} \
+             or (not exists (select 1 from {known_sites} ks) \
+             and {event}.gene is not null \
+             and upper(coalesce({f}.gene, '')) = upper({event}.gene)))))"
         )
     };
     format!(
@@ -291,16 +335,12 @@ pub async fn list_withdrawn(
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
-    let rows = rows_withdrawn(&mut *conn, profile_id).await?;
+    let rows = dedupe(rows_withdrawn(&mut *conn, profile_id).await?);
     let mut out = Vec::new();
     let mut hidden = 0;
     for (id, fact_id, reason, at) in &reasons {
-        // The newest source of the finding speaks for it, as on the page.
-        let Some(row) = rows
-            .iter()
-            .filter(|r| &r.fact_id == fact_id)
-            .max_by_key(|r| r.imported_at)
-        else {
+        // The effective source of the finding speaks for it, as on the page.
+        let Some(row) = rows.iter().find(|r| &r.fact_id == fact_id) else {
             continue;
         };
         if withheld(row) {

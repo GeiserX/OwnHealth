@@ -218,3 +218,71 @@ test('raw genome files are named before upload; an OwnGenome result travels', ()
 		assert.ok(text.includes('{name}') && text.includes('OwnGenome') && text.includes('genome-facts.json'), text);
 	}
 });
+
+test('an HLA row keeps confirmation warnings, all evidence levels, and every drug label across grouped findings', () => {
+	const first = {
+		id: 'f_e1',
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'high',
+		call_state: 'ref',
+		confirm_clinically: false,
+		evidence: 'E1',
+		drugs: ['allopurinol'],
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker: 'HLA-B*58:01', present: false }
+	};
+	const second = {
+		id: 'f_e2',
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'medium',
+		call_state: 'alt',
+		confirm_clinically: true,
+		evidence: 'E2',
+		drugs: ['abacavir', 'allopurinol'],
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker: 'HLA-B*57:01', present: true }
+	};
+	const rows = groupHla([first, second]);
+	assert.equal(rows.length, 1);
+	const row = rows[0];
+	assert.equal(row.confirm_clinically, true, 'confirmation warning from later finding must not be dropped');
+	assert.deepEqual(row.hla_evidences, ['E1', 'E2'], 'every distinct evidence level must be kept');
+	assert.deepEqual(row.drugs, ['allopurinol', 'abacavir'], 'drug labels from all grouped findings must be unioned');
+	assert.equal(first.confirm_clinically, false, 'the first finding itself is not mutated');
+	assert.deepEqual(first.drugs, ['allopurinol'], 'the first finding drug list is not mutated');
+});
+
+test('an HLA row keeps a non-null stale warning from any grouped marker and stays unstale when all are current', () => {
+	const staleInfo = { finding_version: '2024-01', current_version: '2026-01' };
+	const fresh = {
+		id: 'f_fresh',
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'high',
+		call_state: 'ref',
+		stale: null as typeof staleInfo | null,
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker: 'HLA-B*58:01', present: false }
+	};
+	const laterStale = {
+		id: 'f_stale',
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'high',
+		call_state: 'ref',
+		stale: staleInfo,
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker: 'HLA-B*57:01', present: false }
+	};
+	const secondFresh = {
+		...laterStale,
+		id: 'f_fresh2',
+		stale: null
+	};
+	const mixed = groupHla([fresh, laterStale]);
+	assert.equal(mixed.length, 1);
+	assert.deepEqual(mixed[0].stale, staleInfo, 'non-null stale from a later marker must be kept');
+	assert.equal(fresh.stale, null, 'the first finding itself is not mutated');
+
+	const allCurrent = groupHla([fresh, secondFresh]);
+	assert.equal(allCurrent.length, 1);
+	assert.equal(allCurrent[0].stale, null, 'an all-current group must stay unstale');
+});

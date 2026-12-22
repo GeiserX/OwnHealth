@@ -346,11 +346,25 @@ fn call_at(
     } else {
         (pos - LOOKBACK_BP).max(1)
     };
-    // Every raw file is read, and the stored extents checked, before anything answers: a withheld record
-    // in the gVCF that covers the site keeps the calls VCF, and the facts file, from answering too.
-    let gvcf = match (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) {
-        (Some(gvcf), Some(gvcf_tbi)) => Some(fetch(&mut open(blobs, owner, gvcf, gvcf_tbi)?.vf, chrom, from, pos)?),
-        _ => None,
+    let load_gvcf = || -> Result<Option<Vec<Record>>> {
+        match (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) {
+            (Some(gvcf), Some(gvcf_tbi)) => Ok(Some(fetch(
+                &mut open(blobs, owner, gvcf, gvcf_tbi)?.vf,
+                chrom,
+                from,
+                pos,
+            )?)),
+            _ => Ok(None),
+        }
+    };
+    // Under a closed gate, every raw file is read (and the stored extents checked) before anything
+    // answers: a withheld record in the gVCF that covers the site keeps the calls VCF, and the
+    // facts file, from answering too. Under an open gate, nothing is withheld, so the gVCF is
+    // opened only if direct-call selection needs the fallback.
+    let gvcf = if span_reason(gate).is_some() {
+        load_gvcf()?
+    } else {
+        None
     };
     let calls = match (ds.vcf.as_deref(), ds.tbi.as_deref()) {
         (Some(vcf), Some(tbi)) => Some(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?),
@@ -411,6 +425,15 @@ fn call_at(
     {
         let reason = c.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("not_assessed");
         return Ok(status("not_covered", "coverage_map", reason));
+    }
+    let gvcf = match gvcf {
+        Some(records) => Some(records),
+        None if span_reason(gate).is_none() => load_gvcf()?,
+        None => None,
+    };
+    // The same check as above, for a gVCF that an open gate reads only here.
+    if gvcf.as_deref().is_some_and(unreadable) {
+        return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
     }
     let Some(gvcf) = gvcf else {
         return Ok(status("no_call", "absent", "variant_only_vcf_absence_unknown"));
@@ -584,19 +607,6 @@ fn span_reason(gate: &Gate) -> Option<&'static str> {
         return Some("minor");
     }
     (!gate.sensitive).then_some("sensitive")
-}
-
-/// The fixed spans this gate withholds around [start, end]: the sensitive genes, and for a minor the
-/// carrier-panel genes too. Never the person's own findings (genomics.md 6, 7).
-fn gated_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<&'static GeneSpan> {
-    let Some(why) = span_reason(gate) else {
-        return Vec::new();
-    };
-    let mut hits = spans_overlapping(chrom, start, end);
-    if why == "minor" {
-        hits.extend(carrier_spans_overlapping(chrom, start, end));
-    }
-    hits
 }
 
 fn withheld(query: &str, why: &str, variant: Value) -> Value {
@@ -773,17 +783,14 @@ pub async fn lookup(
     let mut site = match resolve(&mut *conn, &rows, rsid, hgvs).await? {
         Ok(s) => s,
         Err(e) => {
-            // Only after public resolution fails: withhold a directly protected or unplaceable
-            // site without returning any fields from the fact. A deletion starting outside the
-            // span still contributes nothing to identifier resolution.
-            if excluded.iter().flat_map(variants).any(|v| {
-                let pos = int_of(v.get("pos"));
-                matches_query(v, rsid, hgvs)
-                    && v["chrom"]
-                        .as_str()
-                        .and_then(norm_chrom)
-                        .is_none_or(|chrom| !gated_spans(gate, &chrom, pos, pos).is_empty())
-            }) {
+            // Only after public resolution fails: an unplaceable-chromosome fact still answers via
+            // `unplaced`. Placed excluded facts (in a withheld span or its flank) never alter failed
+            // resolution, so a genome with the protected fact and one without answer identically.
+            if excluded
+                .iter()
+                .flat_map(variants)
+                .any(|v| matches_query(v, rsid, hgvs) && v["chrom"].as_str().and_then(norm_chrom).is_none())
+            {
                 return Ok(unplaced(query, gate));
             }
             return Ok(Err(e));

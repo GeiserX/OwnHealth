@@ -14,6 +14,8 @@
 //! batches while the file is read.
 
 use std::io::{self, BufRead, BufReader, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::{Error, Result};
@@ -71,17 +73,26 @@ fn extent_of(h: &LineHead) -> Option<(String, i64, i64)> {
     (reach > ref_end).then_some((chrom, pos, reach))
 }
 
+fn cancelled() -> Error {
+    Error::Io(io::Error::new(io::ErrorKind::Interrupted, "extent scan cancelled"))
+}
+
 /// Reads one stored file and hands each extent to `emit`. Fails when the bytes do not hash to `sha`, are
 /// not gzip, or do not hold a VCF header with its #CHROM line before the data. With `strict`, every line
-/// must also pass the canonical-input rule (`MAX_LINE` and `vcf::check_plain_record`).
+/// must also pass the canonical-input rule (`MAX_LINE` and `vcf::check_plain_record`). Stops early when
+/// `cancel` is signaled.
 fn scan_file(
     blobs: &BlobStore,
     owner: BlobOwner,
     sha: &str,
     file: &'static str,
     strict: bool,
+    cancel: &AtomicBool,
     emit: &mut dyn FnMut(Extent) -> Result<()>,
 ) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled());
+    }
     let mut raw = BufReader::new(Hashing {
         inner: blobs.open_seek(owner, sha)?,
         hash: Sha256::new(),
@@ -94,7 +105,7 @@ fn scan_file(
     let mut h = LineHead::new(strict);
     let mut line = 0u64;
     let mut header_done = false;
-    while h.read(&mut text)? {
+    while !cancel.load(Ordering::Relaxed) && h.read(&mut text)? {
         line += 1;
         if strict && h.raw_over {
             return Err(Error::Invalid(format!("{file} line {line}: line exceeds 1 MiB")));
@@ -119,6 +130,9 @@ fn scan_file(
             emit((file, chrom, pos, reach))?;
         }
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled());
+    }
     if !header_done {
         return Err(invalid(format!("the stored {file} has no #CHROM header line")));
     }
@@ -132,7 +146,7 @@ fn scan_file(
 
 /// Checks a raw VCF file (such as `chip_sites`) against the canonical-input rule in one pass.
 pub(crate) fn check_plain_vcf(blobs: &BlobStore, owner: BlobOwner, sha: &str, file: &'static str) -> Result<()> {
-    scan_file(blobs, owner, sha, file, true, &mut |_| Ok(()))
+    scan_file(blobs, owner, sha, file, true, &AtomicBool::new(false), &mut |_| Ok(()))
 }
 
 /// Extents gathered into batches for the async side.
@@ -163,6 +177,30 @@ pub(crate) async fn store_extents(
     gvcf: Option<String>,
     strict: bool,
 ) -> Result<()> {
+    store_extents_until(
+        conn,
+        blobs,
+        owner,
+        dataset_id,
+        vcf,
+        gvcf,
+        strict,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_extents_until(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    owner: BlobOwner,
+    dataset_id: Uuid,
+    vcf: Option<String>,
+    gvcf: Option<String>,
+    strict: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<Vec<Extent>>(2);
     let store = blobs.clone();
     let scan = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -171,8 +209,11 @@ pub(crate) async fn store_extents(
             batch: Vec::with_capacity(BATCH),
         };
         for (file, sha) in [("vcf", vcf), ("gvcf", gvcf)] {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
             let Some(sha) = sha else { continue };
-            scan_file(&store, owner, &sha, file, strict, &mut |e| {
+            scan_file(&store, owner, &sha, file, strict, &cancel, &mut |e| {
                 sink.batch.push(e);
                 if sink.batch.len() >= BATCH { sink.send() } else { Ok(()) }
             })?;
@@ -230,6 +271,16 @@ const TO_SCAN: &str = "status = 'current' and extents_scanned_at is null and not
 /// the dataset), and `extents_scanned_at` is set only after the files hashed and read, and only while
 /// the dataset is still one to scan.
 pub async fn backfill_record_extents(pool: &sqlx::PgPool, blobs: &BlobStore) -> Result<Backfill> {
+    backfill_record_extents_until(pool, blobs, Arc::new(AtomicBool::new(false))).await
+}
+
+/// Like [`backfill_record_extents`], but stops between reads when `cancel` is set, rolling back
+/// any in-progress dataset transaction cleanly.
+pub async fn backfill_record_extents_until(
+    pool: &sqlx::PgPool,
+    blobs: &BlobStore,
+    cancel: Arc<AtomicBool>,
+) -> Result<Backfill> {
     let todo: Vec<(Uuid, Uuid, Option<String>, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select id, profile_id, encode(vcf_blob, 'hex'), encode(gvcf_blob, 'hex') from genome_dataset \
          where {TO_SCAN} order by imported_at, id"
@@ -238,6 +289,9 @@ pub async fn backfill_record_extents(pool: &sqlx::PgPool, blobs: &BlobStore) -> 
     .await?;
     let mut done = Backfill::default();
     for (dataset_id, profile_id, vcf, gvcf) in todo {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let mut tx = pool.begin().await?;
         let locked: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock(467, hashtext($1))")
             .bind(dataset_id.to_string())
@@ -261,10 +315,16 @@ pub async fn backfill_record_extents(pool: &sqlx::PgPool, blobs: &BlobStore) -> 
             .execute(&mut *tx)
             .await?;
         let owner = BlobOwner::Profile(profile_id);
-        if let Err(e) = store_extents(&mut tx, blobs, owner, dataset_id, vcf, gvcf, false).await {
+        if let Err(e) = store_extents_until(&mut tx, blobs, owner, dataset_id, vcf, gvcf, false, cancel.clone()).await {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             tracing::warn!(dataset = %dataset_id, error = %e, "could not read a genome dataset's raw files to store its record extents");
             done.failed += 1;
             continue;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            break;
         }
         let claimed = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update genome_dataset set extents_scanned_at = now() where id = $1 and {TO_SCAN}"

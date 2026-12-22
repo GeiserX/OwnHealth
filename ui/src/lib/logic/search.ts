@@ -1,12 +1,19 @@
 // Documents, Genome, Biomarkers and the drug check take the top-bar term in page state, never in the
-// address (#490): a document term, a gene, an rsID, a lab name or a drug then reaches no link,
-// bookmark or browser history, and a reload drops it. The page and the parameter that carry the term:
+// address (#490): a document term, a gene, an rsID, a lab name or a drug then reaches no copied link,
+// bookmark or history list, and a reload drops it. Only the tab's own back and forward steps keep the
+// state. The page and the parameter that carry the term:
 const TERM_IN_STATE = new Map<string, 'q' | 'drug'>([
 	['/documents', 'q'],
 	['/genome', 'q'],
 	['/biomarkers', 'q'],
 	['/drug-check', 'drug']
 ]);
+
+/** The Documents filter a navigation sets: its term, or none, so a plain visit clears an earlier filter. */
+export function docsFilter(state: { q?: string }): { q: string; applied: string } {
+	const q = state.q ?? '';
+	return { q, applied: q.trim() };
+}
 
 /** How the top bar opens a target: the term moves from the address into page state. */
 export function searchNav(href: string): { url: string; state: { q?: string; drug?: string } } {

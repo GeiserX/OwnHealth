@@ -5,16 +5,19 @@ export interface LoadState<T> {
 	loading: boolean;
 }
 
+/** A runner bound to a LoadState, with `clear()` to drop any displayed or in-flight result. */
+export type LatestRunner<T> = ((fn: () => Promise<T>, key?: string) => Promise<void>) & { clear: () => void };
+
 /**
  * The run logic behind Loader, kept free of runes so it can be tested. An answer that arrives after a
- * newer call is dropped. A call with a `key` (the profile, the drug, the source id) different from the
- * previous call's clears `data` at once, so the old profile's data never sits on screen under the new
- * one while the request runs. A call without a key, or with the same key, keeps `data` (a reload).
+ * newer call (or after `clear()`) is dropped. A call with a `key` (the profile, the drug, the source id)
+ * different from the previous call's clears `data` at once, so the old profile's data never sits on screen
+ * under the new one while the request runs. A call without a key, or with the same key, keeps `data` (a reload).
  */
-export function latestRunner<T>(s: LoadState<T>): (fn: () => Promise<T>, key?: string) => Promise<void> {
+export function latestRunner<T>(s: LoadState<T>): LatestRunner<T> {
 	let seq = 0;
 	let last: string | undefined;
-	return async (fn, key) => {
+	const run = async (fn: () => Promise<T>, key?: string) => {
 		const n = ++seq;
 		if (key !== undefined) {
 			if (key !== last) s.data = null;
@@ -34,4 +37,12 @@ export function latestRunner<T>(s: LoadState<T>): (fn: () => Promise<T>, key?: s
 			if (n === seq) s.loading = false;
 		}
 	};
+	run.clear = () => {
+		seq++;
+		last = undefined;
+		s.data = null;
+		s.error = null;
+		s.loading = false;
+	};
+	return run;
 }

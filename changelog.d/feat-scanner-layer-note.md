@@ -1,0 +1,1 @@
+- **A note for scans that carry their own OCR layer.** Documents and the review screen now say when a scan's own invisible OCR layer was not used. Once OwnHealth's OCR has read every such page of the document, the review screen adds that the page was read by OwnHealth OCR.

@@ -340,10 +340,10 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
                     Err(e) => tracing::warn!(error = %e, "could not queue waiting scans for OCR"),
                 }
             }
-            // Genome datasets imported before their record extents were stored (#467): in the background.
-            app::genome_extents_backfill(&rt);
             let (stop, rx) = tokio::sync::watch::channel(false);
             let mut workers = jobs::start_workers(&rt.job_context(), rx.clone());
+            // Genome datasets imported before their record extents were stored (#467): in the background.
+            workers.push(app::genome_extents_backfill(&rt, rx.clone()));
             workers.push(app::spool_sweeper(&rt, rx));
             app::shutdown_signal().await;
             let _ = stop.send(true);

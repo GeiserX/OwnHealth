@@ -831,7 +831,10 @@ pub fn files_out(ds: &DatasetRow) -> Value {
         .flatten()
         .map(|f| {
             let mut f = f.clone();
-            let attached = held(f.get("role").and_then(Value::as_str).unwrap_or_default());
+            let attached = f
+                .get("attached")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| held(f.get("role").and_then(Value::as_str).unwrap_or_default()));
             if let Some(o) = f.as_object_mut() {
                 o.insert("attached".into(), Value::Bool(attached));
             }
