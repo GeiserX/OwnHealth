@@ -945,6 +945,7 @@ export const de: Table = {
 	i2_others: "Andere wartende Einträge",
 	i2_others_d: "{n} nicht in diesem Dokument",
 	i2_ag_t: "Vorschlag eines Agenten ({kind}) vom Token „{token}“",
+	i2_ag_clears_schedule: "Wenn du annimmst, werden die gespeicherten Tage und Uhrzeiten dieses Medikaments entfernt: Der neue Einnahmetext ersetzt sie.",
 	i2_jf_t: "Import fehlgeschlagen: {file}",
 	i2_jf_unlink_t: "Ein Löschen eines Profils konnte nicht abgeschlossen werden",
 	i2_cr_t: "{name} · {doc}",

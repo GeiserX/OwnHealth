@@ -1927,6 +1927,69 @@ async fn test_a_held_row_shows_its_issuer_only_to_a_reader_of_it() -> R {
     Ok(())
 }
 
+/// The first held row of a group is judged by its own document, as its accepted row will be: a reader of
+/// that document sees the lab, with no lab-report right. Once a lab report stands behind the group too,
+/// that reader needs the right for it as well.
+#[tokio::test]
+async fn test_the_first_held_row_of_a_group_is_judged_by_its_own_document() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("carmen");
+    let vitals = |day: &str| {
+        lane_i::obs(
+            pid,
+            "72",
+            json!({"category": "vital-signs", "printed_name": "Pulso", "printed_unit": "/min", "unit_ucum": "/min",
+                   "unit_canonical": "/min", "loinc": "8867-4", "alias_group": "pulso@labnorte",
+                   "printed_ref_range": null, "ref_high": null, "day": day}),
+        )
+    };
+    // a document of no lab type: it needs read:records
+    let doc = carmen_document(&a, "visita.pdf", json!({})).await?;
+    let payload = json!({"observation": serde_json::to_value(vitals("2026-09-14"))?,
+                         "src": {"kind": "fhir_import", "profile_id": pid.to_string(), "document_id": doc,
+                                 "label": "Hospital LabNorte · Observation · 2026-09-14"}});
+    let id = item(&a, "carmen", "candidate_row", Some(payload), json!({})).await?;
+    let group = async |grant: &[&str]| -> anyhow::Result<Value> {
+        alex_on_carmen(&a, grant).await?;
+        let (s, one) = a.get("alex", &format!("/review/{id}")).await?;
+        assert_eq!(s, StatusCode::OK, "{grant:?}: {one}");
+        Ok(one["payload"]["observation"]["alias_group"].clone())
+    };
+    let reads_document = ["read:summary", "read:vitals", "read:records"];
+    assert_eq!(
+        group(&reads_document).await?,
+        "pulso@labnorte",
+        "no row is accepted yet"
+    );
+
+    let lab = carmen_document(&a, "analitica.pdf", json!({})).await?;
+    sqlx::query("update document set doc_type = 'lab_report' where id = $1")
+        .bind(lab)
+        .execute(&a.rt.pool)
+        .await?;
+    let mut accepted = vitals("2026-03-02");
+    accepted.document_id = Some(lab);
+    let mut c = a.conn().await?;
+    ownhealth_core::observations::commit_observation(
+        &mut c,
+        &accepted,
+        &ownhealth_core::provenance::SrcRef::New(lane_i::manual_src()),
+        ownhealth_core::observations::CommitOptions::new("person"),
+    )
+    .await?;
+    drop(c);
+    assert_eq!(
+        group(&reads_document).await?,
+        "pulso@provider",
+        "a lab report the reader may not read"
+    );
+    assert_eq!(
+        group(&["read:summary", "read:vitals", "read:records", "read:labs"]).await?,
+        "pulso@labnorte"
+    );
+    Ok(())
+}
+
 /// #499 with #432: one held row can name its issuer and carry a range a pregnancy decides. Each rule
 /// hides its own part for the reader who lacks its right, and neither undoes the other: a reviewer of
 /// vitals alone sees neither the issuer nor the assessment.

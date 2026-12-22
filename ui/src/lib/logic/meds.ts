@@ -173,7 +173,8 @@ export interface PgxViews<V> {
 
 /**
  * What the gene check says about one current row, so no row is ever left blank: `checked` (an answer
- * came back and it covers the drug's CPIC genes, or CPIC names no gene for it), `nocall` (CPIC names
+ * came back with a finding for at least one of the drug's CPIC genes, or CPIC names no gene for it; the
+ * genes without one are `uncalledGenes`), `nocall` (CPIC names
  * genes for the drug but the genome has no call for any of them: not assessed), `withheld` (the genome
  * was not shared with this reader: not assessed), `missing` (no CPIC entry: not assessed), `failed` (the
  * check did not run), `supplement` (supplements are not in CPIC: not assessed), or `pending` while the
@@ -182,7 +183,7 @@ export interface PgxViews<V> {
 export type GeneCheck = 'checked' | 'nocall' | 'withheld' | 'missing' | 'failed' | 'supplement' | 'pending';
 /** The parts of a drug-check answer that say what the gene check covered. */
 export interface GeneCheckAnswer {
-	pgx?: unknown[];
+	pgx?: { gene: string }[];
 	drug?: { genes?: string[] };
 	withheld?: { by_scope?: string[] };
 }
@@ -196,6 +197,17 @@ export function geneCheck<V extends GeneCheckAnswer>(cache: PgxViews<V> | null, 
 	if (v.withheld?.by_scope?.includes('genome')) return 'withheld';
 	if (v.drug?.genes?.length && !v.pgx?.length) return 'nocall';
 	return 'checked';
+}
+
+/**
+ * The genes CPIC names for a drug that the genome has no result for, when it has one for another: with TPMT
+ * called and NUDT15 not, azathioprine is only partly checked, so its row names NUDT15 as not assessed.
+ * Empty when no gene has a result (the whole check is `nocall`) or the genome was withheld.
+ */
+export function uncalledGenes(v: GeneCheckAnswer | null): string[] {
+	if (!v?.pgx?.length || v.withheld?.by_scope?.includes('genome')) return [];
+	const called = new Set(v.pgx.map((x) => x.gene));
+	return (v.drug?.genes ?? []).filter((g) => !called.has(g));
 }
 
 /**

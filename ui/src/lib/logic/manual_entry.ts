@@ -157,6 +157,23 @@ export function medStatus(f: Fields, today: string, stored?: Record<string, unkn
 	return f.held === '1' ? 'on_hold' : 'active';
 }
 
+/**
+ * Ask once typing has stopped for `delay` ms, and hand over the answer (null when it failed). The returned
+ * function calls the question off: an answer already on its way is dropped, so a slow one for an earlier
+ * name never replaces or clears what the current name got.
+ */
+export function askLater<T>(ask: () => Promise<T>, answer: (found: T | null) => void, delay = 350): () => void {
+	let live = true;
+	const say = (found: T | null) => {
+		if (live) answer(found);
+	};
+	const timer = setTimeout(() => void ask().then(say, () => say(null)), delay);
+	return () => {
+		live = false;
+		clearTimeout(timer);
+	};
+}
+
 /** The days a structured schedule names, in week order (the server's WEEKDAYS). */
 export const WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
 

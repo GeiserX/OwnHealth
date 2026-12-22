@@ -2676,6 +2676,113 @@ async fn a_correction_on_the_biomarkers_page_keeps_the_values_notes() -> R {
     Ok(())
 }
 
+/// The note a corrected value keeps is the whole note: its title, its links to a visit, an appointment and
+/// relatives, what it cites and what it quotes.
+#[tokio::test]
+async fn a_correction_keeps_the_title_links_citations_and_quotes_of_a_note() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let relative = a.family.profile("carmen");
+    let (s, first) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic linked marker", "value": "4,2", "unit": "mg/dL",
+            "effective_at": "2026-03-02T08:30:00+01:00", "note": "synthetic linked note"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let first_src = first["src"].as_str().unwrap_or_default().to_string();
+    let pool = &a.rt.pool;
+    let doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, flags) \
+         values ($1, $2, decode($3, 'hex'), 'informe.pdf', 'application/pdf', 3, '{}') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(pid)
+    .bind(ownhealth_core::ids::token_hex(32))
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "insert into src (id, profile_id, kind, document_id, page_no, actor_kind) \
+         values ('src_synthetic_page', $1, 'document_region', $2, 1, 'system')",
+    )
+    .bind(pid)
+    .bind(doc)
+    .execute(pool)
+    .await?;
+    let visit: Uuid = sqlx::query_scalar(
+        "insert into encounter (profile_id, src_id, fhir) values ($1, 'src_synthetic_page', '{}') returning id",
+    )
+    .bind(pid)
+    .fetch_one(pool)
+    .await?;
+    let appointment: Uuid = sqlx::query_scalar(
+        "insert into appointment (profile_id, title, starts_at, src_id) \
+         values ($1, 'Synthetic check', '2026-04-01T09:00:00Z', 'src_synthetic_page') returning id",
+    )
+    .bind(pid)
+    .fetch_one(pool)
+    .await?;
+    let note: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, title, author_kind, author_id, attach_to, body, visit_id, relative_ids, \
+         appointment_id, src_id) \
+         select profile_id, kind, 'Synthetic title', author_kind, author_id, attach_to, 'synthetic full note', $1, \
+         array[$2], $3, src_id from note where body = 'synthetic linked note' returning id",
+    )
+    .bind(visit)
+    .bind(relative)
+    .bind(appointment)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "insert into note_source (note_id, position, src_id) values ($1, 0, 'src_synthetic_page'), ($1, 1, $2)",
+    )
+    .bind(note)
+    .bind(&first_src)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "insert into note_quote (note_id, position, src_id, document_id, page_no, bbox, quoted_text, clipped) \
+         values ($1, 0, 'src_synthetic_page', $2, 1, array[1, 2, 3, 4]::real[], 'synthetic excerpt', true)",
+    )
+    .bind(note)
+    .bind(doc)
+    .execute(pool)
+    .await?;
+
+    let (s, fixed) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic linked marker", "value": "4,3", "unit": "mg/dL",
+            "effective_at": "2026-03-02", "corrects": first["id"], "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{fixed}");
+    let whole = "select jsonb_build_object('title', n.title, 'visit', n.visit_id, 'appointment', n.appointment_id, \
+         'relatives', n.relative_ids, \
+         'cites', (select jsonb_agg(jsonb_build_array(c.position, c.src_id) order by c.position) \
+                   from note_source c where c.note_id = n.id), \
+         'quotes', (select jsonb_agg(to_jsonb(q) - 'id' - 'note_id' - 'created_at' order by q.position) \
+                    from note_quote q where q.note_id = n.id)) \
+         from note n where n.body = 'synthetic full note' and n.attach_to = $1 and n.status = 'current'";
+    let original: Value = sqlx::query_scalar(whole).bind(&first_src).fetch_one(pool).await?;
+    let kept: Value = sqlx::query_scalar(whole)
+        .bind(fixed["src"].as_str())
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(original["title"], "Synthetic title");
+    assert_eq!(original["cites"].as_array().map(Vec::len), Some(2), "{original}");
+    assert_eq!(original["quotes"][0]["quoted_text"], "synthetic excerpt", "{original}");
+    assert_eq!(kept, original, "the corrected value keeps the whole note");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_same_day_correction_leaves_a_value_with_no_stated_time_undated() -> R {
     use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};

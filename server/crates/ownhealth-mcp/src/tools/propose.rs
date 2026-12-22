@@ -1086,6 +1086,7 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
     }
     let mut match_id: Option<String> = None;
     let mut matched = Value::Null;
+    let mut clears_schedule = false;
     if p.action == "stop" || p.action == "change" {
         if call.has("read:records") {
             let pid = call.profile_id()?;
@@ -1122,6 +1123,7 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
             };
             if let [one] = found.as_slice() {
                 match_id = one.get("id").and_then(Value::as_str).map(str::to_string);
+                clears_schedule = p.action == "change" && clears_saved_schedule(p.schedule.as_deref(), one);
                 let secret = &call.rt.settings.secret_key;
                 if let Some(id) = match_id.as_deref().and_then(|id| Uuid::parse_str(id).ok()) {
                     // the record and version approval will change, as list_records names them
@@ -1142,6 +1144,10 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
     let mut extra = Map::new();
     extra.insert("drug".into(), drug.clone());
     extra.insert("match_id".into(), json!(match_id));
+    if clears_schedule {
+        // the review card says so before the person accepts; approval changes this version or none
+        extra.insert("clears_schedule".into(), json!(true));
+    }
     let mut out = Outcome::checks(checks, extra);
     out.shown.insert("drug".into(), drug);
     if !matched.is_null() {
@@ -1149,6 +1155,15 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
     }
     out.limitations = limitations;
     Ok(out)
+}
+
+/// True when accepting a change to schedule text `new` clears the medicine's saved days and times: the
+/// person accepts the new text as the whole schedule, and the version it replaces keeps the old one.
+/// No text, or the text the medicine already has, changes no schedule.
+fn clears_saved_schedule(new: Option<&str>, medicine: &Map<String, Value>) -> bool {
+    let new = new.map(str::trim).filter(|v| !v.is_empty());
+    let text = str_of(medicine, "schedule_text").map(str::trim);
+    medicine.get("schedule").is_some_and(|s| !s.is_null()) && new.is_some() && new != text
 }
 
 /// The medication match a token without `read:records` gets: nothing about the profile's records.
@@ -1794,6 +1809,9 @@ pub async fn accept_proposal(
                     if let Some(v) = str_of(&body, from).filter(|v| !v.is_empty()) {
                         fields.insert(to.into(), json!(v));
                     }
+                }
+                if clears_saved_schedule(str_of(&body, "schedule"), &old) {
+                    fields.insert("schedule".into(), Value::Null);
                 }
             }
             let new = RecordIn::Medication(serde_json::from_value(Value::Object(fields))?);

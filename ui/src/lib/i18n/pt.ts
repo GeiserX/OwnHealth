@@ -945,6 +945,7 @@ export const pt: Table = {
 	i2_others: "Outros elementos pendentes",
 	i2_others_d: "{n} fora deste documento",
 	i2_ag_t: "Proposta de agente ({kind}) do token «{token}»",
+	i2_ag_clears_schedule: "Se aceitares, os dias e as horas guardados deste medicamento são removidos: o novo texto do esquema substitui-os.",
 	i2_jf_t: "A importação falhou: {file}",
 	i2_jf_unlink_t: "Uma eliminação de perfil não pôde terminar",
 	i2_cr_t: "{name} · {doc}",

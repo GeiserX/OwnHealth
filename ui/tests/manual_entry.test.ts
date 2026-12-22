@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionLab, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay, visitDayMax } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, askLater, conditionEndMax, correctionLab, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay, visitDayMax } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
@@ -554,4 +554,37 @@ test('a medicine form sends its days and times as a structured schedule and read
 	assert.deepEqual(scheduleOf(back), { days: ['mon', 'fri'], times: ['08:00', '20:00'] });
 	assert.equal(scheduleLine({ days: ['mon', 'fri'], times: ['08:00'] }, (k) => k.slice(-3)), 'mon, fri · 08:00');
 	assert.equal(scheduleLine(null, (k) => k), null);
+});
+
+test('a late answer for an earlier name neither replaces nor clears the match of the current one', async () => {
+	const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	let match: string | null = null;
+	const answer = (m: string | null) => (match = m);
+	const slow = Promise.withResolvers<string>();
+	const failing = Promise.withResolvers<string>();
+	let asked = 0;
+	// two names asked about, each typed over before its answer came
+	for (const p of [slow, failing]) {
+		const stop = askLater(() => (asked++, p.promise), answer, 0);
+		await pause(5);
+		stop();
+	}
+	assert.equal(asked, 2, 'both questions were on their way');
+	askLater(async () => 'clopidogrel', answer, 0);
+	await pause(5);
+	assert.equal(match, 'clopidogrel');
+	slow.resolve('warfarin');
+	await pause(5);
+	assert.equal(match, 'clopidogrel', 'a late match');
+	failing.reject(new Error('drug_unknown'));
+	await pause(5);
+	assert.equal(match, 'clopidogrel', 'a late refusal');
+	// a name typed over before the pause ends is never asked about, and a current refusal clears the match
+	askLater(async () => (asked++, 'x'), answer, 20)();
+	askLater(() => Promise.reject(new Error('drug_unknown')), answer, 0);
+	await pause(40);
+	assert.deepEqual([asked, match], [2, null]);
+	// the form asks through it, so its effect calls the question off when the name changes
+	const src = readFileSync(new URL('../src/lib/components/ManualEntry.svelte', import.meta.url), 'utf8');
+	assert.match(src, /return askLater\(\s*\(\) => lookupDrug\(name\)/);
 });

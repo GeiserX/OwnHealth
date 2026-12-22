@@ -1268,6 +1268,20 @@ async fn insert_quotes(
     Ok(())
 }
 
+/// Copy the quotes of note `from` to note `to`, except one whose document is gone.
+async fn copy_quotes(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
+    sqlx::query(
+        "insert into note_quote (note_id, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped) \
+         select $1, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped \
+         from note_quote where note_id = $2 and document_id is not null order by position",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Store a version's citations, from [`revision_sources`]. Each must be a source of this profile.
 async fn insert_sources(conn: &mut PgConnection, note_id: Uuid, sources: &[String]) -> Result<()> {
     if sources.is_empty() {
@@ -2013,15 +2027,7 @@ pub async fn correct_note(
     .await?;
 
     if keep_quotes {
-        sqlx::query(
-            "insert into note_quote (note_id, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped) \
-             select $1, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped \
-             from note_quote where note_id = $2 and document_id is not null order by position",
-        )
-        .bind(new_id)
-        .bind(note_id)
-        .execute(&mut *conn)
-        .await?;
+        copy_quotes(&mut *conn, note_id, new_id).await?;
     } else {
         insert_quotes(&mut *conn, new_id, &effective_input.quotes, &resolved_quotes).await?;
     }
@@ -2095,13 +2101,24 @@ pub async fn copy_journal_notes(
             }
             source => source,
         };
-        sqlx::query(
-            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, recorded_at, src_id, sensitivity) \
-             select profile_id, kind, author_kind, author_id, lang, $1, body, effective_at, recorded_at, $2, sensitivity \
-             from note where id = $3",
+        let copy: Uuid = sqlx::query_scalar(
+            "insert into note (profile_id, kind, title, author_kind, author_id, lang, attach_to, body, visit_id, \
+             relative_ids, appointment_id, effective_at, recorded_at, src_id, sensitivity) \
+             select profile_id, kind, title, author_kind, author_id, lang, $1, body, visit_id, \
+             relative_ids, appointment_id, effective_at, recorded_at, $2, sensitivity \
+             from note where id = $3 returning id",
         )
         .bind(replacement_src)
         .bind(note_src)
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        copy_quotes(&mut *conn, id, copy).await?;
+        sqlx::query(
+            "insert into note_source (note_id, position, src_id) \
+             select $1, position, src_id from note_source where note_id = $2",
+        )
+        .bind(copy)
         .bind(id)
         .execute(&mut *conn)
         .await?;

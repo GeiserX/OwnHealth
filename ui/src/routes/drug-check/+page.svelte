@@ -19,7 +19,7 @@
 	import { phenotypeText } from '#lib/logic/genome';
 	import { scheduleLine } from '#lib/logic/manual_entry';
 	import { isActionable } from '#lib/logic/health';
-	import { DECISION_RECORDED, appliesToGene, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
+	import { DECISION_RECORDED, appliesToGene, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, uncalledGenes, type PgxViews } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
@@ -183,6 +183,7 @@
 										><i aria-hidden="true"></i>{na ? tf('med_pgx_na', { gene: x.gene }) : `${x.gene} · ${phenotypeText(x.phenotype, t) ?? x.diplotype}`}</a
 									>
 								{/each}
+								{#each uncalledGenes(view(r)) as gene (gene)}<span class="pill p-stale"><i aria-hidden="true"></i>{tf('med_pgx_na', { gene })}</span>{/each}
 								{#each chips as c (c.key)}<span class="chip mono" title={[t('med_codes'), c.display, c.system].filter(Boolean).join(' · ')}>{c.label} {c.code}</span>{/each}
 								<SourceChip label="" name={r.title} src={r.src} onopen={openSource} />
 							</div>{/if}

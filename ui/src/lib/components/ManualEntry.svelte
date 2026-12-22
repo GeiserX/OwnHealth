@@ -15,7 +15,7 @@
 	import { cap, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { endMin, rangeError, rangeFields } from '#lib/logic/date_range';
 	import { t } from '#lib/i18n/index.svelte';
-	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleDay, toggleNoLonger, validateRefRange, WEEKDAYS, type Comparator, type EntryKind, type Fields, visitDayMax } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, askLater, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleDay, toggleNoLonger, validateRefRange, WEEKDAYS, type Comparator, type EntryKind, type Fields, visitDayMax } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 	import { stopDecision, stopPrefill } from '#lib/logic/meds';
 
@@ -100,8 +100,9 @@
 	let saved = $state(0);
 
 	// A medicine typed by hand gets the drug table's code when the person keeps the match the form
-	// offers, so the drug check and the interaction checks can link it. Asked a moment after typing
-	// stops; a supplement, or a name that already has its code, is not asked about.
+	// offers. The code is saved on the record and goes out with it; the drug check still finds a medicine
+	// by its ingredient or name. Asked a moment after typing stops; a supplement, or a name that already
+	// has its code, is not asked about.
 	let medMatch = $state<{ for: string; name: string; code_system: string; code: string } | null>(null);
 	let useMedCode = $state(true);
 	$effect(() => {
@@ -112,12 +113,13 @@
 			medMatch = null;
 			return;
 		}
-		const timer = setTimeout(() => {
-			lookupDrug(name)
-				.then((m) => ((medMatch = { for: name, ...m }), (useMedCode = true)))
-				.catch(() => (medMatch = null));
-		}, 350);
-		return () => clearTimeout(timer);
+		return askLater(
+			() => lookupDrug(name),
+			(m) => {
+				medMatch = m && { for: name, ...m };
+				if (m) useMedCode = true;
+			}
+		);
 	});
 	// the match, only while it still belongs to the name in the form
 	const match = $derived(medMatch && medMatch.for === (fieldText(f.name) ?? '').trim() ? medMatch : null);

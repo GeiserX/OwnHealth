@@ -31,7 +31,7 @@
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
 	import SharedRelative from '#lib/components/inbox/SharedRelative.svelte';
 	import { familyTitle, isFamilyKind } from '#lib/logic/sharedFamily';
-	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, heldFutureVisit, heldVisitDetail, heldWithoutStatus, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clearsSchedule, clinvarFailing, heldFutureVisit, heldVisitDetail, heldWithoutStatus, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { CHOICES } from '#lib/logic/manual_entry';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
@@ -1032,6 +1032,7 @@
 										<div class="dim">{kindWord('i2_mc_check_', check.code)}</div>
 									{/each}
 								{:else if otherText(it)}<pre class="p2untrusted" style="margin-top:4px">{otherText(it)}</pre>{/if}
+								{#if clearsSchedule(it)}<div style="font-size:11.5px;color:var(--watch)">{t('i2_ag_clears_schedule')}</div>{/if}
 								{#if it.kind === 'agent_proposal'}<AgentContext item={it} docName={docNameOf} />{:else if it.context_src_ids?.length}<div class="dim mono" style="font-size:10.5px">{t('i2_based_on')} {it.context_src_ids.join(', ')}</div>{/if}
 							{/if}
 						</td>

@@ -1,10 +1,13 @@
 // Unit tests for the v0.2 UI helpers (lane F-ui): source status, the source form body, sender
 // patterns, grounding flags, agent context, the duplicate banner and the consent defaults.
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
+import { LANGS } from '../src/lib/i18n/langs.ts';
 import {
 	agentContext,
 	cgmBands,
+	clearsSchedule,
 	consentDefaults,
 	copyText,
 	consentProblem,
@@ -352,7 +355,6 @@ test('a reinterpretation alert reads in the screen language', () => {
 // The watched-folder form showed the server's env var name (OWNHEALTH_INBOX_DIR/…) where the source
 // card already says "the server's inbox folder" in the reader's language.
 test('the folder source form and card name the inbox folder in words, not by its env var', async () => {
-	const { readFileSync } = await import('node:fs');
 	for (const name of ['SourceForm.svelte', 'SourceCard.svelte']) {
 		const src = readFileSync(new URL(`../src/lib/components/inbox/${name}`, import.meta.url), 'utf8');
 		const markup = src.slice(src.indexOf('</script>'));
@@ -412,4 +414,13 @@ test('a held visit says its day, who and why, and other held items say nothing',
 	assert.equal(heldVisitDetail(visit(null)), '');
 	assert.equal(heldVisitDetail({ kind: 'fhir_unmapped', payload: { record_kind: 'condition', record } }), '');
 	assert.equal(heldVisitDetail({ kind: 'candidate_row', payload: { record_kind: 'visit', record } }), '');
+});
+
+test('a proposal card says when accepting it clears the saved days and times of the medicine', () => {
+	const item = (payload: Record<string, unknown>) => ({ kind: 'agent_proposal', payload });
+	assert.equal(clearsSchedule(item({ kind: 'medication', clears_schedule: true })), true);
+	assert.equal(clearsSchedule(item({ kind: 'medication' })), false);
+	const page = readFileSync(new URL('../src/routes/import-review/+page.svelte', import.meta.url), 'utf8');
+	assert.match(page, /\{#if clearsSchedule\(it\)\}[^\n]*i2_ag_clears_schedule/);
+	for (const l of LANGS) assert.ok((l.table as Record<string, string>).i2_ag_clears_schedule?.trim(), l.code);
 });

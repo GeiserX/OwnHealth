@@ -226,3 +226,60 @@ async fn a_patient_report_has_no_prescriber_and_a_blank_coding_is_dropped() -> R
     );
     Ok(())
 }
+
+/// Our own export writes a medicine's days and times as `Timing.repeat`, and the import reads them back.
+/// A timing that says anything a schedule cannot hold keeps only its text.
+#[test]
+fn a_timing_is_read_as_a_schedule_only_when_it_says_nothing_else() -> R {
+    use ownhealth_core::fhir::medication_statement;
+    use ownhealth_core::records::{MedicationIn, RecordIn};
+    use ownhealth_ingest_structured::fhir::mapping::{Mapped, medication};
+
+    let read = |resource: &Value| -> anyhow::Result<MedicationIn> {
+        match medication(resource, uuid::Uuid::nil(), |_| None) {
+            Mapped::Record { record, .. } => match *record {
+                RecordIn::Medication(m) => Ok(m),
+                other => anyhow::bail!("not a medicine: {other:?}"),
+            },
+            _ => anyhow::bail!("not read as a record: {resource}"),
+        }
+    };
+    let saved: MedicationIn = serde_json::from_value(json!({
+        "profile_id": uuid::Uuid::nil(), "name": "Methotrexate", "started": "2026-04-01",
+        "schedule_text": "twice a week", "schedule": {"days": ["mon", "thu"], "times": ["08:00", "20:30"]},
+    }))?;
+    let exported = medication_statement(&saved);
+    let back = read(&exported)?;
+    assert_eq!(back.schedule, saved.schedule, "{exported}");
+    assert_eq!(back.schedule_text.as_deref(), Some("twice a week"));
+
+    let with = |dosage: Value| {
+        let mut r = exported.clone();
+        r["dosage"] = dosage;
+        r
+    };
+    let timing = |repeat: Value| json!([{"timing": {"code": {"text": "as printed"}, "repeat": repeat}}]);
+    // the same days and times in another order are the same schedule
+    let shuffled = read(&with(timing(
+        json!({"dayOfWeek": ["thu", "mon"], "timeOfDay": ["20:30:00", "08:00:00"]}),
+    )))?;
+    assert_eq!(shuffled.schedule, saved.schedule);
+    let days = json!({"repeat": {"dayOfWeek": ["mon"]}, "code": {"text": "as printed"}});
+    for dosage in [
+        timing(json!({"dayOfWeek": ["mon"], "frequency": 1, "period": 2, "periodUnit": "wk"})),
+        timing(json!({"timeOfDay": ["08:00:00"], "boundsPeriod": {"end": "2026-05-01"}})),
+        timing(json!({"dayOfWeek": ["mon"], "when": ["ACM"]})),
+        timing(json!({"timeOfDay": ["08:00:30"]})),
+        timing(json!({"dayOfWeek": ["monday"]})),
+        timing(json!({"dayOfWeek": "mon"})),
+        timing(json!({})),
+        json!([{"timing": {"code": {"text": "as printed"}, "event": ["2026-05-01"], "repeat": {"dayOfWeek": ["mon"]}}}]),
+        json!([{"timing": days, "asNeededBoolean": true}]),
+        json!([{"timing": days}, {"text": "half a tablet on Sundays"}]),
+    ] {
+        let m = read(&with(dosage.clone()))?;
+        assert_eq!(m.schedule, None, "{dosage}");
+        assert_eq!(m.schedule_text.as_deref(), Some("as printed"), "{dosage}");
+    }
+    Ok(())
+}

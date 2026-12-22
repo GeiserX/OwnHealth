@@ -945,6 +945,7 @@ export const ca: Table = {
 	i2_others: "Altres elements pendents",
 	i2_others_d: "{n} fora d'aquest document",
 	i2_ag_t: "Proposta d'agent ({kind}) del token «{token}»",
+	i2_ag_clears_schedule: "Si acceptes, es treuen els dies i les hores desats d'aquest medicament: el nou text de la pauta els substitueix.",
 	i2_jf_t: "La importació ha fallat: {file}",
 	i2_jf_unlink_t: "Un esborrat de perfil no s'ha pogut acabar",
 	i2_cr_t: "{name} · {doc}",

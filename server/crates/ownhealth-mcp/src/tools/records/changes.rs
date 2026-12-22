@@ -177,7 +177,7 @@ fn clinical_schema(kind: &str) -> Value {
             "dose_number" => json!({"type": ["integer", "null"]}),
             "schedule" => json!({
                 "type": ["object", "null"],
-                "description": "When it is taken: days of the week and times of day (24-hour HH:MM). Give days, times or both.",
+                "description": "When it is taken: days of the week, in order from mon to sun, and times of day (24-hour HH:MM), earliest first. Give days, times or both. A new schedule_text does not change it: send it too, or null to clear it.",
                 "additionalProperties": false,
                 "properties": {
                     "days": {"type": "array", "uniqueItems": true, "items": {"enum": ownhealth_core::records::WEEKDAYS}},

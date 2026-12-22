@@ -302,7 +302,7 @@ async fn shown_payload_issuer(
     }
     if let Some(group) = group {
         let groups = match (perm, item.profile_id) {
-            (Some(perm), Some(pid)) => ownhealth_core::issuer::shown_groups(conn, perm, pid, [group.as_str()]).await?,
+            (Some(perm), Some(pid)) => ownhealth_core::issuer::held_group(conn, perm, pid, &group, issuer).await?,
             _ => ownhealth_core::issuer::GroupsShown::default(),
         };
         let shown = groups.group_shown(&group).into_owned();

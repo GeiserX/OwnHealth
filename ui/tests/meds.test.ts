@@ -1,7 +1,8 @@
 // The Medications screen: which medicines are current, the history grouped per medicine, and the code chips.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appliesToGene, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, type MedRecord } from '../src/lib/logic/meds.ts';
+import { readFileSync } from 'node:fs';
+import { appliesToGene, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, uncalledGenes, type MedRecord } from '../src/lib/logic/meds.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
@@ -256,4 +257,17 @@ test('a CPIC recommendation over two genes belongs on the card of each gene it n
 	// a gene whose name starts another gene's name is not that gene
 	assert.equal(appliesToGene('CYP2C19 Intermediate Metabolizer (genotype)', 'CYP2C1'), false);
 	assert.equal(appliesToGene(two, 'TPMT'), false);
+});
+
+test('a drug with a result for only some of its CPIC genes names the others as not assessed', () => {
+	const shared = { by_scope: [] as string[] };
+	const genes = ['NUDT15', 'TPMT'];
+	assert.deepEqual(uncalledGenes({ pgx: [{ gene: 'TPMT' }], drug: { genes }, withheld: shared }), ['NUDT15']);
+	assert.deepEqual(uncalledGenes({ pgx: [{ gene: 'TPMT' }, { gene: 'NUDT15' }], drug: { genes }, withheld: shared }), []);
+	assert.deepEqual(uncalledGenes({ pgx: [], drug: { genes }, withheld: shared }), [], 'the row already says nothing was assessed');
+	assert.deepEqual(uncalledGenes({ pgx: [], drug: { genes }, withheld: { by_scope: ['genome'] } }), []);
+	assert.deepEqual(uncalledGenes(null), []);
+	// the row shows them beside the badges
+	const src = readFileSync(new URL('../src/routes/drug-check/+page.svelte', import.meta.url), 'utf8');
+	assert.match(src, /\{#each uncalledGenes\(view\(r\)\) as gene \(gene\)\}[^\n]*med_pgx_na/);
 });

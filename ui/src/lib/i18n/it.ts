@@ -945,6 +945,7 @@ export const it: Table = {
 	i2_others: "Altri elementi in attesa",
 	i2_others_d: "{n} non in questo documento",
 	i2_ag_t: "Proposta di agente ({kind}) dal token «{token}»",
+	i2_ag_clears_schedule: "Se accetti, i giorni e gli orari salvati per questo farmaco vengono rimossi: il nuovo testo dello schema li sostituisce.",
 	i2_jf_t: "Importazione non riuscita: {file}",
 	i2_jf_unlink_t: "L'eliminazione di un profilo non è stata completata",
 	i2_cr_t: "{name} · {doc}",
