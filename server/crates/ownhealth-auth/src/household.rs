@@ -1477,6 +1477,8 @@ async fn close_login(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Optio
         // refresh that waited here issues nothing for a closed login.
         "select 1 from oauth_consent where user_id = $1 order by id for update",
         "update oauth_consent set revoked_at = now() where user_id = $1 and revoked_at is null",
+        // In id order, as the deletion of a profile they name takes them.
+        "select 1 from api_token where user_id = $1 order by id for update",
         "delete from api_token where user_id = $1",
         "update user_session set revoked_at = now() where user_id = $1 and revoked_at is null",
         // The account, before the contacts: naming a contact holds the owner's open account FOR SHARE

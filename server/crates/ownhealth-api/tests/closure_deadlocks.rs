@@ -137,7 +137,8 @@ fn refresh(pool: &PgPool) -> JoinHandle<anyhow::Result<bool>> {
     })
 }
 
-/// Wait until `n` backends of this database wait for a lock, or `task` has ended.
+/// Wait until `n` backends of this database wait for a lock. `task` ending first is a failure: it never met
+/// the row this test holds.
 async fn waiting<T>(pool: &PgPool, n: i64, task: &JoinHandle<T>) -> R {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
@@ -147,9 +148,10 @@ async fn waiting<T>(pool: &PgPool, n: i64, task: &JoinHandle<T>) -> R {
             )
             .fetch_one(pool)
             .await?;
-            if now >= n || task.is_finished() {
-                return Ok::<_, sqlx::Error>(());
+            if now >= n {
+                return Ok(());
             }
+            anyhow::ensure!(!task.is_finished(), "the request ended before it waited for a lock");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
@@ -229,6 +231,11 @@ async fn a_token_refresh_and_a_closure_both_finish() -> R {
         .fetch_one(&pool)
         .await?;
     assert_eq!(live, 0, "no token outlives the login");
+    let open: i64 = sqlx::query_scalar("select count(*) from oauth_consent where user_id = $1 and revoked_at is null")
+        .bind(marta)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(open, 0, "no consent outlives the login");
     Ok(())
 }
 
@@ -287,6 +294,45 @@ async fn a_profile_deletion_and_a_closure_with_a_token_for_it_both_finish() -> R
     let mut busy = pool.begin().await?;
     sqlx::query("select 1 from document where id = $1 for update")
         .bind(document)
+        .execute(&mut *busy)
+        .await?;
+    let deleting = delete_profile(&pool, teo);
+    waiting(&pool, 1, &deleting).await?;
+    let closing = close_login(&pool, marta);
+    waiting(&pool, 2, &closing).await?;
+    busy.commit().await?;
+    let (deleted, closed) = (deleting.await?, closing.await?);
+    assert!(
+        deleted.is_ok() && closed.is_ok(),
+        "deletion {deleted:?}, closure {closed:?}"
+    );
+    Ok(())
+}
+
+/// A login with two tokens for the profile, the later id stored first: both sides take them in id order.
+#[tokio::test]
+async fn a_profile_deletion_and_a_closure_with_two_tokens_for_it_both_finish() -> R {
+    let env = Env::new(true).await?;
+    let (marta, teo) = (marta(&env).await?, teo(&env).await?);
+    let pool = env.pool().clone();
+    let mut ids = [Uuid::new_v4(), Uuid::new_v4()];
+    ids.sort();
+    for (i, id) in ids.iter().rev().enumerate() {
+        sqlx::query(
+            "insert into api_token (id, user_id, label, prefix, secret_sha256, scopes, profile_ids, expires_at) \
+             values ($1, $2, 'Synthetic', $3, sha256('synthetic'), '{read:summary}', array[$4], \
+             now() + interval '1 day')",
+        )
+        .bind(id)
+        .bind(marta)
+        .bind(format!("oh_pat_synthet{i}"))
+        .bind(teo)
+        .execute(&pool)
+        .await?;
+    }
+    let mut busy = pool.begin().await?;
+    sqlx::query("select 1 from api_token where id = $1 for update")
+        .bind(ids[0])
         .execute(&mut *busy)
         .await?;
     let deleting = delete_profile(&pool, teo);
