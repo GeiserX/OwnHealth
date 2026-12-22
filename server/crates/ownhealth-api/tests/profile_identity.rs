@@ -72,6 +72,150 @@ fn household_profile<'a>(hh: &'a Value, slug: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
+/// Store one printed result of `profile`, judged with the facts the profile has now.
+async fn store_result(env: &Env, profile: Uuid, name: &str, value: &str, unit: &str, range: &str) -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
+    let mut tx = env.pool().begin().await?;
+    let n = ownhealth_normalize::normalize_row(
+        &mut tx,
+        &ownhealth_normalize::RowIn {
+            profile_id: profile,
+            printed_name: name,
+            printed_value: value,
+            printed_unit: Some(unit),
+            printed_range: Some(range),
+            printed_flag: None,
+            timing: EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00")?),
+            lang: "en",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?;
+    commit_observation(
+        &mut tx,
+        &n.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The flag of the one current result of `profile` printed as `name`.
+async fn flag_of(env: &Env, profile: Uuid, name: &str) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "select interpretation from observation where profile_id = $1 and printed_name = $2 \
+         and status = 'current' and superseded_at is null",
+    )
+    .bind(profile)
+    .bind(name)
+    .fetch_one(env.pool())
+    .await?)
+}
+
+/// Run the queued re-derivations as a worker does, and answer the profiles they were queued for.
+async fn run_rederivations(env: &Env) -> anyhow::Result<Vec<Value>> {
+    let mut tx = env.pool().begin().await?;
+    let queued: Vec<Value> = sqlx::query_scalar(
+        "update job set state = 'done', finished_at = now() \
+         where kind = 'normalize.rederive' and state = 'queued' returning payload->'profile_id'",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for profile in &queued {
+        let profile = profile.as_str().map(Uuid::parse_str).transpose()?;
+        ownhealth_normalize::rederive(&mut tx, profile, None).await?;
+    }
+    tx.commit().await?;
+    Ok(queued)
+}
+
+/// Issue 518: sex at birth picks the range a stored result is judged on, so correcting it judges the
+/// stored results again. Correcting only the name queues nothing.
+#[tokio::test]
+async fn correcting_sex_at_birth_judges_the_stored_results_again() -> R {
+    let env = Env::new(true).await?;
+    let alex = env.profile("alex");
+    store_result(
+        &env,
+        alex,
+        "Hemoglobin",
+        "13.0",
+        "g/dL",
+        "Women: 12.0 - 16.0; Men: 13.5 - 17.5",
+    )
+    .await?;
+    assert_eq!(flag_of(&env, alex, "Hemoglobin").await?.as_deref(), Some("L"));
+    run_rederivations(&env).await?;
+    let before = person(&env, alex).await?;
+    let mut c = env.as_user(env.user("alex")).await?;
+    let mut body = json!({"display_name": "Alex Rivera Gómez", "birth_date": before.birth_date,
+        "sex_at_birth": before.sex_at_birth, "country": before.country});
+    let r = c.put("/api/profiles/alex/identity", &body).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        run_rederivations(&env).await?,
+        Vec::<Value>::new(),
+        "a name judges nothing"
+    );
+
+    body["sex_at_birth"] = json!("female");
+    let r = c.put("/api/profiles/alex/identity", &body).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(run_rederivations(&env).await?, vec![json!(alex)]);
+    assert_eq!(flag_of(&env, alex, "Hemoglobin").await?.as_deref(), Some("N"));
+
+    // and back
+    body["sex_at_birth"] = json!("male");
+    let r = c.put("/api/profiles/alex/identity", &body).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(run_rederivations(&env).await?, vec![json!(alex)]);
+    assert_eq!(flag_of(&env, alex, "Hemoglobin").await?.as_deref(), Some("L"));
+    Ok(())
+}
+
+/// Issue 518: the age on the day of the sample picks the range too, so correcting the birth date
+/// judges the stored results again.
+#[tokio::test]
+async fn correcting_the_birth_date_judges_the_stored_results_again() -> R {
+    let env = Env::new(true).await?;
+    let alex = env.profile("alex");
+    store_result(
+        &env,
+        alex,
+        "Ferritin",
+        "60",
+        "ng/mL",
+        "Children: 20 - 50; Adults: 30 - 80",
+    )
+    .await?;
+    assert_eq!(flag_of(&env, alex, "Ferritin").await?.as_deref(), Some("N"));
+    run_rederivations(&env).await?;
+    let before = person(&env, alex).await?;
+    let mut tx = env.pool().begin().await?;
+    household::set_identity(
+        &mut tx,
+        alex,
+        &household::Identity {
+            display_name: before.display_name,
+            birth_date: date("2015-05-14"),
+            sex_at_birth: before.sex_at_birth,
+            country: before.country,
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    tx.commit().await?;
+    assert_eq!(run_rederivations(&env).await?, vec![json!(alex)]);
+    assert_eq!(flag_of(&env, alex, "Ferritin").await?.as_deref(), Some("H"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_owner_corrects_their_own_name_and_birth_date() -> R {
     let env = Env::new(true).await?;

@@ -745,6 +745,10 @@ pub async fn follow_own_name(
 /// Replace the name, birth date, sex at birth and country of a profile; the slug stays. Answers the
 /// values it had (read under a row lock, so two corrections at once both see what the other wrote) and
 /// the values it has now. Whoever calls it checks who may manage the profile.
+///
+/// Sex at birth and age pick the reference range that judges a lab result, so a change of either
+/// queues a re-derivation of the profile's stored results (issue 518). The job runs after the
+/// caller's transaction commits, and reads the corrected values.
 pub async fn set_identity(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -781,6 +785,15 @@ pub async fn set_identity(
         .bind(&after.country)
         .execute(&mut *conn)
         .await?;
+    if (before.birth_date, &before.sex_at_birth) != (after.birth_date, &after.sex_at_birth) {
+        ownhealth_core::jobs::enqueue_after_commit(
+            &mut *conn,
+            "normalize.rederive",
+            &serde_json::json!({"profile_id": profile_id.to_string()}),
+            &format!("normalize.rederive:identity:{profile_id}"),
+        )
+        .await?;
+    }
     Ok((before, after))
 }
 
