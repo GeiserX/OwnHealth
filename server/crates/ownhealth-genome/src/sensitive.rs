@@ -201,6 +201,7 @@ mod tests {
         use crate::lookup::{FLANK_BP, MINOR_CARRIER_FLANK_BP as CARRIER};
         assert_eq!(PGX_SITES.len(), 18);
         for s in PGX_SITES.iter() {
+            assert_eq!(pgx_site_at(&s.chrom, s.pos), Some(s));
             assert!(s.reference.len() == 1 && s.alts.iter().all(|a| a.len() == 1), "{s:?}");
             assert!(carrier_spans_overlapping(&s.chrom, s.pos, s.pos).is_empty(), "{s:?}");
             assert!(

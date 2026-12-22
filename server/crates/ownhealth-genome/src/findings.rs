@@ -65,6 +65,7 @@ pub fn gate_for(perm: &Permission, surface: &str, on: NaiveDate, age_of_majority
         raw: perm.has("read:genome_raw"),
         sensitive: switch && perm.may_read_sensitive("read:genome"),
         minor: p.is_minor(on, age_of_majority),
+        at_pgx_site: false,
     })
 }
 
