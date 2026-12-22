@@ -3680,6 +3680,102 @@ fn mmol_range() -> Value {
     json!([{"low": ucum(3.9, "mmol/L", "mmol/L"), "high": ucum(5.5, "mmol/L", "mmol/L")}])
 }
 
+/// A received result whose value a person corrected keeps the range its source sent, under their own
+/// source: a corrected sex at birth picks it again from the resource the replaced row was sent as. A
+/// range they typed stays, and so does a cleared one.
+#[tokio::test]
+async fn a_corrected_sex_picks_the_sent_range_for_a_value_corrected_by_hand() -> R {
+    use ownhealth_core::observations::{correct_observation, get_observation_for_profile};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualBuildIn, prepare_manual_observation};
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (reviewer, alex) = (fam.user("alex"), fam.profile("alex"));
+    let range = |code: &str, high: f64| {
+        json!({"high": ucum(high, "mg/dL", "mg/dL"),
+            "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": code}]}]})
+    };
+    let mut corrected = Vec::new();
+    for (id, ref_text, clear_range) in [
+        ("synthetic-corrected-value", None, false),
+        ("synthetic-typed-range", Some("< 90"), false),
+        ("synthetic-cleared-range", None, true),
+    ] {
+        let mut sent = glucose(id, 60.0, json!([range("248153007", 80.0), range("248152002", 40.0)]));
+        sent["code"]["text"] = json!("Glucose");
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let row = review::accept(&mut tx, held[0].id, reviewer, None).await?[0];
+        let previous = get_observation_for_profile(&mut tx, alex, row)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the accepted row"))?;
+        let timing = previous.timing();
+        let prepared = prepare_manual_observation(
+            &mut tx,
+            &ManualBuildIn {
+                profile_id: alex,
+                user_id: reviewer,
+                name: &previous.printed_name,
+                value: "65",
+                value_cmp: None,
+                unit: Some("mg/dL"),
+                ref_low: None,
+                ref_high: None,
+                ref_text,
+                timing,
+                category: None,
+                loinc: None,
+                value_code: None,
+                previous: Some(&previous),
+                reproductive_facts: true,
+                clear_range,
+            },
+        )
+        .await?;
+        let src = SrcRef::New(SrcIn::manual(Some(reviewer)));
+        let saved = correct_observation(
+            &mut tx,
+            &previous,
+            prepared.observation,
+            &src,
+            "corrected",
+            reviewer,
+            &timing,
+        )
+        .await?;
+        corrected.push(saved.id);
+    }
+    let mut seen = Vec::new();
+    for sex in ["male", "female", "male"] {
+        sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+            .bind(alex)
+            .bind(sex)
+            .execute(&mut *tx)
+            .await?;
+        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+        for id in &corrected {
+            let row = current_of(&mut tx, *id).await?.0;
+            let (flag, _, high, _) = bounds(&mut tx, row).await?;
+            seen.push((flag, high));
+        }
+    }
+    let n = Some("N".to_string());
+    let (typed, cleared) = ((n.clone(), Some(90.0)), (None, None));
+    let expected = [
+        (n.clone(), Some(80.0)),
+        typed.clone(),
+        cleared.clone(),
+        (Some("H".to_string()), Some(40.0)),
+        typed.clone(),
+        cleared.clone(),
+        (n, Some(80.0)),
+        typed,
+        cleared,
+    ];
+    assert_eq!(seen, expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn recheck_does_not_restore_a_cleared_fhir_unit() -> R {
     let env = Env::new().await?;

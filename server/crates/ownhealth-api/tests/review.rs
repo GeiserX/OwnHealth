@@ -900,6 +900,37 @@ async fn test_a_chosen_date_order_dates_the_held_rows_again_and_releases_them() 
     Ok(())
 }
 
+/// A row queued by an earlier release while a pregnancy was recorded: its `checks` say the pregnancy
+/// left it unjudged, and its `routing_checks` hold nothing but the dates. Choosing the date order
+/// releases it, as it releases a row queued now.
+#[tokio::test]
+async fn a_chosen_date_order_releases_a_row_an_earlier_release_judged_with_a_pregnancy() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let doc = unclear_order_report(&a).await?;
+    let range = json!([{"name": "range", "ok": false, "reason": "range_parse", "detail": "synthetic"}]);
+    sqlx::query(
+        "update review_item set payload = payload || jsonb_build_object('routing_checks', payload->'checks', \
+           'checks', (payload->'checks') || $2) where document_id = $1 and kind = 'candidate_row'",
+    )
+    .bind(doc)
+    .bind(range)
+    .execute(&a.rt.pool)
+    .await?;
+    let order = json!({"document_id": doc, "order": "month_first"});
+    let (s, v) = a.post("alex", "/review/date-order", Some(order)).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["released"].as_array().is_some_and(|released| !released.is_empty()),
+        "rows that waited only for their dates stay held: {v}"
+    );
+    for (_, _, _, payload) in candidate_rows(&a, doc).await? {
+        assert!(payload.get("routing_checks").is_none(), "{payload}");
+        assert!(!payload["checks"].to_string().contains("synthetic"), "{payload}");
+    }
+    Ok(())
+}
+
 async fn dates_flag(a: &App, doc: Uuid) -> anyhow::Result<Value> {
     Ok(
         sqlx::query_scalar("select coalesce(flags->'dates', 'null'::jsonb) from document where id = $1")
@@ -6177,6 +6208,81 @@ async fn a_rederivation_of_a_result_a_pregnancy_band_could_judge_needs_read_sens
     assert_eq!(listed["open_by_kind"]["rederive_diff"], json!(1), "{listed}");
     let (s, one) = a.get("alex", &format!("/review/{item}")).await?;
     assert_eq!(s, StatusCode::OK, "{one}");
+    Ok(())
+}
+
+/// Store `check` as the one `flag` check of a held item, with its reason.
+async fn hold_flag_check(a: &App, item: Uuid, detail: &str) -> R {
+    let check = json!([{"name": "flag", "ok": false, "reason": "flag_mismatch", "detail": detail}]);
+    sqlx::query(
+        "update review_item set reasons = array['flag_mismatch'], payload = jsonb_set(payload, '{checks}', \
+           (select coalesce(jsonb_agg(c), '[]'::jsonb) from jsonb_array_elements(payload->'checks') c \
+             where c->>'name' <> 'flag') || $2) where id = $1",
+    )
+    .bind(item)
+    .bind(check)
+    .execute(&a.rt.pool)
+    .await?;
+    Ok(())
+}
+
+/// A held result shown unassessed does not say what the range gave: the check that sets the sent flag
+/// beside it goes with the range checks, and so does its reason. A check that reads no range stays.
+#[tokio::test]
+async fn a_withheld_held_result_does_not_say_what_the_range_gave() -> R {
+    let a = app().await?;
+    let item = carmen_held_glucose(&a).await?;
+    let shown = async |scopes: &[&str]| -> anyhow::Result<Value> {
+        alex_on_carmen(&a, scopes).await?;
+        let (s, v) = a.get("alex", &format!("/review/{item}")).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        Ok(v)
+    };
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    hold_flag_check(&a, item, "printed flag 'H' but the printed range gives N").await?;
+    // the control: a reviewer who is shown the judgement is shown the check
+    assert!(shown(&full).await?.to_string().contains("range gives N"));
+    let withheld = shown(&lab).await?.to_string();
+    assert!(!withheld.contains("range gives"), "{withheld}");
+    assert!(!withheld.contains("flag_mismatch"), "{withheld}");
+    carmen_pregnancy(&a).await?;
+    let covered = shown(&full).await?.to_string();
+    assert!(!covered.contains("range gives"), "{covered}");
+    assert!(covered.contains("range_parse"), "{covered}");
+
+    let pattern = "the printed pattern disagrees with the result in '1/80 homogeneous'";
+    hold_flag_check(&a, item, pattern).await?;
+    for scopes in [&lab[..], &full[..]] {
+        let v = shown(scopes).await?;
+        assert_eq!(v["reasons"], json!(["flag_mismatch"]), "{v}");
+        assert!(v.to_string().contains(pattern), "{v}");
+    }
+    Ok(())
+}
+
+/// An item queued by an earlier release holds a second list of checks, made without the recorded
+/// pregnancy, beside the ones made with it. It is shown as an item queued now is: only the first list
+/// counts, under the one name, so a reader without read:sensitive cannot compare the two.
+#[tokio::test]
+async fn an_older_held_item_shows_one_list_of_checks() -> R {
+    let a = app().await?;
+    let item = carmen_held_glucose(&a).await?;
+    let lab = ["read:summary", "read:labs"];
+    alex_on_carmen(&a, &lab).await?;
+    let (s, now) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(s, StatusCode::OK, "{now}");
+    sqlx::query(
+        "update review_item set payload = payload || jsonb_build_object('routing_checks', payload->'checks', \
+           'checks', (payload->'checks') || $2) where id = $1",
+    )
+    .bind(item)
+    .bind(json!([{"name": "synthetic_with_the_pregnancy", "ok": false, "reason": "range_parse", "detail": null}]))
+    .execute(&a.rt.pool)
+    .await?;
+    let (s, older) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(s, StatusCode::OK, "{older}");
+    assert_eq!(older, now);
     Ok(())
 }
 
