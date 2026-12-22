@@ -2428,11 +2428,17 @@ fn sent_pregnancy_repick(
     let resource = r.source_resource();
     let part = ValuePart::of_import_ref(import_ref);
     let ranges = sent_ranges(resource, part, r.loinc.as_deref())?;
-    if !crate::sent_pregnancy_range(&ranges) {
+    // A range sent for a sex or an age is picked again too: a corrected sex at birth or birth date
+    // can make another one apply, or none, as a fresh import would find (issue 518).
+    let for_pregnancy = crate::sent_pregnancy_range(&ranges);
+    let for_some = ranges
+        .iter()
+        .any(|range| range.applies.as_ref().is_some_and(|applies| !applies.is_empty()));
+    if !for_pregnancy && !for_some {
         return Ok(None);
     }
     let mut basis = basis.clone();
-    basis.pregnancy_range_sent = true;
+    basis.pregnancy_range_sent |= for_pregnancy;
     // the value's unit as its source sent it, as the importer read it
     let sent_code = value_ucum(
         ValueSource::new(true, Some(resource), import_ref, r.loinc.as_deref()),
@@ -2453,7 +2459,7 @@ fn sent_pregnancy_repick(
             r.printed_ref_range.as_deref(),
             r.ref_applies.as_ref(),
         );
-    if picked == crate::SentRange::default() || same {
+    if same || (for_pregnancy && picked == crate::SentRange::default()) {
         return Ok(Some((r.clone(), basis)));
     }
     let mut row = r.clone();
@@ -2463,7 +2469,7 @@ fn sent_pregnancy_repick(
     row.ref_applies = applies;
     let mut repicked = sent_pick_basis(&picked, value_unit.as_deref(), &lang, Some(&basis));
     repicked.unit_cleared = basis.unit_cleared;
-    repicked.pregnancy_range_sent = true;
+    repicked.pregnancy_range_sent = basis.pregnancy_range_sent;
     Ok(Some((row, repicked)))
 }
 

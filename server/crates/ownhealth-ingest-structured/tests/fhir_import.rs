@@ -3872,6 +3872,48 @@ async fn a_moved_date_picks_the_sent_range_for_the_age_on_it() -> R {
     Ok(())
 }
 
+/// Issue 518: a range a source sent for a sex is picked again when the profile's sex at birth is
+/// corrected, as a fresh import picks it: the other range, none when only the first sex has one, and
+/// the first again once the correction is undone.
+#[tokio::test]
+async fn a_corrected_sex_picks_the_sent_range_for_it() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (reviewer, alex) = (fam.user("alex"), fam.profile("alex"));
+    let range = |code: &str, high: f64| {
+        json!({"high": ucum(high, "mg/dL", "mg/dL"),
+            "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": code}]}]})
+    };
+    let (male, female) = (range("248153007", 80.0), range("248152002", 40.0));
+    for (id, ranges, corrected) in [
+        ("synthetic-by-sex", json!([male, female]), (Some("H"), Some(40.0))),
+        ("synthetic-male-only", json!([male]), (None, None)),
+    ] {
+        let sent = glucose(id, 60.0, ranges);
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let mut row = review::accept(&mut tx, held[0].id, reviewer, None).await?[0];
+        let first = bounds(&mut tx, row).await?;
+        assert_eq!((first.0.as_deref(), first.2), (Some("N"), Some(80.0)), "{id}");
+        for (sex, expected) in [("female", corrected), ("male", (Some("N"), Some(80.0)))] {
+            sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+                .bind(alex)
+                .bind(sex)
+                .execute(&mut *tx)
+                .await?;
+            ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+            row = sqlx::query_scalar("select id from observation where supersedes = $1")
+                .bind(row)
+                .fetch_one(&mut *tx)
+                .await?;
+            let (flag, _, high, basis) = bounds(&mut tx, row).await?;
+            assert_eq!((flag.as_deref(), high), expected, "{id} as {sex}: {basis}");
+            assert_eq!(basis["source"], "received", "{id} as {sex}: {basis}");
+        }
+    }
+    Ok(())
+}
+
 /// Two ranges for everyone with the same numbers in units on two scales disagree: the order they
 /// are sent in never decides the judgment.
 #[tokio::test]
