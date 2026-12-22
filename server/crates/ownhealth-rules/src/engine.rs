@@ -529,6 +529,9 @@ async fn load_points(
             basis.as_deref(),
             sex_at_birth.as_deref(),
         );
+        // a range picked from those a source sent beside one for pregnancy is a judgement too: a
+        // recorded pregnancy picks none, so its text goes with the bounds
+        let ref_text = ref_text.filter(|_| !(unassessed && basis.as_deref().is_some_and(|b| b.pregnancy_range_sent)));
         let interpretation = interpretation.filter(|_| !unassessed);
         // numeric bounds assess a number only: a text result keeps received bounds as stored, and
         // only an independent lab flag assesses it

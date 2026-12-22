@@ -1813,6 +1813,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
                 ("canonical", in_unit(c).map(|d| py_num(&d))),
                 ("range", p.get("range").cloned()),
                 ("flag", p.get("flag").cloned()),
+                ("assumptions", p.get("assumptions").cloned()),
                 ("method", r.method.as_deref().map(|m| json!(m))),
                 ("code", p.get("code").cloned()),
                 ("method_change", switched(i).then_some(json!(true))),

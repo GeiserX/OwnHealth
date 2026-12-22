@@ -227,6 +227,8 @@ pub struct Received {
     /// The sex and age the sent range applies to, when the source sent several ranges and one was
     /// picked for this row by them.
     pub ref_applies: Option<Value>,
+    /// The source sent a range that depends on a pregnancy ([`sent_pregnancy_range`]).
+    pub pregnancy_range_sent: bool,
     /// True when the sent range's endpoints were on conflicting scales (so retained text must not
     /// be judged in the value's unit).
     pub scale_conflict: bool,
@@ -250,7 +252,8 @@ pub struct SentRange {
     /// UCUM code and display unit). The two endpoints share it: a pair on two scales is sent no
     /// numeric bounds here (they stay in the stored resource).
     pub unit: Option<String>,
-    /// What the range applies to, as `ref_applies` keys (`sex`, `age_min`, `age_max` in years);
+    /// What the range applies to, as `ref_applies` keys (`sex`, `age_min`, `age_max` in years, and
+    /// `pregnancy`: true for a range for pregnancy, false for one for people who are not pregnant);
     /// empty for everyone. None when it applies to something the importer cannot read (an
     /// `appliesTo` other than a sex, an age in an unknown unit), so it can never be picked.
     pub applies: Option<serde_json::Map<String, Value>>,
@@ -289,6 +292,8 @@ pub fn sent_assumes_not_pregnant(sent: &[SentRange], picked: &SentRange, ctx: &J
 /// [`PregnancyEffect::Unjudged`] when a recorded pregnancy covers the date and the source sent a
 /// range for pregnancy (no range judges),
 /// [`PregnancyEffect::Assumed`] when nothing is recorded and a general range was picked beside one.
+/// Whether that range can judge the value is the resolver's to say
+/// (`RefBasis::assumed_not_pregnant`): a range on another scale assumes nothing.
 pub fn sent_pregnancy_effect(sent: &[SentRange], picked: &SentRange, ctx: &JudgingContext) -> PregnancyEffect {
     if !sent_pregnancy_range(sent) {
         PregnancyEffect::None
@@ -301,15 +306,16 @@ pub fn sent_pregnancy_effect(sent: &[SentRange], picked: &SentRange, ctx: &Judgi
     }
 }
 
-/// Whether the source sent a range for pregnancy among `sent` (`appliesTo` pregnant or a trimester,
-/// read by `fhir::mapping::sent_applies`). Stored as `RefBasis::pregnancy_range_sent`.
+/// Whether the source sent a range that depends on a pregnancy among `sent`: one for pregnancy
+/// (`appliesTo` pregnant or a trimester) or one for people who are not pregnant, read by
+/// `fhir::mapping::sent_applies`. Stored as `RefBasis::pregnancy_range_sent`.
 pub fn sent_pregnancy_range(sent: &[SentRange]) -> bool {
-    sent.iter().any(|r| {
-        r.applies
-            .as_ref()
-            .and_then(|a| a.get("pregnancy"))
-            .is_some_and(|v| v.as_bool() == Some(true))
-    })
+    sent.iter().any(depends_on_pregnancy)
+}
+
+/// Whether what `range` applies to names a pregnancy, or the lack of one.
+fn depends_on_pregnancy(range: &SentRange) -> bool {
+    range.applies.as_ref().is_some_and(|a| a.contains_key("pregnancy"))
 }
 
 /// [`pick_sent_range`] with the original FHIR value unit (`value_unit`) and resource language
@@ -330,14 +336,9 @@ pub fn pick_sent_range_in(sent: &[SentRange], ctx: &JudgingContext, value_unit: 
     if candidates.iter().any(|r| r.applies.is_none()) {
         return SentRange::default();
     }
-    let pregnancy = |r: &&SentRange| {
-        r.applies
-            .as_ref()
-            .and_then(|a| a.get("pregnancy"))
-            .is_some_and(|v| v.as_bool() == Some(true))
-    };
-    // a pregnancy band beside a recorded pregnancy of unknown trimester: no range judges (issue 432)
-    if ctx.pregnant() && candidates.iter().any(pregnancy) {
+    // a recorded pregnancy of unknown trimester: no range for pregnancy can be picked, and one for
+    // people who are not pregnant does not apply, so no range judges (issue 432)
+    if ctx.pregnant() && candidates.iter().any(|r| depends_on_pregnancy(r)) {
         return SentRange::default();
     }
     let bands: Vec<RefRange> = candidates
@@ -346,7 +347,15 @@ pub fn pick_sent_range_in(sent: &[SentRange], ctx: &JudgingContext, value_unit: 
             low: r.low,
             high: r.high,
             text: r.text.clone().unwrap_or_default(),
-            applies_to: Value::Object(r.applies.clone().unwrap_or_default()),
+            applies_to: {
+                // with no pregnancy recorded, a range for people who are not pregnant competes as a
+                // general one: the assumption it makes is said, never a reason to prefer it
+                let mut applies = r.applies.clone().unwrap_or_default();
+                if applies.get("pregnancy") == Some(&Value::Bool(false)) {
+                    applies.shift_remove("pregnancy");
+                }
+                Value::Object(applies)
+            },
             low_inclusive: true,
             high_inclusive: true,
             text_code: None,

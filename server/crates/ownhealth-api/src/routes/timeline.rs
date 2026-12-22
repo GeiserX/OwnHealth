@@ -565,38 +565,17 @@ async fn labs(
     sex_at_birth: Option<&str>,
     t: &Words,
 ) -> R<Vec<Option<Event>>> {
-    // a result a band for pregnancy could judge is unassessed for a reader without read:sensitive
-    // (issue 432): it is never counted as flagged, pregnant or not
-    let unassessed: Vec<Uuid> = if sens {
-        Vec::new()
-    } else {
-        let flagged: Vec<(
-            Uuid,
-            Option<String>,
-            Option<sqlx::types::Json<ownhealth_normalize::RefBasis>>,
-        )> = sqlx::query_as(AssertSqlSafe(format!(
-            "select o.id, o.printed_ref_range, o.ref_basis from observation o \
-                 where o.profile_id = $1 and o.category = 'laboratory' and {} \
-                 and o.interpretation in ('L', 'H', 'LL', 'HH', 'A')",
-            live("o", sens)
-        )))
-        .bind(pid)
-        .fetch_all(&mut *conn)
-        .await?;
-        flagged
-            .into_iter()
-            .filter(|(_, range, basis)| {
-                ownhealth_normalize::pregnancy_band_could_judge(range.as_deref(), basis.as_deref(), sex_at_birth)
-            })
-            .map(|(id, ..)| id)
-            .collect()
-    };
     // One event per draw: report_key when the importer set it, else the document, else the day. The
     // draw's lab is its report's issuer, shown only with the report's own scope ([`show_issuers`]).
+    // A result a band for pregnancy could judge is unassessed for a reader without read:sensitive
+    // (issue 432), so it is never counted as flagged, pregnant or not. The same statement returns the
+    // count and the ranges it is decided on: a result stored between two reads would be counted.
+    let flag = "o.interpretation in ('L', 'H', 'LL', 'HH', 'A')";
     let sql = format!(
         "select min(o.effective_at)::date as day, count(*) as n, \
-         count(*) filter (where o.interpretation in ('L', 'H', 'LL', 'HH', 'A') \
-                          and not (o.id = any($2))) as flagged, \
+         count(*) filter (where {flag}) as flagged, \
+         coalesce(jsonb_agg(jsonb_build_array(o.printed_ref_range, nullif(o.ref_basis, 'null'))) \
+                  filter (where {flag} and not $2), '[]') as flagged_ranges, \
          array_agg(distinct o.document_id order by o.document_id) filter (where o.document_id is not null) as docs, \
          min(o.src_id) as src \
          from observation o \
@@ -606,7 +585,7 @@ async fn labs(
     );
     let found = sqlx::query(AssertSqlSafe(sql))
         .bind(pid)
-        .bind(&unassessed)
+        .bind(sens)
         .fetch_all(&mut *conn)
         .await?;
     let docs: Vec<Uuid> = found
@@ -621,7 +600,15 @@ async fn labs(
     let mut out = Vec::new();
     for r in found {
         let n: i64 = r.try_get("n")?;
-        let flagged: i64 = r.try_get("flagged")?;
+        let ranges: sqlx::types::Json<Vec<(Option<String>, Option<ownhealth_normalize::RefBasis>)>> =
+            r.try_get("flagged_ranges")?;
+        let unassessed = ranges
+            .iter()
+            .filter(|(range, basis)| {
+                ownhealth_normalize::pregnancy_band_could_judge(range.as_deref(), basis.as_ref(), sex_at_birth)
+            })
+            .count();
+        let flagged = r.try_get::<i64, _>("flagged")? - i64::try_from(unassessed).unwrap_or(i64::MAX);
         let docs: Vec<Uuid> = r.try_get::<Option<Vec<Uuid>>, _>("docs")?.unwrap_or_default();
         let flagged_text = match flagged {
             0 => None,

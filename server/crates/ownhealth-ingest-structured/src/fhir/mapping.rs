@@ -650,14 +650,17 @@ fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
             .map(str::to_lowercase)
             .chain(get_truthy(Some(cc), "text").map(|t| text_of(t).to_lowercase()))
             .collect();
-        // a range for pregnancy (SNOMED pregnant or a trimester, or said in its text); one for
-        // people who are not pregnant is the general range (issue 432)
+        // a range for pregnancy (SNOMED pregnant or a trimester, or said in its text), or one for
+        // people who are not pregnant, which never judges a recorded pregnancy (issue 432)
         let negated = |c: &str| {
             ["non-pregnan", "non pregnan", "nonpregnan", "not pregnan", "no embaraz"]
                 .iter()
                 .any(|n| c.contains(n))
         };
         if codes.iter().any(|c| c == "60001007" || negated(c)) {
+            if applies.insert("pregnancy".into(), serde_json::json!(false)).is_some() {
+                return None;
+            }
             continue;
         }
         if codes.iter().any(|c| {

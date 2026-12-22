@@ -2965,6 +2965,7 @@ async fn normalize_observation(
         value_ucum: received_ucum.clone(),
         bounds_unit: sent.unit.clone(),
         ref_applies: sent.applies.clone().filter(|a| !a.is_empty()).map(Value::Object),
+        pregnancy_range_sent: normalize::sent_pregnancy_range(&row.ref_ranges),
         scale_conflict: sent.scale_conflict,
         unitless_bounds: sent.unitless_bounds,
         inactive: sent.inactive,
@@ -3015,28 +3016,20 @@ async fn normalize_observation(
     obs.effective_at = when;
     obs.document_id = Some(document_id);
     obs.sensitivity = mapping::sensitivity(resource);
-    // the source sent a range for pregnancy: the resource's fact, kept for every re-derivation
-    if normalize::sent_pregnancy_range(&row.ref_ranges)
-        && let Some(basis) = obs.ref_basis.as_mut()
-    {
-        basis.pregnancy_range_sent = true;
-    }
     // issue 432, as the printed path does: judged on a general range the source sent beside one
-    // for pregnancy with no pregnancy recorded, the assumption is said and stored; a recorded
-    // pregnancy leaves it unjudged
+    // for pregnancy with no pregnancy recorded, the assumption the resolver stored is said; a range
+    // that cannot judge the value assumes nothing; a recorded pregnancy leaves it unjudged
+    let assumed = obs.ref_basis.as_ref().is_some_and(|b| b.assumed_not_pregnant);
     match pregnancy {
-        normalize::PregnancyEffect::Assumed => {
+        normalize::PregnancyEffect::Assumed if assumed => {
             checks.retain(|c| !(c.name == "range" && c.ok));
             checks.push(normalize::assumed_not_pregnant_check());
-            if let Some(basis) = obs.ref_basis.as_mut() {
-                basis.assumed_not_pregnant = true;
-            }
         }
         normalize::PregnancyEffect::Unjudged => {
             checks.retain(|c| c.name != "range");
             checks.push(normalize::pregnancy_unjudged_check());
         }
-        normalize::PregnancyEffect::None => {}
+        normalize::PregnancyEffect::Assumed | normalize::PregnancyEffect::None => {}
     }
     obs.fhir = Some(ownhealth_core::fhir::Received::new(resource.clone()));
     if received_loinc.is_some() {

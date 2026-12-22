@@ -173,7 +173,8 @@ pub struct RefBasis {
     /// (issue 432). A pregnancy recorded later makes `rederive` drop that judgment.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub assumed_not_pregnant: bool,
-    /// When true, the source sent a range for pregnancy beside the received bounds (issue 432). It
+    /// When true, the source sent a range for pregnancy, or one for people who are not pregnant,
+    /// with the received bounds (issue 432). It
     /// belongs to the resource, so it survives every re-derivation: whatever the pregnancy record
     /// says on the row's date decides each time whether the bounds judge, assume, or stay unjudged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

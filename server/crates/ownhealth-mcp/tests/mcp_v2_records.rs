@@ -3508,6 +3508,7 @@ struct ProposedInPregnancy {
     stored_checks: Value,
     row: (Option<String>, Option<bool>, Vec<String>),
     sensitive_flag: Option<Value>,
+    sensitive_trend: Value,
 }
 
 /// The same data for Alex in both scenarios, inserted in the same order; `pregnant` adds only a
@@ -3579,17 +3580,24 @@ async fn propose_in_pregnancy(pregnant: bool) -> anyhow::Result<ProposedInPregna
     let search_args = json!({"profile": "alex", "query": "Synthetic banded marker", "detail": "full"});
     let search = mcp.call("search_observations", search_args.clone()).await?;
     assert!(!search.is_error, "{}", search.sc);
-    // a token with read:sensitive reads the row as stored
-    let full = w
+    // a token with read:sensitive reads the row as stored, in the search and in the trend
+    let group: String = sqlx::query_scalar("select alias_group from observation where id = $1")
+        .bind(corrected)
+        .fetch_one(&w.db.pool)
+        .await?;
+    let sensitive = w
         .connect(&w.tok_scopes(scopes(&["read:labs", "read:sensitive"])).await?)
-        .await?
-        .call("search_observations", search_args)
+        .await?;
+    let full = sensitive.call("search_observations", search_args).await?.ok();
+    let trend = sensitive
+        .call("get_trend", json!({"profile": "alex", "code": group}))
         .await?
         .ok();
     Ok(ProposedInPregnancy {
         answer,
         searched_flag: first_flag(&search.sc["data"]),
         sensitive_flag: first_flag(&full["data"]),
+        sensitive_trend: trend["data"]["points"].clone(),
         search: ids_normalized(&dumps(&search.raw))?,
         stored_checks,
         row,
@@ -3662,5 +3670,19 @@ async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() ->
     // a token with read:sensitive reads each row as stored: the data did not change
     assert_eq!(control.sensitive_flag, Some(json!("N")));
     assert_eq!(pregnant.sensitive_flag, Some(Value::Null));
+    // and the trend says what the flag assumed, as the search does
+    let assumed = |points: &Value| points[0]["assumptions"].clone();
+    assert_eq!(
+        assumed(&control.sensitive_trend),
+        json!(["not_pregnant"]),
+        "{}",
+        control.sensitive_trend
+    );
+    assert_eq!(
+        assumed(&pregnant.sensitive_trend),
+        Value::Null,
+        "{}",
+        pregnant.sensitive_trend
+    );
     Ok(())
 }
