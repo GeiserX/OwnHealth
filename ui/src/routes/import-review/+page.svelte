@@ -31,7 +31,7 @@
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
 	import SharedRelative from '#lib/components/inbox/SharedRelative.svelte';
 	import { familyTitle, isFamilyKind } from '#lib/logic/sharedFamily';
-	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, heldFutureVisit, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
 	import { DATE_ORDERS, dateOrderChoice } from '#lib/logic/date_order';
@@ -1052,6 +1052,10 @@
 								{#if transferFile}
 									<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
 								{/if}
+								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
+							{:else if heldFutureVisit(it)}
+								<!-- a visit that took place cannot start on a future day: it can be kept as planned -->
+								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, { visit_status: 'planned' }))} disabled={busy}>{t('i2_visit_planned')}</button>
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if (it.kind === 'agent_proposal' && !prows) || it.kind === 'fhir_unmapped' || !!change}
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>

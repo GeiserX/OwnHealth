@@ -10,6 +10,7 @@ import {
 	consentProblem,
 	emptyForm,
 	formOf,
+	heldFutureVisit,
 	heldTotal,
 	nearDuplicateOf,
 	paperlessLink,
@@ -364,4 +365,20 @@ test('editing a bound Nightscout keeps its stored address exactly, even with a t
 	const r = sourceBody({ ...f, label: 'New label' }, true, stored);
 	assert.ok('body' in r);
 	assert.deepEqual(r.body.config, stored);
+});
+
+test('a held visit that took place on a future day is offered as planned', () => {
+	const now = new Date('2026-11-11T23:30:00Z');
+	const held = (period_start: string, visit_status: string | null = 'completed') => ({
+		kind: 'fhir_unmapped',
+		payload: { record_kind: 'visit', record: { period_start, visit_status } }
+	});
+	assert.equal(heldFutureVisit(held('2099-05-12T12:00:00Z'), now), true);
+	assert.equal(heldFutureVisit(held('2099-05-12T12:00:00+00:00', null), now), true);
+	// already 12 November at +02:00, still 11 November at -05:00
+	assert.equal(heldFutureVisit(held('2026-11-12T09:00:00+02:00'), now), false);
+	assert.equal(heldFutureVisit(held('2026-11-12T09:00:00-05:00'), now), true);
+	assert.equal(heldFutureVisit(held('2026-11-11T12:00:00Z'), now), false);
+	assert.equal(heldFutureVisit(held('2099-05-12T12:00:00Z', 'planned'), now), false);
+	assert.equal(heldFutureVisit({ kind: 'candidate_row', payload: held('2099-05-12T12:00:00Z').payload }, now), false);
 });

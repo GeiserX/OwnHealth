@@ -8,7 +8,7 @@ use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, list_records, supersede_record};
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
-use ownhealth_ingest_structured::fhir::import_fhir;
+use ownhealth_ingest_structured::fhir::{HELD_FUTURE_VISIT, HELD_UNKNOWN_VISIT_STATUS, import_fhir};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -79,6 +79,143 @@ async fn held_visits(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<R
     .into_iter()
     .filter(|i| i.payload["record_kind"] == "visit")
     .collect())
+}
+
+#[tokio::test]
+async fn accepting_a_held_visit_updates_the_status_in_the_received_encounter() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut enc = encounter(BAD_END)?;
+    assert_eq!(enc["status"], "finished");
+    enc["language"] = json!("es");
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "held", enc).await?;
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    let edits = json!({"visit_status": "cancelled"});
+    let id = review::accept(&mut tx, held[0].id, fam.user("alex"), Some(&edits)).await?[0];
+    let (status, fhir): (String, Value) = sqlx::query_as("select visit_status, fhir from encounter where id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(status, "cancelled");
+    assert_eq!(fhir["status"], status);
+    assert_eq!(fhir["language"], "es");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_encounter_in_the_future_waits_for_review_instead_of_failing_the_import() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut enc = encounter(BAD_END)?;
+    enc["period"] = json!({"start": "2099-05-12T12:00:00Z"});
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "future", enc).await?;
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    let edits = json!({"visit_status": "planned"});
+    let id = review::accept(&mut tx, held[0].id, fam.user("alex"), Some(&edits)).await?[0];
+    let status: String = sqlx::query_scalar("select fhir->>'status' from encounter where id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(status, "planned");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_planned_encounter_in_the_future_is_saved_as_a_planned_visit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut enc = encounter(BAD_END)?;
+    enc["status"] = json!("planned");
+    enc["period"] = json!({"start": "2099-05-12T12:00:00Z"});
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "planned", enc).await?;
+    assert!(held_visits(&mut tx, doc).await?.is_empty());
+    let saved: Vec<(String, String)> = sqlx::query_as(
+        "select visit_status, fhir->>'status' from encounter where profile_id = $1 \
+         and period_start > now() and superseded_at is null",
+    )
+    .bind(fam.profile("alex"))
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(saved, [("planned".to_string(), "planned".to_string())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_future_visit_is_refused_as_it_came_and_accepted_with_its_real_day() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut enc = encounter(BAD_END)?;
+    enc["period"] = json!({"start": "2099-05-12T12:00:00Z"});
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "future-day", enc).await?;
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    let refused = review::accept(&mut tx, held[0].id, fam.user("alex"), None)
+        .await
+        .expect_err("a visit that took place cannot start on a future day");
+    assert_eq!(refused.coded_code(), Some(HELD_FUTURE_VISIT), "{refused}");
+    let edits = json!({"period_start": "2026-05-10T09:00:00+02:00"});
+    let id = review::accept(&mut tx, held[0].id, fam.user("alex"), Some(&edits)).await?[0];
+    let (status, start): (String, String) =
+        sqlx::query_as("select visit_status, fhir->'period'->>'start' from encounter where id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(status, "completed");
+    assert!(start.starts_with("2026-05-10"), "{start}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_encounter_with_unknown_status_waits_for_review_and_keeps_its_received_status() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut enc = encounter("2026-05-12T10:00:00+02:00")?;
+    enc["status"] = json!("unknown");
+    let (doc, summary) = import(&mut tx, &env, &fam, ISSUER, "unknown-status", enc).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    let refused = review::accept(&mut tx, held[0].id, fam.user("alex"), None)
+        .await
+        .expect_err("an encounter with unknown status must not be accepted silently");
+    assert_eq!(refused.coded_code(), Some(HELD_UNKNOWN_VISIT_STATUS), "{refused}");
+    let edits = json!({"visit_status": "completed"});
+    let id = review::accept(&mut tx, held[0].id, fam.user("alex"), Some(&edits)).await?[0];
+    let (status, fhir_status): (String, String) =
+        sqlx::query_as("select visit_status, fhir->>'status' from encounter where id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(status, "completed");
+    assert_eq!(fhir_status, "unknown");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_visit_writer_started_before_a_schema_upgrade_refuses_the_correction() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let saved = manually_edited_visit(&mut tx, &env, &fam).await?;
+    sqlx::query("insert into schema_migrations (version, name, checksum) values (9999, 'future', 'synthetic')")
+        .execute(&mut *tx)
+        .await?;
+    let error = edit_visit_end(&mut tx, profile, fam.user("alex"), saved, "2026-05-12T08:00:00Z")
+        .await
+        .expect_err("an older writer cannot safely replace the visit");
+    assert!(error.to_string().contains("newer than the code"), "{error}");
+    let current = list_records(&mut tx, "visit", profile, None, true).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["id"], json!(saved));
+    Ok(())
 }
 
 #[tokio::test]
