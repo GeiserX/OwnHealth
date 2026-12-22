@@ -1089,6 +1089,8 @@ async fn a_proposal_that_waited_for_a_deleted_profile_is_refused() -> R {
             .await?;
         let mcp = w.connect(&token).await?;
         let mut deleting = w.db.pool.begin().await?;
+        // the family history head first, as the deletion takes it
+        ownhealth_core::family::shared::lock_history_of_profile(&mut deleting, w.pid("alex")).await?;
         ownhealth_core::access::lock_profile_for_update(&mut deleting, w.pid("alex")).await?;
         let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
             .fetch_one(&mut *deleting)
