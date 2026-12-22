@@ -2433,19 +2433,25 @@ fn sent_pregnancy_repick(
     // A range sent for a sex or an age is picked again too: a corrected sex at birth or birth date
     // can make another one apply, or none, as a fresh import would find (issue 518). An inactive
     // range is evidence only and stays. A row with no basis does not say whether a reviewer typed or
-    // cleared its bounds: it is picked again only when they are ones its source sent, and only for a
-    // person whose sex and age are known, so that a missing fact never clears its range.
+    // cleared its bounds: it is picked again only when they are ones its source sent. A sex or an age
+    // a range needs and the profile lacks never clears one, as for a printed range.
     let for_pregnancy = crate::sent_pregnancy_range(&ranges);
     let bounded = r.ref_low.is_some() || r.ref_high.is_some();
     let sent_bounds = bounded
         && ranges
             .iter()
             .any(|range| (range.low, range.high) == (r.ref_low, r.ref_high));
-    // never replaced, also beside a range for pregnancy: an inactive range, and bounds of a row with
-    // no basis that its source never sent, so a reviewer typed them
-    let keep = basis.inactive || (r.basis().is_none() && bounded && !sent_bounds);
+    // never replaced, also beside a range for pregnancy: an inactive range, and bounds its source
+    // never sent. Received bounds are stored as sent, so a reviewer typed those before rows had a
+    // basis; a row re-derived since then says received, so the numbers tell and not the basis
+    let keep = basis.inactive || (bounded && !sent_bounds);
+    let unknown = ranges
+        .iter()
+        .filter_map(|range| range.applies.clone())
+        .any(|applies| needs_unknown_demographic(&Value::Object(applies), ctx));
     let for_some = !basis.inactive
-        && (r.basis().is_some() || (sent_bounds && ctx.sex.is_some() && ctx.age.is_some()))
+        && !unknown
+        && (r.basis().is_some() || sent_bounds)
         && ranges.iter().any(|range| {
             let applies = range.applies.as_ref();
             applies.is_some_and(|applies| applies.keys().any(|key| key != "pregnancy"))

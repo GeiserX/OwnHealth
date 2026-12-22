@@ -3908,10 +3908,7 @@ async fn a_corrected_sex_picks_the_sent_range_for_it() -> R {
                 .execute(&mut *tx)
                 .await?;
             ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
-            row = sqlx::query_scalar("select id from observation where supersedes = $1")
-                .bind(row)
-                .fetch_one(&mut *tx)
-                .await?;
+            row = current_of(&mut tx, row).await?.0;
             let (flag, _, high, basis) = bounds(&mut tx, row).await?;
             assert_eq!((flag.as_deref(), high), expected, "{id} as {sex}: {basis}");
             assert_eq!(basis["source"], "received", "{id} as {sex}: {basis}");
@@ -3922,7 +3919,8 @@ async fn a_corrected_sex_picks_the_sent_range_for_it() -> R {
 
 /// Issue 518: a row an older release stored has no basis, so it does not say whether a reviewer typed
 /// its bounds. Its range is picked again for a corrected sex only when its bounds are ones its source
-/// sent. Typed bounds stay, and so does a sent range when the profile's sex is not known.
+/// sent. Typed bounds stay, and so does a sent range when the profile's sex is not known, also on a
+/// later pass, when the first one gave the row a basis.
 #[tokio::test]
 async fn a_corrected_sex_keeps_bounds_a_legacy_row_may_not_have_been_sent() -> R {
     let env = Env::new().await?;
@@ -3953,15 +3951,15 @@ async fn a_corrected_sex_keeps_bounds_a_legacy_row_may_not_have_been_sent() -> R
             .bind(sex)
             .execute(&mut *tx)
             .await?;
-        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
-        let high: Option<f64> = sqlx::query_scalar(
-            "select ref_high::float8 from observation where (id = $1 or supersedes = $1) \
-             and status = 'current' and superseded_at is null",
-        )
-        .bind(row)
-        .fetch_one(&mut *tx)
-        .await?;
-        assert_eq!(high, Some(expected), "{id}");
+        for pass in ["first", "second"] {
+            // a stale flag, so that each pass stores the row again
+            let now = current_of(&mut tx, row).await?.0;
+            stale_flag(&mut tx, now).await?;
+            ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+            let again = current_of(&mut tx, row).await?.0;
+            let (_, _, high, basis) = bounds(&mut tx, again).await?;
+            assert_eq!(high, Some(expected), "{id} on the {pass} pass: {basis}");
+        }
     }
     Ok(())
 }
@@ -3990,7 +3988,7 @@ async fn a_corrected_sex_clears_the_only_sent_range_also_in_a_pregnancy() -> R {
     set_sex("female").execute(&mut *tx).await?;
     record_pregnancy(&mut tx, &fam).await?;
     ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
-    let current = current_successor(&mut tx, row).await?;
+    let current = current_of(&mut tx, row).await?.0;
     let (flag, low, high, basis) = bounds(&mut tx, current).await?;
     assert_eq!((flag, low, high), (None, None, None), "{basis}");
     Ok(())
@@ -3998,7 +3996,7 @@ async fn a_corrected_sex_clears_the_only_sent_range_also_in_a_pregnancy() -> R {
 
 /// Issue 518: a range sent beside one for pregnancy is not picked again over bounds that are not its
 /// source's: those a reviewer typed on a row an older release stored with no basis, and those cleared
-/// with the range kept as evidence only.
+/// with the range kept as evidence only. Nor on a later pass, when the first one gave the row a basis.
 #[tokio::test]
 async fn a_range_sent_beside_one_for_pregnancy_never_replaces_what_a_reviewer_left() -> R {
     let env = Env::new().await?;
@@ -4030,15 +4028,16 @@ async fn a_range_sent_beside_one_for_pregnancy_never_replaces_what_a_reviewer_le
         let edit = typed.map(|high| json!({"ref_high": high}));
         let row = review::accept(&mut tx, held[0].id, reviewer, edit.as_ref()).await?[0];
         as_stored_before(&mut tx, stored, row).await?;
-        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
-        let high: Option<f64> = sqlx::query_scalar(
-            "select ref_high::float8 from observation where (id = $1 or supersedes = $1) \
-             and status = 'current' and superseded_at is null",
-        )
-        .bind(row)
-        .fetch_one(&mut *tx)
-        .await?;
-        assert_eq!(high, expected, "{id}");
+        for pass in ["first", "second"] {
+            // a stale flag, so that each pass stores the row again
+            let now = current_of(&mut tx, row).await?.0;
+            stale_flag(&mut tx, now).await?;
+            ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+            let again = current_of(&mut tx, row).await?.0;
+            assert_ne!(again, now, "{id}: the {pass} pass stored nothing");
+            let (_, _, high, basis) = bounds(&mut tx, again).await?;
+            assert_eq!(high, expected, "{id} on the {pass} pass: {basis}");
+        }
     }
     Ok(())
 }
