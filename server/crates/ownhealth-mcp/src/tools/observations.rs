@@ -506,9 +506,10 @@ async fn known_rows(call: &mut Call<'_>, window: Days) -> ToolResult<Vec<Observa
     };
     let mut rows = list_observations(&mut *call.conn, pid, &q).await?;
     rows.retain(|r| window.contains(r.local_date()));
-    // a row a band for pregnancy could judge is read unassessed by a token without read:sensitive,
-    // before any flag filter or count reads it (issue 432)
-    ownhealth_normalize::withhold_pregnancy_assessments(&mut rows, call.perm()?);
+    // what a recorded pregnancy means for a row is applied for this reader, before any flag filter
+    // or count reads it (issues 432 and 517)
+    let perm = call.perm()?.clone();
+    ownhealth_normalize::show_judgements(&mut *call.conn, &mut rows, &perm, call.as_of.at_utc()).await?;
     Ok(rows)
 }
 

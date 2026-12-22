@@ -4636,10 +4636,9 @@ async fn current_of(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<(Uuid, 
 
 /// Issue 432 through the importer: a range sent for pregnancy is read as one, so with no pregnancy
 /// recorded the general range judges and the assumption is said and stored. Recording a pregnancy
-/// queues a re-derive in the same transaction, and the re-derived row is unjudged. It gains no
-/// label: a lab-only reader is shown every row a band for pregnancy could judge unassessed.
+/// queues nothing and changes no stored row (issue 517).
 #[tokio::test]
-async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_recorded() -> R {
+async fn a_sent_pregnancy_range_is_stored_as_assumed_not_pregnant_whatever_is_recorded() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
@@ -4673,37 +4672,22 @@ async fn a_sent_pregnancy_range_assumes_not_pregnant_until_a_pregnancy_is_record
     let jobs_after: i64 = sqlx::query_scalar("select count(*) from job where kind = 'normalize.rederive'")
         .fetch_one(&mut *tx)
         .await?;
-    assert_eq!(
-        jobs_after,
-        jobs_before + 1,
-        "recording a pregnancy queues one re-derive"
-    );
+    assert_eq!(jobs_after, jobs_before, "recording a pregnancy queued a re-derivation");
 
-    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
-    let (now, flag, labels, basis) = current_of(&mut tx, row).await?;
-    assert_ne!(now, row, "the row was re-derived");
-    assert_eq!(flag, None, "{basis}");
-    assert!(!labels.iter().any(|l| l == "reproductive"), "{labels:?}");
-    assert_eq!(basis.get("assumed_not_pregnant"), None, "{basis}");
-    let (_, low, high, _) = bounds(&mut tx, now).await?;
     assert_eq!(
-        (low, high),
-        (Some(70.0), Some(100.0)),
-        "the received bounds stay as evidence"
+        ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?,
+        0
     );
-    // the resource's bit survives the pass: a second one in the same pregnancy keeps it unjudged
-    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
-    let (again, flag, _, basis) = current_of(&mut tx, row).await?;
-    assert_eq!((again, flag), (now, None), "{basis}");
-    assert_eq!(basis["pregnancy_range_sent"], true, "{basis}");
+    let (now, _, _, _) = current_of(&mut tx, row).await?;
+    assert_eq!(now, row, "the pregnancy gave the result a new id");
     Ok(())
 }
 
 /// Issue 432: a range sent only for people who are not pregnant (its SNOMED code, or its text) keeps
-/// that restriction. It judges no result a recorded pregnancy covers; once the pregnancy is
-/// retracted it judges, and the assumption is said.
+/// that restriction. A result a recorded pregnancy covers is stored as one with none is: judged,
+/// with the assumption said and the bit that a reader is shown it by (issue 517).
 #[tokio::test]
-async fn a_range_for_people_who_are_not_pregnant_never_judges_a_recorded_pregnancy() -> R {
+async fn a_range_for_people_who_are_not_pregnant_says_what_it_assumed() -> R {
     use ownhealth_core::health_log::{self as log, kinds};
     let env = Env::new().await?;
     for (tag, applies) in [
@@ -4739,23 +4723,15 @@ async fn a_range_for_people_who_are_not_pregnant_never_judges_a_recorded_pregnan
         let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
         let (flag, low, high, basis) = bounds(&mut tx, row).await?;
         assert_eq!(
-            (flag, low, high),
-            (None, None, None),
-            "{tag}: judged although pregnant: {basis}"
-        );
-        // the bit that hides the row from a reader without read:sensitive, pregnant or not
-        assert_eq!(basis["pregnancy_range_sent"], true, "{tag}: {basis}");
-
-        log::retract(&mut tx, kinds::PREGNANCY_EPISODE, alex, episode, "synthetic").await?;
-        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
-        let (now, _, _, _) = current_of(&mut tx, row).await?;
-        let (flag, low, high, basis) = bounds(&mut tx, now).await?;
-        assert_eq!(
             (flag.as_deref(), low, high),
             (Some("N"), Some(70.0), Some(100.0)),
             "{tag}: {basis}"
         );
         assert_eq!(basis["assumed_not_pregnant"], true, "{tag}: {basis}");
+        // the bit that hides the judgement from a reader without read:sensitive, pregnant or not
+        assert_eq!(basis["pregnancy_range_sent"], true, "{tag}: {basis}");
+
+        log::retract(&mut tx, kinds::PREGNANCY_EPISODE, alex, episode, "synthetic").await?;
         assert_eq!(
             ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?,
             0,
@@ -4834,10 +4810,10 @@ async fn a_range_that_cannot_judge_the_value_assumes_nothing_about_a_pregnancy()
     Ok(())
 }
 
-/// Issue 432: a pregnancy that a bundle sends after an observation still covers it, because the
-/// importer records pregnancies before it routes observations.
+/// Issue 517: a bundle that sends a pregnancy with a result stores the result as if it sent none:
+/// accepted, judged on the general range, with the assumption said. The pregnancy is recorded too.
 #[tokio::test]
-async fn a_pregnancy_later_in_the_bundle_still_covers_an_earlier_observation() -> R {
+async fn a_pregnancy_in_the_bundle_changes_no_stored_result() -> R {
     use ownhealth_core::health_log::RECORD_KIND_SYSTEM;
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
@@ -4874,116 +4850,74 @@ async fn a_pregnancy_later_in_the_bundle_still_covers_an_earlier_observation() -
             .fetch_one(&mut *tx)
             .await?;
     assert_eq!(current, 1, "the bundle's pregnancy was recorded: {summary:?}");
-    let stored: Vec<(Option<String>, Vec<String>)> = sqlx::query_as(
-        "select interpretation, sensitivity from observation where document_id = $1 and status = 'current'",
+    let stored: Vec<(Option<String>, Option<bool>, Vec<String>)> = sqlx::query_as(
+        "select interpretation, (ref_basis->>'assumed_not_pregnant')::boolean, sensitivity \
+         from observation where document_id = $1 and status = 'current'",
     )
     .bind(doc)
     .fetch_all(&mut *tx)
     .await?;
-    let held = items(&mut tx, doc, Some("candidate_row")).await?;
-    if let [(flag, labels)] = stored.as_slice() {
-        assert_eq!(flag, &None, "judged although pregnant");
-        assert!(!labels.iter().any(|l| l == "reproductive"), "{labels:?}");
-    } else {
-        assert_eq!(held.len(), 1, "{summary:?} {held:?}");
-        let checks = held[0].payload["checks"].as_array().cloned().unwrap_or_default();
-        assert!(
-            !checks.iter().any(|c| c["reason"] == "assumed_not_pregnant"),
-            "judged as not pregnant: {checks:?}"
+    assert_eq!(stored, [(Some("N".to_string()), Some(true), Vec::new())], "{summary:?}");
+    Ok(())
+}
+
+/// Issues 432 and 517: a result stored before the importer read pregnancy ranges has no mark that its
+/// resource sent one, or no basis at all. A re-derivation reads the resource again and stores the
+/// mark a reader is shown the result by, whether or not a pregnancy is recorded.
+#[tokio::test]
+async fn a_result_stored_before_pregnancy_ranges_were_read_learns_that_one_was_sent() -> R {
+    let env = Env::new().await?;
+    for (tag, stored_basis) in [
+        ("mark", "ref_basis - 'pregnancy_range_sent' - 'assumed_not_pregnant'"),
+        ("basis", "null"),
+    ] {
+        let mut tx = env.tx().await?;
+        let fam = family(&mut tx).await?;
+        let alex = fam.profile("alex");
+        sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+            .bind(alex)
+            .execute(&mut *tx)
+            .await?;
+        let sent = glucose_with_pregnancy_range(&format!("synthetic-pregnancy-legacy-{tag}"), 95.0);
+        let held = hold_reviewed_rows(
+            &mut tx,
+            &env,
+            &fam,
+            &format!("pregnancy-legacy-{tag}"),
+            "urn:labnorte",
+            &sent,
+        )
+        .await?;
+        let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+        // as an earlier version stored it (rows are immutable: bypass the trigger)
+        sqlx::query("set local session_replication_role = replica")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update observation set ref_basis = {stored_basis} where id = $1"
+        )))
+        .bind(row)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("set local session_replication_role = origin")
+            .execute(&mut *tx)
+            .await?;
+        assert_eq!(
+            ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?,
+            1,
+            "{tag}"
         );
-        assert!(
-            checks.iter().any(|c| c["name"] == "range" && c["ok"] == false),
-            "{checks:?}"
+        let (now, flag, _, basis) = current_of(&mut tx, row).await?;
+        assert_ne!(now, row, "{tag}: the row was re-derived");
+        assert_eq!(flag.as_deref(), Some("N"), "{tag}: {basis}");
+        assert_eq!(basis["pregnancy_range_sent"], true, "{tag}: {basis}");
+        assert_eq!(basis["assumed_not_pregnant"], true, "{tag}: {basis}");
+        assert_eq!(
+            ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?,
+            0,
+            "{tag}: a second pass changes nothing"
         );
     }
-    Ok(())
-}
-
-/// Issue 432: a result imported while a recorded pregnancy covered it stores no range (none of the
-/// sent ranges judges it). Once the pregnancy is retracted, a re-derivation picks the general
-/// range the resource sent, as a fresh import of it would, and says it assumed no pregnancy.
-#[tokio::test]
-async fn a_retracted_pregnancy_brings_back_the_sent_general_range() -> R {
-    use ownhealth_core::health_log::{self as log, kinds};
-    let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
-    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
-        .bind(fam.profile("alex"))
-        .execute(&mut *tx)
-        .await?;
-    let episode = record_pregnancy(&mut tx, &fam).await?;
-    let sent = glucose_with_pregnancy_range("synthetic-pregnancy-retract", 95.0);
-    let held = hold_reviewed_rows(&mut tx, &env, &fam, "pregnancy-retract", "urn:labnorte", &sent).await?;
-    let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
-    let (flag, low, high, basis) = bounds(&mut tx, row).await?;
-    assert_eq!((flag, low, high), (None, None, None), "{basis}");
-
-    log::retract(
-        &mut tx,
-        kinds::PREGNANCY_EPISODE,
-        fam.profile("alex"),
-        episode,
-        "synthetic",
-    )
-    .await?;
-    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
-    let (now, _, _, _) = current_of(&mut tx, row).await?;
-    let (flag, low, high, basis) = bounds(&mut tx, now).await?;
-    assert_eq!(
-        (flag.as_deref(), low, high),
-        (Some("N"), Some(70.0), Some(100.0)),
-        "{basis}"
-    );
-    assert_eq!(basis["assumed_not_pregnant"], true, "{basis}");
-    // a fixpoint: a second pass changes nothing
-    assert_eq!(
-        ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?,
-        0
-    );
-    Ok(())
-}
-
-/// Issue 432: a result stored before the importer read pregnancy ranges has no mark that its
-/// resource sent one. A re-derivation reads the resource again, so a pregnancy recorded later still
-/// leaves it unjudged, as a fresh import would.
-#[tokio::test]
-async fn a_result_stored_before_pregnancy_ranges_were_read_follows_a_recorded_pregnancy() -> R {
-    let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
-    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
-        .bind(fam.profile("alex"))
-        .execute(&mut *tx)
-        .await?;
-    let sent = glucose_with_pregnancy_range("synthetic-pregnancy-legacy", 95.0);
-    let held = hold_reviewed_rows(&mut tx, &env, &fam, "pregnancy-legacy", "urn:labnorte", &sent).await?;
-    let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
-    // as stored before the importer marked pregnancy ranges (rows are immutable: bypass the trigger)
-    sqlx::query("set local session_replication_role = replica")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "update observation set ref_basis = ref_basis - 'pregnancy_range_sent' - 'assumed_not_pregnant' \
-         where id = $1",
-    )
-    .bind(row)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("set local session_replication_role = origin")
-        .execute(&mut *tx)
-        .await?;
-    let (flag, _, _, basis) = bounds(&mut tx, row).await?;
-    assert_eq!(flag.as_deref(), Some("N"), "{basis}");
-    assert_eq!(basis.get("pregnancy_range_sent"), None, "{basis}");
-
-    record_pregnancy(&mut tx, &fam).await?;
-    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
-    let (now, flag, labels, basis) = current_of(&mut tx, row).await?;
-    assert_ne!(now, row, "the row was re-derived");
-    assert_eq!(flag, None, "judged although pregnant: {basis}");
-    assert!(!labels.iter().any(|l| l == "reproductive"), "{labels:?}");
-    assert_eq!(basis["pregnancy_range_sent"], true, "{basis}");
     Ok(())
 }
 

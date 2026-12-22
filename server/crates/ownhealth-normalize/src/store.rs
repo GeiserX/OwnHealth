@@ -1,7 +1,7 @@
 //! The parts of `normalize/__init__.py` that read or write the database: `normalize_row` with its
 //! duplicate check, household aliases, `rederive` and its job.
 
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::access::Permission;
@@ -54,27 +54,49 @@ async fn profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<ProfileFac
     )
 }
 
-/// True when a current pregnancy episode of the profile covers `date`: from its start (or 280 days
-/// before its due date) to its end (or 42 days after its due date, or 300 days after its start when
-/// it states neither).
-/// A database not yet migrated to the pregnancy table (a demo seeded before an upgrade) records none.
-pub async fn pregnant_on(conn: &mut PgConnection, profile_id: Uuid, date: NaiveDate) -> Result<bool> {
-    let recorded: bool = sqlx::query_scalar("select to_regclass('pregnancy_episode') is not null")
-        .fetch_one(&mut *conn)
-        .await?;
-    if !recorded {
-        return Ok(false);
+/// The days the recorded pregnancies of a profile cover, each from its start (or 280 days before its
+/// due date) to its end (or 42 days after its due date, or 300 days after its start when it states
+/// neither).
+#[derive(Debug, Clone, Default)]
+pub struct PregnantDays(Vec<(NaiveDate, NaiveDate)>);
+
+impl PregnantDays {
+    /// The pregnancies current now, or those the store knew at `as_of`. A database not yet migrated to
+    /// the pregnancy table (a demo seeded before an upgrade) records none.
+    pub async fn load(conn: &mut PgConnection, profile_id: Uuid, as_of: Option<DateTime<Utc>>) -> Result<Self> {
+        let recorded: bool = sqlx::query_scalar("select to_regclass('pregnancy_episode') is not null")
+            .fetch_one(&mut *conn)
+            .await?;
+        if !recorded {
+            return Ok(Self::default());
+        }
+        let sql = format!(
+            "select coalesce(start_on, estimated_due_on - 280), \
+                    coalesce(ended_on, estimated_due_on + 42, start_on + 300) \
+             from pregnancy_episode where profile_id = $1 and {}",
+            ownhealth_core::lifecycle::visible_sql("", "$2")
+        );
+        Ok(Self(
+            sqlx::query_as(AssertSqlSafe(sql))
+                .bind(profile_id)
+                .bind(as_of)
+                .fetch_all(conn)
+                .await?,
+        ))
     }
-    Ok(sqlx::query_scalar(
-        "select exists (select 1 from pregnancy_episode where profile_id = $1 and status = 'current' \
-         and superseded_at is null \
-         and coalesce(start_on, estimated_due_on - 280) <= $2 \
-         and $2 <= coalesce(ended_on, estimated_due_on + 42, start_on + 300))",
-    )
-    .bind(profile_id)
-    .bind(date)
-    .fetch_one(conn)
-    .await?)
+
+    pub fn covers(&self, day: NaiveDate) -> bool {
+        self.0.iter().any(|(from, to)| *from <= day && day <= *to)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// True when a current pregnancy episode of the profile covers `date` ([`PregnantDays`]).
+pub async fn pregnant_on(conn: &mut PgConnection, profile_id: Uuid, date: NaiveDate) -> Result<bool> {
+    Ok(PregnantDays::load(conn, profile_id, None).await?.covers(date))
 }
 
 /// Age in completed calendar years on the observation date.
@@ -97,13 +119,14 @@ pub fn known_sex(sex_at_birth: Option<&str>) -> Option<&'static str> {
 /// of `sex_at_birth` (issue 432): the rule the judging uses ([`JudgingContext::new`],
 /// `decide_outcome`), without the pregnancy record. A printed or received range read with a band
 /// for pregnancy, or received bounds the source sent beside one (`pregnancy_range_sent`), for a
-/// person not known to be male. Such a row's range, flag and basis depend on whether a pregnancy is
-/// recorded on its date.
+/// person not known to be male. What a reader is shown of such a row depends on whether a pregnancy
+/// is recorded on its date ([`show_judgements`]).
 ///
 /// Only facts a reader of the row already sees decide it: its printed range, the bit its source set
 /// and the profile's sex at birth. Never a pregnancy episode, nor a judgement made with one
 /// (`assumed_not_pregnant` is one), so the answer is the same whether or not a pregnancy is
-/// recorded. A row stored before migration 1803 has no basis and was never judged with a pregnancy.
+/// recorded. A row stored before migration 1803 has no basis: its printed range is read in every
+/// language we know.
 pub fn pregnancy_band_could_judge(
     printed_ref_range: Option<&str>,
     basis: Option<&RefBasis>,
@@ -112,8 +135,14 @@ pub fn pregnancy_band_could_judge(
     if known_sex(sex_at_birth) == Some("male") {
         return false;
     }
+    // the status reads every result of a profile through here: only a range that names a pregnancy
+    // is parsed
+    let named = || printed_ref_range.filter(|pr| crate::text::names_pregnancy(pr));
+    let banded = |pr: &str, lang: &str, unit: Option<&str>| {
+        parse_range(pr, lang, unit).is_ok_and(|bands| bands.iter().any(crate::text::is_pregnancy_band))
+    };
     let Some(basis) = basis else {
-        return false;
+        return named().is_some_and(|pr| tables::LANGS.into_iter().any(|lang| banded(pr, lang, None)));
     };
     if basis.pregnancy_range_sent {
         return true;
@@ -122,10 +151,7 @@ pub fn pregnancy_band_could_judge(
         // a typed range is one band, never one for pregnancy
         return false;
     }
-    printed_ref_range
-        .filter(|pr| !pr.trim().is_empty())
-        .and_then(|pr| parse_range(pr, basis.lang.as_str(), basis.unit.as_deref()).ok())
-        .is_some_and(|bands| bands.iter().any(crate::text::is_pregnancy_band))
+    named().is_some_and(|pr| banded(pr, basis.lang.as_str(), basis.unit.as_deref()))
 }
 
 /// Whether a reader who may not read `row`'s sensitive results (no `read:sensitive` for its
@@ -196,16 +222,88 @@ pub fn withhold_fhir_assessment(resource: &mut Value) {
     }
 }
 
-/// The one step every read of stored results takes for its reader (issue 432): each row a band for
-/// pregnancy could judge is shown unassessed to a reader without `read:sensitive` for its category,
-/// whether or not a pregnancy is recorded, so nothing shown tells a pregnancy apart. A reader with
-/// `read:sensitive`, the owner included, sees every row as stored.
-pub fn withhold_pregnancy_assessments(rows: &mut [Observation], perm: &Permission) {
+/// The flag that stands when no range judges a result: the one its source sent with it, if any.
+pub fn unjudged_flag(basis: Option<&RefBasis>, printed_flag: Option<&str>) -> Option<String> {
+    basis.and_then(|basis| stored_flag(None, basis, printed_flag))
+}
+
+/// Leave the FHIR form of a result unjudged for an export, where a recorded pregnancy covers its
+/// date: no flag but the one its source sent (`sent`, [`unjudged_flag`]), which a range may have
+/// replaced in the stored form, and no bounds picked from a printed range. The text of a printed
+/// range stays, and so do ranges a source sent, which say whom they apply to, so reading the export
+/// back judges the result again. Only the part the row's value came from (`import_ref`, `loinc`)
+/// holds its judgement: another component keeps what its source sent.
+pub fn unjudge_fhir(
+    resource: &mut Value,
+    basis: Option<&RefBasis>,
+    sent: Option<&str>,
+    import_ref: Option<&str>,
+    loinc: Option<&str>,
+) {
+    let Some(part) = ownhealth_core::fhir::value_part_mut(resource, ValuePart::of_import_ref(import_ref), loinc) else {
+        return;
+    };
+    match sent {
+        Some(flag) => {
+            let system = "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation";
+            part.insert(
+                "interpretation".into(),
+                json!([{"coding": [{"system": system, "code": flag}]}]),
+            );
+        }
+        None => {
+            part.shift_remove("interpretation");
+        }
+    }
+    let received = basis.is_some_and(|basis| basis.source == BoundsSource::Received);
+    if !received && let Some(Value::Array(ranges)) = part.get_mut("referenceRange") {
+        for range in ranges.iter_mut().filter_map(Value::as_object_mut) {
+            range.shift_remove("low");
+            range.shift_remove("high");
+        }
+    }
+}
+
+/// The one step every read of stored results takes for its reader (issues 432 and 517). A stored
+/// judgement never depends on a pregnancy, so recording one changes no row, id or time. What it
+/// means for a result a band for pregnancy could judge is applied here, on the reader's copy:
+///
+/// - a reader without `read:sensitive` for its category is shown it unassessed, whether or not a
+///   pregnancy is recorded, so nothing shown tells a pregnancy apart;
+/// - any other reader, the owner included, is shown it unassessed when a recorded pregnancy covers
+///   its date (no trimester is known here, so no range is valid evidence), but for the flag its
+///   source sent, and as stored when none does.
+///
+/// `as_of` is the instant the rows were read at: the pregnancies known then decide.
+pub async fn show_judgements(
+    conn: &mut PgConnection,
+    rows: &mut [Observation],
+    perm: &Permission,
+    as_of: Option<DateTime<Utc>>,
+) -> Result<()> {
+    let mut days: Option<PregnantDays> = None;
     for row in rows {
         if pregnancy_assessment_withheld(row, perm) {
             withhold_assessment(row);
+            continue;
+        }
+        if !pregnancy_band_could_judge(
+            row.printed_ref_range.as_deref(),
+            row.basis(),
+            perm.profile.sex_at_birth.as_deref(),
+        ) {
+            continue;
+        }
+        if days.is_none() {
+            days = Some(PregnantDays::load(&mut *conn, perm.profile.id, as_of).await?);
+        }
+        if days.as_ref().is_some_and(|days| days.covers(row.local_date())) {
+            let flag = unjudged_flag(row.basis(), row.printed_flag.as_deref());
+            withhold_assessment(row);
+            row.interpretation = flag;
         }
     }
+    Ok(())
 }
 
 /// The passing range check of a result judged on the general band while its report also gives a
@@ -294,10 +392,10 @@ impl JudgingContext {
         self
     }
 
-    /// This context for a writer who may read the profile's reproductive facts, or one who may not
-    /// (`false`): that writer is shown a judgement made as if no pregnancy were recorded, so nothing
-    /// it gets back (a range picked, a check, a warning) depends on one. Such a judgement is only
-    /// shown, never stored: the stored row is judged with the profile's facts.
+    /// This context with the profile's reproductive facts, or as if no pregnancy were recorded
+    /// (`false`). Every stored row is judged with `false`, so no row depends on a pregnancy
+    /// (issue 517). With `true` a judgement is only shown, as a warning or a check, to a writer who
+    /// may read those facts.
     #[must_use]
     pub fn with_reproductive_facts(self, readable: bool) -> Self {
         if readable { self } else { self.with_pregnancy(false) }
@@ -316,9 +414,9 @@ impl JudgingContext {
     }
 
     /// The context a normalization judges with: the profile's facts, a recorded pregnancy included,
-    /// unless a delegated reviewer normalizes the row, who learns none of them through the range
-    /// picked ([`Self::for_normalization`]). Such a row says it assumed no pregnancy, and migration
-    /// 1880 re-derives it with the profile's facts when a recorded pregnancy covers its date.
+    /// unless a delegated reviewer normalizes the row, who learns no sex or age through the range
+    /// picked ([`Self::for_normalization`]). Whether the reviewer may be shown what the pregnancy
+    /// means is the caller's to say ([`Self::with_reproductive_facts`]).
     pub async fn for_review(
         conn: &mut PgConnection,
         profile_id: Uuid,
@@ -328,7 +426,12 @@ impl JudgingContext {
         reviewer: Option<&Permission>,
     ) -> Result<Self> {
         if reviewer.is_some_and(|permission| !permission.can_manage()) {
-            return Ok(Self::for_normalization(timing, sex_at_birth, birth_date, reviewer));
+            let ctx = Self::for_normalization(timing, sex_at_birth, birth_date, reviewer);
+            // a pregnancy recorded on a male profile judges nothing, whoever reviews
+            if known_sex(sex_at_birth) == Some("male") {
+                return Ok(ctx);
+            }
+            return Ok(ctx.with_pregnancy(pregnant_on(conn, profile_id, timing.calendar_date()).await?));
         }
         Self::of_profile(conn, profile_id, timing, sex_at_birth, birth_date).await
     }
@@ -357,10 +460,11 @@ impl JudgingContext {
         self.pregnancy == Pregnancy::Unknown && bands.iter().any(crate::text::is_pregnancy_band)
     }
 
-    /// The context for `timing` with the profile's facts read from the database.
+    /// The context a row stored with `timing` is judged in: the profile's sex and birth date, and
+    /// never a recorded pregnancy ([`Self::with_reproductive_facts`]).
     pub async fn load(conn: &mut PgConnection, profile_id: Uuid, timing: EffectiveTiming) -> Result<Self> {
         let prof = profile(conn, profile_id).await?;
-        Self::of_profile(conn, profile_id, timing, prof.sex_at_birth.as_deref(), prof.birth_date).await
+        Ok(Self::new(timing, prof.sex_at_birth.as_deref(), prof.birth_date))
     }
 
     /// The timing this context was derived from: commit with exactly this.
@@ -393,19 +497,11 @@ impl JudgingContext {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, false, false, None, None, true).await
+    normalize_with_previous(conn, row, None, None, None, false, false, None, None, false).await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, true, false, None, None, true).await
-}
-
-/// Like [`normalize_pdf_row`], judged without a recorded pregnancy (issue 432). The checks decide
-/// import routing (auto-accept, bulk accept, edition/dedup) so a recorded pregnancy never holds a
-/// row that would otherwise be accepted; the stored row keeps [`normalize_pdf_row`]'s full
-/// judgement.
-pub async fn normalize_pdf_row_without_pregnancy(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
     normalize_with_previous(conn, row, None, None, None, true, false, None, None, false).await
 }
 
@@ -511,14 +607,13 @@ pub async fn normalize_correction(
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
-    normalize_correction_edited(conn, row, previous, corrected_value, false, true).await
+    normalize_correction_edited(conn, row, previous, corrected_value, false, false).await
 }
 
 /// Like [`normalize_correction`], with `loinc_edited` telling whether the caller explicitly edited
 /// (including cleared) `loinc`, so clearing a pinned LOINC drops `keep_identity`.
-/// `reproductive_facts` false judges without a recorded pregnancy: the checks a caller who may not
-/// read the profile's reproductive facts is shown, the same for a date a pregnancy covers and one
-/// it does not. That judgement is never stored; the row a caller stores is judged with `true`.
+/// `reproductive_facts` false judges without a recorded pregnancy, as every stored row is judged
+/// (issue 517). With `true` only the checks are used, shown to a caller who may read those facts.
 pub async fn normalize_correction_edited(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
@@ -550,11 +645,11 @@ pub async fn normalize_received_row(
     received: &crate::Received,
     reviewer: Option<&Permission>,
 ) -> Result<Normalized> {
-    normalize_received_row_with_facts(conn, row, received, reviewer, true).await
+    normalize_received_row_with_facts(conn, row, received, reviewer, false).await
 }
 
-/// Like [`normalize_received_row`], with `reproductive_facts` false judging as if no pregnancy
-/// were recorded (issue 432). Used for import routing checks; never stored.
+/// Like [`normalize_received_row`], with `reproductive_facts` true judging with a recorded
+/// pregnancy too: for the checks a reviewer who may read it is shown, never for a stored row.
 pub async fn normalize_received_row_with_facts(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
@@ -1197,12 +1292,17 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange, basis: &RefBasis) -> Ma
             json!([json_of_decimal(o.ref_high), json_of_decimal(r.ref_high())]),
         );
     }
-    // a stored basis rederive reads another way, its method's origin included (a legacy row has
-    // none to compare)
-    if let Some(stored) = o.basis()
-        && stored != basis
-    {
-        out.insert("ref_basis".into(), json!([stored, basis]));
+    // a stored basis rederive reads another way, its method's origin included. A legacy row has none
+    // to compare: it gets one only when it says its range depends on a pregnancy, which a reader's
+    // copy is judged by (`show_judgements`)
+    match o.basis() {
+        Some(stored) if stored != basis => {
+            out.insert("ref_basis".into(), json!([stored, basis]));
+        }
+        None if basis.pregnancy_range_sent || basis.assumed_not_pregnant => {
+            out.insert("ref_basis".into(), json!([null, basis]));
+        }
+        _ => {}
     }
     let old_applies = o.ref_applies.as_ref().and_then(non_empty_applies);
     if old_applies != r.ref_applies() {
@@ -1240,9 +1340,7 @@ pub enum PregnancyEffect {
     /// Judged on the general band beside a band for pregnancy, with no pregnancy recorded.
     Assumed,
     /// A recorded pregnancy covers the date and the range has a band for pregnancy: nothing judges
-    /// the value. The row keeps its labels: a reader without reproductive access is shown no
-    /// assessment of any row a pregnancy band could judge ([`pregnancy_assessment_withheld`]), so it
-    /// cannot tell this row from one a pregnancy did not touch.
+    /// the value. Only a judgement that is shown says this, never a stored one (issue 517).
     Unjudged,
 }
 
@@ -2409,11 +2507,10 @@ fn sent_pick_basis(
 
 /// A stored FHIR row whose untouched received range came from a resource that also sent a range
 /// for pregnancy, with its range picked again as a fresh import of that resource picks it on the
-/// row's date (issue 432). Whether a pregnancy is recorded decides which range applies, so a pass
-/// after a pregnancy is retracted picks the general range a row imported during it never stored,
-/// and a row stored before the importer read pregnancy ranges learns the resource sent one
-/// (`pregnancy_range_sent`). While a recorded pregnancy covers the date nothing is picked, and the
-/// stored row is returned unchanged but for that bit: its bounds stay as evidence. None when the
+/// row's date (issue 432), as if no pregnancy were recorded (issue 517). A row stored before the
+/// importer read pregnancy ranges learns that the resource sent one (`pregnancy_range_sent`), which
+/// a reader's copy is judged by ([`show_judgements`]). When nothing is picked, the stored row is
+/// returned unchanged but for that bit: its bounds stay as evidence. None when the
 /// resource sent no range for pregnancy, the row's part cannot be told, or the importer's reader is
 /// not installed. A range or bounds a reviewer gave are never received ones, so never picked again.
 /// The same holds for a range sent for a sex or an age, with or without one for pregnancy (issue
@@ -3431,15 +3528,9 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 legacy_basis(r, received_bounds, lang, source.as_deref())
             }
         };
-        // rederive stores the row's own timing again, so it judges on that timing's date
-        let ctx = JudgingContext::of_profile(
-            &mut *conn,
-            r.profile_id,
-            r.timing(),
-            row.sex_at_birth.as_deref(),
-            row.birth_date,
-        )
-        .await?;
+        // rederive stores the row's own timing again, so it judges on that timing's date; never with
+        // a recorded pregnancy, which only a reader's copy is judged by (issue 517)
+        let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
         // a received range sent beside one for pregnancy is picked again from the resource, as a
         // fresh import picks it now (issue 432)
         let repicked = if fhir_import {
@@ -3757,11 +3848,9 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
         // version has run it (`enqueue_outdated`)
         // `archive_rows`: this worker also derives the queued archive PDF rows again (#424), which
         // an older worker of the same version did not
-        // `pregnancy`: this worker judges with the pregnancy record (issue 432), which an older
-        // worker did not: without it the job is not done (migration 1880)
         Ok(Some(
             json!({"changed": changed, "derivation_version": derivation_version(),
-                       "archive_rows": "refreshed", "pregnancy": "judged"}),
+                       "archive_rows": "refreshed"}),
         ))
     })
 }
@@ -3813,40 +3902,6 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
         let payload = json!({"profile_id": pid.to_string()});
         // a plain enqueue, not `enqueue_after_commit`: this transaction writes no row the job reads,
         // and a running job of this version is enough, so no follow-up goes behind it
-        if jobs::enqueue(
-            &mut tx,
-            "normalize.rederive",
-            &payload,
-            jobs::EnqueueOptions::dedupe(&key),
-        )
-        .await?
-        .is_some()
-        {
-            queued += 1;
-        }
-    }
-    // A pregnancy recorded, corrected or retracted queues its profile's re-derivation (migration
-    // 1880). One that ran out of retries left rows judged on the old pregnancy record although
-    // their version is current, so the check above never finds them: the profile is queued again,
-    // unless a re-derivation that reads the record as it is now replaces it (issue 432). One still
-    // queued does. One running or done does only when it was created after the lost job ended: an
-    // earlier one may have read the record before the pregnancy was committed, whenever it finished.
-    // A done one always read the record: 1880 puts back a job an older worker finished.
-    let lost: Vec<(Uuid, i64)> = sqlx::query_as(
-        "select (d.payload->>'profile_id')::uuid, max(d.id) from job d \
-         where d.kind = 'normalize.rederive' and d.state = 'dead' \
-         and d.dedupe_key like 'normalize.rederive:pregnancy:%' and d.payload->>'profile_id' is not null \
-         and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
-           and (j.state = 'queued' or (j.state in ('running', 'done') and j.created_at >= d.finished_at)) \
-           and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = d.payload->>'profile_id')) \
-         group by 1",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    for (pid, job) in lost {
-        // the lost job's id: a repair of an earlier one that is still running holds another key
-        let key = format!("normalize.rederive:pregnancy:{pid}:repair:{job}");
-        let payload = json!({"profile_id": pid.to_string()});
         if jobs::enqueue(
             &mut tx,
             "normalize.rederive",

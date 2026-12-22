@@ -5851,90 +5851,393 @@ fn ids_and_instants_normalized(v: &Value) -> anyhow::Result<String> {
     Ok(instant.replace_all(&text, "<instant>").into_owned())
 }
 
-/// What Alex, Carmen's caregiver without read:sensitive, is shown in one scenario of
-/// [`a_rederive_a_pregnancy_caused_leaves_no_trace_without_read_sensitive`]: the review list with
-/// its counts, `review_open` on `/me`, and the answers to opening and dismissing the item the
-/// re-derivation queued (an unknown id when it queued none).
-#[derive(Debug, PartialEq)]
-struct RederiveShown {
-    list: String,
-    me_open: Value,
-    opened: (StatusCode, Value),
-    dismissed: (StatusCode, Value),
+/// Carmen's glucose of 2026-05-12, accepted and judged on the range for women: its id.
+async fn carmen_stored_glucose(a: &App) -> anyhow::Result<Uuid> {
+    let held = carmen_held_glucose(a).await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let ids = ownhealth_core::review::accept(&mut tx, held, a.family.user("alex"), None).await?;
+    tx.commit().await?;
+    Ok(ids[0])
 }
 
-/// Carmen's glucose accepted with no pregnancy recorded, judged on the range for women; then, when
-/// `pregnant`, a pregnancy that covers it; then the re-derivation migration 1880 queues for it.
-/// The same data in both scenarios, inserted in the same order.
-async fn rederived_in_pregnancy(pregnant: bool) -> anyhow::Result<(App, Option<Uuid>, RederiveShown)> {
+/// Every answer about Carmen's results that Alex reads, exactly as sent: ids, times and order
+/// included.
+async fn carmen_as_alex_reads(a: &App, group: &str) -> anyhow::Result<Vec<(String, Value)>> {
+    let mut out = Vec::new();
+    for uri in [
+        "/profiles/carmen/observations".to_string(),
+        format!("/profiles/carmen/trend?code={group}&window=all"),
+        "/profiles/carmen/timeline?types=lab".to_string(),
+        "/review?profile=carmen".to_string(),
+    ] {
+        let (s, v) = a.get("alex", &uri).await?;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        out.push((uri, v));
+    }
+    Ok(out)
+}
+
+/// Issue 517: Alex, Carmen's caregiver without read:sensitive, reads her results before a pregnancy
+/// is recorded, while it is, and once it is retracted, each time after every queued re-derivation
+/// has run. The answers are identical with their ids and times left in: a result that changed its id
+/// would tell him that something private did. With read:sensitive the same result, under the same
+/// id, reads unassessed while the pregnancy covers it.
+#[tokio::test]
+async fn a_pregnancy_gives_no_result_a_new_id_a_lab_reader_could_see() -> R {
+    use ownhealth_core::health_log::{self as log, kinds};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    alex_on_carmen(&a, &lab).await?;
+    let id = carmen_stored_glucose(&a).await?;
+    let group: String = sqlx::query_scalar("select alias_group from observation where id = $1")
+        .bind(id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let settle = async || -> R {
+        let mut tx = a.rt.pool.begin().await?;
+        ownhealth_normalize::rederive(&mut tx, Some(carmen), None).await?;
+        tx.commit().await?;
+        Ok(())
+    };
+    // the flag of the result as a reader with read:sensitive is shown it, under its first id
+    let sensitive_flag = async || -> anyhow::Result<Value> {
+        alex_on_carmen(&a, &full).await?;
+        let (s, v) = a.get("alex", "/profiles/carmen/observations").await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        alex_on_carmen(&a, &lab).await?;
+        let row = v["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"] == json!(id))
+            .unwrap_or_else(|| panic!("the result kept its id: {v}"));
+        Ok(row["interpretation"].clone())
+    };
+    settle().await?;
+    let before = carmen_as_alex_reads(&a, &group).await?;
+    assert_eq!(before[0].1["items"][0]["id"], json!(id), "{}", before[0].1);
+    assert_eq!(sensitive_flag().await?, json!("N"));
+
+    carmen_pregnancy(&a).await?;
+    settle().await?;
+    assert_eq!(
+        carmen_as_alex_reads(&a, &group).await?,
+        before,
+        "recording the pregnancy changed what a lab reader sees"
+    );
+    assert_eq!(sensitive_flag().await?, Value::Null, "judged although pregnant");
+
+    let mut tx = a.rt.pool.begin().await?;
+    let episode: Uuid =
+        sqlx::query_scalar("select id from pregnancy_episode where profile_id = $1 and status = 'current'")
+            .bind(carmen)
+            .fetch_one(&mut *tx)
+            .await?;
+    log::retract(&mut tx, kinds::PREGNANCY_EPISODE, carmen, episode, "synthetic").await?;
+    tx.commit().await?;
+    settle().await?;
+    assert_eq!(
+        carmen_as_alex_reads(&a, &group).await?,
+        before,
+        "retracting the pregnancy changed what a lab reader sees"
+    );
+    assert_eq!(sensitive_flag().await?, json!("N"));
+    Ok(())
+}
+
+/// Issue 517: the timeline counts a flagged result for a reader with read:sensitive, but not while a
+/// recorded pregnancy leaves it unassessed.
+#[tokio::test]
+async fn the_timeline_counts_no_flag_a_recorded_pregnancy_leaves_unassessed() -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    alex_on_carmen(&a, &["read:summary", "read:labs", "read:sensitive"]).await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let n = ownhealth_normalize::normalize_row(
+        &mut tx,
+        &ownhealth_normalize::RowIn {
+            profile_id: carmen,
+            printed_name: "Hemoglobina",
+            printed_value: "11,5",
+            printed_unit: Some("g/dL"),
+            printed_range: Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"),
+            printed_flag: None,
+            timing: EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00")?),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?;
+    assert_eq!(n.observation.interpretation.as_deref(), Some("L"));
+    commit_observation(
+        &mut tx,
+        &n.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    tx.commit().await?;
+    let uri = "/profiles/carmen/timeline?types=lab";
+    let (s, before) = a.get("alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{before}");
+    carmen_pregnancy(&a).await?;
+    let (s, during) = a.get("alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{during}");
+    // the one draw says "1 flagged" before, and nothing during
+    assert_ne!(before, during, "the pregnancy left the flag counted: {during}");
+    // the control: a reader who sees no judgement of it is shown what the pregnancy's reader is
+    alex_on_carmen(&a, &["read:summary", "read:labs"]).await?;
+    let (s, lab) = a.get("alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{lab}");
+    assert_eq!(during, lab);
+    Ok(())
+}
+
+/// Issue 517: a flag the source sent stands where a pregnancy leaves a result unassessed, even when
+/// the general range stored another one: the timeline counts it then, as the results list shows it.
+#[tokio::test]
+async fn the_timeline_counts_the_flag_a_source_sent_for_a_result_a_pregnancy_covers() -> R {
+    use ownhealth_core::observations::{BoundsSource, CommitOptions, EffectiveTiming, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    alex_on_carmen(&a, &["read:summary", "read:labs", "read:sensitive"]).await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let mut n = ownhealth_normalize::normalize_row(
+        &mut tx,
+        &ownhealth_normalize::RowIn {
+            profile_id: carmen,
+            printed_name: "Hemoglobina",
+            printed_value: "13,0",
+            printed_unit: Some("g/dL"),
+            printed_range: Some("Mujeres: 12,0-16,0; 3er trimestre: 9,0-12,5"),
+            printed_flag: None,
+            timing: EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00")?),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?;
+    // stored as a FHIR result is whose source flagged it for her pregnancy
+    n.observation.printed_flag = Some("H".into());
+    let basis = n.observation.ref_basis.as_mut().expect("a lab row has a basis");
+    basis.source = BoundsSource::Received;
+    basis.pregnancy_range_sent = true;
+    assert_eq!(n.observation.interpretation.as_deref(), Some("N"));
+    commit_observation(
+        &mut tx,
+        &n.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    tx.commit().await?;
+    let uri = "/profiles/carmen/timeline?types=lab";
+    let (s, before) = a.get("alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{before}");
+    carmen_pregnancy(&a).await?;
+    let (s, during) = a.get("alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{during}");
+    assert_ne!(before, during, "the sent flag is not counted: {during}");
+    let (s, list) = a.get("alex", "/profiles/carmen/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list["items"][0]["interpretation"], json!("H"), "{list}");
+    Ok(())
+}
+
+/// Issue 517: the rows an agent proposes are shown by the rule of every held result. Without
+/// read:sensitive a row a band for pregnancy could judge reads unassessed, the same with and without
+/// a recorded pregnancy. With it, the row reads unassessed only where the pregnancy covers its date.
+#[tokio::test]
+async fn a_proposed_row_is_shown_with_the_pregnancy_applied() -> R {
+    use ownhealth_core::observations::EffectiveTiming;
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut c = a.conn().await?;
+    let mut rows = Vec::new();
+    for at in ["2026-05-12T00:00:00Z", "2025-05-12T00:00:00Z"] {
+        let n = ownhealth_normalize::normalize_row(
+            &mut c,
+            &ownhealth_normalize::RowIn {
+                profile_id: carmen,
+                printed_name: "Hemoglobina",
+                printed_value: "11,5",
+                printed_unit: Some("g/dL"),
+                printed_range: Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"),
+                printed_flag: None,
+                timing: EffectiveTiming::unspecified(chrono::DateTime::parse_from_rfc3339(at)?),
+                lang: "es",
+                specimen: None,
+                provider: None,
+                loinc: None,
+                method: None,
+                document_id: None,
+            },
+        )
+        .await?;
+        assert_eq!(n.observation.interpretation.as_deref(), Some("L"));
+        rows.push(json!({"observation": serde_json::to_value(&n.observation)?,
+            "checks": serde_json::to_value(&n.checks)?}));
+    }
+    let id = create_item(
+        &mut c,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(carmen),
+            kind: "agent_proposal".into(),
+            payload: json!({"kind": "observations", "rows": rows}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    drop(c);
+    let shown = async |scopes: &[&str]| -> anyhow::Result<Value> {
+        alex_on_carmen(&a, scopes).await?;
+        let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        Ok(v)
+    };
+    let flags = |v: &Value| [0, 1].map(|i| v["payload"]["rows"][i]["observation"]["interpretation"].clone());
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    let lab_before = shown(&lab).await?;
+    assert_eq!(flags(&lab_before), [Value::Null, Value::Null], "{lab_before}");
+    assert!(!lab_before.to_string().contains("assumed_not_pregnant"), "{lab_before}");
+    assert_eq!(flags(&shown(&full).await?), [json!("L"), json!("L")]);
+    carmen_pregnancy(&a).await?;
+    assert_eq!(shown(&lab).await?, lab_before, "the proposal tells the pregnancy apart");
+    let during = shown(&full).await?;
+    assert_eq!(flags(&during), [Value::Null, json!("L")], "{during}");
+    let covered = &during["payload"]["rows"][0];
+    assert_eq!(covered["observation"]["ref_low"], Value::Null, "{covered}");
+    let range: Vec<&Value> = covered["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|check| check["name"] == "range")
+        .map(|check| &check["reason"])
+        .collect();
+    assert_eq!(range, [&json!("range_parse")], "{covered}");
+    Ok(())
+}
+
+/// Issue 432: a re-derivation item of a result a band for pregnancy could judge has nothing to show a
+/// reader without read:sensitive, who reads that result unassessed: it is not listed, not counted,
+/// and answers as an unknown id does. Once granted read:sensitive the reader is shown it.
+#[tokio::test]
+async fn a_rederivation_of_a_result_a_pregnancy_band_could_judge_needs_read_sensitive() -> R {
     let a = app().await?;
     let carmen = a.family.profile("carmen");
     alex_on_carmen(&a, &["read:summary", "read:labs"]).await?;
-    let held = carmen_held_glucose(&a).await?;
+    let id = carmen_stored_glucose(&a).await?;
+    // as an earlier version stored it (rows are immutable: bypass the trigger)
     let mut tx = a.rt.pool.begin().await?;
-    ownhealth_core::review::accept(&mut tx, held, a.family.user("alex"), None).await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update observation set ref_basis = ref_basis - 'assumed_not_pregnant' where id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("set local session_replication_role = origin")
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(carmen), None).await?, 1);
     tx.commit().await?;
-    if pregnant {
-        carmen_pregnancy(&a).await?;
-    }
-    let mut tx = a.rt.pool.begin().await?;
-    ownhealth_normalize::rederive(&mut tx, Some(carmen), None).await?;
-    tx.commit().await?;
-    let item: Option<Uuid> = sqlx::query_scalar(
+    let item: Uuid = sqlx::query_scalar(
         "select id from review_item where profile_id = $1 and kind = 'rederive_diff' and status = 'open'",
     )
     .bind(carmen)
-    .fetch_optional(&a.rt.pool)
+    .fetch_one(&a.rt.pool)
     .await?;
     let (s, list) = a.get("alex", "/review?profile=carmen").await?;
     assert_eq!(s, StatusCode::OK, "{list}");
-    let (s, me) = a.get("alex", "/me").await?;
-    assert_eq!(s, StatusCode::OK, "{me}");
-    let id = item.unwrap_or_else(Uuid::new_v4);
-    let opened = a.get("alex", &format!("/review/{id}")).await?;
-    let dismissed = a.post("alex", &format!("/review/{id}/dismiss"), None).await?;
-    let shown = RederiveShown {
-        list: ids_and_instants_normalized(&list)?,
-        me_open: me["review_open"].clone(),
-        opened,
-        dismissed,
-    };
-    Ok((a, item, shown))
-}
-
-/// Issue 432: recording a pregnancy re-derives the results a band for pregnancy could judge, and
-/// the re-derivation queues a `rederive_diff` item. Alex, Carmen's caregiver without
-/// read:sensitive, reads those results unassessed, so the item shows him no entry. Its existence
-/// alone would tell him the pregnancy, so it is not listed, not counted, and opening or
-/// dismissing it answers as an unknown id does, the same as where no pregnancy is recorded. Once
-/// granted read:sensitive he is shown it.
-#[tokio::test]
-async fn a_rederive_a_pregnancy_caused_leaves_no_trace_without_read_sensitive() -> R {
-    let (a, item, pregnant) = rederived_in_pregnancy(true).await?;
-    let (_, _, control) = rederived_in_pregnancy(false).await?;
-    let item = item.expect("recording the pregnancy re-derived the result");
-    // what Alex is shown does not depend on the pregnancy
-    assert_eq!(pregnant, control, "the review queue tells the pregnancy apart");
-    assert!(!pregnant.list.contains("rederive_diff"), "{}", pregnant.list);
-    assert_eq!(pregnant.opened.0, StatusCode::NOT_FOUND, "{:?}", pregnant.opened);
-    assert_eq!(pregnant.dismissed.0, StatusCode::NOT_FOUND, "{:?}", pregnant.dismissed);
-    assert!(pregnant.me_open.is_i64(), "{:?}", pregnant.me_open);
+    assert!(!list.to_string().contains("rederive_diff"), "{list}");
+    let (s, opened) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{opened}");
+    let (s, dismissed) = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{dismissed}");
     assert_eq!(status_of(&a, item).await?, "open");
     // a reader with read:sensitive is shown it, and counts it
     alex_on_carmen(&a, &["read:summary", "read:labs", "read:sensitive"]).await?;
     let (s, listed) = a.get("alex", "/review?profile=carmen").await?;
     assert_eq!(s, StatusCode::OK, "{listed}");
-    assert!(
-        listed["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|i| i["id"] == json!(item)),
-        "{listed}"
-    );
     assert_eq!(listed["open_by_kind"]["rederive_diff"], json!(1), "{listed}");
     let (s, one) = a.get("alex", &format!("/review/{item}")).await?;
     assert_eq!(s, StatusCode::OK, "{one}");
+    Ok(())
+}
+
+/// Issue 517: a recheck of a held result answers a reviewer without read:sensitive the same before and
+/// after a pregnancy is recorded, whether they manage the profile or not, also when the source sent a
+/// flag that the general range contradicts. A reviewer with it is told that no range judges.
+#[tokio::test]
+async fn a_recheck_tells_of_a_pregnancy_only_with_read_sensitive() -> R {
+    let a = app().await?;
+    let item = carmen_held_glucose(&a).await?;
+    let high = json!([{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation",
+        "code": "H"}]}]);
+    sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{observation,fhir,interpretation}', $2) where id = $1",
+    )
+    .bind(item)
+    .bind(high)
+    .execute(&a.rt.pool)
+    .await?;
+    let recheck = async |role: &str, scopes: &[&str]| -> anyhow::Result<Value> {
+        sqlx::query("update profile_grant set role = $3 where user_id = $1 and profile_id = $2")
+            .bind(a.family.user("alex"))
+            .bind(a.family.profile("carmen"))
+            .bind(role)
+            .execute(&a.rt.pool)
+            .await?;
+        alex_on_carmen(&a, scopes).await?;
+        let (s, v) = a.post("alex", &format!("/review/{item}/recheck"), None).await?;
+        assert_eq!(s, StatusCode::OK, "{role}: {v}");
+        Ok(v)
+    };
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    let roles = ["guardian", "caregiver"];
+    let mut before = Vec::new();
+    for role in roles {
+        before.push(recheck(role, &lab).await?);
+    }
+    // the general range contradicts the sent flag: a check only a picked range gives
+    assert!(
+        before[0]["reasons"].to_string().contains("flag_mismatch"),
+        "{}",
+        before[0]
+    );
+    carmen_pregnancy(&a).await?;
+    for (role, before) in roles.into_iter().zip(&before) {
+        assert_eq!(
+            &recheck(role, &lab).await?,
+            before,
+            "{role}: the recheck tells the pregnancy apart"
+        );
+        let told = recheck(role, &full).await?;
+        let range: Vec<&Value> = told["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|check| check["name"] == "range")
+            .map(|check| &check["reason"])
+            .collect();
+        assert_eq!(range, [&json!("range_parse")], "{role}: {told}");
+    }
     Ok(())
 }
 
@@ -5992,13 +6295,12 @@ async fn held_in_pregnancy(pregnant: bool) -> anyhow::Result<HeldShown> {
     })
 }
 
-/// Issue 432: a result held for review was judged with the profile's facts. A pregnancy recorded
-/// on its date leaves it unjudged, with a failed range check; with none recorded it is judged on
-/// the range for women and says it assumed no pregnancy. A reviewer without read:sensitive is
-/// shown it unassessed in both: no flag, bounds, basis or picked range, no range check, and no
-/// reason only a range check gave. The list, the item, a recheck and, once accepted, the results
-/// read the same, byte for byte once ids and instants are normalized. With read:sensitive the item
-/// shows the stored checks.
+/// Issues 432 and 517: a result held for review is judged on the range for women and says it assumed no
+/// pregnancy, whether or not one is recorded. A reviewer without read:sensitive is shown it
+/// unassessed in both: no flag, bounds, basis or picked range, no range check, and no reason only a
+/// range check gave. The list, the item, a recheck and, once accepted, the results read the same,
+/// byte for byte once ids and instants are normalized. With read:sensitive the item reads unassessed
+/// where the pregnancy covers it, with the check that says why.
 #[tokio::test]
 async fn a_held_result_judged_in_a_pregnancy_reads_the_same_without_read_sensitive() -> R {
     let pregnant = held_in_pregnancy(true).await?;
@@ -6012,13 +6314,8 @@ async fn a_held_result_judged_in_a_pregnancy_reads_the_same_without_read_sensiti
             .map(|c| c["reason"].clone())
             .collect()
     };
-    // the stored judgements differ: the pregnancy's is unjudged, the control's assumed
-    assert_eq!(
-        range_reasons(&pregnant.stored_checks),
-        [json!("range_parse")],
-        "{}",
-        pregnant.stored_checks
-    );
+    // the pregnancy changes nothing the item stores
+    assert_eq!(pregnant.stored_checks, control.stored_checks);
     assert_eq!(
         range_reasons(&control.stored_checks),
         [json!("assumed_not_pregnant")],
@@ -6053,12 +6350,24 @@ async fn a_held_result_judged_in_a_pregnancy_reads_the_same_without_read_sensiti
             .any(|r| r == "range_parse"),
         "{one}"
     );
-    // a reviewer with read:sensitive is shown the checks the item stores
+    // a reviewer with read:sensitive is shown it unassessed, and why
     let a = &pregnant.app;
     alex_on_carmen(a, &["read:summary", "read:labs", "read:sensitive"]).await?;
     let (s, full) = a.get("alex", &format!("/review/{}", pregnant.item)).await?;
     assert_eq!(s, StatusCode::OK, "{full}");
-    assert_eq!(full["payload"]["checks"], pregnant.stored_checks, "{full}");
+    assert_eq!(
+        range_reasons(&full["payload"]["checks"]),
+        [json!("range_parse")],
+        "{full}"
+    );
+    assert_eq!(full["payload"]["observation"]["interpretation"], Value::Null, "{full}");
+    // where no pregnancy is recorded that reviewer is shown the judgement as stored
+    let a = &control.app;
+    alex_on_carmen(a, &["read:summary", "read:labs", "read:sensitive"]).await?;
+    let (s, full) = a.get("alex", &format!("/review/{}", control.item)).await?;
+    assert_eq!(s, StatusCode::OK, "{full}");
+    assert_eq!(full["payload"]["checks"], control.stored_checks, "{full}");
+    assert_eq!(full["payload"]["observation"]["interpretation"], json!("N"), "{full}");
     Ok(())
 }
 
@@ -6181,8 +6490,8 @@ async fn imported_in_pregnancy(pregnant: bool) -> anyhow::Result<RoutedShown> {
 /// without a recorded pregnancy. Importing the same lab row whose range check fails only under a
 /// pregnancy band auto-accepts for both pregnant and non-pregnant profiles; a reader without
 /// read:sensitive sees identical review lists, counts, bulk_accept results, pending documents and
-/// observations. The stored row for the pregnant profile still carries the full pregnancy
-/// judgement, which shows to readers with read:sensitive.
+/// observations. The stored row is the same too (issue 517), and a reader with read:sensitive reads
+/// it unassessed where the pregnancy covers it.
 #[tokio::test]
 async fn an_imported_result_with_a_pregnancy_range_routes_the_same_without_read_sensitive() -> R {
     let pregnant = imported_in_pregnancy(true).await?;
@@ -6215,12 +6524,11 @@ async fn an_imported_result_with_a_pregnancy_range_routes_the_same_without_read_
         "bulk_accept should accept the held row: {}",
         pregnant.held_bulk.1
     );
-    // the stored row of the pregnant profile keeps the full pregnancy judgement (unjudged, no
-    // assumed_not_pregnant), while the control row keeps the general range with assumed_not_pregnant
-    let (p_flag, p_low, p_high, p_basis) = pregnant.stored.expect("pregnant row auto-accepted");
-    assert_eq!((p_flag, p_low, p_high), (None, None, None), "{p_basis}");
-    assert_eq!(p_basis["pregnancy_range_sent"], json!(true), "{p_basis}");
-    assert_eq!(p_basis.get("assumed_not_pregnant"), None, "{p_basis}");
+    // the pregnancy changes nothing that is stored: the general range, with the assumption said
+    assert_eq!(
+        pregnant.stored, control.stored,
+        "the stored row depends on the pregnancy"
+    );
     let (c_flag, c_low, c_high, c_basis) = control.stored.expect("control row auto-accepted");
     assert_eq!(
         (c_flag.as_deref(), c_low, c_high),
@@ -6229,7 +6537,7 @@ async fn an_imported_result_with_a_pregnancy_range_routes_the_same_without_read_
     );
     assert_eq!(c_basis["pregnancy_range_sent"], json!(true), "{c_basis}");
     assert_eq!(c_basis["assumed_not_pregnant"], json!(true), "{c_basis}");
-    // a reader with read:sensitive sees the stored pregnancy judgement
+    // a reader with read:sensitive is shown it with the pregnancy applied
     let a = &pregnant.app;
     alex_on_carmen(a, &["read:summary", "read:labs", "read:sensitive"]).await?;
     let (s, sensitive_obs) = a.get("alex", "/profiles/carmen/observations").await?;
@@ -6325,8 +6633,8 @@ async fn a_change_card_shows_the_unassessed_checks_to_a_reviewer_without_read_se
 }
 
 /// Issue 432: a reader without read:sensitive is shown a man's results as judged, so a pregnancy
-/// recorded on his profile must not change them: the results list is the same before and after,
-/// once the re-derivation it queues has run.
+/// recorded on his profile must not change them: the results list is the same before and after a
+/// re-derivation.
 #[tokio::test]
 async fn a_pregnancy_recorded_on_a_male_profile_changes_nothing_without_read_sensitive() -> R {
     use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};

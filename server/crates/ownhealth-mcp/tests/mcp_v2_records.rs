@@ -3497,7 +3497,7 @@ fn field_values(v: &Value, key: &str, prefix: &str, out: &mut std::collections::
     }
 }
 
-/// What one pregnancy scenario of [`a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy`]
+/// What one pregnancy scenario of [`an_approved_correction_stores_the_same_row_whatever_the_pregnancy`]
 /// gave: the agent's answer, its observation search after approval (as sent, with only ids and
 /// instants normalized), the stored proposal, the row its approval stored, and the flag a token
 /// with `read:sensitive` reads.
@@ -3580,7 +3580,7 @@ async fn propose_in_pregnancy(pregnant: bool) -> anyhow::Result<ProposedInPregna
     let search_args = json!({"profile": "alex", "query": "Synthetic banded marker", "detail": "full"});
     let search = mcp.call("search_observations", search_args.clone()).await?;
     assert!(!search.is_error, "{}", search.sc);
-    // a token with read:sensitive reads the row as stored, in the search and in the trend
+    // a token with read:sensitive reads the row with the pregnancy applied, in the search and in the trend
     let group: String = sqlx::query_scalar("select alias_group from observation where id = $1")
         .bind(corrected)
         .fetch_one(&w.db.pool)
@@ -3620,14 +3620,14 @@ fn first_flag(data: &Value) -> Option<Value> {
     go(data)
 }
 
-/// Issue 432: an agent without `read:sensitive` is shown a judgement made without a recorded
-/// pregnancy, but what is stored, the proposal for the reviewer and the row its approval stores, is
-/// judged with the pregnancy the profile records. The two scenarios differ only by that pregnancy.
-/// The agent's answer is the same, and so is its observation search of the row, byte for byte once
-/// ids and instants are normalized: it reads the row unassessed in both. A token with
-/// `read:sensitive` reads each row as stored.
+/// Issues 432 and 517: an agent without `read:sensitive` is shown a judgement made without a recorded
+/// pregnancy, and the row its approval stores is judged that way too. The proposal keeps the checks
+/// judged with the pregnancy for a reviewer who may read it. The two scenarios differ only by that
+/// pregnancy. The agent's answer is the same, and so is its observation search of the row, byte for
+/// byte once ids and instants are normalized: it reads the row unassessed in both. A token with
+/// `read:sensitive` reads the row unassessed where the pregnancy covers it.
 #[tokio::test]
-async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() -> R {
+async fn an_approved_correction_stores_the_same_row_whatever_the_pregnancy() -> R {
     let pregnant = propose_in_pregnancy(true).await?;
     let control = propose_in_pregnancy(false).await?;
     // what the agent is shown does not depend on the pregnancy
@@ -3635,14 +3635,8 @@ async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() ->
     // the control is judged on the band for women and says what it assumed
     assert_eq!(control.row.0.as_deref(), Some("N"), "{:?}", control.row);
     assert_eq!(control.row.1, Some(true), "{:?}", control.row);
-    // the pregnancy's row: no band judges it, and it says no assumption
-    assert_eq!(pregnant.row.0, None, "judged on the band for women: {:?}", pregnant.row);
-    assert_ne!(
-        pregnant.row.1,
-        Some(true),
-        "stored as assumed not pregnant: {:?}",
-        pregnant.row
-    );
+    // and the pregnancy changes nothing that is stored
+    assert_eq!(pregnant.row, control.row, "the stored row depends on the pregnancy");
     // neither row gains a label: no row is hidden because a pregnancy judged it
     assert!(
         pregnant.row.2.is_empty() && control.row.2.is_empty(),
@@ -3667,7 +3661,7 @@ async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() ->
     );
     // and shows the row unassessed: found, with no flag
     assert_eq!(control.searched_flag, Some(Value::Null), "{}", control.search);
-    // a token with read:sensitive reads each row as stored: the data did not change
+    // a token with read:sensitive reads the pregnancy's row unassessed, and the other as stored
     assert_eq!(control.sensitive_flag, Some(json!("N")));
     assert_eq!(pregnant.sensitive_flag, Some(Value::Null));
     // and the trend says what the flag assumed, as the search does

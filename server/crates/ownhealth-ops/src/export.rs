@@ -546,6 +546,63 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
     .await
 }
 
+/// A result a recorded pregnancy leaves unassessed: its basis, the flag its source sent, and what
+/// names the part of its resource its value came from (its import reference and LOINC code).
+struct Unjudged {
+    basis: Option<ownhealth_normalize::RefBasis>,
+    sent: Option<String>,
+    import_ref: Option<String>,
+    loinc: Option<String>,
+}
+
+/// The results a recorded pregnancy leaves unassessed, by id. A stored result is judged as if no
+/// pregnancy were recorded (issue 517), so its FHIR form is left unjudged in the archive
+/// ([`ownhealth_normalize::unjudge_fhir`]).
+async fn unjudged_in_pregnancy(conn: &mut PgConnection, profile_id: Uuid) -> Result<HashMap<String, Unjudged>> {
+    type Judged = (
+        String,
+        Option<String>,
+        Option<Json<Option<ownhealth_normalize::RefBasis>>>,
+        Option<String>,
+        NaiveDate,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let days = ownhealth_normalize::PregnantDays::load(&mut *conn, profile_id, None).await?;
+    if days.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<Judged> = sqlx::query_as(
+        "select o.id::text, o.printed_ref_range, o.ref_basis, o.printed_flag, \
+                coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date), p.sex_at_birth, \
+                s.import_ref, o.loinc \
+         from observation o join profile p on p.id = o.profile_id left join src s on s.id = o.src_id \
+         where o.profile_id = $1",
+    )
+    .bind(profile_id)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, range, basis, printed_flag, day, sex, import_ref, loinc)| {
+            let basis = basis.and_then(|Json(basis)| basis);
+            let unjudged = days.covers(day)
+                && ownhealth_normalize::pregnancy_band_could_judge(range.as_deref(), basis.as_ref(), sex.as_deref());
+            unjudged.then(|| {
+                let sent = ownhealth_normalize::unjudged_flag(basis.as_ref(), printed_flag.as_deref());
+                let unjudged = Unjudged {
+                    basis,
+                    sent,
+                    import_ref,
+                    loinc,
+                };
+                (id, unjudged)
+            })
+        })
+        .collect())
+}
+
 /// [`export_profile`], holding only what `reach` allows.
 pub async fn export_profile_for<W: Write + Seek>(
     conn: &mut PgConnection,
@@ -728,6 +785,7 @@ pub async fn export_profile_for<W: Write + Seek>(
         (src, (base, document_id, part))
     })
     .collect();
+    let unjudged = unjudged_in_pregnancy(&mut *conn, profile_id).await?;
     for table in &fhir_tables {
         let log_kind = health_log::kind_for_table(table);
         let q = if let Some(spec) = log_kind {
@@ -838,6 +896,19 @@ pub async fn export_profile_for<W: Write + Seek>(
                     (_, fhir) => (fhir, src_id),
                 },
             };
+            let mut fhir = fhir;
+            if table == "observation"
+                && let Some(resource) = fhir.as_mut()
+                && let Some(u) = unjudged.get(&id)
+            {
+                ownhealth_normalize::unjudge_fhir(
+                    resource,
+                    u.basis.as_ref(),
+                    u.sent.as_deref(),
+                    u.import_ref.as_deref(),
+                    u.loinc.as_deref(),
+                );
+            }
             let mut res = match fhir {
                 Some(Value::Object(m)) => m,
                 _ => Map::new(),

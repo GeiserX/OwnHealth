@@ -723,7 +723,7 @@ struct JudgedChecks {
     unassessed: Vec<ChangeCheck>,
 }
 
-/// A proposed observation as it is stored, judged with every fact of the profile.
+/// A proposed observation as it is stored, judged as if no pregnancy were recorded.
 struct ObservationInput {
     observation: ObservationIn,
     timing: EffectiveTiming,
@@ -908,14 +908,14 @@ async fn observation_input(
             && old.loinc.as_deref() == loinc
             && requested_code.is_none_or(|code| Some(code) == old_code);
         let value = if keep_fields { None } else { corrected_value };
-        // the row is judged with every fact of the profile, a recorded pregnancy included
-        let normalized = normalize_correction_edited(conn, &inputs, old, value.clone(), edited("loinc"), true).await?;
-        checks = range_change_checks(&normalized.checks);
-        // a reader who may not read the profile's reproductive facts (the proposing agent, a
-        // reviewer) is shown the checks of a judgement without a recorded pregnancy: they never
-        // tell a date a pregnancy covers (issue 432)
-        let unaware = normalize_correction_edited(conn, &inputs, old, value, edited("loinc"), false).await?;
-        unassessed_checks = range_change_checks(&unaware.checks);
+        // the row is judged as if no pregnancy were recorded, as every stored row is (issue 517).
+        // Its checks are what a reader who may not read the profile's reproductive facts (the
+        // proposing agent, a reviewer) is shown: they never tell a date a pregnancy covers (issue 432)
+        let normalized = normalize_correction_edited(conn, &inputs, old, value.clone(), edited("loinc"), false).await?;
+        unassessed_checks = range_change_checks(&normalized.checks);
+        // any other reader is shown the checks a recorded pregnancy decides
+        let aware = normalize_correction_edited(conn, &inputs, old, value, edited("loinc"), true).await?;
+        checks = range_change_checks(&aware.checks);
         let judged = normalized.observation;
         let identity = DerivedIdentity::from_observation(&judged);
         let mut observation = if keep_fields {

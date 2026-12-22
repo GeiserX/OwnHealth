@@ -382,6 +382,7 @@ https://pubchem.ncbi.nlm.nih.gov/
 
 - The range **as printed** is stored per observation: low, high, text, and applicability text ("Mujeres: 12-16", "Männer", "Hommes", "3er trimestre"). Ranges are per lab, method, age, sex and pregnancy stage, so we never replace a printed range with a global one.
 - Conditioned ranges parse into `ref_ranges[]` with `applies_to {sex, age_min, age_max, pregnancy}`. We pick the applicable one from the profile's sex and age at `effective_at`. If none applies or the parse is ambiguous, the row goes to review.
+- A result is stored as judged with no pregnancy recorded, and says so when its report has a range for pregnancy. A recorded pregnancy is applied when the result is read: a reader with `read:sensitive` sees a result it covers as unassessed, because the trimester is not known. A reader without `read:sensitive` sees every result with a pregnancy range as unassessed, pregnant or not. A pregnancy therefore never changes a stored row or its id.
 - No printed range means no flag. The status rule pack sees `range: none`.
 - **Optional cited "optimal" ranges** (not scheduled): a YAML pack, off by default, each entry with a citation URL, population and date. Shown as a second, labelled band on charts. Never used for flags or status.
 
