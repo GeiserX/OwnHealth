@@ -2717,6 +2717,41 @@ async fn a_long_line_reaching_the_query_answers_not_covered_without_error() -> R
     Ok(())
 }
 
+/// An open gate reads the gVCF only when the calls VCF has no answer. A >1 MiB gVCF line that reaches the
+/// site still keeps the reference block under it from answering `ref`, as it does under a closed gate.
+#[tokio::test]
+async fn a_long_gvcf_line_keeps_its_block_from_answering_under_either_gate() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 210_000;
+    let elsewhere = VcfRow::new("chr17", at + 5_000, "A", "G", "0/1");
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    let long = VcfRow::new("chr17", at - 2, "AAAA", "A", "0/1").id(&"x".repeat(1_100_000));
+    for (slug, sample, fp, gvcf, want) in [
+        ("carmen", "DL-01", "2", vec![block.clone()], "ref"),
+        ("lucia", "DL-02", "1", vec![block.clone(), long], "not_covered"),
+    ] {
+        let raw = [
+            (
+                "calls_vcf".to_string(),
+                write_vcf(&format!("{slug}.vcf.gz"), std::slice::from_ref(&elsewhere), "SAMPLE")?,
+            ),
+            (
+                "gvcf".to_string(),
+                write_vcf(&format!("{slug}.g.vcf.gz"), &gvcf, "SAMPLE")?,
+            ),
+        ];
+        seed_legacy_raw(&e, &mut c, slug, sample, fp, &raw).await?;
+        let p = e.profile(slug);
+        for gate in [open(), closed()] {
+            let got = answer(&e, &mut c, p, &gate, hgvs(&chr17(at))).await;
+            assert_eq!(got, Ok(want.to_string()), "{slug} {gate:?}");
+        }
+    }
+    Ok(())
+}
+
 /// Control: a plain well-formed VCF with symbolic, breakend and spanning-deletion (`*`) ALTs still
 /// imports and answers.
 #[tokio::test]

@@ -431,6 +431,10 @@ fn call_at(
         None if span_reason(gate).is_none() => load_gvcf()?,
         None => None,
     };
+    // The same check as above, for a gVCF that an open gate reads only here.
+    if gvcf.as_deref().is_some_and(unreadable) {
+        return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
+    }
     let Some(gvcf) = gvcf else {
         return Ok(status("no_call", "absent", "variant_only_vcf_absence_unknown"));
     };
