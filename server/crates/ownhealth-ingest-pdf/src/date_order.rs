@@ -197,6 +197,8 @@ pub async fn set_date_order(
     let time_known = timing == ownhealth_core::archive::PrintedTiming::Exact;
     for item in open {
         let mut payload = item.payload.as_object().cloned().unwrap_or_default();
+        // an older item's checks may say a recorded pregnancy left it unjudged, which holds nothing now
+        ownhealth_core::review::settle_legacy_checks(&mut payload);
         let mut checks: Vec<Check> =
             serde_json::from_value(payload.get("checks").cloned().unwrap_or(Value::Null)).unwrap_or_default();
         // only rows the PDF import dated carry its `dates` check; any other row is not this choice's

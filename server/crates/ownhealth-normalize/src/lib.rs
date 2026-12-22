@@ -1086,7 +1086,7 @@ pub fn interpretation(x: &JudgeIn<'_>) -> (Option<String>, Vec<Check>) {
         checks.push(fail(
             "flag",
             "flag_mismatch",
-            format!("the printed pattern disagrees with the result in {}", py_repr(printed)),
+            format!("{PATTERN_DISAGREES} {}", py_repr(printed)),
         ));
         interp = None;
     }
@@ -1106,6 +1106,23 @@ pub fn interpretation(x: &JudgeIn<'_>) -> (Option<String>, Vec<Check>) {
         checks.push(ok("flag"));
     }
     (interp.map(String::from), checks)
+}
+
+/// How the one `flag` check that reads no range starts: a printed pattern against its own result.
+const PATTERN_DISAGREES: &str = "the printed pattern disagrees with the result in";
+
+/// Whether a stored check tells how the range judged the value: a `range` check, or a `flag` check
+/// that sets the printed flag beside the one the range gives, passed or failed. Read from the check as
+/// a review item holds it, so items queued by an earlier release are told apart too.
+pub fn check_tells_judgement(check: &Value) -> bool {
+    match check.get("name").and_then(Value::as_str) {
+        Some("range") => true,
+        Some("flag") => !check
+            .get("detail")
+            .and_then(Value::as_str)
+            .is_some_and(|detail| detail.starts_with(PATTERN_DISAGREES)),
+        _ => false,
+    }
 }
 
 /// True when `value`, in the canonical unit of `alias_group`, is outside that group's plausibility

@@ -2262,7 +2262,105 @@ async fn profile_export_leaves_a_result_a_pregnancy_covers_unjudged() -> R {
     assert_eq!(outside["interpretation"][0]["coding"][0]["code"], "L", "{outside}");
     let sent = exported(&sent.id.to_string());
     assert_eq!(sent["interpretation"][0]["coding"][0]["code"], "H", "{sent}");
+    // picked from the ranges its source sent, one of them for pregnancy: read back, it would judge again
+    assert!(sent.get("referenceRange").is_none(), "{sent}");
     assert!(outside["referenceRange"][0].get("low").is_some(), "{outside}");
+    Ok(())
+}
+
+/// A guardian without read:sensitive exports a result a pregnancy could change unassessed, whether or
+/// not one is recorded: its FHIR form does not tell the two apart.
+#[tokio::test]
+async fn an_export_without_read_sensitive_tells_no_pregnancy_apart() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::observations::EffectiveTiming;
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (guardian export)").await?;
+    let (pid, alex) = (family.profile("carmen"), family.user("alex"));
+    sqlx::query("update profile_grant set role = 'guardian', categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(alex)
+        .bind(pid)
+        .bind(&["read:summary", "read:labs"][..])
+        .execute(&mut *tx)
+        .await?;
+    let range = "Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0";
+    let mut n = ownhealth_normalize::normalize_row(
+        &mut tx,
+        &ownhealth_normalize::RowIn {
+            profile_id: pid,
+            printed_name: "Hemoglobina",
+            printed_value: "11,5",
+            printed_unit: Some("g/dL"),
+            printed_range: Some(range),
+            printed_flag: None,
+            timing: EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00")?),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?;
+    assert_eq!(n.observation.interpretation.as_deref(), Some("L"));
+    // its source sent a flag of its own, which no reader without read:sensitive is shown either
+    n.observation.printed_flag = Some("H".into());
+    n.observation.ref_basis.as_mut().expect("a lab row has a basis").source =
+        ownhealth_core::observations::BoundsSource::Received;
+    commit_observation(
+        &mut tx,
+        &n.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let perm = effective_permission(&mut tx, &Principal::session(alex, family.household_id), pid).await?;
+    tx.commit().await?;
+    let exported = async |reach: ExportReach| -> anyhow::Result<Value> {
+        let mut out = Cursor::new(Vec::new());
+        let mut c = db.pool.acquire().await?;
+        export_profile_for(&mut c, &blobs, pid, &mut out, "zip", reach).await?;
+        let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+        let rows = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+        Ok(rows
+            .into_iter()
+            .find(|r| r["referenceRange"][0]["text"] == range)
+            .expect("the result is exported"))
+    };
+    let guardian = ExportReach::of(&perm);
+    let before = exported(guardian).await?;
+    let full = exported(ExportReach::FULL).await?;
+    assert_eq!(full["interpretation"][0]["coding"][0]["code"], "L", "{full}");
+    let mut c = db.pool.acquire().await?;
+    log::add(
+        &mut c,
+        kinds::PREGNANCY_EPISODE,
+        pid,
+        json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+            .as_object()
+            .expect("object"),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    drop(c);
+    let covered = exported(ExportReach::FULL).await?;
+    assert_eq!(covered["interpretation"][0]["coding"][0]["code"], "H", "{covered}");
+    assert_eq!(
+        exported(guardian).await?,
+        before,
+        "the archive tells the pregnancy apart"
+    );
+    assert!(before.get("interpretation").is_none(), "{before}");
+    assert!(before["referenceRange"][0].get("low").is_none(), "{before}");
     Ok(())
 }
 
@@ -2416,6 +2514,7 @@ async fn cr7_observation_link_skips_unexported_documents_and_counts_written_only
         cycle: false,
         cycle_cgm: false,
         wearables: (true, true),
+        ..ExportReach::FULL
     };
     let manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     assert_eq!(manifest["counts"]["ownhealth/observation_link"], 1, "{manifest}");
@@ -2564,6 +2663,7 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
         cycle: true,
         cycle_cgm: false,
         wearables: (false, false),
+        ..ExportReach::FULL
     };
     let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
@@ -2598,6 +2698,7 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
         cycle: true,
         cycle_cgm: true,
         wearables: (false, false),
+        ..ExportReach::FULL
     };
     let _manifest_full = export_profile_for(&mut conn, &blobs, pid, &mut out_full, "zip", reach_full).await?;
     let mut z_full = zip::ZipArchive::new(Cursor::new(out_full.into_inner()))?;
@@ -2663,6 +2764,7 @@ async fn option_a_zip_export_keeps_ordinary_cgm_document_without_wearables_scope
         cycle: true,
         cycle_cgm: false,
         wearables: (false, false),
+        ..ExportReach::FULL
     };
     let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
@@ -2734,6 +2836,7 @@ async fn cr_zip_export_omits_daily_observations_for_redacted_daily_doc() -> R {
         cycle: false,
         cycle_cgm: false,
         wearables: (true, true),
+        ..ExportReach::FULL
     };
     let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
@@ -2801,6 +2904,7 @@ async fn cr_zip_export_omits_daily_observations_for_hidden_cycle_source_id() -> 
         cycle: false,
         cycle_cgm: false,
         wearables: (true, true),
+        ..ExportReach::FULL
     };
     let manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     let counts = manifest["counts"].as_object().context("counts")?;
@@ -2918,6 +3022,7 @@ async fn cr_zip_export_omits_daily_csv_blob_and_doc_ref_for_hidden_cycle_source_
         cycle: false,
         cycle_cgm: false,
         wearables: (true, true),
+        ..ExportReach::FULL
     };
     let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
@@ -3051,6 +3156,7 @@ async fn cr_zip_export_omits_daily_csv_for_hidden_cycle_in_method_key_or_version
         cycle: false,
         cycle_cgm: false,
         wearables: (true, true),
+        ..ExportReach::FULL
     };
     let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
@@ -3134,6 +3240,7 @@ async fn cr_zip_export_redacts_hidden_cycle_id_in_profile_display_name() -> R {
         cycle: false,
         cycle_cgm: false,
         wearables: (true, true),
+        ..ExportReach::FULL
     };
     let manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;

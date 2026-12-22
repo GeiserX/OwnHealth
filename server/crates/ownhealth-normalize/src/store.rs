@@ -227,12 +227,13 @@ pub fn unjudged_flag(basis: Option<&RefBasis>, printed_flag: Option<&str>) -> Op
     basis.and_then(|basis| stored_flag(None, basis, printed_flag))
 }
 
-/// Leave the FHIR form of a result unjudged for an export, where a recorded pregnancy covers its
-/// date: no flag but the one its source sent (`sent`, [`unjudged_flag`]), which a range may have
-/// replaced in the stored form, and no bounds picked from a printed range. The text of a printed
-/// range stays, and so do ranges a source sent, which say whom they apply to, so reading the export
-/// back judges the result again. Only the part the row's value came from (`import_ref`, `loinc`)
-/// holds its judgement: another component keeps what its source sent.
+/// Leave the FHIR form of a result unjudged for an export: no flag but the one its source sent
+/// (`sent`, [`unjudged_flag`]), which a range may have replaced in the stored form, and no bounds. The
+/// text of a range that names its own band for pregnancy stays, so reading the export back reads that
+/// band again. A range picked from several a source sent goes whole: the row holds only that one, so
+/// neither its bounds nor its text says that one for pregnancy was sent beside it, and reading either
+/// back would judge the result. Only the part the row's value came from (`import_ref`, `loinc`) holds
+/// its judgement: another component keeps what its source sent.
 pub fn unjudge_fhir(
     resource: &mut Value,
     basis: Option<&RefBasis>,
@@ -255,8 +256,9 @@ pub fn unjudge_fhir(
             part.shift_remove("interpretation");
         }
     }
-    let received = basis.is_some_and(|basis| basis.source == BoundsSource::Received);
-    if !received && let Some(Value::Array(ranges)) = part.get_mut("referenceRange") {
+    if basis.is_some_and(|basis| basis.pregnancy_range_sent) {
+        part.shift_remove("referenceRange");
+    } else if let Some(Value::Array(ranges)) = part.get_mut("referenceRange") {
         for range in ranges.iter_mut().filter_map(Value::as_object_mut) {
             range.shift_remove("low");
             range.shift_remove("high");
@@ -2585,10 +2587,9 @@ fn sent_pregnancy_repick(
             r.printed_ref_range.as_deref(),
             r.ref_applies.as_ref(),
         );
-    // bounds sent beside a range for pregnancy stay as evidence where a recorded one leaves nothing
-    // to pick: the bit above leaves them unjudged. Received bounds are cleared only when the resource
-    // is known to be the one sent, which a row stored before migration 1804 does not say
-    let evidence = !for_some || r.source_fhir.is_none() || (for_pregnancy && ctx.pregnant());
+    // received bounds are cleared only when the resource is known to be the one sent, which a row
+    // stored before migration 1804 does not say; bounds sent beside a range for pregnancy alone stay
+    let evidence = !for_some || r.source_fhir.is_none();
     if same || keep || (picked == crate::SentRange::default() && evidence) {
         return Ok(Some((r.clone(), basis)));
     }
@@ -2601,6 +2602,57 @@ fn sent_pregnancy_repick(
     repicked.unit_cleared = basis.unit_cleared;
     repicked.pregnancy_range_sent = basis.pregnancy_range_sent;
     Ok(Some((row, repicked)))
+}
+
+/// [`sent_pregnancy_repick`] for a row that replaced a received one and kept its range: a person
+/// corrected the value, so the row's source is theirs and it holds no resource. The range is picked
+/// from the resource of the nearest FHIR row it replaces, for the profile as it is now and on the
+/// date that row has: a correction that moves the date keeps the received range, so only a corrected
+/// sex or birth date picks another. A range or bounds that person typed, or cleared, are never
+/// received ones, so never picked again; a row with neither a basis nor bounds does not say which,
+/// and stays.
+async fn corrected_sent_repick(
+    conn: &mut PgConnection,
+    r: &Observation,
+    basis: &RefBasis,
+    sex_at_birth: Option<&str>,
+    birth_date: Option<NaiveDate>,
+) -> Result<Option<(Observation, RefBasis)>> {
+    #[derive(sqlx::FromRow)]
+    struct Sent {
+        #[sqlx(flatten)]
+        o: Observation,
+        src_import_ref: Option<String>,
+    }
+    let says_range = r.basis().is_some() || r.ref_low.is_some() || r.ref_high.is_some();
+    if basis.source != BoundsSource::Received || r.supersedes.is_none() || !says_range {
+        return Ok(None);
+    }
+    let sent: Option<Sent> = sqlx::query_as(
+        "with recursive chain(id, supersedes, depth) as ( \
+           select id, supersedes, 0 from observation where id = $1 \
+           union all select o.id, o.supersedes, c.depth + 1 from observation o join chain c on o.id = c.supersedes) \
+         select o.*, s.import_ref as src_import_ref from chain c join observation o on o.id = c.id \
+         join src s on s.id = o.src_id where c.depth > 0 and s.kind = 'fhir_import' order by c.depth limit 1",
+    )
+    .bind(r.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(sent) = sent else {
+        return Ok(None);
+    };
+    let ctx = JudgingContext::new(sent.o.timing(), sex_at_birth, birth_date);
+    // the corrected row, with the resource and the code that find the ranges its value was sent with.
+    // One from before migration 1804 is read as its evidence gives it, and clears no range, as for the
+    // received row itself
+    let legacy = legacy_sent(&mut *conn, &sent.o).await?;
+    let row = Observation {
+        source_fhir: sent.o.source_fhir,
+        fhir: legacy.unwrap_or(sent.o.fhir),
+        loinc: sent.o.loinc,
+        ..r.clone()
+    };
+    sent_pregnancy_repick(&row, sent.src_import_ref.as_deref(), basis, &ctx)
 }
 
 /// Whether the unit of a kept reference bound is known or cannot be told.
@@ -3473,8 +3525,9 @@ pub fn judge<'c>(
 /// of `printed_ref_range`, or another of the ranges a FHIR source sent (never hand-typed bounds).
 /// Only current rows are touched (a provisional row waits for its final report). One `rederive_diff`
 /// review item lists what changed, and each touched profile gets a `state.rebuild` job. Returns
-/// the changed count.
+/// the changed count. Runs that touch the same profile take turns ([`lock_rederivation`]).
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {
+    lock_rederivation(&mut *conn, profile_id).await?;
     // the queued archive rows first: an accept locks its review item before the observations it writes
     refresh_archive_rows(&mut *conn, profile_id).await?;
     let version = derivation_version();
@@ -3536,7 +3589,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let repicked = if fhir_import {
             sent_pregnancy_repick(r, row.src_import_ref.as_deref(), &basis, &ctx)?
         } else {
-            None
+            corrected_sent_repick(&mut *conn, r, &basis, row.sex_at_birth.as_deref(), row.birth_date).await?
         };
         let (ranged, basis) = match repicked {
             Some((ranged, basis)) => (Some(ranged), basis),
@@ -3794,6 +3847,26 @@ async fn refresh_archive_rows(conn: &mut PgConnection, profile_id: Option<Uuid>)
         sqlx::query("update review_item set payload = jsonb_set(payload, '{observation}', $2) where id = $1")
             .bind(id)
             .bind(serde_json::to_value(&fresh).map_err(|e| Error::Invalid(e.to_string()))?)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Hold the re-derivation of `profile_id`, or of every profile, until the transaction ends. A second
+/// run of the same profile waits here, before it reads a row: one that waited on a row the first run
+/// was replacing would find it replaced, and skip the row that took its place, which the first run may
+/// have judged on a sex or birth date corrected since. Only re-derivations take this lock, first on
+/// their path but for the profile locks a caller holds.
+async fn lock_rederivation(conn: &mut PgConnection, profile_id: Option<Uuid>) -> Result<()> {
+    let every = match profile_id {
+        Some(_) => "select pg_advisory_xact_lock_shared(hashtextextended('normalize.rederive.run', 0))",
+        None => "select pg_advisory_xact_lock(hashtextextended('normalize.rederive.run', 0))",
+    };
+    sqlx::query(every).execute(&mut *conn).await?;
+    if let Some(profile_id) = profile_id {
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('normalize.rederive.run:' || $1::uuid::text, 0))")
+            .bind(profile_id)
             .execute(&mut *conn)
             .await?;
     }

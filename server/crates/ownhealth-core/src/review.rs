@@ -383,12 +383,36 @@ fn timing_at(
 }
 
 /// The calendar date a result a review payload holds is stored with when it is accepted as it stands
-/// ([`payload_timing`]): the date its reference range is judged on. An agent's proposed row carries no
-/// precision, so it is dated as an unspecified one. None when the payload holds no readable instant.
+/// ([`payload_timing`], or [`legacy_measured`] for an older one): the date its reference range is
+/// judged on. An agent's proposed row carries no precision, so it is dated as an unspecified one. None
+/// when the payload holds no readable instant.
 pub fn payload_date(payload: &Value) -> Option<chrono::NaiveDate> {
     let at = crate::pyjson::parse_datetime(payload.get("observation")?.get("effective_at")?.as_str()?).ok()?;
     let precision = payload_precision(payload).ok()?;
-    Some(timing_at(payload, at, precision, false).calendar_date())
+    let timing = legacy_measured(payload, precision).unwrap_or_else(|| timing_at(payload, at, precision, false));
+    Some(timing.calendar_date())
+}
+
+/// The time a FHIR result queued before payloads carried a precision was measured, as its resource
+/// states it. None when the payload has a precision, or the resource states only when it was issued.
+fn legacy_measured(payload: &Value, precision: EffectivePrecision) -> Option<EffectiveTiming> {
+    if precision != EffectivePrecision::Unspecified || payload["src"]["kind"] != "fhir_import" {
+        return None;
+    }
+    let resource = payload["observation"]
+        .get("fhir")
+        .filter(|r| r["resourceType"] == "Observation")?;
+    crate::fhir::time::observation_timing(resource)
+        .filter(|measured| measured.precision() != EffectivePrecision::Unspecified)
+}
+
+/// An item queued before results were stored as judged with no pregnancy recorded (issue 517) holds
+/// two lists of checks: `checks`, with a recorded pregnancy applied, and `routing_checks`, without
+/// one. The second is what every item stores as `checks` now, so it takes its place.
+pub fn settle_legacy_checks(payload: &mut Map<String, Value>) {
+    if let Some(checks) = payload.shift_remove("routing_checks").filter(Value::is_array) {
+        payload.insert("checks".into(), checks);
+    }
 }
 
 /// Apply the auto-accept rule to one fact: commit it, or queue it for a person.
@@ -708,12 +732,8 @@ async fn accept_candidate(
     let (mut obs, edited, reread) = edit.apply_with_archive(obs, precision, archive_reexpression)?;
     let mut timing = payload_timing(payload, &obs, precision, edited.contains("effective_at"));
     // Recover a legacy measurement time without replacing a reviewer edit or promoting issued.
-    if payload["src"]["kind"] == "fhir_import"
-        && precision == EffectivePrecision::Unspecified
-        && !edited.contains("effective_at")
-        && let Some(resource) = received.get("fhir").filter(|r| r["resourceType"] == "Observation")
-        && let Some(measured) = crate::fhir::time::observation_timing(resource)
-        && measured.precision() != EffectivePrecision::Unspecified
+    if !edited.contains("effective_at")
+        && let Some(measured) = legacy_measured(payload, precision)
     {
         timing = measured;
         obs.effective_at = timing.at();
@@ -1414,5 +1434,25 @@ mod tests {
         assert_eq!(dated(late, json!({"effective_precision": "exact"})), is("2026-03-02"));
         assert_eq!(dated(late, json!({})), is("2026-03-01"));
         assert_eq!(payload_date(&json!({"observation": {}})), None);
+    }
+
+    /// A FHIR result queued before payloads carried a precision is dated by the time its resource
+    /// states, as its accept recovers it, and by the UTC date when the resource states none.
+    #[test]
+    fn a_held_fhir_result_without_a_precision_has_the_date_its_resource_states() {
+        let dated = |fhir: Value| {
+            payload_date(&json!({"src": {"kind": "fhir_import"},
+                "observation": {"effective_at": "2026-03-01T22:30:00Z", "fhir": fhir}}))
+            .map(|date| date.to_string())
+        };
+        let late = "2026-03-02T00:30:00+02:00";
+        assert_eq!(
+            dated(json!({"resourceType": "Observation", "effectiveDateTime": late})).as_deref(),
+            Some("2026-03-02")
+        );
+        assert_eq!(
+            dated(json!({"resourceType": "Observation", "issued": late})).as_deref(),
+            Some("2026-03-01")
+        );
     }
 }

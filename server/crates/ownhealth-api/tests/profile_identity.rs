@@ -982,6 +982,49 @@ async fn lock_wait(env: &Env) -> anyhow::Result<bool> {
     Ok(false)
 }
 
+/// Two re-derivations of one profile take turns: the second reads the rows the first one stored, so a
+/// flag the first gave on facts corrected since is judged again, and not skipped as replaced.
+#[tokio::test]
+async fn a_second_rederivation_reads_the_rows_the_first_one_stored() -> R {
+    let env = Env::new(true).await?;
+    let alex = env.profile("alex");
+    let range = "Women: 12.0 - 16.0; Men: 13.5 - 17.5";
+    store_result(&env, alex, "Hemoglobin", "13.0", "g/dL", range).await?;
+    assert_eq!(flag_of(&env, alex, "Hemoglobin").await?.as_deref(), Some("L"));
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(alex)
+        .execute(env.pool())
+        .await?;
+    let mut first = env.pool().begin().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut first, Some(alex), None).await?, 1);
+    // the flag a run that read the earlier sex stores (rows are immutable: bypass the trigger)
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *first)
+        .await?;
+    sqlx::query(
+        "update observation set interpretation = 'L' where profile_id = $1 and printed_name = 'Hemoglobin' \
+         and status = 'current' and superseded_at is null",
+    )
+    .bind(alex)
+    .execute(&mut *first)
+    .await?;
+    sqlx::query("set local session_replication_role = origin")
+        .execute(&mut *first)
+        .await?;
+    let pool = env.pool().clone();
+    let second = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let changed = ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+        tx.commit().await?;
+        anyhow::Ok(changed)
+    });
+    assert!(lock_wait(&env).await?, "the second run waits for the first");
+    first.commit().await?;
+    assert_eq!(second.await??, 1, "the second run skipped the row the first one stored");
+    assert_eq!(flag_of(&env, alex, "Hemoglobin").await?.as_deref(), Some("N"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_claim_that_lands_while_a_guardian_waits_ends_the_correction() -> R {
     let env = Env::new(true).await?;

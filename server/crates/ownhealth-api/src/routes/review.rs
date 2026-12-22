@@ -384,7 +384,9 @@ async fn show_held_row(
     let Some(row) = row.as_object_mut() else {
         return Ok(());
     };
-    let mut withhold = false;
+    ownhealth_core::review::settle_legacy_checks(row);
+    // whether the result is shown unassessed, and whether a recorded pregnancy is why
+    let (mut withhold, mut covered) = (false, false);
     if let Some(observation) = row.get_mut("observation").and_then(Value::as_object_mut) {
         let category = observation
             .get("category")
@@ -410,24 +412,19 @@ async fn show_held_row(
                 );
                 ownhealth_normalize::withhold_held_assessment(observation);
                 observation.insert("interpretation".into(), json!(flag));
-                if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
-                    checks.retain(|check| check.get("name").and_then(Value::as_str) != Some("range"));
-                    checks.push(
-                        serde_json::to_value(ownhealth_normalize::pregnancy_unjudged_check()).map_err(Error::from)?,
-                    );
-                }
+                (withhold, covered) = (true, true);
             }
         } else if banded {
             ownhealth_normalize::withhold_held_assessment(observation);
             withhold = true;
-            withheld.any = true;
         }
     }
-    // a withheld result's range checks go, with the reasons only they gave; every other failed check
-    // of the item keeps its reason
+    withheld.any |= withhold;
+    // the checks that tell how the range judged an unassessed result go, with the reasons only they
+    // gave; every other failed check of the item keeps its reason
     if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
         checks.retain(|check| {
-            let range = withhold && check.get("name").and_then(Value::as_str) == Some("range");
+            let range = withhold && ownhealth_normalize::check_tells_judgement(check);
             if check.get("ok").and_then(Value::as_bool) != Some(true) {
                 let reason = check
                     .get("reason")
@@ -443,6 +440,12 @@ async fn show_held_row(
             }
             !range
         });
+        if covered {
+            let why = ownhealth_normalize::pregnancy_unjudged_check();
+            withheld.failed = true;
+            withheld.kept.extend(why.reason.clone());
+            checks.push(serde_json::to_value(why).map_err(Error::from)?);
+        }
     }
     Ok(())
 }
