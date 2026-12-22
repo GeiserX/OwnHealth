@@ -142,8 +142,8 @@ pub struct MedicationIn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // boxed: RecordIn holds every kind, and a schedule's two lists would make the medication variant too large
     pub schedule: Option<Box<MedSchedule>>,
-    // Migration 1101, left out the same way. The person's own choice, never advice; it stays out of
-    // the state body.
+    // Migration 1101, left out of the column list when absent. The person's own choice, never advice; it
+    // stays out of the state body.
     /// keep | stop | do_not_repurchase
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,

@@ -8,19 +8,19 @@ alter table medication_statement
 
 -- A server from before this column can still be running and correct a medicine: it writes the new
 -- version without naming `schedule`. The default marks that insert, and the trigger puts the days and
--- times of the replaced version in its place while the schedule text stays the same. New text replaces
--- them, as it does when a person accepts a proposal. The check above runs after the trigger and refuses
--- the marker, so it is never stored. This server always names the column, so a cleared schedule stays
--- cleared. ENABLE ALWAYS: a load that turns triggers off (session_replication_role = replica) gets the
--- same default.
+-- times of the replaced version in its place while the schedule text stays the same, apart from the
+-- space around it. New text replaces them, as it does when a person accepts a proposal. The check above
+-- runs after the trigger and refuses the marker, so it is never stored. This server always names the
+-- column, so a cleared schedule stays cleared. ENABLE ALWAYS: a load that turns triggers off
+-- (session_replication_role = replica) gets the same default.
 alter table medication_statement alter column schedule set default '"omitted"'::jsonb;
 
 create function oh_medication_schedule_omitted() returns trigger language plpgsql as $$
 begin
   new.schedule := (
-    select p.schedule from medication_statement p
+    select p.schedule from public.medication_statement p
     where p.id = new.supersedes
-      and btrim(coalesce(p.schedule_text, '')) = btrim(coalesce(new.schedule_text, '')));
+      and btrim(coalesce(p.schedule_text, ''), E' \t\n\x0b\f\r') = btrim(coalesce(new.schedule_text, ''), E' \t\n\x0b\f\r'));
   return new;
 end $$;
 

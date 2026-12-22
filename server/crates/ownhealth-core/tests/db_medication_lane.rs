@@ -142,6 +142,7 @@ async fn an_older_server_does_not_drop_the_saved_days_and_times() -> R {
     let saved = json!({"days": ["mon"], "times": ["08:00"]});
     for (replaces, text, want) in [
         (true, "once a week", &saved),
+        (true, "once a week\n", &saved),
         (true, "every Friday", &Value::Null),
         (false, "once a week", &Value::Null),
     ] {
@@ -157,7 +158,7 @@ async fn an_older_server_does_not_drop_the_saved_days_and_times() -> R {
         .bind(text)
         .fetch_one(&mut *c)
         .await?;
-        assert_eq!(&written, want, "replaces a version: {replaces}, {text}");
+        assert_eq!(&written, want, "replaces a version: {replaces}, {text:?}");
     }
     Ok(())
 }
