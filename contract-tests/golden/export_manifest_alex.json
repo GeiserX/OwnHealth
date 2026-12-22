@@ -23,6 +23,7 @@
     "ownhealth/genome_dataset": "int",
     "ownhealth/genome_event": "int",
     "ownhealth/genome_finding": "int",
+    "ownhealth/genome_finding_withdrawal": "int",
     "ownhealth/medication_label": "int",
     "ownhealth/note": "int",
     "ownhealth/note_quote": "int",

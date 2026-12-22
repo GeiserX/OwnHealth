@@ -389,6 +389,22 @@ fn not_granted() -> Error {
     Error::access_denied("profile_not_granted", "Profile not available.")
 }
 
+#[cfg(any(test, feature = "testing"))]
+tokio::task_local! {
+    static GRANT_LOOKUPS: std::cell::Cell<usize>;
+}
+
+/// Runs `f` while counting `effective_permission` grant lookups made in this task.
+#[cfg(any(test, feature = "testing"))]
+pub async fn count_grant_lookups<F: std::future::Future>(f: F) -> (F::Output, usize) {
+    GRANT_LOOKUPS
+        .scope(std::cell::Cell::new(0), async move {
+            let out = f.await;
+            (out, GRANT_LOOKUPS.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 /// The permission `principal` has on one profile. `AccessDenied` when there is none.
 pub async fn effective_permission(
     conn: &mut PgConnection,
@@ -406,6 +422,8 @@ pub async fn effective_permission(
     {
         return Err(not_granted());
     }
+    #[cfg(any(test, feature = "testing"))]
+    let _ = GRANT_LOOKUPS.try_with(|count| count.set(count.get() + 1));
     let grant: Option<(String, Vec<String>, bool)> = sqlx::query_as(
         "select role, categories, break_glass from profile_grant where user_id = $1 and profile_id = $2 \
          and (expires_at is null or expires_at > clock_timestamp())",

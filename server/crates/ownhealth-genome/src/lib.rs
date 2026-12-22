@@ -7,6 +7,7 @@
 pub mod clinvar;
 pub mod clinvar_fetch;
 pub mod couple;
+mod extents;
 pub mod findings;
 pub mod ingest;
 pub mod lookup;
@@ -14,6 +15,7 @@ pub mod schema;
 pub mod sensitive;
 pub mod synthetic;
 pub mod vcf;
+pub mod withdrawal;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;

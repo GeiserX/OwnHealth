@@ -734,3 +734,32 @@ fn comparison_wording_covers_the_language_registry() -> R {
     assert!(violations.is_empty(), "{violations:?}");
     Ok(())
 }
+
+/// A finding the person withdrew takes its ClinVar events out of the REST history too, and a restore
+/// brings them back (`withdrawal.rs`).
+#[tokio::test]
+async fn a_withdrawn_finding_leaves_the_event_history() -> R {
+    let e = env().await?;
+    let alex = e.fam.profile("alex");
+    let mut c = e.db.pool.acquire().await?;
+    let fact_id: String = sqlx::query_scalar(
+        "select fact_id from genome_finding where profile_id = $1 and gene = 'CFTR' and status = 'current' limit 1",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    let (_, body) = e.get("alex", "/api/profiles/alex/genome/events").await?;
+    assert!(genes(&body).contains(&"CFTR".to_string()), "{body}");
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &fact_id, "a lab artefact", None).await?;
+    let (status, body) = e.get("alex", "/api/profiles/alex/genome/events").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!genes(&body).contains(&"CFTR".to_string()), "{body}");
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &fact_id, wid, None).await?;
+    let (_, body) = e.get("alex", "/api/profiles/alex/genome/events").await?;
+    assert!(genes(&body).contains(&"CFTR".to_string()), "{body}");
+    Ok(())
+}

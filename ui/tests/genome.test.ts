@@ -1,8 +1,10 @@
 // The Genome screen's PGx gene grid and its chip note, in both languages.
 import { test } from 'node:test';
+import { dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
 import assert from 'node:assert/strict';
+import { groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { COVERAGE_REASONS, genomeEmpty, gridCall, limitLines, rawGenomeFile, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
+import { COVERAGE_REASONS, draftAfterSubmit, genomeEmpty, gridCall, limitLines, rawGenomeFile, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
 
 const tr = (lang: 'en' | 'es') => (k: string) => (dict[lang] as Record<string, string>)[k] ?? k;
 const en = tr('en');
@@ -16,6 +18,18 @@ const row = (extra: Partial<GridRow>): GridRow => ({
 	coverage: { state: 'assessed', reason: null },
 	sv_coverage: null,
 	...extra
+});
+
+test('file sizes reach gigabytes, and a dataset that names no file is left out of the file list', () => {
+	assert.equal(dataSize(null), '');
+	assert.equal(dataSize(500), '1 KB');
+	assert.equal(dataSize(5 * 1048576), '5.0 MB');
+	assert.equal(dataSize(90 * 1073741824), '90.0 GB');
+	const named = { files: [{ role: 'calls_vcf', path: 'vcf/s.vcf.gz' }], inputs: [] };
+	const inputsOnly = { files: [], inputs: [{ kind: 'cram', path: '/data/s.cram' }] };
+	const old = { files: [], inputs: [] };
+	assert.deepEqual(datasetsWithFiles([named, old, inputsOnly]), [named, inputsOnly]);
+	assert.deepEqual(datasetsWithFiles(undefined), []);
 });
 
 test('an absence on partial coverage reads as partial with its reason, never as an assessed negative', () => {
@@ -100,6 +114,75 @@ test('the stale texts name the OwnGenome command that re-runs the out-of-date st
 	}
 });
 
+test('one HLA row per gene: the typing once, every tested allele, the lowest confidence', () => {
+	const typing = ['HLA-B*07:02', 'HLA-B*44:02'];
+	const hla = (id: string, marker: string, present: boolean, confidence = 'medium') => ({
+		id,
+		category: 'hla',
+		gene: marker.split('*')[0],
+		confidence,
+		call_state: present ? 'alt' : 'ref',
+		value: { alleles: typing, marker, present }
+	});
+	const pgx = { id: 'f_p', category: 'pgx', gene: 'CYP2C19', confidence: 'high', call_state: 'alt', value: {} };
+	const input = [pgx, hla('f_1', 'HLA-B*58:01', false), hla('f_2', 'HLA-B*57:01', true, 'low'), hla('f_3', 'HLA-B*15:02', false), hla('f_4', 'HLA-A*31:01', false)];
+	const rows = groupHla(input);
+	assert.deepEqual(rows.map((r) => r.id), ['f_p', 'f_1', 'f_4']);
+	const b = rows[1];
+	assert.deepEqual(b.hla_markers?.map((m) => m.id), ['f_1', 'f_2', 'f_3']);
+	assert.equal(b.confidence, 'low');
+	assert.equal(b.call_state, 'alt');
+	assert.deepEqual(b.value?.alleles, typing);
+	assert.equal(input[1].confidence, 'medium', 'the finding itself is not changed');
+	assert.equal(input[1].call_state, 'ref');
+	assert.equal(hlaResult(b.value?.alleles as string[], b.hla_markers ?? [], en), 'HLA-B*07:02 · HLA-B*44:02 · B*58:01 ' + en('i2_absent') + ' · B*57:01 ' + en('i2_present') + ' · B*15:02 ' + en('i2_absent'));
+	assert.equal(rows[2].hla_markers?.length, 1);
+});
+
+test('an HLA row reads alt when any marker is present, the first one included, in any order', () => {
+	const hla = (id: string, marker: string, present: boolean) => ({
+		id,
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'medium',
+		call_state: null,
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker, present }
+	});
+	const markers = [hla('f_1', 'HLA-B*57:01', true), hla('f_2', 'HLA-B*58:01', false)];
+	assert.equal(groupHla(markers)[0].call_state, 'alt');
+	assert.equal(groupHla([...markers].reverse())[0].call_state, 'alt');
+	assert.equal(markers[0].call_state, null, 'the finding itself is not changed');
+});
+
+test('an HLA row keeps each marker source and every typing whole', () => {
+	const hla = (id: string, src: string, marker: string, alleles: string[]) => ({
+		id,
+		src,
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'medium',
+		call_state: 'ref',
+		value: { alleles, marker, present: false }
+	});
+	const homozygous = ['HLA-B*07:02', 'HLA-B*07:02'];
+	const same = groupHla([hla('f_1', 'src_a', 'HLA-B*58:01', homozygous), hla('f_2', 'src_b', 'HLA-B*57:01', homozygous)]);
+	assert.deepEqual(same[0].hla_markers?.map((m) => m.src), ['src_a', 'src_b']);
+	assert.deepEqual(same[0].value?.alleles, homozygous, 'a repeated allele is kept');
+	assert.equal(hlaTyping(same[0].value?.alleles as string[], same[0].hla_markers ?? []), 'HLA-B*07:02 · HLA-B*07:02');
+	const other = ['HLA-B*44:02', 'HLA-B*08:01'];
+	const differ = groupHla([hla('f_1', 'src_a', 'HLA-B*58:01', homozygous), hla('f_2', 'src_b', 'HLA-B*57:01', other)]);
+	assert.deepEqual(differ[0].value?.alleles, homozygous, 'never a union neither file reported');
+	assert.equal(hlaTyping(differ[0].value?.alleles as string[], differ[0].hla_markers ?? []), 'HLA-B*07:02 · HLA-B*07:02 / HLA-B*44:02 · HLA-B*08:01');
+});
+
+test('the page says where HLA-C and class II are until the file carries them', () => {
+	const f = (gene: string) => ({ id: gene, category: 'hla', gene });
+	assert.equal(hlaMoreInOwnGenome([f('HLA-B')]), true);
+	assert.equal(hlaMoreInOwnGenome([f('HLA-B'), f('HLA-DQB1')]), false);
+	assert.equal(hlaMoreInOwnGenome([{ id: 'x', category: 'pgx', gene: 'CYP2D6' }]), false);
+	for (const lang of ['en', 'es'] as const) assert.ok(tr(lang)('gen_hla_more').includes('OwnGenome'));
+});
+
 test('two datasets with the same limitation show it once, so the keyed list never repeats a key', () => {
 	const tf = (k: string, v: Record<string, string>) => `${en(k)}|${v.kind}`;
 	const lines = limitLines(
@@ -110,6 +193,17 @@ test('two datasets with the same limitation show it once, so the keyed list neve
 	assert.equal(lines.length, 2);
 	assert.equal(new Set(lines).size, lines.length);
 	assert.equal(lines[1], 'Free text');
+});
+
+test('a withdrawal closes only the draft it submitted', () => {
+	const submitted = { slug: 'alex', id: 'f_0000000000000001' };
+	assert.equal(draftAfterSubmit(submitted, submitted), null);
+	const opened = { slug: 'alex', id: 'f_0000000000000002' };
+	assert.equal(draftAfterSubmit(opened, submitted), opened);
+	// the same finding opened again is a new draft, with its own reason
+	const again = { slug: 'alex', id: 'f_0000000000000001' };
+	assert.equal(draftAfterSubmit(again, submitted), again);
+	assert.equal(draftAfterSubmit(null, submitted), null);
 });
 
 test('raw genome files are named before upload; an OwnGenome result travels', () => {
@@ -123,4 +217,72 @@ test('raw genome files are named before upload; an OwnGenome result travels', ()
 		const text = tr(lang)('gen_raw_file');
 		assert.ok(text.includes('{name}') && text.includes('OwnGenome') && text.includes('genome-facts.json'), text);
 	}
+});
+
+test('an HLA row keeps confirmation warnings, all evidence levels, and every drug label across grouped findings', () => {
+	const first = {
+		id: 'f_e1',
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'high',
+		call_state: 'ref',
+		confirm_clinically: false,
+		evidence: 'E1',
+		drugs: ['allopurinol'],
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker: 'HLA-B*58:01', present: false }
+	};
+	const second = {
+		id: 'f_e2',
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'medium',
+		call_state: 'alt',
+		confirm_clinically: true,
+		evidence: 'E2',
+		drugs: ['abacavir', 'allopurinol'],
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker: 'HLA-B*57:01', present: true }
+	};
+	const rows = groupHla([first, second]);
+	assert.equal(rows.length, 1);
+	const row = rows[0];
+	assert.equal(row.confirm_clinically, true, 'confirmation warning from later finding must not be dropped');
+	assert.deepEqual(row.hla_evidences, ['E1', 'E2'], 'every distinct evidence level must be kept');
+	assert.deepEqual(row.drugs, ['allopurinol', 'abacavir'], 'drug labels from all grouped findings must be unioned');
+	assert.equal(first.confirm_clinically, false, 'the first finding itself is not mutated');
+	assert.deepEqual(first.drugs, ['allopurinol'], 'the first finding drug list is not mutated');
+});
+
+test('an HLA row keeps a non-null stale warning from any grouped marker and stays unstale when all are current', () => {
+	const staleInfo = { finding_version: '2024-01', current_version: '2026-01' };
+	const fresh = {
+		id: 'f_fresh',
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'high',
+		call_state: 'ref',
+		stale: null as typeof staleInfo | null,
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker: 'HLA-B*58:01', present: false }
+	};
+	const laterStale = {
+		id: 'f_stale',
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'high',
+		call_state: 'ref',
+		stale: staleInfo,
+		value: { alleles: ['HLA-B*07:02', 'HLA-B*44:02'], marker: 'HLA-B*57:01', present: false }
+	};
+	const secondFresh = {
+		...laterStale,
+		id: 'f_fresh2',
+		stale: null
+	};
+	const mixed = groupHla([fresh, laterStale]);
+	assert.equal(mixed.length, 1);
+	assert.deepEqual(mixed[0].stale, staleInfo, 'non-null stale from a later marker must be kept');
+	assert.equal(fresh.stale, null, 'the first finding itself is not mutated');
+
+	const allCurrent = groupHla([fresh, secondFresh]);
+	assert.equal(allCurrent.length, 1);
+	assert.equal(allCurrent[0].stale, null, 'an all-current group must stay unstale');
 });

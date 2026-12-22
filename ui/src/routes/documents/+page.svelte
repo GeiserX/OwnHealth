@@ -15,6 +15,7 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { documentYears, scannerLayerNote } from '#lib/logic/documents';
+	import { docsFilter } from '#lib/logic/search';
 	import { cgmDoc } from '#lib/logic/cgm_import';
 	import { t } from '#lib/i18n/index.svelte';
 	import { currentProfile } from '#lib/state/app.svelte';
@@ -27,15 +28,15 @@
 	let applied = $state('');
 	let type = $state('');
 	// The search term lives in page state only, never in the address (#490): a term that names a
-	// diagnosis, a test or a person reaches no link, bookmark or browser history, and a reload drops
+	// diagnosis, a test or a person reaches no copied link, bookmark or history list, and a reload drops
 	// it. The top-bar search hands its term over in page.state.q (searchNav); each top-bar search is a
-	// new navigation with a new state, so the same search after a Clear applies again (#487).
+	// new navigation with a new state, so the same search after a Clear applies again (#487). A
+	// navigation with no term, such as the plain Documents view, clears the filter.
 	$effect(() => {
-		const term = page.state.q;
-		if (!term) return;
+		const f = docsFilter(page.state);
 		untrack(() => {
-			q = term;
-			applied = term.trim();
+			q = f.q;
+			applied = f.applied;
 		});
 	});
 	function search(term: string) {

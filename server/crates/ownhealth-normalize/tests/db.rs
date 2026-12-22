@@ -1633,12 +1633,16 @@ async fn test_rederive_job() -> R {
     let out = handler(ctx.clone(), job(json!({"profile_id": f.profile("alex").to_string()}))).await;
     assert_eq!(
         out.map_err(|e| anyhow::anyhow!("{e}"))?,
-        Some(json!({"changed": 1, "derivation_version": ownhealth_normalize::derivation_version()}))
+        Some(
+            json!({"changed": 1, "derivation_version": ownhealth_normalize::derivation_version(), "archive_rows": "refreshed"})
+        )
     );
     let out = handler(ctx.clone(), job(json!({}))).await;
     assert_eq!(
         out.map_err(|e| anyhow::anyhow!("{e}"))?,
-        Some(json!({"changed": 0, "derivation_version": ownhealth_normalize::derivation_version()}))
+        Some(
+            json!({"changed": 0, "derivation_version": ownhealth_normalize::derivation_version(), "archive_rows": "refreshed"})
+        )
     );
     let bad = handler(ctx, job(json!({"profile_id": "nope"}))).await;
     assert!(bad.is_err());

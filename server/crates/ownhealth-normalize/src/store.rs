@@ -2848,6 +2848,8 @@ pub fn judge<'c>(
 /// review item lists what changed, and each touched profile gets a `state.rebuild` job. Returns
 /// the changed count.
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {
+    // the queued archive rows first: an accept locks its review item before the observations it writes
+    refresh_archive_rows(&mut *conn, profile_id).await?;
     let version = derivation_version();
     let since = since.and_then(|d| {
         let midnight = d.and_hms_opt(0, 0, 0)?;
@@ -3099,6 +3101,59 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
     Ok(total)
 }
 
+/// Derive the open Clinical Archive PDF rows of `profile_id` (every profile when none) again, as
+/// rederive derives the saved readings they are compared with. The archive preview compares a
+/// queued row by the derived layer in its review payload: left on the old tables, it no longer
+/// matches the saved reading it cites once rederive has moved that reading on (#424).
+async fn refresh_archive_rows(conn: &mut PgConnection, profile_id: Option<Uuid>) -> Result<()> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select id from review_item where kind = 'candidate_row' and status = 'open' \
+         and payload->'archive_pdf' = 'true'::jsonb and ($1::uuid is null or profile_id = $1) order by id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut set = ownhealth_core::lock_set::LockSet::new();
+    for &id in &ids {
+        set.review_item(id);
+    }
+    ownhealth_core::lock_set::lock_rows(&mut *conn, &set).await?;
+    // read again under the locks: a row decided meanwhile is no longer queued, so it is left alone
+    let items: Vec<(Uuid, Value)> = sqlx::query_as(
+        "select id, payload from review_item where id = any($1) and status = 'open' \
+         and payload->'archive_pdf' = 'true'::jsonb order by id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, payload) in items {
+        let obs = ObservationIn::from_json(payload["observation"].clone())?;
+        if obs.category != "laboratory" {
+            continue;
+        }
+        let precision = ownhealth_core::review::payload_precision(&payload)?;
+        let timing = ownhealth_core::review::payload_timing(&payload, &obs, precision, false);
+        // the row as an approval would store it; a row the judge refuses stays as it was queued
+        let fresh = match judge(&mut *conn, obs.clone(), timing, None, &Edited::default()).await {
+            Ok(fresh) => fresh,
+            Err(Error::Invalid(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if fresh == obs {
+            continue;
+        }
+        sqlx::query("update review_item set payload = jsonb_set(payload, '{observation}', $2) where id = $1")
+            .bind(id)
+            .bind(serde_json::to_value(&fresh).map_err(|e| Error::Invalid(e.to_string()))?)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// The resource a row stored before migration 1804 (no `source_fhir`) was sent as, from its
 /// writer's evidence, on the row or else the nearest row it replaces: the observation of the review
 /// item whose accept stored that row, or that row's own `fhir` when a writer committed it unedited
@@ -3145,8 +3200,10 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
         tx.commit().await?;
         // the version these rules applied: a start queues a profile again until a worker of this
         // version has run it (`enqueue_outdated`)
+        // `archive_rows`: this worker also derives the queued archive PDF rows again (#424), which
+        // an older worker of the same version did not
         Ok(Some(
-            json!({"changed": changed, "derivation_version": derivation_version()}),
+            json!({"changed": changed, "derivation_version": derivation_version(), "archive_rows": "refreshed"}),
         ))
     })
 }
@@ -3155,7 +3212,11 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
 /// (issue 391): one per profile that has a current lab row derived under another
 /// `derivation_version`. A profile is queued once per version: a row a re-derivation leaves
 /// unchanged keeps its old version (rows are immutable), and its job, done or still waiting, keeps
-/// the next start from queueing that profile again. Returns how many jobs it queued.
+/// the next start from queueing that profile again. A profile with open Clinical Archive PDF rows is
+/// queued too, until a worker that derives those rows again has run it for this version: an older
+/// worker moved the saved readings on and left the queued rows on the old tables, so no saved
+/// reading is outdated and only such a job brings the rows back to matching them (#424). Returns
+/// how many jobs it queued.
 pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     let version = derivation_version();
     // Two starts at once: the lock holds the check and the inserts in one transaction, so the second
@@ -3174,7 +3235,16 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
          and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
            and j.dedupe_key = 'normalize.rederive:' || $1 || ':' || o.profile_id::text \
            and (j.state in ('queued', 'running') \
-             or (j.state = 'done' and j.result->>'derivation_version' = $1)))",
+             or (j.state = 'done' and j.result->>'derivation_version' = $1))) \
+         union \
+         select r.profile_id from review_item r \
+         where r.kind = 'candidate_row' and r.status = 'open' and r.payload->'archive_pdf' = 'true'::jsonb \
+         and r.profile_id is not null \
+         and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
+           and j.dedupe_key = 'normalize.rederive:' || $1 || ':' || r.profile_id::text \
+           and (j.state in ('queued', 'running') \
+             or (j.state = 'done' and j.result->>'derivation_version' = $1 \
+               and j.result->>'archive_rows' = 'refreshed')))",
     )
     .bind(&version)
     .fetch_all(&mut *tx)

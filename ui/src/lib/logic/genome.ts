@@ -100,6 +100,19 @@ export interface ResultRow {
 
 type TF = (key: string, vars: Record<string, string>) => string;
 
+/** A file's size for the file list: a BAM or CRAM runs to tens of gigabytes. */
+export function dataSize(n: number | null | undefined): string {
+	if (n == null || n < 0) return '';
+	if (n >= 1073741824) return `${(n / 1073741824).toFixed(1)} GB`;
+	if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+	return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+/** The datasets that name at least one file or input; an import from before the list was kept names none. */
+export function datasetsWithFiles<T extends { files: unknown[]; inputs: unknown[] }>(datasets: T[] | undefined): T[] {
+	return (datasets ?? []).filter((d) => d.files.length > 0 || d.inputs.length > 0);
+}
+
 /** The result cell of one finding. A refused PRS says so before anything its fact carries. */
 export function resultCell(f: ResultRow, t: T, tf: TF): string {
 	const v = (k: string) => f.value?.[k] as string | number | boolean | string[] | undefined;
@@ -149,6 +162,122 @@ export function limitLines(
 	return [...new Set(lines)];
 }
 
+/** The parts of a finding the HLA grouping reads. */
+export interface HlaLike {
+	id: string;
+	category: string;
+	gene: string | null;
+	sensitive?: boolean;
+	confidence?: string | null;
+	call_state?: string | null;
+	confirm_clinically?: boolean;
+	evidence?: string | null;
+	drugs?: string[] | null;
+	stale?: unknown;
+	value?: Record<string, unknown> | null;
+	src?: string;
+}
+
+/**
+ * One tested allele of a grouped HLA row: its own finding id, so it can still be linked and withdrawn, its own
+ * source (each fact id may come from a different genome file), and the typing its finding reported.
+ */
+export interface HlaMarker {
+	id: string;
+	marker: string;
+	present: boolean | null;
+	src?: string;
+	alleles: string[];
+}
+
+const CONFIDENCE_RANK: Record<string, number> = { unconfirmed: 0, low: 1, medium: 2, high: 3 };
+
+/**
+ * OwnGenome writes one HLA finding per tested allele (HLA-B*58:01, *57:01, *15:02), each with the same typing.
+ * The table shows one row per HLA gene: the typing once, then every tested allele. The row keeps the lowest
+ * confidence of its markers, reads `alt` when any marker is present, keeps `confirm_clinically` when any
+ * finding requires it, unions `drugs`, and collects every distinct `evidence` level. Each marker keeps its own
+ * source and typing; the row's own `value` is its first finding's. Every other finding passes unchanged, in its place.
+ */
+export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?: HlaMarker[]; hla_evidences?: string[] })[] {
+	const out: (F & { hla_markers?: HlaMarker[]; hla_evidences?: string[] })[] = [];
+	const rows = new Map<string, F & { hla_markers: HlaMarker[]; hla_evidences: string[] }>();
+	for (const f of findings) {
+		if (f.category !== 'hla' || !f.gene) {
+			out.push(f);
+			continue;
+		}
+		const v = f.value ?? {};
+		const marker: HlaMarker = {
+			id: f.id,
+			marker: String(v.marker ?? f.gene),
+			present: typeof v.present === 'boolean' ? v.present : null,
+			src: f.src,
+			alleles: Array.isArray(v.alleles) ? v.alleles.map(String) : []
+		};
+		const key = `${f.gene}|${f.sensitive ? 1 : 0}`;
+		const row = rows.get(key);
+		if (!row) {
+			const first = {
+				...f,
+				...(f.drugs ? { drugs: [...f.drugs] } : {}),
+				hla_markers: [marker],
+				hla_evidences: f.evidence ? [f.evidence] : []
+			};
+			// The first marker raises the row's call state as every later one does, so the order never matters.
+			if (marker.present === true) (first as HlaLike).call_state = 'alt';
+			rows.set(key, first);
+			out.push(first);
+			continue;
+		}
+		row.hla_markers.push(marker);
+		if (f.evidence && !row.hla_evidences.includes(f.evidence)) row.hla_evidences.push(f.evidence);
+		// The row is our own copy: aggregate conservatively without mutating the input finding.
+		const r: HlaLike = row;
+		if ((CONFIDENCE_RANK[f.confidence ?? ''] ?? 9) < (CONFIDENCE_RANK[r.confidence ?? ''] ?? 9)) r.confidence = f.confidence;
+		if (marker.present === true) r.call_state = 'alt';
+		if (f.confirm_clinically) r.confirm_clinically = true;
+		if (f.stale && !r.stale) r.stale = f.stale;
+		if (f.drugs?.length) {
+			const drugs = [...(r.drugs ?? [])];
+			for (const d of f.drugs) if (!drugs.includes(d)) drugs.push(d);
+			r.drugs = drugs;
+		}
+	}
+	return out;
+}
+
+/**
+ * The typing of a grouped HLA row: each distinct complete typing its markers reported, in order, kept whole
+ * (a homozygous `B*07:02 · B*07:02` stays two alleles). Two files that disagree show both, split by ` / `,
+ * never a mix neither reported. `fallback` is the row's own typing when no marker carries one.
+ */
+export function hlaTyping(fallback: string[] | undefined, markers: HlaMarker[]): string {
+	const seen = new Map<string, string[]>();
+	for (const m of markers) if (m.alleles.length && !seen.has(JSON.stringify(m.alleles))) seen.set(JSON.stringify(m.alleles), m.alleles);
+	const typings = seen.size ? [...seen.values()] : fallback?.length ? [fallback] : [];
+	return typings.map((a) => a.join(' · ')).join(' / ');
+}
+
+/** One tested allele of a grouped HLA row and whether it is there. */
+export function hlaMarkerText(m: HlaMarker, t: T): string {
+	return `${m.marker.replace(/^HLA-/, '')} ${markerWord(m.present, t)}`;
+}
+
+/** The result cell of a grouped HLA row: the typing once, then each tested allele and whether it is there. */
+export function hlaResult(alleles: string[] | undefined, markers: HlaMarker[], t: T): string {
+	return [hlaTyping(alleles, markers), ...markers.map((m) => hlaMarkerText(m, t))].filter(Boolean).join(' · ');
+}
+
+/** HLA genes OwnGenome types whose results its facts file does not carry yet (HLA-C, class II, coeliac DQ). */
+export const HLA_NOT_IN_FILE = ['HLA-C', 'HLA-DRB1', 'HLA-DQA1', 'HLA-DQB1'] as const;
+
+/** True when the file has HLA results but none for HLA-C or the class II genes: the page then says where they are. */
+export function hlaMoreInOwnGenome(findings: HlaLike[]): boolean {
+	const genes = new Set(findings.filter((f) => f.category === 'hla').map((f) => f.gene));
+	return genes.size > 0 && !HLA_NOT_IN_FILE.some((g) => genes.has(g));
+}
+
 /**
  * The release part of the Genome subtitle, in the genome file's order. ClinVar is the release in use: the newest
  * the weekly check compared, else the genome file's own. A genome file that names no ClinVar release still shows
@@ -159,6 +288,12 @@ export function releaseParts(dbVersions: Record<string, string>, clinvarNow: str
 		.filter(([k]) => k === 'clinvar' || k === 'cpic')
 		.map(([k, v]) => (k === 'clinvar' ? `ClinVar ${clinvarNow ?? v}` : `CPIC ${v}`));
 	return clinvarNow && !('clinvar' in dbVersions) ? [...parts, `ClinVar ${clinvarNow}`] : parts;
+}
+
+/** The withdrawal draft once a submission ends: the submitted draft closes, a draft opened meanwhile
+ * (another finding, another profile) stays open. Drafts are compared by identity. */
+export function draftAfterSubmit<D>(current: D | null, submitted: D): D | null {
+	return current === submitted ? null : current;
 }
 
 /**

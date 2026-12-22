@@ -29,7 +29,7 @@
 	const profile = $derived(currentProfile());
 	const code = $derived(page.url.searchParams.get('code'));
 	// The top-bar term filters the list. It comes in page state (page.state.q), never in the address
-	// (#490), so a lab name reaches no link, bookmark or browser history; a reload drops it.
+	// (#490), so a lab name reaches no copied link, bookmark or history list; a reload drops it.
 	const query = $derived(page.state.q ?? '');
 	// 'direct' / 'calculated' and other method words, translated when the dict knows them.
 	const methodLabel = (m: string) => {
