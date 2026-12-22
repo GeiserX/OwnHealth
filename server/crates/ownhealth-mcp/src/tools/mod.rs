@@ -43,7 +43,7 @@ use ownhealth_core::mcp_receipts::lock_token;
 use ownhealth_core::{Error, Runtime};
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::egress::{Admission, Egress, Sealed};
@@ -994,20 +994,22 @@ pub async fn execute(
     .await;
     match outcome {
         Ok(v) => Ok(v),
-        Err(err) => {
+        Err(mut err) => {
             let mut tx = rt.pool.begin().await?;
-            // The token may be gone: its login closed, or its last profile was deleted, while the call
-            // waited. There is no one left to count for, and the refusal is still the answer.
-            let token: Option<i32> = sqlx::query_scalar("select 1 from api_token where id = $1 for key share")
-                .bind(token_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if token.is_some() {
-                let refused = Usage {
-                    calls: 1,
-                    ..Usage::default()
-                };
-                limits::add_usage(&mut tx, token_id, day, refused).await?;
+            let refused = Usage {
+                calls: 1,
+                ..Usage::default()
+            };
+            let mut counting = tx.begin().await?;
+            match limits::add_usage(&mut counting, token_id, day, refused).await {
+                Ok(()) => counting.commit().await?,
+                // The token is gone: its login closed, or its last profile was deleted, during the call.
+                // There is nothing to count for, and the refusal no longer names what the token reached.
+                Err(Error::Db(e)) if e.as_database_error().is_some_and(|e| e.is_foreign_key_violation()) => {
+                    counting.rollback().await?;
+                    err = v2_contract::scope_missing();
+                }
+                Err(e) => return Err(e),
             }
             let mut e = tool_event(principal, if spec.is_some() { name } else { "unknown" }, meta);
             e.result_kind = Some(

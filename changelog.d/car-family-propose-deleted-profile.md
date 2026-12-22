@@ -1,1 +1,1 @@
-- **An agent that sends a proposal for a profile being deleted gets a clear refusal.** It got "internal error" and the advice to try again. It now learns that its token has no permission there.
+- **An agent gets a clear refusal when a profile is deleted while its proposal waits for it.** It got "internal error" and the advice to try again. It now learns that its token has no permission there, also when the token was deleted with the profile.

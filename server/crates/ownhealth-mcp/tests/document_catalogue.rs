@@ -1115,3 +1115,47 @@ async fn a_proposal_that_waited_for_a_deleted_profile_is_refused() -> R {
     }
     Ok(())
 }
+
+/// A refusal lists the profiles its token reaches. When the token is deleted before the refusal is counted,
+/// the agent gets one that names none of them.
+#[tokio::test]
+async fn a_refusal_names_no_profile_once_its_token_is_deleted() -> R {
+    let w = world().await?;
+    let token = w.token(Tok::default()).await?;
+    let token_id = w.token_id(&token).await?;
+    let mcp = w.connect(&token).await?;
+    let args = json!({"profile": "carmen"});
+    let before = mcp.call_tool("get_health_status", args.clone()).await?;
+    assert_eq!(before.err()["code"], "profile_not_granted", "{}", before.raw);
+    assert!(before.raw.to_string().contains("alex"), "{}", before.raw);
+    let mut deleting = w.db.pool.begin().await?;
+    sqlx::query("select 1 from mcp_usage where token_id = $1 for update")
+        .bind(token_id)
+        .execute(&mut *deleting)
+        .await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *deleting)
+        .await?;
+    let call = mcp.call_tool("get_health_status", args);
+    tokio::pin!(call);
+    until_it_waits(&w, holder, call.as_mut(), "a refusal").await?;
+    let deleted = async {
+        sqlx::query("delete from api_token where id = $1")
+            .bind(token_id)
+            .execute(&mut *deleting)
+            .await?;
+        deleting.commit().await
+    };
+    let (deleted, after) = tokio::join!(deleted, call);
+    deleted?;
+    let after = after?;
+    assert_eq!(after.err()["code"], "scope_missing", "{}", after.raw);
+    assert!(!after.raw.to_string().contains("alex"), "{}", after.raw);
+    let audited: i64 =
+        sqlx::query_scalar("select count(*) from audit_event where token_id = $1 and result_kind = 'denied'")
+            .bind(token_id)
+            .fetch_one(&w.db.pool)
+            .await?;
+    assert_eq!(audited, 2, "both refusals are audited");
+    Ok(())
+}
