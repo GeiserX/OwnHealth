@@ -2346,9 +2346,12 @@ async fn a_result_no_range_judges_after_a_retraction_ends_with_no_queued_job() -
     while pregnancy_jobs(&mut tx, sam, "queued").await? > 0 {
         runs += 1;
         assert!(runs <= 3, "a re-derivation keeps queueing another");
-        sqlx::query("update job set state = 'done', finished_at = now() where state = 'queued'")
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "update job set state = 'done', finished_at = now(), result = '{\"pregnancy\": \"judged\"}' \
+             where state = 'queued'",
+        )
+        .execute(&mut *tx)
+        .await?;
         rederive(&mut tx, Some(sam), None).await?;
     }
     assert!(runs > 0, "nothing was queued after the retraction");
@@ -2371,9 +2374,8 @@ async fn a_result_no_range_judges_after_a_retraction_ends_with_no_queued_job() -
     Ok(())
 }
 
-/// Issue 432: a pregnancy's re-derivation that ran out of retries, or that an older worker finished
-/// without reading the pregnancy, is queued again at the next start, unless a re-derivation of that
-/// profile was queued or ran with these rules since.
+/// Issue 432: a pregnancy's re-derivation that ran out of retries is queued again at the next start,
+/// once.
 #[tokio::test]
 async fn a_pregnancy_rederivation_that_died_is_queued_again_at_start() -> R {
     let db = TestDb::new().await?;
@@ -2399,14 +2401,6 @@ async fn a_pregnancy_rederivation_that_died_is_queued_again_at_start() -> R {
     assert_eq!(queued, json!({"profile_id": sam.to_string()}));
     // queued: a second start queues nothing
     assert_eq!(enqueue_outdated(&mut tx).await?, 0);
-    // done by an older worker, whose result does not say it read the pregnancy: queued once more
-    sqlx::query(
-        "update job set state = 'done', finished_at = now(), result = '{\"changed\": 0}' where state = 'queued'",
-    )
-    .execute(&mut *tx)
-    .await?;
-    assert_eq!(enqueue_outdated(&mut tx).await?, 1, "an older worker's run counted");
-    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
     // done by this worker, which found nothing to change: a later start has nothing to repair
     sqlx::query(
         "update job set state = 'done', finished_at = now(), \
@@ -2418,39 +2412,190 @@ async fn a_pregnancy_rederivation_that_died_is_queued_again_at_start() -> R {
     Ok(())
 }
 
-/// Issue 432: job ids follow the order of the inserts, not of the commits. A re-derivation with a
-/// later id that finished before the pregnancy's own job was lost may never have seen the pregnancy,
-/// so the profile is still queued again.
+/// Issue 432: when a re-derivation finished does not say what it read. One created before the
+/// pregnancy's own job was lost may have read the record before the pregnancy was committed, however
+/// late it ends, so the profile is still queued again. One still queued, or created since, reads the
+/// record as it is now.
 #[tokio::test]
-async fn a_rederivation_that_finished_before_a_lost_one_does_not_replace_it() -> R {
+async fn only_a_rederivation_created_after_a_lost_one_ended_replaces_it() -> R {
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
     let f = family(&mut tx).await?;
     let sam = f.profile("sam");
-    for (key, state, result, ago) in [
-        ("normalize.rederive:pregnancy:$:1", "dead", Value::Null, "0 minutes"),
-        (
-            "normalize.rederive:other:$",
-            "done",
-            json!({"changed": 0, "pregnancy": "judged"}),
-            "10 minutes",
-        ),
+    let insert = "insert into job (queue, kind, payload, dedupe_key, state, result, created_at, finished_at) \
+                  values ('core', 'normalize.rederive', jsonb_build_object('profile_id', $1::text), $2, $3, $4, \
+                          now() - make_interval(mins => $5), now() - make_interval(mins => $6))";
+    let judged = Some(json!({"changed": 0, "pregnancy": "judged"}));
+    let mut repairs = Vec::new();
+    // the lost job ended 10 minutes ago
+    for (case, state, result, created, finished) in [
+        ("done, created before", "done", judged.clone(), 20, Some(5)),
+        ("running, created before", "running", None, 20, None),
+        ("done, created after", "done", judged, 5, Some(2)),
+        ("running, created after", "running", None, 5, None),
+        ("queued", "queued", None, 20, None),
     ] {
-        sqlx::query(
-            "insert into job (queue, kind, payload, dedupe_key, state, result, attempts, max_attempts, finished_at) \
-             values ('core', 'normalize.rederive', jsonb_build_object('profile_id', $1::text), \
-                     replace($2, '$', $1::text), $3, $4, 5, 5, now() - $5::text::interval)",
-        )
-        .bind(sam)
-        .bind(key)
-        .bind(state)
-        .bind(result)
-        .bind(ago)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("delete from job").execute(&mut *tx).await?;
+        for (key, state, result, created, finished) in [
+            (
+                format!("normalize.rederive:pregnancy:{sam}:1"),
+                "dead",
+                None,
+                30,
+                Some(10),
+            ),
+            (
+                format!("normalize.rederive:other:{sam}"),
+                state,
+                result,
+                created,
+                finished,
+            ),
+        ] {
+            sqlx::query(insert)
+                .bind(sam)
+                .bind(key)
+                .bind(state)
+                .bind(result)
+                .bind(created)
+                .bind(finished)
+                .execute(&mut *tx)
+                .await?;
+        }
+        repairs.push((case, enqueue_outdated(&mut tx).await?));
+        assert_eq!(
+            enqueue_outdated(&mut tx).await?,
+            0,
+            "{case}: a second start queued another"
+        );
     }
-    assert_eq!(enqueue_outdated(&mut tx).await?, 1, "the earlier run counted");
-    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
+    assert_eq!(
+        repairs,
+        [
+            ("done, created before", 1),
+            ("running, created before", 1),
+            ("done, created after", 0),
+            ("running, created after", 0),
+            ("queued", 0),
+        ]
+    );
+    Ok(())
+}
+
+/// Issue 432: an older worker that outlives the upgrade finishes a re-derivation with rules that read
+/// no pregnancy. The job goes back to the queue, a minute later and with its attempt given back, until
+/// a worker that read the record finishes it.
+#[tokio::test]
+async fn a_rederivation_an_older_worker_finishes_goes_back_to_the_queue() -> R {
+    use ownhealth_core::jobs::{self, EnqueueOptions, claim, complete};
+    let db = TestDb::new().await?;
+    let f = family(&mut *db.pool.acquire().await?).await?;
+    let sam = f.profile("sam");
+    let kinds = ["normalize.rederive".to_string()];
+    // the pregnancy's own job, and one an upgrade queues: its rules would undo the first one's
+    for key in [
+        format!("normalize.rederive:pregnancy:{sam}:1"),
+        format!("normalize.rederive:{}:{sam}", derivation_version()),
+    ] {
+        let payload = json!({"profile_id": sam.to_string()});
+        let mut conn = db.pool.acquire().await?;
+        jobs::enqueue(&mut conn, &kinds[0], &payload, EnqueueOptions::dedupe(&key)).await?;
+        let old = claim(&db.pool, "core", "older", Some(&kinds))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("nothing to claim"))?;
+        assert_eq!(old.dedupe_key.as_deref(), Some(key.as_str()));
+        let result = json!({"changed": 1, "derivation_version": derivation_version()});
+        assert!(complete(&db.pool, &old, "older", Some(&result)).await?);
+        let after: (String, i32, bool, Option<Value>, Option<String>, bool) = sqlx::query_as(
+            "select state, attempts, finished_at is null, result, locked_by, \
+                    run_after between now() + interval '30 seconds' and now() + interval '90 seconds' \
+             from job where id = $1",
+        )
+        .bind(old.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        assert_eq!(after, ("queued".into(), 0, true, None, None, true), "{key}");
+        // it waits, and it still holds its key
+        assert!(claim(&db.pool, "core", "older", Some(&kinds)).await?.is_none());
+        let twin = jobs::enqueue(&mut conn, &kinds[0], &payload, EnqueueOptions::dedupe(&key)).await?;
+        assert_eq!(twin, None);
+        // a worker of this version finishes it
+        sqlx::query("update job set run_after = now() where id = $1")
+            .bind(old.id)
+            .execute(&mut *conn)
+            .await?;
+        let new = claim(&db.pool, "core", "current", Some(&kinds))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("nothing to claim"))?;
+        assert_eq!((new.id, new.attempts), (old.id, 1));
+        let result = json!({"changed": 1, "derivation_version": derivation_version(), "pregnancy": "judged"});
+        assert!(complete(&db.pool, &new, "current", Some(&result)).await?);
+        let state: String = sqlx::query_scalar("select state from job where id = $1")
+            .bind(old.id)
+            .fetch_one(&mut *conn)
+            .await?;
+        assert_eq!(state, "done", "{key}");
+    }
+    Ok(())
+}
+
+/// Issue 432: a pregnancy recorded before migration 1880 had no trigger to queue its re-derivation,
+/// and a result with the current version is not queued at start: the migration queues the profile.
+#[tokio::test]
+async fn a_pregnancy_recorded_before_the_upgrade_queues_its_rederivation() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::migrate;
+    let db = TestDb::empty().await?;
+    let all = migrate::embedded()?;
+    let before: Vec<_> = all.iter().filter(|m| m.version < 1880).cloned().collect();
+    migrate::migrate(&db.pool, &before).await?;
+    let mut conn = db.pool.acquire().await?;
+    let f = family(&mut conn).await?;
+    let sam = f.profile("sam");
+    let n = row_with(
+        &mut conn,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"),
+        Opt {
+            profile: Some("sam"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(n.observation.interpretation.as_deref(), Some("L"));
+    commit(&mut conn, &n, None).await?;
+    log::add(
+        &mut conn,
+        kinds::PREGNANCY_EPISODE,
+        sam,
+        json!({"start_on": "2026-04-01", "estimated_due_on": "2027-01-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    drop(conn);
+
+    assert!(migrate::migrate(&db.pool, &all).await?.contains(&1880));
+    let mut conn = db.pool.acquire().await?;
+    assert_eq!(enqueue_outdated(&mut conn).await?, 0, "the start finds an outdated row");
+    let queued: Vec<Value> =
+        sqlx::query_scalar("select payload from job where kind = 'normalize.rederive' and state = 'queued'")
+            .fetch_all(&mut *conn)
+            .await?;
+    assert_eq!(queued, [json!({"profile_id": sam.to_string()})]);
+    assert_eq!(rederive(&mut conn, Some(sam), None).await?, 1);
+    let flag: Option<String> =
+        sqlx::query_scalar("select interpretation from observation where profile_id = $1 and status = 'current'")
+            .bind(sam)
+            .fetch_one(&mut *conn)
+            .await?;
+    assert_eq!(flag, None, "still judged on the general range");
     Ok(())
 }
 
@@ -3969,16 +4114,20 @@ async fn test_rows_an_earlier_version_derived_are_queued_once_for_rederivation()
     assert_eq!(payload, json!({"profile_id": alex.to_string()}));
     // queued: a later start queues nothing more for this version
     assert_eq!(enqueue_outdated(&mut tx).await?, 0);
-    // done by a worker that does not say it applied this version (an older one): queued again
-    sqlx::query("update job set state = 'done', finished_at = now() where dedupe_key = $1")
-        .bind(&key)
-        .execute(&mut *tx)
-        .await?;
+    // done by a worker that does not say it applied this version: queued again
+    sqlx::query(
+        "update job set state = 'done', finished_at = now(), result = '{\"pregnancy\": \"judged\"}' \
+         where dedupe_key = $1",
+    )
+    .bind(&key)
+    .execute(&mut *tx)
+    .await?;
     assert_eq!(enqueue_outdated(&mut tx).await?, 1);
     // done by a worker of this version: a later start queues nothing more
     sqlx::query(
         "update job set state = 'done', finished_at = now(), \
-         result = jsonb_build_object('changed', 0, 'derivation_version', $2::text) where dedupe_key = $1",
+         result = jsonb_build_object('changed', 0, 'derivation_version', $2::text, 'pregnancy', 'judged') \
+         where dedupe_key = $1",
     )
     .bind(&key)
     .bind(derivation_version())

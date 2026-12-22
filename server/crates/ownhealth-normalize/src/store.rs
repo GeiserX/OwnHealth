@@ -3719,7 +3719,7 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
         // `archive_rows`: this worker also derives the queued archive PDF rows again (#424), which
         // an older worker of the same version did not
         // `pregnancy`: this worker judges with the pregnancy record (issue 432), which an older
-        // worker did not
+        // worker did not: without it the job is not done (migration 1880)
         Ok(Some(
             json!({"changed": changed, "derivation_version": derivation_version(),
                        "archive_rows": "refreshed", "pregnancy": "judged"}),
@@ -3788,25 +3788,25 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     }
     // A pregnancy recorded, corrected or retracted queues its profile's re-derivation (migration
     // 1880). One that ran out of retries left rows judged on the old pregnancy record although
-    // their version is current, so the check above never finds them. So did one an older worker
-    // finished during an upgrade, with rules that read no pregnancy: its result does not say
-    // `pregnancy`. The profile is queued again, unless a re-derivation of it was queued or ran
-    // with these rules since (issue 432): one that finished before the lost job did may have run
-    // before the pregnancy was committed, whatever their ids.
-    let stale: Vec<Uuid> = sqlx::query_scalar(
-        "select distinct (d.payload->>'profile_id')::uuid from job d \
-         where d.kind = 'normalize.rederive' \
-         and (d.state = 'dead' or (d.state = 'done' and d.result->>'pregnancy' is distinct from 'judged')) \
+    // their version is current, so the check above never finds them: the profile is queued again,
+    // unless a re-derivation that reads the record as it is now replaces it (issue 432). One still
+    // queued does. One running or done does only when it was created after the lost job ended: an
+    // earlier one may have read the record before the pregnancy was committed, whenever it finished.
+    // A done one always read the record: 1880 puts back a job an older worker finished.
+    let lost: Vec<(Uuid, i64)> = sqlx::query_as(
+        "select (d.payload->>'profile_id')::uuid, max(d.id) from job d \
+         where d.kind = 'normalize.rederive' and d.state = 'dead' \
          and d.dedupe_key like 'normalize.rederive:pregnancy:%' and d.payload->>'profile_id' is not null \
          and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
-           and ((j.state in ('queued', 'running') and j.id > d.id) \
-             or (j.state = 'done' and j.result->>'pregnancy' = 'judged' and j.finished_at >= d.finished_at)) \
-           and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = d.payload->>'profile_id'))",
+           and (j.state = 'queued' or (j.state in ('running', 'done') and j.created_at >= d.finished_at)) \
+           and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = d.payload->>'profile_id')) \
+         group by 1",
     )
     .fetch_all(&mut *tx)
     .await?;
-    for pid in stale {
-        let key = format!("normalize.rederive:pregnancy:{pid}:repair");
+    for (pid, job) in lost {
+        // the lost job's id: a repair of an earlier one that is still running holds another key
+        let key = format!("normalize.rederive:pregnancy:{pid}:repair:{job}");
         let payload = json!({"profile_id": pid.to_string()});
         if jobs::enqueue(
             &mut tx,

@@ -1434,7 +1434,8 @@ async fn a_start_queues_the_rows_an_older_worker_left_on_the_old_tables() -> R {
     // done by a worker that derives the queued rows again: a later start queues nothing more
     sqlx::query(
         "update job set state = 'done', finished_at = now(), result = jsonb_build_object('changed', 0, \
-         'derivation_version', $2::text, 'archive_rows', 'refreshed') where dedupe_key = $1 and state = 'queued'",
+         'derivation_version', $2::text, 'archive_rows', 'refreshed', 'pregnancy', 'judged') \
+         where dedupe_key = $1 and state = 'queued'",
     )
     .bind(&key)
     .bind(ownhealth_normalize::derivation_version())

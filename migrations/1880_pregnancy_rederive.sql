@@ -83,3 +83,35 @@ create trigger observation_pregnancy_judgement_confirmed after update of status 
                      and (new.ref_basis ->> 'pregnancy_range_sent' = 'true'
                           or btrim(new.printed_ref_range) <> ''))
   execute function oh_pregnancy_judgement_rederive();
+
+-- An older worker still running after the upgrade claims these jobs too, and its rules read no
+-- pregnancy: whatever queued the job, it would leave results judged on the general range. A worker
+-- that reads the record says so in its result (`pregnancy: judged`). Without that the job is not
+-- done: it goes back to the queue, and the claim's attempt is given back because nothing failed. The
+-- minute's wait keeps an installation with only older workers from running it without a pause. The
+-- row keeps its place in `job_dedupe` all along, so no second job can hold its key.
+create function oh_rederive_not_judged() returns trigger language plpgsql as $$
+begin
+  new.state := 'queued';
+  new.attempts := greatest(new.attempts - 1, 0);
+  new.run_after := clock_timestamp() + interval '1 minute';
+  new.locked_by := null;
+  new.locked_until := null;
+  new.finished_at := null;
+  new.result := null;
+  new.last_error := 'an older worker ran this job: it waits for one of the current version';
+  return new;
+end $$;
+
+create trigger job_rederive_not_judged before update of state on job
+  for each row when (new.kind = 'normalize.rederive' and new.state = 'done'
+                     and old.state in ('queued', 'running')
+                     and new.result ->> 'pregnancy' is distinct from 'judged')
+  execute function oh_rederive_not_judged();
+
+-- Pregnancies recorded before this migration queued nothing, and a result that already has the
+-- current derivation version is not queued at start: each of those profiles is re-derived once.
+insert into job (queue, kind, payload, dedupe_key)
+select 'core', 'normalize.rederive', jsonb_build_object('profile_id', p.profile_id),
+       'normalize.rederive:pregnancy:' || p.profile_id || ':1880'
+from (select distinct profile_id from pregnancy_episode) p;
