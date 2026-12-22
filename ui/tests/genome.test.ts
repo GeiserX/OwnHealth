@@ -33,10 +33,12 @@ test('file sizes reach gigabytes, and a dataset that names no file is left out o
 });
 
 test('an absence on partial coverage reads as partial with its reason, never as an assessed negative', () => {
-	const r = row({ status: 'partial', coverage: { state: 'partial', reason: 'paralog' } });
+	const r = row({ status: 'not_assessed', coverage: { state: 'partial', reason: 'paralog' } });
 	assert.equal(gridCall(r, en), 'partial coverage · a similar gene nearby (paralog)');
 	assert.equal(gridCall(r, es), 'cobertura parcial · un gen parecido cerca (parálogo)');
 	assert.notEqual(gridCall(r, en), en('gen_grid_no_finding'));
+	const covered = row({ status: 'not_assessed', coverage: { state: 'assessed', reason: null } });
+	assert.equal(gridCall(covered, en), 'assessed · no call in the file');
 });
 
 test('a coverage reason is words in the reader language, never the code', () => {
@@ -86,7 +88,7 @@ test('a refused PRS reads not interpretable even when its fact carries a phenoty
 test('a dataset whose only call sits below the table level still shows the grid, not the import card', () => {
 	const base = { findings: [], locked: [], withheld: { minor_rule: 0 }, pgx_grid: [] as { status: string }[] };
 	assert.equal(genomeEmpty({ ...base, pgx_grid: [{ status: 'found' }, { status: 'not_assessed' }] }, true), false);
-	assert.equal(genomeEmpty({ ...base, pgx_grid: [{ status: 'not_assessed' }, { status: 'no_finding' }] }, true), true);
+	assert.equal(genomeEmpty({ ...base, pgx_grid: [{ status: 'not_assessed' }, { status: 'withheld' }] }, true), true);
 	assert.equal(genomeEmpty({ ...base, pgx_grid: [{ status: 'found' }] }, false), true);
 });
 

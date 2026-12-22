@@ -789,7 +789,7 @@ export interface PgxStale {
 /** One CPIC gene on the Genome screen: its call, or why there is none, and the current medicines it touches. */
 export interface PgxGridRow {
 	gene: string;
-	status: 'found' | 'no_finding' | 'partial' | 'not_assessed' | 'withheld';
+	status: 'found' | 'not_assessed' | 'withheld';
 	diplotype: string | null;
 	phenotype: string | null;
 	activity_score: number | null;

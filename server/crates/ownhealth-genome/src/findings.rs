@@ -969,16 +969,19 @@ pub async fn collect_findings(
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
 
     let mut shown = Vec::new();
+    let mut has_call = false;
     for r in dedupe(visible_rows(&mut *conn, profile_id, known_at).await?) {
         if !ids.contains(&r.dataset_id) {
-            continue;
-        }
-        if category.is_some_and(|c| r.category != c) {
             continue;
         }
         if let Some(g) = &want_gene
             && r.gene.as_deref().unwrap_or_default().to_uppercase() != *g
         {
+            continue;
+        }
+        // read before every filter: a call the filters or the gate hide is still a call
+        has_call |= r.category == "pgx" || r.category == "hla";
+        if category.is_some_and(|c| r.category != c) {
             continue;
         }
         let why = withheld_reason(&r, gate);
@@ -1050,7 +1053,29 @@ pub async fn collect_findings(
                 .to_uppercase()
                 == *g
         });
-        if result.coverage.is_empty()
+        // A normal call is a row too, so a pharmacogene with no PGx or HLA row has no usable call: unknown,
+        // never a negative. The reason comes from the newest dataset that covers the gene, on
+        // any panel (RYR1 is on the ACMG list, CFTR on the carrier list); the missing call is CPIC's.
+        // A `<GENE>-SV` target is that gene's structural variants, not a gene with a call of its own.
+        let covering = ds_ids.iter().find_map(|d| {
+            cov.iter()
+                .find(|c| c.dataset_id == *d && c.scope == "gene" && c.target.to_uppercase() == *g)
+        });
+        let pharmacogene = CPIC_GUIDELINE_GENES.contains(&g.as_str())
+            || (covering.is_some_and(|c| c.panel.as_deref() == Some("cpic")) && !g.ends_with("-SV"));
+        if matches!(category, None | Some("pgx" | "hla")) && pharmacogene && !has_call && result.not_assessed.is_empty()
+        {
+            let reason = match covering {
+                None => json!("not_in_coverage_map"),
+                Some(c) if c.state == "not_assessed" => not_assessed(c)["reason"].clone(),
+                Some(_) => json!("no_call"),
+            };
+            result
+                .not_assessed
+                .push(json!({"gene": g, "panel": "cpic", "reason": reason}));
+        }
+        if result.not_assessed.is_empty()
+            && result.coverage.is_empty()
             && result.findings.is_empty()
             && result.withheld_minor == 0
             && result.withheld_sensitive == 0
@@ -1076,6 +1101,13 @@ fn py_tuple(items: &[&str]) -> String {
 }
 
 // ----------------------------------------------------------------- drug ----
+
+/// The genes of every CPIC guideline (CPIC API, 2026-11-17). Wider than the drug snapshot's genes, which it must contain.
+const CPIC_GUIDELINE_GENES: [&str; 31] = [
+    "ABCG2", "ADRA2C", "ADRB1", "ADRB2", "CACNA1S", "CFTR", "COMT", "CYP2B6", "CYP2C19", "CYP2C9", "CYP2D6", "CYP3A5",
+    "CYP4F2", "DPYD", "G6PD", "GRK4", "GRK5", "HLA-A", "HLA-B", "HTR2A", "IFNL3", "MT-RNR1", "NAT2", "NUDT15", "OPRM1",
+    "RYR1", "SLC6A4", "SLCO1B1", "TPMT", "UGT1A1", "VKORC1",
+];
 
 struct CpicDrug {
     name: Option<String>,
@@ -1155,7 +1187,9 @@ pub fn actionable_call(f: &Value) -> bool {
 }
 
 /// PGx (and HLA) findings relevant to one drug: one entry per gene CPIC ties to the drug (from
-/// `genes`, else the CPIC snapshot pairs) plus any gene whose facts carry guidance for it.
+/// `genes`, else the CPIC snapshot pairs) plus any gene whose facts carry guidance for it. A gene with no
+/// PGx or HLA row is `not_assessed`, whatever its `coverage` says: a normal call is a row too, so a missing
+/// row is unknown, never a negative.
 /// Sensitive findings are never returned here.
 pub async fn pgx_for_drug_with(
     conn: &mut PgConnection,
@@ -1206,12 +1240,9 @@ pub async fn pgx_for_drug_with(
         let c = cov.get(&gene);
         let coverage = c.map_or(Value::Null, |c| json!({"state": c.state, "reason": c.reason}));
         if hits.is_empty() {
-            let status = if c.is_some_and(|c| c.state != "not_assessed") {
-                "no_finding"
-            } else {
-                "not_assessed"
-            };
-            out.push(json!({"gene": gene, "status": status, "coverage": coverage, "call_state": null, "guidance": []}));
+            out.push(
+                json!({"gene": gene, "status": "not_assessed", "coverage": coverage, "call_state": null, "guidance": []}),
+            );
             continue;
         }
         for r in hits {
@@ -1271,9 +1302,8 @@ pub fn genes_for_drug_name(name: &str) -> Vec<String> {
 }
 
 /// One row per CPIC gene (the snapshot's, the coverage map's `cpic` panel, and any other gene with a
-/// PGx or HLA finding), alphabetical: the call, or why there is none (`no_finding` on an assessed
-/// gene, `partial` on partly callable coverage, `not_assessed` with the coverage reason or
-/// `not_in_coverage_map`, `withheld` for a hidden PGx or HLA call), whether it is stale, and the
+/// PGx or HLA finding), alphabetical: the call, or why there is none (`not_assessed` with the
+/// coverage state and reason, or `not_in_coverage_map`; `withheld` for a hidden PGx or HLA call), whether it is stale, and the
 /// current medicines it touches. A `<GENE>-SV` coverage target is that gene's structural variants:
 /// it is no box of its own and goes out as the gene's `sv_coverage`. `meds` is gene -> medicines from
 /// the person's records; None when the reader may not see records.
@@ -1358,11 +1388,8 @@ pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -
             } else if found.withheld_genes.contains(&gene) {
                 row["coverage"] = Value::Null;
                 "withheld"
-            } else if cov.is_some_and(|c| c["state"] == "partial") {
-                "partial"
-            } else if cov.is_some_and(|c| c["state"] != "not_assessed") {
-                "no_finding"
             } else {
+                // whatever the coverage says: `coverage` beside it tells how far the gene was read
                 "not_assessed"
             };
             row["status"] = json!(status);
@@ -1379,6 +1406,15 @@ mod tests {
     fn as_of_is_the_end_of_the_day() {
         let b = as_of_bound(NaiveDate::from_ymd_opt(2026, 10, 2));
         assert!(py_isoformat_utc(&b.unwrap_or_default()).starts_with("2026-10-02T23:59:59"));
+    }
+
+    #[test]
+    fn the_guideline_genes_hold_every_snapshot_gene() {
+        let snapshot = cpic_genes();
+        assert!(!snapshot.is_empty());
+        for g in snapshot {
+            assert!(CPIC_GUIDELINE_GENES.contains(&g.as_str()), "{g}");
+        }
     }
 
     #[test]

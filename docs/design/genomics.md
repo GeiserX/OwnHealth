@@ -375,7 +375,7 @@ Three of the eight v0.1 tools touch the genome. `tools/list` hides a tool when t
 
 | Tool | Scope | Behaviour |
 |---|---|---|
-| `get_genome_findings(profile, category?, gene?)` | `read:genome` | Facts with evidence, confidence, call_state, status and `src`. Default omits E4. With `gene`, returns the coverage entry first; a `not_assessed` gene returns that state, never an empty list. Summary form by default (~60 tokens per fact), cursor pagination |
+| `get_genome_findings(profile, category?, gene?)` | `read:genome` | Facts with evidence, confidence, call_state, status and `src`. Default omits E4. With `gene`, `not_assessed` names the gene when the coverage map says so, and also when a gene of a CPIC guideline has no PGx or HLA call in any current dataset, unless `category` asks for something else. The reason is `no_call` when the newest dataset that covers the gene, on any panel, assessed it at least in part. A call hidden by the filters or the gate is not reported as missing. Summary form by default (~60 tokens per fact), cursor pagination |
 | `lookup_variant(profile, rsid\|hgvs\|region)` | `read:genome_raw` | Explicit call_state, gt, dp, gq, ClinVar annotation of the person's own record, and the fact ids that cite the site. Region <= 1 Mb, 50 records per page. Daily cap per token (default 200 lookups); defaults live in [mcp.md section 9.4](mcp.md#94-rate-limits-and-egress-budgets) |
 | `check_drug(profile, drug)` | any one of `read:genome`, `read:records`, `read:labs` (as in [mcp.md section 5.6](mcp.md#56-check_drug)); the full answer needs `read:genome` and `read:records`, and `read:labs` adds labs | Section 8. Parts the token cannot see are named in `withheld.by_scope` |
 
