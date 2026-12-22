@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 use axum::http::StatusCode;
 use ownhealth_auth::household;
 use ownhealth_auth::testing::SoftKey;
-use ownhealth_core::access::{Principal, accessible_profiles, effective_permission};
+use ownhealth_core::access::{
+    Principal, ProfileLock, accessible_profiles, create_user, effective_permission, lock_profile, set_grant,
+};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use serde_json::{Value, json};
 use support::{Env, LAN};
@@ -1140,6 +1142,227 @@ async fn enrollment_takes_the_invitees_row_before_its_invite_as_removal_does() -
         (StatusCode::CONFLICT, "member_enrolled"),
         "{}",
         r.json
+    );
+    Ok(())
+}
+
+/// Marta and Luis: two logins of Alex's household that hold nothing but a guardian grant on `nadie`, a
+/// profile without a login, so each may close their login or drop their grant while the other stays.
+struct TwoGuardians {
+    env: Env,
+    nadie: Uuid,
+    marta: Uuid,
+    luis: Uuid,
+}
+
+async fn two_guardians() -> anyhow::Result<TwoGuardians> {
+    let env = Env::new(true).await?;
+    let mut c = env.pool().acquire().await?;
+    let hh: Uuid = sqlx::query_scalar("select household_id from app_user where id = $1")
+        .bind(env.user("alex"))
+        .fetch_one(&mut *c)
+        .await?;
+    let marta = create_user(&mut c, hh, "Marta Rivera", "es", None).await?;
+    let luis = create_user(&mut c, hh, "Luis Rivera", "es", None).await?;
+    let relative = household::RelativeIn {
+        household_id: hh,
+        created_by: marta,
+        display_name: "Nadie Rivera",
+        role: "guardian",
+        relationship: Some("child"),
+        ..Default::default()
+    };
+    let (nadie, _) = household::add_relative(&mut c, &relative)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    set_grant(&mut c, luis, nadie, "guardian", None, Some(marta), None).await?;
+    drop(c);
+    Ok(TwoGuardians {
+        env,
+        nadie,
+        marta,
+        luis,
+    })
+}
+
+impl TwoGuardians {
+    async fn managers(&self) -> anyhow::Result<Vec<Uuid>> {
+        Ok(sqlx::query_scalar(
+            "select user_id from profile_grant where profile_id = $1 and role in ('owner', 'guardian')",
+        )
+        .bind(self.nadie)
+        .fetch_all(self.env.pool())
+        .await?)
+    }
+}
+
+/// Close `user`'s login in a transaction of its own, as `DELETE /api/account` does: the refusal's code, or
+/// None once it closed.
+fn close_login(pool: sqlx::PgPool, user: Uuid) -> tokio::task::JoinHandle<anyhow::Result<Option<String>>> {
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        match household::delete_account(&mut tx, user).await {
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(None)
+            }
+            Err(ownhealth_auth::AuthError::Refused { code, .. }) => Ok(Some(code.to_string())),
+            Err(e) => Err(anyhow::anyhow!("{e:?}")),
+        }
+    })
+}
+
+async fn backend(tx: &mut sqlx::PgConnection) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar("select pg_backend_pid()").fetch_one(tx).await?)
+}
+
+/// Wait until a backend of this database waits for a lock that backend `holder` holds, or `task` has
+/// ended without waiting.
+async fn wait_for_holder<T>(pool: &sqlx::PgPool, holder: i32, task: &tokio::task::JoinHandle<T>) -> R {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if waiting || task.is_finished() {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("nothing waited for backend {holder} within 30 s"))??;
+    Ok(())
+}
+
+/// Two guardians who close their logins at the same moment: the first closes, the second is refused.
+#[tokio::test]
+async fn two_guardians_closing_at_once_leave_the_profile_a_manager() -> R {
+    let g = two_guardians().await?;
+    let pool = g.env.pool().clone();
+    let mut first = pool.begin().await?;
+    let holder = backend(&mut first).await?;
+    household::delete_account(&mut first, g.marta)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let second = close_login(pool.clone(), g.luis);
+    wait_for_holder(&pool, holder, &second).await?;
+    first.commit().await?;
+    let answer = second.await??;
+    assert_eq!(
+        (g.managers().await?, answer.as_deref()),
+        (vec![g.luis], Some("last_manager")),
+        "the second closure is refused and its guardian stays"
+    );
+    Ok(())
+}
+
+/// A guardian who drops their grant while the other guardian's login closes: the closure stands, the
+/// grant change is refused.
+#[tokio::test]
+async fn a_grant_dropped_while_the_other_guardian_closes_leaves_a_manager() -> R {
+    let g = two_guardians().await?;
+    let pool = g.env.pool().clone();
+    let mut luis = g.env.as_user(g.luis).await?;
+    let mut closing = pool.begin().await?;
+    let holder = backend(&mut closing).await?;
+    household::delete_account(&mut closing, g.marta)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let own = format!("/api/grants?user_id={}&profile=nadie", g.luis);
+    let dropping = tokio::spawn(async move { luis.delete(&own).await });
+    wait_for_holder(&pool, holder, &dropping).await?;
+    closing.commit().await?;
+    let r = dropping.await??;
+    assert_eq!(
+        (g.managers().await?, r.status, r.code()),
+        (vec![g.luis], StatusCode::CONFLICT, "last_manager"),
+        "{}",
+        r.json
+    );
+    Ok(())
+}
+
+/// A guardian whose login closes while the other guardian's grant is being removed: the removal stands,
+/// the closure is refused.
+#[tokio::test]
+async fn a_login_closing_while_the_other_guardians_grant_goes_leaves_a_manager() -> R {
+    let g = two_guardians().await?;
+    let pool = g.env.pool().clone();
+    // the locks and the write of `DELETE /api/grants`, held before its commit
+    let mut removing = pool.begin().await?;
+    let holder = backend(&mut removing).await?;
+    lock_profile(&mut removing, g.nadie, ProfileLock::NoKeyUpdate).await?;
+    sqlx::query("delete from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(g.luis)
+        .bind(g.nadie)
+        .execute(&mut *removing)
+        .await?;
+    let closing = close_login(pool.clone(), g.marta);
+    wait_for_holder(&pool, holder, &closing).await?;
+    removing.commit().await?;
+    let answer = closing.await??;
+    assert_eq!(
+        (g.managers().await?, answer.as_deref()),
+        (vec![g.marta], Some("last_manager")),
+        "the closure is refused and its guardian stays"
+    );
+    Ok(())
+}
+
+/// A login that is closing while it is made guardian of another profile, whose only other guardian then
+/// closes too: the closing login starts over with that profile, waits for the other closure and is
+/// refused.
+#[tokio::test]
+async fn a_grant_given_while_a_login_closes_still_leaves_a_manager() -> R {
+    let g = two_guardians().await?;
+    let pool = g.env.pool().clone();
+    let mut c = pool.acquire().await?;
+    let hh: Uuid = sqlx::query_scalar("select household_id from app_user where id = $1")
+        .bind(g.marta)
+        .fetch_one(&mut *c)
+        .await?;
+    let ana = create_user(&mut c, hh, "Ana Rivera", "es", None).await?;
+    let relative = household::RelativeIn {
+        household_id: hh,
+        created_by: ana,
+        display_name: "Teo Rivera",
+        role: "guardian",
+        relationship: Some("child"),
+        ..Default::default()
+    };
+    let (teo, _) = household::add_relative(&mut c, &relative)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    // Luis's closure has read his grants and waits for Nadie's profile
+    let mut busy = pool.begin().await?;
+    let holder = backend(&mut busy).await?;
+    lock_profile(&mut busy, g.nadie, ProfileLock::NoKeyUpdate).await?;
+    let luis = close_login(pool.clone(), g.luis);
+    wait_for_holder(&pool, holder, &luis).await?;
+    set_grant(&mut c, g.luis, teo, "guardian", None, Some(ana), None).await?;
+    let mut closing = pool.begin().await?;
+    let holder = backend(&mut closing).await?;
+    household::delete_account(&mut closing, ana)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    busy.commit().await?;
+    wait_for_holder(&pool, holder, &luis).await?;
+    closing.commit().await?;
+    let answer = luis.await??;
+    let managers: Vec<Uuid> =
+        sqlx::query_scalar("select user_id from profile_grant where profile_id = $1 and role in ('owner', 'guardian')")
+            .bind(teo)
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(
+        (managers, answer.as_deref()),
+        (vec![g.luis], Some("last_manager")),
+        "the closure is refused and Teo keeps the guardian it got"
     );
     Ok(())
 }
