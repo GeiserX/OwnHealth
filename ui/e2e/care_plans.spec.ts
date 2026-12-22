@@ -97,7 +97,7 @@ test.describe('phone', () => {
 	test('add an appointment with preparation, then record completion separately', async ({ page, profile }, testInfo) => {
 		const appointments = profile + '/appointments';
 		const visit = await create(page, profile + '/records/visit', {
-			period_start: '2027-02-11T23:30:00Z', reason_text: 'Synthetic completed visit', provider_name: 'Demo North Clinic'
+			period_start: '2025-02-11T23:30:00Z', reason_text: 'Synthetic completed visit', provider_name: 'Demo North Clinic'
 		});
 		await page.goto('/care-plans?lang=en');
 		const title = 'Synthetic appointment';
@@ -107,7 +107,7 @@ test.describe('phone', () => {
 		const prep = 'Demo test results and questions for the clinician.';
 		await page.getByRole('button', { name: 'New appointment' }).click();
 		await dialog.getByLabel('Appointment title').fill(title);
-		await dialog.getByLabel('Starts at').fill('2027-02-12T10:30');
+		await dialog.getByLabel('Starts at').fill('2025-02-12T10:30');
 		await dialog.getByLabel('Clinician').fill('Dr. Demo');
 		await dialog.getByLabel('Location').fill('Demo North Clinic');
 		await dialog.getByLabel('Preparation').fill('a'.repeat(4001));
@@ -127,7 +127,7 @@ test.describe('phone', () => {
 		await expect(dialog.getByLabel('Preparation')).toHaveValue(prep);
 		await dialog.getByRole('combobox', { name: 'Status', exact: true }).selectOption('completed');
 		const visits = dialog.getByRole('combobox', { name: 'Linked visit', exact: true });
-		await expect(visits.getByRole('option', { name: 'Synthetic completed visit · 12 Feb 2027' })).toHaveCount(1);
+		await expect(visits.getByRole('option', { name: 'Synthetic completed visit · 12 Feb 2025' })).toHaveCount(1);
 		await visits.selectOption(visit.id);
 		await dialog.getByRole('button', { name: 'Save as new version' }).click();
 		const completedRow = completed.getByRole('article', { name: title });
@@ -140,7 +140,7 @@ test.describe('phone', () => {
 		await expect(completedRow).toHaveCount(0);
 		const versions = (await (await page.request.get(appointments + '?history=true')).json()).items;
 		expect(versions.find((entry: { title: string; status: string }) => entry.title === title && entry.status === 'retracted')).toMatchObject({
-			visit_id: visit.id, appointment_status: 'completed', starts_at: '2027-02-12T09:30:00Z', prep
+			visit_id: visit.id, appointment_status: 'completed', starts_at: '2025-02-12T09:30:00Z', prep
 		});
 	});
 });
@@ -212,10 +212,10 @@ test('a restricted caregiver corrects a plan without seeing or sending its hidde
 
 test('a care plan card shows a link-loading error and retries', async ({ page, profile }) => {
 	const visit = await create(page, profile + '/records/visit', {
-		period_start: '2027-02-12T10:30:00Z', reason_text: 'Synthetic follow-up visit'
+		period_start: '2025-02-12T10:30:00Z', reason_text: 'Synthetic follow-up visit'
 	});
 	await create(page, profile + '/appointments', {
-		title: 'Synthetic linked appointment', starts_at: '2027-02-12T10:30:00Z',
+		title: 'Synthetic linked appointment', starts_at: '2025-02-12T10:30:00Z',
 		appointment_status: 'completed', visit_id: visit.id
 	});
 	let attempts = 0;

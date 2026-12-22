@@ -869,6 +869,7 @@ async fn a_range_correction_keeps_an_alias_method_derived() -> R {
                 loinc: None,
                 value_code: None,
                 previous: Some(&previous),
+                reproductive_facts: true,
                 clear_range,
             },
         )

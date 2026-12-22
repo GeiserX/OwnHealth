@@ -241,6 +241,7 @@ export interface MarkerRow {
 	spark: number[];
 	band: [number, number] | null;
 	rule?: string | null; // rule id that set the status; src is null for wearable rows (no single source)
+	assumptions?: ObservationAssumption[]; // what the judgement assumed; absent when nothing
 }
 
 export interface SystemCard {
@@ -303,7 +304,12 @@ export interface ObservationOut {
 	lab: string | null;
 	accepted_by: 'auto' | 'person' | 'import';
 	status: Lifecycle;
+	/** What the stored judgement assumed about the person; absent when nothing. */
+	assumptions?: ObservationAssumption[];
 }
+
+/** `not_pregnant`: a range for pregnancy was printed and no pregnancy was recorded, so the general range judged it. */
+export type ObservationAssumption = 'not_pregnant';
 
 export interface TrendPoint {
 	/** The observation the point draws, for its Correct and Withdraw. */
@@ -311,6 +317,7 @@ export interface TrendPoint {
 	date: IsoDate;
 	value: number | null;
 	comparator?: '<' | '<=' | '>' | '>=' | null;
+	assumptions?: ObservationAssumption[];
 	unit: string | null;
 	printed: string; // raw printed string, shown on hover
 	range: string | null;

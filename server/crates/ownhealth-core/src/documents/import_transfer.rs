@@ -770,6 +770,7 @@ pub async fn queue_verified(
         next_fields: None,
         required_documents: Vec::new(),
         replaces_note: None,
+        unassessed_checks: None,
     };
     let proposal_id = create_item(
         &mut *conn,

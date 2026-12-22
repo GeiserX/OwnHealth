@@ -1903,3 +1903,78 @@ async fn hidden_category_reading_cannot_change_visible_trend_point_status() -> R
     );
     Ok(())
 }
+
+/// #452: a result judged on the general range because no pregnancy was recorded says so where it
+/// is read: the observation list and both trend paths carry `assumptions: ["not_pregnant"]`, and a
+/// result that assumed nothing carries no such key.
+#[tokio::test]
+async fn a_result_judged_assuming_no_pregnancy_says_so_in_the_list_and_the_trend() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let mut ids = Vec::new();
+    for (day, assumed) in [(3, true), (4, false)] {
+        let row = cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            "LabA",
+            "fhir_import",
+            &format!("LabA · 2026-03-{day}"),
+            "assumed_q@laba",
+            day,
+            |o| {
+                let mut basis = ownhealth_normalize::read_basis(
+                    ownhealth_normalize::BoundsSource::Received,
+                    Some(ownhealth_normalize::UnitInput::Display("/min")),
+                    "en",
+                );
+                basis.assumed_not_pregnant = assumed;
+                o.ref_basis = Some(basis);
+            },
+        )
+        .await?;
+        ids.push(row.id.to_string());
+    }
+    tx.commit().await?;
+    let (s, list) = get(&a, "alex", "/profiles/alex/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().cloned().unwrap_or_default();
+    let shown: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            items
+                .iter()
+                .find(|i| i["id"].as_str() == Some(id.as_str()))
+                .map_or_else(|| json!("missing"), |i| i["assumptions"].clone())
+        })
+        .collect();
+    assert_eq!(shown, vec![json!(["not_pregnant"]), Value::Null], "{list}");
+    assert_eq!(
+        items.iter().filter(|i| i.get("assumptions").is_some()).count(),
+        1,
+        "only the assumed row carries the key: {list}"
+    );
+    let (s, trend) = get(
+        &a,
+        "alex",
+        "/profiles/alex/trend?window=all&lang=en&code=assumed_q@laba",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    let points: Vec<(Value, Value)> = trend["points"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (p["date"].clone(), p["assumptions"].clone()))
+        .collect();
+    assert_eq!(
+        points,
+        vec![
+            (json!("2026-03-03"), json!(["not_pregnant"])),
+            (json!("2026-03-04"), Value::Null),
+        ],
+        "{trend}"
+    );
+    Ok(())
+}

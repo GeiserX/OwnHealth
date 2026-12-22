@@ -46,6 +46,7 @@ fn pt(day: &str, value: &str, lab: Option<&str>, method: Option<&str>) -> Point 
         src: format!("src_{day}"),
         src_kind: "document_region".into(),
         derivation: "test".into(),
+        assumed_not_pregnant: false,
     }
 }
 

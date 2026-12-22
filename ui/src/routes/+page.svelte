@@ -13,6 +13,7 @@
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
+	import AssumedNote from '#lib/components/AssumedNote.svelte';
 	import { statusLabelKey } from '#lib/logic/health';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { dateParts, dueCard, dueCardView, dueScreenOpen, gapShortKey, lockedScopes, partialScopes } from '#lib/logic/due';
@@ -209,7 +210,7 @@
 					{#each s.markers as m (m.alias_group)}
 						<div class="mk">
 							<div class="n">
-								<a href="/biomarkers?code={encodeURIComponent(m.alias_group)}" style="color:inherit">{m.name}</a>{#if m.stale}<span class="stale-b">{t('staleb')}</span>{/if}
+								<a href="/biomarkers?code={encodeURIComponent(m.alias_group)}" style="color:inherit">{m.name}</a>{#if m.stale}<span class="stale-b">{t('staleb')}</span>{/if}<AssumedNote compact list={m.assumptions} />
 							</div>
 							<div class="v num" style="color:{statusColor(m.status)}">
 								{m.value}<small>{unitLabel(m.unit)}</small><span class="sr-only"> · {t(statusLabelKey(m.status, true))}</span>
