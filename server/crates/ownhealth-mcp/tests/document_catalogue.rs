@@ -990,67 +990,76 @@ async fn a_call_waits_for_its_profile_before_it_holds_the_token() -> R {
     Ok(())
 }
 
-/// A proposal that waits for its profile while the login closes is refused: the token that sent an earlier
-/// proposal outlives the login, and must not carry a new one.
+/// A proposal that waits for its profile while the login closes is refused, and so is the retry of an
+/// earlier one: the token that sent that one outlives the login with its receipt, and must do nothing more.
 #[tokio::test]
 async fn a_proposal_that_waited_for_a_closing_login_is_refused() -> R {
-    let w = world().await?;
-    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
-    let note = |text: &str| json!({"profile": "alex", "kind": "note", "payload": {"text": text}});
-    // the first proposal carries a request id, so its retry finds a receipt that outlives the login too
-    let mut first = note("Nota de prueba uno.");
-    first["request_id"] = json!(Uuid::new_v4());
-    let sent = mcp.call_tool("propose", first.clone()).await?;
-    assert!(!sent.is_error, "{}", sent.raw);
-    // someone else manages every profile Alex does, so the login may close
-    sqlx::query(
-        "insert into profile_grant (user_id, profile_id, role, categories) \
-         select $1, profile_id, 'guardian', categories from profile_grant where user_id = $2 \
-         on conflict (user_id, profile_id) do update set role = 'guardian', break_glass = false, expires_at = null",
-    )
-    .bind(w.user("sam"))
-    .bind(w.user("alex"))
-    .execute(&w.db.pool)
-    .await?;
-    let mut closing = w.db.pool.begin().await?;
-    ownhealth_core::access::lock_profile_for_update(&mut closing, w.pid("alex")).await?;
-    let requests = async {
-        tokio::join!(
-            mcp.call_tool("propose", note("Nota de prueba dos.")),
-            mcp.call_tool("propose", first)
+    for case in ["a new proposal", "a retry"] {
+        let w = world().await?;
+        let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+        let first = json!({"profile": "alex", "kind": "note", "payload": {"text": "Nota de prueba uno."},
+                           "request_id": Uuid::new_v4()});
+        let sent = mcp.call_tool("propose", first.clone()).await?;
+        assert!(!sent.is_error, "{}", sent.raw);
+        let args = if case == "a retry" {
+            first
+        } else {
+            json!({"profile": "alex", "kind": "note", "payload": {"text": "Nota de prueba dos."}})
+        };
+        // someone else manages every profile Alex does, so the login may close
+        sqlx::query(
+            "insert into profile_grant (user_id, profile_id, role, categories) \
+             select $1, profile_id, 'guardian', categories from profile_grant where user_id = $2 \
+             on conflict (user_id, profile_id) do update set role = 'guardian', break_glass = false, expires_at = null",
         )
-    };
-    let (responses, closed) = tokio::join!(requests, async {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                // one waits for the profile, the other for its turn with the token
-                let waiting: i64 = sqlx::query_scalar(
-                    "select count(*) from pg_stat_activity where datname = current_database() \
-                     and cardinality(pg_blocking_pids(pid)) > 0",
-                )
-                // outside the transaction, which would keep its first view of the backends
-                .fetch_one(&w.db.pool)
-                .await?;
-                if waiting >= 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        .bind(w.user("sam"))
+        .bind(w.user("alex"))
+        .execute(&w.db.pool)
+        .await?;
+        let mut closing = w.db.pool.begin().await?;
+        ownhealth_core::access::lock_profile_for_update(&mut closing, w.pid("alex")).await?;
+        let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *closing)
+            .await?;
+        let call = mcp.call_tool("propose", args);
+        tokio::pin!(call);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            tokio::select! {
+                early = &mut call => anyhow::bail!("{case} was answered before the login closed: {}", early?.raw),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
             }
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select from pg_stat_activity where datname = current_database() \
+                 and $1 = any(pg_blocking_pids(pid)))",
+            )
+            // outside the transaction, which would keep its first view of the backends
+            .bind(holder)
+            .fetch_one(&w.db.pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "{case} never waited for its profile"
+            );
+        }
+        let closed = async {
             ownhealth_auth::household::delete_account(&mut closing, w.user("alex"))
                 .await
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
             closing.commit().await?;
             Ok::<_, anyhow::Error>(())
-        })
-        .await?
-    });
-    closed?;
-    let (new, retry) = (responses.0?, responses.1?);
-    assert!(new.is_error, "a new proposal: {}", new.raw);
-    assert!(retry.is_error, "a retry of the first: {}", retry.raw);
-    let saved: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'agent_proposal'")
-        .fetch_one(&w.db.pool)
-        .await?;
-    assert_eq!(saved, 1, "only the proposal sent before the closure");
+        };
+        let (closed, response) = tokio::join!(closed, call);
+        closed?;
+        let response = response?;
+        assert!(response.is_error, "{case}: {}", response.raw);
+        let saved: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'agent_proposal'")
+            .fetch_one(&w.db.pool)
+            .await?;
+        assert_eq!(saved, 1, "{case}: only the proposal sent before the closure");
+    }
     Ok(())
 }
