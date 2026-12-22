@@ -947,14 +947,19 @@ async fn a_call_waits_for_its_profile_before_it_holds_the_token() -> R {
     for (name, args) in calls {
         let mut closing = w.db.pool.begin().await?;
         ownhealth_core::access::lock_profile_for_update(&mut closing, w.pid("alex")).await?;
+        let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *closing)
+            .await?;
         let (response, free) = tokio::join!(mcp.call_tool(name, args), async {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let waiting: bool = sqlx::query_scalar(
                         "select exists (select from pg_stat_activity where datname = current_database() \
-                         and pg_backend_pid() = any(pg_blocking_pids(pid)))",
+                         and $1 = any(pg_blocking_pids(pid)))",
                     )
-                    .fetch_one(&mut *closing)
+                    // outside the transaction, which would keep its first view of the backends
+                    .bind(holder)
+                    .fetch_one(&w.db.pool)
                     .await?;
                     if waiting {
                         return Ok::<_, sqlx::Error>(());

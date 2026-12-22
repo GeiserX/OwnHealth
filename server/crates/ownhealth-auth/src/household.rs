@@ -352,13 +352,14 @@ pub async fn redeem_invite(conn: &mut PgConnection, code: &str) -> AuthResult<Uu
 
 /// A claim invite counts when its sender manages the profile (owner, or guardian of an unclaimed
 /// one), or when nobody does. A caregiver's own invite must not turn a login they hold into the owner
-/// of a profile its guardians manage.
+/// of a profile its guardians manage. By the clock: the claim may have waited for the profile while the
+/// sender's grant ended.
 pub async fn claim_invite_allowed(conn: &mut PgConnection, profile_id: Uuid, inviter: Uuid) -> Result<bool> {
     let ok: Option<bool> = sqlx::query_scalar(
         "select exists (select 1 from profile_grant where profile_id = $1 and user_id = $2 \
-         and role in ('owner', 'guardian') and (expires_at is null or expires_at > now())) \
+         and role in ('owner', 'guardian') and (expires_at is null or expires_at > clock_timestamp())) \
          or not exists (select 1 from profile_grant where profile_id = $1 \
-         and role in ('owner', 'guardian') and (expires_at is null or expires_at > now()))",
+         and role in ('owner', 'guardian') and (expires_at is null or expires_at > clock_timestamp()))",
     )
     .bind(profile_id)
     .bind(inviter)

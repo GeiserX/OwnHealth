@@ -1350,11 +1350,12 @@ async fn a_grant_given_while_a_login_closes_still_leaves_a_manager() -> R {
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     busy.commit().await?;
     wait_for_holder(&pool, holder, &luis).await?;
+    let waited = !luis.is_finished();
     closing.commit().await?;
     let answer = luis.await??;
     assert_eq!(
-        (g.managers_of(teo).await?, answer.as_deref()),
-        (vec![g.luis], Some("last_manager")),
+        (g.managers_of(teo).await?, waited, answer.as_deref()),
+        (vec![g.luis], true, Some("last_manager")),
         "the closure is refused and Teo keeps the guardian it got"
     );
     Ok(())
@@ -1488,5 +1489,40 @@ async fn enrollment_waits_for_its_profile_before_it_holds_the_account() -> R {
     busy.commit().await?;
     enrolling.await??;
     assert!(g.managers().await?.contains(&invitee), "the claim went through");
+    Ok(())
+}
+
+/// The sender's grant ends while the claim of their invite waits for the profile: the claim is refused, as
+/// the other guardian manages the profile now.
+#[tokio::test]
+async fn a_claim_whose_sender_loses_access_while_it_waits_is_refused() -> R {
+    let g = two_guardians().await?;
+    let pool = g.env.pool().clone();
+    let mut c = pool.acquire().await?;
+    let (invitee, code) = household::invite_member(&mut c, g.hh, g.marta, "Nadie Rivera", "es", Some(g.nadie))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let mut busy = pool.begin().await?;
+    let holder = backend(&mut busy).await?;
+    lock_profile(&mut busy, g.nadie, ProfileLock::NoKeyUpdate).await?;
+    let claiming = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let mut tx = pool.begin().await?;
+            let claimed = household::redeem_invite(&mut tx, &code).await;
+            if claimed.is_ok() {
+                tx.commit().await?;
+            }
+            Ok::<_, sqlx::Error>(claimed.map_err(|e| e.code().to_string()))
+        })
+    };
+    wait_for_holder(&pool, holder, &claiming).await?;
+    sqlx::query("update profile_grant set expires_at = clock_timestamp() where user_id = $1")
+        .bind(g.marta)
+        .execute(&mut *busy)
+        .await?;
+    busy.commit().await?;
+    assert_eq!(claiming.await??, Err("invite_invalid".to_string()));
+    assert!(!g.managers().await?.contains(&invitee), "the invitee owns nothing");
     Ok(())
 }
