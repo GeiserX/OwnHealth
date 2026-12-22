@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 use crate::Gate;
 use crate::findings::{FindingRow, coverage_rows, current_datasets, visible_rows};
+use crate::schema::hgnc_case;
 use crate::sensitive::is_sensitive_gene;
 
 const COUPLE_JSON: &str = include_str!("../../../../data/genome/couple.json");
@@ -621,8 +622,9 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
         } else {
             (&b.name, &a.name)
         };
+        let symbol = hgnc_case(gene);
         let vars = [
-            ("gene", gene.as_str()),
+            ("gene", symbol.as_str()),
             ("carrier", carrier.as_str()),
             ("other", other.as_str()),
         ];
@@ -631,7 +633,7 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
             gene.clone(),
             json!({
                 "kind": k,
-                "gene": gene,
+                "gene": symbol,
                 "inheritance": inheritance,
                 "condition": carried.iter().find_map(|c| c.condition.clone()),
                 "a": side_out(&sa, lang),

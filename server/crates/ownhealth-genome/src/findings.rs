@@ -1313,8 +1313,8 @@ pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -
                 .map_or(Value::Null, |c| json!({"state": c["state"], "reason": c["reason"]}));
             let meds = meds.map_or(Value::Null, |m| json!(m.get(&gene).cloned().unwrap_or_default()));
             let mut row = json!({
-                "gene": gene, "status": "", "diplotype": null, "phenotype": null, "activity_score": null,
-                "call_state": null, "markers": [], "evidence": null, "confidence": null, "actionable": false,
+                "gene": crate::schema::hgnc_case(&gene), "status": "", "diplotype": null, "phenotype": null,
+                "activity_score": null, "call_state": null, "markers": [], "evidence": null, "confidence": null, "actionable": false,
                 "stale": null, "coverage": coverage, "sv_coverage": sv_coverage, "meds": meds, "fact_ids": [],
                 "src": null,
             });

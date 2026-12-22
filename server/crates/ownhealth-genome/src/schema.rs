@@ -29,6 +29,12 @@ pub const GRCH38_MAX_POS: i64 = 248_956_422;
 // Python's `$` also matches before one final newline; `\n?\z` keeps that.
 static CONTROL: LazyLock<Regex> = LazyLock::new(|| re(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"));
 static GENE_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z0-9][A-Z0-9-]{0,19}\n?\z"));
+/// HGNC writes an open reading frame gene with a lowercase `orf` after its chromosome: `C9orf72`, `CXorf38`,
+/// `C2orf27A`, `C9orf72-AS1`, and a readthrough such as `ZHX1-C8orf76`.
+static ORF_GENE_RE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(?:[A-Z0-9]+-)?C(?:[1-9]|1[0-9]|2[0-2]|X|Y)orf[1-9][0-9]{0,3}[A-Z]?(?:-[A-Z0-9]+)*\z"));
+static ORF_UPPER_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(^|-)(C(?:[1-9]|1[0-9]|2[0-2]|X|Y))ORF([1-9])"));
+const MAX_GENE_LEN: usize = 20;
 static DRUG_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z][a-z0-9 ,/()-]{0,59}\n?\z"));
 static MONDO_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^MONDO:\d{7}\n?\z"));
 static CODE_TOKEN: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9*:./+()>_-]{1,24}\n?\z"));
@@ -153,6 +159,17 @@ pub(crate) fn int_of(v: Option<&Value>) -> i64 {
     }
 }
 
+/// Whether `gene` has the shape of an HGNC symbol: capitals, digits and hyphens, or an open reading frame gene.
+pub fn gene_symbol_ok(gene: &str) -> bool {
+    GENE_RE.is_match(gene) || (gene.len() <= MAX_GENE_LEN && ORF_GENE_RE.is_match(gene))
+}
+
+/// An upper-case gene key as HGNC writes the symbol, for display: `C9ORF72` is `C9orf72`. Genes are compared
+/// in upper case, and `orf` is the only lowercase part a symbol has.
+pub fn hgnc_case(gene: &str) -> String {
+    ORF_UPPER_RE.replace_all(gene, "${1}${2}orf${3}").into_owned()
+}
+
 /// A phenotype or diplotype term: short, and every word a phenotype word, the gene, or allele-shaped.
 pub fn term_ok(value: &str, gene: Option<&str>) -> bool {
     let n = value.chars().count();
@@ -179,7 +196,7 @@ fn vocabulary_errors(at: &str, fact: &Value) -> Vec<String> {
     let mut errors = Vec::new();
     let gene_v = fact.get("gene").filter(|g| !g.is_null());
     if let Some(g) = gene_v
-        && !g.as_str().is_some_and(|g| GENE_RE.is_match(g))
+        && !g.as_str().is_some_and(gene_symbol_ok)
     {
         errors.push(format!("{at}.gene: not an HGNC gene symbol"));
     }
@@ -785,6 +802,70 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_orf_gene_symbol_is_accepted_and_other_lowercase_is_not() {
+        for g in [
+            "C9orf72",
+            "C19orf12",
+            "C22orf15",
+            "CXorf38",
+            "CYorf15A",
+            "C2orf27A",
+            "C9orf72-AS1",
+            "C15orf38-AP3S2",
+            "ZHX1-C8orf76",
+            "CYP2C19",
+            "HLA-B",
+            "MT-RNR1",
+            "C9ORF72",
+        ] {
+            assert!(gene_symbol_ok(g), "{g}");
+        }
+        for g in [
+            "",
+            "c9orf72",
+            "C9Orf72",
+            "C9oRF72",
+            "C0orf1",
+            "C23orf1",
+            "C09orf72",
+            "CZorf1",
+            "Corf72",
+            "C9orf",
+            "C9orf0",
+            "C9orf72-",
+            "C9orf72-as1",
+            "C9orf72 ",
+            "C9orf72\n",
+            "C9orf72 AS1",
+            "xC9orf72",
+            "brca1",
+            "Brca1",
+            "Cyp2c19",
+            "MORF4orf1",
+            "C9orf72-AAAAAAAAAAAAA",
+        ] {
+            assert!(!gene_symbol_ok(g), "{g:?}");
+        }
+    }
+
+    #[test]
+    fn a_gene_key_shows_as_hgnc_writes_it() {
+        for g in [
+            "C9orf72",
+            "C19orf12",
+            "CXorf38",
+            "C9orf72-AS1",
+            "ZHX1-C8orf76",
+            "CYP2C19",
+            "HLA-B",
+            "MORF4",
+        ] {
+            assert_eq!(hgnc_case(&g.to_uppercase()), g);
+            assert_eq!(hgnc_case(g), g);
+        }
+    }
 
     #[test]
     fn fact_id_rule() {

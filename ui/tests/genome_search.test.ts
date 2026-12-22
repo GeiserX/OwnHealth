@@ -14,6 +14,8 @@ test('a term is read as an rsID to look up, a gene to find, or nothing', () => {
 	assert.deepEqual(genomeQuery('CYP2C19'), { gene: 'CYP2C19' });
 	assert.deepEqual(genomeQuery('cyp2c19'), { gene: 'CYP2C19' });
 	assert.deepEqual(genomeQuery('HLA-B'), { gene: 'HLA-B' });
+	// the page compares genes in capitals, so this finds the symbol HGNC writes as C9orf72
+	for (const q of ['C9orf72', 'c9orf72', 'C9ORF72']) assert.deepEqual(genomeQuery(q), { gene: 'C9ORF72' });
 	for (const q of ['genome', 'Genoma', 'gen', 'gene', 'apoe e4', '', null, undefined]) assert.equal(genomeQuery(q), null, String(q));
 });
 
