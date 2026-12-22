@@ -1,0 +1,1 @@
+- **You can close a login whose agent sent a proposal.** Before, closing it failed with "Internal error" every time if one of its tokens had ever sent a proposal for review. The proposals and their decisions stay in the review history, and the token that sent them is revoked and loses its name.

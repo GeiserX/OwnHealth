@@ -1424,8 +1424,9 @@ pub async fn orphaned_profiles(
 
 /// Close a login. Reviewed facts keep pointing at the user id (clinical rows are immutable), so the
 /// user row stays, disabled and renamed; every way in (passkeys, sessions, tokens, codes, OIDC link,
-/// password, grants) is removed and their own profile becomes unclaimed. On a profile they were the
-/// last owner of, break-glass ends: open requests are cancelled or revoked and contacts removed.
+/// password, grants) is removed and their own profile becomes unclaimed. A token that sent a proposal
+/// stays too, revoked and renamed, because the proposal points at it. On a profile they were the last
+/// owner of, break-glass ends: open requests are cancelled or revoked and contacts removed.
 ///
 /// Refused while a profile would be left with nobody to manage it: delete it or grant someone first.
 pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Value> {
@@ -1479,7 +1480,12 @@ async fn close_login(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Optio
         "update oauth_consent set revoked_at = now() where user_id = $1 and revoked_at is null",
         // In id order, as the deletion of a profile they name takes them.
         "select 1 from api_token where user_id = $1 order by id for update",
-        "delete from api_token where user_id = $1",
+        // A proposal keeps the token that sent it, so the review history stays whole: that token stays as
+        // the account does, revoked and without its label. The others go.
+        "update api_token set revoked_at = coalesce(revoked_at, now()), label = 'Deleted user' where user_id = $1 \
+         and id in (select proposed_by_token from review_item where proposed_by_token is not null)",
+        "delete from api_token where user_id = $1 \
+         and id not in (select proposed_by_token from review_item where proposed_by_token is not null)",
         "update user_session set revoked_at = now() where user_id = $1 and revoked_at is null",
         // The account, before the contacts: naming a contact holds the owner's open account FOR SHARE
         // until it commits, so a contact named now is either visible to the delete below or refused.
