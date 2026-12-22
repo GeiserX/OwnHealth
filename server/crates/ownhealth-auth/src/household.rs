@@ -1443,6 +1443,7 @@ pub async fn orphaned_profiles(
 ///
 /// Refused while a profile would be left with nobody to manage it: delete it or grant someone first.
 pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Value> {
+    crate::oauth::lock_closure(&mut *conn, user_id).await?;
     for _ in 0..MAX_LOCK_ATTEMPTS {
         // a savepoint: its rollback lets go of the locks, so the next attempt takes them in order again
         let mut attempt = conn.begin().await?;
@@ -1464,14 +1465,7 @@ async fn close_login(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Optio
         .bind(user_id)
         .fetch_all(&mut *conn)
         .await?;
-    let mut reached: BTreeMap<Uuid, RowMode> = reached.into_iter().map(|id| (id, RowMode::NoKeyUpdate)).collect();
-    // Their own profile changes its key near the end (`profile.user_id`), so it is locked for that now: an app
-    // that gets a token holds the key while it waits for its consent, which this closure takes before then.
-    let own: Vec<Uuid> = sqlx::query_scalar("select id from profile where user_id = $1")
-        .bind(user_id)
-        .fetch_all(&mut *conn)
-        .await?;
-    reached.extend(own.into_iter().map(|id| (id, RowMode::Update)));
+    let reached: BTreeMap<Uuid, RowMode> = reached.into_iter().map(|id| (id, RowMode::NoKeyUpdate)).collect();
     lock_profiles(&mut *conn, &reached, None).await?;
     let orphaned = orphaned_profiles(&mut *conn, user_id, None).await?;
     if !orphaned.is_empty() {

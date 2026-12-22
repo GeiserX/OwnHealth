@@ -888,9 +888,39 @@ struct ConsentRow {
     revoked_at: Option<DateTime<Utc>>,
 }
 
-/// Lock a consent for a grant, its default profile first: the token [`issue`] stores points at that profile,
-/// and a deletion or a closure takes the profile before the consent.
+/// Keep the token grants of a login apart from its closure: grants share this lock, a closure
+/// ([`lock_closure`]) takes it alone, and each takes it before any row the other needs. No order of the
+/// rows does it. A grant holds the key of its default profile while it waits for the consent, and the closure
+/// must change the key of the login's own profile after the consents: agent calls take the consent before the
+/// account, the account comes before the emergency contacts, and an emergency request holds a contact while
+/// it waits for that same key.
+const GRANT_LOCK: &str = "ownhealth.oauth.grant:";
+
+/// The closure's side of [`GRANT_LOCK`]: its first lock.
+pub(crate) async fn lock_closure(conn: &mut PgConnection, user_id: Uuid) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1 || $2::uuid::text, 0))")
+        .bind(GRANT_LOCK)
+        .bind(user_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Lock a consent for a grant: [`GRANT_LOCK`], then its default profile, since the token [`issue`] stores
+/// points at that profile and a deletion takes the profile before the consent.
 async fn lock_consent(conn: &mut PgConnection, id: Uuid) -> Result<Option<ConsentRow>> {
+    let user: Option<Uuid> = sqlx::query_scalar("select user_id from oauth_consent where id = $1")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(user) = user else {
+        return Ok(None);
+    };
+    sqlx::query("select pg_advisory_xact_lock_shared(hashtextextended($1 || $2::uuid::text, 0))")
+        .bind(GRANT_LOCK)
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
     let mut held: Option<Uuid> = None;
     loop {
         let default: Option<Uuid> = sqlx::query_scalar("select default_profile from oauth_consent where id = $1")
