@@ -28,6 +28,8 @@ async fn a_local_rule_matches_an_orf_gene_in_either_spelling() -> anyhow::Result
             }
             if rule["id"] == "genelab.lpa.lpa" {
                 rule.insert("gene".into(), json!([spelling]));
+                // a lab nobody measured, that no other rule asks for
+                rule.insert("labs".into(), json!(["made_up_lab"]));
             }
         }
         let ev = evaluate(&mut tx, s.pid("alex"), as_of(), &pack, None, None).await?;
@@ -36,9 +38,7 @@ async fn a_local_rule_matches_an_orf_gene_in_either_spelling() -> anyhow::Result
             .iter()
             .any(|f| f.get("rule").and_then(Value::as_str) == Some("pgx.slco1b1.statin"));
         assert_eq!(flagged, matches, "gene_drug rule on {spelling}: {:?}", ev.flags);
-        let asked = json!([ev.never_measured, ev.stale])
-            .to_string()
-            .contains("genelab.lpa.lpa");
+        let asked = json!(ev.never_measured).to_string().contains("genelab.lpa.lpa");
         assert_eq!(asked, matches, "gene_lab rule on {spelling}: {:?}", ev.never_measured);
     }
     Ok(())
