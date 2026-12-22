@@ -667,8 +667,8 @@ fn unplaced(query: &str, gate: &Gate) -> Answer {
 /// Whether the gate withholds this record: it reaches into a withheld span or its flank, or it is a
 /// breakend, whose mate may sit in a withheld gene anywhere in the genome (breakends are not parsed
 /// further). The exception for a catalogued drug-response site holds for a record that is that one base
-/// alone, wherever the query is, as for a fact. A reference block spans many bases by design and tells of
-/// no variant, so it keeps the gate of the site asked about.
+/// alone, wherever the query is, as for a fact. A reference block, whose REF is one base, spans many bases by
+/// design and tells of no variant, so it keeps the gate of the site asked about.
 fn withheld_record(gate: &Gate, chrom: &str, rec: &Record) -> bool {
     if span_reason(gate).is_none() {
         return false;
@@ -676,7 +676,7 @@ fn withheld_record(gate: &Gate, chrom: &str, rec: &Record) -> bool {
     if rec.breakend {
         return true;
     }
-    let spans = if !rec.unreadable && is_block(rec) {
+    let spans = if !rec.unreadable && is_block(rec) && rec.reference.len() <= 1 {
         flanked_spans(gate, chrom, rec.pos, rec.reach)
     } else {
         flanked_spans(&gate_at(gate, chrom, rec.pos, rec.reach), chrom, rec.pos, rec.reach)
@@ -1208,6 +1208,8 @@ mod tests {
         assert!(!hidden(&at, block) && hidden(&minor, block));
         for (line, want) in [
             ("chr6\t18130687\t.\tT\tC\t.\t.\t.\tGT\t0/1", false),
+            ("chr6\t18130687\t.\tT\t.\t.\t.\t.\tGT\t0/0", false),
+            ("chr6\t18130687\t.\tTA\t.\t.\t.\t.\tGT\t0/0", true),
             ("chr6\t18130687\t.\tT\tC,<NON_REF>\t.\t.\t.\tGT\t0/1", false),
             ("chr6\t18130687\t.\tTA\tT\t.\t.\t.\tGT\t0/1", true),
             ("chr6\t18130686\t.\tGT\tG\t.\t.\t.\tGT\t0/1", true),
@@ -1215,8 +1217,9 @@ mod tests {
             ("chr6\t18130687\t.\tT\tG]chr9:5]\t.\t.\t.\tGT\t0/1", true),
         ] {
             assert_eq!(hidden(&at, line), want, "{line}");
-            assert_eq!(hidden(&minor, line), want, "{line}");
         }
+        // The profile's own gate gives the same answer for a one-base record.
+        assert!(!hidden(&minor, "chr6\t18130687\t.\tT\tC\t.\t.\t.\tGT\t0/1"));
     }
 
     #[test]

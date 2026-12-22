@@ -1574,6 +1574,8 @@ async fn a_multibase_record_at_a_catalogued_pgx_site_stays_withheld() -> R {
     let snv = VcfRow::new("chr6", TPMT_SITE, "T", "C", "0/1");
     let at_site = VcfRow::new("chr6", TPMT_SITE, "TA", "T", "0/1");
     let before = VcfRow::new("chr6", TPMT_SITE - 1, "GT", "G", "0/1");
+    // An INFO/END that stops short of the REF bases does not make the record one base long.
+    let short_end = at_site.clone().block_end(TPMT_SITE);
     // (calls, gVCF, the child's call state)
     let cases = [
         (vec![snv.clone()], vec![block.clone()], "alt"),
@@ -1581,7 +1583,8 @@ async fn a_multibase_record_at_a_catalogued_pgx_site_stays_withheld() -> R {
         (vec![at_site.clone()], vec![block.clone()], "not_covered"),
         (vec![], vec![block.clone(), at_site.clone()], "not_covered"),
         (vec![before], vec![block.clone()], "not_covered"),
-        (vec![snv, at_site], vec![block], "not_covered"),
+        (vec![snv, at_site], vec![block.clone()], "not_covered"),
+        (vec![short_end], vec![block], "not_covered"),
     ];
     for (i, (calls, gvcf, want)) in cases.iter().enumerate() {
         let e = env().await?;

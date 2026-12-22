@@ -29,9 +29,9 @@ pub struct Record {
     pub pos: i64,
     /// 1-based closed end: INFO/END, else POS + len(REF) - 1 (pysam's `stop`).
     pub end: i64,
-    /// The last base the record may touch, for gating lookups: INFO/END when given; else, for a
-    /// symbolic allele such as `<DEL>`, POS + |SVLEN|, or `UNKNOWN_REACH` when neither is given (the
-    /// file does not say how far it goes); else `end`.
+    /// The last base the record may touch, for gating lookups, never short of its REF bases: INFO/END when
+    /// given; else, for a symbolic allele such as `<DEL>`, POS + |SVLEN|, or `UNKNOWN_REACH` when neither
+    /// is given (the file does not say how far it goes); else `end`.
     pub reach: i64,
     /// None for `.`.
     pub id: Option<String>,
@@ -231,7 +231,8 @@ pub fn is_breakend_alt(alt: &str) -> bool {
 pub fn end_and_reach(pos: i64, ref_len: usize, alts: &[&str], info: &str) -> (i64, i64) {
     let field = |key: &str| info.split(';').find_map(|kv| kv.strip_prefix(key));
     let info_end = field("END=").and_then(|v| v.parse::<i64>().ok());
-    let end = info_end.unwrap_or(pos.saturating_add(ref_len.max(1) as i64 - 1));
+    let ref_end = pos.saturating_add(ref_len.max(1) as i64 - 1);
+    let end = info_end.unwrap_or(ref_end);
     // SVLEN has one value per allele (Number=A) and is negative for a deletion. A symbolic allele whose
     // length is missing (`.`), unparsable or unrepresentable has an unknown reach; a file that writes one
     // SVLEN for several alleles applies it to each. The longest reach counts.
@@ -247,7 +248,7 @@ pub fn end_and_reach(pos: i64, ref_len: usize, alts: &[&str], info: &str) -> (i6
             .map_or(UNKNOWN_REACH, |len| pos.saturating_add(len))
     };
     let reach = match info_end {
-        Some(e) => e.max(pos),
+        Some(e) => e.max(ref_end),
         None => alts
             .iter()
             .enumerate()
@@ -1040,6 +1041,9 @@ mod tests {
         assert_eq!(reach("<DEL>", "SVTYPE=DEL"), Some((1000, UNKNOWN_REACH)));
         assert_eq!(reach("A", "SVLEN=-1500"), Some((1000, 1000)));
         assert_eq!(reach("<NON_REF>", "."), Some((1000, 1000)));
+        // An END short of the REF bases does not shorten the reach.
+        let short = Record::parse("chr1\t1000\t.\tTA\tT\t50\tPASS\tEND=1000\tGT\t0/1");
+        assert_eq!(short.map(|r| (r.end, r.reach)), Some((1000, 1001)));
         // A missing or unrepresentable length of a symbolic allele leaves its reach unknown; a sequence
         // allele's `.` does not.
         assert_eq!(reach("<DUP>,<DEL>", "SVLEN=100,."), Some((1000, UNKNOWN_REACH)));
