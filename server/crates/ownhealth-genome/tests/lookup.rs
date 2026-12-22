@@ -2898,6 +2898,141 @@ async fn a_long_gvcf_line_keeps_its_block_from_answering_under_either_gate() -> 
     Ok(())
 }
 
+/// Seeds a dataset of this assay as `seed_legacy_raw` does, from the rows of each file role.
+async fn seed_legacy_rows(
+    e: &Env,
+    c: &mut PgConnection,
+    (slug, sample, fp): (&str, &str, &str),
+    assay: &str,
+    files: &[(&str, Vec<VcfRow>)],
+) -> R {
+    let mut raw = Vec::new();
+    for (role, rows) in files {
+        let file = write_vcf(&format!("{slug}.{role}.vcf.gz"), rows, "SAMPLE")?;
+        raw.push(((*role).to_string(), file));
+    }
+    seed_legacy_raw(e, c, slug, sample, fp, &raw).await?;
+    sqlx::query("update genome_dataset set assay = $2 where profile_id = $1")
+        .bind(e.profile(slug))
+        .bind(assay)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+/// While the gate is closed, a withheld record on a line over 1 MiB answers exactly as the same record on
+/// a short line, whichever file holds it: a breakend, and a deletion that reaches into BRCA1. Neither ever
+/// lets the 0/0 call or the reference block at the site read ref.
+#[tokio::test]
+async fn a_closed_site_does_not_tell_a_long_withheld_record_from_a_short_one() -> R {
+    let span = brca1().0;
+    let (bnd, del) = (span - 150_000, span - 140_000);
+    let withheld = |id: &str| {
+        vec![
+            VcfRow::new("chr17", bnd, "N", "N]chr13:32340000]", "0/1").id(id),
+            VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-145_000).id(id),
+        ]
+    };
+    let plain = [bnd, del].map(|at| VcfRow::new("chr17", at, "A", "G", "0/0")).to_vec();
+    let blocks = [bnd, del]
+        .map(|at| VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100))
+        .to_vec();
+    let elsewhere = vec![VcfRow::new("chr17", span - 160_000, "C", "T", "0/1")];
+    let unknown = ["not_covered", "gvcf_block", "no_reference_block"];
+    let absent = ["no_call", "absent", "variant_only_vcf_absence_unknown"];
+    let probed = ["no_call", "chip_sites", "probed_not_called"];
+    let not_probed = ["not_on_array", "chip_sites", "not_probed"];
+    let cases = [
+        ("calls", "wgs", "calls_vcf", vec![], absent),
+        ("calls, gVCF block", "wgs", "calls_vcf", vec![("gvcf", blocks)], unknown),
+        (
+            "gVCF, 0/0 call",
+            "wgs",
+            "gvcf",
+            vec![("calls_vcf", plain.clone())],
+            unknown,
+        ),
+        ("chip calls", "chip", "calls_vcf", vec![("chip_sites", plain)], probed),
+        (
+            "chip sites",
+            "chip",
+            "chip_sites",
+            vec![("calls_vcf", elsewhere)],
+            not_probed,
+        ),
+    ];
+    let long = "x".repeat(1_100_000);
+    let mut told = Vec::new();
+    for (case, assay, role, others, [call_state, basis, reason]) in cases {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        for (who, id) in [
+            (("carmen", "DL-01", "2"), long.as_str()),
+            (("lucia", "DL-02", "1"), "."),
+        ] {
+            let mut files = others.clone();
+            files.push((role, withheld(id)));
+            seed_legacy_rows(&e, &mut c, who, assay, &files).await?;
+        }
+        for (kind, at) in [("breakend", bnd), ("deletion", del)] {
+            let mut answers = Vec::new();
+            for slug in ["carmen", "lucia"] {
+                let got = whole_answer(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await?;
+                answers.push(got.map_err(|x| anyhow::anyhow!("{case}, {kind}: {x}"))?);
+            }
+            assert_unknown(&answers[1], call_state, basis, reason);
+            if answers[0] != answers[1] {
+                told.push(format!("{case}, {kind}: {}", state(&answers[0])));
+            }
+        }
+    }
+    assert!(
+        told.is_empty(),
+        "a long withheld record answers unlike a short one: {told:?}"
+    );
+    Ok(())
+}
+
+/// A long line that the gate cannot clear, or does not withhold, never lets its site read ref or unprobed:
+/// a deletion whose length is too long to read, before BRCA1 (withheld, it may reach the gene) and past the
+/// last sensitive gene of chr17 (not withheld), and an SNV in a chip's site list.
+#[tokio::test]
+async fn a_long_line_keeps_its_own_site_unknown_whether_or_not_it_is_withheld() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let before = brca1().0 - 150_000;
+    let last = spans_overlapping("chr17", 1, i64::MAX).iter().map(|s| s.end).max();
+    let past = last.unwrap_or(0) + FLANK + 10_000;
+    let endless = format!("SVLEN=-{}\t", "9".repeat((1 << 20) + 10));
+    for (slug, sample, fp, at) in [("carmen", "DL-01", "2", before), ("lucia", "DL-02", "1", past)] {
+        let del = VcfRow::new("chr17", at, "N", "<DEL>", "0/1").svlen(-5);
+        let block = VcfRow::new("chr17", at - 1_000, "N", "<NON_REF>", "0/0").block_end(at + 1_000);
+        let calls = edited_vcf("c.vcf.gz", &[del], |l| l.replace("SVLEN=-5\t", &endless))?;
+        let raw = [
+            ("calls_vcf".to_string(), calls),
+            ("gvcf".to_string(), write_vcf("g.vcf.gz", &[block], "SAMPLE")?),
+        ];
+        seed_legacy_raw(&e, &mut c, slug, sample, fp, &raw).await?;
+        for gate in [closed(), open()] {
+            for (pos, want) in [(at - 500, "ref"), (at, "not_covered")] {
+                let got = answer(&e, &mut c, e.profile(slug), &gate, hgvs(&chr17(pos))).await;
+                assert_eq!(got, Ok(want.to_string()), "{slug} {gate:?} {pos}");
+            }
+        }
+    }
+    let probe = VcfRow::new("chr17", before, "A", "G", "0/0").id(&"x".repeat(1_100_000));
+    let files = [
+        ("calls_vcf", vec![VcfRow::new("chr17", before - 5_000, "C", "T", "0/1")]),
+        ("chip_sites", vec![probe]),
+    ];
+    seed_legacy_rows(&e, &mut c, ("sam", "DL-03", "0"), "chip", &files).await?;
+    for gate in [closed(), open()] {
+        let got = answer(&e, &mut c, e.profile("sam"), &gate, hgvs(&chr17(before))).await;
+        assert_eq!(got, Ok("not_covered".to_string()), "chip sites {gate:?}");
+    }
+    Ok(())
+}
+
 /// Control: a plain well-formed VCF with symbolic, breakend and spanning-deletion (`*`) ALTs still
 /// imports and answers.
 #[tokio::test]
