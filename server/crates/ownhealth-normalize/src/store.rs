@@ -2606,14 +2606,17 @@ fn sent_pregnancy_repick(
 
 /// [`sent_pregnancy_repick`] for a row that replaced a received one and kept its range: a person
 /// corrected the value, so the row's source is theirs and it holds no resource. The range is picked
-/// from the resource of the nearest FHIR row it replaces, on this row's date. A range or bounds that
-/// person typed, or cleared, are never received ones, so never picked again; a row with neither a
-/// basis nor bounds does not say which, and stays.
+/// from the resource of the nearest FHIR row it replaces, for the profile as it is now and on the
+/// date that row has: a correction that moves the date keeps the received range, so only a corrected
+/// sex or birth date picks another. A range or bounds that person typed, or cleared, are never
+/// received ones, so never picked again; a row with neither a basis nor bounds does not say which,
+/// and stays.
 async fn corrected_sent_repick(
     conn: &mut PgConnection,
     r: &Observation,
     basis: &RefBasis,
-    ctx: &JudgingContext,
+    sex_at_birth: Option<&str>,
+    birth_date: Option<NaiveDate>,
 ) -> Result<Option<(Observation, RefBasis)>> {
     #[derive(sqlx::FromRow)]
     struct Sent {
@@ -2638,18 +2641,18 @@ async fn corrected_sent_repick(
     let Some(sent) = sent else {
         return Ok(None);
     };
-    let as_sent = match &sent.o.source_fhir {
-        Some(resource) => Some(resource.clone()),
-        None => legacy_sent(&mut *conn, &sent.o).await?,
-    };
-    // the corrected row, with the resource and the code that find the ranges its value was sent with
+    let ctx = JudgingContext::new(sent.o.timing(), sex_at_birth, birth_date);
+    // the corrected row, with the resource and the code that find the ranges its value was sent with.
+    // One from before migration 1804 is read as its evidence gives it, and clears no range, as for the
+    // received row itself
+    let legacy = legacy_sent(&mut *conn, &sent.o).await?;
     let row = Observation {
-        source_fhir: as_sent,
-        fhir: sent.o.fhir,
+        source_fhir: sent.o.source_fhir,
+        fhir: legacy.unwrap_or(sent.o.fhir),
         loinc: sent.o.loinc,
         ..r.clone()
     };
-    sent_pregnancy_repick(&row, sent.src_import_ref.as_deref(), basis, ctx)
+    sent_pregnancy_repick(&row, sent.src_import_ref.as_deref(), basis, &ctx)
 }
 
 /// Whether the unit of a kept reference bound is known or cannot be told.
@@ -3586,7 +3589,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let repicked = if fhir_import {
             sent_pregnancy_repick(r, row.src_import_ref.as_deref(), &basis, &ctx)?
         } else {
-            corrected_sent_repick(&mut *conn, r, &basis, &ctx).await?
+            corrected_sent_repick(&mut *conn, r, &basis, row.sex_at_birth.as_deref(), row.birth_date).await?
         };
         let (ranged, basis) = match repicked {
             Some((ranged, basis)) => (Some(ranged), basis),
