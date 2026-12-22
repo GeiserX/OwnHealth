@@ -45,6 +45,12 @@ where
 pub const FACTS_SCHEMA: &str = "ownhealth.genome-facts/v1";
 /// Exactly five values, everywhere (mcp.md 5.5). A contract test rejects any other.
 pub const CALL_STATES: [&str; 5] = ["ref", "alt", "no_call", "not_on_array", "not_covered"];
+/// Whether a finding's call state says its site was not read. Such a finding is unknown, whatever phenotype
+/// it carries: every reader that acts on a result (a flag, a badge, a count, guidance) must leave it out.
+/// A finding with no call state is not one of them: the file states a result without naming its state.
+pub fn is_unread(call_state: Option<&str>) -> bool {
+    matches!(call_state, Some("no_call" | "not_on_array" | "not_covered"))
+}
 pub const CATEGORIES: [&str; 9] = [
     "pgx",
     "monogenic_pathogenic",

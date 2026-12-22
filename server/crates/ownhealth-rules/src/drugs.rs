@@ -332,10 +332,7 @@ fn med_label(m: &Map<String, Value>) -> String {
 
 /// A row whose site was not read: unknown, so no result, whatever phenotype it carries.
 fn unread(row: &Value) -> bool {
-    matches!(
-        row["call_state"].as_str(),
-        Some("no_call" | "not_on_array" | "not_covered")
-    )
+    ownhealth_genome::is_unread(row["call_state"].as_str())
 }
 
 /// mcp.md 5.6 `data`: drug, pgx[], phenoconversion[], current_medications_relevant[],

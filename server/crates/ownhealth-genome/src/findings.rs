@@ -27,6 +27,7 @@ use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
+use crate::is_unread;
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
@@ -722,7 +723,8 @@ fn same_phenotype(a: &FindingRow, b: &FindingRow) -> bool {
         == b.phenotype.as_deref().unwrap_or_default().to_lowercase()
 }
 
-/// One row per fact id across sources: the higher confidence wins the call, the count of sources is
+/// One row per fact id across sources: a call wins over a site that was not read, then the higher
+/// confidence wins, then the newer import. The count of sources is
 /// kept. Drug guidance is quoted from the source with the newest CPIC version that carries guidance
 /// for the winning phenotype (genomics.md 4), so an older call never brings older guidance with it.
 pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
@@ -735,13 +737,16 @@ pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
             order.push(fid.clone());
             Vec::new()
         });
-        let key = (rank(&CONFIDENCE, &r.confidence), -r.imported_at.timestamp_micros());
+        let order = |r: &FindingRow| {
+            (
+                is_unread(r.call_state.as_deref()),
+                rank(&CONFIDENCE, &r.confidence),
+                -r.imported_at.timestamp_micros(),
+            )
+        };
         let better = match best.get(&fid) {
             None => true,
-            Some(&i) => {
-                let cur = &group[i];
-                key < (rank(&CONFIDENCE, &cur.confidence), -cur.imported_at.timestamp_micros())
-            }
+            Some(&i) => order(&r) < order(&group[i]),
         };
         group.push(r);
         if better {
@@ -979,12 +984,14 @@ pub async fn collect_findings(
         {
             continue;
         }
-        // read before every filter: a call the filters or the gate hide is still a call
-        has_call |= r.category == "pgx" || r.category == "hla";
+        let why = withheld_reason(&r, gate);
+        // read before every filter: a call the filters or the gate hide is still a call. A row that was not
+        // read is none, but a hidden one is not told apart: that would say something of a hidden result
+        has_call |=
+            (r.category == "pgx" || r.category == "hla") && (why.is_some() || !is_unread(r.call_state.as_deref()));
         if category.is_some_and(|c| r.category != c) {
             continue;
         }
-        let why = withheld_reason(&r, gate);
         // only a hidden PGx or HLA call makes a gene box untrue; any other hidden result stays unnamed
         if why.is_some()
             && (r.category == "pgx" || r.category == "hla")
@@ -1159,8 +1166,11 @@ fn guidance_matches(g: &Value, cpic_drug_id: &str, name: Option<&str>) -> bool {
 }
 
 /// A result that changes the guidance: a positive HLA allele; a phenotype (the finding's, else the
-/// matched guidance's) that is not normal; with neither, a non-reference call.
+/// matched guidance's) that is not normal; with neither, a non-reference call. Never one that was not read.
 fn actionable(f: &Value, guidance: &[Value]) -> bool {
+    if is_unread(f["call_state"].as_str()) {
+        return false;
+    }
     if f["category"] == "hla" {
         return f["value"].get("present") == Some(&Value::Bool(true));
     }
@@ -1189,7 +1199,7 @@ pub fn actionable_call(f: &Value) -> bool {
 /// PGx (and HLA) findings relevant to one drug: one entry per gene CPIC ties to the drug (from
 /// `genes`, else the CPIC snapshot pairs) plus any gene whose facts carry guidance for it. A gene with no
 /// PGx or HLA row is `not_assessed`, whatever its `coverage` says: a normal call is a row too, so a missing
-/// row is unknown, never a negative.
+/// row is unknown, never a negative. A row that was not read is `not_assessed` too, with its `call_state`.
 /// Sensitive findings are never returned here.
 pub async fn pgx_for_drug_with(
     conn: &mut PgConnection,
@@ -1256,7 +1266,7 @@ pub async fn pgx_for_drug_with(
                 .collect();
             out.push(json!({
                 "gene": r.gene,
-                "status": "found",
+                "status": if is_unread(r.call_state.as_deref()) { "not_assessed" } else { "found" },
                 "fact_id": f["id"],
                 "category": f["category"],
                 "diplotype": f["diplotype"],
@@ -1329,7 +1339,12 @@ pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -
     genes
         .into_iter()
         .map(|gene| {
-            let hits: Vec<&&Value> = calls.iter().filter(|f| upper(&f["gene"]) == gene).collect();
+            let rows: Vec<&&Value> = calls.iter().filter(|f| upper(&f["gene"]) == gene).collect();
+            let hits: Vec<&&Value> = rows
+                .iter()
+                .copied()
+                .filter(|f| !is_unread(f["call_state"].as_str()))
+                .collect();
             let cov = found.coverage.iter().find(|c| upper(&c["target"]) == gene);
             let coverage = match cov {
                 Some(c) => json!({"state": c["state"], "reason": c["reason"]}),
@@ -1389,7 +1404,9 @@ pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -
                 row["coverage"] = Value::Null;
                 "withheld"
             } else {
-                // whatever the coverage says: `coverage` beside it tells how far the gene was read
+                // whatever the coverage says: `coverage` beside it tells how far the gene was read, and
+                // `call_state` why a row the file holds for it is no call
+                row["call_state"] = rows.first().map_or(Value::Null, |f| f["call_state"].clone());
                 "not_assessed"
             };
             row["status"] = json!(status);
