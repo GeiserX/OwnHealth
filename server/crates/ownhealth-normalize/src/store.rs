@@ -2429,11 +2429,21 @@ fn sent_pregnancy_repick(
     let part = ValuePart::of_import_ref(import_ref);
     let ranges = sent_ranges(resource, part, r.loinc.as_deref())?;
     // A range sent for a sex or an age is picked again too: a corrected sex at birth or birth date
-    // can make another one apply, or none, as a fresh import would find (issue 518).
+    // can make another one apply, or none, as a fresh import would find (issue 518). An inactive
+    // range is evidence only and stays. A row with no basis does not say whether a reviewer typed or
+    // cleared its bounds: it is picked again only when they are ones its source sent, and only for a
+    // person whose sex and age are known, so that a missing fact never clears its range.
     let for_pregnancy = crate::sent_pregnancy_range(&ranges);
-    let for_some = ranges
-        .iter()
-        .any(|range| range.applies.as_ref().is_some_and(|applies| !applies.is_empty()));
+    let sent_bounds = (r.ref_low.is_some() || r.ref_high.is_some())
+        && ranges
+            .iter()
+            .any(|range| (range.low, range.high) == (r.ref_low, r.ref_high));
+    let for_some = !basis.inactive
+        && (r.basis().is_some() || (sent_bounds && ctx.sex.is_some() && ctx.age.is_some()))
+        && ranges.iter().any(|range| {
+            let applies = range.applies.as_ref();
+            applies.is_some_and(|applies| applies.keys().any(|key| key != "pregnancy"))
+        });
     if !for_pregnancy && !for_some {
         return Ok(None);
     }
@@ -2459,7 +2469,8 @@ fn sent_pregnancy_repick(
             r.printed_ref_range.as_deref(),
             r.ref_applies.as_ref(),
         );
-    if same || (for_pregnancy && picked == crate::SentRange::default()) {
+    // bounds stay as evidence where a recorded pregnancy leaves nothing to pick
+    if same || (picked == crate::SentRange::default() && (ctx.pregnant() || !for_some)) {
         return Ok(Some((r.clone(), basis)));
     }
     let mut row = r.clone();
@@ -3339,9 +3350,9 @@ pub fn judge<'c>(
 ///
 /// Observation rows are immutable, so a changed row is superseded by a copy with the new derived
 /// layer and the same source; truth columns never change, except that age/sex-banded `ref_low`,
-/// `ref_high`, and `ref_applies` parsed from `printed_ref_range` (never received FHIR bounds or
-/// hand-typed bounds) may be re-picked when the profile or date matches a different band. Only
-/// current rows are touched (a provisional row waits for its final report). One `rederive_diff`
+/// `ref_high`, and `ref_applies` may be re-picked when the profile or date matches a different band
+/// of `printed_ref_range`, or another of the ranges a FHIR source sent (never hand-typed bounds).
+/// Only current rows are touched (a provisional row waits for its final report). One `rederive_diff`
 /// review item lists what changed, and each touched profile gets a `state.rebuild` job. Returns
 /// the changed count.
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {

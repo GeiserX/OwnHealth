@@ -3889,6 +3889,12 @@ async fn a_corrected_sex_picks_the_sent_range_for_it() -> R {
     for (id, ranges, corrected) in [
         ("synthetic-by-sex", json!([male, female]), (Some("H"), Some(40.0))),
         ("synthetic-male-only", json!([male]), (None, None)),
+        // a range for pregnancy beside it is not one she is judged on: none is recorded
+        (
+            "synthetic-male-and-pregnancy",
+            json!([male, range("77386006", 50.0)]),
+            (None, None),
+        ),
     ] {
         let sent = glucose(id, 60.0, ranges);
         let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
@@ -3910,6 +3916,52 @@ async fn a_corrected_sex_picks_the_sent_range_for_it() -> R {
             assert_eq!((flag.as_deref(), high), expected, "{id} as {sex}: {basis}");
             assert_eq!(basis["source"], "received", "{id} as {sex}: {basis}");
         }
+    }
+    Ok(())
+}
+
+/// Issue 518: a row an older release stored has no basis, so it does not say whether a reviewer typed
+/// its bounds. Its range is picked again for a corrected sex only when its bounds are ones its source
+/// sent. Typed bounds stay, and so does a sent range when the profile's sex is not known.
+#[tokio::test]
+async fn a_corrected_sex_keeps_bounds_a_legacy_row_may_not_have_been_sent() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (reviewer, alex) = (fam.user("alex"), fam.profile("alex"));
+    let range = |code: &str, high: f64| {
+        json!({"high": ucum(high, "mg/dL", "mg/dL"),
+            "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": code}]}]})
+    };
+    let ranges = json!([range("248153007", 80.0), range("248152002", 40.0)]);
+    for (id, typed, sex, expected) in [
+        ("synthetic-legacy-sent", None, Some("female"), 40.0),
+        ("synthetic-legacy-typed", Some("70"), Some("female"), 70.0),
+        ("synthetic-legacy-unknown-sex", None, None, 80.0),
+    ] {
+        sqlx::query("update profile set sex_at_birth = 'male' where id = $1")
+            .bind(alex)
+            .execute(&mut *tx)
+            .await?;
+        let sent = glucose(id, 60.0, ranges.clone());
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let edit = typed.map(|high| json!({"ref_high": high}));
+        let row = review::accept(&mut tx, held[0].id, reviewer, edit.as_ref()).await?[0];
+        as_stored_before(&mut tx, "update observation set ref_basis = null where id = $1", row).await?;
+        sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+            .bind(alex)
+            .bind(sex)
+            .execute(&mut *tx)
+            .await?;
+        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+        let high: Option<f64> = sqlx::query_scalar(
+            "select ref_high::float8 from observation where (id = $1 or supersedes = $1) \
+             and status = 'current' and superseded_at is null",
+        )
+        .bind(row)
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(high, Some(expected), "{id}");
     }
     Ok(())
 }

@@ -122,7 +122,8 @@ async fn flag_of(env: &Env, profile: Uuid, name: &str) -> anyhow::Result<Option<
 async fn run_rederivations(env: &Env) -> anyhow::Result<Vec<Value>> {
     let mut tx = env.pool().begin().await?;
     let queued: Vec<Value> = sqlx::query_scalar(
-        "delete from job where kind = 'normalize.rederive' and state = 'queued' returning payload->'profile_id'",
+        "update job set state = 'done', finished_at = now(), result = '{\"pregnancy\": \"judged\"}' \
+         where kind = 'normalize.rederive' and state = 'queued' returning payload->'profile_id'",
     )
     .fetch_all(&mut *tx)
     .await?;
