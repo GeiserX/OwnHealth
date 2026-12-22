@@ -1187,7 +1187,7 @@ async fn date_only_manual_match_check_holds_the_archive_lock() -> R {
     let mut manual = app.rt.pool.begin().await?;
     let observation = lab_observation(&app, "92")?;
     assert!(
-        ownhealth_core::dedup::same_manual_observations(&mut manual, &observation, "date")
+        ownhealth_core::dedup::same_manual_observations(&mut manual, &observation, "date", None)
             .await?
             .is_empty()
     );

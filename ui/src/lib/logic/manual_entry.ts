@@ -157,6 +157,36 @@ export function medStatus(f: Fields, today: string, stored?: Record<string, unkn
 	return f.held === '1' ? 'on_hold' : 'active';
 }
 
+/** The days a structured schedule names, in week order (the server's WEEKDAYS). */
+export const WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
+
+/**
+ * A medicine's structured schedule from the form: the days pressed, in week order, and the times typed
+ * as HH:MM ("8:00" becomes "08:00"), each once and sorted. Nothing pressed or typed sends null. A time
+ * that is not HH:MM is sent as typed, so the server's check names it instead of the form dropping it.
+ */
+export function scheduleOf(f: Fields): { days: string[]; times: string[] } | null {
+	const days = WEEKDAYS.filter((d) => String(f.sched_days ?? '').split(',').includes(d));
+	const times = [...new Set(String(f.sched_times ?? '').split(/[\s,;]+/).filter(Boolean).map((x) => (/^\d:\d\d$/.test(x) ? '0' + x : x)))].sort();
+	return days.length || times.length ? { days, times } : null;
+}
+
+/** A stored schedule as one line: "Mon, Wed · 08:00, 20:00", or null when there is none. */
+export function scheduleLine(sched: unknown, t: (k: string) => string): string | null {
+	const v = sched as { days?: unknown; times?: unknown } | null | undefined;
+	const days = Array.isArray(v?.days) ? v.days.map((d) => t('med_day_' + d)).join(', ') : '';
+	const times = Array.isArray(v?.times) ? v.times.join(', ') : '';
+	return [days, times].filter(Boolean).join(' · ') || null;
+}
+
+/** Press or release one day of a schedule. */
+export function toggleDay(f: Fields, day: string): void {
+	const on = new Set(String(f.sched_days ?? '').split(',').filter(Boolean));
+	if (on.has(day)) on.delete(day);
+	else on.add(day);
+	f.sched_days = WEEKDAYS.filter((d) => on.has(d)).join(',');
+}
+
 /**
  * The body a record form sends: every field of its kind, an empty one as null. A medicine adds its status
  * and its type; a condition its clinical status and whether a doctor confirmed it; an allergy whether it is
@@ -169,6 +199,7 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 	if (kind === 'medication') {
 		out.med_status = medStatus(f, today, stored);
 		out.kind = f.kind === 'supplement' ? 'supplement' : 'medication';
+		out.schedule = scheduleOf(f);
 	}
 	if (kind === 'condition') {
 		const status = typeof f.clinical_status === 'string' && f.clinical_status === stored?.clinical_status
@@ -210,6 +241,9 @@ export function fieldsOf(kind: EntryKind, detail: Record<string, unknown>): Fiel
 		out.kind = String(detail.kind ?? 'medication');
 		out.no_longer = detail.med_status === 'stopped' ? '1' : '';
 		out.held = detail.med_status === 'on_hold' ? '1' : '';
+		const sched = detail.schedule as { days?: string[]; times?: string[] } | null | undefined;
+		out.sched_days = (sched?.days ?? []).join(',');
+		out.sched_times = (sched?.times ?? []).join(', ');
 	}
 	for (const { field, options } of CHOICES[kind] ?? []) {
 		if (field === 'verification_choice') {
@@ -455,6 +489,16 @@ export function correctionValue(value: number | null, comparator: Comparator | n
 		? parsed.value
 		: value.toLocaleString('en-US', { useGrouping: false, maximumSignificantDigits: 21 });
 	return (comparator ?? '') + digits;
+}
+
+/**
+ * The lab a value correction sends: the lab typed in the form when it differs from the stored one, else
+ * nothing, so the server keeps the stored lab. An emptied field also sends nothing: a correction keeps
+ * the lab it does not name.
+ */
+export function correctionLab(typed: string, stored: string | null | undefined): string | undefined {
+	const lab = trimSpace(typed);
+	return lab && lab !== trimSpace(stored ?? '') ? lab : undefined;
 }
 
 /** The value a manual observation sends: a number as typed (trimmed), so the stored printed value is what the person saw; its comparator travels apart. */

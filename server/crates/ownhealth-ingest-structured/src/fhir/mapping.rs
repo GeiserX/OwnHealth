@@ -1410,6 +1410,7 @@ pub fn medication<'a>(r: &'a Value, profile_id: Uuid, resolve: impl Fn(Option<&s
             schedule_text,
             prescriber,
             codes,
+            schedule: None,
             decision,
             decision_reason,
             decision_on,

@@ -681,7 +681,9 @@ pub async fn lock_manual_entry(conn: &mut PgConnection, profile_id: Uuid, alias_
 
 /// Level 3 for a fact a person types by hand: the current hand-entered rows of the profile that already
 /// hold this entry, oldest first. The instant, precision, value, comparator, unit, method, range,
-/// flag, LOINC code, and printed name must match. The query only considers self-reported rows:
+/// flag, LOINC code, printed name, and the lab the person named (`lab`; none matches only none) must
+/// match, so the same value typed for two labs stays two readings. The query only considers
+/// self-reported rows:
 /// - an entry with no time (precision `date`, or a midnight UTC instant with no stated precision) is
 ///   never matched: two results on one day can be two readings, which is the level-3 rule
 ///   (`collection_time_unknown` in [`match_observation`]);
@@ -695,6 +697,7 @@ pub async fn same_manual_observations(
     conn: &mut PgConnection,
     obs: &ObservationIn,
     precision: &str,
+    lab: Option<&str>,
 ) -> Result<Vec<crate::observations::Observation>> {
     lock_manual_entry(&mut *conn, obs.profile_id, &obs.alias_group).await?;
     let midnight = obs.effective_at.with_timezone(&Utc).time() == chrono::NaiveTime::MIN;
@@ -716,6 +719,8 @@ pub async fn same_manual_observations(
            and ref_low is not distinct from $13 and ref_high is not distinct from $14 \
            and printed_ref_range is not distinct from $15 and interpretation is not distinct from $16 \
            and loinc is not distinct from $17 and printed_name = $18 \
+           and exists (select 1 from src s where s.id = observation.src_id \
+                        and lower(btrim(coalesce(s.lab, ''))) = lower(btrim(coalesce($19, '')))) \
          order by recorded_at, id",
     )
     .bind(obs.profile_id)
@@ -736,6 +741,7 @@ pub async fn same_manual_observations(
     .bind(&obs.interpretation)
     .bind(&obs.loinc)
     .bind(&obs.printed_name)
+    .bind(lab)
     .fetch_all(conn)
     .await?)
 }

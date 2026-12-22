@@ -46,29 +46,13 @@
       "call_state": {
         "|": [
           "=alt",
-          "=ref",
-          "null"
+          "=ref"
         ]
       },
-      "confidence": {
-        "|": [
-          "null",
-          "string"
-        ]
-      },
+      "confidence": "string",
       "cpic_level": "string",
-      "diplotype": {
-        "|": [
-          "null",
-          "string"
-        ]
-      },
-      "evidence": {
-        "|": [
-          "=E1",
-          "null"
-        ]
-      },
+      "diplotype": "string",
+      "evidence": "=E1",
       "gene": "string",
       "phenotype": {
         "|": [
@@ -76,29 +60,19 @@
           "string"
         ]
       },
-      "src": {
-        "|": [
-          "null",
-          "src_id"
-        ]
-      },
+      "src": "src_id",
       "stale": {
-        "|": [
-          "null",
-          {
-            "by": {
-              "[]": "string"
-            },
-            "rerun_steps": {
-              "[]": {
-                "cite": "string",
-                "name": "string",
-                "step": "int"
-              }
-            },
-            "since": "date"
+        "by": {
+          "[]": "string"
+        },
+        "rerun_steps": {
+          "[]": {
+            "cite": "string",
+            "name": "string",
+            "step": "int"
           }
-        ]
+        },
+        "since": "date"
       }
     }
   },

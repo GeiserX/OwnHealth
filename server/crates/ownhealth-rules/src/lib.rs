@@ -335,10 +335,26 @@ pub async fn resolve_drug(_conn: &mut PgConnection, name: &str) -> Result<Option
     Ok(drugs::resolve(&*load_pack()?, cpic_snapshot()?, name))
 }
 
+/// `resolve_drug` without a connection: the table is the bundled pack and CPIC snapshot.
+pub fn lookup_drug(name: &str) -> Result<Option<Value>> {
+    Ok(drugs::resolve(&*load_pack()?, cpic_snapshot()?, name))
+}
+
 /// For a drug name the table does not know: how many drugs it covers and up to three close names
 /// (`drugs::unknown_drug_help`), so a person or an agent sees what to type instead.
 pub fn unknown_drug_help(name: &str) -> Result<(usize, Vec<String>)> {
     Ok(drugs::unknown_drug_help(&*load_pack()?, name))
+}
+
+/// The `db_versions` a drug check names (`{"cpic": <snapshot date>, "cpic_sha256": <snapshot hash>}`),
+/// also for a drug the table does not know: a "not assessed" answer still says which data it was not
+/// found in, by the same date and hash a found drug's answer names.
+pub fn drug_db_versions() -> Result<Value> {
+    let retrieved = cpic_snapshot()?
+        .get("retrieved")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok(json!({ "cpic": retrieved, "cpic_sha256": cpic_snapshot_sha256() }))
 }
 
 /// The installed pack for `GET /api/rules`: version, hash and every rule with its citation.

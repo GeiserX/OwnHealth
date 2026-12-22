@@ -149,9 +149,29 @@ async fn drug_check_owner_and_unknown_drug() -> R {
     // what the table covers, and the names one letter away for the page to offer
     assert!(u["detail"]["drug_count"].as_u64().is_some_and(|n| n > 30), "{u}");
     assert_eq!(u["detail"]["suggestions"], serde_json::json!([]));
+    // which data the name was not found in, so "not assessed" names its source and date
+    assert_eq!(u["detail"]["db_versions"]["cpic"], "2026-11-07", "{u}");
+    // and by the snapshot hash, as a found drug's answer does: two snapshots of one day differ there
+    assert_eq!(
+        u["detail"]["db_versions"]["cpic_sha256"],
+        ownhealth_rules::cpic_snapshot_sha256(),
+        "{u}"
+    );
     let (code, u) = e.get("/api/profiles/alex/drug-check?drug=omeprasol").await?;
     assert_eq!(code, StatusCode::NOT_FOUND, "{u}");
     assert_eq!(u["detail"]["suggestions"][0], "omeprazol", "{u}");
+    // hand entry asks the table for a coded match of a typed name (#410)
+    let (code, m) = e.get("/api/drugs/lookup?name=Clopidogrel").await?;
+    assert_eq!(code, StatusCode::OK, "{m}");
+    assert_eq!(m["code_system"], "http://www.nlm.nih.gov/research/umls/rxnorm", "{m}");
+    assert_eq!(m["code"], "32968", "{m}");
+    let (code, m) = e.get("/api/drugs/lookup?name=notadrugzz").await?;
+    assert!(
+        code == StatusCode::NOT_FOUND && m["detail"]["code"] == "drug_unknown",
+        "{code} {m}"
+    );
+    let (code, m) = e.get("/api/drugs/lookup?name=").await?;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{m}");
     Ok(())
 }
 

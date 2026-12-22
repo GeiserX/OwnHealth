@@ -159,10 +159,52 @@ export function replacedReason(reason: string | null): { action: 'start' | 'stop
 	return { action: null, text: str(reason) };
 }
 
-/** The drug-check answers asked for one profile, keyed by the drug name the check resolves. */
+/**
+ * The drug-check answers asked for one profile, keyed by the drug name the check resolves. A null view
+ * is a check that failed; a name in `missing` is one the drug table does not know. `cpic` is the date
+ * of the CPIC data the answers name, when one did.
+ */
 export interface PgxViews<V> {
 	slug: string;
 	views: Record<string, V | null>;
+	missing?: string[];
+	cpic?: string | null;
+}
+
+/**
+ * What the gene check says about one current row, so no row is ever left blank: `checked` (an answer
+ * came back and it covers the drug's CPIC genes, or CPIC names no gene for it), `nocall` (CPIC names
+ * genes for the drug but the genome has no call for any of them: not assessed), `withheld` (the genome
+ * was not shared with this reader: not assessed), `missing` (no CPIC entry: not assessed), `failed` (the
+ * check did not run), `supplement` (supplements are not in CPIC: not assessed), or `pending` while the
+ * answers load. A check that found nothing is never shown the same as a check that did not run.
+ */
+export type GeneCheck = 'checked' | 'nocall' | 'withheld' | 'missing' | 'failed' | 'supplement' | 'pending';
+/** The parts of a drug-check answer that say what the gene check covered. */
+export interface GeneCheckAnswer {
+	pgx?: unknown[];
+	drug?: { genes?: string[] };
+	withheld?: { by_scope?: string[] };
+}
+export function geneCheck<V extends GeneCheckAnswer>(cache: PgxViews<V> | null, slug: string | undefined, drug: string, kind: unknown): GeneCheck {
+	if (kind === 'supplement') return 'supplement';
+	if (!cache || cache.slug !== slug) return 'pending';
+	if (cache.missing?.includes(drug)) return 'missing';
+	if (!(drug in cache.views)) return 'pending';
+	const v = cache.views[drug];
+	if (!v) return 'failed';
+	if (v.withheld?.by_scope?.includes('genome')) return 'withheld';
+	if (v.drug?.genes?.length && !v.pgx?.length) return 'nocall';
+	return 'checked';
+}
+
+/**
+ * Whether a CPIC or DPWG guidance row speaks about `gene`. A recommendation over several genes names
+ * each one in `applies_to`, joined by "; " ("ABCG2 No Result; SLCO1B1 Decreased Function (genotype)"),
+ * so the row belongs on the card of every gene it names, not only the first.
+ */
+export function appliesToGene(appliesTo: string, gene: string): boolean {
+	return appliesTo.split('; ').some((part) => part.startsWith(`${gene} `));
 }
 
 /**

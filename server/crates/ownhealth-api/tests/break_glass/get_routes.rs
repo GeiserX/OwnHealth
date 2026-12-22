@@ -34,6 +34,7 @@ const GET_ROUTES: &[&str] = &[
     "/documents/{document_id}/pages/{page}",
     "/documents/{id}/archive",
     "/documents/{id}/facts",
+    "/drugs/lookup",
     "/genome/carrier-couple",
     "/household",
     "/ics/{file}",
@@ -414,6 +415,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
         let query = match route {
             "/audit" => "?profile=alex",
             "/audit/who" => "?profile=alex",
+            "/drugs/lookup" => "?name=atorvastatin",
             "/genome/carrier-couple" => "?a=alex&b=sam",
             "/profiles/{p}/cgm/summary" => "?end=2026-11-23",
             "/profiles/{p}/cycle" => "?as_of=2026-11-23",

@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use ownhealth_core::Error;
 
 use super::{Answer, Call, Fail, ToolError, ToolResult, ToolSpec};
-use crate::envelope::{dumps, wrap_plain};
+use crate::envelope::wrap_plain;
 
 const NOTICE: &str = "Information from your records, not medical advice. Discuss with your prescriber.";
 /// data key -> scopes it needs, all of them.
@@ -86,6 +86,7 @@ pub async fn check_drug(call: &mut Call<'_>) -> ToolResult<Answer> {
             // a name outside the drug table never resolves on a retry, so say what to change
             Error::NotFound(_) => match ownhealth_rules::unknown_drug_help(&drug) {
                 Ok((drug_count, suggestions)) => {
+                    let versions = ownhealth_rules::drug_db_versions().unwrap_or(Value::Null);
                     let near = if suggestions.is_empty() {
                         String::new()
                     } else {
@@ -104,6 +105,8 @@ pub async fn check_drug(call: &mut Call<'_>) -> ToolResult<Answer> {
                     )
                     .with("drug_count", json!(drug_count))
                     .with("suggestions", json!(suggestions))
+                    // which CPIC data the name was not found in, as the REST answer says
+                    .with("db_versions", versions)
                     .into()
                 }
                 Err(other) => Fail::from(other),
@@ -150,12 +153,8 @@ pub async fn check_drug(call: &mut Call<'_>) -> ToolResult<Answer> {
         _ => Map::new(),
     };
     withheld.insert("by_scope".into(), json!(by_scope));
-    let mut not_assessed = list_of(&extra, "not_assessed");
-    if !dumps(&Value::Array(not_assessed.clone())).contains("drug-drug interactions") {
-        not_assessed.push(json!(
-            "drug-drug interactions beyond phenoconversion (no open-licence source configured)"
-        ));
-    }
+    // the rules engine always names the drug-drug interaction gap, in the reader's language
+    let not_assessed = list_of(&extra, "not_assessed");
     let pageable = matches!(raw.get("relevant_labs"), Some(Value::Array(_))).then_some("relevant_labs");
     let mut a = Answer::new(raw);
     a.pageable = pageable;

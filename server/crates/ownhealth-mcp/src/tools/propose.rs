@@ -1770,6 +1770,7 @@ pub async fn accept_proposal(
                 "med_status",
                 "reason_text",
                 "schedule_text",
+                "schedule",
                 "prescriber",
                 "codes",
                 // the person's own decision carries on; an agent never sets one
