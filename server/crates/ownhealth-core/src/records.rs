@@ -311,6 +311,34 @@ pub struct VisitIn {
     pub outcome: Option<String>,
 }
 
+impl VisitIn {
+    /// A visit later today is still today at the offset supplied with its start.
+    pub fn needs_planned_status(&self) -> bool {
+        self.visit_status.as_deref() != Some("planned")
+            && self
+                .period_start
+                .is_some_and(|start| start.date_naive() > Utc::now().with_timezone(start.offset()).date_naive())
+    }
+
+    /// Whether this correction keeps the start of a stored version whose day needs no new check. A
+    /// completed or cancelled visit had its day checked when it was saved, at the offset it was typed
+    /// with. The stored start comes back in UTC, where a visit later today can already fall on
+    /// tomorrow, so checking it again would refuse a correction of any other field until midnight UTC.
+    /// A visit with no status can be older than the check: it keeps its start only while it still
+    /// says nothing of whether it took place.
+    fn keeps_checked_start(&self, previous: &Map<String, Value>) -> bool {
+        let stored = |field: &str| previous.get(field).and_then(Value::as_str);
+        let checked = match stored("visit_status") {
+            Some("completed" | "cancelled") => true,
+            None => self.visit_status.is_none(),
+            _ => false,
+        };
+        checked
+            && self.period_start.is_some()
+            && self.period_start == stored("period_start").and_then(|start| DateTime::parse_from_rfc3339(start).ok())
+    }
+}
+
 /// The statuses a visit can carry: the words an appointment uses.
 pub const VISIT_STATUSES: [&str; 3] = ["planned", "completed", "cancelled"];
 
@@ -367,6 +395,13 @@ impl RecordIn {
     pub fn from_json(kind: &str, v: Value) -> Result<RecordIn> {
         let r = RecordIn::parse_json(kind, v)?;
         r.validate()?;
+        Ok(r)
+    }
+
+    /// [`Self::from_json`] for a correction of `previous`, the stored version.
+    pub fn from_correction(kind: &str, v: Value, previous: Option<&Map<String, Value>>) -> Result<RecordIn> {
+        let r = RecordIn::parse_json(kind, v)?;
+        r.validate_correction(previous)?;
         Ok(r)
     }
 
@@ -429,6 +464,12 @@ impl RecordIn {
 
     /// The Literal checks of the pydantic models.
     pub fn validate(&self) -> Result<()> {
+        self.validate_correction(None)
+    }
+
+    /// [`Self::validate`] for a correction of `previous`: a visit whose start did not change keeps the
+    /// day that was checked when it was saved.
+    fn validate_correction(&self, previous: Option<&Map<String, Value>>) -> Result<()> {
         if let Some(s) = self
             .common()
             .sensitivity
@@ -486,6 +527,11 @@ impl RecordIn {
                 start => {
                     if let Some(status) = &v.visit_status {
                         check("visit_status", status, &VISIT_STATUSES)?;
+                    }
+                    if v.needs_planned_status() && !previous.is_some_and(|p| v.keeps_checked_start(p)) {
+                        return Err(Error::Invalid(
+                            "period_start: only a planned visit can have a future day".into(),
+                        ));
                     }
                     date_range::check("visit", start, v.period_end)
                 }
@@ -652,7 +698,7 @@ pub fn prepare_record_patch(
     }
     merged.insert("profile_id".into(), serde_json::json!(profile_id));
     // an end before the start says which dates, so the caller can name them
-    RecordIn::from_json(kind, Value::Object(merged)).map_err(|e| match e {
+    RecordIn::from_correction(kind, Value::Object(merged), previous).map_err(|e| match e {
         e @ Error::DateRange { .. } => e,
         _ => invalid(),
     })
@@ -713,6 +759,16 @@ pub async fn add_record(
     opts: RecordOptions<'_>,
 ) -> Result<Committed> {
     record.validate()?;
+    save_record(conn, record, src, opts).await
+}
+
+/// [`add_record`] for a record its caller has validated.
+async fn save_record(
+    conn: &mut PgConnection,
+    record: &RecordIn,
+    src: &SrcRef,
+    opts: RecordOptions<'_>,
+) -> Result<Committed> {
     if !ACCEPTED_BY.contains(&opts.accepted_by) {
         return Err(Error::Invalid(format!(
             "accepted_by: unknown value {:?}",
@@ -747,8 +803,21 @@ async fn insert_record(
     };
     let src_id = ensure_src(&mut *conn, &src, Some(profile_id)).await?;
     let mut resource = record.common().fhir.clone().unwrap_or_else(|| record.build_fhir());
-    if let RecordIn::Medication(m) = record {
-        crate::fhir::set_medication_decision(&mut resource, m);
+    match record {
+        RecordIn::Medication(m) => crate::fhir::set_medication_decision(&mut resource, m),
+        // Review can change the status while keeping the rest of the received Encounter. A status
+        // that already says the same (`in-progress` for a completed visit) or one we do not map
+        // (`unknown`, unlisted, or missing) stays as received.
+        RecordIn::Visit(v)
+            if v.visit_status.is_some()
+                && v.common.fhir.is_some()
+                && resource.is_object()
+                && crate::fhir::visit_status_of(resource["status"].as_str())
+                    .is_some_and(|received| v.visit_status.as_deref() != Some(received)) =>
+        {
+            resource["status"] = Value::from(crate::fhir::encounter_status(v));
+        }
+        _ => {}
     }
     let cols = record.columns()?;
     // One jsonb parameter holds the typed columns; each is read back with its SQL type.
@@ -814,6 +883,11 @@ pub async fn supersede_record_with_decision(
             "a correction cannot move a record to another profile".into(),
         ));
     }
+    // A migration can land after startup. Once the row is locked, a change to the
+    // encounter table must wait until this correction commits.
+    if matches!(new, RecordIn::Visit(_)) {
+        crate::migrate::check_schema_known_on(&mut tx).await?;
+    }
     lifecycle::mark_superseded(&mut tx, table, old_id, Some(reason)).await?;
     // A new version that says nothing of the decision (a source update, a correction from a form
     // without it) keeps the person's recorded decision, as the label photos below do.
@@ -832,7 +906,8 @@ pub async fn supersede_record_with_decision(
         }
         other => other,
     };
-    let committed = add_record(
+    new.validate_correction(Some(&old))?;
+    let committed = save_record(
         &mut tx,
         new,
         src,

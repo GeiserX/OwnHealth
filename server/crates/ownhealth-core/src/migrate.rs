@@ -240,9 +240,15 @@ pub async fn unknown(conn: &mut PgConnection, migrations: &[Migration]) -> Resul
 /// Read-only check used by the app when `OWNHEALTH_RUN_MIGRATIONS=0`: refuse to serve a database
 /// whose `schema_migrations` contains versions this binary does not embed.
 pub async fn check_schema_known(pool: &PgPool) -> Result<()> {
-    let migrations = embedded()?;
     let mut conn = pool.acquire().await?;
-    let extra = unknown(&mut conn, &migrations).await?;
+    check_schema_known_on(&mut conn).await
+}
+
+/// Check inside a writer's transaction. Cache the embedded files, never the database's versions.
+pub(crate) async fn check_schema_known_on(conn: &mut PgConnection) -> Result<()> {
+    static MIGRATIONS: std::sync::LazyLock<Result<Vec<Migration>, MigrationError>> = std::sync::LazyLock::new(embedded);
+    let migrations = MIGRATIONS.as_ref().map_err(|e| MigrationError(e.0.clone()))?;
+    let extra = unknown(conn, migrations).await?;
     if !extra.is_empty() {
         return Err(MigrationError(format!(
             "database has migrations this code does not know: {extra:?}; the schema is newer than the code, \

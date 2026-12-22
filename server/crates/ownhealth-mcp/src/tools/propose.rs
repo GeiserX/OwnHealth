@@ -938,13 +938,10 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
                     Ok(b) => {
                         sp.commit().await?;
                         bbox = b.map(|l| l.bbox);
-                        // a scan with no word layer yet (OCR off or pending) cannot ground anything
-                        let no_layer = bbox.is_none()
-                            && call
-                                .svc
-                                .page_words(&mut *call.conn, &blobs, d.id, page)
-                                .await?
-                                .is_empty();
+                        // a scan with no word layer yet (OCR off or pending) cannot ground anything,
+                        // and neither can hidden words or a native layer not proven visible
+                        let no_layer =
+                            bbox.is_none() && !call.svc.has_word_layer(&mut *call.conn, &blobs, d.id, page).await?;
                         grounding = if bbox.is_some() {
                             "grounded"
                         } else if no_layer {

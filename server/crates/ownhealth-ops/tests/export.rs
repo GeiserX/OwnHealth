@@ -1738,6 +1738,7 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
             next_fields: None,
             required_documents: vec![doc],
             replaces_note: None,
+            unassessed_checks: None,
         };
         let item = ReviewItemIn {
             kind: MCP_CHANGE_KIND.into(),

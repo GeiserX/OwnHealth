@@ -3,8 +3,8 @@
 	// The check-a-drug box of the Medications screen (mockup #drug-check): gene × drug from OwnGenome
 	// findings, phenoconversion by current medicines, relevant labs and allergies, with CPIC guidance
 	// quoted verbatim, and DPWG text from the genome file beside it. Quotes, never advice. The drug
-	// lives in page state (page.state.drug), never in the address (#490): a drug name reaches no link,
-	// bookmark or browser history, and a reload drops it.
+	// lives in page state (page.state.drug), never in the address (#490): a drug name reaches no copied
+	// link, bookmark or history list, and a reload drops it.
 	import '#lib/components/pages2/pages2.css';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';

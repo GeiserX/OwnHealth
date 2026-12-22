@@ -1,0 +1,1 @@
+- **Genome: invalid variant extents are rejected safely.** Positions and REF or END extents outside GRCh38 are refused during facts validation instead of overflowing while span checks calculate their reach.

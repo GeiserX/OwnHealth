@@ -17,6 +17,7 @@
 	import ObservationFix from '#lib/components/ObservationFix.svelte';
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
+	import AssumedNote from '#lib/components/AssumedNote.svelte';
 	import LabFlagChip from '#lib/components/LabFlagChip.svelte';
 	import { statusLabelKey } from '#lib/logic/health';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
@@ -29,7 +30,7 @@
 	const profile = $derived(currentProfile());
 	const code = $derived(page.url.searchParams.get('code'));
 	// The top-bar term filters the list. It comes in page state (page.state.q), never in the address
-	// (#490), so a lab name reaches no link, bookmark or browser history; a reload drops it.
+	// (#490), so a lab name reaches no copied link, bookmark or history list; a reload drops it.
 	const query = $derived(page.state.q ?? '');
 	// 'direct' / 'calculated' and other method words, translated when the dict knows them.
 	const methodLabel = (m: string) => {
@@ -124,6 +125,9 @@
 	// Each marker's status word from the dashboard (lane E). A marker the dashboard does not show has none:
 	// its row reads the lab's flag, else Unassessed, as the detail page does (every list row is a stored result).
 	const statusOf = $derived(new Map((dash.data?.systems ?? []).flatMap((s) => (s.withheld ? [] : s.markers.map((m) => [m.alias_group, m.status] as const)))));
+	// #452: what that status assumed about the person (not pregnant), said beside it. A row that reads the
+	// stored flag instead takes the assumption of that same result.
+	const assumedOf = $derived(new Map((dash.data?.systems ?? []).flatMap((s) => (s.withheld ? [] : s.markers.map((m) => [m.alias_group, m.assumptions] as const)))));
 	// An unknown code is not an outage: there is nothing to retry.
 	const unknown = $derived(trends.error instanceof ApiError && trends.error.status === 404 && trends.error.code === 'unknown');
 
@@ -322,8 +326,8 @@
 								{fmtObsVal(g.latest)}{#if g.latest.value != null && (g.latest.unit ?? g.latest.printed.unit)}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(g.latest.unit ?? g.latest.printed.unit)}</span>{:else if g.latest.value == null && g.latest.printed.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(g.latest.printed.unit)}</span>{/if}
 							</td>
 							<td>
-								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} hasData={true} />
-								{:else if g.latest.interpretation}<LabFlagChip code={g.latest.interpretation} />
+								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} hasData={true} /><AssumedNote compact list={assumedOf.get(g.latest.alias_group)} />
+								{:else if g.latest.interpretation}<LabFlagChip code={g.latest.interpretation} /><AssumedNote compact list={g.latest.assumptions} />
 								{:else if !dash.data && dash.loading}<span class="dim" role="status">{t('loading')}</span>
 								{:else if !dash.data && dash.error}<span class="dim" title={t('h1_na')}>?</span>
 								{:else}<StatusChip status="nodata" hasData={true} />{/if}
@@ -384,6 +388,8 @@
 							</div>
 						{/if}
 					</div>
+					<!-- #452: what the status above assumed (the dashboard's marker, else the last point's own status or flag) -->
+					<AssumedNote list={marker ? marker.assumptions : (last.status && last.status !== 'nodata') || last.flag ? last.assumptions : null} />
 					{#if geo && numPts.length}
 					<div class="legend" style="margin:2px 0 2px">
 						<span><i style="width:9px;height:9px;border-radius:50%;background:{C.ok}"></i>{t('h1_lg_ok')}</span>
@@ -501,8 +507,8 @@
 									<td class="mono">{p.loinc ?? '—'}</td>
 									<td>{p.lab ?? '—'}</td>
 									<td>
-										{#if p.status && p.status !== 'nodata'}<StatusChip status={p.status} />
-										{:else if p.flag}<LabFlagChip code={p.flag} />
+										{#if p.status && p.status !== 'nodata'}<StatusChip status={p.status} /><AssumedNote compact list={p.assumptions} />
+										{:else if p.flag}<LabFlagChip code={p.flag} /><AssumedNote compact list={p.assumptions} />
 										{:else}<span class="dim">—</span>{/if}
 									</td>
 									<td><SourceChip label={p.src_label ?? p.src} src={p.src} onopen={openSource} /></td>

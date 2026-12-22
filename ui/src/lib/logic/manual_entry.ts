@@ -130,6 +130,11 @@ export function toggleNoLonger(f: Fields, checked: boolean, today: string, fille
 	return null;
 }
 
+/** The form sends a visit day at noon UTC. Use the same calendar day as the server. */
+export function visitDayMax(status: FieldValue, now = new Date()): string | undefined {
+	return status === 'planned' ? undefined : now.toISOString().slice(0, 10);
+}
+
 /** Leave an unchanged future end date valid when correcting an existing diagnosis. */
 export function conditionEndMax(end: FieldValue, today: string, storedEnd?: unknown): string | undefined {
 	return typeof storedEnd === 'string' && storedEnd > today && end === storedEnd ? undefined : today;

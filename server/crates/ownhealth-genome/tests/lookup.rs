@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use common::{Env, R, env};
 use ownhealth_genome::lookup::UNKNOWN_NOTE;
-use ownhealth_genome::sensitive::spans_overlapping;
+use ownhealth_genome::sensitive::{carrier_spans_overlapping, norm_chrom, spans_overlapping};
 use ownhealth_genome::synthetic::{self, VcfRow, write_vcf};
 use ownhealth_genome::{CALL_STATES, Gate, GenomeQueryError, RefSite, VariantQuery, load_ref_sites, lookup_variant};
 use serde_json::{Value, json};
@@ -291,13 +291,18 @@ async fn bad_queries() -> R {
 async fn facts_only_source_answers_cited_sites() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
-    e.seed(&mut c, "lucia", &synthetic::lucia_facts(), &[]).await?;
+    // The TPMT fact cites rs1142345 at chr6:18130687, 6 kb from NHLRC1 (inside a minor's 10 kb
+    // carrier flank), which now withholds the whole fact under a minor gate; move that fixture
+    // position outside the flank (chr6:18136000) so this test still exercises the facts fallback.
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"][0]["variants"][0]["pos"] = json!(18_136_000);
+    e.seed(&mut c, "lucia", &doc, &[]).await?;
     let out = look(
         &e,
         &mut c,
         e.profile("lucia"),
         &Gate::new(false, true),
-        rsid("rs1142345"),
+        rsid("rs1800460"),
     )
     .await?;
     assert!(state(&out) == "alt" && out["calls"][0]["basis"] == "facts_file");
@@ -308,13 +313,16 @@ async fn facts_only_source_answers_cited_sites() -> R {
 
 const N: usize = 1000;
 
-/// N synthetic positions outside every sensitive gene (those are gated, tested above).
+/// Within this many bases of a sensitive gene, a closed lookup answers withheld for everyone.
+const FLANK: i64 = 100_000;
+
+/// N synthetic positions outside every sensitive gene and its flank (those are gated, tested above).
 fn sites() -> Vec<(String, i64)> {
     let mut out = Vec::new();
     let mut j: i64 = 0;
     while out.len() < N {
         let (chrom, pos) = (format!("chr{}", j % 22 + 1), 1_000_000 + j * 1000);
-        if spans_overlapping(&chrom, pos, pos).is_empty() {
+        if spans_overlapping(&chrom, pos - FLANK, pos + FLANK).is_empty() {
             out.push((chrom, pos));
         }
         j += 1;
@@ -509,14 +517,14 @@ async fn htslib_made_files_answer_the_same() -> R {
 async fn a_record_reaching_into_a_withheld_gene_is_withheld_wherever_it_starts() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
-    // The padded BRCA1 span. A made-up deletion starts 1 kb before it and ends inside it; a made-up
-    // SNV 2 kb before it stays outside.
+    // The padded BRCA1 span. A made-up deletion starts 200 kb before it, outside the flank, and ends
+    // inside it; a made-up SNV 1 kb before the deletion stays outside.
     let span = spans_overlapping("chr17", 43_080_000, 43_080_000)
         .into_iter()
         .find(|s| s.gene == "BRCA1")
         .map_or(0, |s| s.start);
-    assert!(span > 3_000, "BRCA1 is a sensitive span");
-    let (snv, del) = (span - 2_000, span - 1_000);
+    assert!(span > 300_000, "BRCA1 is a sensitive span");
+    let (snv, del) = (span - 201_000, span - 200_000);
     let rows = [
         VcfRow::new("chr17", snv, "A", "G", "0/1"),
         VcfRow::new("chr17", del, "N", "<DEL>", "0/1").block_end(span + 500),
@@ -577,12 +585,12 @@ async fn a_deletion_sized_by_svlen_is_withheld_and_no_other_allele_stands_in() -
         .into_iter()
         .find(|s| s.gene == "BRCA1")
         .map_or(0, |s| s.start);
-    assert!(span > 3_000, "BRCA1 is a sensitive span");
-    // A made-up deletion 1 kb before the padded span, 1.5 kb long by SVLEN, and a made-up SNV at the same
-    // position.
-    let del = span - 1_000;
+    assert!(span > 300_000, "BRCA1 is a sensitive span");
+    // A made-up deletion 150 kb before the padded span (outside the flank), 151 kb long by SVLEN, and a
+    // made-up SNV at the same position.
+    let del = span - 150_000;
     let rows = [
-        VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-1_500),
+        VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-151_000),
         VcfRow::new("chr17", del, "N", "A", "0/1"),
     ];
     // The gVCF holds another made-up SNV at the same position: it does not answer for the deletion either.
@@ -653,10 +661,10 @@ async fn a_withheld_site_never_reads_ref_from_a_reference_block() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
     let span = brca1_span();
-    assert!(span > 3_000, "BRCA1 is a sensitive span");
-    let del = span - 1_000;
-    // An SNV at the deletion's start: the curated site itself stays clear of BRCA1, so only the
-    // person's withheld deletion could decide the answer.
+    assert!(span > 300_000, "BRCA1 is a sensitive span");
+    let del = span - 150_000;
+    // An SNV at the deletion's start, outside the flank: the curated site itself stays clear of BRCA1, so
+    // only the person's withheld deletion could decide the answer.
     load_ref_sites(
         &mut c,
         &[RefSite {
@@ -667,7 +675,7 @@ async fn a_withheld_site_never_reads_ref_from_a_reference_block() -> R {
     )
     .await?;
     let block = VcfRow::new("chr17", del - 100, "N", "<NON_REF>", "0/0").block_end(del + 100);
-    let deletion = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-1_500);
+    let deletion = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-151_000);
     for (slug, sample, fp, calls, gvcf) in [
         // The calls VCF holds the deletion; the gVCF only a block over it.
         ("carmen", "DL-01", "2", vec![deletion.clone()], vec![block.clone()]),
@@ -719,7 +727,7 @@ fn reaching_fact(span: i64) -> Value {
         "id": ownhealth_genome::fact_id("trait", "NBR2", cn),
         "category": "trait",
         "gene": "NBR2",
-        "variants": [{"chrom": "chr17", "pos": span - 1_000, "end": span + 500, "ref": "N", "alt": "<DEL>",
+        "variants": [{"chrom": "chr17", "pos": span - 150_000, "end": span + 500, "ref": "N", "alt": "<DEL>",
                       "sv_type": "DEL", "copy_number": 1, "vrs_id": cn, "rsid": "rs999000081",
                       "clinvar_variation_id": 999081,
                       "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
@@ -739,12 +747,13 @@ async fn a_fact_reaching_into_a_withheld_gene_shapes_no_lookup() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
     let span = brca1_span();
-    assert!(span > 3_000, "BRCA1 is a sensitive span");
+    assert!(span > 300_000, "BRCA1 is a sensitive span");
     let fact = reaching_fact(span);
     let fid = fact["id"].as_str().unwrap_or_default().to_string();
+    // The site is where the deletion starts, outside the flank, so the files answer there.
     load_ref_sites(
         &mut c,
-        &[site("rs999000081", "chr17", i32::try_from(span - 1_000)?, "N")],
+        &[site("rs999000081", "chr17", i32::try_from(span - 150_000)?, "N")],
         "test",
     )
     .await?;
@@ -798,8 +807,8 @@ async fn seed_raw(
     Ok(())
 }
 
-/// A gVCF reference block that runs from outside BRCA1 into it is gated like any record: the site
-/// outside reads unknown, not ref with the block's depth and quality.
+/// A gVCF reference block that runs from outside BRCA1's flank into the gene is gated like any record:
+/// the site outside the flank reads unknown, not ref with the block's depth and quality.
 #[tokio::test]
 async fn a_reference_block_reaching_into_a_withheld_gene_answers_nothing() -> R {
     let e = env().await?;
@@ -809,7 +818,7 @@ async fn a_reference_block_reaching_into_a_withheld_gene_answers_nothing() -> R 
         &mut c,
         &[RefSite {
             alts: vec!["T".into()],
-            ..site("rs999000082", "chr17", i32::try_from(span - 200)?, "N")
+            ..site("rs999000082", "chr17", i32::try_from(span - 120_000)?, "N")
         }],
         "test",
     )
@@ -823,7 +832,7 @@ async fn a_reference_block_reaching_into_a_withheld_gene_answers_nothing() -> R 
             "gvcf".to_string(),
             write_vcf(
                 "b.g.vcf.gz",
-                &[VcfRow::new("chr17", span - 500, "N", "<NON_REF>", "0/0").block_end(span + 500)],
+                &[VcfRow::new("chr17", span - 150_000, "N", "<NON_REF>", "0/0").block_end(span + 500)],
                 "SAMPLE",
             )?,
         ),
@@ -842,13 +851,13 @@ async fn a_reference_block_reaching_into_a_withheld_gene_answers_nothing() -> R 
 }
 
 /// A withheld deletion that starts before the site and covers it, sized by END or by SVLEN, in the
-/// calls VCF or the gVCF: the reference block over the site does not read ref.
+/// calls VCF or the gVCF: the reference block over the site, outside the flank, does not read ref.
 #[tokio::test]
 async fn a_withheld_deletion_starting_earlier_keeps_its_covered_sites_unknown() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
     let span = brca1_span();
-    let (del, at) = (span - 1_000, span - 800);
+    let (del, at) = (span - 200_000, span - 150_000);
     load_ref_sites(
         &mut c,
         &[RefSite {
@@ -860,7 +869,7 @@ async fn a_withheld_deletion_starting_earlier_keeps_its_covered_sites_unknown() 
     .await?;
     let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
     let by_end = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").block_end(span + 500);
-    let by_svlen = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-1_500);
+    let by_svlen = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-201_000);
     for (slug, sample, fp, calls, gvcf) in [
         ("carmen", "DL-01", "2", vec![by_end.clone()], vec![block.clone()]),
         ("lucia", "DL-02", "1", vec![by_svlen.clone()], vec![block.clone()]),
@@ -893,13 +902,18 @@ async fn a_withheld_deletion_starting_earlier_keeps_its_covered_sites_unknown() 
 }
 
 /// A deletion in the curated index is withheld before any file is read when it could reach a
-/// withheld gene: two people, one with the deletion and one without, get the same answer.
+/// withheld gene, even outside the flank: two people, one with the deletion and one without, get the
+/// same answer.
 #[tokio::test]
 async fn a_symbolic_query_near_a_withheld_gene_answers_the_same_for_everyone() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
     let span = brca1_span();
-    let del = span - 1_000;
+    let del = span - 150_000;
+    assert!(
+        spans_overlapping("chr17", del - FLANK, del + FLANK).is_empty(),
+        "outside the flank"
+    );
     load_ref_sites(
         &mut c,
         &[RefSite {
@@ -910,7 +924,7 @@ async fn a_symbolic_query_near_a_withheld_gene_answers_the_same_for_everyone() -
     )
     .await?;
     let block = VcfRow::new("chr17", del - 100, "N", "<NON_REF>", "0/0").block_end(del + 100);
-    let deletion = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-1_500);
+    let deletion = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-151_000);
     let mut answers = Vec::new();
     for (slug, sample, fp, gvcf) in [
         ("carmen", "DL-01", "2", vec![block.clone(), deletion.clone()]),
@@ -969,8 +983,8 @@ async fn a_sequence_deletion_fact_is_gated_over_its_ref_bases() -> R {
     Ok(())
 }
 
-/// A chip's site list is gated like its calls: a probed site that reaches into a withheld gene does
-/// not turn "not on the array" into "probed, not called".
+/// A chip's site list is gated like its calls: a probed site outside the flank that reaches into a
+/// withheld gene does not turn "not on the array" into "probed, not called".
 #[tokio::test]
 async fn a_chip_site_reaching_into_a_withheld_gene_is_no_site() -> R {
     let e = env().await?;
@@ -980,7 +994,7 @@ async fn a_chip_site_reaching_into_a_withheld_gene_is_no_site() -> R {
         &mut c,
         &[RefSite {
             alts: vec!["G".into()],
-            ..site("rs999000086", "chr17", i32::try_from(span - 1)?, "A")
+            ..site("rs999000086", "chr17", i32::try_from(span - 150_000)?, "A")
         }],
         "test",
     )
@@ -994,7 +1008,7 @@ async fn a_chip_site_reaching_into_a_withheld_gene_is_no_site() -> R {
             "chip_sites".to_string(),
             write_vcf(
                 "s.vcf.gz",
-                &[VcfRow::new("chr17", span - 1, "AC", "A", "0/0")],
+                &[VcfRow::new("chr17", span - 150_000, "A", "<DEL>", "0/0").svlen(-150_500)],
                 "SAMPLE",
             )?,
         ),
@@ -1014,23 +1028,162 @@ async fn a_chip_site_reaching_into_a_withheld_gene_is_no_site() -> R {
     Ok(())
 }
 
-/// One chromosome written as both `17` and `chr17`: a withheld record under `chr17` does not hide the
-/// open records under `17` from a region answer.
+#[test]
+fn grch38_names_have_one_identity() {
+    let versions = [
+        11, 12, 12, 12, 10, 12, 14, 11, 12, 11, 10, 12, 11, 9, 10, 10, 11, 10, 10, 11, 9, 11, 11, 10,
+    ];
+    for (i, version) in versions.into_iter().enumerate() {
+        let n = i + 1;
+        let canonical = match n {
+            23 => "chrX".to_string(),
+            24 => "chrY".to_string(),
+            _ => format!("chr{n}"),
+        };
+        for name in [
+            format!("NC_{n:06}.{version}"),
+            format!("CM{:06}.2", 662 + n),
+            format!("ChR{n:04}"),
+            n.to_string(),
+        ] {
+            assert_eq!(norm_chrom(&name).as_ref(), Some(&canonical), "{name}");
+        }
+    }
+    for (name, want) in [
+        ("NC_012920.1", "chrM"),
+        ("chrMt", "chrM"),
+        ("025", "chrX"),
+        ("26", "chrM"),
+        ("cm000679.2", "chr17"),
+    ] {
+        assert_eq!(norm_chrom(name).as_deref(), Some(want), "{name}");
+    }
+    assert!(!ownhealth_genome::sensitive::carrier_spans_overlapping("CM000669.2", 117559590, 117559590).is_empty());
+    for bad in [
+        "chr0",
+        "chr27",
+        "NC_000017.10",
+        "CM000679.1",
+        "CM000687.2",
+        "NC_000025.1",
+        "chrUn_KI270442v1",
+        "+7",
+    ] {
+        assert_eq!(norm_chrom(bad), None, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_refseq_fact_in_brca1_withholds_the_same_answer_for_both_genomes() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let chrom = "NC_000017.11";
+    let pos = 43_100_000;
+    let va = synthetic::vrs_id(chrom, pos, "A", "G");
+    let mut answers = Vec::new();
+    for (slug, sample, fp, gt, call) in [
+        ("carmen", "TEST-01", "2", "0/0", "ref"),
+        ("sam", "TEST-02", "1", "0/1", "alt"),
+    ] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        doc["facts"] = json!([{
+            "id": ownhealth_genome::fact_id("trait", "NBR2", &va),
+            "category": "trait", "gene": "NBR2",
+            "variants": [{"chrom": chrom, "pos": pos, "ref": "A", "alt": "G", "vrs_id": va,
+                "rsid": "rs999000087", "hgvs_c": "NM_999999.1:c.10A>G",
+                "genotype": {"call_state": call, "gt": gt}}],
+            "value": {"trait": "synthetic marker"}, "summary": "A synthetic marker.",
+            "evidence": {"level": "E3", "native": "synthetic"},
+            "confidence": {"level": "low", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"}
+        }]);
+        let raw = [(
+            "calls_vcf".into(),
+            write_vcf("test.vcf.gz", &[VcfRow::new(chrom, pos, "A", "G", gt)], "SAMPLE")?,
+        )];
+        let (doc, att) = synthetic::with_files(&doc, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+        e.seed(&mut c, slug, &doc, &att).await?;
+        let p = e.profile(slug);
+        let opened = look(&e, &mut c, p, &open(), rsid("rs999000087")).await?;
+        assert_eq!(opened["calls"][0]["gt"], gt, "{opened}");
+        answers.push([
+            try_look(&e, &mut c, p, &closed(), rsid("rs999000087")).await?,
+            try_look(&e, &mut c, p, &closed(), hgvs("NM_999999.1:c.10A>G")).await?,
+        ]);
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(
+        answers[0][0].as_ref().err().map(|x| x.code),
+        Some("rsid_unknown"),
+        "{:?}",
+        answers[0][0]
+    );
+    assert_eq!(
+        answers[0][1].as_ref().err().map(|x| x.code),
+        Some("hgvs_unresolved"),
+        "{:?}",
+        answers[0][1]
+    );
+    Ok(())
+}
+
+/// Different files can use different spellings. Only the primary contig contributes records.
+#[tokio::test]
+async fn regions_and_sites_read_the_matching_genbank_contig_only() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let rows = [
+        VcfRow::new("CM000679.2", 42_900_000, "A", "G", "0/1"),
+        VcfRow::new("CM000679.2", 42_900_002, "A", "G", "0/1"),
+        VcfRow::new("chr17_KI270857v1_alt", 42_900_003, "A", "G", "0/1"),
+    ];
+    let raw = vec![("calls_vcf".to_string(), write_vcf("m.vcf.gz", &rows, "SAMPLE")?)];
+    seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
+    let p = e.profile("carmen");
+    let shut = look(&e, &mut c, p, &closed(), region("chr017:42900000-42900001")).await?;
+    assert_eq!(shut["records"].as_array().map(Vec::len), Some(1), "{shut}");
+    assert_eq!(shut["records"][0]["pos"], 42_900_000);
+    assert_eq!(shut["records"][0]["chrom"], "chr17");
+    let site = look(&e, &mut c, p, &closed(), hgvs("NC_000017.11:g.42900000A>G")).await?;
+    assert_eq!(state(&site), "alt", "{site}");
+    let opened = look(&e, &mut c, p, &open(), region("chr17:42900000-42900003")).await?;
+    assert_eq!(opened["records"].as_array().map(Vec::len), Some(2), "{opened}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unplaced_legacy_site_never_reads_an_auxiliary_contig() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let rows = [VcfRow::new("chrEBV", 100, "A", "G", "0/1")];
+    let raw = vec![("calls_vcf".to_string(), write_vcf("test.vcf.gz", &rows, "SAMPLE")?)];
+    seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
+    sqlx::query("insert into genome_ref_site (rsid, chrom, pos, ref, source) values ('rs999000088', 'chrEBV', 100, 'A', 'test')")
+        .execute(&mut *c).await?;
+    let out = look(&e, &mut c, e.profile("carmen"), &closed(), rsid("rs999000088")).await?;
+    assert_eq!(out["withheld"], "withheld_sensitive", "{out}");
+    assert_eq!(out["calls"], json!([]));
+    assert!(out["variant"].is_null());
+    Ok(())
+}
+
+/// A query under `chr17` sees the open record under `17` even when the same index contains a
+/// withheld record. An index may use only one spelling of the chromosome.
 #[tokio::test]
 async fn a_withheld_record_under_one_contig_spelling_hides_nothing_under_the_other() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
     let span = brca1_span();
     let rows = [
-        VcfRow::new("17", span - 60_000, "A", "G", "0/1"),
-        VcfRow::new("chr17", span + 1_000, "A", "G", "0/1"),
+        VcfRow::new("17", span - 160_000, "A", "G", "0/1"),
+        VcfRow::new("17", span + 1_000, "A", "G", "0/1"),
     ];
     let raw = vec![("calls_vcf".to_string(), write_vcf("m.vcf.gz", &rows, "SAMPLE")?)];
     seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
-    let q = format!("chr17:{}-{}", span - 61_000, span - 59_000);
+    let q = format!("chr17:{}-{}", span - 161_000, span - 159_000);
     let shut = look(&e, &mut c, e.profile("carmen"), &closed(), region(&q)).await?;
     assert_eq!(shut["records"].as_array().map(Vec::len), Some(1), "{shut}");
-    assert_eq!(shut["records"][0]["pos"], json!(span - 60_000), "{shut}");
+    assert_eq!(shut["records"][0]["pos"], json!(span - 160_000), "{shut}");
     Ok(())
 }
 
@@ -1058,5 +1211,1417 @@ async fn a_position_past_every_chromosome_is_bad_input() -> R {
         };
         assert_eq!(code, Some("bad_input"), "{q}: {out:?}");
     }
+    Ok(())
+}
+
+// ------------------------------------------ the flank and the stored extents (#467) ----
+
+/// The padded BRCA1 span, start and end.
+fn brca1() -> (i64, i64) {
+    spans_overlapping("chr17", 43_080_000, 43_080_000)
+        .into_iter()
+        .find(|s| s.gene == "BRCA1")
+        .map_or((0, 0), |s| (s.start, s.end))
+}
+
+/// An HGVS query for a made-up SNV on chr17.
+fn chr17(pos: i64) -> String {
+    format!("NC_000017.11:g.{pos}A>G")
+}
+
+/// A WGS genome with this calls VCF, and this gVCF unless it is empty.
+async fn seed_wgs(
+    e: &Env,
+    c: &mut PgConnection,
+    slug: &str,
+    sample: &str,
+    fp: &str,
+    calls: &[VcfRow],
+    gvcf: &[VcfRow],
+) -> R {
+    let mut raw = vec![(
+        "calls_vcf".to_string(),
+        write_vcf(&format!("{slug}.vcf.gz"), calls, "SAMPLE")?,
+    )];
+    if !gvcf.is_empty() {
+        raw.push((
+            "gvcf".to_string(),
+            write_vcf(&format!("{slug}.g.vcf.gz"), gvcf, "SAMPLE")?,
+        ));
+    }
+    seed_raw(e, c, slug, sample, fp, raw).await
+}
+
+/// A made-up deletion 1.5 Mb long, sized by SVLEN alone, that starts 1.2 Mb before a site outside the
+/// flank and reaches BRCA1. It starts too far back for any fixed look-back, yet the reference block over
+/// the site never reads ref while the gate is closed, whether the calls VCF or the gVCF holds it.
+#[tokio::test]
+async fn a_withheld_deletion_starting_far_before_the_site_keeps_it_unknown() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 200_000;
+    let del = at - 1_200_000;
+    let deletion = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-1_500_000);
+    assert!(del + 1_500_000 >= span, "the deletion reaches BRCA1");
+    assert!(
+        spans_overlapping("chr17", at - FLANK, at + FLANK).is_empty(),
+        "the site is outside the flank"
+    );
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    for (slug, sample, fp, calls, gvcf) in [
+        ("carmen", "DL-01", "2", vec![deletion.clone()], vec![block.clone()]),
+        (
+            "lucia",
+            "DL-02",
+            "1",
+            vec![far_snv(span)],
+            vec![deletion.clone(), block.clone()],
+        ),
+    ] {
+        seed_wgs(&e, &mut c, slug, sample, fp, &calls, &gvcf).await?;
+        let p = e.profile(slug);
+        let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+        assert_eq!(state(&shut), "not_covered", "{slug}: {shut}");
+        let opened = look(&e, &mut c, p, &open(), hgvs(&chr17(at))).await?;
+        assert_eq!(state(&opened), "ref", "{slug}: {opened}");
+    }
+    Ok(())
+}
+
+/// Two genomes with the same reference block over a site near BRCA1: one also holds a withheld deletion
+/// over the site, the other does not. While the gate is closed both answer byte for byte the same, so
+/// the answer does not show that the deletion exists.
+#[tokio::test]
+async fn a_hidden_deletion_does_not_change_the_answer_near_a_withheld_gene() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 30_000;
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    let deletion = VcfRow::new("chr17", span - 50_000, "N", "<DEL>", "0/1").svlen(-51_000);
+    let mut answers = Vec::new();
+    for (slug, sample, fp, gvcf) in [
+        ("carmen", "DL-01", "2", vec![deletion.clone(), block.clone()]),
+        ("lucia", "DL-02", "1", vec![block.clone()]),
+    ] {
+        seed_wgs(&e, &mut c, slug, sample, fp, &[far_snv(span)], &gvcf).await?;
+        let shut = look(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await?;
+        answers.push(serde_json::to_string(&shut)?);
+    }
+    assert_eq!(answers[0], answers[1]);
+    // The gate opened, each genome answers for itself.
+    let opened = look(&e, &mut c, e.profile("lucia"), &open(), hgvs(&chr17(at))).await?;
+    assert_eq!(state(&opened), "ref", "{opened}");
+    Ok(())
+}
+
+/// While the adult gate is closed, every site within 100 kb of a sensitive gene answers withheld for
+/// every genome before any file is read, on both sides of the gene. One base further, the files answer.
+#[tokio::test]
+async fn a_site_in_the_flank_answers_withheld_for_everyone() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (start, end) = brca1();
+    let inside = [start - FLANK, end + FLANK];
+    let outside = [start - FLANK - 1, end + FLANK + 1];
+    let calls: Vec<VcfRow> = inside
+        .iter()
+        .chain(&outside)
+        .map(|p| VcfRow::new("chr17", *p, "A", "G", "0/1"))
+        .collect();
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[]).await?;
+    seed_wgs(&e, &mut c, "lucia", "DL-02", "1", &[far_snv(start)], &[]).await?;
+    for at in inside {
+        let mut answers = Vec::new();
+        for slug in ["carmen", "lucia"] {
+            let shut = look(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await?;
+            assert_eq!(shut["withheld"], "withheld_sensitive", "{slug} {at}: {shut}");
+            assert_eq!(shut["calls"], json!([]), "{slug} {at}: {shut}");
+            answers.push(serde_json::to_string(&shut)?);
+        }
+        assert_eq!(answers[0], answers[1], "{at}");
+        let opened = look(&e, &mut c, e.profile("carmen"), &open(), hgvs(&chr17(at))).await?;
+        assert_eq!(state(&opened), "alt", "{at}: {opened}");
+    }
+    for at in outside {
+        let shut = look(&e, &mut c, e.profile("carmen"), &closed(), hgvs(&chr17(at))).await?;
+        assert!(shut["withheld"].is_null(), "{at}: {shut}");
+        assert_eq!(state(&shut), "alt", "{at}: {shut}");
+    }
+    Ok(())
+}
+
+/// The minor gate keeps a 10 kb flank around the carrier-panel genes and the full 100 kb around the
+/// sensitive genes: a child's sensitive genes never get a smaller flank than an adult's.
+#[tokio::test]
+async fn the_minor_gate_flanks_carrier_genes_by_10_kb_and_sensitive_genes_by_100_kb() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let minor = Gate::new(true, true);
+    let carrier_flank = 10_000;
+    let cftr = carrier_spans_overlapping("chr7", 117_559_590, 117_559_590)
+        .into_iter()
+        .find(|s| s.gene == "CFTR")
+        .map_or(0, |s| s.start);
+    let (brca, _) = brca1();
+    // (query, withheld for a minor)
+    let sites = [
+        (format!("NC_000007.14:g.{}A>G", cftr - carrier_flank), true),
+        (format!("NC_000007.14:g.{}A>G", cftr - carrier_flank - 1), false),
+        (chr17(brca - FLANK), true),
+        (chr17(brca - FLANK - 1), false),
+    ];
+    // The open sites are clear of every other span and its flank, so only the flank sizes decide.
+    for (chrom, pos) in [("chr7", cftr - carrier_flank - 1), ("chr17", brca - FLANK - 1)] {
+        assert!(
+            carrier_spans_overlapping(chrom, pos - carrier_flank, pos + carrier_flank).is_empty()
+                && spans_overlapping(chrom, pos - FLANK, pos + FLANK).is_empty(),
+            "{chrom}:{pos}"
+        );
+    }
+    let calls = [
+        VcfRow::new("chr7", cftr - carrier_flank - 1, "A", "G", "0/1"),
+        VcfRow::new("chr7", cftr - carrier_flank, "A", "G", "0/1"),
+        VcfRow::new("chr17", brca - FLANK - 1, "A", "G", "0/1"),
+        VcfRow::new("chr17", brca - FLANK, "A", "G", "0/1"),
+    ];
+    seed_wgs(&e, &mut c, "lucia", "DL-02", "1", &calls, &[]).await?;
+    let p = e.profile("lucia");
+    for (q, withheld) in &sites {
+        let out = look(&e, &mut c, p, &minor, hgvs(q)).await?;
+        if *withheld {
+            assert_eq!(out["withheld"], "withheld_minor", "{q}: {out}");
+            assert_eq!(out["calls"], json!([]), "{q}: {out}");
+        } else {
+            assert_eq!(state(&out), "alt", "{q}: {out}");
+        }
+    }
+    Ok(())
+}
+
+/// A region answer clips the withheld span plus its flank: a record in the flank is not listed, a record
+/// outside it is, and the clipped part says where the cut is.
+#[tokio::test]
+async fn a_region_clips_the_span_and_its_flank() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let (open_at, flank_at) = (span - 120_000, span - 80_000);
+    let calls = [
+        VcfRow::new("chr17", open_at, "A", "G", "0/1"),
+        VcfRow::new("chr17", flank_at, "A", "G", "0/1"),
+    ];
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[]).await?;
+    let p = e.profile("carmen");
+    let q = format!("chr17:{}-{}", span - 150_000, span - 50_000);
+    let shut = look(&e, &mut c, p, &closed(), region(&q)).await?;
+    let pos: Vec<i64> = shut["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["pos"].as_i64())
+        .collect();
+    assert_eq!(pos, vec![open_at], "{shut}");
+    assert_eq!(
+        shut["clipped"],
+        json!([{"gene": "BRCA1", "start": span - FLANK, "end": span - 50_000, "reason": "withheld_sensitive"}]),
+        "{shut}"
+    );
+    let opened = look(&e, &mut c, p, &open(), region(&q)).await?;
+    assert_eq!(opened["records"].as_array().map(Vec::len), Some(2), "{opened}");
+    assert_eq!(opened["clipped"], json!([]), "{opened}");
+    Ok(())
+}
+
+/// A dataset imported before the stored extents (its `extents_scanned_at` is null) keeps the 1 Mb
+/// look-back: a withheld deletion that starts 500 kb before a site outside the flank still keeps the site
+/// unknown. Once a dataset counts as scanned, the stored list alone decides, with no look-back.
+#[tokio::test]
+async fn a_dataset_not_yet_scanned_keeps_the_look_back() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 150_000;
+    let del = at - 500_000;
+    let deletion = VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-650_500);
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &[deletion], &[block]).await?;
+    let p = e.profile("carmen");
+    sqlx::query(
+        "delete from genome_record_extent where dataset_id in (select id from genome_dataset where profile_id = $1)",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query("update genome_dataset set extents_scanned_at = null where profile_id = $1")
+        .bind(p)
+        .execute(&mut *c)
+        .await?;
+    let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_eq!(state(&shut), "not_covered", "{shut}");
+    // Marked as scanned with no stored extent: nothing looks back any more.
+    sqlx::query("update genome_dataset set extents_scanned_at = now() where profile_id = $1")
+        .bind(p)
+        .execute(&mut *c)
+        .await?;
+    let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_eq!(state(&shut), "ref", "{shut}");
+    Ok(())
+}
+
+/// The import stores the extent of each record that reaches past its REF bases, and nothing else; the
+/// startup backfill stores the same for a dataset imported before, once, however often it runs.
+#[tokio::test]
+async fn the_backfill_stores_the_extents_of_an_older_dataset() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, end) = brca1();
+    let at = span - 200_000;
+    let del = at - 1_200_000;
+    let calls = [
+        VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-1_500_000),
+        far_snv(span),
+    ];
+    let gvcf = [
+        VcfRow::new("17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100),
+        // A duplication sized by END, under the gVCF spelling of the contig, and an inversion of
+        // unknown length on another chromosome: stored too, but neither covers the site.
+        VcfRow::new("17", end + 300_000, "N", "<DUP>", "0/1").block_end(end + 310_000),
+        VcfRow::new("chr3", 5_000_000, "N", "<INV>", "0/1"),
+    ];
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &gvcf).await?;
+    let p = e.profile("carmen");
+    let extents = || {
+        sqlx::query_as::<_, (String, String, i64, i64)>(
+            "select x.file, x.chrom, x.pos, x.reach from genome_record_extent x join genome_dataset d \
+             on d.id = x.dataset_id where d.profile_id = $1 order by x.chrom, x.pos",
+        )
+        .bind(p)
+    };
+    let want = vec![
+        ("vcf".to_string(), "chr17".to_string(), del, del + 1_500_000),
+        ("gvcf".to_string(), "chr17".to_string(), end + 300_000, end + 310_000),
+        ("gvcf".to_string(), "chr3".to_string(), 5_000_000, i64::MAX),
+    ];
+    assert_eq!(extents().fetch_all(&mut *c).await?, want);
+
+    // As if imported before the change.
+    sqlx::query(
+        "delete from genome_record_extent where dataset_id in (select id from genome_dataset where profile_id = $1)",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query("update genome_dataset set extents_scanned_at = null where profile_id = $1")
+        .bind(p)
+        .execute(&mut *c)
+        .await?;
+    // The look-back misses a deletion that starts 1.2 Mb back.
+    assert_eq!(state(&look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?), "ref");
+    let first = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((first.scanned, first.failed), (1, 0));
+    assert_eq!(extents().fetch_all(&mut *c).await?, want);
+    let scanned: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select extents_scanned_at from genome_dataset where profile_id = $1")
+            .bind(p)
+            .fetch_one(&mut *c)
+            .await?;
+    assert!(scanned.is_some());
+    assert_eq!(
+        state(&look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?),
+        "not_covered"
+    );
+    let again = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((again.scanned, again.failed), (0, 0));
+    assert_eq!(extents().fetch_all(&mut *c).await?, want);
+    Ok(())
+}
+
+// ------------------------------------------------ review of the stored extents (#467) ----
+
+/// Seeds a WGS genome and returns whether the import went through.
+async fn try_seed_wgs(
+    e: &Env,
+    c: &mut PgConnection,
+    slug: &str,
+    sample: &str,
+    fp: &str,
+    calls: &[VcfRow],
+    gvcf: &[VcfRow],
+) -> anyhow::Result<Result<(), String>> {
+    let mut raw = vec![(
+        "calls_vcf".to_string(),
+        write_vcf(&format!("{slug}.vcf.gz"), calls, "SAMPLE")?,
+    )];
+    if !gvcf.is_empty() {
+        raw.push((
+            "gvcf".to_string(),
+            write_vcf(&format!("{slug}.g.vcf.gz"), gvcf, "SAMPLE")?,
+        ));
+    }
+    let (doc, att) = synthetic::with_files(
+        &facts(sample, "wgs", &fp.repeat(37)),
+        &e.blobs,
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &raw,
+    )?;
+    Ok(e.seed(c, slug, &doc, &att).await.map(|_| ()).map_err(|x| x.to_string()))
+}
+
+/// Takes the profile's datasets back to before the stored extents: none stored, none scanned.
+async fn unscan(c: &mut PgConnection, p: Uuid) -> R {
+    sqlx::query(
+        "delete from genome_record_extent where dataset_id in (select id from genome_dataset where profile_id = $1)",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query("update genome_dataset set extents_scanned_at = null where profile_id = $1")
+        .bind(p)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+async fn scanned_at(c: &mut PgConnection, p: Uuid) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    Ok(
+        sqlx::query_scalar("select extents_scanned_at from genome_dataset where profile_id = $1")
+            .bind(p)
+            .fetch_one(&mut *c)
+            .await?,
+    )
+}
+
+/// A made-up line over 1 MiB inside APOE on chr19 is valid VCF: the import and the backfill still store
+/// every extent of the file, so a long withheld deletion on chr17 keeps a site unknown.
+#[tokio::test]
+async fn a_long_line_on_one_chromosome_keeps_the_extents_of_another() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 200_000;
+    let calls = [
+        VcfRow::new("chr17", at - 1_200_000, "N", "<DEL>", "0/1").svlen(-1_500_000),
+        VcfRow::new("chr19", 44_908_684, "T", "C", "0/1").id(&"x".repeat(1_100_000)),
+    ];
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    let seeded = try_seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[block]).await?;
+    assert_eq!(seeded, Ok(()), "a long line is valid VCF");
+    let p = e.profile("carmen");
+    assert_eq!(
+        state(&look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?),
+        "not_covered"
+    );
+    unscan(&mut c, p).await?;
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((done.scanned, done.failed), (1, 0));
+    assert_eq!(
+        state(&look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?),
+        "not_covered"
+    );
+    Ok(())
+}
+
+/// A withheld deletion over a site keeps the site unknown whichever file holds it: a gVCF deletion
+/// keeps an explicit 0/0 call in the calls VCF from reading ref, and a calls-VCF deletion keeps a 0/0
+/// record in the gVCF from reading ref.
+#[tokio::test]
+async fn a_withheld_deletion_in_either_file_keeps_a_zero_zero_call_from_reading_ref() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 200_000;
+    let deletion = VcfRow::new("chr17", at - 1_200_000, "N", "<DEL>", "0/1").svlen(-1_500_000);
+    let call = VcfRow::new("chr17", at, "A", "G", "0/0");
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    for (slug, sample, fp, calls, gvcf) in [
+        (
+            "carmen",
+            "DL-01",
+            "2",
+            vec![call.clone()],
+            vec![deletion.clone(), block.clone()],
+        ),
+        (
+            "lucia",
+            "DL-02",
+            "1",
+            vec![deletion.clone()],
+            vec![call.clone(), block.clone()],
+        ),
+    ] {
+        seed_wgs(&e, &mut c, slug, sample, fp, &calls, &gvcf).await?;
+        let p = e.profile(slug);
+        let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+        assert_eq!(state(&shut), "not_covered", "{slug}: {shut}");
+        let opened = look(&e, &mut c, p, &open(), hgvs(&chr17(at))).await?;
+        assert_eq!(state(&opened), "ref", "{slug}: {opened}");
+    }
+    Ok(())
+}
+
+/// A breakend anchored outside every flank can name a mate inside BRCA1: a closed region over the anchor
+/// leaves it out, and a site lookup there does not show it.
+#[tokio::test]
+async fn a_breakend_is_left_out_of_closed_answers() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let anchor = span - 150_000;
+    let calls = [
+        VcfRow::new("chr17", anchor, "N", "N]chr17:43100000]", "0/1"),
+        VcfRow::new("chr17", anchor + 1_000, "A", "G", "0/1"),
+    ];
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[]).await?;
+    let p = e.profile("carmen");
+    let q = format!("chr17:{}-{}", anchor - 10, anchor + 1_010);
+    let pos = |out: &Value| -> Vec<i64> {
+        out["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["pos"].as_i64())
+            .collect()
+    };
+    let shut = look(&e, &mut c, p, &closed(), region(&q)).await?;
+    assert_eq!(pos(&shut), vec![anchor + 1_000], "{shut}");
+    assert!(!shut.to_string().contains("43100000"), "{shut}");
+    let site = look(&e, &mut c, p, &closed(), hgvs(&chr17(anchor))).await?;
+    assert_ne!(state(&site), "alt", "{site}");
+    assert!(!site.to_string().contains("43100000"), "{site}");
+    let opened = look(&e, &mut c, p, &open(), region(&q)).await?;
+    assert_eq!(pos(&opened), vec![anchor, anchor + 1_000], "{opened}");
+    Ok(())
+}
+
+/// A chromosome written with a leading zero (`07`, `chr07`) is that chromosome: a minor's region over
+/// CFTR spelled `chr07` is clipped, and a record under contig `07` is not listed.
+#[tokio::test]
+async fn a_zero_padded_chromosome_meets_the_same_spans() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let calls = [VcfRow::new("07", 117_559_590, "A", "G", "0/1")];
+    seed_wgs(&e, &mut c, "lucia", "DL-02", "1", &calls, &[]).await?;
+    let minor = Gate::new(true, true);
+    let out = look(
+        &e,
+        &mut c,
+        e.profile("lucia"),
+        &minor,
+        region("chr07:117559000-117560000"),
+    )
+    .await?;
+    assert_eq!(out["records"], json!([]), "{out}");
+    let genes: Vec<&Value> = out["clipped"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| &c["gene"])
+        .collect();
+    assert_eq!(genes, vec![&json!("CFTR")], "{out}");
+    Ok(())
+}
+
+/// The backfill leaves a dataset whose genome-facts document was retracted alone.
+#[tokio::test]
+async fn the_backfill_skips_a_retracted_dataset() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &[far_snv(span)], &[]).await?;
+    let p = e.profile("carmen");
+    unscan(&mut c, p).await?;
+    sqlx::query(
+        "update document set status = 'retracted', status_reason = 'test' where id = \
+         (select document_id from genome_dataset where profile_id = $1)",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((done.scanned, done.failed), (0, 0));
+    assert!(scanned_at(&mut c, p).await?.is_none());
+    Ok(())
+}
+
+/// A stored file that is no VCF (an empty bgzip stream here) is never marked scanned with no extents:
+/// it keeps the look-back and counts as failed.
+#[tokio::test]
+async fn the_backfill_does_not_mark_a_file_without_a_vcf_header_scanned() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &[far_snv(span)], &[]).await?;
+    let p = e.profile("carmen");
+    let (empty, _) = ownhealth_genome::vcf::write_indexed(&[], &[])?;
+    let sha = e.blobs.write_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test: a new household that no other transaction sees"),
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &empty,
+    )?;
+    unscan(&mut c, p).await?;
+    sqlx::query("update genome_dataset set vcf_blob = decode($2, 'hex') where profile_id = $1")
+        .bind(p)
+        .bind(&sha)
+        .execute(&mut *c)
+        .await?;
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((done.scanned, done.failed), (0, 1));
+    assert!(scanned_at(&mut c, p).await?.is_none());
+    Ok(())
+}
+
+// ---------------------------------------- second review of the stored extents (#467) ----
+
+/// A site lookup's call state, or how it ended: a refusal's code, or a server error's text.
+async fn answer(e: &Env, c: &mut PgConnection, p: Uuid, gate: &Gate, q: VariantQuery<'_>) -> Result<String, String> {
+    match lookup_variant(c, &e.blobs, p, gate, &q).await {
+        Ok(Ok(out)) => Ok(state(&out)),
+        Ok(Err(err)) => Err(err.code.to_string()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// `rows` as `write_vcf` writes them, with `edit` applied to each data line before indexing.
+fn edited_vcf(name: &str, rows: &[VcfRow], edit: impl Fn(&str) -> String) -> anyhow::Result<synthetic::RawFile> {
+    let (header, lines) = synthetic::vcf_text(rows, "SAMPLE");
+    let lines: Vec<String> = lines.iter().map(|l| edit(l.as_str())).collect();
+    let (data, index) = ownhealth_genome::vcf::write_indexed(&header, &lines)?;
+    Ok(synthetic::RawFile {
+        name: name.into(),
+        data,
+        index,
+    })
+}
+
+/// A made-up single-site trait fact on chr17.
+fn trait_fact(vrs: &str, rsid: &str, pos: i64, alt: &str, gt: &str) -> Value {
+    let (state, zygosity, call) = if gt == "0/0" {
+        ("ref", "ref", "absent")
+    } else {
+        ("alt", "het", "present")
+    };
+    json!({
+        "id": ownhealth_genome::fact_id("trait", "NBR2", vrs),
+        "category": "trait",
+        "gene": "NBR2",
+        "variants": [{"chrom": "chr17", "pos": pos, "ref": "A", "alt": alt, "vrs_id": vrs, "rsid": rsid,
+                      "genotype": {"call_state": state, "gt": gt, "zygosity": zygosity}}],
+        "value": {"trait": "synthetic marker", "call": call},
+        "summary": "A synthetic marker next to BRCA1.",
+        "evidence": {"level": "E3", "native": "synthetic"},
+        "confidence": {"level": "low", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    })
+}
+
+/// An SNV inside BRCA1 whose INFO carries a made-up 1.1 MiB annotation reaches no further than its REF:
+/// a 0/0 call outside the flank answers the same for a genome with that SNV and one without it.
+#[tokio::test]
+async fn a_long_annotation_inside_a_withheld_gene_extends_no_record() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, end) = brca1();
+    let (snv, at) = (span + 1_000, end + 150_000);
+    assert!(
+        spans_overlapping("chr17", at - FLANK, at + FLANK).is_empty(),
+        "outside the flank"
+    );
+    let call = VcfRow::new("chr17", at, "A", "G", "0/0");
+    let inside = VcfRow::new("chr17", snv, "A", "G", "0/1");
+    let note = format!("\tPASS\tNOTE={}\t", "x".repeat(1_100_000));
+    let mut answers = Vec::new();
+    for (slug, sample, fp, rows) in [
+        ("carmen", "DL-01", "2", vec![call.clone()]),
+        ("lucia", "DL-02", "1", vec![inside.clone(), call.clone()]),
+    ] {
+        let calls = edited_vcf(&format!("{slug}.vcf.gz"), &rows, |l| {
+            if l.contains(&format!("\t{snv}\t")) {
+                l.replacen("\tPASS\t.\t", &note, 1)
+            } else {
+                l.to_string()
+            }
+        })?;
+        seed_raw(&e, &mut c, slug, sample, fp, vec![("calls_vcf".to_string(), calls)]).await?;
+        answers.push(answer(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await);
+    }
+    assert_eq!(answers[0], Ok("ref".to_string()));
+    assert_eq!(answers[1], answers[0], "the annotation inside BRCA1 changed the answer");
+    Ok(())
+}
+
+/// A made-up SNV in the flank with a 1.1 MiB ID shares a 16 kb tabix bin with the first site past the
+/// flank: a site and a region lookup there answer the same with or without it, and never fail.
+#[tokio::test]
+async fn a_long_line_in_the_flank_breaks_no_lookup_past_it() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (_, end) = brca1();
+    let site = end + FLANK + 1;
+    let long = site - 1;
+    assert!(
+        spans_overlapping("chr17", site - FLANK, site + FLANK).is_empty(),
+        "past the flank"
+    );
+    assert!(
+        !spans_overlapping("chr17", long - FLANK, long + FLANK).is_empty(),
+        "in the flank"
+    );
+    assert_eq!((long - 1) >> 14, (site - 1) >> 14, "one tabix bin");
+    let call = VcfRow::new("chr17", site, "A", "G", "0/0");
+    let block = VcfRow::new("chr17", site, "A", "<NON_REF>", "0/0").block_end(site + 100);
+    let noisy = VcfRow::new("chr17", long, "C", "T", "0/1").id(&"x".repeat(1_100_000));
+    let q = format!("chr17:{site}-{}", site + 50);
+    let mut answers = Vec::new();
+    for (slug, sample, fp, extra) in [
+        ("carmen", "DL-01", "2", vec![]),
+        ("lucia", "DL-02", "1", vec![noisy.clone()]),
+    ] {
+        let calls: Vec<VcfRow> = extra.iter().cloned().chain([call.clone()]).collect();
+        let gvcf: Vec<VcfRow> = extra.iter().cloned().chain([block.clone()]).collect();
+        seed_wgs(&e, &mut c, slug, sample, fp, &calls, &gvcf).await?;
+        let p = e.profile(slug);
+        let at_site = answer(&e, &mut c, p, &closed(), hgvs(&chr17(site))).await;
+        let in_region = match lookup_variant(&mut c, &e.blobs, p, &closed(), &region(&q)).await {
+            Ok(Ok(out)) => Ok(out["records"].as_array().map_or(0, Vec::len)),
+            Ok(Err(err)) => Err(err.code.to_string()),
+            Err(err) => Err(err.to_string()),
+        };
+        answers.push((at_site, in_region));
+    }
+    assert_eq!(answers[0], (Ok("ref".to_string()), Ok(1)));
+    assert_eq!(answers[1], answers[0], "the long line in the flank changed the answer");
+    Ok(())
+}
+
+/// A single-site fact whose ALT is a breakend anchored outside every flank names a mate inside BRCA1: a
+/// closed lookup by its rsID answers as for a genome without that fact, and never shows the mate.
+#[tokio::test]
+async fn a_breakend_fact_shapes_no_closed_lookup() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let fact = trait_fact(
+        "ga4gh:VA.synthetic-bnd",
+        "rs999000091",
+        span - 150_000,
+        "A]chr17:43100000]",
+        "0/1",
+    );
+    let mut answers = Vec::new();
+    for (slug, sample, fp, extra) in [
+        ("carmen", "DL-01", "2", vec![]),
+        ("lucia", "DL-02", "1", vec![fact.clone()]),
+    ] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        if let Some(all) = doc["facts"].as_array_mut() {
+            all.extend(extra);
+        }
+        e.seed(&mut c, slug, &doc, &[]).await?;
+        let out = try_look(&e, &mut c, e.profile(slug), &closed(), rsid("rs999000091")).await?;
+        let text = match &out {
+            Ok(v) => v.to_string(),
+            Err(err) => err.message.clone(),
+        };
+        assert!(!text.contains("43100000"), "{slug}: {text}");
+        answers.push(out.map(|_| ()).map_err(|err| err.code));
+    }
+    assert_eq!(answers[0], Err("rsid_unknown"));
+    assert_eq!(answers[1], answers[0]);
+    Ok(())
+}
+
+/// The files may write chromosome 7 as `07`: a lookup reads the call under that contig as under `chr7`.
+#[tokio::test]
+async fn a_contig_written_with_a_leading_zero_is_read() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pos = 1_000_000;
+    assert!(
+        spans_overlapping("chr7", pos - FLANK, pos + FLANK).is_empty()
+            && carrier_spans_overlapping("chr7", pos - FLANK, pos + FLANK).is_empty(),
+        "far from every withheld span"
+    );
+    let q = format!("NC_000007.14:g.{pos}A>G");
+    let mut answers = Vec::new();
+    for (slug, sample, fp, contig) in [("carmen", "DL-01", "2", "chr7"), ("lucia", "DL-02", "1", "07")] {
+        seed_wgs(
+            &e,
+            &mut c,
+            slug,
+            sample,
+            fp,
+            &[VcfRow::new(contig, pos, "A", "G", "0/1")],
+            &[],
+        )
+        .await?;
+        for gate in [open(), closed()] {
+            answers.push(answer(&e, &mut c, e.profile(slug), &gate, hgvs(&q)).await);
+        }
+    }
+    assert_eq!(answers[0], Ok("alt".to_string()));
+    assert_eq!(answers[2..], answers[..2], "the call under 07 was not read");
+    Ok(())
+}
+
+/// A withheld deletion whose POS is written with 300 leading zeros is the same deletion to the extent
+/// scan as to the lookups: the site it covers outside the flank answers as for the deletion written
+/// plainly.
+#[tokio::test]
+async fn a_zero_padded_pos_hides_no_deletion_from_the_scan() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 200_000;
+    let start = at - 1_200_000;
+    let deletion = VcfRow::new("chr17", start, "N", "<DEL>", "0/1").svlen(-1_500_000);
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    let mut answers = Vec::new();
+    for (slug, sample, fp, zeros) in [("carmen", "DL-01", "2", 0), ("lucia", "DL-02", "1", 300)] {
+        let calls = edited_vcf(&format!("{slug}.vcf.gz"), std::slice::from_ref(&deletion), |l| {
+            l.replacen(&format!("\t{start}\t"), &format!("\t{}{start}\t", "0".repeat(zeros)), 1)
+        })?;
+        let gvcf = write_vcf(&format!("{slug}.g.vcf.gz"), std::slice::from_ref(&block), "SAMPLE")?;
+        seed_raw(
+            &e,
+            &mut c,
+            slug,
+            sample,
+            fp,
+            vec![("calls_vcf".to_string(), calls), ("gvcf".to_string(), gvcf)],
+        )
+        .await?;
+        answers.push(answer(&e, &mut c, e.profile(slug), &closed(), hgvs(&chr17(at))).await);
+    }
+    assert_eq!(answers[0], Ok("not_covered".to_string()));
+    assert_eq!(answers[1], answers[0], "the zero-padded deletion was not stored");
+    Ok(())
+}
+
+/// A genome with a gVCF and no calls VCF, whose facts cite a 0/0 at a site that a withheld gVCF deletion
+/// covers: the site reads unknown, as for the same genome with a calls VCF, and the fact's ref does not
+/// stand in.
+#[tokio::test]
+async fn a_withheld_gvcf_deletion_keeps_a_cited_fact_from_answering() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let at = span - 200_000;
+    let deletion = VcfRow::new("chr17", at - 1_200_000, "N", "<DEL>", "0/1").svlen(-1_500_000);
+    let block = VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100);
+    let fact = trait_fact("ga4gh:VA.synthetic-ref", "rs999000095", at, "G", "0/0");
+    let mut answers = Vec::new();
+    for (slug, sample, fp, with_calls) in [("carmen", "DL-01", "2", true), ("lucia", "DL-02", "1", false)] {
+        let mut raw = Vec::new();
+        if with_calls {
+            raw.push((
+                "calls_vcf".to_string(),
+                write_vcf(&format!("{slug}.vcf.gz"), &[far_snv(span)], "SAMPLE")?,
+            ));
+        }
+        raw.push((
+            "gvcf".to_string(),
+            write_vcf(
+                &format!("{slug}.g.vcf.gz"),
+                &[deletion.clone(), block.clone()],
+                "SAMPLE",
+            )?,
+        ));
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        if let Some(all) = doc["facts"].as_array_mut() {
+            all.push(fact.clone());
+        }
+        let (doc, att) = synthetic::with_files(&doc, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+        e.seed(&mut c, slug, &doc, &att).await?;
+        answers.push(answer(&e, &mut c, e.profile(slug), &closed(), rsid("rs999000095")).await);
+    }
+    assert_eq!(answers[0], Ok("not_covered".to_string()));
+    assert_eq!(
+        answers[1], answers[0],
+        "the cited fact answered over the withheld deletion"
+    );
+    Ok(())
+}
+
+/// Both sides of the tabix comparison must resolve. In particular two unknown names cannot match.
+#[test]
+fn an_unplaced_contig_is_never_selected_by_the_index() -> R {
+    let rows = [
+        VcfRow::new("chrEBV", 100, "A", "G", "0/1"),
+        VcfRow::new("chrUn_test", 100, "A", "G", "0/1"),
+        VcfRow::new("CM000679.2", 100, "A", "G", "0/0"),
+    ];
+    let raw = write_vcf("test.vcf.gz", &rows, "SAMPLE")?;
+    let mut vf = ownhealth_genome::vcf::VcfFile::from_readers(std::io::Cursor::new(raw.data), &raw.index[..])?;
+    let placed = vf.names_for("chr17");
+    let unplaced = vf.names_for("chrEBV");
+    let records = vf.fetch_chrom("chrEBV", 100, 100)?;
+    assert!(unplaced.is_empty() && records.is_empty(), "{unplaced:?} {records:?}");
+    assert_eq!(placed, ["CM000679.2"]);
+    Ok(())
+}
+
+/// The scan and lookup both exclude auxiliary sequences. Only the primary deletion may block
+/// a reference call on the same chromosome written under another name.
+#[tokio::test]
+async fn an_auxiliary_extent_is_rejected_and_a_refseq_deletion_is_stored() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let at = brca1_span() - 200_000;
+    let start = at - 1_200_000;
+    let calls = [
+        VcfRow::new("chrEBV", 100, "N", "<DEL>", "0/1").svlen(-500),
+        VcfRow::new("NC_000017.11", start, "N", "<DEL>", "0/1").svlen(-1_500_000),
+    ];
+    let blocks = [VcfRow::new("chr17", at - 100, "N", "<NON_REF>", "0/0").block_end(at + 100)];
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &blocks).await?;
+    let p = e.profile("carmen");
+    let extents: Vec<(String, i64)> = sqlx::query_as(
+        "select x.chrom, x.pos from genome_record_extent x join genome_dataset d on d.id = x.dataset_id \
+         where d.profile_id = $1 order by x.pos",
+    )
+    .bind(p)
+    .fetch_all(&mut *c)
+    .await?;
+    let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_eq!(extents, vec![("chr17".to_string(), start)], "{shut}");
+    assert_eq!(state(&shut), "not_covered", "{shut}");
+    assert_eq!(state(&look(&e, &mut c, p, &open(), hgvs(&chr17(at))).await?), "ref");
+    Ok(())
+}
+
+/// Simulate a finding already stored before chromosome validation. A lookup by its own rsID is
+/// withheld and it cannot add a citation to the known site at the same position.
+#[tokio::test]
+async fn an_unplaced_legacy_fact_is_withheld_and_cannot_supply_a_citation() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = facts("TEST-01", "wgs", &"2".repeat(37));
+    let pos = brca1_span() - 200_000;
+    let known = trait_fact("ga4gh:VA.synthetic-known", "rs999000096", pos, "G", "0/0");
+    doc["facts"] = json!([known]);
+    e.seed(&mut c, "carmen", &doc, &[]).await?;
+    let p = e.profile("carmen");
+    let before = look(&e, &mut c, p, &closed(), rsid("rs999000096")).await?;
+    let mut legacy = trait_fact("ga4gh:VA.synthetic-unknown", "rs999000097", pos, "G", "0/1");
+    legacy["variants"][0]["chrom"] = json!("chr99");
+    sqlx::query(
+        "insert into genome_finding (dataset_id, profile_id, fact_id, category, gene, evidence, confidence, \
+         call_state, sensitive, adult_onset, src_id, fact) select id, profile_id, $2, 'trait', 'NBR2', \
+         'E3', 'low', 'alt', false, false, src_id, $3 from genome_dataset where profile_id = $1",
+    )
+    .bind(p)
+    .bind(legacy["id"].as_str().unwrap_or_default())
+    .bind(&legacy)
+    .execute(&mut *c)
+    .await?;
+    let unknown = look(&e, &mut c, p, &closed(), rsid("rs999000097")).await?;
+    let after = look(&e, &mut c, p, &closed(), rsid("rs999000096")).await?;
+    assert_eq!(unknown["withheld"], "withheld_sensitive", "{unknown}");
+    assert_eq!(unknown["calls"], json!([]));
+    assert_eq!(unknown["cited_by_findings"], json!([]));
+    assert_eq!(state(&before), "ref");
+    assert_eq!(after, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unplaced_region_is_withheld_for_a_minor() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    let out = look(
+        &e,
+        &mut c,
+        e.profile("alex"),
+        &Gate::new(true, true),
+        region("chr99:100-101"),
+    )
+    .await?;
+    assert_eq!(out["withheld"], "withheld_minor", "{out}");
+    assert_eq!(out["calls"], json!([]));
+    assert!(out.get("records").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unplaced_curated_site_is_rejected_before_storage() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let result = load_ref_sites(&mut c, &[site("rs999000098", "chr99", 100, "A")], "test").await;
+    assert!(
+        matches!(&result, Err(ownhealth_core::Error::Invalid(msg)) if !msg.contains("chr99")),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_signed_chromosome_is_rejected_by_clinvar() {
+    assert_eq!(ownhealth_genome::clinvar::contig_rank("+7"), None);
+}
+
+// ------------------------------------------------ flank facts and records (#505) ----
+
+/// Normalises only dataset-specific `src` ids in `calls` and `records` so two genomes' full answer
+/// JSON values can be compared directly.
+fn strip_src(v: &mut Value) {
+    for key in ["calls", "records"] {
+        if let Some(items) = v.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items {
+                if item.get("src").is_some() {
+                    item["src"] = json!("<src>");
+                }
+            }
+        }
+    }
+}
+
+/// Full lookup answer as `Result<Value, Value>` with only `src` ids normalised.
+async fn whole_answer(
+    e: &Env,
+    c: &mut PgConnection,
+    p: Uuid,
+    gate: &Gate,
+    q: VariantQuery<'_>,
+) -> anyhow::Result<Result<Value, Value>> {
+    match try_look(e, c, p, gate, q).await? {
+        Ok(mut out) => {
+            strip_src(&mut out);
+            Ok(Ok(out))
+        }
+        Err(err) => Ok(Err(err.as_value())),
+    }
+}
+
+/// A made-up single-site trait fact with optional transcript HGVS on `chrom`.
+#[allow(clippy::too_many_arguments)]
+fn flank_trait_fact(
+    chrom: &str,
+    gene: &str,
+    vrs: &str,
+    rsid: &str,
+    hgvs_c: Option<&str>,
+    pos: i64,
+    alt: &str,
+) -> Value {
+    let mut variant = json!({
+        "chrom": chrom,
+        "pos": pos,
+        "ref": "A",
+        "alt": alt,
+        "vrs_id": vrs,
+        "rsid": rsid,
+        "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"},
+    });
+    if let Some(h) = hgvs_c {
+        variant["hgvs_c"] = json!(h);
+    }
+    json!({
+        "id": ownhealth_genome::fact_id("trait", gene, vrs),
+        "category": "trait",
+        "gene": gene,
+        "variants": [variant],
+        "value": {"trait": "synthetic marker", "call": "present"},
+        "summary": "A synthetic marker near a withheld gene.",
+        "evidence": {"level": "E3", "native": "synthetic"},
+        "confidence": {"level": "low", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    })
+}
+
+/// Case 1 (rsID): a private trait fact inside BRCA1's 100 kb flank must not resolve an uncurated
+/// rsID under a closed gate. Genome A (no fact) and Genome B (fact in the flank) return the same
+/// whole answer JSON (`rsid_unknown`).
+#[tokio::test]
+async fn a_flank_fact_does_not_resolve_an_uncurated_rsid() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let pos = span - 50_000;
+    assert!(spans_overlapping("chr17", pos, pos).is_empty(), "outside BRCA1");
+    assert!(
+        !spans_overlapping("chr17", pos - FLANK, pos + FLANK).is_empty(),
+        "inside the BRCA1 flank"
+    );
+    let fact = flank_trait_fact("chr17", "NBR2", "ga4gh:VA.flank-rsid", "rs999000101", None, pos, "G");
+    let mut answers = Vec::new();
+    for (slug, sample, fp, extra) in [("carmen", "DL-01", "2", vec![]), ("lucia", "DL-02", "1", vec![fact])] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        if let Some(all) = doc["facts"].as_array_mut() {
+            all.extend(extra);
+        }
+        e.seed(&mut c, slug, &doc, &[]).await?;
+        answers.push(whole_answer(&e, &mut c, e.profile(slug), &closed(), rsid("rs999000101")).await?);
+    }
+    assert_eq!(answers[1], answers[0], "flank fact changed the closed rsID answer");
+    assert_eq!(
+        answers[0].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("rsid_unknown"))
+    );
+    let opened = look(&e, &mut c, e.profile("lucia"), &open(), rsid("rs999000101")).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    Ok(())
+}
+
+/// Case 1 (transcript HGVS): a private trait fact inside BRCA1's 100 kb flank must not resolve
+/// transcript HGVS under a closed gate. Genome A and Genome B return the same whole answer JSON
+/// (`hgvs_unresolved`).
+#[tokio::test]
+async fn a_flank_fact_does_not_resolve_transcript_hgvs() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let pos = span - 50_000;
+    assert!(spans_overlapping("chr17", pos, pos).is_empty(), "outside BRCA1");
+    assert!(
+        !spans_overlapping("chr17", pos - FLANK, pos + FLANK).is_empty(),
+        "inside the BRCA1 flank"
+    );
+    let query = "NM_999999.1:c.42A>G";
+    let fact = flank_trait_fact(
+        "chr17",
+        "NBR2",
+        "ga4gh:VA.flank-hgvs",
+        "rs999000102",
+        Some(query),
+        pos,
+        "G",
+    );
+    let mut answers = Vec::new();
+    for (slug, sample, fp, extra) in [("carmen", "DL-01", "2", vec![]), ("lucia", "DL-02", "1", vec![fact])] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        if let Some(all) = doc["facts"].as_array_mut() {
+            all.extend(extra);
+        }
+        e.seed(&mut c, slug, &doc, &[]).await?;
+        answers.push(whole_answer(&e, &mut c, e.profile(slug), &closed(), hgvs(query)).await?);
+    }
+    assert_eq!(answers[1], answers[0], "flank fact changed the closed HGVS answer");
+    assert_eq!(
+        answers[0].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("hgvs_unresolved"))
+    );
+    let opened = look(&e, &mut c, e.profile("lucia"), &open(), hgvs(query)).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    Ok(())
+}
+
+/// Case 2 (region and site): a two-base substitution anchored 1 bp before BRCA1's flank reaches
+/// into the flank with its second base. Two genomes that differ only at that second base (`CG` vs
+/// `CT`) return the same whole answer JSON under a closed gate (only `src` ids are normalised).
+#[tokio::test]
+async fn a_record_ending_in_the_flank_is_withheld_from_region_answers() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let anchor = span - FLANK - 1;
+    assert!(
+        spans_overlapping("chr17", anchor - FLANK, anchor + FLANK).is_empty(),
+        "anchor is outside the flank"
+    );
+    assert!(
+        !spans_overlapping("chr17", (anchor + 1) - FLANK, (anchor + 1) + FLANK).is_empty(),
+        "second base is inside the flank"
+    );
+    let q = format!("chr17:{}-{}", anchor - 10, anchor);
+    let mut region_answers = Vec::new();
+    let mut site_answers = Vec::new();
+    for (slug, sample, fp, alt) in [("carmen", "DL-01", "2", "CG"), ("lucia", "DL-02", "1", "CT")] {
+        let row = VcfRow::new("chr17", anchor, "AA", alt, "0/1");
+        seed_wgs(&e, &mut c, slug, sample, fp, &[row], &[]).await?;
+        let p = e.profile(slug);
+        region_answers.push(whole_answer(&e, &mut c, p, &closed(), region(&q)).await?);
+        site_answers.push(whole_answer(&e, &mut c, p, &closed(), hgvs(&chr17(anchor))).await?);
+    }
+    assert_eq!(
+        region_answers[1], region_answers[0],
+        "record ending in the flank changed the closed region answer"
+    );
+    assert_eq!(region_answers[0].as_ref().ok().map(|v| &v["records"]), Some(&json!([])));
+    assert_eq!(
+        site_answers[1], site_answers[0],
+        "record ending in the flank changed the closed site answer"
+    );
+    let open_a = look(&e, &mut c, e.profile("carmen"), &open(), region(&q)).await?;
+    let open_b = look(&e, &mut c, e.profile("lucia"), &open(), region(&q)).await?;
+    assert_eq!(open_a["records"][0]["alts"], json!(["CG"]), "{open_a}");
+    assert_eq!(open_b["records"][0]["alts"], json!(["CT"]), "{open_b}");
+    Ok(())
+}
+
+/// Carrier-flank variant under the minor gate (10 kb around CFTR): both a fact inside the carrier
+/// flank and a two-base substitution ending inside it stay hidden, so two genomes that differ only
+/// inside the flank return the same whole answer JSON (only `src` ids are normalised).
+#[tokio::test]
+async fn a_carrier_flank_fact_and_record_stay_hidden_under_the_minor_gate() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let minor = Gate::new(true, true);
+    let carrier_flank = 10_000;
+    let cftr = carrier_spans_overlapping("chr7", 117_559_590, 117_559_590)
+        .into_iter()
+        .find(|s| s.gene == "CFTR")
+        .map_or(0, |s| s.start);
+    let fact_pos = cftr - 5_000;
+    let anchor = cftr - carrier_flank - 1;
+    assert!(
+        carrier_spans_overlapping("chr7", fact_pos, fact_pos).is_empty()
+            && spans_overlapping("chr7", fact_pos - FLANK, fact_pos + FLANK).is_empty(),
+        "outside CFTR and every sensitive flank"
+    );
+    assert!(
+        !carrier_spans_overlapping("chr7", fact_pos - carrier_flank, fact_pos + carrier_flank).is_empty(),
+        "inside the CFTR carrier flank"
+    );
+    assert!(
+        carrier_spans_overlapping("chr7", anchor - carrier_flank, anchor + carrier_flank).is_empty()
+            && spans_overlapping("chr7", anchor - FLANK, anchor + FLANK).is_empty(),
+        "anchor is outside every flank"
+    );
+    let fact = flank_trait_fact(
+        "chr7",
+        "ASZ1",
+        "ga4gh:VA.cftr-flank-rsid",
+        "rs999000104",
+        None,
+        fact_pos,
+        "G",
+    );
+    let q = format!("chr7:{}-{}", anchor - 10, anchor);
+    let mut rsid_answers = Vec::new();
+    let mut region_answers = Vec::new();
+    for (slug, sample, fp, alt, extra) in [
+        ("carmen", "DL-01", "2", "CG", vec![]),
+        ("lucia", "DL-02", "1", "CT", vec![fact]),
+    ] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        if let Some(all) = doc["facts"].as_array_mut() {
+            all.extend(extra);
+        }
+        let raw = vec![(
+            "calls_vcf".to_string(),
+            write_vcf(
+                &format!("{slug}.vcf.gz"),
+                &[VcfRow::new("chr7", anchor, "AA", alt, "0/1")],
+                "SAMPLE",
+            )?,
+        )];
+        let (doc, att) = synthetic::with_files(&doc, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+        e.seed(&mut c, slug, &doc, &att).await?;
+        let p = e.profile(slug);
+        rsid_answers.push(whole_answer(&e, &mut c, p, &minor, rsid("rs999000104")).await?);
+        region_answers.push(whole_answer(&e, &mut c, p, &minor, region(&q)).await?);
+    }
+    assert_eq!(
+        rsid_answers[1], rsid_answers[0],
+        "carrier flank fact changed the minor rsID answer"
+    );
+    assert_eq!(
+        rsid_answers[0].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("rsid_unknown"))
+    );
+    assert_eq!(
+        region_answers[1], region_answers[0],
+        "record ending in the carrier flank changed the minor region answer"
+    );
+    assert_eq!(region_answers[0].as_ref().ok().map(|v| &v["records"]), Some(&json!([])));
+    let open_a = look(&e, &mut c, e.profile("carmen"), &open(), region(&q)).await?;
+    let open_b = look(&e, &mut c, e.profile("lucia"), &open(), region(&q)).await?;
+    assert_eq!(open_a["records"][0]["alts"], json!(["CG"]), "{open_a}");
+    assert_eq!(open_b["records"][0]["alts"], json!(["CT"]), "{open_b}");
+    Ok(())
+}
+
+/// Control: a fact and a two-base record whose full extents sit just outside the sensitive flank
+/// (adult gate) and just outside the carrier flank (minor gate) still answer normally.
+#[tokio::test]
+async fn facts_and_records_just_outside_the_flank_answer_normally() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let carrier_flank = 10_000;
+    let cftr = carrier_spans_overlapping("chr7", 117_559_590, 117_559_590)
+        .into_iter()
+        .find(|s| s.gene == "CFTR")
+        .map_or(0, |s| s.start);
+    let brca_fact_pos = span - FLANK - 1;
+    let brca_mnv_pos = span - FLANK - 2;
+    let cftr_fact_pos = cftr - carrier_flank - 1;
+    let cftr_mnv_pos = cftr - carrier_flank - 2;
+
+    let brca_hgvs = "NM_999999.1:c.99A>G";
+    let brca_fact = flank_trait_fact(
+        "chr17",
+        "NBR2",
+        "ga4gh:VA.brca-outside",
+        "rs999000105",
+        Some(brca_hgvs),
+        brca_fact_pos,
+        "G",
+    );
+    let cftr_fact = flank_trait_fact(
+        "chr7",
+        "ASZ1",
+        "ga4gh:VA.cftr-outside",
+        "rs999000106",
+        None,
+        cftr_fact_pos,
+        "G",
+    );
+    let brca_fid = brca_fact["id"].as_str().unwrap_or_default().to_string();
+    let cftr_fid = cftr_fact["id"].as_str().unwrap_or_default().to_string();
+
+    let mut doc = facts("DL-01", "wgs", &"2".repeat(37));
+    if let Some(all) = doc["facts"].as_array_mut() {
+        all.push(brca_fact);
+        all.push(cftr_fact);
+    }
+    let rows = [
+        VcfRow::new("chr7", cftr_mnv_pos, "AA", "CG", "0/1"),
+        VcfRow::new("chr7", cftr_fact_pos, "A", "G", "0/1"),
+        VcfRow::new("chr17", brca_mnv_pos, "AA", "CG", "0/1"),
+        VcfRow::new("chr17", brca_fact_pos, "A", "G", "0/1"),
+    ];
+    let raw = vec![("calls_vcf".to_string(), write_vcf("outside.vcf.gz", &rows, "SAMPLE")?)];
+    let (doc, att) = synthetic::with_files(&doc, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+    e.seed(&mut c, "carmen", &doc, &att).await?;
+    let p = e.profile("carmen");
+
+    let by_rsid = look(&e, &mut c, p, &closed(), rsid("rs999000105")).await?;
+    assert!(by_rsid["withheld"].is_null(), "{by_rsid}");
+    assert_eq!(state(&by_rsid), "alt", "{by_rsid}");
+    assert_eq!(by_rsid["cited_by_findings"], json!([brca_fid]), "{by_rsid}");
+
+    let by_hgvs = look(&e, &mut c, p, &closed(), hgvs(brca_hgvs)).await?;
+    assert!(by_hgvs["withheld"].is_null(), "{by_hgvs}");
+    assert_eq!(state(&by_hgvs), "alt", "{by_hgvs}");
+
+    let brca_reg = look(
+        &e,
+        &mut c,
+        p,
+        &closed(),
+        region(&format!("chr17:{}-{}", brca_mnv_pos - 5, brca_mnv_pos)),
+    )
+    .await?;
+    assert_eq!(brca_reg["records"].as_array().map(Vec::len), Some(1), "{brca_reg}");
+    assert_eq!(brca_reg["records"][0]["alts"], json!(["CG"]), "{brca_reg}");
+
+    let minor = Gate::new(true, true);
+    let cftr_rsid = look(&e, &mut c, p, &minor, rsid("rs999000106")).await?;
+    assert!(cftr_rsid["withheld"].is_null(), "{cftr_rsid}");
+    assert_eq!(state(&cftr_rsid), "alt", "{cftr_rsid}");
+    assert_eq!(cftr_rsid["cited_by_findings"], json!([cftr_fid]), "{cftr_rsid}");
+
+    let cftr_reg = look(
+        &e,
+        &mut c,
+        p,
+        &minor,
+        region(&format!("chr7:{}-{}", cftr_mnv_pos - 5, cftr_mnv_pos)),
+    )
+    .await?;
+    assert_eq!(cftr_reg["records"].as_array().map(Vec::len), Some(1), "{cftr_reg}");
+    assert_eq!(cftr_reg["records"][0]["alts"], json!(["CG"]), "{cftr_reg}");
+    Ok(())
+}
+
+/// An uncurated rsID or transcript HGVS placed inside BRCA1 by a normal-tag fact must not turn a
+/// failed resolution into `withheld_sensitive`: a genome with the fact and one without return the
+/// exact same whole error, while a curated rsID at the same BRCA1 position is still withheld.
+#[tokio::test]
+async fn an_uncurated_rsid_answers_the_same_with_or_without_a_protected_fact() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let pos = span + 1_000;
+    assert!(!spans_overlapping("chr17", pos, pos).is_empty(), "inside BRCA1");
+    let uncurated_rsid = "rs999000107";
+    let uncurated_hgvs = "NM_999999.1:c.99A>G";
+    let curated_rsid = "rs999000108";
+    load_ref_sites(&mut c, &[site(curated_rsid, "chr17", i32::try_from(pos)?, "A")], "test").await?;
+
+    let fact = flank_trait_fact(
+        "chr17",
+        "NBR2",
+        "ga4gh:VA.brca1-uncurated",
+        uncurated_rsid,
+        Some(uncurated_hgvs),
+        pos,
+        "G",
+    );
+    let mut uncurated = Vec::new();
+    let mut curated = Vec::new();
+    for (slug, sample, fp, extra) in [("carmen", "DL-01", "2", vec![]), ("lucia", "DL-02", "1", vec![fact])] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        if let Some(all) = doc["facts"].as_array_mut() {
+            all.extend(extra);
+        }
+        e.seed(&mut c, slug, &doc, &[]).await?;
+        let p = e.profile(slug);
+        uncurated.push([
+            whole_answer(&e, &mut c, p, &closed(), rsid(uncurated_rsid)).await?,
+            whole_answer(&e, &mut c, p, &closed(), hgvs(uncurated_hgvs)).await?,
+        ]);
+        curated.push(whole_answer(&e, &mut c, p, &closed(), rsid(curated_rsid)).await?);
+    }
+    assert_eq!(
+        uncurated[1], uncurated[0],
+        "protected fact changed the closed answer for an uncurated identifier"
+    );
+    assert_eq!(
+        uncurated[0][0].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("rsid_unknown"))
+    );
+    assert_eq!(
+        uncurated[0][1].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("hgvs_unresolved"))
+    );
+    assert_eq!(curated[1], curated[0]);
+    assert_eq!(
+        curated[0].as_ref().ok().map(|v| &v["withheld"]),
+        Some(&json!("withheld_sensitive"))
+    );
+    let opened = look(&e, &mut c, e.profile("lucia"), &open(), rsid(uncurated_rsid)).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    Ok(())
+}
+
+/// Under an open gate (`span_reason(gate)` is `None`), an explicit call in the calls VCF answers
+/// without opening the gVCF, so a missing gVCF blob does not break direct calls. Under a closed
+/// gate, the early cross-file coverage check still reads the gVCF.
+#[tokio::test]
+async fn an_open_gate_direct_call_does_not_open_a_missing_gvcf() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pos = 94_781_859;
+    let query_rsid = "rs999000109";
+    load_ref_sites(&mut c, &[site(query_rsid, "chr10", i32::try_from(pos)?, "G")], "test").await?;
+    let raw = vec![(
+        "calls_vcf".to_string(),
+        write_vcf("direct.vcf.gz", &[VcfRow::new("chr10", pos, "G", "A", "0/1")], "SAMPLE")?,
+    )];
+    seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
+    let p = e.profile("carmen");
+    // Point gvcf_blob / gvcf_tbi_blob at hashes absent from the blob store.
+    sqlx::query(
+        "update genome_dataset set gvcf_blob = decode(repeat('00', 32), 'hex'), \
+         gvcf_tbi_blob = decode(repeat('11', 32), 'hex') where profile_id = $1",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+
+    let opened = look(&e, &mut c, p, &open(), rsid(query_rsid)).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    assert_eq!(opened["calls"][0]["basis"], "vcf", "{opened}");
+
+    let shut = lookup_variant(&mut c, &e.blobs, p, &closed(), &rsid(query_rsid)).await;
+    assert!(
+        shut.is_err(),
+        "closed gate still checks the gVCF early and surfaces the missing blob: {shut:?}"
+    );
     Ok(())
 }

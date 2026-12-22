@@ -13,8 +13,11 @@ import type {
 	DocumentSummary,
 	DrugCheckView,
 	GenomeEvents,
+	GenomeFiles,
 	GenomeView,
+	GenomeWithdrawn,
 	Household,
+	IsoDateTime,
 	PasskeyOut,
 	RecordOut,
 	Role,
@@ -129,11 +132,24 @@ export const setLocks = (profile: string, locks: Scope[]) => put<{ ok: true }>(`
 // ---- lane I-ui-2: genome, drug check, documents, review helpers, auth, settings ----
 
 export const getGenomeView = (profile: string, lang?: string) => get<GenomeView>(`${p(profile)}/genome`, { lang });
+/** Where each genome dataset on file keeps its raw files. */
+export const getGenomeFiles = (profile: string) => get<GenomeFiles>(`${p(profile)}/genome/files`);
 export const getGenomeEvents = (profile: string) => get<GenomeEvents>(`${p(profile)}/genome/events`);
 /** Needs a fresh step-up (withStepUp). */
 export const setGenomeConsent = (profile: string, body: { ui?: boolean; agents?: boolean }) =>
 	post<{ ui: boolean; agents: boolean }>(`${p(profile)}/genome/consent`, body);
 export const lookupVariant = (profile: string, rsid: string) => get<Record<string, unknown>>(`${p(profile)}/genome/variant`, { rsid });
+/** The findings withdrawn now, with their reasons; findings the gate withholds are only counted. */
+export const getGenomeWithdrawn = (profile: string) => get<GenomeWithdrawn>(`${p(profile)}/genome/withdrawn`);
+/** Withdraw one genome finding known to be wrong. It leaves the page, the drug check, the summary and MCP. */
+export const withdrawGenomeFinding = (profile: string, factId: string, reason: string) =>
+	post<{ fact_id: string; withdrawal_id: string; reason: string; withdrawn_at: IsoDateTime }>(`${p(profile)}/genome/findings/${encodeURIComponent(factId)}/withdraw`, { reason });
+/** Restore a withdrawn finding. `withdrawalId` names the withdrawal reviewed; a newer one answers 409. */
+export const restoreGenomeFinding = (profile: string, factId: string, withdrawalId: string) =>
+	post<{ fact_id: string; withdrawal_id: string; restored_at: IsoDateTime }>(
+		`${p(profile)}/genome/findings/${encodeURIComponent(factId)}/restore`,
+		{ withdrawal_id: withdrawalId }
+	);
 
 /** The drug table's coded match for a medicine name typed by hand (404 drug_unknown when it has none). */
 export const lookupDrug = (name: string) => get<{ name: string; code_system: string; code: string }>('/drugs/lookup', { name });

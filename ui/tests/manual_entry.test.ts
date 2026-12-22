@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionLab, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionLab, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay, visitDayMax } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
@@ -483,6 +483,17 @@ test('the no-longer-taken box takes back only the end date it filled in', () => 
 	changed.stopped = '2026-12-01';
 	toggleNoLonger(changed, false, today, filled);
 	assert.equal(changed.stopped, '2026-12-01');
+});
+
+test('only a planned visit can take a future day', () => {
+	const now = new Date('2026-11-11T00:30:00+01:00');
+	const f: Fields = { period_start: '2026-11-11', visit_status: 'planned' };
+	assert.equal(visitDayMax(f.visit_status, now), undefined);
+	assert.equal(recordBody('visit', f, today).period_start, '2026-11-11T12:00:00Z');
+	for (const status of ['completed', 'cancelled', '', null, undefined]) {
+		f.visit_status = status;
+		assert.equal(visitDayMax(f.visit_status, now), today);
+	}
 });
 
 test('a visit can hold what to prepare, its status and its outcome, all optional', () => {

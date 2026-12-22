@@ -783,6 +783,734 @@ async fn a_later_genome_file_confirms_an_open_chip_alert() -> R {
     Ok(())
 }
 
+/// A finding the person withdrew supplies no carried allele to a facts-only comparison: a later ClinVar
+/// change at its site stores no event and raises no alert (genomics.md 9; `withdrawal.rs`).
+#[tokio::test]
+async fn a_withdrawn_chip_finding_is_not_compared() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let chip = alex_chip();
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    let lct_events: i64 =
+        sqlx::query_scalar("select count(*) from genome_event where profile_id = $1 and variation_id = 900020")
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(lct_events, 0);
+    assert_eq!(lct_items(&mut c, alex).await?, vec![]);
+    Ok(())
+}
+
+/// LCT events of Alex filed against `release_to`.
+async fn lct_events_to(c: &mut PgConnection, alex: Uuid, release_to: &str) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "select kind from genome_event where profile_id = $1 and variation_id = 900020 \
+         and release_to = $2 order by kind",
+    )
+    .bind(alex)
+    .bind(release_to)
+    .fetch_all(c)
+    .await?)
+}
+
+/// Withdraw the chip's LCT finding, compare `middle`, restore it, compare `last`.
+async fn withdraw_across(e: &Env, c: &mut PgConnection, alex: Uuid, middle: &[Cv<'_>], last: &[Cv<'_>]) -> R {
+    let chip = alex_chip();
+    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+    let out = ownhealth_genome::withdrawal::withdraw(&mut *c, alex, &lct, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", middle, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    ownhealth_genome::withdrawal::restore(&mut *c, alex, &lct, wid, None).await?;
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", last, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+    Ok(())
+}
+
+/// A finding withdrawn and then restored on a facts-only chip keeps its place in the ClinVar
+/// baseline: a release that did not change its record raises no event or alert after the restore.
+#[tokio::test]
+async fn a_restored_finding_keeps_its_clinvar_baseline() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    e.seed(&mut c, "alex", &alex_chip(), &[]).await?;
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+    withdraw_across(&e, &mut c, alex, &release_two(), &release_two()).await?;
+    assert_eq!(lct_events_to(&mut c, alex, "2026-10-12").await?, Vec::<String>::new());
+    assert_eq!(lct_events_to(&mut c, alex, "2026-10-19").await?, Vec::<String>::new());
+    let items: i64 = sqlx::query_scalar(
+        "select count(*) from review_item r join genome_event g on g.id = r.ref_id \
+         where r.profile_id = $1 and g.variation_id = 900020 and g.release_to > '2026-10-05'",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(items, 0);
+    Ok(())
+}
+
+/// A ClinVar change made while the finding was withdrawn is told after the restore, against the
+/// baseline from before the withdrawal.
+#[tokio::test]
+async fn a_change_made_while_withdrawn_is_told_after_the_restore() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    e.seed(&mut c, "alex", &alex_chip(), &[]).await?;
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+    withdraw_across(&e, &mut c, alex, &release_two(), &release_two()).await?;
+    assert_eq!(lct_events_to(&mut c, alex, "2026-10-12").await?, Vec::<String>::new());
+    assert_eq!(
+        lct_events_to(&mut c, alex, "2026-10-19").await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+    Ok(())
+}
+
+/// Alex's CFTR carrier finding: a P/LP finding his calls VCF carries, ClinVar record 7105.
+async fn cftr_fact(c: &mut PgConnection, alex: Uuid) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar(
+        "select fact_id from genome_finding where profile_id = $1 and gene = 'CFTR' and status = 'current' limit 1",
+    )
+    .bind(alex)
+    .fetch_one(c)
+    .await?)
+}
+
+/// A P/LP finding withdrawn before the dataset's first ClinVar comparison keeps the genome file as its
+/// baseline: a downgrade made while it was withdrawn is told after the restore, as the first comparison
+/// would have told it.
+#[tokio::test]
+async fn a_finding_withdrawn_before_the_first_comparison_keeps_the_imported_baseline() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    seed_alex(&e, &mut c).await?;
+    let alex = e.profile("alex");
+    let cftr = cftr_fact(&mut c, alex).await?;
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &cftr, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+    // The first comparison: CFTR's record went from Pathogenic (the genome file) to a VUS.
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &cftr, wid, None).await?;
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+    let kinds: Vec<(String, Option<String>)> = sqlx::query_as(
+        "select kind, release_from from genome_event where profile_id = $1 and variation_id = 7105 order by release_to",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(
+        kinds,
+        vec![("downgraded_from_plp".to_string(), Some("2026-09-28".to_string()))]
+    );
+    Ok(())
+}
+
+/// A frozen comparison baseline for a withdrawn finding must not become `clinvar_now` for a newer
+/// release: after restore, `clinvar_now` reports the newer release's own classification (not the
+/// earlier Pathogenic baseline labelled with the newer date), while the next comparison still
+/// diffs against the frozen pre-withdrawal baseline.
+#[tokio::test]
+async fn a_frozen_baseline_does_not_become_clinvar_now_for_a_newer_release() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    seed_alex(&e, &mut c).await?;
+    let alex = e.profile("alex");
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+    let cftr = cftr_fact(&mut c, alex).await?;
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &cftr, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+    // Release 2 changes CFTR (7105) from Pathogenic (3*) to Uncertain_significance (1*) while withdrawn.
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &cftr, wid, None).await?;
+
+    // Immediately after restore, `clinvar_now` for 2026-10-12 must reflect release 2's VUS (1*),
+    // never release 1's frozen Pathogenic (3*) stamped with 2026-10-12.
+    let now = clinvar::now_by_variation(&mut c, alex, date("2026-10-12")).await?;
+    let (cftr_now, _) = now
+        .get(&7105)
+        .ok_or_else(|| anyhow::anyhow!("missing clinvar_now for 7105"))?;
+    assert_eq!(
+        cftr_now,
+        &json!({"class": "vus", "stars": 1, "release": "2026-10-12"}),
+        "clinvar_now must describe the stated release, not the frozen earlier baseline"
+    );
+
+    // The next comparison still diffs against the frozen Pathogenic baseline and reports the downgrade.
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "select kind from genome_event where profile_id = $1 and variation_id = 7105 \
+         and release_to = '2026-10-19' order by kind",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(kinds, vec!["downgraded_from_plp".to_string()]);
+    Ok(())
+}
+
+/// If an intervening release omits a variation while its only naming finding is withdrawn, the
+/// pre-withdrawal comparison baseline must survive: after restore, an unchanged P/LP record must
+/// not raise a false `upgraded_to_plp` event or alert.
+#[tokio::test]
+async fn a_withdrawn_baseline_survives_a_release_that_omits_the_record() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    seed_alex(&e, &mut c).await?;
+    let alex = e.profile("alex");
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+
+    let cftr = cftr_fact(&mut c, alex).await?;
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &cftr, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+
+    // Release 2 omits CFTR (7105) completely while the finding is withdrawn.
+    let without_cftr: Vec<Cv<'_>> = release_one().into_iter().filter(|r| r.2 != 7105).collect();
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &without_cftr, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &cftr, wid, None).await?;
+
+    // Because release 2 omitted 7105, `clinvar_now` for 2026-10-12 has no entry for 7105.
+    let now = clinvar::now_by_variation(&mut c, alex, date("2026-10-12")).await?;
+    assert!(
+        !now.contains_key(&7105),
+        "omitted record must remain unavailable in clinvar_now until refreshed"
+    );
+
+    // Release 3 carries 7105 again with the exact same Pathogenic (3*) classification as release 1.
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", &release_one(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "select kind from genome_event where profile_id = $1 and variation_id = 7105 \
+         and release_to = '2026-10-19' order by kind",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(
+        kinds,
+        Vec::<String>::new(),
+        "unchanged P/LP record after restore must not raise a false upgraded_to_plp"
+    );
+    let items: i64 = sqlx::query_scalar(
+        "select count(*) from review_item r join genome_event g on g.id = r.ref_id \
+         where r.profile_id = $1 and g.variation_id = 7105 and g.release_to = '2026-10-19'",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(items, 0);
+    Ok(())
+}
+
+/// A legacy siteless `clinvar_carried` row (from before migration 1899) survives an omitting
+/// release when the dataset has a withdrawn allele-only finding: after restore, the returning
+/// unchanged P/LP record raises no false `upgraded_to_plp` or new-assertion event.
+#[tokio::test]
+async fn a_legacy_siteless_carried_row_survives_omission_with_withdrawn_allele_only_finding() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let chip = alex_chip();
+    assert!(chip["facts"][0]["variants"][0].get("clinvar_variation_id").is_none());
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+
+    let lct_plp = vec![cv(LCT, 900020, "Pathogenic", EXPERT, "LCT")];
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &lct_plp, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+
+    // Simulate a pre-1899 legacy clinvar_carried row without stored coordinates or alleles.
+    sqlx::query(
+        "update clinvar_carried set chrom = null, pos = null, ref_allele = null, alt_allele = null \
+         where variation_id = 900020",
+    )
+    .execute(&mut *c)
+    .await?;
+
+    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+
+    // Release 2 omits 900020 while the allele-only finding is withdrawn.
+    let without_lct: Vec<Cv<'_>> = release_one().into_iter().filter(|r| r.2 != 900020).collect();
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &without_lct, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &lct, wid, None).await?;
+
+    // Release 3 brings 900020 back with the same Pathogenic (3*) classification.
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", &lct_plp, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "select kind from genome_event where profile_id = $1 and variation_id = 900020 \
+         and release_to = '2026-10-19' order by kind",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(
+        kinds,
+        Vec::<String>::new(),
+        "legacy siteless baseline must survive omission when an allele-only finding is withdrawn"
+    );
+    Ok(())
+}
+
+/// Control for the legacy siteless retention rule: when the dataset has no withdrawn finding, a
+/// siteless `clinvar_carried` row is dropped on omission as normal.
+#[tokio::test]
+async fn a_legacy_siteless_carried_row_is_dropped_on_omission_without_withdrawn_findings() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let chip = alex_chip();
+    assert!(chip["facts"][0]["variants"][0].get("clinvar_variation_id").is_none());
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+
+    let lct_plp = vec![cv(LCT, 900020, "Pathogenic", EXPERT, "LCT")];
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &lct_plp, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+
+    sqlx::query(
+        "update clinvar_carried set chrom = null, pos = null, ref_allele = null, alt_allele = null \
+         where variation_id = 900020",
+    )
+    .execute(&mut *c)
+    .await?;
+
+    // Release 2 omits 900020 with no finding withdrawn: normal removal drops the baseline.
+    let without_lct: Vec<Cv<'_>> = release_one().into_iter().filter(|r| r.2 != 900020).collect();
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &without_lct, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    let frozen: i64 = sqlx::query_scalar("select count(*) from clinvar_withdrawn_baseline where variation_id = 900020")
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(
+        frozen, 0,
+        "siteless row must not be frozen when no finding is withdrawn"
+    );
+
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", &lct_plp, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "select kind from genome_event where profile_id = $1 and variation_id = 900020 \
+         and release_to = '2026-10-19' order by kind",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(kinds, vec!["upgraded_to_plp".to_string()]);
+    Ok(())
+}
+
+/// A pending frozen baseline survives an omitting release even after the finding has been
+/// restored, and is consumed once the record returns and is compared against the frozen class.
+#[tokio::test]
+async fn a_frozen_baseline_survives_omission_after_restore_until_compared() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    seed_alex(&e, &mut c).await?;
+    let alex = e.profile("alex");
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+
+    let cftr = cftr_fact(&mut c, alex).await?;
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &cftr, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+
+    // Release 2 changes CFTR (7105) from Pathogenic to VUS while withdrawn, creating a frozen baseline.
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &cftr, wid, None).await?;
+
+    // Release 3 omits 7105 after restore: the frozen baseline must survive until compared.
+    let without_cftr: Vec<Cv<'_>> = release_two().into_iter().filter(|r| r.2 != 7105).collect();
+    let three = write_release(e.dir.path(), "three.vcf", "20261019", &without_cftr, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &three).await?;
+
+    // Release 4 brings 7105 back as VUS: it must diff against the frozen Pathogenic baseline.
+    let four = write_release(e.dir.path(), "four.vcf", "20261026", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &four).await?;
+    let events: Vec<(String, Option<String>)> = sqlx::query_as(
+        "select kind, release_from from genome_event where profile_id = $1 and variation_id = 7105 \
+         and release_to = '2026-10-26' order by kind",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(
+        events,
+        vec![("downgraded_from_plp".to_string(), Some("2026-10-05".to_string()))],
+        "returning record must compare against the frozen pre-withdrawal class"
+    );
+    let remaining_frozen: i64 =
+        sqlx::query_scalar("select count(*) from clinvar_withdrawn_baseline where variation_id = 7105")
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(remaining_frozen, 0, "consumed frozen baseline must not be re-inserted");
+    Ok(())
+}
+
+/// An imported P/LP finding withdrawn before the first comparison whose first release omits its
+/// VariationID keeps its imported facts baseline (and stars) outside `clinvar_carried`, so a later
+/// VUS after restore reads as `downgraded_from_plp` rather than `new_assertion_on_carried_variant`.
+#[tokio::test]
+async fn a_finding_withdrawn_before_first_comparison_survives_an_omitting_first_release() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    seed_alex(&e, &mut c).await?;
+    let alex = e.profile("alex");
+    let cftr = cftr_fact(&mut c, alex).await?;
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &cftr, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+
+    // First comparison omits CFTR (7105) completely.
+    let without_cftr: Vec<Cv<'_>> = release_one().into_iter().filter(|r| r.2 != 7105).collect();
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &without_cftr, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+
+    let carried_rows: i64 = sqlx::query_scalar("select count(*) from clinvar_carried where variation_id = 7105")
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(carried_rows, 0, "omitted record must stay out of clinvar_carried");
+
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &cftr, wid, None).await?;
+
+    // Release 2 brings 7105 as VUS (1*): must downgrade from imported P/LP (3*) with facts release.
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    let rows: Vec<(String, Option<String>, Value)> = sqlx::query_as(
+        "select kind, release_from, old from genome_event where profile_id = $1 and variation_id = 7105 \
+         and release_to = '2026-10-12' order by kind",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "downgraded_from_plp");
+    assert_eq!(rows[0].1.as_deref(), Some("2026-09-28"));
+    assert_eq!(rows[0].2["class"], json!("plp"));
+    assert_eq!(rows[0].2["stars"], json!(3));
+    Ok(())
+}
+
+/// The kinds of Alex's events of ClinVar record `vid` the history still shows now: the filter both
+/// readers, REST and MCP, apply (`withdrawal::withdrawn_event_sql`).
+async fn shown_kinds(c: &mut PgConnection, alex: Uuid, vid: i64) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select e.kind from genome_event e where e.profile_id = $1 and e.variation_id = $2 and not {} \
+         order by e.release_to, e.kind",
+        ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", true)
+    )))
+    .bind(alex)
+    .bind(vid)
+    .fetch_all(c)
+    .await?)
+}
+
+/// An event of a first comparison rests on the finding it was matched to, also when that finding cites
+/// the record by its alleles alone: withdrawing it takes the event out of the history.
+#[tokio::test]
+async fn an_event_matched_by_alleles_alone_leaves_with_its_finding() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let chip = alex_chip();
+    assert!(chip["facts"][0]["variants"][0].get("clinvar_variation_id").is_none());
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+    // The first comparison: LCT's record is Likely_pathogenic, the chip's finding was a trait.
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
+    assert_eq!(shown_kinds(&mut c, alex, 900020).await?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A legacy event from before migration 1897 (fact_id null, old = {}) matched to a finding without
+/// `clinvar_variation_id` still leaves history when that finding is withdrawn, comes back on
+/// restore, and stays visible when an active sibling in the same dataset still names it.
+#[tokio::test]
+async fn a_legacy_event_matched_by_alleles_alone_leaves_with_its_finding() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let chip = alex_chip();
+    assert!(chip["facts"][0]["variants"][0].get("clinvar_variation_id").is_none());
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+    let dataset_id: Uuid =
+        sqlx::query_scalar("select id from genome_dataset where profile_id = $1 and status = 'current'")
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+
+    // Legacy-shaped event row: fact_id is NULL and old is {} (first-run upgraded_to_plp on a trait).
+    sqlx::query(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
+         adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) \
+         values ($1, $2, 900020, 'upgraded_to_plp', 'LCT', false, false, false, '{}'::jsonb, \
+         '{\"class\":\"plp\",\"significance\":\"Likely_pathogenic\",\"stars\":2}'::jsonb, \
+         '2026-09-28', '2026-10-12', true, null)",
+    )
+    .bind(alex)
+    .bind(dataset_id)
+    .execute(&mut *c)
+    .await?;
+
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        Vec::<String>::new(),
+        "legacy allele-only event must leave history when its finding is withdrawn"
+    );
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &lct, wid, None).await?;
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+
+    // With an active sibling in the same dataset, withdrawing only one finding keeps the legacy event.
+    let mut sam_doc = sam_chip();
+    let mut sibling = sam_doc["facts"][0].clone();
+    let vrs = sibling["variants"][0]["vrs_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    sibling["id"] = json!(ownhealth_genome::fact_id("risk_marker", "LCT", &vrs));
+    sibling["category"] = json!("risk_marker");
+    sibling["summary"] = json!("Second LCT finding without clinvar_variation_id.");
+    if let Some(facts) = sam_doc["facts"].as_array_mut() {
+        facts.push(sibling.clone());
+    }
+    e.seed(&mut c, "sam", &sam_doc, &[]).await?;
+    let sam = e.profile("sam");
+    let sam_ds: Uuid = sqlx::query_scalar("select id from genome_dataset where profile_id = $1 and status = 'current'")
+        .bind(sam)
+        .fetch_one(&mut *c)
+        .await?;
+    sqlx::query(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
+         adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) \
+         values ($1, $2, 900020, 'upgraded_to_plp', 'LCT', false, false, false, '{}'::jsonb, \
+         '{\"class\":\"plp\",\"significance\":\"Likely_pathogenic\",\"stars\":2}'::jsonb, \
+         '2026-09-28', '2026-10-12', true, null)",
+    )
+    .bind(sam)
+    .bind(sam_ds)
+    .execute(&mut *c)
+    .await?;
+    let sam_sibling = sibling["id"].as_str().unwrap_or_default().to_string();
+    ownhealth_genome::withdrawal::withdraw(&mut c, sam, &sam_sibling, "a lab artefact", None).await?;
+    assert_eq!(
+        shown_kinds(&mut c, sam, 900020).await?,
+        vec!["upgraded_to_plp".to_string()],
+        "legacy event must remain visible when an active sibling still names it"
+    );
+    Ok(())
+}
+
+/// When an event's variation has a known site in `clinvar_carried`, withdrawing a different
+/// finding in the same gene at a different site must NOT hide that unrelated event.
+#[tokio::test]
+async fn a_same_gene_event_at_a_different_site_stays_visible_when_another_finding_is_withdrawn() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let chip = alex_chip();
+    assert!(chip["facts"][0]["variants"][0].get("clinvar_variation_id").is_none());
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+    let dataset_id: Uuid =
+        sqlx::query_scalar("select id from genome_dataset where profile_id = $1 and status = 'current'")
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+
+    // Record 900021 is in LCT, but at a different position and alleles from Alex's LCT finding.
+    sqlx::query(
+        "insert into clinvar_carried \
+         (dataset_id, release_date, variation_id, gene, significance, stars, chrom, pos, ref_allele, alt_allele) \
+         values ($1, '2026-10-12', 900021, 'LCT', 'Likely_pathogenic', 2, '2', $2, 'C', 'T')",
+    )
+    .bind(dataset_id)
+    .bind(LCT.1 + 100)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
+         adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) \
+         values ($1, $2, 900021, 'upgraded_to_plp', 'LCT', false, false, false, '{}'::jsonb, \
+         '{\"class\":\"plp\",\"significance\":\"Likely_pathogenic\",\"stars\":2}'::jsonb, \
+         '2026-09-28', '2026-10-12', true, null)",
+    )
+    .bind(alex)
+    .bind(dataset_id)
+    .execute(&mut *c)
+    .await?;
+
+    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900021).await?,
+        vec!["upgraded_to_plp".to_string()],
+        "unrelated event in the same gene at a different site must stay visible"
+    );
+    Ok(())
+}
+
+/// When an event's variation has a known site in `clinvar_carried`, an allele-only finding whose
+/// site and `trim_alleles`-normalised alleles match hides the event on withdrawal (and an active
+/// same-gene sibling at a different site does not keep it visible).
+#[tokio::test]
+async fn an_allele_only_finding_matching_the_carried_site_and_trimmed_alleles_hides_the_event() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let mut chip = alex_chip();
+    // Pad the finding's REF/ALT with a shared trailing base (e.g. GT > AT for G > A) so trim_alleles is exercised.
+    chip["facts"][0]["variants"][0]["ref"] = json!(format!("{}T", LCT.2));
+    chip["facts"][0]["variants"][0]["alt"] = json!(format!("{}T", LCT.3));
+    // Add an active sibling in the same gene at a different position.
+    let mut other_site = chip["facts"][0].clone();
+    let other_pos = LCT.1 + 100;
+    let other_vrs = synthetic::vrs_id("chr2", other_pos, "C", "T");
+    other_site["id"] = json!(ownhealth_genome::fact_id("risk_marker", "LCT", &other_vrs));
+    other_site["category"] = json!("risk_marker");
+    other_site["summary"] = json!("Different LCT site without clinvar_variation_id.");
+    other_site["variants"][0]["pos"] = json!(other_pos);
+    other_site["variants"][0]["ref"] = json!("C");
+    other_site["variants"][0]["alt"] = json!("T");
+    other_site["variants"][0]["vrs_id"] = json!(other_vrs);
+    if let Some(facts) = chip["facts"].as_array_mut() {
+        facts.push(other_site);
+    }
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+    let dataset_id: Uuid =
+        sqlx::query_scalar("select id from genome_dataset where profile_id = $1 and status = 'current'")
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+
+    sqlx::query(
+        "insert into clinvar_carried \
+         (dataset_id, release_date, variation_id, gene, significance, stars, chrom, pos, ref_allele, alt_allele) \
+         values ($1, '2026-10-12', 900020, 'LCT', 'Likely_pathogenic', 2, $2, $3, $4, $5)",
+    )
+    .bind(dataset_id)
+    .bind(LCT.0)
+    .bind(LCT.1)
+    .bind(LCT.2)
+    .bind(LCT.3)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
+         adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) \
+         values ($1, $2, 900020, 'upgraded_to_plp', 'LCT', false, false, false, '{}'::jsonb, \
+         '{\"class\":\"plp\",\"significance\":\"Likely_pathogenic\",\"stars\":2}'::jsonb, \
+         '2026-09-28', '2026-10-12', true, null)",
+    )
+    .bind(alex)
+    .bind(dataset_id)
+    .execute(&mut *c)
+    .await?;
+
+    let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+    let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
+    let wid = out["withdrawal_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_default();
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        Vec::<String>::new(),
+        "matching allele-only finding must hide the event even when another same-gene site stays active"
+    );
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &lct, wid, None).await?;
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+    Ok(())
+}
+
+/// Two findings of one dataset cite the same ClinVar record and one of them is withdrawn: the event the
+/// comparison tied to the other one stays in the history.
+#[tokio::test]
+async fn a_withdrawn_sibling_leaves_the_event_of_the_active_finding() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let mut chip = alex_chip();
+    chip["facts"][0]["variants"][0]["clinvar_variation_id"] = json!(900020);
+    let mut twin = chip["facts"][0].clone();
+    let vrs = twin["variants"][0]["vrs_id"].as_str().unwrap_or_default().to_string();
+    twin["id"] = json!(ownhealth_genome::fact_id("trait", "MCM6", &vrs));
+    twin["gene"] = json!("MCM6");
+    twin["summary"] = json!("MCM6 site of the LCT enhancer: lactase persistence likely.");
+    if let Some(facts) = chip["facts"].as_array_mut() {
+        facts.push(twin.clone());
+    }
+    e.seed(&mut c, "alex", &chip, &[]).await?;
+    let sibling = twin["id"].as_str().unwrap_or_default().to_string();
+    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &sibling, "a lab artefact", None).await?;
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900020).await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+    Ok(())
+}
+
 /// Retract Alex's genome file of `assay` the way the retract route does: the open items of the file
 /// are handed over or dismissed, then the file is retracted.
 /// A retraction of the assay's genome file, in one transaction as the route runs it.

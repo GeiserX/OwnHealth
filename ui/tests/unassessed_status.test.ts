@@ -43,7 +43,7 @@ test('StatusChip, overview, biomarkers, and DrugCheckCard route marker status th
 	// the row shows no status word and the list offers the retry.
 	assert.match(
 		bio,
-		/\{:else if g\.latest\.interpretation\}<LabFlagChip code=\{g\.latest\.interpretation\} \/>\s*\{:else if !dash\.data && dash\.loading\}[^\n]*\{t\('loading'\)\}[^\n]*\s*\{:else if !dash\.data && dash\.error\}[^\n]*\s*\{:else\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/
+		/\{:else if g\.latest\.interpretation\}<LabFlagChip code=\{g\.latest\.interpretation\} \/><AssumedNote compact list=\{g\.latest\.assumptions\} \/>\s*\{:else if !dash\.data && dash\.loading\}[^\n]*\{t\('loading'\)\}[^\n]*\s*\{:else if !dash\.data && dash\.error\}[^\n]*\s*\{:else\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/
 	);
 	assert.match(bio, /\{#if !dash\.data && dash\.error\}\s*<!--[^>]*-->\s*<NotReady error=\{dash\.error\} onretry=\{loadDashboard\} \/>/);
 	assert.doesNotMatch(bio, /<span class="dim">—<\/span>\{\/if\}\s*<\/td>\s*<td class="mono muted ph-hide">/);

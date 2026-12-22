@@ -16,6 +16,14 @@ export function withoutAuthError(url: { href: string }): string {
 }
 
 /**
+ * Whether the page says a step-up is done. `?step_up=done` is only a hint that any link can carry; the
+ * session itself must say it is fresh (GET /auth/state, `step_up_fresh`).
+ */
+export function stepUpConfirmed(hint: boolean, auth: { step_up_fresh?: boolean } | null | undefined): boolean {
+	return hint && auth?.step_up_fresh === true;
+}
+
+/**
  * Where an OIDC step-up starts: the provider URL from step-up/begin, told which page to come back to.
  * The server returns there with `?step_up=done`, or with `?auth_error=<code>` when it failed.
  */

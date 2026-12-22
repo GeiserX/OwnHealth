@@ -454,10 +454,22 @@ impl<'a> Judged<'a> {
                 } else {
                     age
                 };
-                let applies_to = match applies.get("sex").and_then(Value::as_str) {
-                    Some("female") => json!([{"coding": [{"system": "http://snomed.info/sct", "code": "248152002", "display": "Female"}]}]),
-                    Some("male") => json!([{"coding": [{"system": "http://snomed.info/sct", "code": "248153007", "display": "Male"}]}]),
-                    _ => Value::Null,
+                let concept = |code: &str, display: &str| {
+                    json!({"coding": [{"system": "http://snomed.info/sct", "code": code, "display": display}]})
+                };
+                let sex = match applies.get("sex").and_then(Value::as_str) {
+                    Some("female") => Some(concept("248152002", "Female")),
+                    Some("male") => Some(concept("248153007", "Male")),
+                    _ => None,
+                };
+                // read back without it, the range would judge a recorded pregnancy (issue 432)
+                let not_pregnant = (applies.get("pregnancy") == Some(&Value::Bool(false)))
+                    .then(|| concept("60001007", "Not pregnant"));
+                let applies_to: Vec<Value> = sex.into_iter().chain(not_pregnant).collect();
+                let applies_to = if applies_to.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Array(applies_to)
                 };
                 (age, applies_to)
             },
@@ -1061,15 +1073,35 @@ pub fn procedure(p: &ProcedureIn) -> Value {
     ])
 }
 
+/// A visit status and the FHIR R4 Encounter status that exports it. Any other visit took place:
+/// `finished`.
+const ENCOUNTER_STATUSES: [(&str, &str); 2] = [("planned", "planned"), ("cancelled", "cancelled")];
+
+/// FHIR R4 Encounter statuses that mean the visit took place.
+const COMPLETED_ENCOUNTER_STATUSES: [&str; 5] = ["arrived", "triaged", "in-progress", "onleave", "finished"];
+
+pub(crate) fn encounter_status(v: &VisitIn) -> &'static str {
+    ENCOUNTER_STATUSES
+        .iter()
+        .find(|(visit, _)| v.visit_status.as_deref() == Some(*visit))
+        .map_or("finished", |&(_, status)| status)
+}
+
+/// The visit status a received FHIR R4 Encounter status says: `planned`, `cancelled`, or
+/// `completed` for statuses that mean the visit took place (`arrived`, `triaged`, `in-progress`,
+/// `onleave`, `finished`). Returns `None` for `unknown`, unlisted values, or a missing status.
+pub fn visit_status_of(encounter_status: Option<&str>) -> Option<&'static str> {
+    let status = encounter_status?;
+    if let Some(&(visit, _)) = ENCOUNTER_STATUSES.iter().find(|(_, s)| *s == status) {
+        return Some(visit);
+    }
+    COMPLETED_ENCOUNTER_STATUSES.contains(&status).then_some("completed")
+}
+
 /// A visit as a FHIR R4 Encounter. R4 needs a class: a visit typed by hand is ambulatory (AMB).
 pub fn encounter(v: &VisitIn) -> Value {
     let class = v.class.as_deref().filter(|c| !c.is_empty()).unwrap_or("AMB");
-    // a visit with no status took place, as every visit did before it could carry one
-    let status = match v.visit_status.as_deref() {
-        Some("planned") => "planned",
-        Some("cancelled") => "cancelled",
-        _ => "finished",
-    };
+    let status = encounter_status(v);
     drop_none(vec![
         ("resourceType", json!("Encounter")),
         ("status", json!(status)),
@@ -1482,6 +1514,22 @@ mod tests {
         assert_eq!(rr[0]["extension"][0]["valueBoolean"], json!(true));
     }
 
+    /// Issue 432: a range for people who are not pregnant keeps saying so in an export, beside its
+    /// sex, so a reimport does not judge a recorded pregnancy with it.
+    #[test]
+    fn judged_fhir_exports_that_a_range_is_for_people_who_are_not_pregnant() {
+        let (mut obs, timing) = sample_judged_obs();
+        obs.ref_applies = Some(json!({"sex": "female", "pregnancy": false}));
+        let rr = Judged::of_new(&obs, timing).reference_range();
+        let codes: Vec<&str> = rr[0]["appliesTo"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["coding"][0]["code"].as_str())
+            .collect();
+        assert_eq!(codes, ["248152002", "60001007"], "{rr}");
+    }
+
     #[test]
     fn judged_fhir_omits_unitless_extension_for_dimensionless_analytes() {
         let (obs, timing) = sample_judged_obs();
@@ -1509,6 +1557,8 @@ mod tests {
             unit: Some("mg/dL".into()),
             lang: "en".into(),
             inactive: true,
+            assumed_not_pregnant: false,
+            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
@@ -1631,6 +1681,8 @@ mod tests {
             unit: Some("mmol/L".into()),
             lang: "en".into(),
             inactive: false,
+            assumed_not_pregnant: false,
+            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: Some("mmol/L".into()),
             reexpressed: true,

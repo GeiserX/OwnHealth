@@ -31,7 +31,8 @@
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
 	import SharedRelative from '#lib/components/inbox/SharedRelative.svelte';
 	import { familyTitle, isFamilyKind } from '#lib/logic/sharedFamily';
-	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, heldFutureVisit, heldVisitDetail, heldWithoutStatus, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { CHOICES } from '#lib/logic/manual_entry';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
 	import { DATE_ORDERS, dateOrderChoice } from '#lib/logic/date_order';
@@ -40,7 +41,7 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
-	import { isGenomeDocument, uploadStartsOpen } from '#lib/logic/documents';
+	import { isGenomeDocument, scannerLayerNote, uploadStartsOpen } from '#lib/logic/documents';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
@@ -110,6 +111,9 @@
 	let docReason = $state('');
 	// #453: the collection day typed for each document held for its dates, by document id.
 	let pickedDay = $state<Record<string, string>>({});
+	// The status picked for each held visit whose source did not say whether it took place, by item id.
+	let pickedStatus = $state<Record<string, string>>({});
+	const visitStatuses = CHOICES.visit?.find((c) => c.field === 'visit_status')?.options ?? [];
 	// A photo or scanned PDF (pending_document): its values are typed in by hand, then the item closes.
 	let entering = $state<string | null>(null);
 	// The observations saved for the scan being entered; "Done" needs at least one.
@@ -314,6 +318,8 @@
 		return [...pages].sort((a, b) => a - b);
 	});
 	const paperlessUrl = $derived(paperlessLink(doc.data?.flags));
+	// A scan whose own OCR layer was not used: the sentence the page details allow (scannerLayerNote).
+	const scanNote = $derived(doc.data && doc.data.id === docId ? scannerLayerNote(doc.data.flags, doc.data.pages_info) : null);
 	const untrusted = $derived(!!doc.data?.flags?.possible_injection || flagged.length > 0 || rows.some((r) => r.reasons.includes('possible_injection')));
 	const duplicate = $derived(rows.flatMap((i) => ((i.payload as { checks?: { reason: string | null; detail: string | null }[] }).checks ?? []).filter((c) => c.reason === 'duplicate'))[0] ?? null);
 	// #438: a PDF whose printed dates read as two days; the person picks the reading (logic/date_order.ts).
@@ -759,6 +765,9 @@
 				{#key docId}
 					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
 				{/key}
+				{#if scanNote}
+					<div class="muted" style="font-size:11.5px" role="note">{t('i2_scanner_layer_' + scanNote)}</div>
+				{/if}
 				{#if docProposals.length}
 					<div class="card" style="padding:0">{@render proposals()}</div>
 				{/if}
@@ -922,6 +931,9 @@
 				{#if agentCount}
 					<div class="muted" style="font-size:11.5px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> {t('i2_agent_note')}</div>
 				{/if}
+				{#if scanNote}
+					<div class="muted" style="font-size:11.5px" role="note">{t('i2_scanner_layer_' + scanNote)}</div>
+				{/if}
 				{#if untrusted}
 					<div class="muted" style="font-size:11.5px" role="note">
 						<span class="chip" style="color:var(--out);border-color:rgba(239,107,115,.5)" title={t('fu_untrusted_title')}>{t('fu_untrusted_chip')}</span>
@@ -959,6 +971,7 @@
 							{:else}
 								<div>{it.kind === 'agent_proposal' ? '◆ ' : ''}{otherTitle(it)}</div>
 								{#if (it.kind === 'fhir_unmapped' || it.kind === 'imaging_study') && it.reasons.length}<div style="font-size:11.5px;color:var(--watch)">{reasonsText(it)}</div>{/if}
+								{#if heldVisitDetail(it)}<div style="font-size:11.5px;overflow-wrap:anywhere">{heldVisitDetail(it)}</div>{/if}
 								{#if it.kind === 'imaging_study' && imagingAcceptable(it)}<div class="dim" style="font-size:11.5px">{t('i2_img_accept_d')}</div>{/if}
 								{#if it.kind === 'fhir_unmapped_summary'}<div class="dim" style="font-size:11.5px">{t(unmappedKeys(unmappedSummary(it) ?? {}).note)}</div>{/if}
 								{#if it.kind === 'family_proposal'}<div class="dim" style="font-size:11.5px">{t('i2_fp_d')}</div>{/if}
@@ -1044,6 +1057,18 @@
 								{#if transferFile}
 									<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
 								{/if}
+								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
+							{:else if heldFutureVisit(it)}
+								<!-- a visit that took place cannot start on a future day: it can be kept as planned -->
+								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, { visit_status: 'planned' }))} disabled={busy}>{t('i2_visit_planned')}</button>
+								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
+							{:else if heldWithoutStatus(it)}
+								<!-- the source did not say whether the visit took place: it is kept once a person says so -->
+								<select class="p2in" style="max-width:220px" aria-label={t('i2_visit_status_pick')} bind:value={() => pickedStatus[it.id] ?? '', (v) => (pickedStatus[it.id] = v)} disabled={busy}>
+									<option value="" disabled>{t('i2_visit_status_pick')}</option>
+									{#each visitStatuses as [value, label] (value)}<option {value}>{t(label)}</option>{/each}
+								</select>
+								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, { visit_status: pickedStatus[it.id] }))} disabled={busy || !pickedStatus[it.id]}>{t('i2_accept')}</button>
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if (it.kind === 'agent_proposal' && !prows) || it.kind === 'fhir_unmapped' || !!change}
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
@@ -1161,11 +1186,13 @@
 					{/if}
 					{#if entering === it.id && prof}
 						{@const summary = documentSummary(it.document_id)}
+						{@const entryNote = scannerLayerNote(summary?.flags, doc.data && doc.data.id === it.document_id ? doc.data.pages_info : null)}
 						<tr class="sub"><td colspan="4">
 							<div class="entry">
 								{#if it.document_id && summary && !isGenomeDocument(summary.doc_type)}<img class="scan" src={documentFileUrl(it.document_id)} alt={tf('i2_scan_alt', { doc: docName(it.document_id) || '—' })} />{/if}
 								<div style="min-width:0">
 									<div class="note" style="margin-bottom:6px">{t('i2_scan_d')}{#if enteredIds.length}{' '}<b class="p2ok">{tp('i2_scan_saved', enteredIds.length)}</b>{/if}</div>
+									{#if entryNote}<div class="muted" style="font-size:11.5px;margin-bottom:6px" role="note">{t('i2_scanner_layer_' + entryNote)}</div>{/if}
 									<ManualEntry
 										profile={prof.slug}
 										kinds={['observation', 'medication', 'immunization']}

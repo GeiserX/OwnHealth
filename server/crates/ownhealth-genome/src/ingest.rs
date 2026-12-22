@@ -23,8 +23,9 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::blocking;
+pub use crate::extents::{Backfill, backfill_record_extents, backfill_record_extents_until};
 use crate::schema::{ChipSites, all_facts, chip_site_errors, validate_facts};
-use crate::sensitive::{is_sensitive_gene, norm_chrom};
+use crate::sensitive::is_sensitive_gene;
 use crate::vcf::VcfFile;
 
 /// role -> (data column, index column)
@@ -147,6 +148,81 @@ async fn owned(conn: &mut PgConnection, profile_id: Uuid, sha: &str, attachments
     Ok(found.is_some())
 }
 
+/// The longest path kept from a facts file, in characters.
+const PATH_MAX: usize = 1024;
+
+/// Where the dataset's files live, as the facts file says: `files[]` (role, path relative to the sample
+/// folder, size, index path) and the optional `inputs[]` (the reads or VCF the run started from). Paths
+/// only, clipped to [`PATH_MAX`]; an entry with no path is left out.
+pub fn file_locations(doc: &Value) -> (Vec<Value>, Vec<Value>) {
+    let path = |v: &Value, key: &str| {
+        s(v, key)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.chars().filter(|c| !c.is_control()).take(PATH_MAX).collect::<String>())
+    };
+    let bytes = |v: &Value| v.get("bytes").and_then(Value::as_u64);
+    let files = arr(doc, "files")
+        .iter()
+        .filter_map(|f| {
+            Some(json!({
+                "role": s(f, "role"),
+                "path": path(f, "path")?,
+                "bytes": bytes(f),
+                "index_path": path(f, "index_path"),
+            }))
+        })
+        .collect();
+    let inputs = arr(doc, "inputs")
+        .iter()
+        .filter_map(|i| Some(json!({"kind": s(i, "kind"), "path": path(i, "path")?, "bytes": bytes(i)})))
+        .collect();
+    (files, inputs)
+}
+
+/// Like [`file_locations`], but for legacy duplicate-role facts files backfilled on re-import:
+/// when a raw role appears more than once, mark each entry's `attached` from the dataset's exact
+/// stored blob sha256 so a missing duplicate entry is not shown as held.
+fn file_locations_for_existing(
+    doc: &Value,
+    vcf: Option<&str>,
+    gvcf: Option<&str>,
+    sites: Option<&str>,
+) -> (Vec<Value>, Vec<Value>) {
+    let (mut files, inputs) = file_locations(doc);
+    let mut role_counts: HashMap<&str, usize> = HashMap::new();
+    let kept: Vec<&Value> = arr(doc, "files")
+        .iter()
+        .filter(|f| s(f, "path").map(str::trim).is_some_and(|p| !p.is_empty()))
+        .collect();
+    for f in &kept {
+        if let Some(role) = s(f, "role")
+            && RAW_ROLES.iter().any(|(r, _, _)| *r == role)
+        {
+            *role_counts.entry(role).or_insert(0) += 1;
+        }
+    }
+    if role_counts.values().any(|&n| n > 1) {
+        for (raw, out) in kept.iter().zip(files.iter_mut()) {
+            let role = s(raw, "role").unwrap_or_default();
+            if role_counts.get(role).copied().unwrap_or(0) <= 1 {
+                continue;
+            }
+            let stored = match role {
+                "calls_vcf" => vcf,
+                "gvcf" => gvcf,
+                "chip_sites" => sites,
+                _ => None,
+            };
+            let attached = stored.is_some() && s(raw, "sha256") == stored;
+            if let Some(o) = out.as_object_mut() {
+                o.insert("attached".into(), Value::Bool(attached));
+            }
+        }
+    }
+    (files, inputs)
+}
+
 /// Column -> blob sha (bytes) for every raw file the facts list, we hold and this profile may use
 /// (uploaded with it, or already its own), after a sha256 check; plus the files that are missing.
 async fn raw_files(
@@ -173,16 +249,20 @@ async fn raw_files(
     }
     let mut columns: HashMap<&'static str, Vec<u8>> = HashMap::new();
     let mut missing = Vec::new();
+    // Every role is counted before its file is checked: a second file of a role is refused even when
+    // the first one is not on hand, so each listed file says for itself whether it is held.
+    let mut roles: Vec<&str> = Vec::new();
     for f in files {
         let role = s(f, "role").unwrap_or_default();
         let Some((_, data_col, index_col)) = RAW_ROLES.iter().find(|(r, _, _)| *r == role) else {
             continue;
         };
-        if columns.contains_key(data_col) {
+        if roles.contains(&role) {
             return Err(import_error(format!(
                 "the facts file lists two {role} files; v1 takes one per role"
             )));
         }
+        roles.push(role);
         let (sha, idx) = (
             s(f, "sha256").unwrap_or_default(),
             s(f, "index_sha256").unwrap_or_default(),
@@ -234,13 +314,10 @@ fn check_raw_file(blobs: &BlobStore, owner: BlobOwner, files: &[(String, String)
     }
     let [(sha, path), (idx, _)] = files;
     let (data, index) = (blobs.open_seek(owner, sha)?, blobs.open_seek(owner, idx)?);
-    let opened = VcfFile::from_readers(data, index).and_then(|mut vf| vf.check_header());
-    if let Err(e) = opened {
-        return Err(import_error(format!(
-            "{path}: not a bgzipped VCF with a tabix index ({e})"
-        )));
-    }
-    Ok(())
+    let invalid_vcf = |e| import_error(format!("{path}: not a bgzipped VCF with a tabix index ({e})"));
+    let mut vf = VcfFile::from_readers(data, index).map_err(invalid_vcf)?;
+    vf.check_header().map_err(invalid_vcf)?;
+    vf.check_chromosomes().map_err(import_error)
 }
 
 /// Rule 7's site-list check, with the chip_sites file opened when it is on hand.
@@ -253,18 +330,12 @@ fn chip_errors(blobs: &BlobStore, owner: BlobOwner, doc: &Value, has_sites: bool
     let index = blobs.open_seek(owner, s(f, "index_sha256").unwrap_or_default())?;
     let vf = VcfFile::from_readers(data, index)?;
     let vf = RefCell::new(vf);
+    // Under every name the index has for the chromosome (`chr7`, `7`, `07`), as the lookups read it.
     let probed = |chrom: &str, pos: i64| -> bool {
-        let c = norm_chrom(chrom);
-        let Ok(mut vf) = vf.try_borrow_mut() else {
-            return false;
-        };
-        for name in [c.clone(), c[3..].to_string()] {
-            match vf.fetch_contig(&name, pos, pos) {
-                Ok(Some(records)) => return records.iter().any(|r| r.pos == pos),
-                Ok(None) | Err(_) => continue,
-            }
-        }
-        false
+        vf.try_borrow_mut().is_ok_and(|mut vf| {
+            vf.fetch_chrom(chrom, pos, pos)
+                .is_ok_and(|records| records.iter().any(|r| r.pos == pos))
+        })
     };
     Ok(chip_site_errors(doc, Some(&probed)))
 }
@@ -348,17 +419,41 @@ pub async fn import(
     let facts: Vec<&Value> = all_facts(&doc).map(|(_, fact, _)| fact).collect();
     let mut summary = ImportSummary::new(document_id.to_string());
     let sha_bytes = sha256_hex_to_bytes(&sha)?;
-    let same: Option<(Uuid, Uuid, String, Option<Uuid>)> =
-        sqlx::query_as("select profile_id, id, status, document_id from genome_dataset where facts_sha256 = $1")
-            .bind(&sha_bytes)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if let Some((owner, dataset_id, status, first_document)) = same {
+    type SameDataset = (
+        Uuid,
+        Uuid,
+        String,
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let same: Option<SameDataset> = sqlx::query_as(
+        "select profile_id, id, status, document_id, encode(vcf_blob, 'hex'), \
+         encode(gvcf_blob, 'hex'), encode(sites_blob, 'hex') from genome_dataset where facts_sha256 = $1",
+    )
+    .bind(&sha_bytes)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((owner, dataset_id, status, first_document, vcf_hex, gvcf_hex, sites_hex)) = same {
         if owner != profile_id {
             return Err(import_error(format!(
                 "{filename}: this exact file is already imported for another profile"
             )));
         }
+        // A dataset imported before its file list was kept (migration 0303) gets it now, whether or not
+        // anything else of the file is still unread.
+        let (files, inputs) =
+            file_locations_for_existing(&doc, vcf_hex.as_deref(), gvcf_hex.as_deref(), sites_hex.as_deref());
+        sqlx::query(
+            "update genome_dataset set files = $2, inputs = $3 where id = $1 \
+             and (files, inputs) is distinct from ($2, $3)",
+        )
+        .bind(dataset_id)
+        .bind(Json(&files))
+        .bind(Json(&inputs))
+        .execute(&mut *conn)
+        .await?;
         // A reader that predates `structural_facts` skips that key yet records the whole file's hash. Its
         // structural findings were then never read: read them now into the same dataset, so the file is not
         // taken as fully imported while part of it was not. A superseded dataset stays as it was.
@@ -531,12 +626,13 @@ pub async fn import(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let col = |c: &str| raw.get(c).cloned();
+    let (files, inputs) = file_locations(&doc);
     let dataset_id: Uuid = sqlx::query_scalar(
         "insert into genome_dataset (profile_id, sample_id, assay, facts_schema, facts_sha256, facts_blob, \
          vcf_blob, tbi_blob, gvcf_blob, gvcf_tbi_blob, sites_blob, sites_tbi_blob, build, owngenome_version, \
-         db_versions, src_id, document_id, assay_detail, producer, subject, qc, imported_at) \
+         db_versions, src_id, document_id, assay_detail, producer, subject, qc, imported_at, files, inputs) \
          values ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
-         coalesce(cast($21 as timestamptz), now())) returning id",
+         coalesce(cast($21 as timestamptz), now()), $22, $23) returning id",
     )
     .bind(profile_id)
     .bind(&sample_id)
@@ -559,8 +655,33 @@ pub async fn import(
     .bind(Json(&subject))
     .bind(Json(&qc))
     .bind(imported_at)
+    .bind(Json(&files))
+    .bind(Json(&inputs))
     .fetch_one(&mut *conn)
     .await?;
+
+    // Where the long records of the calls VCF and the gVCF reach, for the lookups (#467). A file that does
+    // not read to its end as a VCF matching its sha256 refuses the import.
+    let hex_of = |c: &str| raw.get(c).map(hex::encode);
+    crate::extents::store_extents(
+        &mut *conn,
+        blobs,
+        BlobOwner::Profile(profile_id),
+        dataset_id,
+        hex_of("vcf_blob"),
+        hex_of("gvcf_blob"),
+    )
+    .await
+    .map_err(|e| match e {
+        Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            import_error(format!("a raw genome file could not be read to the end ({e})"))
+        }
+        e => e,
+    })?;
+    sqlx::query("update genome_dataset set extents_scanned_at = now() where id = $1")
+        .bind(dataset_id)
+        .execute(&mut *conn)
+        .await?;
 
     for c in arr(&doc, "coverage") {
         sqlx::query(
@@ -754,5 +875,59 @@ mod tests {
         assert_eq!(fingerprint_concordance(&a, "0000"), None);
         assert_eq!(pct(0.5135), "51%");
         assert_eq!(pct(0.95), "95%");
+    }
+
+    #[test]
+    fn file_locations_keep_paths_only() {
+        let doc = json!({
+            "files": [
+                {"role": "calls_vcf", "path": "vcf/sample.vcf.gz", "sha256": "0".repeat(64),
+                 "index_path": "vcf/sample.vcf.gz.tbi", "bytes": 1200},
+                {"role": "original", "path": "  ", "sha256": "1".repeat(64)},
+                {"role": "gvcf", "path": "gvcf/a\u{7}b.g.vcf.gz", "sha256": "2".repeat(64)}
+            ],
+            "inputs": [
+                {"kind": "cram", "path": "/data/sample/sample.cram", "bytes": 9},
+                {"kind": "fastq"}
+            ]
+        });
+        let (files, inputs) = file_locations(&doc);
+        assert_eq!(files.len(), 2, "a file with no path is left out");
+        assert_eq!(files[0]["path"], "vcf/sample.vcf.gz");
+        assert_eq!(files[0]["index_path"], "vcf/sample.vcf.gz.tbi");
+        assert_eq!(files[0]["bytes"], 1200);
+        assert!(files[0].get("sha256").is_none(), "paths only");
+        assert_eq!(files[1]["path"], "gvcf/ab.g.vcf.gz", "control characters dropped");
+        assert_eq!(files[1]["index_path"], Value::Null);
+        assert_eq!(
+            inputs,
+            vec![json!({"kind": "cram", "path": "/data/sample/sample.cram", "bytes": 9})]
+        );
+        let long = json!({"inputs": [{"kind": "bam", "path": "x".repeat(PATH_MAX + 50)}]});
+        assert_eq!(
+            file_locations(&long).1[0]["path"].as_str().map(str::len),
+            Some(PATH_MAX)
+        );
+        assert_eq!(file_locations(&json!({})), (vec![], vec![]));
+    }
+
+    #[test]
+    fn duplicate_legacy_role_marks_only_the_stored_file_attached() {
+        let missing_sha = "a".repeat(64);
+        let held_sha = "b".repeat(64);
+        let doc = json!({
+            "files": [
+                {"role": "calls_vcf", "path": "vcf/missing.vcf.gz", "sha256": missing_sha},
+                {"role": "calls_vcf", "path": "vcf/held.vcf.gz", "sha256": held_sha}
+            ]
+        });
+        let (files, _) = file_locations_for_existing(&doc, Some(&held_sha), None, None);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "vcf/missing.vcf.gz");
+        assert_eq!(files[0]["attached"], false);
+        assert_eq!(files[1]["path"], "vcf/held.vcf.gz");
+        assert_eq!(files[1]["attached"], true);
+        assert!(files[0].get("sha256").is_none());
+        assert!(files[1].get("sha256").is_none());
     }
 }

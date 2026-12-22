@@ -2866,6 +2866,7 @@ async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
             loinc: None,
             value_code: None,
             previous: None,
+            reproductive_facts: true,
             clear_range: false,
         },
     )
@@ -3406,6 +3407,292 @@ async fn a_repeated_entry_never_reuses_a_row_the_writer_cannot_read() -> R {
     assert_eq!(s, StatusCode::CREATED, "{second}");
     assert!(second.get("linked").is_none(), "{second}");
     assert_ne!(second["id"], first["id"]);
+    Ok(())
+}
+
+/// Issue 432: a writer who may not read reproductive facts (Alex on Carmen: no read:sensitive) is
+/// judged as if no pregnancy were recorded, so a correction dated inside a recorded pregnancy gets
+/// the same warnings as one dated outside it, never "a recorded pregnancy covers this date". The
+/// stored row says it assumed no pregnancy, so migration 1880 queues its re-derivation with
+/// Carmen's facts.
+#[tokio::test]
+async fn a_writer_without_reproductive_read_gets_no_warning_a_pregnancy_decides() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut conn = a.rt.pool.acquire().await?;
+    let mut stored = Vec::new();
+    for at in ["2025-06-15T12:00:00Z", "2025-06-16T12:00:00Z"] {
+        let row = commit_observation(
+            &mut conn,
+            &ObservationIn::from_json(json!({
+                "profile_id": carmen, "category": "laboratory", "source_kind": "clinical",
+                "printed_name": "Synthetic banded marker", "printed_value": "18", "printed_unit": "mg/dL",
+                "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+                "alias_group": "synthetic_banded_marker", "derivation_version": "test", "effective_at": at
+            }))?,
+            &SrcRef::New(SrcIn::manual(None)),
+            CommitOptions::new("import"),
+        )
+        .await?;
+        stored.push(row.id);
+    }
+    log::add(
+        &mut conn,
+        kinds::PREGNANCY_EPISODE,
+        carmen,
+        json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    drop(conn);
+    let correct = async |id: Uuid, at: &str| -> anyhow::Result<Value> {
+        let (s, out) = post(
+            &a,
+            "alex",
+            "/profiles/carmen/manual-observations",
+            json!({"name": "Synthetic banded marker", "value": "18", "unit": "mg/dL",
+                   "effective_at": at, "corrects": id}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{out}");
+        Ok(out)
+    };
+    let reasons = |out: &Value| -> Vec<String> {
+        out["warnings"]
+            .as_array()
+            .map(|w| {
+                w.iter()
+                    .map(|c| c["reason"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // the control: a date no pregnancy covers is judged on the band for women, the assumption said
+    let outside = correct(stored[0], "2025-06-20T12:00:00Z").await?;
+    assert_eq!(reasons(&outside), ["assumed_not_pregnant"], "{outside}");
+    let inside = correct(stored[1], "2026-04-10T12:00:00Z").await?;
+    assert_eq!(
+        reasons(&inside),
+        reasons(&outside),
+        "a warning tells the pregnancy apart: {inside}"
+    );
+    // what is stored is judged with Carmen's facts: no assumption, whatever the writer may read
+    let assumed: Option<bool> =
+        sqlx::query_scalar("select (ref_basis->>'assumed_not_pregnant')::boolean from observation where id = $1")
+            .bind(serde_json::from_value::<Uuid>(inside["id"].clone())?)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_ne!(assumed, Some(true));
+    Ok(())
+}
+
+/// `text`, a JSON answer, with what must differ between two databases for the same data replaced,
+/// and nothing else: each UUID (row ids) becomes `<uuid>`, and each value of a `src` field (the
+/// source id, `src_` and 8 random characters) becomes `<src>` wherever it appears. Field names,
+/// counts, order and every other value are compared as sent.
+fn ids_normalized(text: &str) -> anyhow::Result<String> {
+    let mut srcs = BTreeSet::new();
+    field_values(&serde_json::from_str(text)?, "src", "src_", &mut srcs);
+    let mut text = text.to_owned();
+    for src in srcs {
+        text = text.replace(&src, "<src>");
+    }
+    let uuid = regex::Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")?;
+    Ok(uuid.replace_all(&text, "<uuid>").into_owned())
+}
+
+/// Every string value of a `key` field anywhere in `v` that starts with `prefix`.
+fn field_values(v: &Value, key: &str, prefix: &str, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                match child {
+                    Value::String(s) if k == key && s.starts_with(prefix) => {
+                        out.insert(s.clone());
+                    }
+                    _ => field_values(child, key, prefix, out),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|child| field_values(child, key, prefix, out)),
+        _ => {}
+    }
+}
+
+/// An answer's status and body exactly as sent.
+async fn get_text(a: &App, who: &str, uri: &str) -> anyhow::Result<(StatusCode, String)> {
+    let req = Request::get(uri)
+        .header(header::COOKIE, cookie(a, who).await?)
+        .body(Body::empty())?;
+    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    Ok((status, String::from_utf8(bytes.to_vec())?))
+}
+
+/// What one pregnancy scenario of [`a_writer_without_reproductive_read_stores_the_pregnancy_judgement`]
+/// gave: the writer's answer, its reads of Carmen's results (the list and the trend, as sent, with
+/// only ids normalized), the stored row, and the flag a reader with `read:sensitive` reads.
+struct CorrectedInPregnancy {
+    answer: Value,
+    list: String,
+    trend: String,
+    row: (Option<String>, Option<bool>, Vec<String>),
+    sensitive_flag: Value,
+}
+
+/// The same data for Carmen in both scenarios, inserted in the same order; `pregnant` adds only a
+/// pregnancy covering the result's date.
+async fn correct_in_pregnancy(pregnant: bool) -> anyhow::Result<CorrectedInPregnancy> {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut conn = a.rt.pool.acquire().await?;
+    let stored = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": carmen, "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic banded marker", "printed_value": "18", "printed_unit": "mg/dL",
+            "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+            "alias_group": "synthetic_banded_marker", "derivation_version": "test",
+            "effective_at": "2026-04-10T12:00:00Z"
+        }))?,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    if pregnant {
+        log::add(
+            &mut conn,
+            kinds::PREGNANCY_EPISODE,
+            carmen,
+            json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+                .as_object()
+                .unwrap_or_else(|| panic!("object")),
+            &[],
+            &SrcRef::New(SrcIn::manual(None)),
+            &WriteOptions::new("person", true),
+        )
+        .await?;
+    }
+    drop(conn);
+    // Alex, a caregiver without read:sensitive, corrects it to 22: inside the band for women and
+    // outside the band for pregnancy; the report's range is kept
+    let (s, mut answer) = post(
+        &a,
+        "alex",
+        "/profiles/carmen/manual-observations",
+        json!({"name": "Synthetic banded marker", "value": "22", "unit": "mg/dL",
+               "effective_at": "2026-04-10T12:00:00Z", "corrects": stored.id}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{answer}");
+    let id: Uuid = serde_json::from_value(answer["id"].clone())?;
+    if let Some(answer) = answer.as_object_mut() {
+        for key in ["id", "src", "supersedes"] {
+            answer.shift_remove(key);
+        }
+    }
+    // read straight after the save: no re-derivation job has run
+    let row: (Option<String>, Option<bool>, Vec<String>) = sqlx::query_as(
+        "select interpretation, (ref_basis->>'assumed_not_pregnant')::boolean, sensitivity \
+         from observation where id = $1",
+    )
+    .bind(id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let group: String = sqlx::query_scalar("select alias_group from observation where id = $1")
+        .bind(id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    // Alex reads Carmen's results, and the result's trend
+    let (s, list) = get_text(&a, "alex", "/profiles/carmen/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let (s, trend) = get_text(&a, "alex", &format!("/profiles/carmen/trend?code={group}&window=all")).await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    // the same caregiver once granted read:sensitive reads the rows as stored
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(carmen)
+        .bind(&["read:summary", "read:labs", "read:sensitive"][..])
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, full) = get(&a, "alex", "/profiles/carmen/observations").await?;
+    assert_eq!(s, StatusCode::OK, "{full}");
+    let sensitive_flag = full["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["id"] == json!(id))
+        .map(|item| item["interpretation"].clone())
+        .unwrap_or_else(|| panic!("the row is listed: {full}"));
+    Ok(CorrectedInPregnancy {
+        answer,
+        list: ids_normalized(&list)?,
+        trend: ids_normalized(&trend)?,
+        row,
+        sensitive_flag,
+    })
+}
+
+/// Issue 432: a writer without `read:sensitive` is answered as if no pregnancy were recorded, but
+/// the row it saves is judged with the pregnancy the profile records, at once, before any
+/// re-derivation. The two scenarios differ only by that pregnancy. The writer's answer is the same,
+/// and so are its reads of the results list and the trend, byte for byte once ids are normalized:
+/// it reads the row unassessed in both. A reader with `read:sensitive` reads each row as stored.
+#[tokio::test]
+async fn a_writer_without_reproductive_read_stores_the_pregnancy_judgement() -> R {
+    let pregnant = correct_in_pregnancy(true).await?;
+    let control = correct_in_pregnancy(false).await?;
+    // what the writer is shown does not depend on the pregnancy
+    assert_eq!(pregnant.answer, control.answer, "the answer tells the pregnancy apart");
+    // the control is judged on the band for women and says what it assumed
+    assert_eq!(control.row.0.as_deref(), Some("N"), "{:?}", control.row);
+    assert_eq!(control.row.1, Some(true), "{:?}", control.row);
+    // the pregnancy's row: no band judges it, and it says no assumption
+    assert_eq!(pregnant.row.0, None, "judged on the band for women: {:?}", pregnant.row);
+    assert_ne!(
+        pregnant.row.1,
+        Some(true),
+        "stored as assumed not pregnant: {:?}",
+        pregnant.row
+    );
+    // neither row gains a label: no row is hidden because a pregnancy judged it
+    assert!(
+        pregnant.row.2.is_empty() && control.row.2.is_empty(),
+        "{:?} {:?}",
+        pregnant.row,
+        control.row
+    );
+    // the writer's reads are the same, byte for byte
+    assert_eq!(
+        pregnant.list, control.list,
+        "the results list tells the pregnancy apart"
+    );
+    assert_eq!(pregnant.trend, control.trend, "the trend tells the pregnancy apart");
+    // and they show the row unassessed: its value, no flag
+    let listed: Value = serde_json::from_str(&control.list)?;
+    let rows: Vec<&Value> = listed["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["printed"]["name"] == "Synthetic banded marker")
+        .collect();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["interpretation"], Value::Null, "{listed}");
+    assert_eq!(rows[0]["printed"]["value"], "22", "{listed}");
+    // a reader with read:sensitive reads each row as stored: the data did not change
+    assert_eq!(control.sensitive_flag, json!("N"));
+    assert_eq!(pregnant.sensitive_flag, Value::Null);
     Ok(())
 }
 
@@ -11219,6 +11506,8 @@ async fn archive_reexpression_of_pdf_ca_125_to_ku_per_l_keeps_converted_bounds()
             unit: Some("U/mL".into()),
             lang: "en".into(),
             inactive: false,
+            assumed_not_pregnant: false,
+            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
@@ -11776,6 +12065,8 @@ async fn archive_reexpression_range_text_correction_keeps_reexpressed_display_an
             unit: Some("mg/dL".into()),
             lang: "en".into(),
             inactive: false,
+            assumed_not_pregnant: false,
+            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,
@@ -12581,6 +12872,130 @@ async fn unreadable_received_code_beside_readable_display_never_silently_convert
     Ok(())
 }
 
+#[tokio::test]
+async fn only_a_planned_visit_can_start_on_a_future_day() -> R {
+    let a = app().await?;
+    let path = "/profiles/alex/records/visit";
+    let tomorrow = chrono::Utc::now().date_naive().succ_opt().expect("tomorrow");
+    let start = format!("{tomorrow}T12:00:00Z");
+    for status in [Value::Null, json!("completed"), json!("cancelled")] {
+        let body = json!({"period_start": start, "visit_status": status});
+        let (s, refused) = post(&a, "alex", path, body).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    }
+    let planned = json!({"period_start": start, "visit_status": "planned"});
+    let (s, saved) = post(&a, "alex", path, planned).await?;
+    assert_eq!(s, StatusCode::CREATED, "{saved}");
+    let uri = format!("{path}/{}/correct", saved["id"].as_str().expect("id"));
+    let (s, refused) = post(&a, "alex", &uri, json!({"period_start": start, "visit_status": null})).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    Ok(())
+}
+
+/// A visit later today can already fall on tomorrow in UTC, which is how its stored start comes back.
+/// Correcting another field keeps the start, so the day is not checked again; a new start still is.
+#[tokio::test]
+async fn a_correction_that_keeps_the_start_of_a_visit_does_not_check_its_day_again() -> R {
+    use chrono::Timelike;
+    // 23:59 today, one minute west of UTC, is midnight UTC tomorrow: stay clear of both midnights
+    let second = chrono::Utc::now().num_seconds_from_midnight();
+    if !(120..86_280).contains(&second) {
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+    }
+    let a = app().await?;
+    let path = "/profiles/alex/records/visit";
+    let today = chrono::Utc::now().date_naive();
+    let tonight = format!("{today}T23:59:00-00:01");
+    let body = json!({"period_start": tonight, "visit_status": "completed"});
+    let (s, saved) = post(&a, "alex", path, body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{saved}");
+    let stored = saved["detail"]["period_start"].clone();
+    let tomorrow = today.succ_opt().expect("tomorrow");
+    assert!(
+        stored
+            .as_str()
+            .is_some_and(|start| start.starts_with(&tomorrow.to_string())),
+        "the stored start reads as tomorrow in UTC: {saved}"
+    );
+
+    let uri = format!("{path}/{}/correct", saved["id"].as_str().expect("id"));
+    let same_start = json!({"period_start": stored, "visit_status": "completed", "provider_name": "Synthetic clinic"});
+    let (s, corrected) = post(&a, "alex", &uri, same_start).await?;
+    assert_eq!(s, StatusCode::CREATED, "a correction that keeps the start: {corrected}");
+    assert_eq!(corrected["detail"]["provider_name"], "Synthetic clinic");
+    assert_eq!(corrected["detail"]["period_start"], stored);
+
+    let uri = format!("{path}/{}/correct", corrected["id"].as_str().expect("id"));
+    let moved = json!({"period_start": format!("{tomorrow}T09:00:00Z"), "visit_status": "completed"});
+    let (s, refused) = post(&a, "alex", &uri, moved).await?;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a new start on a future day: {refused}"
+    );
+    Ok(())
+}
+
+/// The same rule for a change an agent proposes. The day of a planned visit, or of one saved before
+/// visits had a status, was never checked as a day it took place, so neither becomes completed by
+/// keeping its start.
+#[test]
+fn a_visit_patch_checks_the_day_only_of_a_new_start_or_a_planned_visit() {
+    use ownhealth_core::records::prepare_record_patch;
+    let ahead = chrono::Utc::now().date_naive() + chrono::Days::new(2);
+    let patch = |status: Option<&str>, fields: Value| {
+        let previous = json!({"period_start": format!("{ahead}T00:00:00+00:00"), "visit_status": status});
+        prepare_record_patch(
+            "visit",
+            Uuid::from_u128(1),
+            previous.as_object(),
+            fields.as_object().expect("fields"),
+        )
+    };
+    let kept = patch(Some("completed"), json!({"provider_name": "Synthetic clinic"}));
+    assert!(kept.is_ok(), "a patch that keeps the start: {kept:?}");
+    assert!(patch(Some("completed"), json!({"period_start": format!("{ahead}T10:00:00Z")})).is_err());
+    assert!(patch(Some("planned"), json!({"visit_status": "completed"})).is_err());
+    let kept = patch(None, json!({"provider_name": "Synthetic clinic"}));
+    assert!(kept.is_ok(), "a visit with no status keeps its start: {kept:?}");
+    for status in ["completed", "cancelled"] {
+        let settled = patch(None, json!({"visit_status": status}));
+        assert!(settled.is_err(), "no status to {status} on a future day: {settled:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_visit_correction_keeps_omitted_plan_fields_but_honours_explicit_nulls() -> R {
+    let a = app().await?;
+    let path = "/profiles/alex/records/visit";
+    let start = "2025-02-03T09:30:00Z";
+    let visit = json!({
+        "period_start": start, "prep": "Bring notes", "visit_status": "cancelled", "outcome": "Rescheduled"
+    });
+    let (s, first) = post(&a, "alex", path, visit).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let uri = format!("{path}/{}/correct", first["id"].as_str().expect("id"));
+    let correction = json!({"period_start": start, "provider_name": "Synthetic clinic"});
+    let (s, second) = post(&a, "alex", &uri, correction).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    for field in ["prep", "visit_status", "outcome"] {
+        assert_eq!(second["detail"][field], first["detail"][field], "{second}");
+    }
+    let id = second["id"].as_str().expect("id");
+    assert_eq!(encounter_status(&a, id).await?, "cancelled");
+    let clear = json!({"period_start": start, "prep": null, "visit_status": null, "outcome": null});
+    let (s, third) = post(&a, "alex", &format!("{path}/{id}/correct"), clear).await?;
+    assert_eq!(s, StatusCode::CREATED, "{third}");
+    for field in ["prep", "visit_status", "outcome"] {
+        assert!(third["detail"][field].is_null(), "{third}");
+    }
+    assert_eq!(
+        encounter_status(&a, third["id"].as_str().expect("id")).await?,
+        "finished"
+    );
+    Ok(())
+}
+
 /// A visit keeps what to prepare, whether it took place and what came of it (#419). A planned visit
 /// exports as a planned FHIR Encounter, a completed one as finished. A status outside planned,
 /// completed and cancelled is refused, and a visit with none of the three reads as before.
@@ -12588,7 +13003,7 @@ async fn unreadable_received_code_beside_readable_display_never_silently_convert
 async fn a_visit_holds_its_preparation_status_and_outcome() -> R {
     let a = app().await?;
     let planned = json!({
-        "period_start": "2027-02-03T09:30:00+01:00", "provider_name": "Synthetic clinic",
+        "period_start": "2025-02-03T09:30:00+01:00", "provider_name": "Synthetic clinic",
         "reason_text": "Yearly check", "prep": "Bring the last lab report", "visit_status": "planned"
     });
     let (s, first) = post(&a, "alex", "/profiles/alex/records/visit", planned.clone()).await?;

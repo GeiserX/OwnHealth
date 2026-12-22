@@ -551,6 +551,7 @@ pub static APPOINTMENT: ChangeDomain = ChangeDomain {
         Box::pin(async move {
             let candidate = prepare_appointment(conn, ctx, &draft).await?;
             Ok(PreparedChange {
+                shown_checks: None,
                 document: None,
                 payload: McpChange {
                     draft,
@@ -562,6 +563,7 @@ pub static APPOINTMENT: ChangeDomain = ChangeDomain {
                     next_fields: None,
                     required_documents: Vec::new(),
                     replaces_note: None,
+                    unassessed_checks: None,
                 },
                 sources: candidate.sources,
             })
@@ -945,6 +947,7 @@ pub static SUPPLEMENT_PLAN: ChangeDomain = ChangeDomain {
             debug_assert!(CarePlanKind::SupplementPlan.always_requires_review());
             let candidate = prepare_supplement_plan(conn, ctx, &draft).await?;
             Ok(PreparedChange {
+                shown_checks: None,
                 document: None,
                 payload: McpChange {
                     draft,
@@ -956,6 +959,7 @@ pub static SUPPLEMENT_PLAN: ChangeDomain = ChangeDomain {
                     next_fields: None,
                     required_documents: Vec::new(),
                     replaces_note: None,
+                    unassessed_checks: None,
                 },
                 sources: candidate.sources,
             })
