@@ -4,6 +4,8 @@
 //! Changes that widen access (a grant, removing a lock, turning a sensitive switch on) and deletions
 //! need step-up; changes that only narrow access do not.
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
@@ -18,6 +20,7 @@ use ownhealth_core::access::{
     set_genome_switches, set_grant, set_locks,
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::lock_set::{RowMode, lock_profiles};
 use ownhealth_core::net::Egress;
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime_utc};
 use ownhealth_inbox::folder;
@@ -560,27 +563,45 @@ async fn rename_member(
     ok(json!({"user_id": target_id, "display_name": name}))
 }
 
+/// The profiles an invitee has a grant on or is an emergency contact of.
+async fn invitee_profiles(conn: &mut PgConnection, target_id: Uuid) -> R<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "select profile_id from profile_grant where user_id = $1 \
+         union \
+         select profile_id from break_glass_contact where contact_user_id = $1",
+    )
+    .bind(target_id)
+    .fetch_all(conn)
+    .await?)
+}
+
 /// Remove an invited household member who has not enrolled yet (pending or expired invite),
 /// revoking any open invite codes, grants, and break-glass contacts tied to them.
 async fn remove_member(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Path(id): Path<String>) -> R {
     let target_id = Uuid::parse_str(&id)
         .map_err(|_| detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid_id", "Invalid member id."))?;
     let mut tx = rt.pool.begin().await?;
+    // The profiles the invitee reaches before their account, as a grant change locks them: a manager who
+    // closes their login meanwhile sees this removal, or this sees that they no longer manage.
+    let managed = invitee_manager(&mut tx, &p, target_id).await?;
+    let locked: BTreeMap<Uuid, RowMode> = invitee_profiles(&mut tx, target_id)
+        .await?
+        .into_iter()
+        .filter(|id| managed.contains(id))
+        .map(|id| (id, RowMode::NoKeyUpdate))
+        .collect();
+    lock_profiles(&mut tx, &locked, None).await?;
     let managed_ids = check_unenrolled_invitee(&mut tx, &p, target_id).await?;
-    let affected_profiles: Vec<Uuid> = sqlx::query_scalar(
-        "select profile_id from profile_grant where user_id = $1 \
-         union \
-         select profile_id from break_glass_contact where contact_user_id = $1",
-    )
-    .bind(target_id)
-    .fetch_all(&mut *tx)
-    .await?;
+    let affected_profiles = invitee_profiles(&mut tx, target_id).await?;
     if affected_profiles.iter().any(|pid| !managed_ids.contains(pid)) {
         return Err(detail(
             StatusCode::FORBIDDEN,
             "forbidden",
             "This invited member has access or emergency-contact entries on a profile you do not manage.",
         ));
+    }
+    if affected_profiles.iter().any(|pid| !locked.contains_key(pid)) {
+        return Err(ownhealth_core::Error::Lifecycle("This member's access just changed. Try again.".into()).into());
     }
     if !affected_profiles.is_empty() {
         step_up(&mut tx, &p).await?;
@@ -692,7 +713,7 @@ async fn lock_managers(conn: &mut PgConnection, profile_id: Uuid) -> R<bool> {
 async fn live_manager(conn: &mut PgConnection, profile_id: Uuid) -> R<bool> {
     Ok(sqlx::query_scalar(
         "select exists (select 1 from profile_grant where profile_id = $1 and role in ('owner', 'guardian') \
-         and not break_glass and (expires_at is null or expires_at > now()))",
+         and not break_glass and (expires_at is null or expires_at > clock_timestamp()))",
     )
     .bind(profile_id)
     .fetch_one(conn)

@@ -924,3 +924,142 @@ async fn begin_import_schema_limits_each_document_format() -> R {
     );
     Ok(())
 }
+
+/// A tool call that waits for its profile holds neither its token nor the account: closing the login takes
+/// the profile first and then both, so a call that held them while it waited would deadlock with it.
+#[tokio::test]
+async fn a_call_waits_for_its_profile_before_it_holds_the_token() -> R {
+    let w = world().await?;
+    let token = w.token(Tok::default()).await?;
+    let mcp = w.connect(&token).await?;
+    let (id, _, _) = stage_pdf(&mcp).await?;
+    let token_id = w.token_id(&token).await?;
+    let calls = [
+        ("list_documents", json!({"profile": "alex"})),
+        ("get_import_status", json!({"profile": "alex", "transfer_id": id})),
+        (
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "family_member", "op": "add",
+                   "fields": {"relationship": "MTH",
+                              "conditions": [{"condition_kind": "cancer_breast", "onset_age": 52}]}}),
+        ),
+    ];
+    for (name, args) in calls {
+        let mut closing = w.db.pool.begin().await?;
+        ownhealth_core::access::lock_profile_for_update(&mut closing, w.pid("alex")).await?;
+        let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *closing)
+            .await?;
+        let (response, free) = tokio::join!(mcp.call_tool(name, args), async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "select exists (select from pg_stat_activity where datname = current_database() \
+                         and $1 = any(pg_blocking_pids(pid)))",
+                    )
+                    // outside the transaction, which would keep its first view of the backends
+                    .bind(holder)
+                    .fetch_one(&w.db.pool)
+                    .await?;
+                    if waiting {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            // what the closure takes next, in a transaction of its own that ends at once
+            let free = sqlx::query(
+                "select 1 from api_token t join app_user u on u.id = t.user_id where t.id = $1 \
+                 for no key update nowait",
+            )
+            .bind(token_id)
+            .execute(&w.db.pool)
+            .await;
+            closing.commit().await?;
+            Ok::<_, anyhow::Error>(free)
+        });
+        let free = free?;
+        assert!(
+            free.is_ok(),
+            "{name} holds its token or account while it waits: {free:?}"
+        );
+        let response = response?;
+        assert!(!response.is_error, "{name}: {}", response.raw);
+    }
+    Ok(())
+}
+
+/// A proposal that waits for its profile while the login closes is refused, and so is the retry of an
+/// earlier one: the token that sent that one outlives the login with its receipt, and must do nothing more.
+#[tokio::test]
+async fn a_proposal_that_waited_for_a_closing_login_is_refused() -> R {
+    for case in ["a new proposal", "a retry"] {
+        let w = world().await?;
+        let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+        let first = json!({"profile": "alex", "kind": "note", "payload": {"text": "Nota de prueba uno."},
+                           "request_id": Uuid::new_v4()});
+        let sent = mcp.call_tool("propose", first.clone()).await?;
+        assert!(!sent.is_error, "{}", sent.raw);
+        let args = if case == "a retry" {
+            first
+        } else {
+            json!({"profile": "alex", "kind": "note", "payload": {"text": "Nota de prueba dos."}})
+        };
+        // someone else manages every profile Alex does, so the login may close
+        sqlx::query(
+            "insert into profile_grant (user_id, profile_id, role, categories) \
+             select $1, profile_id, 'guardian', categories from profile_grant where user_id = $2 \
+             on conflict (user_id, profile_id) do update set role = 'guardian', break_glass = false, expires_at = null",
+        )
+        .bind(w.user("sam"))
+        .bind(w.user("alex"))
+        .execute(&w.db.pool)
+        .await?;
+        let mut closing = w.db.pool.begin().await?;
+        ownhealth_core::access::lock_profile_for_update(&mut closing, w.pid("alex")).await?;
+        let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *closing)
+            .await?;
+        let call = mcp.call_tool("propose", args);
+        tokio::pin!(call);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            tokio::select! {
+                early = &mut call => anyhow::bail!("{case} was answered before the login closed: {}", early?.raw),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select from pg_stat_activity where datname = current_database() \
+                 and $1 = any(pg_blocking_pids(pid)))",
+            )
+            // outside the transaction, which would keep its first view of the backends
+            .bind(holder)
+            .fetch_one(&w.db.pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "{case} never waited for its profile"
+            );
+        }
+        let closed = async {
+            ownhealth_auth::household::delete_account(&mut closing, w.user("alex"))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            closing.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (closed, response) = tokio::join!(closed, call);
+        closed?;
+        let response = response?;
+        assert!(response.is_error, "{case}: {}", response.raw);
+        let saved: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'agent_proposal'")
+            .fetch_one(&w.db.pool)
+            .await?;
+        assert_eq!(saved, 1, "{case}: only the proposal sent before the closure");
+    }
+    Ok(())
+}
