@@ -47,12 +47,12 @@ pub use store::{
     AliasIn, BoundsSource, JudgingContext, Pregnancy, PregnancyEffect, RangeInput, RangeOutcome, RefBasis,
     ResolvedRange, ReviewedUnit, ValueSource, add_alias, age_at, assumed_not_pregnant_check, carried_ucum_for,
     derive_canonical_fields, enqueue_outdated, explicit_ucum, has_fhir_bounds, judge, known_sex, normalize_correction,
-    normalize_correction_edited, normalize_pdf_row, normalize_received_row, normalize_row,
-    parse_typed_bounds_candidates, parse_typed_bounds_text, pregnancy_assessment_withheld, pregnancy_band_could_judge,
-    pregnancy_unjudged_check, range_language, read_basis, received, rederive, register, register_sent_ranges,
-    report_provider, resolve_stored_range, resource_language, row_received, stored_basis, stored_value_ucum,
-    value_ucum, withhold_assessment, withhold_fhir_assessment, withhold_held_assessment,
-    withhold_pregnancy_assessments,
+    normalize_correction_edited, normalize_pdf_row, normalize_pdf_row_without_pregnancy, normalize_received_row,
+    normalize_received_row_with_facts, normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text,
+    pregnancy_assessment_withheld, pregnancy_band_could_judge, pregnancy_unjudged_check, range_language, read_basis,
+    received, rederive, register, register_sent_ranges, report_provider, resolve_stored_range, resource_language,
+    row_received, stored_basis, stored_value_ucum, value_ucum, withhold_assessment, withhold_fhir_assessment,
+    withhold_held_assessment, withhold_pregnancy_assessments,
 };
 pub use units::UnitInput;
 
