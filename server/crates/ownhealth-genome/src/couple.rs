@@ -30,7 +30,6 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::findings::{FindingRow, coverage_rows, current_datasets, visible_rows};
-use crate::schema::VARIANT_CATEGORIES;
 use crate::sensitive::is_sensitive_gene;
 use crate::{Gate, is_unread};
 
@@ -380,7 +379,7 @@ pub async fn load_person(conn: &mut PgConnection, blobs: &BlobStore, profile_id:
         };
         if r.status == "current"
             && r.verification_status != "refuted"
-            && VARIANT_CATEGORIES.contains(&r.category.as_str())
+            && crate::schema::VARIANT_CATEGORIES.contains(&r.category.as_str())
             && is_unread(r.call_state.as_deref())
         {
             if !read.contains(&r.fact_id) {
