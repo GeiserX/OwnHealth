@@ -1,5 +1,5 @@
 // The Genome screen's PGx gene grid: the words of one gene box, in the reader's language.
-import { isOrfSymbol } from './search.ts';
+import { hgncCase, isOrfSymbol } from './search.ts';
 
 /** The parts of a pgx_grid row these helpers read. */
 export interface GridRow {
@@ -321,10 +321,9 @@ const GENOME_WORDS = /^(gene|genes|gen|genome|genomes|genoma|genomas|genomic|gen
 export function genomeQuery(q: string | null | undefined): { rsid: string } | { gene: string } | null {
 	const v = (q ?? '').trim();
 	if (/^rs\d+$/i.test(v)) return { rsid: v.toLowerCase() };
-	const upper = v.toUpperCase();
-	if (isOrfSymbol(upper)) return { gene: upper.replace(/(^|-)(C(?:[1-9]|1\d|2[0-2]|X|Y))ORF(?=[1-9])/g, '$1$2orf') };
+	if (isOrfSymbol(v)) return { gene: hgncCase(v) };
 	if (!v || GENOME_WORDS.test(v) || !/^[A-Za-z][A-Za-z0-9-]{1,14}$/.test(v)) return null;
-	return { gene: upper };
+	return { gene: v.toUpperCase() };
 }
 
 /**

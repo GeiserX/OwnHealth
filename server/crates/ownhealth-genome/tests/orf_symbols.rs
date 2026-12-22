@@ -153,6 +153,18 @@ async fn two_sources_that_spell_a_gene_differently_hold_one_finding() -> R {
         err.as_deref().is_some_and(|x| x.contains("duplicate fact id")),
         "{err:?}"
     );
+
+    // nor may two findings share the id the file gives, whatever id one of them is stored under
+    let id = carrier("C19orf12", "chr19", 29_700_000)["id"].clone();
+    let ancestry = json!({"id": id, "category": "ancestry", "summary": "Made up.", "value": {},
+                          "evidence": {"level": "E3", "native": "synthetic"},
+                          "confidence": {"level": "high", "basis": "synthetic"}, "sensitivity": {"level": "normal"}});
+    let shared = with(run("C19orf12", 4), ancestry);
+    let err = e.seed(&mut c, "alex", &shared, &[]).await.err().map(|x| x.to_string());
+    assert!(
+        err.as_deref().is_some_and(|x| x.contains("duplicate fact id")),
+        "{err:?}"
+    );
     Ok(())
 }
 
