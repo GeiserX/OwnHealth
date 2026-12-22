@@ -398,6 +398,10 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
     insert_some(&mut out, "lab", lab);
     insert_some(&mut out, "draw_id", draw_id);
     insert_some(&mut out, "src", json!(r.src_id));
+    let assumed = r.assumptions();
+    if !assumed.is_empty() {
+        insert_some(&mut out, "assumptions", json!(assumed));
+    }
     if full {
         insert_some(&mut out, "category", json!(r.category));
         insert_some(&mut out, "printed_range", wrap(r.printed_ref_range.as_deref(), origin));
@@ -502,6 +506,9 @@ async fn known_rows(call: &mut Call<'_>, window: Days) -> ToolResult<Vec<Observa
     };
     let mut rows = list_observations(&mut *call.conn, pid, &q).await?;
     rows.retain(|r| window.contains(r.local_date()));
+    // a row a band for pregnancy could judge is read unassessed by a token without read:sensitive,
+    // before any flag filter or count reads it (issue 432)
+    ownhealth_normalize::withhold_pregnancy_assessments(&mut rows, call.perm()?);
     Ok(rows)
 }
 

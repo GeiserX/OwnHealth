@@ -1939,11 +1939,12 @@ async fn rederive_preserves_the_interpretation_of_annotated_pdf_results() -> R {
     Ok(())
 }
 
-/// core-data-30: a recorded pregnancy is never read to choose a range. With a current pregnancy
-/// covering the draw, a report that prints a pregnancy band still gets the band for her sex, and a
-/// report that prints only a pregnancy band gets no range at all.
+/// Issue 432: with a recorded pregnancy covering the draw, a report that prints a band for pregnancy
+/// says the general band does not apply, and no trimester is known here, so no band judges the
+/// value: it stays unassessed instead of being judged on the band for her sex. A report that prints
+/// no pregnancy band is judged as before.
 #[tokio::test]
-async fn a_recorded_pregnancy_never_selects_a_pregnancy_range() -> R {
+async fn a_recorded_pregnancy_leaves_a_report_with_pregnancy_bands_unassessed() -> R {
     use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
@@ -1978,8 +1979,26 @@ async fn a_recorded_pregnancy_never_selects_a_pregnancy_range() -> R {
     .await?
     .observation;
     assert_eq!(
-        (banded.ref_low, banded.interpretation.as_deref(), banded.ref_applies),
-        (Some(d("12.0")), Some("L"), Some(json!({"sex": "female"})))
+        (banded.ref_low, banded.ref_high, banded.interpretation.as_deref()),
+        (None, None, None),
+        "{:?}",
+        banded.ref_applies
+    );
+    // the control: a report with no pregnancy band is judged on the band for her sex
+    let general = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some("Mujeres: 12,0-16,0"),
+        sams(),
+    )
+    .await?
+    .observation;
+    assert_eq!(
+        (general.ref_low, general.interpretation.as_deref()),
+        (Some(d("12.0")), Some("L"))
     );
     let only = row_with(
         &mut tx,
@@ -1999,6 +2018,235 @@ async fn a_recorded_pregnancy_never_selects_a_pregnancy_range() -> R {
         printed.iter().any(|r| r.applies_to["pregnancy"] == json!(true)),
         "{printed:?}"
     );
+    Ok(())
+}
+
+/// Issue 432, science review: with no pregnancy recorded, a report that prints a pregnancy band
+/// beside the general one is judged on the general band, and the check says it assumed she is not
+/// pregnant. A man is known not pregnant: nothing is assumed. A recorded pregnancy still leaves it
+/// unassessed (above).
+#[tokio::test]
+async fn no_recorded_pregnancy_judges_on_the_general_band_and_says_so() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let banded = "Mujeres: 12,0-16,0; Hombres: 13,5-17,5; 3er trimestre: 11,0-14,0";
+    let range_check = |n: &Normalized| n.checks.iter().find(|c| c.name == "range").cloned();
+    let sam = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some(banded),
+        Opt {
+            profile: Some("sam"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        (sam.observation.ref_low, sam.observation.interpretation.as_deref()),
+        (Some(d("12.0")), Some("L"))
+    );
+    let check = range_check(&sam).unwrap_or_else(|| panic!("a range check"));
+    assert!(check.ok, "{check:?}");
+    assert_eq!(check.reason.as_deref(), Some("assumed_not_pregnant"));
+    assert!(
+        check
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("record a pregnancy")),
+        "{check:?}"
+    );
+
+    let alex = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "13,0",
+        Some("g/dL"),
+        Some(banded),
+        Opt::default(),
+    )
+    .await?;
+    assert_eq!(
+        (alex.observation.ref_low, alex.observation.interpretation.as_deref()),
+        (Some(d("13.5")), Some("L"))
+    );
+    assert_eq!(range_check(&alex).and_then(|c| c.reason), None);
+    Ok(())
+}
+
+/// Issue 432: a stored result judged on the general band follows the pregnancy record. Recording a
+/// pregnancy re-derives it unjudged, with no stored, received or historical range judging it (a fresh
+/// import of the same result stays unassessed). It gains no label: a reader without reproductive
+/// access is shown every row a band for pregnancy could judge unassessed, pregnant or not.
+/// Retracting the pregnancy judges it on the general band again, with the assumption said.
+#[tokio::test]
+async fn a_pregnancy_recorded_after_the_result_rederives_it_unjudged() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let sam = f.profile("sam");
+    let n = row_with(
+        &mut tx,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"),
+        Opt {
+            profile: Some("sam"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        n.observation.ref_basis.as_ref().map(|b| b.assumed_not_pregnant),
+        Some(true)
+    );
+    commit(&mut tx, &n, None).await?;
+    async fn current(
+        c: &mut PgConnection,
+        sam: Uuid,
+    ) -> sqlx::Result<(Option<String>, Option<Decimal>, Vec<String>, Option<Value>)> {
+        sqlx::query_as(
+            "select interpretation, ref_low, sensitivity, ref_basis from observation \
+             where profile_id = $1 and status = 'current' and category = 'laboratory'",
+        )
+        .bind(sam)
+        .fetch_one(c)
+        .await
+    }
+    let (flag, low, labels, _) = current(&mut tx, sam).await?;
+    assert_eq!((flag.as_deref(), low, labels.len()), (Some("L"), Some(d("12.0")), 0));
+
+    let episode = log::add(
+        &mut tx,
+        kinds::PREGNANCY_EPISODE,
+        sam,
+        json!({"start_on": "2026-04-01", "start_precision": "day", "estimated_due_on": "2027-01-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    assert_eq!(rederive(&mut tx, Some(sam), None).await?, 1);
+    let (flag, low, labels, basis) = current(&mut tx, sam).await?;
+    assert_eq!((flag, low), (None, None), "{basis:?}");
+    assert!(labels.is_empty(), "{labels:?}");
+    assert_eq!(basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")), None);
+    // a second pass during the same pregnancy finds nothing to change
+    assert_eq!(rederive(&mut tx, Some(sam), None).await?, 0);
+
+    log::retract(&mut tx, kinds::PREGNANCY_EPISODE, sam, episode.id, "synthetic").await?;
+    assert_eq!(rederive(&mut tx, Some(sam), None).await?, 1);
+    let (flag, _, labels, basis) = current(&mut tx, sam).await?;
+    assert_eq!(flag.as_deref(), Some("L"));
+    assert_eq!(
+        basis.as_ref().and_then(|b| b.get("assumed_not_pregnant")),
+        Some(&json!(true))
+    );
+    assert!(labels.is_empty(), "{labels:?}");
+    Ok(())
+}
+
+/// Issue 432: a result judged while a pregnancy is being recorded in another transaction cannot see
+/// it, and that pregnancy's re-derivation may scan before the result commits. The result's own
+/// trigger waits for the pregnancy's transaction, so it sees the pregnancy and queues the profile
+/// again: two jobs, the pregnancy's and the result's.
+#[tokio::test]
+async fn a_result_stored_while_a_pregnancy_commits_is_queued_for_rederivation() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let db = TestDb::new().await?;
+    let f = family(&mut *db.pool.acquire().await?).await?;
+    let sam = f.profile("sam");
+    let mut episode = db.pool.begin().await?;
+    log::add(
+        &mut episode,
+        kinds::PREGNANCY_EPISODE,
+        sam,
+        json!({"start_on": "2026-04-01", "estimated_due_on": "2027-01-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    let mut result = db.pool.begin().await?;
+    let n = row_with(
+        &mut result,
+        &f,
+        "Hemoglobina",
+        "11,5",
+        Some("g/dL"),
+        Some("Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"),
+        Opt {
+            profile: Some("sam"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        n.observation.ref_basis.as_ref().map(|b| b.assumed_not_pregnant),
+        Some(true),
+        "the result's writer cannot see the pregnancy yet"
+    );
+    let stored = tokio::spawn(async move {
+        commit(&mut result, &n, None).await?;
+        result.commit().await?;
+        anyhow::Ok(())
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    episode.commit().await?;
+    stored.await??;
+    let queued: i64 = sqlx::query_scalar(
+        "select count(*) from job where kind = 'normalize.rederive' \
+         and dedupe_key like 'normalize.rederive:pregnancy:' || $1::text || ':%'",
+    )
+    .bind(sam)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(queued, 2, "the result was never queued against the pregnancy");
+    Ok(())
+}
+
+/// Issue 432: a pregnancy's re-derivation that ran out of retries is queued again at the next
+/// start, unless a re-derivation of that profile was queued or ran since.
+#[tokio::test]
+async fn a_pregnancy_rederivation_that_died_is_queued_again_at_start() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let sam = f.profile("sam");
+    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
+    sqlx::query(
+        "insert into job (queue, kind, payload, dedupe_key, state, attempts, max_attempts, finished_at) \
+         values ('core', 'normalize.rederive', jsonb_build_object('profile_id', $1::text), \
+                 'normalize.rederive:pregnancy:' || $1::text || ':1', 'dead', 5, 5, now())",
+    )
+    .bind(sam)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(enqueue_outdated(&mut tx).await?, 1);
+    let queued: Value = sqlx::query_scalar(
+        "select payload from job where kind = 'normalize.rederive' and state = 'queued' \
+         and dedupe_key like 'normalize.rederive:pregnancy:%'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(queued, json!({"profile_id": sam.to_string()}));
+    // queued, then done: a later start has nothing to repair
+    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
+    sqlx::query("update job set state = 'done', finished_at = now() where state = 'queued'")
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(enqueue_outdated(&mut tx).await?, 0);
     Ok(())
 }
 

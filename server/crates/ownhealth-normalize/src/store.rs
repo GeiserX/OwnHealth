@@ -54,6 +54,29 @@ async fn profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<ProfileFac
     )
 }
 
+/// True when a current pregnancy episode of the profile covers `date`: from its start (or 280 days
+/// before its due date) to its end (or 42 days after its due date, or 300 days after its start when
+/// it states neither).
+/// A database not yet migrated to the pregnancy table (a demo seeded before an upgrade) records none.
+pub async fn pregnant_on(conn: &mut PgConnection, profile_id: Uuid, date: NaiveDate) -> Result<bool> {
+    let recorded: bool = sqlx::query_scalar("select to_regclass('pregnancy_episode') is not null")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !recorded {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from pregnancy_episode where profile_id = $1 and status = 'current' \
+         and superseded_at is null \
+         and coalesce(start_on, estimated_due_on - 280) <= $2 \
+         and $2 <= coalesce(ended_on, estimated_due_on + 42, start_on + 300))",
+    )
+    .bind(profile_id)
+    .bind(date)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Age in completed calendar years on the observation date.
 pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
     let b = birth?;
@@ -70,6 +93,148 @@ pub fn known_sex(sex_at_birth: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Whether a band for pregnancy could judge a row with this printed range and basis for a person
+/// of `sex_at_birth` (issue 432): the rule the judging uses ([`JudgingContext::new`],
+/// `decide_outcome`), without the pregnancy record. A printed or received range read with a band
+/// for pregnancy, or received bounds the source sent beside one (`pregnancy_range_sent`), for a
+/// person not known to be male. Such a row's range, flag and basis depend on whether a pregnancy is
+/// recorded on its date.
+///
+/// Only facts a reader of the row already sees decide it: its printed range, the bit its source set
+/// and the profile's sex at birth. Never a pregnancy episode, nor a judgement made with one
+/// (`assumed_not_pregnant` is one), so the answer is the same whether or not a pregnancy is
+/// recorded. A row stored before migration 1803 has no basis and was never judged with a pregnancy.
+pub fn pregnancy_band_could_judge(
+    printed_ref_range: Option<&str>,
+    basis: Option<&RefBasis>,
+    sex_at_birth: Option<&str>,
+) -> bool {
+    if known_sex(sex_at_birth) == Some("male") {
+        return false;
+    }
+    let Some(basis) = basis else {
+        return false;
+    };
+    if basis.pregnancy_range_sent {
+        return true;
+    }
+    if basis.source == BoundsSource::Typed {
+        // a typed range is one band, never one for pregnancy
+        return false;
+    }
+    printed_ref_range
+        .filter(|pr| !pr.trim().is_empty())
+        .and_then(|pr| parse_range(pr, basis.lang.as_str(), basis.unit.as_deref()).ok())
+        .is_some_and(|bands| bands.iter().any(crate::text::is_pregnancy_band))
+}
+
+/// Whether a reader who may not read `row`'s sensitive results (no `read:sensitive` for its
+/// category) is shown no assessment of it: a band for pregnancy could judge it
+/// ([`pregnancy_band_could_judge`]).
+pub fn pregnancy_assessment_withheld(row: &Observation, perm: &Permission) -> bool {
+    !perm.may_read_sensitive(ownhealth_core::observations::category_scope(&row.category))
+        && pregnancy_band_could_judge(
+            row.printed_ref_range.as_deref(),
+            row.basis(),
+            perm.profile.sex_at_birth.as_deref(),
+        )
+}
+
+/// Drop what a pregnancy decides from a row as it is shown (issue 432): its flag, its range bounds
+/// and applicability, the basis's note that it assumed no pregnancy, and the same parts of its
+/// stored resource ([`withhold_fhir_assessment`]). The value, its unit and the printed range stay,
+/// as for an unassessed result, except a range picked from those a source sent beside one for
+/// pregnancy: a recorded pregnancy picks none, so that range is a judgement too. Only a copy for a
+/// reader is changed, never a stored row.
+pub fn withhold_assessment(row: &mut Observation) {
+    if row.basis().is_some_and(|basis| basis.pregnancy_range_sent) {
+        row.printed_ref_range = None;
+    }
+    row.interpretation = None;
+    row.ref_low = None;
+    row.ref_high = None;
+    row.ref_applies = None;
+    if let Some(basis) = row.ref_basis.as_mut() {
+        basis.assumed_not_pregnant = false;
+    }
+    withhold_fhir_assessment(&mut row.fhir);
+}
+
+/// [`withhold_assessment`] for a result a review item holds, as its payload carries it (an
+/// `ObservationIn`): no flag, bounds, applicability or basis, and no range picked from those a
+/// source sent beside one for pregnancy. The value, its unit and a printed range stay. The basis
+/// goes whole: a held row is judged with a recorded pregnancy, and no reader is shown a basis.
+pub fn withhold_held_assessment(observation: &mut Map<String, Value>) {
+    let sent_beside = observation
+        .get("ref_basis")
+        .and_then(|basis| basis.get("pregnancy_range_sent"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    for key in ["interpretation", "ref_low", "ref_high", "ref_applies", "ref_basis"] {
+        if let Some(value) = observation.get_mut(key) {
+            *value = Value::Null;
+        }
+    }
+    if sent_beside && let Some(range) = observation.get_mut("printed_ref_range") {
+        *range = Value::Null;
+    }
+}
+
+/// Drop `interpretation` and `referenceRange` from a stored Observation resource and from each of
+/// its components: the parts a pregnancy decides (issue 432).
+pub fn withhold_fhir_assessment(resource: &mut Value) {
+    let Some(resource) = resource.as_object_mut() else {
+        return;
+    };
+    resource.shift_remove("interpretation");
+    resource.shift_remove("referenceRange");
+    if let Some(Value::Array(components)) = resource.get_mut("component") {
+        for component in components.iter_mut().filter_map(Value::as_object_mut) {
+            component.shift_remove("interpretation");
+            component.shift_remove("referenceRange");
+        }
+    }
+}
+
+/// The one step every read of stored results takes for its reader (issue 432): each row a band for
+/// pregnancy could judge is shown unassessed to a reader without `read:sensitive` for its category,
+/// whether or not a pregnancy is recorded, so nothing shown tells a pregnancy apart. A reader with
+/// `read:sensitive`, the owner included, sees every row as stored.
+pub fn withhold_pregnancy_assessments(rows: &mut [Observation], perm: &Permission) {
+    for row in rows {
+        if pregnancy_assessment_withheld(row, perm) {
+            withhold_assessment(row);
+        }
+    }
+}
+
+/// The passing range check of a result judged on the general band while its report also gives a
+/// range for pregnancy and nothing records whether she is pregnant (issue 432): the assumption is
+/// said, never silent. The printed and the received range paths both carry it.
+pub fn assumed_not_pregnant_check() -> Check {
+    Check {
+        name: "range".into(),
+        ok: true,
+        reason: Some("assumed_not_pregnant".into()),
+        detail: Some(
+            "assessed as not pregnant: the report gives a range for pregnancy and no pregnancy is \
+             recorded; record a pregnancy to change this"
+                .into(),
+        ),
+    }
+}
+
+/// What is known about a pregnancy on the stored date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pregnancy {
+    /// A pregnancy the person recorded covers the date ([`pregnant_on`]). Its trimester is not known.
+    Recorded,
+    /// Known not pregnant: the profile's sex at birth is male.
+    No,
+    /// Nothing recorded either way.
+    Unknown,
+}
+
 /// Everything a reference band is picked by, derived once from the timing the row will be stored
 /// with: the calendar date readers will see, the known sex, and the age on that date. Fields are
 /// private and the only constructor takes the stored timing, so no writer can judge a result on
@@ -79,6 +244,7 @@ pub struct JudgingContext {
     timing: EffectiveTiming,
     sex: Option<&'static str>,
     age: Option<Age>,
+    pregnancy: Pregnancy,
 }
 
 impl JudgingContext {
@@ -97,18 +263,98 @@ impl JudgingContext {
     }
 
     pub fn new(timing: EffectiveTiming, sex_at_birth: Option<&str>, birth_date: Option<NaiveDate>) -> Self {
+        let sex = known_sex(sex_at_birth);
         JudgingContext {
             timing,
-            sex: known_sex(sex_at_birth),
+            sex,
             // a birth date after the stored date is an unknown age, as a missing one is
             age: birth_date.and_then(|b| Age::on(b, timing.calendar_date())),
+            pregnancy: if sex == Some("male") {
+                Pregnancy::No
+            } else {
+                Pregnancy::Unknown
+            },
         }
+    }
+
+    /// This context for a person whose recorded pregnancy covers the stored date, or not.
+    #[must_use]
+    pub fn with_pregnancy(mut self, pregnant: bool) -> Self {
+        if pregnant {
+            self.pregnancy = Pregnancy::Recorded;
+        } else if self.pregnancy == Pregnancy::Recorded {
+            self.pregnancy = Pregnancy::Unknown;
+        }
+        self
+    }
+
+    /// This context for a writer who may read the profile's reproductive facts, or one who may not
+    /// (`false`): that writer is shown a judgement made as if no pregnancy were recorded, so nothing
+    /// it gets back (a range picked, a check, a warning) depends on one. Such a judgement is only
+    /// shown, never stored: the stored row is judged with the profile's facts.
+    #[must_use]
+    pub fn with_reproductive_facts(self, readable: bool) -> Self {
+        if readable { self } else { self.with_pregnancy(false) }
+    }
+
+    /// The context for `timing` with the profile's facts, its recorded pregnancies included.
+    pub async fn of_profile(
+        conn: &mut PgConnection,
+        profile_id: Uuid,
+        timing: EffectiveTiming,
+        sex_at_birth: Option<&str>,
+        birth_date: Option<NaiveDate>,
+    ) -> Result<Self> {
+        let pregnant = pregnant_on(conn, profile_id, timing.calendar_date()).await?;
+        Ok(Self::new(timing, sex_at_birth, birth_date).with_pregnancy(pregnant))
+    }
+
+    /// The context a normalization judges with: the profile's facts, a recorded pregnancy included,
+    /// unless a delegated reviewer normalizes the row, who learns none of them through the range
+    /// picked ([`Self::for_normalization`]). Such a row says it assumed no pregnancy, and migration
+    /// 1880 re-derives it with the profile's facts when a recorded pregnancy covers its date.
+    pub async fn for_review(
+        conn: &mut PgConnection,
+        profile_id: Uuid,
+        timing: EffectiveTiming,
+        sex_at_birth: Option<&str>,
+        birth_date: Option<NaiveDate>,
+        reviewer: Option<&Permission>,
+    ) -> Result<Self> {
+        if reviewer.is_some_and(|permission| !permission.can_manage()) {
+            return Ok(Self::for_normalization(timing, sex_at_birth, birth_date, reviewer));
+        }
+        Self::of_profile(conn, profile_id, timing, sex_at_birth, birth_date).await
+    }
+
+    /// True when a pregnancy the person recorded covers the stored date.
+    pub fn pregnant(&self) -> bool {
+        self.pregnancy == Pregnancy::Recorded
+    }
+
+    /// What is known about a pregnancy on the stored date.
+    pub fn pregnancy(&self) -> Pregnancy {
+        self.pregnancy
+    }
+
+    /// Whether `bands` cannot be judged for this person: the report prints a range for pregnancy and
+    /// a recorded pregnancy covers the date, but no trimester is known here, so neither a pregnancy
+    /// band nor the general band is valid evidence (issue 432). The result stays unassessed.
+    pub fn pregnancy_bands_unjudged(&self, bands: &[RefRange]) -> bool {
+        self.pregnant() && bands.iter().any(crate::text::is_pregnancy_band)
+    }
+
+    /// Whether picking from `bands` assumes this person is not pregnant: the report prints a range
+    /// for pregnancy and nothing records whether she is. The general band is picked, and the check
+    /// says so, so the reader can record a pregnancy to change it.
+    pub fn assumes_not_pregnant(&self, bands: &[RefRange]) -> bool {
+        self.pregnancy == Pregnancy::Unknown && bands.iter().any(crate::text::is_pregnancy_band)
     }
 
     /// The context for `timing` with the profile's facts read from the database.
     pub async fn load(conn: &mut PgConnection, profile_id: Uuid, timing: EffectiveTiming) -> Result<Self> {
         let prof = profile(conn, profile_id).await?;
-        Ok(Self::new(timing, prof.sex_at_birth.as_deref(), prof.birth_date))
+        Self::of_profile(conn, profile_id, timing, prof.sex_at_birth.as_deref(), prof.birth_date).await
     }
 
     /// The timing this context was derived from: commit with exactly this.
@@ -141,12 +387,20 @@ impl JudgingContext {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, false, false, None, None).await
+    normalize_with_previous(conn, row, None, None, None, false, false, None, None, true).await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, true, false, None, None).await
+    normalize_with_previous(conn, row, None, None, None, true, false, None, None, true).await
+}
+
+/// Like [`normalize_pdf_row`], judged without a recorded pregnancy (issue 432). The checks decide
+/// import routing (auto-accept, bulk accept, edition/dedup) so a recorded pregnancy never holds a
+/// row that would otherwise be accepted; the stored row keeps [`normalize_pdf_row`]'s full
+/// judgement.
+pub async fn normalize_pdf_row_without_pregnancy(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
+    normalize_with_previous(conn, row, None, None, None, true, false, None, None, false).await
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -251,17 +505,21 @@ pub async fn normalize_correction(
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
-    normalize_correction_edited(conn, row, previous, corrected_value, false).await
+    normalize_correction_edited(conn, row, previous, corrected_value, false, true).await
 }
 
 /// Like [`normalize_correction`], with `loinc_edited` telling whether the caller explicitly edited
 /// (including cleared) `loinc`, so clearing a pinned LOINC drops `keep_identity`.
+/// `reproductive_facts` false judges without a recorded pregnancy: the checks a caller who may not
+/// read the profile's reproductive facts is shown, the same for a date a pregnancy covers and one
+/// it does not. That judgement is never stored; the row a caller stores is judged with `true`.
 pub async fn normalize_correction_edited(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
     loinc_edited: bool,
+    reproductive_facts: bool,
 ) -> Result<Normalized> {
     normalize_with_previous(
         conn,
@@ -273,6 +531,7 @@ pub async fn normalize_correction_edited(
         loinc_edited,
         None,
         None,
+        reproductive_facts,
     )
     .await
 }
@@ -284,6 +543,18 @@ pub async fn normalize_received_row(
     row: &RowIn<'_>,
     received: &crate::Received,
     reviewer: Option<&Permission>,
+) -> Result<Normalized> {
+    normalize_received_row_with_facts(conn, row, received, reviewer, true).await
+}
+
+/// Like [`normalize_received_row`], with `reproductive_facts` false judging as if no pregnancy
+/// were recorded (issue 432). Used for import routing checks; never stored.
+pub async fn normalize_received_row_with_facts(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    received: &crate::Received,
+    reviewer: Option<&Permission>,
+    reproductive_facts: bool,
 ) -> Result<Normalized> {
     // the printed text still says whether it reads two ways ("1.200" in a Spanish resource)
     let printed = parse_value(row.printed_value, known_lang(Some(row.lang)), row.printed_unit)?;
@@ -304,6 +575,7 @@ pub async fn normalize_received_row(
         false,
         received.value_ucum.as_deref(),
         reviewer,
+        reproductive_facts,
     )
     .await
 }
@@ -319,6 +591,7 @@ async fn normalize_with_previous(
     loinc_edited: bool,
     unit_ucum: Option<&str>,
     reviewer: Option<&Permission>,
+    reproductive_facts: bool,
 ) -> Result<Normalized> {
     // a regional tag (`es-ES`, `es-419`) reads as its language, as the judge and rederive read it
     let row = &RowIn {
@@ -375,7 +648,16 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    let ctx = JudgingContext::for_normalization(row.timing, prof.sex_at_birth.as_deref(), prof.birth_date, reviewer);
+    let ctx = JudgingContext::for_review(
+        &mut *conn,
+        row.profile_id,
+        row.timing,
+        prof.sex_at_birth.as_deref(),
+        prof.birth_date,
+        reviewer,
+    )
+    .await?
+    .with_reproductive_facts(reproductive_facts);
     let literal_result = pdf && is_literal_result(row.printed_value);
     // Even a replacement range is copied from the report. Only an unchanged range reuses
     // stored bounds and basis. Without a report, use the entry language.
@@ -939,6 +1221,22 @@ pub struct ResolvedRange {
     outcome: RangeOutcome,
     check: Option<Check>,
     basis: RefBasis,
+    pregnancy: PregnancyEffect,
+}
+
+/// What a recorded or unknown pregnancy did to a row's range (issue 432).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PregnancyEffect {
+    /// The range would be picked the same whatever the pregnancy.
+    #[default]
+    None,
+    /// Judged on the general band beside a band for pregnancy, with no pregnancy recorded.
+    Assumed,
+    /// A recorded pregnancy covers the date and the range has a band for pregnancy: nothing judges
+    /// the value. The row keeps its labels: a reader without reproductive access is shown no
+    /// assessment of any row a pregnancy band could judge ([`pregnancy_assessment_withheld`]), so it
+    /// cannot tell this row from one a pregnancy did not touch.
+    Unjudged,
 }
 
 /// What the resolver decided for a stored row. Each variant fixes both the range that judges the
@@ -1026,9 +1324,29 @@ impl ResolvedRange {
         &self.basis
     }
 
-    /// Failed checks only: the non-blocking warnings a correction shows.
+    /// Failed checks only: the non-blocking warnings a correction shows, and the passing note of a
+    /// judgment that assumed the person is not pregnant (informational, never blocking).
     pub fn warnings(&self) -> Vec<Check> {
-        self.check.iter().filter(|c| !c.ok).cloned().collect()
+        self.check
+            .iter()
+            .filter(|c| !c.ok || c.reason.as_deref() == Some("assumed_not_pregnant"))
+            .cloned()
+            .collect()
+    }
+
+    /// What a recorded or unknown pregnancy did to this range.
+    pub fn pregnancy(&self) -> PregnancyEffect {
+        self.pregnancy
+    }
+
+    fn finish(outcome: RangeOutcome, check: Option<Check>, mut basis: RefBasis, pregnancy: PregnancyEffect) -> Self {
+        basis.assumed_not_pregnant = pregnancy == PregnancyEffect::Assumed;
+        ResolvedRange {
+            outcome,
+            check,
+            basis,
+            pregnancy,
+        }
     }
 }
 
@@ -1126,6 +1444,8 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         unit: canonical,
         lang: known_lang(Some(lang)).into(),
         inactive: false,
+        assumed_not_pregnant: false,
+        pregnancy_range_sent: false,
         keep_identity: false,
         carried_ucum: None,
         reexpressed: false,
@@ -1477,11 +1797,12 @@ pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Resul
         } else {
             RangeOutcome::None
         };
-        return Ok(ResolvedRange {
+        return Ok(ResolvedRange::finish(
             outcome,
-            check: None,
-            basis: basis.clone(),
-        });
+            None,
+            basis.clone(),
+            PregnancyEffect::None,
+        ));
     }
     let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
     if row.numeric_value
@@ -1506,19 +1827,11 @@ pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Resul
             fresh: replace,
             ..row.clone()
         };
-        let (outcome, check) = decide(&again, ctx)?;
-        return Ok(ResolvedRange {
-            outcome,
-            check,
-            basis: moved,
-        });
+        let (outcome, check, pregnancy) = decide_with(&again, ctx)?;
+        return Ok(ResolvedRange::finish(outcome, check, moved, pregnancy));
     }
-    let (outcome, check) = decide(row, ctx)?;
-    Ok(ResolvedRange {
-        outcome,
-        check,
-        basis: basis.clone(),
-    })
+    let (outcome, check, pregnancy) = decide_with(row, ctx)?;
+    Ok(ResolvedRange::finish(outcome, check, basis.clone(), pregnancy))
 }
 
 /// The basis to read `row`'s printed range in the unit of the value it stores, with the band that
@@ -1560,10 +1873,47 @@ fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(Re
     moved.carried_ucum.clone_from(&row.basis.carried_ucum);
     moved.reexpressed = row.basis.reexpressed;
     moved.unit_cleared = row.basis.unit_cleared;
+    moved.pregnancy_range_sent = row.basis.pregnancy_range_sent;
     Ok(Some((moved, again_pick.cloned())))
 }
 
+#[cfg(test)]
 fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>)> {
+    decide_with(row, ctx).map(|(outcome, check, _)| (outcome, check))
+}
+
+/// The failed range check of a result left unjudged by a recorded pregnancy (issue 432).
+pub fn pregnancy_unjudged_check() -> Check {
+    fail(
+        "range",
+        "range_parse",
+        "the report prints a range for pregnancy and a recorded pregnancy covers this date, but its \
+         trimester is not known: no range is picked"
+            .into(),
+    )
+}
+
+fn decide_with(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>, PregnancyEffect)> {
+    let (outcome, check, unjudged) = decide_outcome(row, ctx)?;
+    let pregnancy = if unjudged {
+        PregnancyEffect::Unjudged
+    } else if check
+        .as_ref()
+        .is_some_and(|c| c.reason.as_deref() == Some("assumed_not_pregnant"))
+        || (row.basis.pregnancy_range_sent_beside()
+            && row.basis.source == BoundsSource::Received
+            && ctx.pregnancy() == Pregnancy::Unknown
+            && !matches!(outcome, RangeOutcome::None))
+    {
+        // a printed range read again, or a received range the source sent beside one for pregnancy
+        PregnancyEffect::Assumed
+    } else {
+        PregnancyEffect::None
+    };
+    Ok((outcome, check, pregnancy))
+}
+
+fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>, bool)> {
     let basis = row.basis;
     let lang = basis.lang.as_str();
     let range_unit = basis.unit.as_deref();
@@ -1572,6 +1922,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
     let mut picked: Option<RefRange> = None;
     let mut operator_hint: Option<RefRange> = None;
     let mut bands: Vec<RefRange> = Vec::new();
+    let mut unjudged = false;
 
     if let Some(pr) = printed {
         if basis.source == BoundsSource::Typed {
@@ -1614,8 +1965,17 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
                     "range_parse",
                     format!("cannot read the range {}", py_repr(pr)),
                 ));
+            } else if ctx.pregnancy_bands_unjudged(&bands) {
+                unjudged = true;
+                check = Some(pregnancy_unjudged_check());
             } else if let Some(r) = pick_range_at(&bands, ctx.sex(), ctx.age_at_precision()).cloned() {
-                check = Some(inverted(&r).unwrap_or_else(|| Check::pass("range")));
+                check = Some(inverted(&r).unwrap_or_else(|| {
+                    if ctx.assumes_not_pregnant(&bands) {
+                        assumed_not_pregnant_check()
+                    } else {
+                        Check::pass("range")
+                    }
+                }));
                 picked = inverted(&r).is_none().then_some(r);
             } else {
                 check = Some(fail(
@@ -1632,6 +1992,29 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
     let received = basis.source == BoundsSource::Received;
     let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
 
+    // received bounds the source sent beside a range for pregnancy: a pregnancy recorded on the
+    // row's date leaves them unjudged, on every re-derivation (the bit is the resource's, never the
+    // last judgement's)
+    if received && basis.pregnancy_range_sent_beside() && ctx.pregnant() && !unjudged {
+        unjudged = true;
+        check = Some(pregnancy_unjudged_check());
+    }
+    if unjudged {
+        // no stored, received or historical range may judge it (a fresh import of the same result
+        // stays unassessed); received bounds stay as evidence
+        let outcome = if received && stored_bounds {
+            RangeOutcome::Received {
+                low: row.ref_low,
+                high: row.ref_high,
+                applies: row_applies,
+                band: None,
+            }
+        } else {
+            RangeOutcome::None
+        };
+        return Ok((outcome, check, true));
+    }
+
     if numeric_value && !crate::units::same_scale(range_unit, row.unit.as_deref()) {
         // a number on another scale, and the range text reads the same in its unit: no cutoff of
         // this range judges it
@@ -1645,7 +2028,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
         } else {
             RangeOutcome::None
         };
-        return Ok((outcome, check));
+        return Ok((outcome, check, false));
     }
 
     if row.fresh {
@@ -1655,13 +2038,13 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
             Some(band) => RangeOutcome::PrintedBand(band),
             None => RangeOutcome::None,
         };
-        return Ok((outcome, check));
+        return Ok((outcome, check, false));
     }
 
     if stored_bounds && received {
         let kept = received_range(row);
         if numeric_value && inverted(&kept).is_none() {
-            return Ok((RangeOutcome::KeptStored(kept), check));
+            return Ok((RangeOutcome::KeptStored(kept), check, false));
         }
         // stored as received; the printed band judges a number, only a text band a text value
         let band = picked.filter(|b| numeric_value || (b.low.is_none() && b.high.is_none()));
@@ -1678,6 +2061,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
                 band,
             },
             check,
+            false,
         ));
     }
 
@@ -1702,11 +2086,11 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
                 }
             };
             if band_derived && (new_band.low.is_some() || new_band.high.is_some()) {
-                return Ok((RangeOutcome::Band(new_band.clone()), check));
+                return Ok((RangeOutcome::Band(new_band.clone()), check, false));
             }
         }
         let r = stored_numeric_range(row, picked.or(operator_hint))?;
-        return Ok((RangeOutcome::KeptStored(r), check));
+        return Ok((RangeOutcome::KeptStored(r), check, false));
     }
 
     // no numeric bounds to keep: none stored, or printed or typed bounds of a text value
@@ -1732,12 +2116,13 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
                 band,
             },
             check,
+            false,
         ));
     }
 
     // a row that stores no numeric bounds never gains them: the band judges it
     let outcome = picked.map_or(RangeOutcome::None, RangeOutcome::PrintedBand);
-    Ok((outcome, check))
+    Ok((outcome, check, false))
 }
 
 /// Received bounds as they judge: both endpoints inclusive, as FHIR defines them (a synthesized
@@ -1944,6 +2329,105 @@ fn sent_ranges(resource: &Value, part: ValuePart, loinc: Option<&str>) -> Result
     Ok(ownhealth_core::fhir::value_part(resource, part, loinc)
         .map(|p| reader(&Value::Object(p.clone())))
         .unwrap_or_default())
+}
+
+/// The basis a received range [`crate::pick_sent_range_in`] picked is stored with: received bounds
+/// are on the scale of the unit sent with them, else on the original FHIR value's unit
+/// (`value_unit`: never a reviewer's edited unit), and on none when marked unitless. When the
+/// endpoints conflicted in scale and the retained text names no unit, the basis is inactive rather
+/// than read in the value's unit. What a reviewer pinned on the row (`prev`) stays.
+fn sent_pick_basis(
+    picked: &crate::SentRange,
+    value_unit: Option<&str>,
+    lang: &str,
+    prev: Option<&RefBasis>,
+) -> RefBasis {
+    let bounds = picked.low.is_some() || picked.high.is_some();
+    let mut basis = if picked.scale_conflict && picked.unit.is_none() {
+        read_basis(BoundsSource::Received, UnitInput::from_stored(value_unit), lang)
+    } else {
+        let unit = if picked.unitless_bounds {
+            None
+        } else {
+            picked
+                .unit
+                .clone()
+                .filter(|_| bounds || picked.scale_conflict)
+                .or_else(|| value_unit.map(String::from))
+        };
+        read_basis(BoundsSource::Received, UnitInput::from_stored(unit.as_deref()), lang)
+    };
+    if picked.inactive || (picked.scale_conflict && picked.unit.is_none()) {
+        basis.inactive = true;
+    }
+    if let Some(prev) = prev {
+        basis.keep_identity = prev.keep_identity;
+        basis.keep_method = prev.keep_method;
+        basis.method_derived = prev.method_derived;
+        basis.carried_ucum.clone_from(&prev.carried_ucum);
+        basis.reexpressed = prev.reexpressed;
+    }
+    basis
+}
+
+/// A stored FHIR row whose untouched received range came from a resource that also sent a range
+/// for pregnancy, with its range picked again as a fresh import of that resource picks it on the
+/// row's date (issue 432). Whether a pregnancy is recorded decides which range applies, so a pass
+/// after a pregnancy is retracted picks the general range a row imported during it never stored,
+/// and a row stored before the importer read pregnancy ranges learns the resource sent one
+/// (`pregnancy_range_sent`). While a recorded pregnancy covers the date nothing is picked, and the
+/// stored row is returned unchanged but for that bit: its bounds stay as evidence. None when the
+/// resource sent no range for pregnancy, the row's part cannot be told, or the importer's reader is
+/// not installed. A range or bounds a reviewer gave are never received ones, so never picked again.
+fn sent_pregnancy_repick(
+    r: &Observation,
+    import_ref: Option<&str>,
+    basis: &RefBasis,
+    ctx: &JudgingContext,
+) -> Result<Option<(Observation, RefBasis)>> {
+    if basis.source != BoundsSource::Received || SENT_RANGES.read().ok().and_then(|r| *r).is_none() {
+        return Ok(None);
+    }
+    let resource = r.source_resource();
+    let part = ValuePart::of_import_ref(import_ref);
+    let ranges = sent_ranges(resource, part, r.loinc.as_deref())?;
+    if !crate::sent_pregnancy_range(&ranges) {
+        return Ok(None);
+    }
+    let mut basis = basis.clone();
+    basis.pregnancy_range_sent = true;
+    // the value's unit as its source sent it, as the importer read it
+    let sent_code = value_ucum(
+        ValueSource::new(true, Some(resource), import_ref, r.loinc.as_deref()),
+        ReviewedUnit::Stored,
+    );
+    let sent_display = ownhealth_core::fhir::value_part(resource, part, r.loinc.as_deref())
+        .and_then(|p| p.get("valueQuantity"))
+        .and_then(|q| q.get("unit").or_else(|| q.get("code")))
+        .and_then(Value::as_str);
+    let value_unit = crate::units::unit_of(sent_code.as_deref(), sent_display);
+    let lang = basis.lang.clone();
+    let picked = crate::pick_sent_range_in(&ranges, ctx, value_unit.as_deref(), &lang);
+    let applies = picked.applies.clone().filter(|a| !a.is_empty()).map(Value::Object);
+    let same = (picked.low, picked.high, picked.text.as_deref(), applies.as_ref())
+        == (
+            r.ref_low,
+            r.ref_high,
+            r.printed_ref_range.as_deref(),
+            r.ref_applies.as_ref(),
+        );
+    if picked == crate::SentRange::default() || same {
+        return Ok(Some((r.clone(), basis)));
+    }
+    let mut row = r.clone();
+    row.ref_low = picked.low;
+    row.ref_high = picked.high;
+    row.printed_ref_range.clone_from(&picked.text);
+    row.ref_applies = applies;
+    let mut repicked = sent_pick_basis(&picked, value_unit.as_deref(), &lang, Some(&basis));
+    repicked.unit_cleared = basis.unit_cleared;
+    repicked.pregnancy_range_sent = true;
+    Ok(Some((row, repicked)))
 }
 
 /// Whether the unit of a kept reference bound is known or cannot be told.
@@ -2444,45 +2928,12 @@ pub fn judge<'c>(
                 .as_ref()
                 .is_none_or(|b| b.source == BoundsSource::Received)
         {
-            let picked = crate::pick_sent_range_in(
-                &sent_ranges(resource, part, obs.loinc.as_deref())?,
-                &ctx,
-                orig_fhir_unit.as_deref(),
-                lang,
-            );
-            let bounds = picked.low.is_some() || picked.high.is_some();
-            // received bounds are on the scale of the unit sent with them, else on the original
-            // FHIR value's unit (never the reviewer's edited unit, and None if marked unitless);
-            // when endpoints conflicted in scale and the retained text names no unit, mark the
-            // basis inactive rather than falling back to the value's unit.
-            let mut basis = if picked.scale_conflict && picked.unit.is_none() {
-                read_basis(
-                    BoundsSource::Received,
-                    UnitInput::from_stored(orig_fhir_unit.as_deref()),
-                    lang,
-                )
-            } else {
-                let unit = if picked.unitless_bounds {
-                    None
-                } else {
-                    picked
-                        .unit
-                        .clone()
-                        .filter(|_| bounds || picked.scale_conflict)
-                        .or_else(|| orig_fhir_unit.clone())
-                };
-                read_basis(BoundsSource::Received, UnitInput::from_stored(unit.as_deref()), lang)
-            };
-            if picked.inactive || (picked.scale_conflict && picked.unit.is_none()) {
-                basis.inactive = true;
-            }
-            if let Some(prev) = obs.ref_basis.as_ref() {
-                basis.keep_identity = prev.keep_identity;
-                basis.keep_method = prev.keep_method;
-                basis.method_derived = prev.method_derived;
-                basis.carried_ucum.clone_from(&prev.carried_ucum);
-                basis.reexpressed = prev.reexpressed;
-            }
+            let ranges = sent_ranges(resource, part, obs.loinc.as_deref())?;
+            let picked = crate::pick_sent_range_in(&ranges, &ctx, orig_fhir_unit.as_deref(), lang);
+            let mut basis = sent_pick_basis(&picked, orig_fhir_unit.as_deref(), lang, obs.ref_basis.as_ref());
+            // the resource sent a range for pregnancy: the judge decides on the new date whether
+            // it is assumed away or leaves the row unjudged (issue 432)
+            basis.pregnancy_range_sent = crate::sent_pregnancy_range(&ranges);
             obs.ref_low = picked.low;
             obs.ref_high = picked.high;
             obs.printed_ref_range = picked.text;
@@ -2569,6 +3020,9 @@ pub fn judge<'c>(
                     b.keep_identity = basis.keep_identity;
                     b.keep_method = basis.keep_method;
                     b.method_derived = basis.method_derived;
+                    // the resource's fact, never the last judgement's (issue 432): the judge decides
+                    // again on this edit whether it is assumed away or leaves the row unjudged
+                    b.pregnancy_range_sent = basis.pregnancy_range_sent_beside();
                     b.carried_ucum = basis.carried_ucum;
                     b.reexpressed = basis.reexpressed;
                     b.unit_cleared = basis.unit_cleared;
@@ -2902,8 +3356,27 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             }
         };
         // rederive stores the row's own timing again, so it judges on that timing's date
-        let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
-        let resolved = resolve_stored_range(&RangeInput::stored(r, &basis, source.as_deref()), &ctx)?;
+        let ctx = JudgingContext::of_profile(
+            &mut *conn,
+            r.profile_id,
+            r.timing(),
+            row.sex_at_birth.as_deref(),
+            row.birth_date,
+        )
+        .await?;
+        // a received range sent beside one for pregnancy is picked again from the resource, as a
+        // fresh import picks it now (issue 432)
+        let repicked = if fhir_import {
+            sent_pregnancy_repick(r, row.src_import_ref.as_deref(), &basis, &ctx)?
+        } else {
+            None
+        };
+        let (ranged, basis) = match repicked {
+            Some((ranged, basis)) => (Some(ranged), basis),
+            None => (None, basis),
+        };
+        let ranged = ranged.as_ref().unwrap_or(r);
+        let resolved = resolve_stored_range(&RangeInput::stored(ranged, &basis, source.as_deref()), &ctx)?;
         let received = received(&r.accepted_by, row.src_kind.as_deref());
         let (derived, method_derived) = if basis.keep_identity {
             // Reviewer-chosen analyte identity (e.g. archive approval or proposal accept): keep
@@ -2983,7 +3456,13 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         };
         let mut basis_now = resolved.basis().clone();
         basis_now.method_derived = !basis_now.keep_method && method_derived;
-        let changed = diff(r, &derived, &resolved, &basis_now);
+        let mut changed = diff(r, &derived, &resolved, &basis_now);
+        if ranged.printed_ref_range != r.printed_ref_range {
+            changed.insert(
+                "printed_ref_range".into(),
+                json!([r.printed_ref_range, ranged.printed_ref_range]),
+            );
+        }
         if changed.is_empty() {
             continue;
         }
@@ -2994,7 +3473,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             printed_name: r.printed_name.clone(),
             printed_value: r.printed_value.clone(),
             printed_unit: r.printed_unit.clone(),
-            printed_ref_range: r.printed_ref_range.clone(),
+            printed_ref_range: ranged.printed_ref_range.clone(),
             printed_flag: r.printed_flag.clone(),
             value_num: r.value_num,
             value_cmp: r.value_cmp.clone(),
@@ -3267,6 +3746,35 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
             queued += 1;
         }
     }
+    // A pregnancy recorded, corrected or retracted queues its profile's re-derivation (migration
+    // 1880). One that ran out of retries left rows judged on the old pregnancy record although
+    // their version is current, so the check above never finds them: the profile is queued again,
+    // unless a re-derivation of it was queued or ran since (issue 432).
+    let stale: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct (d.payload->>'profile_id')::uuid from job d \
+         where d.kind = 'normalize.rederive' and d.state = 'dead' \
+         and d.dedupe_key like 'normalize.rederive:pregnancy:%' and d.payload->>'profile_id' is not null \
+         and not exists (select 1 from job j where j.kind = 'normalize.rederive' and j.id > d.id \
+           and j.state in ('queued', 'running', 'done') \
+           and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = d.payload->>'profile_id'))",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for pid in stale {
+        let key = format!("normalize.rederive:pregnancy:{pid}:repair");
+        let payload = json!({"profile_id": pid.to_string()});
+        if jobs::enqueue(
+            &mut tx,
+            "normalize.rederive",
+            &payload,
+            jobs::EnqueueOptions::dedupe(&key),
+        )
+        .await?
+        .is_some()
+        {
+            queued += 1;
+        }
+    }
     tx.commit().await?;
     Ok(queued)
 }
@@ -3294,6 +3802,8 @@ mod tests {
             unit: None,
             lang: "en".into(),
             inactive: false,
+            assumed_not_pregnant: false,
+            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: Some(c.into()),
             reexpressed: false,
@@ -3747,6 +4257,8 @@ mod tests {
             unit: Some("mg/dL".into()),
             lang: "en".into(),
             inactive: false,
+            assumed_not_pregnant: false,
+            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,

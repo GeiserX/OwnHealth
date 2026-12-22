@@ -3388,3 +3388,279 @@ async fn a_label_approval_waits_for_a_move_or_retraction_of_its_document_and_app
     }
     Ok(())
 }
+
+/// Issue 432: an agent that may not read reproductive facts (no `read:sensitive`) gets the same
+/// checks for a correction dated inside a recorded pregnancy as for one dated outside it: it is
+/// judged as if no pregnancy were recorded, so `range_parse` never tells it the pregnancy.
+#[tokio::test]
+async fn a_correction_proposal_never_tells_an_agent_without_sensitive_read_of_a_pregnancy() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    let mut stored = Vec::new();
+    for at in ["2025-06-15T12:00:00Z", "2025-06-16T12:00:00Z"] {
+        let row = ObservationIn::from_json(json!({
+            "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic banded marker", "printed_value": "18", "printed_unit": "mg/dL",
+            "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+            "alias_group": "synthetic_banded_marker", "derivation_version": "test", "effective_at": at
+        }))?;
+        let committed = commit_observation(
+            &mut conn,
+            &row,
+            &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+            CommitOptions::new("person"),
+        )
+        .await?;
+        stored.push(committed.id);
+    }
+    log::add(
+        &mut conn,
+        kinds::PREGNANCY_EPISODE,
+        pid,
+        json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    drop(conn);
+    let mcp = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "write:propose"])).await?)
+        .await?;
+    let codes = |queued: &Value| -> Vec<String> {
+        queued["data"]["checks"]
+            .as_array()
+            .map(|c| {
+                c.iter()
+                    .map(|c| c["code"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // the control: a date no pregnancy covers
+    let outside = propose_correction(&mcp, stored[0], json!({"timing": {"date": "2025-06-20"}}))
+        .await?
+        .ok();
+    let inside = propose_correction(&mcp, stored[1], json!({"timing": {"date": "2026-04-10"}}))
+        .await?
+        .ok();
+    assert!(!codes(&inside).contains(&"range_parse".to_string()), "{inside}");
+    assert_eq!(codes(&inside), codes(&outside), "{inside} {outside}");
+    Ok(())
+}
+
+/// `text`, a JSON answer, with what must differ between two databases for the same data replaced,
+/// and nothing else: each UUID (row ids) becomes `<uuid>`; each value of a `src` field (the source
+/// id) becomes `<src>` and each value of a `version` field (an HMAC of the row id under the token's
+/// id, so random per database) becomes `<version>`, wherever they appear, the text line included;
+/// each RFC 3339 instant (`generated_at`, `recorded_at`) becomes `<instant>`. Field names, counts,
+/// order and every other value are compared as sent.
+fn ids_normalized(text: &str) -> anyhow::Result<String> {
+    let parsed: Value = serde_json::from_str(text)?;
+    let mut text = text.to_owned();
+    for (key, prefix, mark) in [("src", "src_", "<src>"), ("version", "version_", "<version>")] {
+        let mut values = std::collections::BTreeSet::new();
+        field_values(&parsed, key, prefix, &mut values);
+        for value in values {
+            text = text.replace(&value, mark);
+        }
+    }
+    let uuid = regex::Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")?;
+    let instant = regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")?;
+    let text = uuid.replace_all(&text, "<uuid>");
+    Ok(instant.replace_all(&text, "<instant>").into_owned())
+}
+
+/// Every string value of a `key` field anywhere in `v` that starts with `prefix`.
+fn field_values(v: &Value, key: &str, prefix: &str, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                match child {
+                    Value::String(s) if k == key && s.starts_with(prefix) => {
+                        out.insert(s.clone());
+                    }
+                    _ => field_values(child, key, prefix, out),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|child| field_values(child, key, prefix, out)),
+        _ => {}
+    }
+}
+
+/// What one pregnancy scenario of [`a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy`]
+/// gave: the agent's answer, its observation search after approval (as sent, with only ids and
+/// instants normalized), the stored proposal, the row its approval stored, and the flag a token
+/// with `read:sensitive` reads.
+struct ProposedInPregnancy {
+    answer: Value,
+    search: String,
+    searched_flag: Option<Value>,
+    stored_checks: Value,
+    row: (Option<String>, Option<bool>, Vec<String>),
+    sensitive_flag: Option<Value>,
+}
+
+/// The same data for Alex in both scenarios, inserted in the same order; `pregnant` adds only a
+/// pregnancy covering the result's date.
+async fn propose_in_pregnancy(pregnant: bool) -> anyhow::Result<ProposedInPregnancy> {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    let row = ObservationIn::from_json(json!({
+        "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+        "printed_name": "Synthetic banded marker", "printed_value": "18", "printed_unit": "mg/dL",
+        "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+        "alias_group": "synthetic_banded_marker", "derivation_version": "test",
+        "effective_at": "2026-04-10T12:00:00Z"
+    }))?;
+    let stored = commit_observation(
+        &mut conn,
+        &row,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    if pregnant {
+        log::add(
+            &mut conn,
+            kinds::PREGNANCY_EPISODE,
+            pid,
+            json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+                .as_object()
+                .unwrap_or_else(|| panic!("object")),
+            &[],
+            &SrcRef::New(SrcIn::manual(None)),
+            &WriteOptions::new("person", true),
+        )
+        .await?;
+    }
+    drop(conn);
+    // an agent without read:sensitive
+    let mcp = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "write:propose"])).await?)
+        .await?;
+    // 22 is inside the band for women and outside the band for pregnancy
+    let queued = propose_correction(&mcp, stored.id, json!({"value": "22"})).await?.ok();
+    let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
+    let stored_checks: Value = sqlx::query_scalar("select payload->'checks' from review_item where id = $1")
+        .bind(proposal)
+        .fetch_one(&w.db.pool)
+        .await?;
+    let mut answer = queued["data"].clone();
+    if let Some(answer) = answer.as_object_mut() {
+        answer.shift_remove("proposal_id");
+        answer.shift_remove("review_url");
+    }
+    // a person approves it; no re-derivation job runs before the row is read
+    let corrected = accept_correction(&w, queued).await?;
+    let row: (Option<String>, Option<bool>, Vec<String>) = sqlx::query_as(
+        "select interpretation, (ref_basis->>'assumed_not_pregnant')::boolean, sensitivity \
+         from observation where id = $1",
+    )
+    .bind(corrected)
+    .fetch_one(&w.db.pool)
+    .await?;
+    // the agent reads the result back
+    let search_args = json!({"profile": "alex", "query": "Synthetic banded marker", "detail": "full"});
+    let search = mcp.call("search_observations", search_args.clone()).await?;
+    assert!(!search.is_error, "{}", search.sc);
+    // a token with read:sensitive reads the row as stored
+    let full = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "read:sensitive"])).await?)
+        .await?
+        .call("search_observations", search_args)
+        .await?
+        .ok();
+    Ok(ProposedInPregnancy {
+        answer,
+        searched_flag: first_flag(&search.sc["data"]),
+        sensitive_flag: first_flag(&full["data"]),
+        search: ids_normalized(&dumps(&search.raw))?,
+        stored_checks,
+        row,
+    })
+}
+
+/// The `flag` of the first result in a search answer's data (null when it has none), or none when
+/// the answer holds no result.
+fn first_flag(data: &Value) -> Option<Value> {
+    fn go(v: &Value) -> Option<Value> {
+        match v {
+            Value::Object(m) if m.contains_key("value") && m.contains_key("date") => {
+                Some(m.get("flag").cloned().unwrap_or(Value::Null))
+            }
+            Value::Object(m) => m.values().find_map(go),
+            Value::Array(a) => a.iter().find_map(go),
+            _ => None,
+        }
+    }
+    go(data)
+}
+
+/// Issue 432: an agent without `read:sensitive` is shown a judgement made without a recorded
+/// pregnancy, but what is stored, the proposal for the reviewer and the row its approval stores, is
+/// judged with the pregnancy the profile records. The two scenarios differ only by that pregnancy.
+/// The agent's answer is the same, and so is its observation search of the row, byte for byte once
+/// ids and instants are normalized: it reads the row unassessed in both. A token with
+/// `read:sensitive` reads each row as stored.
+#[tokio::test]
+async fn a_correction_proposal_is_stored_judged_with_the_recorded_pregnancy() -> R {
+    let pregnant = propose_in_pregnancy(true).await?;
+    let control = propose_in_pregnancy(false).await?;
+    // what the agent is shown does not depend on the pregnancy
+    assert_eq!(pregnant.answer, control.answer, "the answer tells the pregnancy apart");
+    // the control is judged on the band for women and says what it assumed
+    assert_eq!(control.row.0.as_deref(), Some("N"), "{:?}", control.row);
+    assert_eq!(control.row.1, Some(true), "{:?}", control.row);
+    // the pregnancy's row: no band judges it, and it says no assumption
+    assert_eq!(pregnant.row.0, None, "judged on the band for women: {:?}", pregnant.row);
+    assert_ne!(
+        pregnant.row.1,
+        Some(true),
+        "stored as assumed not pregnant: {:?}",
+        pregnant.row
+    );
+    // neither row gains a label: no row is hidden because a pregnancy judged it
+    assert!(
+        pregnant.row.2.is_empty() && control.row.2.is_empty(),
+        "{:?} {:?}",
+        pregnant.row,
+        control.row
+    );
+    // the reviewer's card carries the check judged with the pregnancy
+    assert!(
+        pregnant
+            .stored_checks
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c["code"] == "range_parse")),
+        "{}",
+        pregnant.stored_checks
+    );
+    assert_eq!(control.stored_checks, json!([]));
+    // the agent's read of the row is the same, byte for byte
+    assert_eq!(
+        pregnant.search, control.search,
+        "the observation search tells the pregnancy apart"
+    );
+    // and shows the row unassessed: found, with no flag
+    assert_eq!(control.searched_flag, Some(Value::Null), "{}", control.search);
+    // a token with read:sensitive reads each row as stored: the data did not change
+    assert_eq!(control.sensitive_flag, Some(json!("N")));
+    assert_eq!(pregnant.sensitive_flag, Some(Value::Null));
+    Ok(())
+}
