@@ -135,14 +135,14 @@ pub fn pregnancy_band_could_judge(
     if known_sex(sex_at_birth) == Some("male") {
         return false;
     }
-    let bands_in = |lang: &str, unit: Option<&str>| {
-        printed_ref_range
-            .filter(|pr| !pr.trim().is_empty())
-            .and_then(|pr| parse_range(pr, lang, unit).ok())
-            .is_some_and(|bands| bands.iter().any(crate::text::is_pregnancy_band))
+    // the status reads every result of a profile through here: only a range that names a pregnancy
+    // is parsed
+    let named = || printed_ref_range.filter(|pr| crate::text::names_pregnancy(pr));
+    let banded = |pr: &str, lang: &str, unit: Option<&str>| {
+        parse_range(pr, lang, unit).is_ok_and(|bands| bands.iter().any(crate::text::is_pregnancy_band))
     };
     let Some(basis) = basis else {
-        return tables::LANGS.into_iter().any(|lang| bands_in(lang, None));
+        return named().is_some_and(|pr| tables::LANGS.into_iter().any(|lang| banded(pr, lang, None)));
     };
     if basis.pregnancy_range_sent {
         return true;
@@ -151,7 +151,7 @@ pub fn pregnancy_band_could_judge(
         // a typed range is one band, never one for pregnancy
         return false;
     }
-    bands_in(basis.lang.as_str(), basis.unit.as_deref())
+    named().is_some_and(|pr| banded(pr, basis.lang.as_str(), basis.unit.as_deref()))
 }
 
 /// Whether a reader who may not read `row`'s sensitive results (no `read:sensitive` for its

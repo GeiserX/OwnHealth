@@ -486,6 +486,16 @@ pub fn looks_like_range(printed: &str) -> bool {
 const SEX_MALE: &str = r"hombres?|varon(?:es)?|masculino|male|men|maenner|manner|mann|hommes?";
 const SEX_FEMALE: &str = r"mujer(?:es)?|femenino|female|women|frauen|frau|femmes?";
 const PREG: &str = r"embarazo|embarazada|gestacion|pregnan\w*|schwanger\w*|grossesse|enceinte|\d\s*(?:er|o|º|ª|st|nd|rd)?\s*trimest\w*";
+/// Every alternative of [`PREG`] holds one of these, so a text without them has no band for pregnancy.
+const PREG_STEMS: [&str; 7] = [
+    "embaraz",
+    "gestacion",
+    "pregnan",
+    "schwanger",
+    "grossesse",
+    "enceinte",
+    "trimest",
+];
 const ADULT: &str = r"adultos|adults?|erwachsene|adultes";
 const CHILD: &str = r"ninos|children|kinder|enfants";
 const YEARS: &str = r"(?:anos|years?|y|jahre|ans)\b";
@@ -765,6 +775,13 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
 /// True when a band applies to pregnancy (`1er trimestre`, `pregnancy`): its `applies_to` says so.
 pub fn is_pregnancy_band(r: &RefRange) -> bool {
     truthy(r.applies_to.get("pregnancy"))
+}
+
+/// Whether a printed range names a pregnancy at all. When it does not, no reading of it, in any
+/// language, has a band for one ([`is_pregnancy_band`]), so a reader of many results need not parse it.
+pub(crate) fn names_pregnancy(printed: &str) -> bool {
+    let text = fold(printed);
+    PREG_STEMS.iter().any(|stem| text.contains(stem))
 }
 
 fn truthy(v: Option<&Value>) -> bool {
@@ -1183,6 +1200,43 @@ pub fn flag_disagrees(printed: Option<&str>, computed: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reading thousands of results parses only the ranges that name a pregnancy, so every range that
+    /// parses to a band for one must name it.
+    #[test]
+    fn every_range_with_a_band_for_pregnancy_names_it() {
+        let labels = [
+            "Embarazo",
+            "EMBARAZADA",
+            "Gestación",
+            "Pregnancy",
+            "Pregnant",
+            "Schwangere",
+            "Schwangerschaft",
+            "Grossesse",
+            "Enceinte",
+            "1er trimestre",
+            "2 º Trimestre",
+            "3rd trimester",
+        ];
+        for lang in crate::tables::LANGS {
+            for label in labels {
+                for printed in [format!("{label}: 11 - 14"), format!("12 - 16\n{label}:\n11 - 14")] {
+                    let bands = parse_range(&printed, lang, None);
+                    assert!(bands.iter().any(is_pregnancy_band), "{lang} {printed:?}: {bands:?}");
+                    assert!(names_pregnancy(&printed), "{lang} {printed:?}");
+                }
+            }
+        }
+        for printed in [
+            "40-80",
+            "Mujeres: 12,0-16,0 g/dL; Hombres: 13,5-17,5 g/dL",
+            "Adults: < 5",
+            "",
+        ] {
+            assert!(!names_pregnancy(printed), "{printed:?}");
+        }
+    }
 
     #[test]
     fn a_text_result_is_judged_on_the_code_its_columns_read_as() {
