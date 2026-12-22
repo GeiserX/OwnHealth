@@ -125,7 +125,8 @@
 	// Each marker's status word from the dashboard (lane E). A marker the dashboard does not show has none:
 	// its row reads the lab's flag, else Unassessed, as the detail page does (every list row is a stored result).
 	const statusOf = $derived(new Map((dash.data?.systems ?? []).flatMap((s) => (s.withheld ? [] : s.markers.map((m) => [m.alias_group, m.status] as const)))));
-	// #452: what that status assumed about the person (not pregnant), said beside it.
+	// #452: what that status assumed about the person (not pregnant), said beside it. A row that reads the
+	// stored flag instead takes the assumption of that same result.
 	const assumedOf = $derived(new Map((dash.data?.systems ?? []).flatMap((s) => (s.withheld ? [] : s.markers.map((m) => [m.alias_group, m.assumptions] as const)))));
 	// An unknown code is not an outage: there is nothing to retry.
 	const unknown = $derived(trends.error instanceof ApiError && trends.error.status === 404 && trends.error.code === 'unknown');
@@ -326,7 +327,7 @@
 							</td>
 							<td>
 								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} hasData={true} /><AssumedNote compact list={assumedOf.get(g.latest.alias_group)} />
-								{:else if g.latest.interpretation}<LabFlagChip code={g.latest.interpretation} />
+								{:else if g.latest.interpretation}<LabFlagChip code={g.latest.interpretation} /><AssumedNote compact list={g.latest.assumptions} />
 								{:else if !dash.data && dash.loading}<span class="dim" role="status">{t('loading')}</span>
 								{:else if !dash.data && dash.error}<span class="dim" title={t('h1_na')}>?</span>
 								{:else}<StatusChip status="nodata" hasData={true} />{/if}
@@ -387,8 +388,8 @@
 							</div>
 						{/if}
 					</div>
-					<!-- #452: what the status above assumed (the dashboard's marker, else the last point's own status) -->
-					<AssumedNote list={marker ? marker.assumptions : last.status && last.status !== 'nodata' ? last.assumptions : null} />
+					<!-- #452: what the status above assumed (the dashboard's marker, else the last point's own status or flag) -->
+					<AssumedNote list={marker ? marker.assumptions : (last.status && last.status !== 'nodata') || last.flag ? last.assumptions : null} />
 					{#if geo && numPts.length}
 					<div class="legend" style="margin:2px 0 2px">
 						<span><i style="width:9px;height:9px;border-radius:50%;background:{C.ok}"></i>{t('h1_lg_ok')}</span>
@@ -507,7 +508,7 @@
 									<td>{p.lab ?? '—'}</td>
 									<td>
 										{#if p.status && p.status !== 'nodata'}<StatusChip status={p.status} /><AssumedNote compact list={p.assumptions} />
-										{:else if p.flag}<LabFlagChip code={p.flag} />
+										{:else if p.flag}<LabFlagChip code={p.flag} /><AssumedNote compact list={p.assumptions} />
 										{:else}<span class="dim">—</span>{/if}
 									</td>
 									<td><SourceChip label={p.src_label ?? p.src} src={p.src} onopen={openSource} /></td>
