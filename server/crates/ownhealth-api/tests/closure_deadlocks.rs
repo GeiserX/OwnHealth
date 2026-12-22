@@ -320,7 +320,7 @@ async fn a_profile_deletion_and_a_closure_with_two_tokens_for_it_both_finish() -
     for (i, id) in ids.iter().rev().enumerate() {
         sqlx::query(
             "insert into api_token (id, user_id, label, prefix, secret_sha256, scopes, profile_ids, expires_at) \
-             values ($1, $2, 'Synthetic', $3, sha256('synthetic'), '{read:summary}', array[$4], \
+             values ($1, $2, 'Synthetic', $3, sha256(convert_to($3, 'UTF8')), '{read:summary}', array[$4], \
              now() + interval '1 day')",
         )
         .bind(id)
