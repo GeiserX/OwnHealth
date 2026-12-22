@@ -1316,6 +1316,136 @@ async fn batch_approval_counts_every_pdf_row_with_only_one_citation() -> R {
     Ok(())
 }
 
+/// Re-derivation moves a queued PDF row on with the saved reading it matches (#424). Both carry
+/// the derived layer of an older normalizer, here an older analyte group. Rederive derives the
+/// saved reading again; the queued row must follow, or it no longer matches and cannot cite it.
+#[tokio::test]
+async fn rederive_keeps_a_queued_pdf_row_matching_the_reading_it_cites() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    let app = app().await?;
+    let saved = saved_lab(&app, "92").await?;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected: "14/09/2026",
+        report_id: "LN-REDERIVE",
+        pages: vec![vec![LabRow::new("Glucosa", "92", "mg/dL", "")]],
+    });
+    let id = upload_archive_pdf(&app, &pdf).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    // saved rows are immutable: the test bypasses the trigger to plant the older derivation
+    let mut tx = app.rt.pool.begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update observation set alias_group = 'glucose_legacy' where id = $1")
+        .bind(saved)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{observation,alias_group}', '\"glucose_legacy\"') \
+         where document_id = $1 and payload->'archive_pdf' = 'true'::jsonb",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let mut tx = app.rt.pool.begin().await?;
+    let changed = ownhealth_normalize::rederive(&mut tx, Some(app.family.profile("alex")), None).await?;
+    tx.commit().await?;
+    assert_eq!(changed, 1, "rederive moves the saved reading back to its group");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    assert_eq!(app.count("select count(*) from observation_link").await?, 1);
+    Ok(())
+}
+
+/// An older worker of the same derivation version moved the saved reading on and left the queued
+/// PDF row on the old tables (#424). No saved reading is outdated, so the start must queue the
+/// profile for its queued rows, until a worker that derives them again has run it.
+#[tokio::test]
+async fn a_start_queues_the_rows_an_older_worker_left_on_the_old_tables() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected: "14/09/2026",
+        report_id: "LN-UPGRADE",
+        pages: vec![vec![LabRow::new("Glucosa", "92", "mg/dL", "")]],
+    });
+    let id = upload_archive_pdf(&app, &pdf).await?;
+    let path = format!("/documents/{id}/archive");
+    sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{observation,alias_group}', '\"glucose_legacy\"') \
+         where document_id = $1 and payload->'archive_pdf' = 'true'::jsonb",
+    )
+    .bind(id)
+    .execute(&app.rt.pool)
+    .await?;
+    let alex = app.family.profile("alex");
+    let key = format!(
+        "normalize.rederive:{}:{alex}",
+        ownhealth_normalize::derivation_version()
+    );
+    // the older worker's job: done for this version, without the queued rows
+    sqlx::query(
+        "insert into job (queue, kind, payload, dedupe_key, state, finished_at, result) \
+         values ('core', 'normalize.rederive', $2, $1, 'done', now(), \
+         jsonb_build_object('changed', 1, 'derivation_version', $3::text))",
+    )
+    .bind(&key)
+    .bind(json!({"profile_id": alex.to_string()}))
+    .bind(ownhealth_normalize::derivation_version())
+    .execute(&app.rt.pool)
+    .await?;
+    let queued = || async {
+        let n: i64 = sqlx::query_scalar("select count(*) from job where dedupe_key = $1 and state = 'queued'")
+            .bind(&key)
+            .fetch_one(&app.rt.pool)
+            .await?;
+        anyhow::Ok(n)
+    };
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_normalize::enqueue_outdated(&mut conn).await?;
+    assert_eq!(
+        queued().await?,
+        1,
+        "the start queues the profile for its queued PDF rows"
+    );
+    // the job runs on this worker: the queued row matches the saved reading again
+    let mut tx = app.rt.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+    tx.commit().await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    // done by a worker that derives the queued rows again: a later start queues nothing more
+    sqlx::query(
+        "update job set state = 'done', finished_at = now(), result = jsonb_build_object('changed', 0, \
+         'derivation_version', $2::text, 'archive_rows', 'refreshed', 'pregnancy', 'judged') \
+         where dedupe_key = $1 and state = 'queued'",
+    )
+    .bind(&key)
+    .bind(ownhealth_normalize::derivation_version())
+    .execute(&app.rt.pool)
+    .await?;
+    ownhealth_normalize::enqueue_outdated(&mut conn).await?;
+    assert_eq!(queued().await?, 0, "a job that refreshed the queued rows is enough");
+    Ok(())
+}
+
 async fn sidecar_path(app: &App, rows: &[Value]) -> anyhow::Result<String> {
     let (status, sidecar) = sidecar_upload(app, rows).await?;
     assert_eq!(status, StatusCode::OK, "{sidecar}");

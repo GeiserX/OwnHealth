@@ -53,6 +53,10 @@ pub struct ManualBuildIn<'a> {
     pub loinc: Option<&'a str>,
     pub value_code: Option<&'a str>,
     pub previous: Option<&'a Observation>,
+    /// Whether the writer may read the profile's reproductive facts. The row is always judged with
+    /// them, a recorded pregnancy included; one who may not read them gets back the warnings of a
+    /// judgement without a recorded pregnancy, so none tells a date a pregnancy covers (issue 432).
+    pub reproductive_facts: bool,
     /// A correction that says the value has no reference range: the previous range, its bounds and
     /// the flag they gave are not carried over.
     pub clear_range: bool,
@@ -218,6 +222,23 @@ pub async fn prepare_manual_observation(
     conn: &mut PgConnection,
     input: &ManualBuildIn<'_>,
 ) -> Result<PreparedManualObservation> {
+    // what is stored is judged with every fact of the profile, a recorded pregnancy included
+    let mut prepared = prepare_judged(&mut *conn, input, true).await?;
+    if !input.reproductive_facts {
+        // a writer who may not read those facts gets the warnings of a judgement without a recorded
+        // pregnancy: the same inside and outside one (issue 432). Nothing of it is stored.
+        prepared.warnings = prepare_judged(conn, input, false).await?.warnings;
+    }
+    Ok(prepared)
+}
+
+/// [`prepare_manual_observation`] judged with the profile's reproductive facts (`facts`), or as if
+/// no pregnancy were recorded.
+async fn prepare_judged(
+    conn: &mut PgConnection,
+    input: &ManualBuildIn<'_>,
+    facts: bool,
+) -> Result<PreparedManualObservation> {
     if let Some(why) = future(input.timing.at(), Utc::now()) {
         return Err(Error::Invalid(why.into()));
     }
@@ -280,7 +301,10 @@ pub async fn prepare_manual_observation(
             .fetch_optional(&mut *conn)
             .await?
             .unwrap_or_default();
-    let ctx = normalize::JudgingContext::new(input.timing, sex.as_deref(), birth_date);
+    let ctx =
+        normalize::JudgingContext::of_profile(&mut *conn, input.profile_id, input.timing, sex.as_deref(), birth_date)
+            .await?
+            .with_reproductive_facts(facts);
 
     let (printed_value, value_num, value_cmp, text_code, value_text) = match &parsed_value {
         Some(ManualValueKind::Numeric {
@@ -563,6 +587,8 @@ pub async fn add_manual_observation_with_warnings(
             loinc: m.loinc,
             value_code: m.value_code,
             previous: previous.as_ref(),
+            // the person writes on their own behalf here, with every fact of the profile
+            reproductive_facts: true,
             clear_range: false,
         },
     )

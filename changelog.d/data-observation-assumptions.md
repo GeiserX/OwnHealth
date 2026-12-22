@@ -1,0 +1,3 @@
+### Added
+- A lab result judged on the general range because no pregnancy was recorded now says so wherever it is read: the observation list, the trend points, the dashboard marker rows and the MCP observation rows carry `assumptions: ["not_pregnant"]`. A result that assumed nothing carries no such key (#452).
+- A result a band for pregnancy could judge carries no such tag where it is read unassessed: in the list, the trend and the MCP rows for a reader without reproductive access, and in the dashboard marker rows for every reader. What a result assumed would otherwise tell a pregnancy apart (#432).

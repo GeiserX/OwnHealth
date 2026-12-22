@@ -52,8 +52,8 @@ async fn appointment_lifecycle_links_visit_and_enforces_immutability() -> R {
     let sam = f.profile("sam");
     let src = manual_src(&f, alex);
 
-    let starts = DateTime::parse_from_rfc3339("2027-02-12T10:30:00+01:00")?;
-    let ends = DateTime::parse_from_rfc3339("2027-02-12T11:15:00+01:00")?;
+    let starts = DateTime::parse_from_rfc3339("2025-02-12T10:30:00+01:00")?;
+    let ends = DateTime::parse_from_rfc3339("2025-02-12T11:15:00+01:00")?;
 
     // Add a planned appointment with a 4,000-character prep note (exact boundary).
     let max_prep = "a".repeat(MAX_PREP_LEN);
@@ -344,7 +344,7 @@ async fn sensitivity_hides_rows_and_linked_ids() -> R {
     let f = family(&mut c).await?;
     let alex = f.profile("alex");
     let src = manual_src(&f, alex);
-    let starts = DateTime::parse_from_rfc3339("2027-03-01T09:00:00+01:00")?;
+    let starts = DateTime::parse_from_rfc3339("2025-03-01T09:00:00+01:00")?;
 
     // Sensitive visit.
     let mut sensitive_common = Common::new(alex);
@@ -451,7 +451,7 @@ async fn live_care_link_reads_see_records_committed_after_transaction_start() ->
         &RecordIn::from_json(
             "visit",
             serde_json::json!({
-                "profile_id": pid, "period_start": "2027-02-20T14:00:00Z",
+                "profile_id": pid, "period_start": "2025-02-20T14:00:00Z",
             }),
         )?,
         &src,

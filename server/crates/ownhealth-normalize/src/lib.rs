@@ -44,12 +44,15 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
-    ValueSource, add_alias, age_at, carried_ucum_for, derive_canonical_fields, enqueue_outdated, explicit_ucum,
-    has_fhir_bounds, judge, known_sex, normalize_correction, normalize_correction_edited, normalize_pdf_row,
-    normalize_received_row, normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text, range_language,
-    read_basis, received, rederive, register, register_sent_ranges, report_provider, resolve_stored_range,
-    resource_language, row_received, stored_basis, stored_value_ucum, value_ucum,
+    AliasIn, BoundsSource, JudgingContext, Pregnancy, PregnancyEffect, RangeInput, RangeOutcome, RefBasis,
+    ResolvedRange, ReviewedUnit, ValueSource, add_alias, age_at, assumed_not_pregnant_check, carried_ucum_for,
+    derive_canonical_fields, enqueue_outdated, explicit_ucum, has_fhir_bounds, judge, known_sex, normalize_correction,
+    normalize_correction_edited, normalize_pdf_row, normalize_pdf_row_without_pregnancy, normalize_received_row,
+    normalize_received_row_with_facts, normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text,
+    pregnancy_assessment_withheld, pregnancy_band_could_judge, pregnancy_unjudged_check, range_language, read_basis,
+    received, rederive, register, register_sent_ranges, report_provider, resolve_stored_range, resource_language,
+    row_received, stored_basis, stored_value_ucum, value_ucum, withhold_assessment, withhold_fhir_assessment,
+    withhold_held_assessment, withhold_pregnancy_assessments,
 };
 pub use units::UnitInput;
 
@@ -224,6 +227,8 @@ pub struct Received {
     /// The sex and age the sent range applies to, when the source sent several ranges and one was
     /// picked for this row by them.
     pub ref_applies: Option<Value>,
+    /// The source sent a range that depends on a pregnancy ([`sent_pregnancy_range`]).
+    pub pregnancy_range_sent: bool,
     /// True when the sent range's endpoints were on conflicting scales (so retained text must not
     /// be judged in the value's unit).
     pub scale_conflict: bool,
@@ -247,7 +252,8 @@ pub struct SentRange {
     /// UCUM code and display unit). The two endpoints share it: a pair on two scales is sent no
     /// numeric bounds here (they stay in the stored resource).
     pub unit: Option<String>,
-    /// What the range applies to, as `ref_applies` keys (`sex`, `age_min`, `age_max` in years);
+    /// What the range applies to, as `ref_applies` keys (`sex`, `age_min`, `age_max` in years, and
+    /// `pregnancy`: true for a range for pregnancy, false for one for people who are not pregnant);
     /// empty for everyone. None when it applies to something the importer cannot read (an
     /// `appliesTo` other than a sex, an age in an unknown unit), so it can never be picked.
     pub applies: Option<serde_json::Map<String, Value>>,
@@ -274,6 +280,44 @@ pub fn pick_sent_range(sent: &[SentRange], ctx: &JudgingContext) -> SentRange {
     pick_sent_range_in(sent, ctx, None, "en")
 }
 
+/// Whether judging on `picked`, the range [`pick_sent_range_in`] picked from `sent`, assumes the
+/// person is not pregnant: a range applies (with bounds or as text only), the source also sent one
+/// for pregnancy, and nothing records whether she is (issue 432). The importer then carries
+/// [`assumed_not_pregnant_check`], as the printed path does.
+pub fn sent_assumes_not_pregnant(sent: &[SentRange], picked: &SentRange, ctx: &JudgingContext) -> bool {
+    sent_pregnancy_effect(sent, picked, ctx) == PregnancyEffect::Assumed
+}
+
+/// What a recorded or unknown pregnancy did to the range [`pick_sent_range_in`] picked from `sent`:
+/// [`PregnancyEffect::Unjudged`] when a recorded pregnancy covers the date and the source sent a
+/// range for pregnancy (no range judges),
+/// [`PregnancyEffect::Assumed`] when nothing is recorded and a general range was picked beside one.
+/// Whether that range can judge the value is the resolver's to say
+/// (`RefBasis::assumed_not_pregnant`): a range on another scale assumes nothing.
+pub fn sent_pregnancy_effect(sent: &[SentRange], picked: &SentRange, ctx: &JudgingContext) -> PregnancyEffect {
+    if !sent_pregnancy_range(sent) {
+        PregnancyEffect::None
+    } else if ctx.pregnant() {
+        PregnancyEffect::Unjudged
+    } else if *picked != SentRange::default() && ctx.pregnancy() == Pregnancy::Unknown {
+        PregnancyEffect::Assumed
+    } else {
+        PregnancyEffect::None
+    }
+}
+
+/// Whether the source sent a range that depends on a pregnancy among `sent`: one for pregnancy
+/// (`appliesTo` pregnant or a trimester) or one for people who are not pregnant, read by
+/// `fhir::mapping::sent_applies`. Stored as `RefBasis::pregnancy_range_sent`.
+pub fn sent_pregnancy_range(sent: &[SentRange]) -> bool {
+    sent.iter().any(depends_on_pregnancy)
+}
+
+/// Whether what `range` applies to names a pregnancy, or the lack of one.
+fn depends_on_pregnancy(range: &SentRange) -> bool {
+    range.applies.as_ref().is_some_and(|a| a.contains_key("pregnancy"))
+}
+
 /// [`pick_sent_range`] with the original FHIR value unit (`value_unit`) and resource language
 /// (`lang`) so tied ranges compare their effective units (`unit.or(value_unit)`) and parse
 /// text-only ranges with the same language and unit that will judge them.
@@ -292,13 +336,26 @@ pub fn pick_sent_range_in(sent: &[SentRange], ctx: &JudgingContext, value_unit: 
     if candidates.iter().any(|r| r.applies.is_none()) {
         return SentRange::default();
     }
+    // a recorded pregnancy of unknown trimester: no range for pregnancy can be picked, and one for
+    // people who are not pregnant does not apply, so no range judges (issue 432)
+    if ctx.pregnant() && candidates.iter().any(|r| depends_on_pregnancy(r)) {
+        return SentRange::default();
+    }
     let bands: Vec<RefRange> = candidates
         .iter()
         .map(|r| RefRange {
             low: r.low,
             high: r.high,
             text: r.text.clone().unwrap_or_default(),
-            applies_to: Value::Object(r.applies.clone().unwrap_or_default()),
+            applies_to: {
+                // with no pregnancy recorded, a range for people who are not pregnant competes as a
+                // general one: the assumption it makes is said, never a reason to prefer it
+                let mut applies = r.applies.clone().unwrap_or_default();
+                if applies.get("pregnancy") == Some(&Value::Bool(false)) {
+                    applies.shift_remove("pregnancy");
+                }
+                Value::Object(applies)
+            },
             low_inclusive: true,
             high_inclusive: true,
             text_code: None,
@@ -1244,6 +1301,52 @@ mod tests {
         assert_eq!(pick_sent_range(&[mgdl.clone(), mgdl.clone()], &ctx), mgdl);
     }
 
+    /// Issue 432: a range sent for pregnancy beside the general one, with no pregnancy recorded,
+    /// assumes she is not pregnant; a man is known not pregnant, and a recorded pregnancy assumes
+    /// nothing.
+    #[test]
+    fn a_sent_pregnancy_range_without_a_record_assumes_not_pregnant() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00").expect("instant");
+        let timing = ownhealth_core::observations::EffectiveTiming::exact(at);
+        let general = sent(12, 16, "g/dL");
+        let mut pregnancy = sent(11, 14, "g/dL");
+        pregnancy.applies = Some(serde_json::Map::from_iter([("pregnancy".into(), true.into())]));
+        let both = [general.clone(), pregnancy.clone()];
+        let female = JudgingContext::new(timing, Some("female"), None);
+        let picked = pick_sent_range(&both, &female);
+        assert_eq!((picked.low, picked.high), (general.low, general.high));
+        assert!(sent_assumes_not_pregnant(&both, &picked, &female));
+        assert!(!sent_assumes_not_pregnant(&both, &SentRange::default(), &female));
+        assert!(!sent_assumes_not_pregnant(
+            std::slice::from_ref(&general),
+            &general,
+            &female
+        ));
+        let male = JudgingContext::new(timing, Some("male"), None);
+        assert!(!sent_assumes_not_pregnant(&both, &general, &male));
+        assert!(!sent_assumes_not_pregnant(
+            &both,
+            &general,
+            &female.with_pregnancy(true)
+        ));
+        // a general range sent as text only, with no numeric bounds, still carries the note
+        let text_only = SentRange {
+            text: Some("12 - 16 g/dL".into()),
+            applies: Some(serde_json::Map::new()),
+            normal: true,
+            ..SentRange::default()
+        };
+        let both = [text_only.clone(), pregnancy];
+        let picked = pick_sent_range(&both, &female);
+        assert_ne!(picked, SentRange::default(), "{both:?}");
+        assert!(sent_assumes_not_pregnant(&both, &picked, &female));
+        assert!(sent_assumes_not_pregnant(&both, &text_only, &female));
+        assert_eq!(
+            store::assumed_not_pregnant_check().reason.as_deref(),
+            Some("assumed_not_pregnant")
+        );
+    }
+
     /// Two equally specific titre bands with one reading are one band, however the dilution is
     /// written beside its method (`1/80` and `1:80`); two readings still disagree.
     #[test]
@@ -1277,6 +1380,8 @@ mod tests {
             unit: unit.map(str::to_string),
             lang: "en".into(),
             inactive: false,
+            assumed_not_pregnant: false,
+            pregnancy_range_sent: false,
             keep_identity: false,
             carried_ucum: None,
             reexpressed: false,

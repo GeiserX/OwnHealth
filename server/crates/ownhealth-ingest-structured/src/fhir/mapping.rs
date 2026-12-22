@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::family::{self, FamilyCondition, MemberIn};
-use ownhealth_core::fhir::loinc_of;
+use ownhealth_core::fhir::{loinc_of, visit_status_of};
 use ownhealth_core::observations::EffectiveTiming;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
@@ -629,6 +629,9 @@ fn quantity_unit(q: Option<&Value>) -> Option<String> {
     normalize::units::unit_of(code.as_deref(), display.as_deref())
 }
 
+/// SNOMED CT findings for a pregnancy: pregnant, and the first, second and third trimester.
+const PREGNANCY_CODES: [&str; 4] = ["77386006", "255246003", "255247007", "255248004"];
+
 fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
     let mut applies = serde_json::Map::new();
     if let Some(age) = rr.get("age").filter(|a| truthy(Some(a))) {
@@ -647,6 +650,30 @@ fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
             .map(str::to_lowercase)
             .chain(get_truthy(Some(cc), "text").map(|t| text_of(t).to_lowercase()))
             .collect();
+        // a range for pregnancy (SNOMED pregnant or a trimester, or said in its text), or one for
+        // people who are not pregnant, which never judges a recorded pregnancy (issue 432)
+        let negated = |c: &str| {
+            ["non-pregnan", "non pregnan", "nonpregnan", "not pregnan", "no embaraz"]
+                .iter()
+                .any(|n| c.contains(n))
+        };
+        if codes.iter().any(|c| c == "60001007" || negated(c)) {
+            if applies.insert("pregnancy".into(), serde_json::json!(false)).is_some() {
+                return None;
+            }
+            continue;
+        }
+        if codes.iter().any(|c| {
+            PREGNANCY_CODES.contains(&c.as_str())
+                || ["pregnan", "trimester", "embaraz", "gestaci"]
+                    .iter()
+                    .any(|w| c.contains(w))
+        }) {
+            if applies.insert("pregnancy".into(), serde_json::json!(true)).is_some() {
+                return None;
+            }
+            continue;
+        }
         let sex = if codes.iter().any(|c| c == "248153007" || c == "male") {
             "male"
         } else if codes.iter().any(|c| c == "248152002" || c == "female") {
@@ -1137,14 +1164,14 @@ pub fn archive_screen(r: &Value) -> Option<Mapped> {
     }
 }
 
-/// A visit. One that was cancelled or entered in error never happened; one still planned waits in
-/// review as stored. The reason is the first reasonCode, else the visit type; the provider is the
-/// service provider, else the first participant, as received.
+/// A visit. One that was cancelled, entered in error, or a no-show never happened; one with an
+/// unknown, unlisted, or missing status waits in review for a person to pick its status. The
+/// reason is the first reasonCode, else the visit type; the provider is the service provider, else
+/// the first participant, as received.
 pub fn encounter(r: &Value, profile_id: Uuid) -> Mapped {
-    match status(r).as_deref() {
-        Some(s @ ("entered-in-error" | "cancelled")) => return skip(&format!("status_{s}")),
-        Some("planned") => return unmapped("Encounter not held yet (status planned)"),
-        _ => {}
+    let received_status = status(r);
+    if let Some(s @ ("entered-in-error" | "cancelled" | "noshow")) = received_status.as_deref() {
+        return skip(&format!("status_{s}"));
     }
     if not_current(r) {
         return skip("lifecycle_not_current");
@@ -1154,6 +1181,17 @@ pub fn encounter(r: &Value, profile_id: Uuid) -> Mapped {
         return unmapped("Encounter without a start date");
     };
     let mut checks = Vec::new();
+    let visit_status = visit_status_of(received_status.as_deref());
+    if visit_status.is_none() {
+        let detail = match received_status.as_deref() {
+            Some(s) => format!("Encounter status {s:?} does not say whether the visit took place"),
+            None => "Encounter has no status".into(),
+        };
+        checks.push(Check {
+            detail: Some(detail),
+            ..Check::fail("visit_status", "unmapped")
+        });
+    }
     let raw_end = get_truthy(period, "end");
     let mut end = parse_datetime(raw_end);
     let problem = if raw_end.is_some() && end.is_none() {
@@ -1197,7 +1235,8 @@ pub fn encounter(r: &Value, profile_id: Uuid) -> Mapped {
             period_end: end,
             reason_text: first_text("reasonCode").or_else(|| first_text("type")),
             prep: None,
-            visit_status: None,
+            // validation reads the status: only a planned visit can start on a future day
+            visit_status: visit_status.map(Into::into),
             outcome: None,
         }),
         checks,
@@ -2532,7 +2571,10 @@ mod tests {
             enc(json!({"status": "entered-in-error"})),
             skip("status_entered-in-error")
         );
-        assert!(matches!(enc(json!({"status": "planned"})), Mapped::Unmapped(_)));
+        let Mapped::Record { record, .. } = enc(json!({"status": "planned"})) else {
+            panic!("a planned visit")
+        };
+        assert!(matches!(*record, RecordIn::Visit(VisitIn { visit_status: Some(ref s), .. }) if s == "planned"));
         assert!(matches!(
             enc(json!({"period": {"end": "2026-05-12"}})),
             Mapped::Unmapped(_)
@@ -2565,6 +2607,108 @@ mod tests {
             enc(json!({"meta": {"tag": [tag("superseded"), tag("current")]}})),
             Mapped::Record { .. }
         ));
+    }
+
+    fn encounter_with_status(status: Option<&str>) -> Mapped {
+        let mut r = json!({
+            "resourceType": "Encounter",
+            "class": {"code": "AMB"},
+            "period": {"start": "2026-05-12"}
+        });
+        if let Some(s) = status {
+            r["status"] = json!(s);
+        }
+        encounter(&r, Uuid::nil())
+    }
+
+    fn assert_encounter_maps_to_visit_status(received: &str, expected: &str) {
+        let Mapped::Record { record, checks } = encounter_with_status(Some(received)) else {
+            panic!("expected a visit for Encounter status {received:?}");
+        };
+        let RecordIn::Visit(v) = *record else {
+            panic!("expected a VisitIn");
+        };
+        assert!(checks.is_empty(), "unexpected checks for {received:?}: {checks:?}");
+        assert_eq!(v.visit_status.as_deref(), Some(expected));
+    }
+
+    fn assert_encounter_held_for_status(received: Option<&str>) {
+        let Mapped::Record { record, checks } = encounter_with_status(received) else {
+            panic!("expected a held visit for Encounter status {received:?}");
+        };
+        let RecordIn::Visit(v) = *record else {
+            panic!("expected a VisitIn");
+        };
+        assert_eq!(v.visit_status, None, "must not default {received:?} to a visit status");
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "visit_status" && !c.ok && c.reason.as_deref() == Some("unmapped")),
+            "expected a failing visit_status check for {received:?}, got {checks:?}"
+        );
+    }
+
+    #[test]
+    fn planned_encounter_maps_to_planned_visit() {
+        assert_encounter_maps_to_visit_status("planned", "planned");
+    }
+
+    #[test]
+    fn arrived_encounter_maps_to_completed_visit() {
+        assert_encounter_maps_to_visit_status("arrived", "completed");
+    }
+
+    #[test]
+    fn triaged_encounter_maps_to_completed_visit() {
+        assert_encounter_maps_to_visit_status("triaged", "completed");
+    }
+
+    #[test]
+    fn in_progress_encounter_maps_to_completed_visit() {
+        assert_encounter_maps_to_visit_status("in-progress", "completed");
+    }
+
+    #[test]
+    fn onleave_encounter_maps_to_completed_visit() {
+        assert_encounter_maps_to_visit_status("onleave", "completed");
+    }
+
+    #[test]
+    fn finished_encounter_maps_to_completed_visit() {
+        assert_encounter_maps_to_visit_status("finished", "completed");
+    }
+
+    #[test]
+    fn cancelled_encounter_is_skipped() {
+        assert_eq!(encounter_with_status(Some("cancelled")), skip("status_cancelled"));
+    }
+
+    #[test]
+    fn entered_in_error_encounter_is_skipped() {
+        assert_eq!(
+            encounter_with_status(Some("entered-in-error")),
+            skip("status_entered-in-error")
+        );
+    }
+
+    #[test]
+    fn noshow_encounter_is_skipped() {
+        assert_eq!(encounter_with_status(Some("noshow")), skip("status_noshow"));
+    }
+
+    #[test]
+    fn unknown_encounter_status_is_held_for_review() {
+        assert_encounter_held_for_status(Some("unknown"));
+    }
+
+    #[test]
+    fn unlisted_encounter_status_is_held_for_review() {
+        assert_encounter_held_for_status(Some("discontinued"));
+    }
+
+    #[test]
+    fn missing_encounter_status_is_held_for_review() {
+        assert_encounter_held_for_status(None);
     }
 
     #[test]

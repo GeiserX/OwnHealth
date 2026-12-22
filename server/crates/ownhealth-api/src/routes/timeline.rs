@@ -558,12 +558,24 @@ async fn rows(conn: &mut PgConnection, sql: &str, pid: Uuid) -> R<Vec<PgRow>> {
     Ok(sqlx::query(AssertSqlSafe(sql)).bind(pid).fetch_all(conn).await?)
 }
 
-async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Vec<Option<Event>>> {
+async fn labs(
+    conn: &mut PgConnection,
+    pid: Uuid,
+    sens: bool,
+    sex_at_birth: Option<&str>,
+    t: &Words,
+) -> R<Vec<Option<Event>>> {
     // One event per draw: report_key when the importer set it, else the document, else the day. The
     // draw's lab is its report's issuer, shown only with the report's own scope ([`show_issuers`]).
+    // A result a band for pregnancy could judge is unassessed for a reader without read:sensitive
+    // (issue 432), so it is never counted as flagged, pregnant or not. The same statement returns the
+    // count and the ranges it is decided on: a result stored between two reads would be counted.
+    let flag = "o.interpretation in ('L', 'H', 'LL', 'HH', 'A')";
     let sql = format!(
         "select min(o.effective_at)::date as day, count(*) as n, \
-         count(*) filter (where o.interpretation in ('L', 'H', 'LL', 'HH', 'A')) as flagged, \
+         count(*) filter (where {flag}) as flagged, \
+         coalesce(jsonb_agg(jsonb_build_array(o.printed_ref_range, nullif(o.ref_basis, 'null'))) \
+                  filter (where {flag} and not $2), '[]') as flagged_ranges, \
          array_agg(distinct o.document_id order by o.document_id) filter (where o.document_id is not null) as docs, \
          min(o.src_id) as src \
          from observation o \
@@ -571,7 +583,11 @@ async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Ve
          group by coalesce(o.report_key, o.document_id::text, o.effective_at::date::text)",
         live("o", sens)
     );
-    let found = rows(conn, &sql, pid).await?;
+    let found = sqlx::query(AssertSqlSafe(sql))
+        .bind(pid)
+        .bind(sens)
+        .fetch_all(&mut *conn)
+        .await?;
     let docs: Vec<Uuid> = found
         .iter()
         .map(|r| r.try_get::<Option<Vec<Uuid>>, _>("docs"))
@@ -584,7 +600,15 @@ async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Ve
     let mut out = Vec::new();
     for r in found {
         let n: i64 = r.try_get("n")?;
-        let flagged: i64 = r.try_get("flagged")?;
+        let ranges: sqlx::types::Json<Vec<(Option<String>, Option<ownhealth_normalize::RefBasis>)>> =
+            r.try_get("flagged_ranges")?;
+        let unassessed = ranges
+            .iter()
+            .filter(|(range, basis)| {
+                ownhealth_normalize::pregnancy_band_could_judge(range.as_deref(), basis.as_ref(), sex_at_birth)
+            })
+            .count();
+        let flagged = r.try_get::<i64, _>("flagged")? - i64::try_from(unassessed).unwrap_or(i64::MAX);
         let docs: Vec<Uuid> = r.try_get::<Option<Vec<Uuid>>, _>("docs")?.unwrap_or_default();
         let flagged_text = match flagged {
             0 => None,
@@ -1163,7 +1187,16 @@ async fn timeline(
 
     let mut events: Vec<Option<Event>> = Vec::new();
     if want.contains("lab") {
-        events.extend(labs(&mut tx, pid, perm.may_read_sensitive("read:labs"), t).await?);
+        events.extend(
+            labs(
+                &mut tx,
+                pid,
+                perm.may_read_sensitive("read:labs"),
+                perm.profile.sex_at_birth.as_deref(),
+                t,
+            )
+            .await?,
+        );
     }
     // the viewer opens with the reader's own read:records only (imaging_proxy.rs viewer_permission)
     let viewer = perm

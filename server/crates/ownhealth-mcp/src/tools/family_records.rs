@@ -438,7 +438,7 @@ async fn gate_member_rows(
         .flatten()
         .map(str::to_owned)
         .collect();
-    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None).await?;
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None, None).await?;
     let mut withheld = Withheld::default();
     rows.retain_mut(|row| {
         let m = &mut row.member;
@@ -475,7 +475,7 @@ async fn gate_family_rows<T>(
             [Some(link), revision].into_iter().flatten().map(str::to_owned)
         })
         .collect();
-    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None).await?;
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None, None).await?;
     let mut withheld = Withheld::default();
     rows.retain(|row| {
         let (link, revision) = sources(row);
@@ -827,6 +827,7 @@ pub static MEMBER_DOMAIN: ChangeDomain = ChangeDomain {
         Box::pin(async move {
             let candidate = prepare_member(conn, ctx, &draft).await?;
             Ok(PreparedChange {
+                shown_checks: None,
                 payload: McpChange {
                     draft,
                     category: "read:records".into(),
@@ -837,6 +838,7 @@ pub static MEMBER_DOMAIN: ChangeDomain = ChangeDomain {
                     next_fields: Some(candidate.next),
                     required_documents: candidate.attach.iter().chain(&candidate.detach).copied().collect(),
                     replaces_note: None,
+                    unassessed_checks: None,
                 },
                 document: None,
                 sources: Vec::new(),
@@ -856,6 +858,7 @@ pub static EDGE_DOMAIN: ChangeDomain = ChangeDomain {
         Box::pin(async move {
             let candidate = prepare_edge(conn, ctx, &draft).await?;
             Ok(PreparedChange {
+                shown_checks: None,
                 payload: McpChange {
                     draft,
                     category: "read:records".into(),
@@ -866,6 +869,7 @@ pub static EDGE_DOMAIN: ChangeDomain = ChangeDomain {
                     next_fields: None,
                     required_documents: Vec::new(),
                     replaces_note: None,
+                    unassessed_checks: None,
                 },
                 document: None,
                 sources: Vec::new(),

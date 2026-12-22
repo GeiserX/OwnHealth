@@ -253,7 +253,7 @@ fn marker_row(m: &Marker, spec: &Map<String, Value>, pack: &Pack, lang: &str, ar
         })
         .collect();
     let points = &points[points.len().saturating_sub(spark_n)..];
-    json!({
+    let mut row = json!({
         "alias_group": m.key,
         "name": pack.name(&m.key, lang),
         "value": value,
@@ -266,7 +266,11 @@ fn marker_row(m: &Marker, spec: &Map<String, Value>, pack: &Pack, lang: &str, ar
         "spark": points.iter().map(|x| f(*x)).collect::<Vec<_>>(),
         "band": band(m),
         "rule": m.rule,
-    })
+    });
+    if p.assumed_not_pregnant {
+        row["assumptions"] = json!(["not_pregnant"]);
+    }
+    row
 }
 
 /// Source id -> its label (device, else provider), for the wearable cards' provenance.

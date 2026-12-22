@@ -582,6 +582,18 @@ impl RawFile {
 
 /// Rows as a bgzipped VCF with a tabix index (`name` ends in `.vcf.gz`).
 pub fn write_vcf(name: &str, rows: &[VcfRow], sample: &str) -> io::Result<RawFile> {
+    let (header, lines) = vcf_text(rows, sample);
+    let (data, index) = crate::vcf::write_indexed(&header, &lines)?;
+    Ok(RawFile {
+        name: name.into(),
+        data,
+        index,
+    })
+}
+
+/// The header lines and the data lines (in coordinate order) that [`write_vcf`] writes for `rows`, for
+/// a test that edits a line before indexing it with [`crate::vcf::write_indexed`].
+pub fn vcf_text(rows: &[VcfRow], sample: &str) -> (Vec<String>, Vec<String>) {
     let order = contigs();
     let mut header = vec![
         "##fileformat=VCFv4.2".to_string(),
@@ -630,12 +642,7 @@ pub fn write_vcf(name: &str, rows: &[VcfRow], sample: &str) -> io::Result<RawFil
             .join("\t")
         })
         .collect();
-    let (data, index) = crate::vcf::write_indexed(&header, &lines)?;
-    Ok(RawFile {
-        name: name.into(),
-        data,
-        index,
-    })
+    (header, lines)
 }
 
 /// Alex's calls VCF (every alt site of his facts plus a no-call) and gVCF (reference blocks around

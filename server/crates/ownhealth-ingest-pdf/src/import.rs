@@ -21,7 +21,7 @@ use ownhealth_core::observations::{
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
-    payload_precision, put_precision, submit_archive_candidate, submit_candidate,
+    payload_precision, put_precision, submit_archive_candidate_routed, submit_candidate_routed,
 };
 use ownhealth_core::review_locks::DocumentState;
 use ownhealth_core::{Error, Result};
@@ -71,6 +71,10 @@ pub fn use_normalizer(n: Option<Normalizer>) {
 
 fn normalizer() -> Normalizer {
     NORMALIZER.read().ok().and_then(|g| *g).unwrap_or(lane_a)
+}
+
+fn using_default_normalizer() -> bool {
+    NORMALIZER.read().ok().and_then(|g| *g).is_none()
 }
 
 // ---------------------------------------------------------------- retract ----
@@ -496,6 +500,7 @@ async fn import_locked(
         row: &'a Row,
         observation: ObservationIn,
         checks: Vec<Check>,
+        routing_checks: Vec<Check>,
     }
 
     let mut normalized = Vec::new();
@@ -523,23 +528,40 @@ async fn import_locked(
             ..n.observation
         };
         let mut checks = n.checks;
-        if let Some(check) = table.separator_check(row, ext.locale())
-            && !checks.iter().any(|existing| existing.reason == check.reason)
-        {
-            checks.push(check);
-        }
-        if doc.reviewed_ingest {
-            checks.retain(|check| !matches!(check.name.as_str(), "duplicate" | "conflict"));
-        }
-        if let Some(page) = pages.get(&row.page_no) {
-            checks.extend(row_checks(row, page, uncertain_visibility));
-        }
-        checks.push(date_check.clone());
+        // Issue 432: route on the judgement made without a recorded pregnancy so a pregnancy
+        // never holds a row that would otherwise be auto-accepted.
+        let mut routing_checks = if using_default_normalizer() {
+            ownhealth_normalize::normalize_pdf_row_without_pregnancy(&mut *conn, &row_in)
+                .await?
+                .checks
+        } else {
+            checks.clone()
+        };
+        let sep_check = table.separator_check(row, ext.locale());
+        let page_checks = pages
+            .get(&row.page_no)
+            .map(|page| row_checks(row, page, uncertain_visibility))
+            .unwrap_or_default();
         let mut row_conf = row.conf(spec.prior);
-        if let Some(o) = ocr_in {
+        let ocr_checks = if let Some(o) = ocr_in {
             let (more, cap) = (o.check)(row, &obs);
-            checks.extend(more);
             row_conf = row_conf.min(cap);
+            more
+        } else {
+            Vec::new()
+        };
+        for list in [&mut checks, &mut routing_checks] {
+            if let Some(check) = &sep_check
+                && !list.iter().any(|existing| existing.reason == check.reason)
+            {
+                list.push(check.clone());
+            }
+            if doc.reviewed_ingest {
+                list.retain(|check| !matches!(check.name.as_str(), "duplicate" | "conflict"));
+            }
+            list.extend(page_checks.iter().cloned());
+            list.push(date_check.clone());
+            list.extend(ocr_checks.iter().cloned());
         }
         let allowance = match (ocr_in.is_some(), spec.prior >= 1.0) {
             (false, true) => "template_text",
@@ -550,7 +572,7 @@ async fn import_locked(
         // Same-day duplicates and conflicts are expected between editions. All other evidence
         // must pass before an analyte can identify or silently confirm an earlier edition.
         let trusted_for_edition = auto_accept(row_conf, &[], allowance, identity, threshold).auto
-            && checks
+            && routing_checks
                 .iter()
                 .all(|check| check.ok || matches!(check.name.as_str(), "duplicate" | "conflict"));
         normalized.push(NormalizedRow {
@@ -560,6 +582,7 @@ async fn import_locked(
             row,
             observation: obs,
             checks,
+            routing_checks,
         });
     }
 
@@ -628,6 +651,7 @@ async fn import_locked(
         row,
         observation,
         checks,
+        mut routing_checks,
     } in normalized
     {
         let mut cand = CandidateIn {
@@ -639,11 +663,35 @@ async fn import_locked(
             effective_precision,
             checks,
         };
+        let push_check = |cand: &mut CandidateIn, routing: &mut Vec<Check>, check: Check| {
+            routing.push(check.clone());
+            cand.checks.push(check);
+        };
         if doc.reviewed_ingest || doc.archive_source {
             let result = if doc.archive_source {
-                submit_archive_candidate(&mut *conn, run_id, &cand, identity, threshold, provisional, timing).await?
+                submit_archive_candidate_routed(
+                    &mut *conn,
+                    run_id,
+                    &cand,
+                    &routing_checks,
+                    identity,
+                    threshold,
+                    provisional,
+                    timing,
+                )
+                .await?
             } else {
-                submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
+                submit_candidate_routed(
+                    &mut *conn,
+                    run_id,
+                    &cand,
+                    &routing_checks,
+                    "agent",
+                    identity,
+                    threshold,
+                    provisional,
+                )
+                .await?
             };
             summary.queued += 1;
             for reason in &result.reasons {
@@ -668,24 +716,28 @@ async fn import_locked(
                     continue;
                 }
                 // the stored row was replaced while this document was read: a person decides
-                cand.checks.push(edition_row_changed());
+                push_check(&mut cand, &mut routing_checks, edition_row_changed());
             } else {
                 if stored.is_none() {
                     bump(&mut summary, "copy_row_unmatched");
                 }
-                cand.checks.push(Check {
-                    name: "edition".into(),
-                    ok: false,
-                    detail: Some(
-                        if stored.is_some() {
-                            "the original report has a stored result for this row, but its dates need review"
-                        } else {
-                            "the original report has no stored result for this row"
-                        }
-                        .into(),
-                    ),
-                    reason: Some("duplicate".into()),
-                });
+                push_check(
+                    &mut cand,
+                    &mut routing_checks,
+                    Check {
+                        name: "edition".into(),
+                        ok: false,
+                        detail: Some(
+                            if stored.is_some() {
+                                "the original report has a stored result for this row, but its dates need review"
+                            } else {
+                                "the original report has no stored result for this row"
+                            }
+                            .into(),
+                        ),
+                        reason: Some("duplicate".into()),
+                    },
+                );
             }
         }
         if let Some((_, edition)) = earlier
@@ -709,7 +761,7 @@ async fn import_locked(
                 }
                 // the stored row was replaced while this document was read: a person decides,
                 // and the superseded row is no amendment target
-                cand.checks.push(edition_row_changed());
+                push_check(&mut cand, &mut routing_checks, edition_row_changed());
             } else {
                 // Without an equivalent reading, only a single prior result can be
                 // designated as the target of an amendment.
@@ -726,10 +778,11 @@ async fn import_locked(
                     bump(&mut summary, "amended_value");
                     continue;
                 }
-                cand.checks.push(Check::fail(
-                    "edition",
-                    if exact.is_some() { "duplicate" } else { "conflict" },
-                ));
+                push_check(
+                    &mut cand,
+                    &mut routing_checks,
+                    Check::fail("edition", if exact.is_some() { "duplicate" } else { "conflict" }),
+                );
             }
         }
         // dedup level 3: the same fact (analyte, specimen time, value, lab) already stored is linked,
@@ -738,24 +791,32 @@ async fn import_locked(
         // normalizer's own `duplicate` flag is this very match, so it does not count against it.
         let clean = identity == "matched"
             && cand.row_conf >= threshold
-            && cand.checks.iter().filter(|c| c.name != "duplicate").all(|c| c.ok);
+            && routing_checks.iter().filter(|c| c.name != "duplicate").all(|c| c.ok);
         match match_observation(&mut *conn, &cand.observation, provider.as_deref(), time_known).await? {
-            ObservationMatch::Same { .. } if !clean => cand.checks.push(Check {
-                name: "duplicate".into(),
-                ok: false,
-                detail: Some("the same result is already stored".into()),
-                reason: Some("duplicate".into()),
-            }),
+            ObservationMatch::Same { .. } if !clean => push_check(
+                &mut cand,
+                &mut routing_checks,
+                Check {
+                    name: "duplicate".into(),
+                    ok: false,
+                    detail: Some("the same result is already stored".into()),
+                    reason: Some("duplicate".into()),
+                },
+            ),
             ObservationMatch::Same { observation_id } => {
                 if let Some(sample_hash) = sample_hash.as_deref()
                     && has_different_sample(&mut *conn, observation_id, sample_hash).await?
                 {
-                    cand.checks.push(Check {
-                        name: "duplicate".into(),
-                        ok: false,
-                        detail: Some("the same reading is stored for a different printed sample ID".into()),
-                        reason: Some("duplicate".into()),
-                    });
+                    push_check(
+                        &mut cand,
+                        &mut routing_checks,
+                        Check {
+                            name: "duplicate".into(),
+                            ok: false,
+                            detail: Some("the same reading is stored for a different printed sample ID".into()),
+                            reason: Some("duplicate".into()),
+                        },
+                    );
                 } else if link_confirmed_row(&mut *conn, run_id, document_id, &cand, observation_id).await? {
                     summary.skipped += 1;
                     bump(&mut summary, "duplicate");
@@ -763,36 +824,58 @@ async fn import_locked(
                 } else {
                     // the stored row was replaced while this document was read: its successor may hold
                     // another value, so a person decides instead of a citation on a superseded row
-                    cand.checks.push(Check {
-                        name: "duplicate".into(),
-                        ok: false,
-                        detail: Some("the stored result changed while this document was read".into()),
-                        reason: Some("duplicate".into()),
-                    });
+                    push_check(
+                        &mut cand,
+                        &mut routing_checks,
+                        Check {
+                            name: "duplicate".into(),
+                            ok: false,
+                            detail: Some("the stored result changed while this document was read".into()),
+                            reason: Some("duplicate".into()),
+                        },
+                    );
                 }
             }
-            ObservationMatch::Review { reason, .. } => cand.checks.push(Check {
-                name: "duplicate".into(),
-                ok: false,
-                detail: Some("maybe the same result as one already stored".into()),
-                reason: Some(reason),
-            }),
+            ObservationMatch::Review { reason, .. } => push_check(
+                &mut cand,
+                &mut routing_checks,
+                Check {
+                    name: "duplicate".into(),
+                    ok: false,
+                    detail: Some("maybe the same result as one already stored".into()),
+                    reason: Some(reason),
+                },
+            ),
             ObservationMatch::New => {}
         }
         // a different value for the same analyte and day, already stored: a person decides
         let dup = duplicate(&mut *conn, &cand.observation, document_id).await?;
         if let Some(d) = dup.as_ref().filter(|d| !same_value(d, &cand.observation)) {
-            cand.checks.push(Check {
-                name: "conflict".into(),
-                ok: false,
-                reason: Some("conflict".into()),
-                detail: Some(format!(
-                    "another document holds {} for this date",
-                    d.printed_value.as_deref().unwrap_or("None")
-                )),
-            });
+            push_check(
+                &mut cand,
+                &mut routing_checks,
+                Check {
+                    name: "conflict".into(),
+                    ok: false,
+                    reason: Some("conflict".into()),
+                    detail: Some(format!(
+                        "another document holds {} for this date",
+                        d.printed_value.as_deref().unwrap_or("None")
+                    )),
+                },
+            );
         }
-        let result = submit_candidate(&mut *conn, run_id, &cand, allowance, identity, threshold, provisional).await?;
+        let result = submit_candidate_routed(
+            &mut *conn,
+            run_id,
+            &cand,
+            &routing_checks,
+            allowance,
+            identity,
+            threshold,
+            provisional,
+        )
+        .await?;
         if result.state == "auto_accepted" {
             summary.accepted += 1;
         } else {

@@ -7,7 +7,9 @@
 //! Both profiles need read:genome for the caller (a lock on read:genome removes it), and both must be
 //! adult and living: a minor or a deceased profile is refused before any fact is read. Each side goes
 //! through its own gate (`gate_for`), and the join (`ownhealth_genome::couple`) names a sensitive gene
-//! only when both gates open it. Each profile gets one audit row with identifiers only.
+//! only when both gates open it. Everything one answer shows is read from one snapshot
+//! (`couple::begin_read`); each profile then gets one audit row with identifiers only, stamped with the
+//! start of that read.
 
 use axum::Router;
 use axum::extract::{Query, State};
@@ -15,7 +17,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind, majority, today};
-use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::audit::{AuditEvent, write_audit_at};
 use ownhealth_genome::{NOTICE, couple, gate_for};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -64,7 +66,9 @@ pub async fn carrier_couple(rt: &Runtime, principal: &Principal, a: &str, b: &st
             "Name two profiles: a and b.",
         ));
     }
-    let mut tx = rt.pool.begin().await?;
+    let mut tx = couple::begin_read(&rt.pool).await?;
+    // the start of the snapshot (now() is the transaction's start): the time the audit rows carry
+    let read_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let caller = Caller(principal.clone());
     let pa = caller.require(&mut tx, a, Some("read:genome"), None).await?;
     let pb = caller.require(&mut tx, b, Some("read:genome"), None).await?;
@@ -92,9 +96,22 @@ pub async fn carrier_couple(rt: &Runtime, principal: &Principal, a: &str, b: &st
     let person_a = couple::load_person(&mut tx, &rt.blobs, pa.profile.id, &pa.profile.display_name).await?;
     let person_b = couple::load_person(&mut tx, &rt.blobs, pb.profile.id, &pb.profile.display_name).await?;
     let joined = couple::join(&person_a, &person_b, &gates[0], &gates[1], lang)?;
-    write_audit(&mut tx, &event(principal, &pa, &pb, &joined.a_used, joined.withheld)).await?;
-    write_audit(&mut tx, &event(principal, &pb, &pa, &joined.b_used, joined.withheld)).await?;
     tx.commit().await?;
+    // the audit chain links rows only in read committed, so they go in a transaction of their own
+    let mut audit = rt.pool.begin().await?;
+    write_audit_at(
+        &mut audit,
+        &event(principal, &pa, &pb, &joined.a_used, joined.withheld),
+        Some(read_at),
+    )
+    .await?;
+    write_audit_at(
+        &mut audit,
+        &event(principal, &pb, &pa, &joined.b_used, joined.withheld),
+        Some(read_at),
+    )
+    .await?;
+    audit.commit().await?;
     let who = |p: &Permission| json!({"profile": p.profile.slug, "name": p.profile.display_name});
     Ok(json!({
         "a": who(&pa),

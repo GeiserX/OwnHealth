@@ -247,11 +247,23 @@ pub async fn finish(
     redirect_uri: &str,
     binder: &str,
 ) -> AuthResult<OidcResult> {
+    let ch = take(conn, state, binder).await?;
+    exchange(cfg, ch, code, redirect_uri).await
+}
+
+/// The challenge a callback's `state` names, used up, once `binder` shows this browser started it.
+/// A callback that fails later still knows where its flow began (a step-up's page).
+pub async fn take(conn: &mut PgConnection, state: &str, binder: &str) -> AuthResult<Challenge> {
     let ch = challenges::consume(conn, state.as_bytes(), &["oidc"]).await?;
     let kept = ch.text("binder").unwrap_or_default();
     if binder.is_empty() || !bool::from(kept.as_bytes().ct_eq(binder_hash(binder).as_bytes())) {
         return Err(failed("This sign-in was started in another browser. Start again."));
     }
+    Ok(ch)
+}
+
+/// Exchange the code of a [`take`]n challenge at the provider and verify the ID token.
+pub async fn exchange(cfg: &OidcConfig, ch: Challenge, code: &str, redirect_uri: &str) -> AuthResult<OidcResult> {
     let meta = discover(cfg).await?;
     let verifier = ch.text("verifier").unwrap_or_default().to_string();
     let form = urlencode(&[

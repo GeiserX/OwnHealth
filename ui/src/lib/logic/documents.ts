@@ -37,3 +37,26 @@ export function uploadStartsOpen(
 	shown.add(slug);
 	return !queue.items.length && !openingDocument;
 }
+
+/** Which sentence a document that carries another tool's OCR layer gets (`scannerLayerNote`). */
+export type ScannerLayerNote = 'unused' | 'read';
+
+/**
+ * The note for a scan whose own invisible OCR layer was not used. The document flag
+ * `scanner_ocr_layer` lists the pages that carry such a layer. `'unused'` says only that the layer was
+ * not used. `'read'` adds that OwnHealth's OCR read the page: it needs `pagesInfo`, and an `ocr` entry
+ * in the own flags of every listed page. The Documents list is sent no page details, so it can only
+ * ever get `'unused'`. A missing or malformed flag gives no note.
+ */
+export function scannerLayerNote(
+	flags: Record<string, unknown> | null | undefined,
+	pagesInfo?: readonly { page_no: number; flags?: Record<string, unknown> | null }[] | null
+): ScannerLayerNote | null {
+	const pages: unknown = flags?.scanner_ocr_layer;
+	if (!Array.isArray(pages) || !pages.length) return null;
+	if (!pages.every((n) => Number.isInteger(n) && n > 0)) return null;
+	if (!pagesInfo) return 'unused';
+	const read = (n: number) =>
+		pagesInfo.some((p) => p.page_no === n && !!p.flags && typeof p.flags === 'object' && 'ocr' in p.flags);
+	return pages.every(read) ? 'read' : 'unused';
+}

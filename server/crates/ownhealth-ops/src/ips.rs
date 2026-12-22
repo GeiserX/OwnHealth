@@ -654,6 +654,23 @@ async fn read_in(
             .filter_map(|i| Uuid::parse_str(i).ok())
             .collect();
         let mut found_here = rows(&mut *conn, s.table, &ids).await?;
+        if s.table == "observation" {
+            // the summary reads no sensitive result: a result a band for pregnancy could judge is
+            // sent unassessed, pregnant or not (issue 432)
+            for row in &mut found_here {
+                let basis = row
+                    .get("ref_basis")
+                    .and_then(|b| serde_json::from_value::<ownhealth_normalize::RefBasis>(b.clone()).ok());
+                if ownhealth_normalize::pregnancy_band_could_judge(
+                    row.get("printed_ref_range").and_then(Value::as_str),
+                    basis.as_ref(),
+                    sex.as_deref(),
+                ) && let Some(fhir) = row.get_mut("fhir")
+                {
+                    ownhealth_normalize::withhold_fhir_assessment(fhir);
+                }
+            }
+        }
         // a panel sent as one Observation is stored on each of its component rows, with that row's
         // own part judged: the rows are one panel when their source sent the same resource. The first
         // row the list shows carries it, with each shown part as its own row judged it; the others

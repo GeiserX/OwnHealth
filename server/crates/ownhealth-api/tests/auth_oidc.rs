@@ -336,6 +336,109 @@ async fn an_oidc_step_up_comes_back_to_the_page_that_asked() -> R {
 }
 
 #[tokio::test]
+async fn a_failed_oidc_step_up_also_comes_back_to_the_page_that_asked() -> R {
+    let env = Env::new(false).await?;
+    let idp = Fake::start().await?;
+    let mut owner = idp.wire(&env, env.anon());
+    assert_eq!(idp.go(&mut owner, "sub-sam", "mode=login").await?.0.location(), "/");
+    let uid: uuid::Uuid = sqlx::query_scalar("select id from app_user")
+        .fetch_one(env.pool())
+        .await?;
+    let mut stale = idp.wire(&env, env.login(uid, false, "oidc").await?);
+    let asked = "/api/auth/oidc/login?mode=step_up&return=%2Fsettings%3Ftab%3Dtokens";
+
+    // the person said no at the provider
+    let r = stale.get(asked).await?;
+    let state = query(&r.location())["state"].clone();
+    let r = stale
+        .get(&format!("/api/auth/oidc/callback?error=access_denied&state={state}"))
+        .await?;
+    assert_eq!(r.location(), "/settings?tab=tokens&auth_error=oidc_access_denied");
+    // its state is used up
+    let r = stale
+        .get(&format!("/api/auth/oidc/callback?error=access_denied&state={state}"))
+        .await?;
+    assert_eq!(r.location(), "/login?auth_error=oidc_access_denied");
+
+    // the provider refused the code
+    let r = stale.get(asked).await?;
+    let (cb, _) = idp.authorize(&r.location(), "sub-sam");
+    let r = stale
+        .get(&format!(
+            "/api/auth/oidc/callback?{}",
+            cb.replace("code=code-", "code=unknown-")
+        ))
+        .await?;
+    assert_eq!(r.location(), "/settings?tab=tokens&auth_error=oidc_failed");
+    assert!(!stale.step_up_fresh().await?);
+
+    // a callback in a browser that did not start the step-up learns nothing of its page
+    let r = stale.get(asked).await?;
+    let state = query(&r.location())["state"].clone();
+    let mut other = idp.wire(&env, env.login(uid, false, "oidc").await?);
+    let r = other
+        .get(&format!("/api/auth/oidc/callback?error=access_denied&state={state}"))
+        .await?;
+    assert_eq!(r.location(), "/login?auth_error=oidc_access_denied");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_step_up_answer_goes_in_the_query_of_a_return_path_with_a_fragment() -> R {
+    let env = Env::new(false).await?;
+    let idp = Fake::start().await?;
+    let mut owner = idp.wire(&env, env.anon());
+    assert_eq!(idp.go(&mut owner, "sub-sam", "mode=login").await?.0.location(), "/");
+    let uid: uuid::Uuid = sqlx::query_scalar("select id from app_user")
+        .fetch_one(env.pool())
+        .await?;
+    let mut stale = idp.wire(&env, env.login(uid, false, "oidc").await?);
+    // the page reads its query, so each answer goes before the fragment: /settings?tab=tokens#tokens
+    let asked = "/api/auth/oidc/login?mode=step_up&return=%2Fsettings%3Ftab%3Dtokens%23tokens";
+
+    // the person said no at the provider
+    let r = stale.get(asked).await?;
+    let state = query(&r.location())["state"].clone();
+    let r = stale
+        .get(&format!("/api/auth/oidc/callback?error=access_denied&state={state}"))
+        .await?;
+    assert_eq!(
+        r.location(),
+        "/settings?tab=tokens&auth_error=oidc_access_denied#tokens"
+    );
+
+    // the provider refused the code
+    let r = stale.get(asked).await?;
+    let (cb, _) = idp.authorize(&r.location(), "sub-sam");
+    let r = stale
+        .get(&format!(
+            "/api/auth/oidc/callback?{}",
+            cb.replace("code=code-", "code=unknown-")
+        ))
+        .await?;
+    assert_eq!(r.location(), "/settings?tab=tokens&auth_error=oidc_failed#tokens");
+
+    // another person signed in at the provider
+    let (r, _) = idp
+        .go(
+            &mut stale,
+            "sub-someone-else",
+            "mode=step_up&return=%2Fsettings%23tokens",
+        )
+        .await?;
+    assert_eq!(r.location(), "/settings?auth_error=oidc_wrong_user#tokens");
+    assert!(!stale.step_up_fresh().await?);
+
+    // a step-up that worked; a '?' inside the fragment is part of the fragment
+    let (r, _) = idp
+        .go(&mut stale, "sub-sam", "mode=step_up&return=%2Fsettings%23a%3Fb")
+        .await?;
+    assert_eq!(r.location(), "/settings?step_up=done#a?b");
+    assert!(stale.step_up_fresh().await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_callback_only_counts_in_the_browser_that_started_it() -> R {
     let env = Env::new(false).await?;
     let idp = Fake::start().await?;

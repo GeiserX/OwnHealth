@@ -45,6 +45,7 @@ fn pt(day: &str, value: &str, canonical: Option<&str>) -> Point {
         src: "src_x".into(),
         src_kind: "document_region".into(),
         derivation: "test".into(),
+        assumed_not_pregnant: false,
     }
 }
 
