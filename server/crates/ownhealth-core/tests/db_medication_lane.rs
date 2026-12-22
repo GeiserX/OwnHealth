@@ -8,6 +8,8 @@ use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record, get_record, supersede_record};
 use ownhealth_core::testing::TestDb;
 use serde_json::{Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
 
 fn med(v: Value) -> RecordIn {
     RecordIn::from_json("medication", v).unwrap_or_else(|e| panic!("bad test record: {e}"))
@@ -116,6 +118,67 @@ async fn schedule_prescriber_and_codes_round_trip() -> R {
         (&old["schedule_text"], &old["status"]),
         (&Value::Null, &json!("superseded"))
     );
+    Ok(())
+}
+
+/// A medicine taken on Mondays at 08:00.
+async fn weekly(c: &mut PgConnection, p: Uuid) -> anyhow::Result<Uuid> {
+    let record = med(json!({
+        "profile_id": p, "name": "Methotrexate", "started": "2026-04-01", "schedule_text": "once a week",
+        "schedule": {"days": ["mon"], "times": ["08:00"]},
+    }));
+    let src: SrcRef = manual_src().into();
+    Ok(add_record(c, &record, &src, RecordOptions::new("person")).await?.id)
+}
+
+/// A server from before migration 1872 names no `schedule` when it corrects a medicine. The database keeps
+/// the days and times of the replaced version, unless the schedule text changed: then the new text is the
+/// whole schedule.
+#[tokio::test]
+async fn an_older_server_does_not_drop_the_saved_days_and_times() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let saved = json!({"days": ["mon"], "times": ["08:00"]});
+    for (replaces, text, want) in [
+        (true, "once a week", &saved),
+        (true, "every Friday", &Value::Null),
+        (false, "once a week", &Value::Null),
+    ] {
+        let old = weekly(&mut c, f.profile("carmen")).await?;
+        let written: Value = sqlx::query_scalar(
+            "insert into medication_statement (profile_id, kind, name, dose_text, schedule_text, med_status, src_id, \
+             supersedes, fhir) \
+             select profile_id, kind, name, '10 mg', $3, med_status, src_id, $2, fhir \
+             from medication_statement where id = $1 returning coalesce(schedule, 'null'::jsonb)",
+        )
+        .bind(old)
+        .bind(replaces.then_some(old))
+        .bind(text)
+        .fetch_one(&mut *c)
+        .await?;
+        assert_eq!(&written, want, "replaces a version: {replaces}, {text}");
+    }
+    Ok(())
+}
+
+/// A correction by this server that clears the days and times keeps them cleared.
+#[tokio::test]
+async fn a_cleared_schedule_stays_cleared() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let p = f.profile("carmen");
+    let old = weekly(&mut c, p).await?;
+    let cleared = med(json!({
+        "profile_id": p, "name": "Methotrexate", "started": "2026-04-01", "schedule_text": "once a week",
+    }));
+    let src: SrcRef = manual_src().into();
+    let new = supersede_record(&mut c, old, &cleared, &src, "person", "no fixed day").await?;
+    let row = get_record(&mut c, "medication", new.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing"))?;
+    assert_eq!(row["schedule"], Value::Null, "{row:?}");
     Ok(())
 }
 

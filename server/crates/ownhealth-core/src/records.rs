@@ -137,7 +137,7 @@ pub struct MedicationIn {
     /// Every coding the source sent, as received. The primary code stays in `code_system`/`code`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codes: Option<Vec<MedCode>>,
-    // Migration 1872, left out the same way.
+    // Migration 1872. `insert_record` names the column even when this is absent.
     /// When it is taken, as structure: days of the week and times of day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // boxed: RecordIn holds every kind, and a schedule's two lists would make the medication variant too large
@@ -821,7 +821,12 @@ async fn insert_record(
     }
     let cols = record.columns()?;
     // One jsonb parameter holds the typed columns; each is read back with its SQL type.
-    let names: Vec<&String> = cols.keys().collect();
+    let mut names: Vec<&str> = cols.keys().map(String::as_str).collect();
+    // Always named, so an absent schedule is written as null: a writer that leaves the column out is an
+    // older server, and the database keeps the replaced version's days and times for it (migration 1872).
+    if matches!(record, RecordIn::Medication(_)) && !cols.contains_key("schedule") {
+        names.push("schedule");
+    }
     let values: Vec<String> = names
         .iter()
         .map(|c| match sql_type(c) {
@@ -833,7 +838,7 @@ async fn insert_record(
     let sql = format!(
         "insert into {} ({}, src_id, accepted_by, status, supersedes, fhir) values ({}, $2, $3, $4, $5, $6) returning id",
         record.table(),
-        names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "),
+        names.join(", "),
         values.join(", ")
     );
     let id: Uuid = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
