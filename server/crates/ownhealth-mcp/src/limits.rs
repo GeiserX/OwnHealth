@@ -138,7 +138,7 @@ fn round1(x: f64) -> f64 {
 
 /// Whether a counter could not be written because its token is gone: its login closed, or its last
 /// profile was deleted, during the call.
-pub fn token_is_gone(e: &Error) -> bool {
+pub(crate) fn token_is_gone(e: &Error) -> bool {
     matches!(e, Error::Db(e) if e.as_database_error().is_some_and(|e| e.is_foreign_key_violation()))
 }
 
