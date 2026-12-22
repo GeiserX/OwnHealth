@@ -249,6 +249,40 @@ pub async fn withdraw(
     Ok(json!({"fact_id": fact_id, "withdrawal_id": id, "reason": reason, "withdrawn_at": at.to_rfc3339()}))
 }
 
+/// Keep a finding withdrawn when a later file only respells its gene (`C9ORF72`, then `C9orf72`): its id
+/// changes with the spelling, so the open withdrawal is entered for the new id too, with its reason and
+/// author. An id with a withdrawal of its own, open or restored, keeps it: a restore is never undone here.
+pub(crate) async fn carry_to_respelled(conn: &mut PgConnection, profile_id: Uuid, facts: &[&Value]) -> Result<()> {
+    for fact in facts {
+        let others = crate::schema::respelled_ids(fact);
+        let Some(fact_id) = fact.get("id").and_then(Value::as_str).filter(|_| !others.is_empty()) else {
+            continue;
+        };
+        let from: Option<Uuid> = sqlx::query_scalar(
+            "select id from genome_finding_withdrawal where profile_id = $1 and fact_id = any($2) \
+             and restored_at is null and not exists (select 1 from genome_finding_withdrawal o \
+             where o.profile_id = $1 and o.fact_id = $3) order by withdrawn_at limit 1",
+        )
+        .bind(profile_id)
+        .bind(&others)
+        .bind(fact_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(from) = from else { continue };
+        claim_write(&mut *conn, profile_id).await?;
+        sqlx::query(
+            "insert into genome_finding_withdrawal (profile_id, fact_id, reason, withdrawn_by, withdrawn_at) \
+             select profile_id, $2, reason, withdrawn_by, clock_timestamp() from genome_finding_withdrawal \
+             where id = $1 and restored_at is null on conflict do nothing",
+        )
+        .bind(from)
+        .bind(fact_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Restore the profile's withdrawn finding `fact_id`: it shows again everywhere. `withdrawal_id` names
 /// the withdrawal the person reviewed; when it is no longer the open one (restored meanwhile, perhaps
 /// withdrawn again with another reason) nothing changes and the answer is 409, so a restore never ends a

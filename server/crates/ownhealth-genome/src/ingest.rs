@@ -837,6 +837,7 @@ async fn insert_facts(
         .execute(&mut *conn)
         .await?;
     }
+    crate::withdrawal::carry_to_respelled(&mut *conn, to.profile_id, facts).await?;
     Ok(raised)
 }
 

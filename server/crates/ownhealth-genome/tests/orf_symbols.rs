@@ -6,6 +6,7 @@ mod common;
 use common::{Env, R, env};
 use ownhealth_genome::couple::{join, load_person};
 use ownhealth_genome::findings::pgx_grid;
+use ownhealth_genome::withdrawal::{list_withdrawn, restore, withdraw};
 use ownhealth_genome::{Findings, FindingsQuery, Gate, fact_id, list_findings_typed, synthetic};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -86,6 +87,44 @@ async fn a_wrong_lowercase_symbol_still_refuses_the_whole_file() -> R {
         .fetch_one(&mut *c)
         .await?;
     assert_eq!(datasets, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_withdrawn_finding_stays_withdrawn_when_a_later_file_respells_its_gene() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let gate = Gate::new(true, false);
+    let old = carrier("C19ORF12", "chr19", 29_700_000);
+    let new = carrier("C19orf12", "chr19", 29_700_000);
+    assert_ne!(old["id"], new["id"]);
+    let id = |f: &Value| f["id"].as_str().unwrap_or_default().to_string();
+    import(&e, &mut c, "alex", &with(synthetic::alex_facts(), old.clone())).await;
+    withdraw(&mut c, alex, &id(&old), "not confirmed (made up)", None).await?;
+
+    import(&e, &mut c, "alex", &with(synthetic::alex_facts(), new.clone())).await;
+    let found = by_gene(&e, &mut c, &gate, "C19orf12").await?;
+    assert!(found.findings.is_empty(), "{:?}", found.findings);
+    let (listed, _) = list_withdrawn(&mut c, alex, |_| false).await?;
+    let row = listed
+        .iter()
+        .find(|w| w["fact_id"] == new["id"])
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(row["gene"], "C19orf12", "{listed:?}");
+    assert_eq!(row["reason"], "not confirmed (made up)");
+
+    // the person restores it: a later file does not withdraw it again
+    let withdrawal = row["withdrawal_id"]
+        .as_str()
+        .unwrap_or_default()
+        .parse::<uuid::Uuid>()?;
+    restore(&mut c, alex, &id(&new), withdrawal, None).await?;
+    let mut later = with(synthetic::alex_facts(), new);
+    later["provenance"]["generated_utc"] = json!("2026-12-01T00:00:00Z");
+    import(&e, &mut c, "alex", &later).await;
+    assert_eq!(by_gene(&e, &mut c, &gate, "C19orf12").await?.findings.len(), 1);
     Ok(())
 }
 

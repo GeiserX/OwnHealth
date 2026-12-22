@@ -32,7 +32,7 @@ static GENE_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z0-9][A-Z0-9-]{0,19}
 /// HGNC writes an open reading frame gene with a lowercase `orf` after its chromosome: `C9orf72`, `CXorf38`,
 /// `C2orf27A`, `C9orf72-AS1`, and a readthrough such as `ZHX1-C8orf76`.
 static ORF_GENE_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^(?:[A-Z0-9]+-)?C(?:[1-9]|1[0-9]|2[0-2]|X|Y)orf[1-9][0-9]{0,3}[A-Z]?(?:-[A-Z0-9]+)*\z"));
+    LazyLock::new(|| re(r"^(?:[A-Z0-9]+-)?C(?:[1-9]|1[0-9]|2[0-2]|X|Y)orf[1-9][0-9]*[A-Z]?(?:-[A-Z0-9]+)*\z"));
 static ORF_UPPER_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(^|-)(C(?:[1-9]|1[0-9]|2[0-2]|X|Y))ORF([1-9])"));
 const MAX_GENE_LEN: usize = 20;
 static DRUG_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z][a-z0-9 ,/()-]{0,59}\n?\z"));
@@ -165,9 +165,38 @@ pub fn gene_symbol_ok(gene: &str) -> bool {
 }
 
 /// An upper-case gene key as HGNC writes the symbol, for display: `C9ORF72` is `C9orf72`. Genes are compared
-/// in upper case, and `orf` is the only lowercase part a symbol has.
+/// in upper case, and `orf` is the only lowercase part a symbol has. A key that is no such symbol stays as it is.
 pub fn hgnc_case(gene: &str) -> String {
-    ORF_UPPER_RE.replace_all(gene, "${1}${2}orf${3}").into_owned()
+    let symbol = ORF_UPPER_RE.replace_all(gene, "${1}${2}orf${3}");
+    if gene_symbol_ok(&symbol) {
+        symbol.into_owned()
+    } else {
+        gene.to_string()
+    }
+}
+
+/// The ids `fact` has when its gene is spelled the other way, `C9ORF72` for `C9orf72` or back: the id hashes
+/// the gene as spelled, so one finding has two. Empty for every gene with one spelling.
+pub(crate) fn respelled_ids(fact: &Value) -> Vec<String> {
+    let (Some(category), Some(gene), Some(id)) = (s(fact, "category"), s(fact, "gene"), s(fact, "id")) else {
+        return Vec::new();
+    };
+    let upper = gene.to_uppercase();
+    let sites = arr(fact, "variants").iter().filter_map(|v| s(v, "vrs_id"));
+    let marker = fact.get("value").and_then(|v| s(v, "marker"));
+    let keys: Vec<&str> = sites.chain(marker).collect();
+    [hgnc_case(&upper), upper]
+        .iter()
+        .filter(|other| *other != gene)
+        .flat_map(|other| {
+            let by_gene = (fact_id(category, gene, gene) == id).then(|| fact_id(category, other, other));
+            let by_key = keys
+                .iter()
+                .filter(|k| fact_id(category, gene, k) == id)
+                .map(|k| fact_id(category, other, k));
+            by_key.chain(by_gene).collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// A phenotype or diplotype term: short, and every word a phenotype word, the gene, or allele-shaped.
@@ -802,6 +831,7 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn an_orf_gene_symbol_is_accepted_and_other_lowercase_is_not() {
@@ -815,6 +845,7 @@ mod tests {
             "C9orf72-AS1",
             "C15orf38-AP3S2",
             "ZHX1-C8orf76",
+            "C9orf12345",
             "CYP2C19",
             "HLA-B",
             "MT-RNR1",
@@ -865,6 +896,20 @@ mod tests {
             assert_eq!(hgnc_case(&g.to_uppercase()), g);
             assert_eq!(hgnc_case(g), g);
         }
+        assert_eq!(hgnc_case("C9ORF72ABC"), "C9ORF72ABC");
+    }
+
+    #[test]
+    fn a_finding_knows_its_id_under_the_other_spelling() {
+        for (a, b) in [("C19orf12", "C19ORF12"), ("C19ORF12", "C19orf12")] {
+            let site = json!({"id": fact_id("carrier", a, "ga4gh:VA.x"), "category": "carrier", "gene": a,
+                              "variants": [{"vrs_id": "ga4gh:VA.y"}, {"vrs_id": "ga4gh:VA.x"}]});
+            assert_eq!(respelled_ids(&site), [fact_id("carrier", b, "ga4gh:VA.x")]);
+            let call = json!({"id": fact_id("pgx", a, a), "category": "pgx", "gene": a});
+            assert_eq!(respelled_ids(&call), [fact_id("pgx", b, b)]);
+        }
+        let one = json!({"id": fact_id("pgx", "CYP2C19", "CYP2C19"), "category": "pgx", "gene": "CYP2C19"});
+        assert!(respelled_ids(&one).is_empty());
     }
 
     #[test]
