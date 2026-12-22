@@ -1239,7 +1239,7 @@ impl Services for Fakes {
         profile_id: Uuid,
         drug: &'a str,
         _scopes: &'a Scopes,
-        _lang: &'a str,
+        lang: &'a str,
         as_of: NaiveDate,
     ) -> BoxFuture<'a, Result<Value>> {
         let mode = *self.drug.lock().unwrap();
@@ -1267,6 +1267,12 @@ impl Services for Fakes {
                 }
                 None => json!([]),
             };
+            // the real engine writes this line in the reader's language (rule pack drug.na.ddi)
+            let ddi = if lang == "es" {
+                "interacciones entre fármacos (sin fuente de licencia abierta configurada)"
+            } else {
+                "drug-drug interactions (no open-licence source configured)"
+            };
             Ok(json!({
                 "drug": {"name": title(drug), "cpic_drug_id": "RxNorm:83367", "currently_taking": !meds.is_empty()},
                 "pgx": pgx,
@@ -1275,7 +1281,7 @@ impl Services for Fakes {
                 "relevant_labs": [],
                 "guidance": [{"source": "CPIC", "applies_to": "Decreased function", "quote": "Prescribe a lower dose.",
                               "url": "https://cpicpgx.org/guidelines/"}],
-                "not_assessed": ["drug-drug interactions (no open-licence source configured)"],
+                "not_assessed": [ddi],
                 "db_versions": {"cpic": "2026-09"},
             }))
         })

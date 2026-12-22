@@ -339,6 +339,19 @@ pub async fn groups_shown_at(
     groups: &[String],
     as_of: Option<DateTime<Utc>>,
 ) -> Result<BTreeMap<String, String>> {
+    groups_shown_with(conn, reader, profile_id, groups, as_of, None).await
+}
+
+/// The rule behind [`groups_shown_at`]. `held` is the scope of a document whose row still waits in
+/// review: it stands behind its group beside the documents of the stored rows.
+async fn groups_shown_with(
+    conn: &mut PgConnection,
+    reader: &impl Reader,
+    profile_id: Uuid,
+    groups: &[String],
+    as_of: Option<DateTime<Utc>>,
+    held: Option<&'static str>,
+) -> Result<BTreeMap<String, String>> {
     let mut out: BTreeMap<String, String> = groups.iter().map(|g| (g.clone(), g.clone())).collect();
     let with_lab: Vec<&String> = groups.iter().filter(|g| names_issuer(g)).collect();
     if with_lab.is_empty() {
@@ -361,6 +374,7 @@ pub async fn groups_shown_at(
         }
     }
     for (group, mut needs) in scopes {
+        needs.extend(held);
         if needs.is_empty() {
             needs.push(NO_DOCUMENT_SCOPE);
         }
@@ -385,6 +399,23 @@ pub async fn shown_groups<'a>(
     groups: impl IntoIterator<Item = &'a str>,
 ) -> Result<GroupsShown> {
     shown_groups_at(conn, reader, profile_id, groups, None).await
+}
+
+/// The group of a fact a review item holds, read from the document of `held`: shown as the accepted
+/// row would show it, so the first row of a group is judged by its own document. A fact with no
+/// document is judged as [`shown_groups`] judges it.
+pub async fn held_group(
+    conn: &mut PgConnection,
+    reader: &impl Reader,
+    profile_id: Uuid,
+    group: &str,
+    held: Option<&DocIssuer>,
+) -> Result<GroupsShown> {
+    let groups = [group.to_owned()];
+    let scope = held.map(DocIssuer::scope);
+    Ok(GroupsShown(
+        groups_shown_with(conn, reader, profile_id, &groups, None, scope).await?,
+    ))
 }
 
 /// [`shown_groups`] as the store stood at `as_of` ([`groups_shown_at`]).

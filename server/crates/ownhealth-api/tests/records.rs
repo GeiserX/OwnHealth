@@ -2637,6 +2637,202 @@ async fn clearing_the_range_of_a_fhir_reading_keeps_its_carried_unit_code() -> R
 }
 
 #[tokio::test]
+async fn a_correction_on_the_biomarkers_page_keeps_the_values_notes() -> R {
+    let a = app().await?;
+    let (s, first) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic noted marker", "value": "4,2", "unit": "mg/dL",
+            "effective_at": "2026-03-02T08:30:00+01:00", "note": "synthetic note kept through a correction"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let (s, fixed) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic noted marker", "value": "4,3", "unit": "mg/dL",
+            "effective_at": "2026-03-02", "corrects": first["id"], "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{fixed}");
+    let attached: Vec<String> = sqlx::query_scalar(
+        "select attach_to from note where body = 'synthetic note kept through a correction' \
+         and status = 'current' and kind = 'journal'",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    let new_src = fixed["src"].as_str().unwrap_or_default().to_string();
+    assert!(!new_src.is_empty(), "{fixed}");
+    assert!(
+        attached.contains(&new_src),
+        "the corrected value keeps its note: {attached:?} vs {new_src}"
+    );
+    Ok(())
+}
+
+/// The note a corrected value keeps is the whole note: its title, its links to a visit, an appointment and
+/// relatives, what it cites and what it quotes.
+#[tokio::test]
+async fn a_correction_keeps_the_title_links_citations_and_quotes_of_a_note() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let relative = a.family.profile("carmen");
+    let (s, first) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic linked marker", "value": "4,2", "unit": "mg/dL",
+            "effective_at": "2026-03-02T08:30:00+01:00", "note": "synthetic linked note"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let first_src = first["src"].as_str().unwrap_or_default().to_string();
+    let pool = &a.rt.pool;
+    let doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, flags) \
+         values ($1, $2, decode($3, 'hex'), 'informe.pdf', 'application/pdf', 3, '{}') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(pid)
+    .bind(ownhealth_core::ids::token_hex(32))
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "insert into src (id, profile_id, kind, document_id, page_no, actor_kind) \
+         values ('src_synthetic_page', $1, 'document_region', $2, 1, 'system')",
+    )
+    .bind(pid)
+    .bind(doc)
+    .execute(pool)
+    .await?;
+    let visit: Uuid = sqlx::query_scalar(
+        "insert into encounter (profile_id, src_id, fhir) values ($1, 'src_synthetic_page', '{}') returning id",
+    )
+    .bind(pid)
+    .fetch_one(pool)
+    .await?;
+    let appointment: Uuid = sqlx::query_scalar(
+        "insert into appointment (profile_id, title, starts_at, src_id) \
+         values ($1, 'Synthetic check', '2026-04-01T09:00:00Z', 'src_synthetic_page') returning id",
+    )
+    .bind(pid)
+    .fetch_one(pool)
+    .await?;
+    let note: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, title, author_kind, author_id, attach_to, body, visit_id, relative_ids, \
+         appointment_id, src_id) \
+         select profile_id, kind, 'Synthetic title', author_kind, author_id, attach_to, 'synthetic full note', $1, \
+         array[$2], $3, src_id from note where body = 'synthetic linked note' returning id",
+    )
+    .bind(visit)
+    .bind(relative)
+    .bind(appointment)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "insert into note_source (note_id, position, src_id) values ($1, 0, 'src_synthetic_page'), ($1, 1, $2)",
+    )
+    .bind(note)
+    .bind(&first_src)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "insert into note_quote (note_id, position, src_id, document_id, page_no, bbox, quoted_text, clipped) \
+         values ($1, 0, 'src_synthetic_page', $2, 1, array[1, 2, 3, 4]::real[], 'synthetic excerpt', true)",
+    )
+    .bind(note)
+    .bind(doc)
+    .execute(pool)
+    .await?;
+
+    let (s, fixed) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic linked marker", "value": "4,3", "unit": "mg/dL",
+            "effective_at": "2026-03-02", "corrects": first["id"], "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{fixed}");
+    let whole = "select jsonb_build_object('title', n.title, 'visit', n.visit_id, 'appointment', n.appointment_id, \
+         'relatives', n.relative_ids, \
+         'cites', (select jsonb_agg(jsonb_build_array(c.position, c.src_id) order by c.position) \
+                   from note_source c where c.note_id = n.id), \
+         'quotes', (select jsonb_agg(to_jsonb(q) - 'id' - 'note_id' - 'created_at' order by q.position) \
+                    from note_quote q where q.note_id = n.id)) \
+         from note n where n.body = 'synthetic full note' and n.attach_to = $1 and n.status = 'current'";
+    let original: Value = sqlx::query_scalar(whole).bind(&first_src).fetch_one(pool).await?;
+    let kept: Value = sqlx::query_scalar(whole)
+        .bind(fixed["src"].as_str())
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(original["title"], "Synthetic title");
+    assert_eq!(original["cites"].as_array().map(Vec::len), Some(2), "{original}");
+    assert_eq!(original["quotes"][0]["quoted_text"], "synthetic excerpt", "{original}");
+    assert_eq!(kept, original, "the corrected value keeps the whole note");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_same_day_correction_leaves_a_value_with_no_stated_time_undated() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    // a value whose source gave no time (a FHIR month, a report with no collection date)
+    let old = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic undated marker", "printed_value": "60", "value_num": "60",
+            "alias_group": "synthetic_undated_marker", "derivation_version": "test",
+            "effective_at": "2026-03-01T00:00:00Z",
+        }))?,
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    drop(conn);
+    let before = fixpoint_row(&a, pid, "Synthetic undated marker").await?;
+    assert_eq!(before.id, old.id);
+    assert_eq!(before.effective_precision, "unspecified");
+
+    // the biomarkers page sends the day it shows with the corrected value
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic undated marker", "value": "61",
+            "effective_at": "2026-03-01", "corrects": old.id, "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{out}");
+    let after = fixpoint_row(&a, pid, "Synthetic undated marker").await?;
+    assert_ne!(after.id, old.id);
+    assert_eq!(
+        (after.effective_precision.as_str(), after.effective_at),
+        ("unspecified", before.effective_at),
+        "a value with no stated time is not given one"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
     let a = app().await?;
     // 1/160 against >=1/80 -> N; 1/40 against >=1/80 -> A
@@ -3097,6 +3293,164 @@ async fn the_same_result_typed_twice_is_linked_not_stored_again() -> R {
     assert_ne!(links[0], first["src"].as_str().unwrap_or_default());
     assert_eq!(second["id"], first["id"]);
     assert_eq!(second["linked"], true);
+    Ok(())
+}
+
+/// The same value typed for two labs is two readings, each shown with its lab; typed again for the
+/// same lab (in other case and spacing) it is linked to that lab's row.
+#[tokio::test]
+async fn the_same_result_typed_for_another_lab_is_stored_as_its_own_reading() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/manual-observations";
+    let body = |lab: &str| {
+        json!({
+            "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+            "effective_at": "2026-03-02T08:30:00+01:00", "lab": lab
+        })
+    };
+    let (s, north) = post(&a, "alex", uri, body("Synthetic Lab North")).await?;
+    assert_eq!(s, StatusCode::CREATED, "{north}");
+    let (s, south) = post(&a, "alex", uri, body("Synthetic Lab South")).await?;
+    assert_eq!(s, StatusCode::CREATED, "another lab is another reading: {south}");
+    assert!(south.get("linked").is_none(), "{south}");
+    assert_ne!(south["id"], north["id"]);
+    let (s, again) = post(&a, "alex", uri, body("  synthetic lab north ")).await?;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(again["linked"], true, "{again}");
+    assert_eq!(again["id"], north["id"]);
+    let group = north["alias_group"].as_str().unwrap_or_default().to_string();
+    let (s, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}&window=all")).await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    let mut labs: Vec<String> = trend["points"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| p["lab"].as_str().map(str::to_string))
+        .collect();
+    labs.sort();
+    assert_eq!(labs, ["Synthetic Lab North", "Synthetic Lab South"], "{trend}");
+    Ok(())
+}
+
+/// A value read from a report shows the report's issuer as its lab, so a lab typed on its correction
+/// would be stored and never shown: it is refused, and the same correction without a lab is saved.
+#[tokio::test]
+async fn a_correction_of_a_report_value_cannot_name_a_lab() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let document: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, language) \
+         values ($1, $2, $3, 'informe.pdf', 'application/pdf', 10, 'lab_report', 'es') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(profile_id)
+    .bind(vec![9u8; 32])
+    .fetch_one(&mut *conn)
+    .await?;
+    let original = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": profile_id, "category": "laboratory", "source_kind": "clinical",
+            "document_id": document, "printed_name": "Synthetic marker", "printed_value": "4.2",
+            "value_num": "4.2", "printed_unit": "mg/dL", "alias_group": "synthetic",
+            "derivation_version": "test", "effective_at": "2026-03-01T00:00:00Z"
+        }))?,
+        &SrcRef::New(SrcIn {
+            import_ref: Some("synthetic-import:report-lab".into()),
+            ..SrcIn::new("fhir_import")
+        }),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    let fix = |extra: Value| {
+        let mut b = json!({
+            "name": "Synthetic marker", "value": "4.3", "unit": "mg/dL", "date": "2026-03-01",
+            "corrects": original.id, "reason": "Synthetic correction"
+        });
+        b.as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        b
+    };
+    let uri = "/profiles/alex/manual-observations";
+    let (s, refused) = post(&a, "alex", uri, fix(json!({"lab": "Synthetic Lab South"}))).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let current: i64 = sqlx::query_scalar("select count(*) from observation where id = $1 and status = 'current'")
+        .bind(original.id)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(current, 1, "the refused correction left the value as it was");
+    let (s, saved) = post(&a, "alex", uri, fix(json!({}))).await?;
+    assert_eq!(s, StatusCode::CREATED, "{saved}");
+    Ok(())
+}
+
+/// Values typed by hand are compared by the lab they name, as imported ones are by their report's
+/// issuer: inside one lab the last change is judged against the RCV; a switch to another lab is marked
+/// and not judged, on the chart and in the rules engine alike.
+#[tokio::test]
+async fn a_lab_switch_between_hand_typed_values_is_not_judged_as_a_change() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/manual-observations";
+    let ldl = |value: &str, date: &str, lab: &str| {
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": value,
+               "effective_at": format!("{date}T08:00:00+00:00"), "lab": lab})
+    };
+    for (date, v) in [
+        ("2026-01-10", "100"),
+        ("2026-03-10", "102"),
+        ("2026-05-10", "101"),
+        ("2026-07-10", "140"),
+    ] {
+        let (s, out) = post(&a, "alex", uri, ldl(v, date, "Synthetic Lab North")).await?;
+        assert_eq!(s, StatusCode::CREATED, "{out}");
+        assert_eq!(out["alias_group"], "ldl_c", "{out}");
+    }
+    let (s, t) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c&window=all&lang=en").await?;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    // the positive control: one lab, so the last change is judged
+    assert_eq!(
+        (&t["stats"]["exceeds_rcv"], &t["stats"]["method_change"]),
+        (&json!(true), &json!(false)),
+        "{t}"
+    );
+    let (s, out) = post(&a, "alex", uri, ldl("104", "2026-09-10", "Synthetic Lab South")).await?;
+    assert_eq!(s, StatusCode::CREATED, "{out}");
+    let (s, t) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c&window=all&lang=en").await?;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(
+        (&t["stats"]["exceeds_rcv"], &t["stats"]["method_change"]),
+        (&Value::Null, &json!(true)),
+        "{t}"
+    );
+    assert!(t["stats"]["baseline"].is_null(), "{t}");
+    let last = t["points"]
+        .as_array()
+        .and_then(|p| p.last())
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        (&last["lab"], &last["method_change"]),
+        (&json!("Synthetic Lab South"), &json!(true)),
+        "{t}"
+    );
+    // the rules engine reads the same labs
+    let mut conn = a.rt.pool.acquire().await?;
+    let pack = ownhealth_rules::load_pack()?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).expect("date");
+    let ev =
+        ownhealth_rules::engine::evaluate(&mut conn, a.family.profile("alex"), day, &pack, None, Some("ldl_c")).await?;
+    let labs: Vec<Option<String>> = ev
+        .marker("ldl_c")
+        .map(|m| m.points.iter().map(|p| p.lab.clone()).collect())
+        .unwrap_or_default();
+    assert_eq!(labs.last(), Some(&Some("Synthetic Lab South".to_string())), "{labs:?}");
+    assert_eq!(labs.first(), Some(&Some("Synthetic Lab North".to_string())), "{labs:?}");
     Ok(())
 }
 

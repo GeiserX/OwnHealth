@@ -38,7 +38,7 @@ pub const MAX_REGION_BP: i64 = 1_000_000;
 /// The last position of the longest GRCh38 chromosome (chr1). A query past it is bad input whatever the
 /// files hold: asked of a file, it fails only on a contig the file knows, which would tell whether a
 /// withheld record put that contig there.
-pub const GRCH38_MAX_POS: i64 = 248_956_422;
+pub use crate::vcf::GRCH38_MAX_POS;
 /// How far before a site, near a withheld span, a lookup of a dataset imported before the stored record
 /// extents looks for a withheld record that starts earlier and covers the site (a deletion sized by SVLEN
 /// is indexed at its start alone). A scanned dataset checks its stored extents instead, with no limit.
@@ -62,6 +62,8 @@ const REGION_RECORDS_NOTE: &str =
     "Region answers list the records in the VCF; a position with no record is not listed.";
 const REGION_NO_VCF_NOTE: &str = "A source without a VCF on file is not part of region answers.";
 const REGION_SPANNING_NOTE: &str = "A record that reaches into a withheld gene is withheld too, wherever it starts.";
+const REGION_UNREADABLE_NOTE: &str =
+    "A record in this region is too long to read and is not listed, so this answer is incomplete.";
 
 /// The code of a lookup's limitation sentence, so the UI can say it in its language; "" for a
 /// sentence with none. MCP keeps sending the English sentence.
@@ -74,6 +76,7 @@ pub fn limitation_code(text: &str) -> &'static str {
         (REGION_RECORDS_NOTE, "region_records"),
         (REGION_NO_VCF_NOTE, "region_no_vcf"),
         (REGION_SPANNING_NOTE, "region_spanning"),
+        (REGION_UNREADABLE_NOTE, "region_unreadable"),
     ]
     .into_iter()
     .find(|(t, _)| *t == text)
@@ -370,6 +373,14 @@ fn call_at(
         (Some(vcf), Some(tbi)) => Some(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?),
         _ => None,
     };
+    // A line too long to read keeps the site unknown, unless the gate withholds its record: then `covered`
+    // and the gate's filter decide, as for the same record on a short line, and the answer does not tell
+    // the two apart.
+    let unread = |r: &Record| r.unreadable && !withheld(r);
+    let unreadable = |records: &[Record]| records.iter().any(|r| unread(r) && r.pos <= pos && pos <= r.reach);
+    if calls.as_deref().is_some_and(unreadable) || gvcf.as_deref().is_some_and(unreadable) {
+        return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
+    }
     let covered = stored.in_calls
         || stored.in_gvcf
         || calls.as_deref().is_some_and(covers)
@@ -407,6 +418,9 @@ fn call_at(
             return Ok(status("not_on_array", "absent", "not_in_array_calls_no_site_list"));
         };
         let probed = fetch(&mut open(blobs, owner, sites, sites_tbi)?.vf, chrom, pos, pos)?;
+        if unreadable(&probed) {
+            return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
+        }
         // A probed site that reaches into a withheld gene is no site here, like a call.
         if probed.iter().any(|r| r.pos == pos && !withheld(r)) {
             return Ok(status("no_call", "chip_sites", "probed_not_called"));
@@ -424,6 +438,10 @@ fn call_at(
         None if span_reason(gate).is_none() => load_gvcf()?,
         None => None,
     };
+    // The same check as above, for a gVCF that an open gate reads only here.
+    if gvcf.as_deref().is_some_and(unreadable) {
+        return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
+    }
     let Some(gvcf) = gvcf else {
         return Ok(status("no_call", "absent", "variant_only_vcf_absence_unknown"));
     };
@@ -627,7 +645,7 @@ fn unplaced(query: &str, gate: &Gate) -> Answer {
 /// breakend, whose mate may sit in a withheld gene anywhere in the genome (breakends are not parsed
 /// further).
 fn withheld_record(gate: &Gate, chrom: &str, rec: &Record) -> bool {
-    span_reason(gate).is_some() && (rec.is_breakend() || !flanked_spans(gate, chrom, rec.pos, rec.reach).is_empty())
+    span_reason(gate).is_some() && (rec.breakend || !flanked_spans(gate, chrom, rec.pos, rec.reach).is_empty())
 }
 
 /// The spans this gate withholds whose flank reaches [start, end], each with its flank: `FLANK_BP` for
@@ -994,6 +1012,7 @@ fn region_answer(
     }
     let parts = subtract(start, end, &cuts);
     let mut records: Vec<(i64, String, Value)> = Vec::new();
+    let mut unreadable = false;
     for ds in datasets {
         let (Some(vcf), Some(tbi)) = (ds.vcf.as_deref(), ds.tbi.as_deref()) else {
             continue;
@@ -1002,13 +1021,19 @@ fn region_answer(
         let label = source_label(ds);
         for (s, e) in &parts {
             for rec in fetch(&mut opened.vf, &chrom, *s, *e)? {
-                if is_block(&rec) || !(*s <= rec.pos && rec.pos <= *e) {
+                let block = !rec.unreadable && is_block(&rec);
+                if block || !(*s <= rec.pos && rec.pos <= *e) {
                     continue;
                 }
                 // A structural variant or a long deletion can start outside every withheld span and
                 // still reach into one, and a breakend can name a mate inside one: the whole record is
                 // withheld, and nothing says it was there.
                 if withheld_record(gate, &chrom, &rec) {
+                    continue;
+                }
+                // Checked after the gate, so the note never tells of a withheld record.
+                if rec.unreadable {
+                    unreadable = true;
                     continue;
                 }
                 let mut entry = Map::new();
@@ -1036,6 +1061,9 @@ fn region_answer(
     // Said whenever spans are withheld, whether or not a record was left out, so it reveals none.
     if span_reason(gate).is_some() {
         limitations.push(REGION_SPANNING_NOTE.into());
+    }
+    if unreadable {
+        limitations.push(REGION_UNREADABLE_NOTE.into());
     }
     Ok(Ok(json!({
         "query": region,

@@ -406,6 +406,11 @@ export function proposalRows(item: { kind: string; payload: Record<string, unkno
 	});
 }
 
+/** Whether accepting an agent's change to a medicine clears its saved days and times (its new schedule text replaces them). */
+export function clearsSchedule(item: { kind: string; payload: Record<string, unknown> }): boolean {
+	return item.kind === 'agent_proposal' && item.payload?.kind === 'medication' && item.payload.clears_schedule === true;
+}
+
 /**
  * The rows ticked at first: only usable rows the server found on the page and that are not already in the
  * record (a duplicate) or against a value already there (a conflict), and whose number reads one way only

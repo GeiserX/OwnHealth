@@ -64,6 +64,20 @@ async fn a_medication_keeps_its_schedule_prescriber_and_codes() -> R {
         (&d["schedule_text"], &d["prescriber"], &d["codes"]),
         (&json!("twice daily"), &json!("Dr. Synthetic"), &codes)
     );
+    // the days and times it is taken, as structured fields beside the free text
+    let schedule = json!({"days": ["mon", "thu"], "times": ["08:00", "20:00"]});
+    let (s, weekly) = post(
+        &a,
+        "/profiles/carmen/records/medication",
+        json!({"name": "Methotrexate", "schedule_text": "weekly", "schedule": schedule}),
+    )
+    .await?;
+    assert_eq!(
+        (s, &weekly["detail"]["schedule"]),
+        (StatusCode::CREATED, &schedule),
+        "{weekly}"
+    );
+    assert_eq!(d["schedule"], Value::Null);
     // a supplement is a medication record of kind supplement
     let (s, supp) = post(
         &a,
@@ -85,6 +99,16 @@ async fn a_medication_keeps_its_schedule_prescriber_and_codes() -> R {
             json!(["codes", 0, "code"]),
         ),
         (json!({"name": "X", "schedule_text": 2}), json!(["schedule_text"])),
+        (
+            json!({"name": "X", "schedule": {"days": ["fri", "mon"]}}),
+            json!(["schedule"]),
+        ),
+        (
+            json!({"name": "X", "schedule": {"times": ["8:00"]}}),
+            json!(["schedule"]),
+        ),
+        (json!({"name": "X", "schedule": {}}), json!(["schedule"])),
+        (json!({"name": "X", "schedule": "mon"}), json!(["schedule"])),
     ] {
         let (s, r) = post(&a, "/profiles/carmen/records/medication", bad).await?;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{r}");

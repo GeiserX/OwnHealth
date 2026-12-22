@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! GET /api/profiles/{p}/drug-check?drug=&lang=   read:genome, read:records or read:labs
+//! GET /api/drugs/lookup?name=                      any signed-in caller
 //! ```
 //!
 //! The audit row holds the drug's id and a hash of what was typed, never the typed name.
@@ -48,7 +49,8 @@ pub async fn drug_check(rt: &Runtime, principal: &Principal, p: &str, drug: &str
                     "This drug name is not in the drug table.",
                 )
                 .with("drug_count", json!(drug_count))
-                .with("suggestions", json!(suggestions)),
+                .with("suggestions", json!(suggestions))
+                .with("db_versions", ownhealth_rules::drug_db_versions()?),
             ));
         }
         other => other?,
@@ -97,6 +99,40 @@ async fn get_drug_check(
     ok(drug_check(&rt, &c, &p, &drug, lang).await?)
 }
 
+/// The RxNorm system a drug-table id `RxNorm:<code>` names.
+const RXNORM: &str = "http://www.nlm.nih.gov/research/umls/rxnorm";
+
+/// `GET /drugs/lookup?name=`: the coded match the drug table has for a medicine name typed by hand,
+/// so the form can offer it before saving: `{name, code_system, code}`. A name the table does not
+/// know, or knows with no RxNorm id, answers 404 `drug_unknown`. It reads no one's data, so it
+/// writes no audit row; the caller must still be signed in.
+async fn lookup_drug(Caller(_c): Caller, Query(q): Query<HashMap<String, String>>) -> R {
+    let mut check = Check::query();
+    let name = q.get("name");
+    if name.is_none() {
+        check.push("missing", "name", "Field required", Value::Null);
+    }
+    check.len("name", name.map(String::as_str), 1, 80);
+    check.done()?;
+    let name = name.cloned().unwrap_or_default();
+    let found = ownhealth_rules::lookup_drug(&name)?;
+    let coded = found.as_ref().and_then(|d| {
+        let id = d["cpic_drug_id"].as_str()?;
+        let code = id.strip_prefix("RxNorm:")?;
+        Some(json!({"name": d["name"], "code_system": RXNORM, "code": code}))
+    });
+    match coded {
+        Some(v) => ok(v),
+        None => Err(Fail::Api(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "drug_unknown",
+            "This drug name is not in the drug table.",
+        ))),
+    }
+}
+
 pub fn router() -> Router<Runtime> {
-    Router::new().route("/profiles/{p}/drug-check", get(get_drug_check))
+    Router::new()
+        .route("/profiles/{p}/drug-check", get(get_drug_check))
+        .route("/drugs/lookup", get(lookup_drug))
 }

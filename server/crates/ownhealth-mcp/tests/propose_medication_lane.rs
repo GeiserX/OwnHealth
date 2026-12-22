@@ -169,6 +169,65 @@ async fn change_sets_the_schedule_and_keeps_the_rest() -> R {
     Ok(())
 }
 
+/// A person accepts a proposed schedule text as the whole schedule: the saved days and times go with the
+/// text they belonged to, and the version it replaces keeps them. The stored proposal says so for the
+/// review card. A change that leaves the text as it is keeps them.
+#[tokio::test]
+async fn a_new_schedule_text_clears_the_saved_days_and_times() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let weekly = json!({"days": ["mon"], "times": ["08:00"]});
+    let mut conn = w.conn().await?;
+    add_record_json(
+        &mut conn,
+        "medication",
+        json!({"profile_id": alex, "name": "Methotrexate", "started": "2026-04-01",
+               "schedule_text": "Mondays at 8", "schedule": weekly}),
+        alex,
+    )
+    .await?;
+    drop(conn);
+    let c = w.connect(&w.tok().await?).await?;
+    let change = async |fields: Value| -> anyhow::Result<(Value, Value)> {
+        let mut payload = json!({"action": "change", "name": "Methotrexate", "date": "2026-11-01"});
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            payload[k] = v.clone();
+        }
+        let answer = c
+            .call_tool(
+                "propose",
+                json!({"profile": "alex", "kind": "medication", "payload": payload}),
+            )
+            .await?
+            .ok();
+        let new = row(&w, accept(&w, &answer).await?[0]).await?;
+        let told: Value = sqlx::query_scalar(
+            "select coalesce(payload->'clears_schedule', 'null'::jsonb) from review_item \
+             where kind = 'agent_proposal' order by created_at desc limit 1",
+        )
+        .fetch_one(&w.db.pool)
+        .await?;
+        Ok((new, told))
+    };
+
+    for kept in [
+        json!({"dose": "10 mg"}),
+        json!({"dose": "12.5 mg", "schedule": " Mondays at 8 "}),
+    ] {
+        let (new, told) = change(kept.clone()).await?;
+        assert_eq!((&new["schedule"], &told), (&weekly, &Value::Null), "{kept}");
+    }
+    let (new, told) = change(json!({"schedule": "Fridays at 20:00"})).await?;
+    assert_eq!(
+        (&new["schedule_text"], &new["schedule"], &new["dose_text"]),
+        (&json!("Fridays at 20:00"), &Value::Null, &json!("12.5 mg"))
+    );
+    assert_eq!(told, json!(true), "the review card can say it");
+    let old: Uuid = serde_json::from_value(new["supersedes"].clone())?;
+    assert_eq!(row(&w, old).await?["schedule"], weekly, "the replaced version keeps it");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_stop_by_name_changes_only_the_named_medication() -> R {
     let w = world().await?;
