@@ -28,6 +28,7 @@ test('a held past visit asks for its status and is saved with it', async ({ page
 		const status = row.getByRole('combobox', { name: 'Did it take place?' });
 		const accept = row.getByRole('button', { name: 'Accept', exact: true });
 		await expect(status).toBeVisible();
+		await expect(row).toContainText(`2026-05-12 · ${mark}`);
 		await expect(accept).toBeDisabled();
 		await row.screenshot({ path: testInfo.outputPath('held-visit-asks.png') });
 		await status.selectOption({ label: 'Took place' });
