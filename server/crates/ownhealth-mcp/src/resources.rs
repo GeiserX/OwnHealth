@@ -365,6 +365,7 @@ pub async fn read(
         limits: lim,
         day,
         wait,
+        gone,
         egress,
     } = Admission::take(rt, principal, is_reference(uri))
         .await
@@ -373,7 +374,9 @@ pub async fn read(
     // a throttled read still counts as a call and leaves a denied audit row, as a throttled
     // tools/call does; only its answer differs
     let throttled = wait.map(|w| (INVALID_PARAMS, format!("rate_limited: retry in {} s", py_float(w))));
-    let outcome = if throttled.is_some() {
+    let outcome = if gone {
+        Err(tool_err("scope_missing", "The token was deleted."))
+    } else if throttled.is_some() {
         Err(tool_err("rate_limited", "Too many calls for this token."))
     } else {
         async {
@@ -391,20 +394,13 @@ pub async fn read(
         Ok(v) => return Ok(egress.resource(uri, v)),
         Err(Fail::Tool(t)) => t.code,
         Err(Fail::Core(Error::AccessDenied { code, .. })) => code,
+        // the content was read, and its token was deleted before the read was counted
+        Err(Fail::Core(e)) if limits::token_is_gone(&e) => "scope_missing".into(),
         Err(Fail::Core(e)) => return Err(internal(e)),
     };
     async {
         let mut tx = conn.begin().await?;
-        limits::add_usage(
-            &mut tx,
-            token_id,
-            day,
-            Usage {
-                calls: 1,
-                ..Usage::default()
-            },
-        )
-        .await?;
+        limits::count_refused(&mut tx, token_id, day).await?;
         let mut e = token_event(principal, meta, "resources/read".into());
         e.resource_type = if uri.matches('/').count() >= 2 {
             resource_type(uri)

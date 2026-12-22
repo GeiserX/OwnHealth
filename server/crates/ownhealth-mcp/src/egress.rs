@@ -56,6 +56,8 @@ pub(crate) struct Admission {
     pub limits: Limits,
     pub day: NaiveDate,
     pub wait: Option<f64>,
+    /// The token was deleted after its check: the call is refused.
+    pub gone: bool,
     pub egress: Egress,
 }
 
@@ -64,15 +66,25 @@ impl Admission {
         let mut tx = rt.pool.begin().await?;
         let limits = limits::limits_of(&mut tx, principal.token_id).await?;
         let day = limits::today(&mut tx).await?;
-        let wait = limits::take_call(
+        let taken = limits::take_call(
             &mut tx,
             principal.token_id.unwrap_or_default(),
             limits.rate_per_min,
             None,
         )
-        .await?;
-        tx.commit().await?;
-        let egress = if wait.is_some() || reference {
+        .await;
+        let (wait, gone) = match taken {
+            Ok(wait) => {
+                tx.commit().await?;
+                (wait, false)
+            }
+            Err(e) if limits::token_is_gone(&e) || matches!(e, Error::Db(sqlx::Error::RowNotFound)) => {
+                tx.rollback().await?;
+                (None, true)
+            }
+            Err(e) => return Err(e),
+        };
+        let egress = if wait.is_some() || gone || reference {
             Egress::reference_only(principal)
         } else {
             Egress::of(rt, principal).await?
@@ -81,6 +93,7 @@ impl Admission {
             limits,
             day,
             wait,
+            gone,
             egress,
         })
     }

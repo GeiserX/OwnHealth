@@ -6,9 +6,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use chrono::{DateTime, NaiveDate, Utc};
-use ownhealth_core::Result;
+use ownhealth_core::{Error, Result};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 pub const BURST: i64 = 20;
@@ -136,7 +136,14 @@ fn round1(x: f64) -> f64 {
     format!("{x:.1}").parse().unwrap_or(x)
 }
 
-/// Take one call from the token's bucket. None when allowed; seconds to wait when not.
+/// Whether a counter could not be written because its token is gone: its login closed, or its last
+/// profile was deleted, during the call.
+pub fn token_is_gone(e: &Error) -> bool {
+    matches!(e, Error::Db(e) if e.as_database_error().is_some_and(|e| e.is_foreign_key_violation()))
+}
+
+/// Take one call from the token's bucket. None when allowed; seconds to wait when not. When the token
+/// is gone the error is one [`token_is_gone`] knows, or `RowNotFound` if its bucket went meanwhile.
 ///
 /// Requires an open transaction so the initial insert and `SELECT ... FOR UPDATE` hold their lock
 /// until the caller commits.
@@ -231,4 +238,23 @@ pub async fn add_usage(conn: &mut PgConnection, token_id: Uuid, day: NaiveDate, 
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Count a refused call, in a savepoint so that the caller can still write its audit row. False when the
+/// token is gone: there is nothing to count for.
+pub async fn count_refused(conn: &mut PgConnection, token_id: Uuid, day: NaiveDate) -> Result<bool> {
+    let mut counting = conn.begin().await?;
+    let refused = Usage {
+        calls: 1,
+        ..Usage::default()
+    };
+    match add_usage(&mut counting, token_id, day, refused).await {
+        Ok(()) => counting.commit().await?,
+        Err(e) if token_is_gone(&e) => {
+            counting.rollback().await?;
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(true)
 }

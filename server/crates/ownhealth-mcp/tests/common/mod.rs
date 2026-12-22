@@ -859,6 +859,33 @@ impl Client {
     }
 }
 
+/// Poll `call` until it waits for a lock the backend `holder` has.
+pub async fn until_it_waits<F>(w: &World, holder: i32, mut call: std::pin::Pin<&mut F>, case: &str) -> R
+where
+    F: Future,
+    F::Output: std::fmt::Debug,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        tokio::select! {
+            early = call.as_mut() => anyhow::bail!("{case} was answered before it waited: {early:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select from pg_stat_activity where datname = current_database() \
+             and $1 = any(pg_blocking_pids(pid)))",
+        )
+        // outside the transaction, which would keep its first view of the backends
+        .bind(holder)
+        .fetch_one(&w.db.pool)
+        .await?;
+        if waiting {
+            return Ok(());
+        }
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "{case} never waited");
+    }
+}
+
 // ------------------------------------------------------------- checks ----
 
 pub fn truthy(v: &Value) -> bool {
