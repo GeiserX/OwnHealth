@@ -2417,7 +2417,8 @@ fn sent_pick_basis(
 /// resource sent no range for pregnancy, the row's part cannot be told, or the importer's reader is
 /// not installed. A range or bounds a reviewer gave are never received ones, so never picked again.
 /// The same holds for a range sent for a sex or an age, with or without one for pregnancy (issue
-/// 518), and there a corrected profile that no sent range fits any more clears the stored one.
+/// 518), and there a corrected profile that no sent range fits any more clears the stored one, when
+/// the row keeps the resource as sent (`source_fhir`).
 fn sent_pregnancy_repick(
     r: &Observation,
     import_ref: Option<&str>,
@@ -2488,8 +2489,9 @@ fn sent_pregnancy_repick(
             r.ref_applies.as_ref(),
         );
     // bounds sent beside a range for pregnancy stay as evidence where a recorded one leaves nothing
-    // to pick: the bit above leaves them unjudged
-    let evidence = !for_some || (for_pregnancy && ctx.pregnant());
+    // to pick: the bit above leaves them unjudged. Received bounds are cleared only when the resource
+    // is known to be the one sent, which a row stored before migration 1804 does not say
+    let evidence = !for_some || r.source_fhir.is_none() || (for_pregnancy && ctx.pregnant());
     if same || keep || (picked == crate::SentRange::default() && evidence) {
         return Ok(Some((r.clone(), basis)));
     }
