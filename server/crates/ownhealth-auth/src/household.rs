@@ -973,18 +973,22 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     // writes advances the household's history head (#305 review round 6), so the head comes first,
     // before the profile and its links.
     ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
-    // Then the profile, and the consents and tokens that name it before its shared relatives: a token
-    // refresh takes the consent before the token, and the closure of a login takes both before the
-    // relatives it made. The updates near the end write these rows.
-    let own = BTreeMap::from([(profile_id, RowMode::Update)]);
-    lock_profiles(&mut *conn, &own, None).await?;
-    for sql in [
+    // Then the consents that name the profile, the profile, and the tokens: an app that gets a token holds
+    // its consent, and the new token's foreign key then waits for the profile. All of them come before the
+    // profile's shared relatives, as in the closure of a login. The updates near the end write these rows.
+    sqlx::query(
         "select 1 from oauth_consent where $1 = any(profile_ids) or default_profile = $1 \
          or cardinality(profile_ids) = 0 order by id for update",
-        "select 1 from api_token where $1 = any(profile_ids) or default_profile = $1 order by id for update",
-    ] {
-        sqlx::query(sql).bind(profile_id).execute(&mut *conn).await?;
-    }
+    )
+    .bind(profile_id)
+    .execute(&mut *conn)
+    .await?;
+    let own = BTreeMap::from([(profile_id, RowMode::Update)]);
+    lock_profiles(&mut *conn, &own, None).await?;
+    sqlx::query("select 1 from api_token where $1 = any(profile_ids) or default_profile = $1 order by id for update")
+        .bind(profile_id)
+        .execute(&mut *conn)
+        .await?;
     let ancestors = ownhealth_core::family::ancestors::lock_profile_links_for_delete(&mut *conn, profile_id).await?;
     // The profile's files feed shared relatives through publications that go with it. Those
     // relatives resolve again from what is left, so their conflicts are checked as a file move or a
@@ -1457,9 +1461,15 @@ pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResul
 
 /// One attempt of [`delete_account`]; None when the login was given a profile this attempt did not lock.
 async fn close_login(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Option<Value>> {
+    // The consents before the profiles, as the deletion of a profile takes them, and before the tokens
+    // issued under them, as a token refresh takes them.
+    sqlx::query("select 1 from oauth_consent where user_id = $1 order by id for update")
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
     // Every profile the login reaches, locked before asking who else manages it, as a grant change locks
     // it: another manager's closure, or the removal of their grant, commits before this check or waits
-    // and sees this closure. First of all locks, in id order (step 1 of `lock_set`).
+    // and sees this closure. In id order (step 1 of `lock_set`).
     let reached: Vec<Uuid> = sqlx::query_scalar("select profile_id from profile_grant where user_id = $1")
         .bind(user_id)
         .fetch_all(&mut *conn)
@@ -1487,9 +1497,7 @@ async fn close_login(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Optio
         "delete from auth_challenge where user_id = $1",
         "delete from passkey where user_id = $1",
         "delete from recovery_code where user_id = $1",
-        // The consents before the tokens issued under them, as a token refresh takes them. Revoked, so a
-        // refresh that waited here issues nothing for a closed login.
-        "select 1 from oauth_consent where user_id = $1 order by id for update",
+        // Revoked, so a refresh that waited for the consent issues nothing for a closed login.
         "update oauth_consent set revoked_at = now() where user_id = $1 and revoked_at is null",
         // In id order, as the deletion of a profile they name takes them.
         "select 1 from api_token where user_id = $1 order by id for update",

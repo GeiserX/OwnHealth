@@ -48,8 +48,10 @@
 //! not find, or found already decided, is not the path's to change: it answers "gone" or "already
 //! decided" instead.
 //!
-//! Profile deletion locks the profile exclusively before any dependent rows. Its foreign-key passes can
-//! then visit those tables in another order.
+//! Profile deletion locks the profile exclusively before any dependent rows, except the consents given to
+//! apps (`oauth_consent`): those come before profiles, there and in the closure of a login, because an app
+//! that gets a token holds its consent when the token's foreign key takes the profile. Its foreign-key
+//! passes can then visit the other tables in another order.
 //!
 //! Every lock lives until its transaction ends, so [`LockSet::acquire`] and [`lock_planned`] refuse a
 //! connection outside a transaction: there a row lock would end with its statement, an advisory lock at
