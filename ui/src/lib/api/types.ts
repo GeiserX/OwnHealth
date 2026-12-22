@@ -863,6 +863,7 @@ export interface GenomeWithdrawnItem {
 	diplotype: string | null;
 	phenotype: string | null;
 	zygosity: string | null;
+	call_state?: CallState | null;
 	condition: { name?: string | null } | null;
 	value: Record<string, unknown> | null;
 	evidence: string;

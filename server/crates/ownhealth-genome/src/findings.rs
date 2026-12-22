@@ -1014,8 +1014,10 @@ pub async fn collect_findings(
         let below = r.evidence.as_str() > min_evidence
             || (r.fact.0.get("hidden_by_default").is_some_and(truthy) && min_evidence != "E4");
         if below {
-            // a PGx or HLA call under the level asked for is hidden, never "no call in the file"
+            // a PGx or HLA call under the level asked for is hidden, never "no call in the file"; a row that
+            // was not read is no call at any level
             if (r.category == "pgx" || r.category == "hla")
+                && !is_unread(r.call_state.as_deref())
                 && let Some(g) = r.gene.as_deref().map(str::to_uppercase)
                 && !result.withheld_genes.contains(&g)
             {
