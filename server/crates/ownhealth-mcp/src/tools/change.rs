@@ -236,7 +236,7 @@ a document page and notes go through propose. A genome finding status cannot be 
     read_only: false,
 };
 
-fn changed_grant(error: ownhealth_core::Error) -> super::Fail {
+pub(super) fn changed_grant(error: ownhealth_core::Error) -> super::Fail {
     match error {
         ownhealth_core::Error::AccessDenied { .. } | ownhealth_core::Error::NotFound(_) => {
             crate::v2_contract::scope_missing().into()

@@ -989,3 +989,61 @@ async fn a_call_waits_for_its_profile_before_it_holds_the_token() -> R {
     }
     Ok(())
 }
+
+/// A proposal that waits for its profile while the login closes is refused: the token that sent an earlier
+/// proposal outlives the login, and must not carry a new one.
+#[tokio::test]
+async fn a_proposal_that_waited_for_a_closing_login_is_refused() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let note = |text: &str| json!({"profile": "alex", "kind": "note", "payload": {"text": text}});
+    let sent = mcp.call_tool("propose", note("Nota de prueba uno.")).await?;
+    assert!(!sent.is_error, "{}", sent.raw);
+    // someone else manages every profile Alex does, so the login may close
+    sqlx::query(
+        "insert into profile_grant (user_id, profile_id, role, categories) \
+         select $1, profile_id, 'guardian', categories from profile_grant where user_id = $2 \
+         on conflict (user_id, profile_id) do update set role = 'guardian', break_glass = false, expires_at = null",
+    )
+    .bind(w.user("sam"))
+    .bind(w.user("alex"))
+    .execute(&w.db.pool)
+    .await?;
+    let mut closing = w.db.pool.begin().await?;
+    ownhealth_core::access::lock_profile_for_update(&mut closing, w.pid("alex")).await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *closing)
+        .await?;
+    let (response, closed) = tokio::join!(mcp.call_tool("propose", note("Nota de prueba dos.")), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "select exists (select from pg_stat_activity where datname = current_database() \
+                     and $1 = any(pg_blocking_pids(pid)))",
+                )
+                // outside the transaction, which would keep its first view of the backends
+                .bind(holder)
+                .fetch_one(&w.db.pool)
+                .await?;
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            ownhealth_auth::household::delete_account(&mut closing, w.user("alex"))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            closing.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    });
+    closed?;
+    let response = response?;
+    assert!(response.is_error, "{}", response.raw);
+    let saved: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'agent_proposal'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(saved, 1, "only the proposal sent before the closure");
+    Ok(())
+}
