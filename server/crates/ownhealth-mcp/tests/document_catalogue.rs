@@ -924,3 +924,63 @@ async fn begin_import_schema_limits_each_document_format() -> R {
     );
     Ok(())
 }
+
+/// A tool call that waits for its profile holds neither its token nor the account: closing the login takes
+/// the profile first and then both, so a call that held them while it waited would deadlock with it.
+#[tokio::test]
+async fn a_call_waits_for_its_profile_before_it_holds_the_token() -> R {
+    let w = world().await?;
+    let token = w.token(Tok::default()).await?;
+    let mcp = w.connect(&token).await?;
+    let (id, _, _) = stage_pdf(&mcp).await?;
+    let token_id = w.token_id(&token).await?;
+    let calls = [
+        ("list_documents", json!({"profile": "alex"})),
+        ("get_import_status", json!({"profile": "alex", "transfer_id": id})),
+        (
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "family_member", "op": "add",
+                   "fields": {"relationship": "MTH",
+                              "conditions": [{"condition_kind": "cancer_breast", "onset_age": 52}]}}),
+        ),
+    ];
+    for (name, args) in calls {
+        let mut closing = w.db.pool.begin().await?;
+        ownhealth_core::access::lock_profile_for_update(&mut closing, w.pid("alex")).await?;
+        let (response, free) = tokio::join!(mcp.call_tool(name, args), async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "select exists (select from pg_stat_activity where datname = current_database() \
+                         and pg_backend_pid() = any(pg_blocking_pids(pid)))",
+                    )
+                    .fetch_one(&mut *closing)
+                    .await?;
+                    if waiting {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            // what the closure takes next, in a transaction of its own that ends at once
+            let free = sqlx::query(
+                "select 1 from api_token t join app_user u on u.id = t.user_id where t.id = $1 \
+                 for no key update nowait",
+            )
+            .bind(token_id)
+            .execute(&w.db.pool)
+            .await;
+            closing.commit().await?;
+            Ok::<_, anyhow::Error>(free)
+        });
+        let free = free?;
+        assert!(
+            free.is_ok(),
+            "{name} holds its token or account while it waits: {free:?}"
+        );
+        let response = response?;
+        assert!(!response.is_error, "{name}: {}", response.raw);
+    }
+    Ok(())
+}

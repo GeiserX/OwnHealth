@@ -265,7 +265,7 @@ fn contains_nul(value: &Value) -> bool {
 }
 
 pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
-    use ownhealth_core::access::{live_mcp_principal, lock_own_permission};
+    use ownhealth_core::access::{live_mcp_principal, lock_own_permission, lock_profile_for_share};
     use ownhealth_core::audit::write_audit;
     use ownhealth_core::mcp_receipts::{Receipt, ReceiptKey, lock_token};
     use ownhealth_core::review::{MCP_CHANGE_KIND, ReviewItemIn, create_item};
@@ -300,6 +300,8 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     let domain = domain(&draft.record_kind).ok_or_else(v2::bad_input)?;
     let token_id = call.principal.token_id.ok_or_else(v2::scope_missing)?;
     let lock = lock_token(&mut *call.conn, token_id).await?;
+    // the profile before the token and the account, as a closure of the login takes them
+    lock_profile_for_share(&mut *call.conn, profile_id).await?;
     let principal = live_mcp_principal(&mut *call.conn, token_id)
         .await?
         .ok_or_else(v2::scope_missing)?;

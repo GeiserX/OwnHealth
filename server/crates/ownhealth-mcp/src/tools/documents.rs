@@ -1,7 +1,7 @@
 //! Discover the originals a token can read, then filter and page that visible catalogue.
 
 use chrono::{DateTime, NaiveDate, Utc};
-use ownhealth_core::access::{live_mcp_principal, lock_own_permission};
+use ownhealth_core::access::{live_mcp_principal, lock_own_permission, lock_profile_for_share};
 use ownhealth_core::documents::{CYCLE_DOC_TYPE, DOC_TYPES, scope_sql, sensitive_document_sql};
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
@@ -92,6 +92,8 @@ fn bad_dates() -> ToolError {
 pub async fn list(call: &mut Call<'_>) -> ToolResult<Answer> {
     let profile = call.profile_id()?;
     let token_id = call.principal.token_id.ok_or_else(v2::scope_missing)?;
+    // the profile before the token and the account, as a closure of the login takes them
+    lock_profile_for_share(call.conn, profile).await?;
     let principal = live_mcp_principal(call.conn, token_id)
         .await?
         .ok_or_else(v2::scope_missing)?;

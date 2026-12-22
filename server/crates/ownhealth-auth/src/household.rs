@@ -21,7 +21,7 @@ use ownhealth_core::blobs::{
 use ownhealth_core::documents::{DROP_MOVED_JOB, Moved};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue, register_handler};
 use ownhealth_core::keys;
-use ownhealth_core::lock_set::{MAX_LOCK_ATTEMPTS, RowMode, lock_profiles};
+use ownhealth_core::lock_set::{MAX_LOCK_ATTEMPTS, RowMode, lock_profile, lock_profiles};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -274,15 +274,23 @@ fn invite_invalid(message: &str) -> AuthError {
     AuthError::refused("invite_invalid", message)
 }
 
-/// Lock the invited user's `app_user` row `FOR UPDATE` before enrollment consumes any challenge of
-/// theirs. Removing an invitee locks that row first and then deletes their challenges, so enrollment
-/// takes the same order: whichever comes second waits for the other instead of deadlocking with it. An
-/// invite whose user was removed meanwhile answers `invite_invalid`. A code that names no live invite
-/// is left to the consumption that follows, which refuses it.
+/// Lock the profile the invite claims, then the invited user's `app_user` row `FOR UPDATE`, before
+/// enrollment consumes any challenge of theirs. The profile comes first, as in a grant change and a
+/// closure: enrollment that held the account and waited for the profile could close a cycle with both.
+/// Removing an invitee locks that row first and then deletes their challenges, so enrollment takes the
+/// same order: whichever comes second waits for the other instead of deadlocking with it. An invite
+/// whose user was removed meanwhile answers `invite_invalid`. A code that names no live invite is left
+/// to the consumption that follows, which refuses it.
 pub async fn lock_invitee(conn: &mut PgConnection, code: &str) -> AuthResult<()> {
-    let Some(user_id) = peek_invite(&mut *conn, code).await?.and_then(|ch| ch.user_id) else {
+    let Some(ch) = peek_invite(&mut *conn, code).await? else {
         return Ok(());
     };
+    let Some(user_id) = ch.user_id else {
+        return Ok(());
+    };
+    if let Some(claim) = ch.text("claim_profile_id").and_then(|id| Uuid::parse_str(id).ok()) {
+        lock_profile(&mut *conn, claim, RowMode::NoKeyUpdate).await?;
+    }
     let active: Option<bool> = sqlx::query_scalar("select disabled_at is null from app_user where id = $1 for update")
         .bind(user_id)
         .fetch_optional(&mut *conn)
@@ -638,6 +646,16 @@ pub async fn add_relative(conn: &mut PgConnection, r: &RelativeIn<'_>) -> AuthRe
     let display_name = truncate_chars(r.display_name.trim(), 80);
     if display_name.is_empty() {
         return Err(AuthError::refused("bad_input", "A name is needed."));
+    }
+    // The creator's open account, held until this commits: a closure of it either waits and finds this
+    // profile, or came first and this is refused. Else the profile would have a closed login as guardian.
+    let open: Option<i32> =
+        sqlx::query_scalar("select 1 from app_user where id = $1 and disabled_at is null for share")
+            .bind(r.created_by)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if open.is_none() {
+        return Err(Error::access_denied("login_closed", "This login is closed.").into());
     }
     let wanted = r.slug.filter(|s| !s.is_empty()).unwrap_or(display_name);
     let s = unique_slug(&mut *conn, r.household_id, wanted).await?;
@@ -1371,7 +1389,8 @@ pub fn register() {
 }
 
 /// Slugs of profiles nobody else could manage once this login closes (no other owner or guardian;
-/// the user's own profile becomes unclaimed, so a guardian could take over).
+/// the user's own profile becomes unclaimed, so a guardian could take over). By the clock, not the
+/// transaction's start: a closure may have waited for a profile while the other manager's grant ended.
 pub async fn orphaned_profiles(
     conn: &mut PgConnection,
     user_id: Uuid,
@@ -1381,7 +1400,7 @@ pub async fn orphaned_profiles(
         "select p.slug from profile_grant g join profile p on p.id = g.profile_id where g.user_id = $1 \
          and p.id is distinct from $2 and not exists \
          (select 1 from profile_grant o where o.profile_id = g.profile_id and o.user_id <> $1 \
-         and o.role in ('owner', 'guardian') and (o.expires_at is null or o.expires_at > now())) \
+         and o.role in ('owner', 'guardian') and (o.expires_at is null or o.expires_at > clock_timestamp())) \
          order by p.slug",
     )
     .bind(user_id)
@@ -1431,7 +1450,7 @@ async fn close_login(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Optio
         "select g.profile_id from profile_grant g where g.user_id = $1 and g.role = 'owner' \
          and not g.break_glass and not exists (select 1 from profile_grant o where o.profile_id = g.profile_id \
          and o.user_id <> $1 and o.role = 'owner' and not o.break_glass \
-         and (o.expires_at is null or o.expires_at > now())) order by g.profile_id",
+         and (o.expires_at is null or o.expires_at > clock_timestamp())) order by g.profile_id",
     )
     .bind(user_id)
     .fetch_all(&mut *conn)
@@ -1448,8 +1467,9 @@ async fn close_login(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Optio
     ] {
         sqlx::query(sql).bind(user_id).execute(&mut *conn).await?;
     }
-    // Giving someone a grant holds their open account FOR SHARE, so none arrives from here on. One that
-    // arrived since the first read is on a profile this attempt did not check under its lock: start over.
+    // Giving someone a grant, or adding a relative, holds their open account FOR SHARE, so no grant
+    // arrives from here on. One that arrived since the first read is on a profile this attempt did not
+    // check under its lock: start over.
     let now: Vec<Uuid> = sqlx::query_scalar("select profile_id from profile_grant where user_id = $1")
         .bind(user_id)
         .fetch_all(&mut *conn)
