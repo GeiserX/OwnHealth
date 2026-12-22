@@ -31,7 +31,8 @@
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
 	import SharedRelative from '#lib/components/inbox/SharedRelative.svelte';
 	import { familyTitle, isFamilyKind } from '#lib/logic/sharedFamily';
-	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, heldFutureVisit, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, heldFutureVisit, heldWithoutStatus, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { CHOICES } from '#lib/logic/manual_entry';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
 	import { DATE_ORDERS, dateOrderChoice } from '#lib/logic/date_order';
@@ -110,6 +111,9 @@
 	let docReason = $state('');
 	// #453: the collection day typed for each document held for its dates, by document id.
 	let pickedDay = $state<Record<string, string>>({});
+	// The status picked for each held visit whose source did not say whether it took place, by item id.
+	let pickedStatus = $state<Record<string, string>>({});
+	const visitStatuses = CHOICES.visit?.find((c) => c.field === 'visit_status')?.options ?? [];
 	// A photo or scanned PDF (pending_document): its values are typed in by hand, then the item closes.
 	let entering = $state<string | null>(null);
 	// The observations saved for the scan being entered; "Done" needs at least one.
@@ -1056,6 +1060,14 @@
 							{:else if heldFutureVisit(it)}
 								<!-- a visit that took place cannot start on a future day: it can be kept as planned -->
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, { visit_status: 'planned' }))} disabled={busy}>{t('i2_visit_planned')}</button>
+								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
+							{:else if heldWithoutStatus(it)}
+								<!-- the source did not say whether the visit took place: it is kept once a person says so -->
+								<select class="p2in" style="max-width:220px" aria-label={t('i2_visit_status_pick')} bind:value={() => pickedStatus[it.id] ?? '', (v) => (pickedStatus[it.id] = v)} disabled={busy}>
+									<option value="" disabled>{t('i2_visit_status_pick')}</option>
+									{#each visitStatuses as [value, label] (value)}<option {value}>{t(label)}</option>{/each}
+								</select>
+								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, { visit_status: pickedStatus[it.id] }))} disabled={busy || !pickedStatus[it.id]}>{t('i2_accept')}</button>
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if (it.kind === 'agent_proposal' && !prows) || it.kind === 'fhir_unmapped' || !!change}
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>

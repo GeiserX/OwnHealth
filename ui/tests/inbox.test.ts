@@ -12,6 +12,7 @@ import {
 	formOf,
 	heldFutureVisit,
 	heldTotal,
+	heldWithoutStatus,
 	nearDuplicateOf,
 	paperlessLink,
 	portForTls,
@@ -381,4 +382,23 @@ test('a held visit that took place on a future day is offered as planned', () =>
 	assert.equal(heldFutureVisit(held('2026-11-11T12:00:00Z'), now), false);
 	assert.equal(heldFutureVisit(held('2099-05-12T12:00:00Z', 'planned'), now), false);
 	assert.equal(heldFutureVisit({ kind: 'candidate_row', payload: held('2099-05-12T12:00:00Z').payload }, now), false);
+});
+
+test('a held visit whose source gave no status is asked for one, unless its day is in the future', () => {
+	const now = new Date('2026-11-11T12:00:00Z');
+	const failed = [{ name: 'visit_status', ok: false, reason: 'unmapped' }];
+	const held = (period_start: string, visit_status: string | null = null, checks: unknown = failed) => ({
+		kind: 'fhir_unmapped',
+		payload: { record_kind: 'visit', record: { period_start, visit_status }, checks }
+	});
+	assert.equal(heldWithoutStatus(held('2026-05-12T10:00:00+02:00'), now), true);
+	assert.equal(heldWithoutStatus(held('2026-11-11T18:00:00Z'), now), true, 'later today');
+	// a future day keeps its own rule: only as planned
+	assert.equal(heldWithoutStatus(held('2099-05-12T12:00:00Z'), now), false);
+	assert.equal(heldFutureVisit(held('2099-05-12T12:00:00Z'), now), true);
+	// held for another reason, with its status known or with no failed status check
+	assert.equal(heldWithoutStatus(held('2026-05-12T10:00:00Z', 'completed', [{ name: 'period', ok: false }]), now), false);
+	assert.equal(heldWithoutStatus(held('2026-05-12T10:00:00Z', null, [{ name: 'visit_status', ok: true }]), now), false);
+	assert.equal(heldWithoutStatus(held('2026-05-12T10:00:00Z', null, null), now), false);
+	assert.equal(heldWithoutStatus({ kind: 'candidate_row', payload: held('2026-05-12T10:00:00Z').payload }, now), false);
 });

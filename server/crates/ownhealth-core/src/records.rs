@@ -263,6 +263,17 @@ impl VisitIn {
                 .period_start
                 .is_some_and(|start| start.date_naive() > Utc::now().with_timezone(start.offset()).date_naive())
     }
+
+    /// Whether this visit keeps the start of a stored version that was saved as one that took place
+    /// (or was cancelled). Its day was checked then, at the offset it was typed with. The stored start
+    /// comes back in UTC, where a visit later today can already fall on tomorrow, so checking it again
+    /// would refuse a correction of any other field until midnight UTC.
+    fn keeps_checked_start(&self, previous: &Map<String, Value>) -> bool {
+        let stored = |field: &str| previous.get(field).and_then(Value::as_str);
+        stored("visit_status") != Some("planned")
+            && self.period_start.is_some()
+            && self.period_start == stored("period_start").and_then(|start| DateTime::parse_from_rfc3339(start).ok())
+    }
 }
 
 /// The statuses a visit can carry: the words an appointment uses.
@@ -321,6 +332,13 @@ impl RecordIn {
     pub fn from_json(kind: &str, v: Value) -> Result<RecordIn> {
         let r = RecordIn::parse_json(kind, v)?;
         r.validate()?;
+        Ok(r)
+    }
+
+    /// [`Self::from_json`] for a correction of `previous`, the stored version.
+    pub fn from_correction(kind: &str, v: Value, previous: Option<&Map<String, Value>>) -> Result<RecordIn> {
+        let r = RecordIn::parse_json(kind, v)?;
+        r.validate_correction(previous)?;
         Ok(r)
     }
 
@@ -383,6 +401,12 @@ impl RecordIn {
 
     /// The Literal checks of the pydantic models.
     pub fn validate(&self) -> Result<()> {
+        self.validate_correction(None)
+    }
+
+    /// [`Self::validate`] for a correction of `previous`: a visit whose start did not change keeps the
+    /// day that was checked when it was saved.
+    fn validate_correction(&self, previous: Option<&Map<String, Value>>) -> Result<()> {
         if let Some(s) = self
             .common()
             .sensitivity
@@ -438,7 +462,7 @@ impl RecordIn {
                     if let Some(status) = &v.visit_status {
                         check("visit_status", status, &VISIT_STATUSES)?;
                     }
-                    if v.needs_planned_status() {
+                    if v.needs_planned_status() && !previous.is_some_and(|p| v.keeps_checked_start(p)) {
                         return Err(Error::Invalid(
                             "period_start: only a planned visit can have a future day".into(),
                         ));
@@ -607,7 +631,7 @@ pub fn prepare_record_patch(
     }
     merged.insert("profile_id".into(), serde_json::json!(profile_id));
     // an end before the start says which dates, so the caller can name them
-    RecordIn::from_json(kind, Value::Object(merged)).map_err(|e| match e {
+    RecordIn::from_correction(kind, Value::Object(merged), previous).map_err(|e| match e {
         e @ Error::DateRange { .. } => e,
         _ => invalid(),
     })
@@ -668,6 +692,16 @@ pub async fn add_record(
     opts: RecordOptions<'_>,
 ) -> Result<Committed> {
     record.validate()?;
+    save_record(conn, record, src, opts).await
+}
+
+/// [`add_record`] for a record its caller has validated.
+async fn save_record(
+    conn: &mut PgConnection,
+    record: &RecordIn,
+    src: &SrcRef,
+    opts: RecordOptions<'_>,
+) -> Result<Committed> {
     if !ACCEPTED_BY.contains(&opts.accepted_by) {
         return Err(Error::Invalid(format!(
             "accepted_by: unknown value {:?}",
@@ -805,7 +839,8 @@ pub async fn supersede_record_with_decision(
         }
         other => other,
     };
-    let committed = add_record(
+    new.validate_correction(Some(&old))?;
+    let committed = save_record(
         &mut tx,
         new,
         src,

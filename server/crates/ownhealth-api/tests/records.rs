@@ -12645,6 +12645,71 @@ async fn only_a_planned_visit_can_start_on_a_future_day() -> R {
     Ok(())
 }
 
+/// A visit later today can already fall on tomorrow in UTC, which is how its stored start comes back.
+/// Correcting another field keeps the start, so the day is not checked again; a new start still is.
+#[tokio::test]
+async fn a_correction_that_keeps_the_start_of_a_visit_does_not_check_its_day_again() -> R {
+    use chrono::Timelike;
+    // 23:59 today, one minute west of UTC, is midnight UTC tomorrow: stay clear of both midnights
+    let second = chrono::Utc::now().num_seconds_from_midnight();
+    if !(120..86_280).contains(&second) {
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+    }
+    let a = app().await?;
+    let path = "/profiles/alex/records/visit";
+    let today = chrono::Utc::now().date_naive();
+    let tonight = format!("{today}T23:59:00-00:01");
+    let body = json!({"period_start": tonight, "visit_status": "completed"});
+    let (s, saved) = post(&a, "alex", path, body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{saved}");
+    let stored = saved["detail"]["period_start"].clone();
+    let tomorrow = today.succ_opt().expect("tomorrow");
+    assert!(
+        stored
+            .as_str()
+            .is_some_and(|start| start.starts_with(&tomorrow.to_string())),
+        "the stored start reads as tomorrow in UTC: {saved}"
+    );
+
+    let uri = format!("{path}/{}/correct", saved["id"].as_str().expect("id"));
+    let same_start = json!({"period_start": stored, "visit_status": "completed", "provider_name": "Synthetic clinic"});
+    let (s, corrected) = post(&a, "alex", &uri, same_start).await?;
+    assert_eq!(s, StatusCode::CREATED, "a correction that keeps the start: {corrected}");
+    assert_eq!(corrected["detail"]["provider_name"], "Synthetic clinic");
+    assert_eq!(corrected["detail"]["period_start"], stored);
+
+    let uri = format!("{path}/{}/correct", corrected["id"].as_str().expect("id"));
+    let moved = json!({"period_start": format!("{tomorrow}T09:00:00Z"), "visit_status": "completed"});
+    let (s, refused) = post(&a, "alex", &uri, moved).await?;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a new start on a future day: {refused}"
+    );
+    Ok(())
+}
+
+/// The same rule for a change an agent proposes. A planned visit on a future day was never checked as
+/// one that took place, so it cannot become completed by keeping its start.
+#[test]
+fn a_visit_patch_checks_the_day_only_of_a_new_start_or_a_planned_visit() {
+    use ownhealth_core::records::prepare_record_patch;
+    let ahead = chrono::Utc::now().date_naive() + chrono::Days::new(2);
+    let patch = |status: &str, fields: Value| {
+        let previous = json!({"period_start": format!("{ahead}T00:00:00+00:00"), "visit_status": status});
+        prepare_record_patch(
+            "visit",
+            Uuid::from_u128(1),
+            previous.as_object(),
+            fields.as_object().expect("fields"),
+        )
+    };
+    let kept = patch("completed", json!({"provider_name": "Synthetic clinic"}));
+    assert!(kept.is_ok(), "a patch that keeps the start: {kept:?}");
+    assert!(patch("completed", json!({"period_start": format!("{ahead}T10:00:00Z")})).is_err());
+    assert!(patch("planned", json!({"visit_status": "completed"})).is_err());
+}
+
 #[tokio::test]
 async fn a_visit_correction_keeps_omitted_plan_fields_but_honours_explicit_nulls() -> R {
     let a = app().await?;
