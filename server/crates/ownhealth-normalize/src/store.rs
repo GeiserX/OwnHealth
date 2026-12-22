@@ -2416,6 +2416,9 @@ fn sent_pick_basis(
 /// stored row is returned unchanged but for that bit: its bounds stay as evidence. None when the
 /// resource sent no range for pregnancy, the row's part cannot be told, or the importer's reader is
 /// not installed. A range or bounds a reviewer gave are never received ones, so never picked again.
+/// The same holds for a range sent for a sex or an age, with or without one for pregnancy (issue
+/// 518), and there a corrected profile that no sent range fits any more clears the stored one, when
+/// the row keeps the resource as sent (`source_fhir`).
 fn sent_pregnancy_repick(
     r: &Observation,
     import_ref: Option<&str>,
@@ -2428,11 +2431,43 @@ fn sent_pregnancy_repick(
     let resource = r.source_resource();
     let part = ValuePart::of_import_ref(import_ref);
     let ranges = sent_ranges(resource, part, r.loinc.as_deref())?;
-    if !crate::sent_pregnancy_range(&ranges) {
+    // A range sent for a sex or an age is picked again too: a corrected sex at birth or birth date
+    // can make another one apply, or none, as a fresh import would find (issue 518). An inactive
+    // range is evidence only and stays. A row with no basis does not say whether a reviewer typed or
+    // cleared its bounds: it is picked again only when they are ones its source sent. A stored range
+    // for a sex or an age the profile no longer has stays, as for a printed range.
+    let for_pregnancy = crate::sent_pregnancy_range(&ranges);
+    let bounded = r.ref_low.is_some() || r.ref_high.is_some();
+    let stored = |range: &&crate::SentRange| bounded && (range.low, range.high) == (r.ref_low, r.ref_high);
+    let sent_bounds = ranges.iter().any(|range| stored(&range));
+    // never replaced, also beside a range for pregnancy: an inactive range, and bounds its source
+    // never sent. Received bounds are stored as sent, so a reviewer typed those before rows had a
+    // basis; a row re-derived since then says received, so the numbers tell and not the basis. Nor
+    // the stored range when it is for a sex or an age that is not known now; a row that does not say
+    // whom its range is for has one for everyone, or is an older row, so every sent one with its
+    // bounds must need that fact
+    let unknown = match &r.ref_applies {
+        Some(applies) => needs_unknown_demographic(applies, ctx),
+        None => {
+            sent_bounds
+                && ranges.iter().filter(stored).all(|range| {
+                    let applies = range.applies.clone().map(Value::Object);
+                    applies.is_some_and(|applies| needs_unknown_demographic(&applies, ctx))
+                })
+        }
+    };
+    let keep = basis.inactive || (bounded && !sent_bounds) || unknown;
+    let for_some = !basis.inactive
+        && (r.basis().is_some() || sent_bounds)
+        && ranges.iter().any(|range| {
+            let applies = range.applies.as_ref();
+            applies.is_some_and(|applies| applies.keys().any(|key| key != "pregnancy"))
+        });
+    if !for_pregnancy && !for_some {
         return Ok(None);
     }
     let mut basis = basis.clone();
-    basis.pregnancy_range_sent = true;
+    basis.pregnancy_range_sent |= for_pregnancy;
     // the value's unit as its source sent it, as the importer read it
     let sent_code = value_ucum(
         ValueSource::new(true, Some(resource), import_ref, r.loinc.as_deref()),
@@ -2453,7 +2488,11 @@ fn sent_pregnancy_repick(
             r.printed_ref_range.as_deref(),
             r.ref_applies.as_ref(),
         );
-    if picked == crate::SentRange::default() || same {
+    // bounds sent beside a range for pregnancy stay as evidence where a recorded one leaves nothing
+    // to pick: the bit above leaves them unjudged. Received bounds are cleared only when the resource
+    // is known to be the one sent, which a row stored before migration 1804 does not say
+    let evidence = !for_some || r.source_fhir.is_none() || (for_pregnancy && ctx.pregnant());
+    if same || keep || (picked == crate::SentRange::default() && evidence) {
         return Ok(Some((r.clone(), basis)));
     }
     let mut row = r.clone();
@@ -2463,7 +2502,7 @@ fn sent_pregnancy_repick(
     row.ref_applies = applies;
     let mut repicked = sent_pick_basis(&picked, value_unit.as_deref(), &lang, Some(&basis));
     repicked.unit_cleared = basis.unit_cleared;
-    repicked.pregnancy_range_sent = true;
+    repicked.pregnancy_range_sent = basis.pregnancy_range_sent;
     Ok(Some((row, repicked)))
 }
 
@@ -3333,9 +3372,9 @@ pub fn judge<'c>(
 ///
 /// Observation rows are immutable, so a changed row is superseded by a copy with the new derived
 /// layer and the same source; truth columns never change, except that age/sex-banded `ref_low`,
-/// `ref_high`, and `ref_applies` parsed from `printed_ref_range` (never received FHIR bounds or
-/// hand-typed bounds) may be re-picked when the profile or date matches a different band. Only
-/// current rows are touched (a provisional row waits for its final report). One `rederive_diff`
+/// `ref_high`, and `ref_applies` may be re-picked when the profile or date matches a different band
+/// of `printed_ref_range`, or another of the ranges a FHIR source sent (never hand-typed bounds).
+/// Only current rows are touched (a provisional row waits for its final report). One `rederive_diff`
 /// review item lists what changed, and each touched profile gets a `state.rebuild` job. Returns
 /// the changed count.
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {
