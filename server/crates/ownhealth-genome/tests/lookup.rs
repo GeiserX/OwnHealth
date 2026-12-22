@@ -2789,6 +2789,80 @@ async fn a_long_line_reaching_the_query_answers_not_covered_without_error() -> R
     Ok(())
 }
 
+/// Two legacy genomes, carmen's with `lines` and lucia's with only a short SNV at `near`.
+async fn seed_long_lines(e: &Env, c: &mut PgConnection, near: i64, lines: &[VcfRow]) -> R {
+    let near = VcfRow::new("chr17", near, "C", "T", "0/1");
+    let with: Vec<VcfRow> = std::iter::once(near.clone()).chain(lines.iter().cloned()).collect();
+    for (slug, sample, fp, calls) in [("carmen", "DL-01", "2", with), ("lucia", "DL-02", "1", vec![near])] {
+        let raw = [(
+            "calls_vcf".to_string(),
+            write_vcf(&format!("{slug}.vcf.gz"), &calls, "SAMPLE")?,
+        )];
+        seed_legacy_raw(e, c, slug, sample, fp, &raw).await?;
+    }
+    Ok(())
+}
+
+fn tells_unreadable(answer: &Value) -> bool {
+    answer["limitations"].to_string().contains("too long to read")
+}
+
+/// A region answer cannot list a record on a line over 1 MiB, so it says that it is incomplete.
+#[tokio::test]
+async fn a_region_with_an_unreadable_record_says_it_is_incomplete() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let at = brca1().0 - 210_000;
+    let long = VcfRow::new("chr17", at, "A", "G", "0/1").id(&"x".repeat(1_100_000));
+    seed_long_lines(&e, &mut c, at - 5, &[long]).await?;
+    let (with, without) = (e.profile("carmen"), e.profile("lucia"));
+    let around = format!("chr17:{}-{}", at - 10, at + 10);
+    let beside = format!("chr17:{}-{}", at - 10, at - 1);
+    for gate in [open(), closed()] {
+        let got = look(&e, &mut c, with, &gate, region(&around)).await?;
+        assert!(tells_unreadable(&got), "{gate:?}: {got}");
+        assert_eq!(got["records"].as_array().map(Vec::len), Some(1), "{gate:?}: {got}");
+        for (p, q) in [(without, &around), (with, &beside)] {
+            let got = look(&e, &mut c, p, &gate, region(q)).await?;
+            assert!(!tells_unreadable(&got), "{gate:?} {q}: {got}");
+        }
+    }
+    Ok(())
+}
+
+/// While the gate is closed, a region answer stays silent about an unreadable record that reaches into a
+/// withheld gene, and about an unreadable breakend, which may name a mate in one: the whole answer is the
+/// one a genome without that line gives.
+#[tokio::test]
+async fn a_closed_region_does_not_tell_of_an_unreadable_withheld_record() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let span = brca1().0;
+    let long = "x".repeat(1_100_000);
+    let (del, bnd) = (span - 220_000, span - 210_000);
+    let lines = [
+        VcfRow::new("chr17", del, "N", "<DEL>", "0/1").svlen(-225_000).id(&long),
+        VcfRow::new("chr17", bnd, "N", "N]chr13:32340000]", "0/1").id(&long),
+    ];
+    seed_long_lines(&e, &mut c, span - 230_000, &lines).await?;
+    let (with, without) = (e.profile("carmen"), e.profile("lucia"));
+    let mut told = Vec::new();
+    for (kind, at) in [("deletion", del), ("breakend", bnd)] {
+        let q = format!("chr17:{}-{}", at - 10, at + 10);
+        let shut = look(&e, &mut c, with, &closed(), region(&q)).await?;
+        if shut != look(&e, &mut c, without, &closed(), region(&q)).await? {
+            told.push(kind);
+        }
+    }
+    assert!(told.is_empty(), "a closed region answer tells of a withheld {told:?}");
+    for at in [del, bnd] {
+        let q = format!("chr17:{}-{}", at - 10, at + 10);
+        let shown = look(&e, &mut c, with, &open(), region(&q)).await?;
+        assert!(tells_unreadable(&shown), "{shown}");
+    }
+    Ok(())
+}
+
 /// An open gate reads the gVCF only when the calls VCF has no answer. A >1 MiB gVCF line that reaches the
 /// site still keeps the reference block under it from answering `ref`, as it does under a closed gate.
 #[tokio::test]
