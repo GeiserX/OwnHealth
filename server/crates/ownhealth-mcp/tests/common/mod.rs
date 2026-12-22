@@ -1478,6 +1478,18 @@ impl Services for Fakes {
             .unwrap_or_else(|| vec!["Colesterol".into(), "LDL".into()]);
         Box::pin(async move { Ok(words) })
     }
+
+    fn has_word_layer<'a>(
+        &'a self,
+        _conn: &'a mut PgConnection,
+        _blobs: &'a BlobStore,
+        _document_id: Uuid,
+        _page_no: i32,
+    ) -> BoxFuture<'a, Result<bool>> {
+        // the planted words are the page's word layer, as in `page_words`: an empty plant is no layer
+        let planted = self.page_words.lock().unwrap().as_ref().is_none_or(|w| !w.is_empty());
+        Box::pin(async move { Ok(planted) })
+    }
 }
 
 /// The services as they ship, with planted page words (Python monkeypatches `pdf.page_words` in
@@ -1579,5 +1591,15 @@ impl Services for RealWords {
     ) -> BoxFuture<'a, Result<Vec<String>>> {
         let words = self.0.clone();
         Box::pin(async move { Ok(words) })
+    }
+    fn has_word_layer<'a>(
+        &'a self,
+        _conn: &'a mut PgConnection,
+        _blobs: &'a BlobStore,
+        _document_id: Uuid,
+        _page_no: i32,
+    ) -> BoxFuture<'a, Result<bool>> {
+        let planted = !self.0.is_empty();
+        Box::pin(async move { Ok(planted) })
     }
 }

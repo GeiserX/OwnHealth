@@ -1107,17 +1107,23 @@ async fn a_refseq_fact_in_brca1_withholds_the_same_answer_for_both_genomes() -> 
         let opened = look(&e, &mut c, p, &open(), rsid("rs999000087")).await?;
         assert_eq!(opened["calls"][0]["gt"], gt, "{opened}");
         answers.push([
-            look(&e, &mut c, p, &closed(), rsid("rs999000087")).await?,
-            look(&e, &mut c, p, &closed(), hgvs("NM_999999.1:c.10A>G")).await?,
+            try_look(&e, &mut c, p, &closed(), rsid("rs999000087")).await?,
+            try_look(&e, &mut c, p, &closed(), hgvs("NM_999999.1:c.10A>G")).await?,
         ]);
     }
     assert_eq!(answers[0], answers[1]);
-    for answer in &answers[0] {
-        assert_eq!(answer["withheld"], "withheld_sensitive", "{answer}");
-        assert_eq!(answer["calls"], json!([]));
-        assert_eq!(answer["cited_by_findings"], json!([]));
-        assert!(answer["variant"].is_null());
-    }
+    assert_eq!(
+        answers[0][0].as_ref().err().map(|x| x.code),
+        Some("rsid_unknown"),
+        "{:?}",
+        answers[0][0]
+    );
+    assert_eq!(
+        answers[0][1].as_ref().err().map(|x| x.code),
+        Some("hgvs_unresolved"),
+        "{:?}",
+        answers[0][1]
+    );
     Ok(())
 }
 
@@ -2573,6 +2579,104 @@ async fn facts_and_records_just_outside_the_flank_answer_normally() -> R {
     .await?;
     assert_eq!(cftr_reg["records"].as_array().map(Vec::len), Some(1), "{cftr_reg}");
     assert_eq!(cftr_reg["records"][0]["alts"], json!(["CG"]), "{cftr_reg}");
+    Ok(())
+}
+
+/// An uncurated rsID or transcript HGVS placed inside BRCA1 by a normal-tag fact must not turn a
+/// failed resolution into `withheld_sensitive`: a genome with the fact and one without return the
+/// exact same whole error, while a curated rsID at the same BRCA1 position is still withheld.
+#[tokio::test]
+async fn an_uncurated_rsid_answers_the_same_with_or_without_a_protected_fact() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (span, _) = brca1();
+    let pos = span + 1_000;
+    assert!(!spans_overlapping("chr17", pos, pos).is_empty(), "inside BRCA1");
+    let uncurated_rsid = "rs999000107";
+    let uncurated_hgvs = "NM_999999.1:c.99A>G";
+    let curated_rsid = "rs999000108";
+    load_ref_sites(&mut c, &[site(curated_rsid, "chr17", i32::try_from(pos)?, "A")], "test").await?;
+
+    let fact = flank_trait_fact(
+        "chr17",
+        "NBR2",
+        "ga4gh:VA.brca1-uncurated",
+        uncurated_rsid,
+        Some(uncurated_hgvs),
+        pos,
+        "G",
+    );
+    let mut uncurated = Vec::new();
+    let mut curated = Vec::new();
+    for (slug, sample, fp, extra) in [("carmen", "DL-01", "2", vec![]), ("lucia", "DL-02", "1", vec![fact])] {
+        let mut doc = facts(sample, "wgs", &fp.repeat(37));
+        if let Some(all) = doc["facts"].as_array_mut() {
+            all.extend(extra);
+        }
+        e.seed(&mut c, slug, &doc, &[]).await?;
+        let p = e.profile(slug);
+        uncurated.push([
+            whole_answer(&e, &mut c, p, &closed(), rsid(uncurated_rsid)).await?,
+            whole_answer(&e, &mut c, p, &closed(), hgvs(uncurated_hgvs)).await?,
+        ]);
+        curated.push(whole_answer(&e, &mut c, p, &closed(), rsid(curated_rsid)).await?);
+    }
+    assert_eq!(
+        uncurated[1], uncurated[0],
+        "protected fact changed the closed answer for an uncurated identifier"
+    );
+    assert_eq!(
+        uncurated[0][0].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("rsid_unknown"))
+    );
+    assert_eq!(
+        uncurated[0][1].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("hgvs_unresolved"))
+    );
+    assert_eq!(curated[1], curated[0]);
+    assert_eq!(
+        curated[0].as_ref().ok().map(|v| &v["withheld"]),
+        Some(&json!("withheld_sensitive"))
+    );
+    let opened = look(&e, &mut c, e.profile("lucia"), &open(), rsid(uncurated_rsid)).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    Ok(())
+}
+
+/// Under an open gate (`span_reason(gate)` is `None`), an explicit call in the calls VCF answers
+/// without opening the gVCF, so a missing gVCF blob does not break direct calls. Under a closed
+/// gate, the early cross-file coverage check still reads the gVCF.
+#[tokio::test]
+async fn an_open_gate_direct_call_does_not_open_a_missing_gvcf() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pos = 94_781_859;
+    let query_rsid = "rs999000109";
+    load_ref_sites(&mut c, &[site(query_rsid, "chr10", i32::try_from(pos)?, "G")], "test").await?;
+    let raw = vec![(
+        "calls_vcf".to_string(),
+        write_vcf("direct.vcf.gz", &[VcfRow::new("chr10", pos, "G", "A", "0/1")], "SAMPLE")?,
+    )];
+    seed_raw(&e, &mut c, "carmen", "DL-01", "2", raw).await?;
+    let p = e.profile("carmen");
+    // Point gvcf_blob / gvcf_tbi_blob at hashes absent from the blob store.
+    sqlx::query(
+        "update genome_dataset set gvcf_blob = decode(repeat('00', 32), 'hex'), \
+         gvcf_tbi_blob = decode(repeat('11', 32), 'hex') where profile_id = $1",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+
+    let opened = look(&e, &mut c, p, &open(), rsid(query_rsid)).await?;
+    assert_eq!(state(&opened), "alt", "{opened}");
+    assert_eq!(opened["calls"][0]["basis"], "vcf", "{opened}");
+
+    let shut = lookup_variant(&mut c, &e.blobs, p, &closed(), &rsid(query_rsid)).await;
+    assert!(
+        shut.is_err(),
+        "closed gate still checks the gVCF early and surfaces the missing blob: {shut:?}"
+    );
     Ok(())
 }
 

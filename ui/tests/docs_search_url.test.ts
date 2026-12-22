@@ -1,11 +1,11 @@
 // A health term handed to Documents, Genome, Biomarkers or the drug check lives in page state only,
-// never in the address (#490): a document term, a gene, an rsID, a lab name or a drug reaches no link,
-// bookmark or browser history. Each top-bar search is a new navigation with a new state, so the same
+// never in the address (#490): a document term, a gene, an rsID, a lab name or a drug reaches no copied
+// link, bookmark or history list. Each top-bar search is a new navigation with a new state, so the same
 // search after a Clear applies again (#487).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { searchNav, searchTarget } from '../src/lib/logic/search.ts';
+import { docsFilter, searchNav, searchTarget } from '../src/lib/logic/search.ts';
 import { docSuggestions, medSuggestions } from '../src/lib/logic/suggest.ts';
 
 const src = (f: string) => readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
@@ -42,6 +42,13 @@ test('every other target opens as before, with nothing in page state', () => {
 		assert.deepEqual(searchNav(href), { url: href, state: {} }, href);
 });
 
+test('a navigation to Documents with no term clears an earlier filter; one with a term sets it', () => {
+	assert.deepEqual(docsFilter({}), { q: '', applied: '' });
+	assert.deepEqual(docsFilter({ q: '  ferritin lab ' }), { q: '  ferritin lab ', applied: 'ferritin lab' });
+	// the plain Documents view the top bar opens carries no term
+	assert.deepEqual(docsFilter(searchNav('/documents').state), { q: '', applied: '' });
+});
+
 test('the top bar navigates only through searchNav', () => {
 	const s = src('lib/components/SearchBox.svelte');
 	assert.match(s, /const to = searchNav\(s\.href\);\s*goto\(to\.url, \{ state: to\.state \}\);/);
@@ -50,7 +57,7 @@ test('the top bar navigates only through searchNav', () => {
 
 test('Documents and Genome read the term from page state and never write or read ?q=', () => {
 	const d = src('routes/documents/+page.svelte');
-	assert.match(d, /\$effect\(\(\) => \{\s*const term = page\.state\.q;\s*if \(!term\) return;\s*untrack\(\(\) => \{\s*q = term;\s*applied = term\.trim\(\);\s*\}\);\s*\}\);/);
+	assert.match(d, /\$effect\(\(\) => \{\s*const f = docsFilter\(page\.state\);\s*untrack\(\(\) => \{\s*q = f\.q;\s*applied = f\.applied;\s*\}\);\s*\}\);/);
 	assert.match(d, /function search\(term: string\) \{\s*applied = term\.trim\(\);\s*\}/);
 	assert.match(d, /e\.preventDefault\(\);\s*search\(q\);/);
 	assert.match(d, /onclick=\{\(\) => \{ q = ''; search\(''\); \}\}/);

@@ -1317,31 +1317,42 @@ mod shared_history_tests {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_core::testing::TestDb;
 
+    /// A relatives read looks up the caller's profile grant once, whether the profile has 4 or 8
+    /// shared relatives.
     #[tokio::test]
     async fn shared_relatives_use_one_profile_grant_lookup() -> anyhow::Result<()> {
         let db = TestDb::new().await?;
         let mut conn = db.pool.acquire().await?;
-        let household = ownhealth_core::demo::create_rivera_family(&mut conn, "Synthetic family grants").await?;
-        let alex = household.profile("alex");
-        let actor = household.user("alex");
-        let principal = Principal::session(actor, household.household_id);
-        let src = SrcRef::New(SrcIn::manual(Some(actor)));
-        let mut member = MemberIn::new(alex, "GGRFTH");
-        member.deceased = true;
-        for _ in 0..4 {
-            ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
-        }
-
-        let mut tx = db.pool.begin().await?;
         let day = ownhealth_core::access::today_utc().succ_opt().expect("next day");
-        let rows = relatives(&mut tx, &principal, alex, true, day, LinkedAccess::Ordinary).await?;
-        assert_eq!(rows.len(), 4);
-        let grant_scans: i64 = sqlx::query_scalar(
-            "select seq_scan + idx_scan from pg_stat_xact_user_tables where relid = 'profile_grant'::regclass",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        assert_eq!(grant_scans, 1);
+        for count in [4, 8] {
+            let household =
+                ownhealth_core::demo::create_rivera_family(&mut conn, &format!("Synthetic family grants {count}"))
+                    .await?;
+            let alex = household.profile("alex");
+            let actor = household.user("alex");
+            let src = SrcRef::New(SrcIn::manual(Some(actor)));
+            let mut member = MemberIn::new(alex, "GGRFTH");
+            member.deceased = true;
+            for _ in 0..count {
+                ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
+            }
+            let principal = Principal::session(actor, household.household_id);
+            let (rows, lookups) = ownhealth_core::access::count_grant_lookups(relatives(
+                &mut conn,
+                &principal,
+                alex,
+                true,
+                day,
+                LinkedAccess::Ordinary,
+            ))
+            .await;
+            let rows = rows?;
+            assert_eq!(rows.len(), count);
+            assert_eq!(
+                lookups, 1,
+                "profile_grant lookups for {count} shared relatives: the lookup must run once, not per relative"
+            );
+        }
         Ok(())
     }
 

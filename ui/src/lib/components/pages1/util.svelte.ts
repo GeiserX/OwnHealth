@@ -32,6 +32,10 @@ export class Loader<T> {
 	run(fn: () => Promise<T>, key?: string): Promise<void> {
 		return this.#run(fn, key);
 	}
+
+	clear(): void {
+		this.#run.clear();
+	}
 }
 
 /** Short code for an error shown in an empty state: 'HTTP 404', 'HTTP 500 · …', 'no connection'. */

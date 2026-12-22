@@ -4,7 +4,9 @@ mod common;
 
 use chrono::{FixedOffset, TimeZone};
 use common::{Env, R, family};
-use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
+use ownhealth_ingest_structured::manual::{
+    ManualBuildIn, ManualObservation, add_manual_observation, prepare_manual_observation,
+};
 use rust_decimal::Decimal;
 
 #[tokio::test]
@@ -822,5 +824,59 @@ async fn a_value_correction_keeps_the_method_a_received_code_names() -> R {
         (loinc.as_deref(), method.as_deref()),
         (Some("13457-7"), Some("calculated"))
     );
+    Ok(())
+}
+
+/// Where a row's method came from belongs to the row, not to its range. A correction that clears a
+/// wrong range, or types a new one, keeps an alias-given method marked as derived, so a later
+/// change of that alias still reaches the row on replay.
+#[tokio::test]
+async fn a_range_correction_keeps_an_alias_method_derived() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let seeded = seeded_row(
+        &mut tx,
+        &fam,
+        serde_json::json!({
+            "printed_name": "LDL casa", "printed_value": "97", "value_num": "97", "printed_unit": "mg/dL",
+            "unit_ucum": "mg/dL", "loinc": "18262-6", "method": "direct", "alias_group": "ldl_c",
+            "printed_ref_range": "< 130",
+            "ref_basis": {"source": "printed", "unit": "mg/dL", "lang": "es", "method_derived": true}
+        }),
+    )
+    .await?;
+    let previous = ownhealth_core::observations::get_observation_for_profile(&mut tx, fam.profile("alex"), seeded)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("seeded row"))?;
+    assert_eq!(previous.basis().map(|b| b.method_derived), Some(true));
+    let mut derived = Vec::new();
+    for (ref_text, clear_range) in [(None, true), (Some("< 120"), false)] {
+        let prepared = prepare_manual_observation(
+            &mut tx,
+            &ManualBuildIn {
+                profile_id: fam.profile("alex"),
+                user_id: fam.user("alex"),
+                name: "LDL casa",
+                value: "98",
+                value_cmp: None,
+                unit: Some("mg/dL"),
+                ref_low: None,
+                ref_high: None,
+                ref_text,
+                timing: previous.timing_at(march_first()?),
+                category: None,
+                loinc: None,
+                value_code: None,
+                previous: Some(&previous),
+                clear_range,
+            },
+        )
+        .await?;
+        let row = &prepared.observation;
+        assert_eq!(row.printed_ref_range.as_deref(), ref_text);
+        derived.push(row.ref_basis.as_ref().map(|b| b.method_derived));
+    }
+    assert_eq!(derived, [Some(true), Some(true)]);
     Ok(())
 }

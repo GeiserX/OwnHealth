@@ -357,7 +357,7 @@ const DATE_KEY: &str = "effective_date";
 
 /// The timing an accepted candidate is committed with: the one it was routed with, unless the
 /// reviewer edited the instant, which keeps the precision and dates the row by the new instant.
-fn payload_timing(
+pub fn payload_timing(
     payload: &Value,
     obs: &ObservationIn,
     precision: EffectivePrecision,
@@ -1132,7 +1132,7 @@ pub async fn bulk_accept(
         return Ok(Vec::new());
     };
     let mut ids = Vec::new();
-    for item in lock_bulk_candidates(&mut *conn, document_id, profile_id, min_row_conf, |_| true).await? {
+    for item in lock_bulk_candidates(&mut *conn, document_id, profile_id, min_row_conf, false, |_| true).await? {
         accept(&mut *conn, item.id, user_id, None).await?;
         ids.push(item.id);
     }
@@ -1147,9 +1147,10 @@ pub async fn lock_bulk_candidates(
     document: Uuid,
     profile: Uuid,
     min_row_conf: f64,
+    dated: bool,
     keep: impl Fn(&ReviewItem) -> bool + Sync,
 ) -> Result<Vec<ReviewItem>> {
-    review_locks::lock_bulk_candidates(conn, document, profile, min_row_conf, &keep).await
+    review_locks::lock_bulk_candidates(conn, document, profile, min_row_conf, dated, &keep).await
 }
 
 /// Hints for the open, high-confidence candidates that may be eligible for bulk review.

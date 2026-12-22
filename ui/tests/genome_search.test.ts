@@ -70,3 +70,27 @@ test('a gene shown only among the locked findings is found there, not said missi
 	assert.match(s, /const qMissing = \$derived\([^;]*!g\.locked\.some\(\(l\) => geneHit\(l\.gene\)\)\);/);
 	assert.match(s, /<div class="lockline" class:qhit=\{geneHit\(l\.gene\)\}>/);
 });
+
+test('clearing a loader drops both the displayed lookup and any in-flight result', async () => {
+	const s: LoadState<string> = { data: null, error: null, loading: false };
+	const run = latestRunner(s);
+	await run(async () => 'cited', lookupKey('ana', 'rs4244285'));
+	assert.equal(s.data, 'cited');
+	let finish!: (v: string) => void;
+	const inflight = run(() => new Promise<string>((r) => (finish = r)), lookupKey('ana', 'rs4244285'));
+	assert.equal(s.loading, true);
+	run.clear();
+	assert.equal(s.data, null);
+	assert.equal(s.error, null);
+	assert.equal(s.loading, false);
+	finish('stale');
+	await inflight;
+	assert.equal(s.data, null, 'stale in-flight lookup must not reappear after clear');
+});
+
+test('withdrawing or restoring a finding invalidates the open lookup for that profile', () => {
+	const s = page();
+	const withdrawFn = s.slice(s.indexOf('async function withdraw('), s.indexOf('async function restore('));
+	assert.match(withdrawFn, /await withdrawGenomeFinding\(slug, id, wdReason\.trim\(\)\);[\s\S]*?if \(lookedUp === slug\) \{\s*lookup\.clear\(\);\s*lookedUp = null;\s*\}\s*load\(\);/);
+	assert.match(s, /await restoreGenomeFinding\(slug, w\.fact_id, w\.withdrawal_id\);[\s\S]*?if \(lookedUp === slug\) \{\s*lookup\.clear\(\);\s*lookedUp = null;\s*\}\s*load\(\);/);
+});

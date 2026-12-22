@@ -107,6 +107,10 @@
 		try {
 			await withdrawGenomeFinding(slug, id, wdReason.trim());
 			if (draft) withdrawing = draftAfterSubmit(withdrawing, draft);
+			if (lookedUp === slug) {
+				lookup.clear();
+				lookedUp = null;
+			}
 			load();
 		} catch (e) {
 			actionError = errText(e);
@@ -122,6 +126,10 @@
 		actionError = null;
 		try {
 			await restoreGenomeFinding(slug, w.fact_id, w.withdrawal_id);
+			if (lookedUp === slug) {
+				lookup.clear();
+				lookedUp = null;
+			}
 			load();
 		} catch (e) {
 			actionError = errText(e);
@@ -204,7 +212,7 @@
 	const list = (xs: (string | number)[]) => new Intl.ListFormat(i18n.lang, { type: 'conjunction' }).format(xs.map(String));
 	const grid = $derived(g?.pgx_grid ?? []);
 	// A top-bar search hands its term over in page state (page.state.q), never in the address (#490), so
-	// a gene or an rsID reaches no link, bookmark or browser history, and a reload drops it. An rsID opens
+	// a gene or an rsID reaches no copied link, bookmark or history list, and a reload drops it. An rsID opens
 	// the lookup with it and runs it (when this access reads raw calls); a gene is found on the page, its
 	// grid cell and finding rows marked, or said missing.
 	const query = $derived(genomeQuery(page.state.q));
@@ -384,7 +392,7 @@
 							{#if f.confirm_clinically || f.chip_note}<div class="dim" style="font-size:11px">{t('i2_confirm_clin')}</div>{/if}
 							{#if f.chip_note}<div class="dim" style="font-size:11px">{tf('gen_chip_note', { pct: f.chip_note.ppv_pct })} <a href={f.chip_note.cite} target="_blank" rel="noopener">PubMed</a></div>{/if}
 						</td>
-						<td><span class="pgx ev-{f.evidence}" title={t('i2_ev_' + f.evidence)}>{f.evidence}</span></td>
+						<td>{#each f.hla_evidences?.length ? f.hla_evidences : [f.evidence] as ev, i (ev)}{i ? ' ' : ''}<span class="pgx ev-{ev}" title={t('i2_ev_' + ev)}>{ev}</span>{/each}</td>
 						<td>{#if f.confidence}<span class="pill {conf(f.confidence)}"><i aria-hidden="true"></i>{t('i2_conf_' + f.confidence)}</span>{:else}<span class="dim">—</span>{/if}</td>
 						<td class="mono" style="color:{f.call_state === 'alt' ? 'var(--text)' : 'var(--muted)'}">{f.call_state ?? 'n/a'}</td>
 						<td class="muted" style="font-size:12px">
