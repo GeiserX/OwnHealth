@@ -1261,6 +1261,22 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             Some((lock, request_id, fingerprint))
         }
     };
+    if !ownhealth_core::access::lock_profile_for_share(call.conn, pid).await? {
+        return Err(Error::NotFound("No such profile.".into()).into());
+    }
+    // The login may have closed, or the token or the grant ended, while this call waited for the profile.
+    // Read again under lock, as `propose_change` does, so nothing is saved for a login that is
+    // gone, and a retry of an earlier proposal is not answered either.
+    let token_id = call.principal.token_id.ok_or_else(crate::v2_contract::scope_missing)?;
+    let principal = live_mcp_principal(&mut *call.conn, token_id)
+        .await?
+        .ok_or_else(crate::v2_contract::scope_missing)?;
+    let permission = lock_own_permission(&mut *call.conn, &principal, pid)
+        .await
+        .map_err(super::change::changed_grant)?;
+    if !permission.has("write:propose") {
+        return Err(crate::v2_contract::scope_missing_on(&permission, &["write:propose"]).into());
+    }
     if let Some((lock, request_id, fingerprint)) = &receipt {
         use ownhealth_core::mcp_receipts::{Receipt, ReceiptKey};
         let key = ReceiptKey {
@@ -1274,21 +1290,6 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             Receipt::Conflict => return Err(crate::v2_contract::idempotency_conflict().into()),
             Receipt::New => {}
         }
-    }
-    if !ownhealth_core::access::lock_profile_for_share(call.conn, pid).await? {
-        return Err(Error::NotFound("No such profile.".into()).into());
-    }
-    // The login may have closed, or the token or the grant ended, while this call waited for the profile.
-    // Read again under lock, as `propose_change` does, so nothing is saved for a login that is gone.
-    let token_id = call.principal.token_id.ok_or_else(crate::v2_contract::scope_missing)?;
-    let principal = live_mcp_principal(&mut *call.conn, token_id)
-        .await?
-        .ok_or_else(crate::v2_contract::scope_missing)?;
-    let permission = lock_own_permission(&mut *call.conn, &principal, pid)
-        .await
-        .map_err(super::change::changed_grant)?;
-    if !permission.has("write:propose") {
-        return Err(crate::v2_contract::scope_missing_on(&permission, &["write:propose"]).into());
     }
     // A request_id names its own proposal: only a call without one finds an open duplicate. A
     // retry with the same request_id took the receipt path above.

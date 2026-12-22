@@ -997,7 +997,10 @@ async fn a_proposal_that_waited_for_a_closing_login_is_refused() -> R {
     let w = world().await?;
     let mcp = w.connect(&w.token(Tok::default()).await?).await?;
     let note = |text: &str| json!({"profile": "alex", "kind": "note", "payload": {"text": text}});
-    let sent = mcp.call_tool("propose", note("Nota de prueba uno.")).await?;
+    // the first proposal carries a request id, so its retry finds a receipt that outlives the login too
+    let mut first = note("Nota de prueba uno.");
+    first["request_id"] = json!(Uuid::new_v4());
+    let sent = mcp.call_tool("propose", first.clone()).await?;
     assert!(!sent.is_error, "{}", sent.raw);
     // someone else manages every profile Alex does, so the login may close
     sqlx::query(
@@ -1011,21 +1014,24 @@ async fn a_proposal_that_waited_for_a_closing_login_is_refused() -> R {
     .await?;
     let mut closing = w.db.pool.begin().await?;
     ownhealth_core::access::lock_profile_for_update(&mut closing, w.pid("alex")).await?;
-    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *closing)
-        .await?;
-    let (response, closed) = tokio::join!(mcp.call_tool("propose", note("Nota de prueba dos.")), async {
+    let requests = async {
+        tokio::join!(
+            mcp.call_tool("propose", note("Nota de prueba dos.")),
+            mcp.call_tool("propose", first)
+        )
+    };
+    let (responses, closed) = tokio::join!(requests, async {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "select exists (select from pg_stat_activity where datname = current_database() \
-                     and $1 = any(pg_blocking_pids(pid)))",
+                // one waits for the profile, the other for its turn with the token
+                let waiting: i64 = sqlx::query_scalar(
+                    "select count(*) from pg_stat_activity where datname = current_database() \
+                     and cardinality(pg_blocking_pids(pid)) > 0",
                 )
                 // outside the transaction, which would keep its first view of the backends
-                .bind(holder)
                 .fetch_one(&w.db.pool)
                 .await?;
-                if waiting {
+                if waiting >= 2 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1039,8 +1045,9 @@ async fn a_proposal_that_waited_for_a_closing_login_is_refused() -> R {
         .await?
     });
     closed?;
-    let response = response?;
-    assert!(response.is_error, "{}", response.raw);
+    let (new, retry) = (responses.0?, responses.1?);
+    assert!(new.is_error, "a new proposal: {}", new.raw);
+    assert!(retry.is_error, "a retry of the first: {}", retry.raw);
     let saved: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'agent_proposal'")
         .fetch_one(&w.db.pool)
         .await?;
