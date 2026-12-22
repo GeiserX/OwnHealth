@@ -44,6 +44,9 @@ pub struct Record {
     /// True for a legacy line past `MAX_LINE` that reached the query: callers fail closed to
     /// `not_covered` without returning an error.
     pub unreadable: bool,
+    /// A breakend (an ALT that names a mate with `[` or `]`): its mate may sit anywhere in the genome.
+    /// Known for an unreadable line too, whose `alts` are not kept.
+    pub breakend: bool,
 }
 
 /// The reach of a symbolic allele with neither END nor SVLEN: past every contig, so a gate withholds it
@@ -333,6 +336,8 @@ pub(crate) struct LineHead {
     pos_bad: bool,
     pub(crate) ref_len: usize,
     alts: Vec<AltKind>,
+    /// An ALT holds a `[` or `]`, as [`is_breakend_alt`] says.
+    pub(crate) breakend: bool,
     tok: [u8; 9],
     tok_len: usize,
     key: Vec<u8>,
@@ -465,6 +470,7 @@ impl LineHead {
                 if b == b',' {
                     self.end_alt();
                 } else {
+                    self.breakend |= b == b'[' || b == b']';
                     if let Some(slot) = self.tok.get_mut(self.tok_len) {
                         *slot = b;
                     }
@@ -632,6 +638,7 @@ impl Record {
             .get(8)
             .map_or_else(Vec::new, |f| f.split(':').map(str::to_string).collect());
         let sample = cols.get(9).map(|s| s.split(':').map(str::to_string).collect());
+        let breakend = alts.iter().any(|a| is_breakend_alt(a));
         Some(Record {
             chrom: cols[0].to_string(),
             pos,
@@ -643,12 +650,13 @@ impl Record {
             format,
             sample,
             unreadable: false,
+            breakend,
         })
     }
 
     /// A placeholder for a legacy line past `MAX_LINE` that reached the query: callers fail closed
     /// to `not_covered` without returning an error.
-    pub fn unreadable(chrom: String, pos: i64, end: i64, reach: i64) -> Record {
+    pub fn unreadable(chrom: String, pos: i64, end: i64, reach: i64, breakend: bool) -> Record {
         Record {
             chrom,
             pos,
@@ -660,12 +668,8 @@ impl Record {
             format: Vec::new(),
             sample: None,
             unreadable: true,
+            breakend,
         }
-    }
-
-    /// A breakend (an ALT that names a mate with `[` or `]`): its mate may sit anywhere in the genome.
-    pub fn is_breakend(&self) -> bool {
-        self.alts.iter().any(|a| is_breakend_alt(a))
     }
 
     /// A gVCF reference block: no ALT, or only `<NON_REF>` / `<*>`.
@@ -932,7 +936,7 @@ impl VcfFile {
                     continue;
                 }
                 if head.raw_over {
-                    out.push(Record::unreadable(name.to_string(), pos, rec_end, reach));
+                    out.push(Record::unreadable(name.to_string(), pos, rec_end, reach, head.breakend));
                     continue;
                 }
                 if let Some(rec) = Record::parse(&String::from_utf8_lossy(&head.raw))
