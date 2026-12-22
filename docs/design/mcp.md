@@ -500,7 +500,7 @@ Input:
  "required":["drug"],"additionalProperties":false}
 ```
 
-Output: `drug{name, cpic_drug_id, codes_as_received[], currently_taking}`, `pgx[]` (each with `call_state`), `phenoconversion[]`, `current_medications_relevant[]`, `relevant_labs[]`, `guidance[]` (quoted verbatim, with source, strength and URL), `not_assessed[]`, `limitations`.
+Output: `drug{name, cpic_drug_id, codes_as_received[], currently_taking}`, `pgx[]` (each with `call_state`; a gene whose call state is unknown, `no_call`, `not_on_array` or `not_covered`, goes to `not_assessed[]` instead and no guidance rests on it), `phenoconversion[]`, `current_medications_relevant[]`, `relevant_labs[]`, `guidance[]` (quoted verbatim, with source, strength and URL), `not_assessed[]`, `limitations`.
 
 Phenoconversion in v0.1: for CYP2D6 the server applies the CPIC rule to the genotype activity score (score x 0 with a strong inhibitor, x 0.5 with a moderate one) and returns both the genotype phenotype and the functional one. For other genes it lists the inhibitor and says the effect is not computed. The exact CPIC wording of the rule is to be checked at build time (unverified).
 

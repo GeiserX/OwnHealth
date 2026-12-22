@@ -95,7 +95,8 @@ impl GenomeSource for FakeGenome {
             let db = db_name(conn).await?;
             Ok(findings(&db, profile_id)
                 .into_iter()
-                .filter(|f| f["category"] == "pgx")
+                // an HLA row comes back like the real lookup's when a test writes it as one, with its `status`
+                .filter(|f| f["category"] == "pgx" || (f["category"] == "hla" && f.get("status").is_some()))
                 .collect())
         })
     }
