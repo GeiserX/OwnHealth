@@ -38,11 +38,21 @@ test('the note shows beside the status on the Biomarkers list and detail and on 
 	assert.match(bio, /s\.markers\.map\(\(m\) => \[m\.alias_group, m\.assumptions\] as const\)/);
 	assert.match(bio, /hasData=\{true\} \/><AssumedNote compact list=\{assumedOf\.get\(g\.latest\.alias_group\)\} \/>/);
 	// detail: the full sentence and link under the status of the last value
-	assert.match(bio, /<AssumedNote list=\{marker \? marker\.assumptions : last\.status && last\.status !== 'nodata' \? last\.assumptions : null\} \/>/);
+	assert.match(bio, /<AssumedNote list=\{marker \? marker\.assumptions : \(last\.status && last\.status !== 'nodata'\) \|\| last\.flag \? last\.assumptions : null\} \/>/);
 	// each value in the table, beside its own status
 	assert.match(bio, /<StatusChip status=\{p\.status\} \/><AssumedNote compact list=\{p\.assumptions\} \/>/);
 	assert.match(src('routes/+page.svelte'), /<AssumedNote compact list=\{m\.assumptions\} \/>/);
 	const note = src('lib/components/AssumedNote.svelte');
 	assert.match(note, /href=\{ASSUMPTION_FIX\[a\]\}/);
 	assert.match(note, /assumed\(list\)/);
+});
+
+test('a Biomarkers flag shown in place of a status says what it assumed', () => {
+	const bio = src('routes/biomarkers/+page.svelte');
+	// list: no dashboard status, so the result's own flag and that result's assumption
+	assert.match(bio, /\{:else if g\.latest\.interpretation\}<LabFlagChip code=\{g\.latest\.interpretation\} \/><AssumedNote compact list=\{g\.latest\.assumptions\} \/>/);
+	// detail: the last value's flag, under the same condition that shows its chip
+	assert.match(bio, /<AssumedNote list=\{marker \? [^}]*\|\| last\.flag \? last\.assumptions : null\} \/>/);
+	// table: each value's flag
+	assert.match(bio, /\{:else if p\.flag\}<LabFlagChip code=\{p\.flag\} \/><AssumedNote compact list=\{p\.assumptions\} \/>/);
 });
