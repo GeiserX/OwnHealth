@@ -315,20 +315,33 @@ async fn a_token_refresh_and_a_profile_deletion_both_finish() -> R {
 /// An app that gets its first token beside the deletion of the profile it was given.
 #[tokio::test]
 async fn a_code_exchange_and_a_profile_deletion_both_finish() -> R {
-    new_token_beside_a_deletion(exchange).await
+    new_token_beside_a_deletion(exchange, false).await
 }
 
 /// The same with a refresh that finds no live access token to renew.
 #[tokio::test]
 async fn a_refresh_that_stores_a_new_token_and_a_profile_deletion_both_finish() -> R {
-    new_token_beside_a_deletion(refresh).await
+    new_token_beside_a_deletion(refresh, false).await
 }
 
-async fn new_token_beside_a_deletion(ask: fn(&PgPool) -> JoinHandle<anyhow::Result<bool>>) -> R {
+/// With another profile left, the app starts again after the deletion and gets its token for that one.
+#[tokio::test]
+async fn a_code_exchange_gets_its_token_after_the_deletion_of_its_default_profile() -> R {
+    new_token_beside_a_deletion(exchange, true).await
+}
+
+async fn new_token_beside_a_deletion(ask: fn(&PgPool) -> JoinHandle<anyhow::Result<bool>>, another: bool) -> R {
     let env = Env::new(true).await?;
     let (marta, teo) = (marta(&env).await?, teo(&env).await?);
     let pool = env.pool().clone();
     let consent = consent_without_a_token(&pool, marta, teo).await?;
+    if another {
+        sqlx::query("update oauth_consent set profile_ids = profile_ids || $2 where id = $1")
+            .bind(consent)
+            .bind(env.profile("sam"))
+            .execute(&pool)
+            .await?;
+    }
     let mut busy = pool.begin().await?;
     sqlx::query("select 1 from oauth_consent where id = $1 for update")
         .bind(consent)
@@ -341,14 +354,14 @@ async fn new_token_beside_a_deletion(ask: fn(&PgPool) -> JoinHandle<anyhow::Resu
     busy.commit().await?;
     let (answered, deleted) = (asking.await?, deleting.await?);
     assert!(
-        answered.is_ok() && deleted.is_ok(),
+        matches!(answered, Ok(ok) if ok == another) && deleted.is_ok(),
         "new token {answered:?}, deletion {deleted:?}"
     );
     let live: i64 = sqlx::query_scalar("select count(*) from api_token where consent_id = $1 and revoked_at is null")
         .bind(consent)
         .fetch_one(&pool)
         .await?;
-    assert_eq!(live, 0, "no token outlives its only profile");
+    assert_eq!(live, i64::from(another), "no token outlives its only profile");
     Ok(())
 }
 
