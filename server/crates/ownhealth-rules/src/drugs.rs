@@ -369,29 +369,26 @@ fn marker_call<'a>(rows: &'a [Value], gene: &str, marker: &str) -> MarkerCall<'a
         .iter()
         .filter(|r| r["gene"] == gene && matches!(r["category"].as_str(), Some("hla" | "pgx")))
     {
-        let value = &row["value"];
-        let parse = |v: &Value| ownhealth_genome::normalize_hla_marker(gene, v.as_str()?);
-        // A typing can contradict a reported absence, even on another marker's row.
-        call.ambiguous |= value["alleles"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(parse)
-            .any(|m| m.canonical == marker);
-        let parsed = parse(&value["marker"]);
-        if parsed.as_ref().is_some_and(|m| m.canonical != marker) {
-            continue;
-        }
-        let result = parsed.and_then(|m| {
-            if row.get("status").is_some_and(|s| s != "found") {
-                return None;
+        use ownhealth_genome::HlaEvidence;
+        let positive = match ownhealth_genome::hla_evidence(
+            gene,
+            marker,
+            &row["value"],
+            row["call_state"].as_str(),
+            row["phenotype"].as_str(),
+            row["diplotype"].as_str(),
+        ) {
+            HlaEvidence::Different => continue,
+            HlaEvidence::NoCall => {
+                call.unknown = true;
+                continue;
             }
-            m.result(value, row["call_state"].as_str())
-        });
-        let Some(positive) = result else {
-            call.unknown = true;
-            call.ambiguous |= value["present"] == true || row["call_state"] == "alt" || value["call_state"] == "alt";
-            continue;
+            HlaEvidence::Ambiguous => {
+                call.ambiguous = true;
+                continue;
+            }
+            HlaEvidence::Positive => true,
+            HlaEvidence::Negative => false,
         };
         call.positive |= positive;
         call.negative |= !positive;
@@ -908,11 +905,12 @@ pub async fn check_drug(
                 "based_on": f.src.into_iter().collect::<Vec<_>>(),
             }));
         }
-        // the checked genes whose fact carries no DPWG text we could quote
+        // Withheld text is still in the file. The HLA or score note explains its omission.
         let uncovered: Vec<&str> = pgx
             .iter()
             .filter_map(|p| p["gene"].as_str())
             .filter(|g| !dpwg.contains(g))
+            .filter(|g| !guarded || !file_guidance.iter().any(|(gene, _)| gene.as_str() == *g))
             .collect();
         if !uncovered.is_empty() {
             not_assessed.push(own_text("drug.na.dpwg", lang)?.replace("{genes}", &uncovered.join(", ")));

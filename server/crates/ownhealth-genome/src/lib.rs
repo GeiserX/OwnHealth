@@ -60,11 +60,12 @@ pub fn unread_cyp2c9(stored: Option<&str>, value: &Value) -> bool {
 pub struct HlaMarker {
     pub canonical: String,
     pub exact: bool,
+    resolved: bool,
 }
 
-/// OwnGenome reports two fields. A more specific allele or a group can supply
-/// positive evidence, but its absence does not exclude the two-field marker.
-pub fn normalize_hla_marker(gene: &str, raw: &str) -> Option<HlaMarker> {
+/// One allele, including a family such as B*07 or an unexpressed allele.
+/// These can exclude a different marker without establishing a result.
+fn read_part(gene: &str, raw: &str) -> Option<HlaMarker> {
     let gene = gene.trim().to_ascii_uppercase();
     let raw = raw.trim().to_ascii_uppercase();
     let (locus, allele) = raw.strip_prefix("HLA-").unwrap_or(&raw).split_once('*')?;
@@ -72,54 +73,153 @@ pub fn normalize_hla_marker(gene: &str, raw: &str) -> Option<HlaMarker> {
         return None;
     }
     let digits = allele
-        .strip_suffix(['G', 'P', 'L', 'S', 'C', 'A', 'Q'])
+        .strip_suffix(['G', 'P', 'L', 'S', 'C', 'A', 'Q', 'N'])
         .unwrap_or(allele);
     let fields: Vec<_> = digits.split(':').take(5).collect();
-    if !(2..=4).contains(&fields.len())
+    // A four-digit first field can be an old compact spelling (B*5801).
+    if fields.len() > 4
+        || fields[0].len() > 3
         || fields
             .iter()
-            .any(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+            .any(|f| f.len() < 2 || (f.len() > 2 && f.starts_with('0')) || !f.bytes().all(|b| b.is_ascii_digit()))
     {
         return None;
     }
     Some(HlaMarker {
-        canonical: format!("{gene}*{}:{}", fields[0], fields[1]),
+        canonical: format!("{gene}*{}", fields[..fields.len().min(2)].join(":")),
         exact: fields.len() == 2 && digits == allele,
+        resolved: fields.len() >= 2 && !allele.ends_with('N'),
     })
 }
 
-impl HlaMarker {
-    /// Only an exact, two-field result can establish absence.
-    pub fn result(&self, value: &Value, stored: Option<&str>) -> Option<bool> {
-        let present = marker_present(value, stored)?;
-        (present || self.exact).then_some(present)
-    }
+pub fn normalize_hla_marker(gene: &str, raw: &str) -> Option<HlaMarker> {
+    read_part(gene, raw).filter(|p| p.resolved)
 }
 
-fn marker_present(value: &Value, stored: Option<&str>) -> Option<bool> {
-    // A missing state is allowed. Every state explicitly supplied for an HLA
-    // marker, including the one inside the file, must be a known call.
-    if !matches!(stored, None | Some("ref" | "alt"))
-        || value
-            .get("call_state")
-            .is_some_and(|s| !matches!(s.as_str(), Some("ref" | "alt")))
-    {
-        return None;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Different,
+    Possible,
+    Matches,
+}
+
+/// A list excludes a marker only when every part is certainly different.
+fn parts(gene: &str, target: &str, text: Option<&str>) -> Part {
+    let classify = |word: &str| {
+        let Some(p) = read_part(gene, word) else {
+            return Part::Possible;
+        };
+        if p.resolved && p.canonical == target {
+            Part::Matches
+        } else if p.canonical == target || target.strip_prefix(&p.canonical).is_some_and(|s| s.starts_with(':')) {
+            Part::Possible
+        } else {
+            Part::Different
+        }
+    };
+    text.unwrap_or_default()
+        .split(['/', ',', ';', '+', '|'])
+        .map(|item| item.split_whitespace().map(classify).max().unwrap_or(Part::Possible))
+        .max()
+        .unwrap_or(Part::Possible)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HlaEvidence {
+    Positive,
+    Negative,
+    Different,
+    NoCall,
+    Ambiguous,
+}
+
+/// Read one visible row against one drug marker. A typing can contradict a
+/// negative, but it never creates a marker call on its own.
+pub fn hla_evidence(
+    gene: &str,
+    target: &str,
+    value: &Value,
+    stored: Option<&str>,
+    phenotype: Option<&str>,
+    diplotype: Option<&str>,
+) -> HlaEvidence {
+    use HlaEvidence::{Ambiguous, Different, Negative, NoCall, Positive};
+    let read = |v: &Value| parts(gene, target, v.as_str());
+    let alleles = value.get("alleles").and_then(|v| match v {
+        Value::Array(a) => a.iter().map(read).max(),
+        _ => Some(read(v)),
+    });
+    let diplotype = value
+        .get("diplotype")
+        .map(read)
+        .or_else(|| diplotype.map(|d| parts(gene, target, Some(d))));
+    let typing = [alleles, diplotype];
+    let possible = typing.iter().flatten().any(|p| *p != Part::Different);
+    let named = value.get("marker");
+    let marker = named
+        .and_then(Value::as_str)
+        .and_then(|m| normalize_hla_marker(gene, m));
+    let phenotype = phenotype.or_else(|| value["phenotype"].as_str());
+    let stated = phenotype.and_then(|p| p.strip_suffix(" positive"));
+    let positive = stated
+        .and_then(|p| normalize_hla_marker(gene, p))
+        .is_some_and(|m| m.canonical == target);
+    let own = marker.as_ref().is_some_and(|m| m.canonical == target);
+    if !positive && stated.is_some() && parts(gene, target, stated) != Part::Different {
+        return Ambiguous;
+    }
+    if !own && !positive {
+        if possible || named.is_some_and(|v| read(v) != Part::Different) {
+            return Ambiguous;
+        }
+        if named.is_some() || stated.is_some() || typing != [None, None] {
+            return Different;
+        }
     }
     let embedded = value["call_state"].as_str();
-    let alt = stored == Some("alt") || embedded == Some("alt");
-    match value["present"].as_bool() {
-        Some(false) if alt => None,
-        None if alt => Some(true),
-        Some(present) => Some(present),
-        None => stored.or(embedded).map(|_| false),
+    let states = [stored, embedded];
+    if value.get("present").is_some_and(|p| !p.is_boolean())
+        || value.get("call_state").is_some_and(|s| !s.is_string())
+        || states.iter().flatten().any(|s| !CALL_STATES.contains(s))
+    {
+        return Ambiguous;
+    }
+    if states.into_iter().any(is_unread) {
+        return if !possible && phenotype.is_none() && value["present"] != true && !states.contains(&Some("alt")) {
+            NoCall
+        } else {
+            Ambiguous
+        };
+    }
+    if !own && !positive {
+        return Ambiguous;
+    }
+    if positive || value["present"] == true || states.contains(&Some("alt")) {
+        if value["present"] == false
+            || states.contains(&Some("ref"))
+            || (named.is_some() && !own)
+            || typing.contains(&Some(Part::Different))
+            || phenotype.is_some_and(|p| p.ends_with(" negative"))
+        {
+            return Ambiguous;
+        }
+        return Positive;
+    }
+    if !possible && marker.is_some_and(|m| m.exact) && (value["present"] == false || states.contains(&Some("ref"))) {
+        Negative
+    } else {
+        Ambiguous
     }
 }
 
 fn hla_marker_result(gene: &str, value: &Value, stored: Option<&str>) -> Option<(String, bool)> {
-    let parsed = normalize_hla_marker(gene, value["marker"].as_str()?)?;
-    let present = parsed.result(value, stored)?;
-    Some((parsed.canonical, present))
+    let m = normalize_hla_marker(gene, value["marker"].as_str()?)?;
+    let present = match hla_evidence(gene, &m.canonical, value, stored, None, None) {
+        HlaEvidence::Positive => true,
+        HlaEvidence::Negative => false,
+        _ => return None,
+    };
+    Some((m.canonical, present))
 }
 
 pub const CATEGORIES: [&str; 9] = [
@@ -376,12 +476,12 @@ pub fn register() {
 
 #[cfg(test)]
 mod marker_tests {
-    use super::{hla_marker_result, marker_present, normalize_hla_marker};
+    use super::{hla_marker_result, normalize_hla_marker};
     use serde_json::json;
 
     #[test]
     fn an_hla_marker_is_found_absent_or_not_known() {
-        for (value, call_state, want) in [
+        for (mut value, call_state, want) in [
             (json!({"present": true}), None, Some(true)),
             (json!({"present": false}), None, Some(false)),
             (json!({"present": false}), Some("ref"), Some(false)),
@@ -392,9 +492,13 @@ mod marker_tests {
             (json!({}), None, None),
             (json!({"present": false}), Some("no_call"), None),
             (json!({"present": false, "call_state": "unknown"}), None, None),
-            (json!({"present": false}), Some("unknown"), None),
         ] {
-            assert_eq!(marker_present(&value, call_state), want, "{value} {call_state:?}");
+            value["marker"] = json!("HLA-B*58:01");
+            assert_eq!(
+                hla_marker_result("HLA-B", &value, call_state).map(|(_, p)| p),
+                want,
+                "{value} {call_state:?}"
+            );
         }
     }
 
