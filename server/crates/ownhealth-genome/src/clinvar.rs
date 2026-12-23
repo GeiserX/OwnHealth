@@ -1161,8 +1161,8 @@ async fn diff_dataset(
         let new_json = json!({"class": new_class, "significance": c.significance, "stars": c.stars});
         let event_id: Uuid = sqlx::query_scalar(
             "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
-             carrier, old, new, release_from, release_to, alerted, fact_id) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) returning id",
+             carrier, old, new, release_from, release_to, alerted, fact_id, chrom, pos, ref_allele, alt_allele) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) returning id",
         )
         .bind(ds.profile_id)
         .bind(ds.id)
@@ -1178,6 +1178,10 @@ async fn diff_dataset(
         .bind(&release_to)
         .bind(alerted)
         .bind(fact.map(|f| f.fact_id.as_str()))
+        .bind(&site.0)
+        .bind(site.1)
+        .bind(&site.2)
+        .bind(&site.3)
         .fetch_one(&mut *tx)
         .await?;
         report.events += 1;
@@ -1330,6 +1334,16 @@ async fn diff_dataset(
     .bind(&positions)
     .bind(&refs)
     .bind(&alts)
+    .execute(&mut *tx)
+    .await?;
+    // An event from before migration 1902 gets its site while a release still has its record: the next
+    // release may drop the record, and the snapshot with it.
+    sqlx::query(
+        "update genome_event e set chrom = c.chrom, pos = c.pos, ref_allele = c.ref_allele, \
+         alt_allele = c.alt_allele from clinvar_carried c \
+         where e.dataset_id = $1 and c.dataset_id = $1 and c.variation_id = e.variation_id and e.pos is null",
+    )
+    .bind(ds.id)
     .execute(&mut *tx)
     .await?;
 

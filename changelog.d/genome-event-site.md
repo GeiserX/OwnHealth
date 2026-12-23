@@ -1,0 +1,3 @@
+### Fixed
+
+- **Genome: withdrawing a finding no longer hides another variant's ClinVar change (#514).** A ClinVar change with no stored position was matched to a finding by gene alone, so withdrawing the finding could also hide a change of another variant in that gene. Each change now stores its position and alleles. Migration 1902 fills them where they are still on file, and the next ClinVar comparison fills them for the records the release still has. In a genome with a calls file, a change that still has no position stays in the list when a finding in its gene is withdrawn, so it can be a change of the withdrawn finding itself. The rules for sensitive results and for children apply to it as before.
