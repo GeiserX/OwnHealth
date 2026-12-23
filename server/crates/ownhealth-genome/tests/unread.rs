@@ -222,3 +222,54 @@ async fn a_second_site_that_was_not_read_leaves_no_figure() -> R {
     assert!(r["risk"].is_null(), "{r}");
     Ok(())
 }
+
+/// The file may tag a finding sensitive although its gene is not on our list: the gene may not be named while
+/// sensitive results are switched off, whether or not the site was read.
+#[tokio::test]
+async fn a_sensitive_site_that_was_not_read_withholds_its_row() -> R {
+    // a made-up gene at positions inside BRCA2, which is on the sensitive and on the carrier list
+    let genome = |pos: i64, state: &str, level: &str| {
+        let mut doc = sam_genome("SR-01", &[(pos, state)]);
+        let vrs = synthetic::vrs_id("chr13", pos, "A", "G");
+        let fact = fact_mut(&mut doc, "CFTR");
+        fact["id"] = json!(fact_id("carrier", "MADEUP1", &vrs));
+        fact["gene"] = json!("MADEUP1");
+        fact["variants"][0]["chrom"] = json!("chr13");
+        fact["variants"][0]["vrs_id"] = json!(vrs);
+        fact["sensitivity"]["level"] = json!(level);
+        doc
+    };
+    for (state, level, withheld) in [
+        ("alt", "sensitive", true),
+        ("no_call", "sensitive", true),
+        ("not_covered", "sensitive", true),
+        // the control: an unread finding the file does not tag hides nothing
+        ("no_call", "normal", false),
+    ] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let mut carrier = synthetic::alex_facts();
+        *fact_mut(&mut carrier, "CFTR") = fact_mut(&mut genome(32_320_000, "alt", "normal"), "MADEUP1").clone();
+        e.seed(&mut c, "alex", &carrier, &[]).await?;
+        e.seed(&mut c, "sam", &genome(32_330_000, state, level), &[]).await?;
+        let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
+        let sam = load_person(&mut c, &e.blobs, e.profile("sam"), "Sam").await?;
+        for open in [false, true] {
+            let gate = Gate::new(open, false);
+            let couple = join(&alex, &sam, &gate, &gate, "en")?;
+            let named = json!(couple.rows).to_string().contains("MADEUP1");
+            assert_eq!(
+                named,
+                open || !withheld,
+                "{state} {level}, switch on: {open}: {:?}",
+                couple.rows
+            );
+            assert_eq!(
+                couple.withheld > 0,
+                withheld && !open,
+                "{state} {level}, switch on: {open}"
+            );
+        }
+    }
+    Ok(())
+}

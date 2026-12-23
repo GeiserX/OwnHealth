@@ -214,8 +214,9 @@ pub struct Person {
     /// Genes (upper case) of structural findings a current dataset's stored file holds but that were
     /// never read, and whether any of them is sensitive.
     pub unread: BTreeMap<String, bool>,
-    /// Genes (upper case) of a variant finding whose site was not read, and that no other source read.
-    pub not_called: BTreeSet<String>,
+    /// Genes (upper case) of a variant finding whose site was not read, and that no other source read,
+    /// and whether any of them is sensitive.
+    pub not_called: BTreeMap<String, bool>,
     /// A current dataset's stored file is lost or no longer parses, so what it left unread cannot be
     /// told: no gene without a finding reads as not detected, and no figure rests on this person.
     pub unreadable: bool,
@@ -365,7 +366,7 @@ pub async fn load_person(conn: &mut PgConnection, blobs: &BlobStore, profile_id:
         .filter(|r| r.status == "current" && !is_unread(r.call_state.as_deref()))
         .map(|r| r.fact_id.clone())
         .collect();
-    let mut not_called: BTreeSet<String> = BTreeSet::new();
+    let mut not_called: BTreeMap<String, bool> = BTreeMap::new();
     // the genes each dataset names a variant finding in that it did not read
     let mut missed: HashMap<Uuid, Vec<String>> = HashMap::new();
     for r in found {
@@ -383,7 +384,7 @@ pub async fn load_person(conn: &mut PgConnection, blobs: &BlobStore, profile_id:
             && is_unread(r.call_state.as_deref())
         {
             if !read.contains(&r.fact_id) {
-                not_called.insert(gene.clone());
+                *not_called.entry(gene.clone()).or_default() |= r.sensitive;
             }
             missed.entry(r.dataset_id).or_default().push(gene);
             continue;
@@ -597,8 +598,10 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
             })
             .collect();
         let inheritance = carried.first().map(|c| c.inheritance.clone()).unwrap_or_default();
-        // An unread structural finding counts as a read one would: a sensitive one withholds the row.
-        let unread_sensitive = [a, b].iter().any(|p| p.unread.get(gene.as_str()) == Some(&true));
+        // An unread finding counts as a read one would: a sensitive one withholds the row.
+        let unread_sensitive = [a, b]
+            .iter()
+            .any(|p| p.unread.get(gene.as_str()) == Some(&true) || p.not_called.get(gene.as_str()) == Some(&true));
         let sensitive = carried.iter().any(|c| c.sensitive)
             || others.iter().any(|o| o.sensitive)
             || unread_sensitive
@@ -633,9 +636,9 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
         // A site not read, what a file left unread, or a file that cannot be read, may hold a second altered copy of the
         // gene: the figure assumes one copy per partner, so it is not given.
         let uncertain = k == "ar_both"
-            && [a, b]
-                .iter()
-                .any(|p| p.unreadable || p.unread.contains_key(gene.as_str()) || p.not_called.contains(gene.as_str()));
+            && [a, b].iter().any(|p| {
+                p.unreadable || p.unread.contains_key(gene.as_str()) || p.not_called.contains_key(gene.as_str())
+            });
         if uncertain {
             k = "ar_both_no_figure";
         }
@@ -709,7 +712,7 @@ mod tests {
             carried: genes.iter().map(|(g, c)| ((*g).to_string(), c.clone())).collect(),
             other: BTreeMap::new(),
             unread: BTreeMap::new(),
-            not_called: BTreeSet::new(),
+            not_called: BTreeMap::new(),
             unreadable: false,
             coverage: coverage
                 .iter()
