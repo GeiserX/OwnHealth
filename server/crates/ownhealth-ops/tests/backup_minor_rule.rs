@@ -163,3 +163,140 @@ async fn a_newer_hidden_copy_keeps_the_backup_verifying_and_stays_hidden() -> R 
 async fn an_older_hidden_copy_keeps_the_backup_verifying_and_stays_hidden() -> R {
     round_trip(false).await
 }
+
+/// A made-up DPYD finding at one of two variants. The minor rule keeps a `carrier` one back.
+fn dpyd(category: &str, pos: i64, reference: &str, alt: &str) -> Value {
+    let vrs = synthetic::vrs_id("chr1", pos, reference, alt);
+    let key = if category == "pgx" { "DPYD" } else { vrs.as_str() };
+    let mut fact = json!({
+        "id": ownhealth_genome::fact_id(category, "DPYD", key), "category": category, "gene": "DPYD",
+        "variants": [{"chrom": "chr1", "pos": pos, "ref": reference, "alt": alt, "vrs_id": vrs,
+                      "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+        "summary": "A made-up finding.", "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": "high", "basis": "synthetic"}, "sensitivity": {"level": "normal"}});
+    if category == "pgx" {
+        fact["value"] = json!({"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"});
+    } else {
+        fact["evidence"]["clinvar_stars"] = json!(2);
+        fact["condition"] = json!({"name": "A made-up condition", "inheritance": "AD"});
+    }
+    fact
+}
+
+const SHOWN: (i64, &str, &str) = (97_450_058, "C", "T");
+const HIDDEN: (i64, &str, &str) = (97_515_787, "A", "C");
+
+/// Compare the release of a day in October, which has the made-up record at one variant.
+async fn release(db: &TestDb, settings: &Settings, dir: &Path, day: u32, at: (i64, &str, &str), class: &str) -> R {
+    let file = dir.join(format!("{day}.vcf"));
+    let (pos, reference, alt) = at;
+    fs::write(
+        &file,
+        format!(
+            "##fileformat=VCFv4.1\n##fileDate=202610{day:02}\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             1\t{pos}\t900040\t{reference}\t{alt}\t.\t.\tCLNREVSTAT=criteria_provided,_multiple_submitters,\
+             _no_conflicts;CLNSIG={class};GENEINFO=DPYD:1806\n"
+        ),
+    )?;
+    let blobs = BlobStore::for_settings(settings)?;
+    let done = ownhealth_genome::clinvar::diff_release(&db.pool, &blobs, &file).await?;
+    assert!(
+        done.datasets.iter().all(|d| d.error.is_none() && d.skipped.is_none()),
+        "{done:?}"
+    );
+    Ok(())
+}
+
+async fn restore_finding(db: &TestDb, lucia: Uuid) -> R {
+    let (id, fact): (Uuid, String) =
+        sqlx::query_as("select id, fact_id from genome_finding_withdrawal where restored_at is null")
+            .fetch_one(&db.pool)
+            .await?;
+    let mut c = db.pool.acquire().await?;
+    ownhealth_genome::withdrawal::restore(&mut c, lucia, &fact, id, None).await?;
+    Ok(())
+}
+
+/// The ClinVar changes with the reader of each one, without row ids.
+async fn changes(db: &TestDb) -> anyhow::Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(
+        "select jsonb_build_array(e.release_to, e.kind, e.old, e.new, e.alerted, e.fact_id, e.carrier, r.minor) \
+         from genome_event e left join genome_event_reader r on r.event_id = e.id order by e.release_to, r.minor",
+    )
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+/// What a guardian reads of `changes`.
+fn for_a_guardian(changes: &[Value]) -> Vec<Value> {
+    let read = |c: &&Value| c[6] == false && c[7] != false;
+    changes.iter().filter(read).cloned().collect()
+}
+
+/// A child's finding that shows is withdrawn, and a hidden one has the ClinVar record in the meantime. A backup of
+/// this version brings the waiting class back, so the next release is told as without the backup. A backup of an
+/// older app has no such class: the guardian then reads the same with and without the hidden finding (#600).
+#[tokio::test]
+async fn a_backup_brings_the_waiting_class_of_each_finding_back() -> R {
+    ownhealth_ops::register();
+    let mut from_old = Vec::new();
+    for (hidden, old_app) in [(true, false), (true, true), (false, true)] {
+        let what = format!("hidden {hidden}, old app {old_app}");
+        let dir = tempfile::tempdir()?;
+        let db = TestDb::new().await?;
+        let settings = db.settings(&dir.path().join("live"))?;
+        let mut c = db.pool.acquire().await?;
+        let fam = create_rivera_family(&mut c, "Rivera").await?;
+        let lucia = fam.profile("lucia");
+        let shown = dpyd("pgx", SHOWN.0, SHOWN.1, SHOWN.2);
+        let mut facts = synthetic::lucia_facts();
+        facts["facts"] = json!([shown]);
+        if hidden {
+            facts["facts"] = json!([shown, dpyd("carrier", HIDDEN.0, HIDDEN.1, HIDDEN.2)]);
+        }
+        let blobs = BlobStore::for_settings(&settings)?;
+        synthetic::seed_genome(&mut c, &blobs, fam.household_id, lucia, &facts, &[], "g.json", None).await?;
+        release(&db, &settings, dir.path(), 1, SHOWN, "Benign").await?;
+        let id = shown["id"].as_str().unwrap_or_default();
+        ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a made-up reason", None).await?;
+        release(&db, &settings, dir.path(), 2, HIDDEN, "Pathogenic").await?;
+        if old_app {
+            sqlx::raw_sql(
+                "drop table genome_event_reader, clinvar_finding_state, clinvar_finding_baseline; \
+                 delete from schema_migrations where version = 1906",
+            )
+            .execute(&mut *c)
+            .await?;
+        }
+        drop(c);
+        let archive = ownhealth_ops::backup(&settings, &dir.path().join("staging")).await?;
+        let key = settings.secrets_key.clone();
+        let (new_db, new_settings) = fresh(&dir.path().join("fresh"), key, &settings.keyring_path()).await?;
+        let report = ownhealth_ops::restore(&new_settings, &archive).await?;
+        assert_eq!(report["ok"], true, "{what}: {report:#}");
+        ownhealth_core::migrate::migrate_embedded(&new_db.pool).await?;
+        restore_finding(&new_db, lucia).await?;
+        release(&new_db, &new_settings, dir.path(), 3, SHOWN, "Pathogenic").await?;
+        let restored = changes(&new_db).await?;
+        if old_app {
+            from_old.push(for_a_guardian(&restored));
+        } else {
+            restore_finding(&db, lucia).await?;
+            release(&db, &settings, dir.path(), 3, SHOWN, "Pathogenic").await?;
+            assert_eq!(restored, changes(&db).await?, "{what}");
+            let last = for_a_guardian(&restored).last().cloned().unwrap_or_default();
+            assert_eq!(
+                (&last[0], &last[2]["class"]),
+                (&json!("2026-10-03"), &json!("blb")),
+                "{what}: {last}"
+            );
+        }
+    }
+    assert_eq!(from_old[0], from_old[1], "a backup of an older app");
+    assert_eq!(from_old[0].len(), 1, "{from_old:?}");
+    assert_eq!(
+        (&from_old[0][0][1], &from_old[0][0][4]),
+        (&json!("upgraded_to_plp"), &json!(true))
+    );
+    Ok(())
+}

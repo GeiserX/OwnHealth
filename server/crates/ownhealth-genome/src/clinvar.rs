@@ -17,6 +17,11 @@
 //! and both classes are read from `GET /genome/events`, where the reader's own gate decides at read
 //! time. An alert about a change the minor rule keeps back stays stored and does not show while the
 //! person is a minor ([`alert_shown`]).
+//!
+//! Each record is compared twice: with all findings together, for a person of age, and with the findings that show
+//! alone, for the guardians of a minor ([`Apart`]). When the two tell the same, one event is stored for everyone.
+//! When they do not, each is stored with who reads it ([`other_reader_sql`]). So the age of the person changes what
+//! is read and never what is stored, and one record tells one change per release to each reader.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -52,9 +57,6 @@ const FACTS_BASELINE: &str = "ownhealth:facts_file";
 /// when only withdrawn findings named it: after a restore it is still compared as absent before
 /// rather than against the intervening release's classification in `clinvar_carried`.
 const ABSENT_BASELINE: &str = "ownhealth:absent";
-/// Stands for the chromosome of a frozen baseline row without a place that only findings kept back from a minor hold.
-/// The findings that show are compared as if the row were gone. Once the person is of age it counts for everyone.
-const KEPT_BACK_PLACE: &str = "ownhealth:kept_back";
 
 #[derive(Clone)]
 struct BaselineRow {
@@ -62,8 +64,33 @@ struct BaselineRow {
     stars: i16,
     release_date: Option<NaiveDate>,
     site: Option<(String, i64, String, String)>,
-    /// See [`KEPT_BACK_PLACE`].
-    kept_back: bool,
+}
+
+impl BaselineRow {
+    /// The genome file is what was known before.
+    fn facts() -> BaselineRow {
+        BaselineRow {
+            significance: FACTS_BASELINE.into(),
+            stars: 0,
+            release_date: None,
+            site: None,
+        }
+    }
+
+    /// The release of `day` had no such record.
+    fn absent(day: Option<NaiveDate>) -> BaselineRow {
+        BaselineRow {
+            significance: ABSENT_BASELINE.into(),
+            stars: 0,
+            release_date: day,
+            site: None,
+        }
+    }
+
+    fn place(&self) -> Option<Site> {
+        let (chrom, pos, r, a) = self.site.as_ref()?;
+        contig_rank(chrom).map(|rank| ((rank, *pos), trim_alleles(r, a)))
+    }
 }
 
 struct SnapshotRow {
@@ -652,16 +679,408 @@ impl FactSite {
     }
 }
 
-/// The findings that decide the change of a ClinVar record all of `named` cite. For a minor these are the ones
-/// that show, when there is one (#576): a finding that is kept back must neither stop their change nor cause one.
-/// `own`: the record is there without the findings kept back. If it is not, or only they cite it, they decide, and
-/// its event is kept back too.
-fn deciding(named: Vec<&FactSite>, minor: bool, own: bool) -> Vec<&FactSite> {
-    if !minor {
-        return named;
+/// What one comparison tells of a record.
+#[derive(Debug, PartialEq)]
+struct Told {
+    kind: &'static str,
+    sensitive: bool,
+    adult_onset: bool,
+    carrier: bool,
+    old: Value,
+    new: Value,
+    release_from: Option<String>,
+    alerted: bool,
+    fact_id: Option<String>,
+}
+
+/// What every record of one run is compared with.
+struct Run<'a> {
+    is_current: bool,
+    first_run: bool,
+    /// The ClinVar release of the genome file.
+    facts_release: Option<&'a str>,
+    prev_date: Option<NaiveDate>,
+}
+
+impl Run<'_> {
+    /// The change of the record `c` for the findings `active` that name it, against what was known before. `waited`:
+    /// the baseline is of an earlier release than the last one, because its findings were withdrawn since.
+    fn tell(
+        &self,
+        c: &Carried,
+        mut active: Vec<&FactSite>,
+        baseline: Option<&BaselineRow>,
+        waited: bool,
+    ) -> Option<Told> {
+        // A record whose baseline is still the genome file is compared as on a first comparison.
+        let from_facts = baseline.is_some_and(|b| b.significance == FACTS_BASELINE);
+        let was_absent = baseline.is_some_and(|b| b.significance == ABSENT_BASELINE);
+        let first_run = self.first_run || from_facts;
+        let prev_class = baseline.filter(|_| !from_facts && !was_absent);
+        let last = match self.prev_date {
+            Some(d) => Some(d.to_string()),
+            None => self.facts_release.map(str::to_string),
+        };
+        let release_from = if from_facts {
+            self.facts_release.map(str::to_string)
+        } else if let Some(b) = baseline.filter(|_| waited) {
+            b.release_date.map(|d| d.to_string()).or(last)
+        } else {
+            last
+        };
+        active.sort_by_key(|s| !s.plp);
+        let fact = active.first().copied();
+        let old: Option<Before> = if first_run {
+            fact.filter(|f| f.plp).map(|f| Before {
+                class: "plp",
+                stars: f.stars,
+            })
+        } else {
+            prev_class.map(|b| Before {
+                class: class_of(&b.significance),
+                stars: Some(b.stars),
+            })
+        };
+        let new_class = class_of(&c.significance);
+        // A move inside one class (Pathogenic to Likely_pathogenic, same stars) is still a change.
+        let moved = !first_run && prev_class.is_some_and(|b| !same_significance(&b.significance, &c.significance));
+        let kind =
+            event_kind(old.as_ref(), new_class, c.stars, first_run).or(moved.then_some("significance_changed"))?;
+        let gene = c.gene.as_deref();
+        let sensitive = fact.is_some_and(|f| f.sensitive)
+            || is_sensitive_gene(gene)
+            || sensitive_gene_at(&c.chrom, c.key.1).is_some();
+        let adult_onset = fact.is_some_and(|f| f.adult_onset);
+        let carrier = match fact {
+            Some(f) => f.carrier,
+            None => !carrier_spans_overlapping(&c.chrom, c.key.1, c.key.1).is_empty(),
+        };
+        // The age of the person does not count here: an alert that the minor rule keeps back waits for its reader.
+        let shown_plp = match fact {
+            Some(f) if f.plp => !f.hidden,
+            _ => old.as_ref().and_then(|o| o.stars).unwrap_or(0) >= ALERT_MIN_STARS,
+        };
+        let alerted = self.is_current && alerts(kind, old.as_ref(), c.stars, is_sf_gene(gene), shown_plp);
+        let old = match &old {
+            None if first_run => json!({}),
+            None => json!({"in_previous_release": false}),
+            Some(o) => {
+                let mut m = json!({"class": o.class, "stars": o.stars});
+                if !first_run && let Some(b) = prev_class {
+                    m["significance"] = json!(b.significance);
+                }
+                if let Some(f) = fact {
+                    m["fact_id"] = json!(f.fact_id);
+                }
+                m
+            }
+        };
+        Some(Told {
+            kind,
+            sensitive,
+            adult_onset,
+            carrier,
+            old,
+            new: json!({"class": new_class, "significance": c.significance, "stars": c.stars}),
+            release_from,
+            alerted,
+            fact_id: fact.map(|f| f.fact_id.clone()),
+        })
     }
-    let (kept_back, shown): (Vec<_>, Vec<_>) = named.into_iter().partition(|s| s.kept_back());
-    if own && !shown.is_empty() { shown } else { kept_back }
+}
+
+/// A change on file, as evidence of a class that was told before.
+#[derive(sqlx::FromRow)]
+struct ToldBefore {
+    fact_id: Option<String>,
+    variation_id: i64,
+    significance: Option<String>,
+    stars: Option<i16>,
+    release_to: String,
+    /// The minor rule keeps the change back.
+    kept_back: bool,
+}
+
+/// Stands for a record whose number is not known. ClinVar numbers begin at 1.
+const ANY_RECORD: i64 = 0;
+
+/// The comparison of the findings that show, without what is known of a finding that the minor rule keeps back
+/// (#600). It runs for a person of every age. A finding that is kept back is compared alone, so that nothing of
+/// another one comes with it when it shows one day.
+///
+/// Each withdrawn finding keeps its own waiting class. The findings that show share theirs, because a guardian reads
+/// all of them.
+struct Apart<'a> {
+    sites: &'a [FactSite],
+    /// The genome has a calls VCF: its records are there whatever the findings are.
+    vcf: bool,
+    /// The records of the last release compared, with their places.
+    carried: &'a HashMap<i64, BaselineRow>,
+    first_run: bool,
+    /// The last comparison was made by an app that kept no waiting class per finding. What it stored for all findings
+    /// together can come from any of them, so only what the finding itself shows counts ([`Apart::evidence`]).
+    rebuild: bool,
+    prev_date: Option<NaiveDate>,
+    waiting: HashMap<(String, i64), BaselineRow>,
+    next: HashMap<(String, i64), BaselineRow>,
+    told_before: Vec<ToldBefore>,
+    /// The findings that were ever withdrawn, and those of them that may have been at the last comparison.
+    ever_withdrawn: HashSet<String>,
+    unsettled: HashSet<String>,
+}
+
+impl<'a> Apart<'a> {
+    /// Whether the person has these alleles whatever a finding kept back says: with no calls VCF, the alleles come
+    /// from the findings alone.
+    fn shown_brings(&self, place: &Site) -> bool {
+        let mut here = self
+            .sites
+            .iter()
+            .filter(|s| s.alt_called && s.key == place.0 && s.alleles == place.1)
+            .peekable();
+        self.vcf || here.peek().is_none() || here.any(|s| !s.kept_back())
+    }
+
+    /// The findings that show among those that name a record, or each one kept back alone.
+    fn groups(named: &[&'a FactSite]) -> Vec<Vec<&'a FactSite>> {
+        let (kept_back, shown): (Vec<_>, Vec<_>) = named.iter().copied().partition(|s| s.kept_back());
+        let mut groups: Vec<Vec<&FactSite>> = Vec::new();
+        if !shown.is_empty() {
+            groups.push(shown);
+        }
+        for s in kept_back {
+            match groups
+                .iter_mut()
+                .find(|g| g[0].kept_back() && g[0].fact_id == s.fact_id)
+            {
+                Some(group) => group.push(s),
+                None => groups.push(vec![s]),
+            }
+        }
+        groups
+    }
+
+    /// Whether a record at `place` is there because of this group, and not of another finding alone.
+    fn brings(&self, group: &[&FactSite], place: &Site) -> bool {
+        if group.iter().all(|s| s.kept_back()) {
+            self.vcf || group.iter().any(|s| s.key == place.0 && s.alleles == place.1)
+        } else {
+            self.shown_brings(place)
+        }
+    }
+
+    /// The class of the last release, if it had the record at a place of this group.
+    fn last_class(&self, group: &[&FactSite], vid: i64) -> Option<&BaselineRow> {
+        self.carried
+            .get(&vid)
+            .filter(|b| self.vcf || b.place().is_some_and(|place| self.brings(group, &place)))
+    }
+
+    /// What the group itself shows of the time before: the last change that was told of it, or else its genome file.
+    /// A finding that is kept back is no source of it, and neither is a class it may have changed.
+    fn evidence(&self, group: &[&FactSite], vid: i64) -> BaselineRow {
+        let alone = group.iter().any(|s| s.kept_back());
+        let own = |e: &&ToldBefore| {
+            e.variation_id == vid
+                && match &e.fact_id {
+                    Some(id) => group.iter().any(|s| s.fact_id == *id) && (alone || !e.kept_back),
+                    None => !alone && !e.kept_back,
+                }
+        };
+        let last = self.told_before.iter().rev().find(own);
+        last.and_then(|e| {
+            Some(BaselineRow {
+                significance: e.significance.clone()?,
+                stars: e.stars?,
+                release_date: parse_date(&e.release_to),
+                site: None,
+            })
+        })
+        .unwrap_or_else(BaselineRow::facts)
+    }
+
+    /// What was known before of the record for this group, and whether it waited. None: the last release had no such
+    /// record, or this is the first comparison.
+    fn baseline(&self, group: &[&FactSite], vid: i64) -> Option<(BaselineRow, bool)> {
+        if self.rebuild {
+            let any = |ids: &HashSet<String>| group.iter().any(|s| ids.contains(&s.fact_id));
+            if !any(&self.unsettled)
+                && let Some(b) = self.last_class(group, vid)
+            {
+                return Some((b.clone(), false));
+            }
+            if self.vcf && !any(&self.ever_withdrawn) {
+                return None;
+            }
+            return Some((self.evidence(group, vid), true));
+        }
+        // A finding without a waiting class was compared last time, and then nothing waits for the group.
+        let waiting: Option<Vec<&BaselineRow>> = group
+            .iter()
+            .map(|s| self.waiting.get(&(s.fact_id.clone(), vid)))
+            .collect();
+        if let Some(newest) = waiting.and_then(|rows| rows.into_iter().max_by_key(|b| b.release_date)) {
+            return Some((newest.clone(), true));
+        }
+        if let Some(b) = self.last_class(group, vid) {
+            return Some((b.clone(), false));
+        }
+        let unknown = |s: &&FactSite| self.waiting.contains_key(&(s.fact_id.clone(), ANY_RECORD));
+        (!group.is_empty() && group.iter().all(unknown)).then(|| (BaselineRow::facts(), true))
+    }
+
+    fn wait(&mut self, group: &[&FactSite], vid: i64, row: &BaselineRow) {
+        for s in group {
+            self.next.remove(&(s.fact_id.clone(), ANY_RECORD));
+            self.next.insert((s.fact_id.clone(), vid), row.clone());
+        }
+    }
+
+    /// Compare a record of this release that `named` cite.
+    fn compare(&mut self, run: &Run<'_>, c: &Carried, named: &[&'a FactSite], place: &Site) -> Option<Told> {
+        let groups: Vec<_> = Self::groups(named)
+            .into_iter()
+            .filter(|group| self.brings(group, place))
+            .collect();
+        if groups.is_empty() {
+            if !named.is_empty() {
+                return None;
+            }
+            let last = self.last_class(&[], c.variation_id).cloned();
+            return run.tell(c, Vec::new(), last.as_ref(), false);
+        }
+        let shows = groups[0].iter().any(|s| !s.kept_back());
+        let mut told = None;
+        for (n, group) in groups.iter().enumerate() {
+            let baseline = self.baseline(group, c.variation_id);
+            if group.iter().all(|s| s.withdrawn) {
+                let row = baseline.map(|(b, _)| b).unwrap_or_else(|| {
+                    if self.first_run {
+                        BaselineRow::facts()
+                    } else {
+                        BaselineRow::absent(self.prev_date)
+                    }
+                });
+                self.wait(group, c.variation_id, &row);
+                continue;
+            }
+            for s in group {
+                self.next.remove(&(s.fact_id.clone(), c.variation_id));
+                self.next.remove(&(s.fact_id.clone(), ANY_RECORD));
+            }
+            // a finding kept back adds nothing to the change of one that shows
+            if told.is_none() && (n == 0 || !shows) {
+                let active = group.iter().copied().filter(|s| !s.withdrawn).collect();
+                let (row, waited) = baseline.map_or((None, false), |(b, waited)| (Some(b), waited));
+                told = run.tell(c, active, row.as_ref(), waited);
+            }
+        }
+        told
+    }
+
+    /// Keep what was known of each record that this release omits while its findings are withdrawn. `places`: where the
+    /// release has its records.
+    fn keep_omitted(&mut self, places: &HashMap<i64, Site>) {
+        let mut vids: BTreeSet<i64> = self.sites.iter().filter_map(|s| s.variation_id).collect();
+        vids.extend(self.carried.keys());
+        if self.rebuild {
+            vids.extend(self.told_before.iter().map(|e| e.variation_id));
+        }
+        for vid in vids {
+            let last = self.carried.get(&vid).and_then(BaselineRow::place);
+            // a change that is kept back says nothing of a finding that shows, not even that the record was known
+            let told_of = |s: &FactSite| {
+                self.rebuild
+                    && self.told_before.iter().any(|e| {
+                        e.variation_id == vid
+                            && e.fact_id.as_deref() == Some(s.fact_id.as_str())
+                            && (s.kept_back() || !e.kept_back)
+                    })
+            };
+            let sites: &'a [FactSite] = self.sites;
+            let named: Vec<&'a FactSite> = sites
+                .iter()
+                .filter(|s| {
+                    s.variation_id == Some(vid)
+                        || last.as_ref().is_some_and(|p| s.key == p.0 && s.alleles == p.1)
+                        || told_of(s)
+                })
+                .collect();
+            for group in Self::groups(&named) {
+                let there = places.get(&vid).is_some_and(|place| self.brings(&group, place));
+                let kept = group.iter().any(|s| self.next.contains_key(&(s.fact_id.clone(), vid)));
+                if there || kept || !group.iter().all(|s| s.withdrawn) {
+                    continue;
+                }
+                let row = if self.first_run || self.rebuild {
+                    Some(self.evidence(&group, vid))
+                } else {
+                    self.last_class(&group, vid).cloned()
+                };
+                if let Some(row) = row {
+                    self.wait(&group, vid, &row);
+                }
+            }
+        }
+        if self.rebuild {
+            self.keep_unknown();
+        }
+    }
+
+    /// An older app compared last, this release omits the record of a withdrawn finding, and the finding does not say
+    /// which record that is. Whether ClinVar had one before is not known, so a later one is not new: it is compared with
+    /// the genome file.
+    fn keep_unknown(&mut self) {
+        let sites: &'a [FactSite] = self.sites;
+        for s in sites.iter().filter(|s| s.alt_called) {
+            let here: Vec<&FactSite> = sites
+                .iter()
+                .filter(|o| o.key == s.key && o.alleles == s.alleles && o.kept_back() == s.kept_back())
+                .filter(|o| !s.kept_back() || o.fact_id == s.fact_id)
+                .collect();
+            let numbered = here.iter().any(|o| o.variation_id.is_some());
+            let known = self.next.keys().any(|(id, _)| *id == s.fact_id);
+            if !numbered && !known && here.iter().all(|o| o.withdrawn) {
+                self.next.insert((s.fact_id.clone(), ANY_RECORD), BaselineRow::facts());
+            }
+        }
+    }
+}
+
+/// SQL that is true when an app with migration 1906 made the event `event` and its mark in `genome_event_reader` is
+/// missing. It is a fault: nothing says whether a minor's guardian may read the event.
+fn unmarked_sql(event: &str) -> String {
+    format!(
+        "(exists (select 1 from clinvar_finding_state gs where gs.dataset_id = {event}.dataset_id \
+         and gs.release_date::text = {event}.release_to) \
+         and not exists (select 1 from genome_event_reader gr where gr.event_id = {event}.id))"
+    )
+}
+
+/// SQL that is true when the ClinVar event `event` (a `genome_event` alias) is not for this reader: it is the reading
+/// of the other age, or a guardian would read one whose mark is missing. An event from before migration 1906 has no
+/// mark and needs none. `minor` is the minor rule for this reader now.
+pub fn other_reader_sql(event: &str, minor: bool) -> String {
+    let other =
+        format!("exists (select 1 from genome_event_reader gr where gr.event_id = {event}.id and gr.minor <> {minor})");
+    if minor {
+        format!("({other} or {})", unmarked_sql(event))
+    } else {
+        other
+    }
+}
+
+/// The events whose mark is missing ([`unmarked_sql`]). They are logged as an error, by their number alone.
+pub async fn unmarked_events(conn: &mut PgConnection) -> Result<i64> {
+    let sql = format!("select count(*) from genome_event e where {}", unmarked_sql("e"));
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_one(conn).await?;
+    if n > 0 {
+        tracing::error!(
+            events = n,
+            "ClinVar events without a reader mark: no guardian of a minor reads them"
+        );
+    }
+    Ok(n)
 }
 
 /// (fact id, category, sensitive, adult onset, carrier, fact, withdrawn) of one finding row.
@@ -826,6 +1245,7 @@ pub async fn diff_release_in(
     .bind(household)
     .fetch_all(&mut *conn)
     .await?;
+    unmarked_events(&mut conn).await?;
     drop(conn);
     let mut reports = Vec::new();
     for ds in datasets {
@@ -835,6 +1255,127 @@ pub async fn diff_release_in(
         release: date,
         datasets: reports,
     })
+}
+
+/// What the comparison of the findings that show ([`Apart`]) needs from the store.
+async fn load_apart<'a>(
+    conn: &mut PgConnection,
+    ds: &DatasetRow,
+    prev_date: Option<NaiveDate>,
+    sites: &'a [FactSite],
+    carried: &'a HashMap<i64, BaselineRow>,
+) -> Result<Apart<'a>> {
+    let written: bool = sqlx::query_scalar(
+        "select exists (select 1 from clinvar_finding_state where dataset_id = $1 and release_date = $2)",
+    )
+    .bind(ds.id)
+    .bind(prev_date)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mut apart = Apart {
+        sites,
+        vcf: ds.vcf.is_some(),
+        carried,
+        first_run: prev_date.is_none(),
+        rebuild: prev_date.is_some() && !written,
+        prev_date,
+        waiting: HashMap::new(),
+        next: HashMap::new(),
+        told_before: Vec::new(),
+        ever_withdrawn: HashSet::new(),
+        unsettled: HashSet::new(),
+    };
+    if !apart.rebuild {
+        type WaitingRow = (String, i64, String, i16, Option<NaiveDate>);
+        let rows: Vec<WaitingRow> = sqlx::query_as(
+            "select fact_id, variation_id, significance, stars, release_date from clinvar_finding_baseline \
+             where dataset_id = $1",
+        )
+        .bind(ds.id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (fact_id, vid, significance, stars, release_date) in rows {
+            let row = BaselineRow {
+                significance,
+                stars,
+                release_date,
+                site: None,
+            };
+            apart.waiting.insert((fact_id, vid), row);
+        }
+        apart.next = apart.waiting.clone();
+        return Ok(apart);
+    }
+    apart.told_before = sqlx::query_as(
+        "select coalesce(e.fact_id, e.old ->> 'fact_id') as fact_id, e.variation_id, \
+         e.new ->> 'significance' as significance, (e.new ->> 'stars')::smallint as stars, e.release_to, \
+         (e.sensitive or e.adult_onset or e.carrier) as kept_back from genome_event e where e.dataset_id = $1 \
+         and not exists (select 1 from genome_event_reader r where r.event_id = e.id and not r.minor) \
+         order by e.release_to, e.created_at, e.id",
+    )
+    .bind(ds.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    // A comparison never runs before the day of its release, so a finding restored before that day was compared then.
+    let withdrawn: Vec<(String, bool)> = sqlx::query_as(
+        "select fact_id, bool_or(restored_at is null or (restored_at at time zone 'utc')::date >= $2) \
+         from genome_finding_withdrawal where profile_id = $1 group by fact_id",
+    )
+    .bind(ds.profile_id)
+    .bind(prev_date)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (fact_id, unsettled) in withdrawn {
+        if unsettled {
+            apart.unsettled.insert(fact_id.clone());
+        }
+        apart.ever_withdrawn.insert(fact_id);
+    }
+    Ok(apart)
+}
+
+/// Store one event of the record `c` with its mark. `reader`: only a minor's guardians read it, or only a person of
+/// age; None for everyone.
+async fn store_event(
+    conn: &mut PgConnection,
+    ds: &DatasetRow,
+    c: &Carried,
+    site: &(String, i64, String, String),
+    t: &Told,
+    release_to: &str,
+    reader: Option<bool>,
+) -> Result<Uuid> {
+    let event_id: Uuid = sqlx::query_scalar(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+         carrier, old, new, release_from, release_to, alerted, fact_id, chrom, pos, ref_allele, alt_allele) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) returning id",
+    )
+    .bind(ds.profile_id)
+    .bind(ds.id)
+    .bind(c.variation_id)
+    .bind(t.kind)
+    .bind(c.gene.as_deref())
+    .bind(t.sensitive)
+    .bind(t.adult_onset)
+    .bind(t.carrier)
+    .bind(&t.old)
+    .bind(&t.new)
+    .bind(t.release_from.as_deref())
+    .bind(release_to)
+    .bind(t.alerted)
+    .bind(t.fact_id.as_deref())
+    .bind(&site.0)
+    .bind(site.1)
+    .bind(&site.2)
+    .bind(&site.3)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query("insert into genome_event_reader (event_id, minor) values ($1, $2)")
+        .bind(event_id)
+        .bind(reader)
+        .execute(&mut *conn)
+        .await?;
+    Ok(event_id)
 }
 
 async fn diff_dataset(
@@ -912,21 +1453,6 @@ async fn diff_dataset(
     let aom = majority(&mut tx, ds.household_id).await?;
     let minor = profile.is_minor(today(), aom);
     let sites = fact_sites(&mut tx, ds.id).await?;
-    // Whether the person has these alleles whatever a finding kept back says: with no calls VCF, the alleles come
-    // from the findings alone.
-    let own_alleles = |key: Key, alleles: &(String, String)| {
-        let mut here = sites
-            .iter()
-            .filter(|s| s.alt_called && s.key == key && s.alleles == *alleles)
-            .peekable();
-        !minor || ds.vcf.is_some() || here.peek().is_none() || here.any(|s| !s.kept_back())
-    };
-    let own_baseline = |b: &&BaselineRow| {
-        !(minor && b.kept_back)
-            && b.site.as_ref().is_none_or(|(chrom, pos, r, a)| {
-                contig_rank(chrom).is_none_or(|rank| own_alleles((rank, *pos), &trim_alleles(r, a)))
-            })
-    };
     let label = format!("the calls VCF of dataset {}", ds.id);
     let (store, vcf, owner) = (blobs.clone(), ds.vcf.clone(), BlobOwner::Profile(ds.profile_id));
     let fact_alleles: Vec<(Key, String, String)> = sites
@@ -996,9 +1522,6 @@ async fn diff_dataset(
         }
     };
     report.carried = carried.len();
-    // One record can stand at two variants of a release, and only the first counts. The one of a finding that shows
-    // comes before one that only a finding kept back from a minor brings in.
-    carried.sort_by_key(|c| !own_alleles(c.key, &trim_alleles(&c.reference, &c.alt)));
 
     type CarriedRow = (
         i64,
@@ -1031,7 +1554,6 @@ async fn diff_dataset(
                     stars,
                     release_date: Some(release_date),
                     site,
-                    kept_back: false,
                 },
             )
         },
@@ -1058,7 +1580,6 @@ async fn diff_dataset(
     .into_iter()
     .map(
         |(v, significance, stars, release_date, chrom, pos, ref_allele, alt_allele)| {
-            let kept_back = chrom.as_deref() == Some(KEPT_BACK_PLACE);
             let site = match (chrom, pos, ref_allele, alt_allele) {
                 (Some(c), Some(p), Some(r), Some(a)) => Some((c, p, r, a)),
                 _ => None,
@@ -1070,7 +1591,6 @@ async fn diff_dataset(
                     stars,
                     release_date,
                     site,
-                    kept_back,
                 },
             )
         },
@@ -1078,29 +1598,34 @@ async fn diff_dataset(
     .collect();
 
     let first_run = prev_date.is_none();
-    let release_from = match prev_date {
-        Some(d) => Some(d.to_string()),
-        None => facts_release.clone(),
-    };
     let release_to = date.to_string();
     let unconfirmed = matches!(ds.assay.as_str(), "chip" | "chip_imputed");
+    let run = Run {
+        is_current,
+        first_run,
+        facts_release: facts_release.as_deref(),
+        prev_date,
+    };
+    let mut apart = load_apart(&mut tx, ds, prev_date, &sites, &prev_carried).await?;
+    if minor {
+        // One record can stand at two variants of a release, and only the first counts. The one of a finding that
+        // shows comes before one that only a finding kept back from a minor brings in.
+        carried.sort_by_key(|c| !apart.shown_brings(&(c.key, trim_alleles(&c.reference, &c.alt))));
+    }
 
-    let mut seen = HashSet::new();
+    let mut places: HashMap<i64, Site> = HashMap::new();
     // Each carried record in this release: the dataset's current ClinVar classification.
     let mut snapshot: Vec<SnapshotRow> = Vec::new();
     // Frozen comparison baselines for records named only by withdrawn findings.
     let mut next_frozen: HashMap<i64, BaselineRow> = HashMap::new();
-    // Records that only a finding kept back from a minor brings in: for the findings that show, this release omits
-    // them. A baseline of theirs is kept as for an omitted record, and takes the place of the other one.
-    let mut omitted: HashSet<i64> = HashSet::new();
-    // Those of them that were compared: the change of the finding kept back is on file, so its baseline is used up.
-    let mut spent: HashSet<i64> = HashSet::new();
     for c in &carried {
-        if !seen.insert(c.variation_id) {
+        if places.contains_key(&c.variation_id) {
             continue;
         }
         let alleles = trim_alleles(&c.reference, &c.alt);
         let site = (c.chrom.clone(), c.key.1, alleles.0.clone(), alleles.1.clone());
+        let place: Site = (c.key, alleles);
+        places.insert(c.variation_id, place.clone());
         // Always record this release's actual classification in `clinvar_carried`.
         snapshot.push(SnapshotRow {
             variation_id: c.variation_id,
@@ -1112,149 +1637,65 @@ async fn diff_dataset(
             ref_allele: site.2.clone(),
             alt_allele: site.3.clone(),
         });
-        let named = sites
+        let named: Vec<&FactSite> = sites
             .iter()
-            .filter(|s| s.variation_id == Some(c.variation_id) || (s.key == c.key && s.alleles == alleles))
+            .filter(|s| s.variation_id == Some(c.variation_id) || (s.key == place.0 && s.alleles == place.1))
             .collect();
-        let own = own_alleles(c.key, &alleles);
-        if !own {
-            omitted.insert(c.variation_id);
-        }
-        let named = deciding(named, minor, own);
         // The comparison baseline before this release: a frozen pre-withdrawal baseline takes
-        // precedence over the previous release's carried classification. One that only a finding kept
-        // back brought in is no baseline for the others.
-        let frozen = prev_frozen.get(&c.variation_id).filter(|b| !own || own_baseline(b));
-        let carried_before = prev_carried.get(&c.variation_id).filter(|b| !own || own_baseline(b));
-        let baseline = frozen.or(carried_before);
+        // precedence over the previous release's carried classification.
+        let frozen = prev_frozen.get(&c.variation_id);
+        let baseline = frozen.or_else(|| prev_carried.get(&c.variation_id));
         // A record only withdrawn findings name makes no event while they are withdrawn, and its
         // frozen comparison baseline stays separate from `clinvar_carried`: after a restore,
         // `clinvar_now` describes this release, while the next comparison still diffs against what
         // was known before withdrawal.
-        if !named.is_empty() && named.iter().all(|s| s.withdrawn) {
-            let frozen_row = match baseline {
-                // the place says whose baseline it is, so one of a finding kept back never takes that of another
-                Some(b) => BaselineRow {
-                    site: b.site.clone().filter(|_| own).or(Some(site)),
-                    kept_back: false,
-                    ..b.clone()
+        let of_all = if !named.is_empty() && named.iter().all(|s| s.withdrawn) {
+            let row = baseline.cloned().unwrap_or_else(|| {
+                if first_run {
+                    BaselineRow::facts()
+                } else {
+                    BaselineRow::absent(prev_date)
+                }
+            });
+            next_frozen.insert(
+                c.variation_id,
+                BaselineRow {
+                    site: row.site.clone().or_else(|| Some(site.clone())),
+                    ..row
                 },
-                None if first_run => BaselineRow {
-                    significance: FACTS_BASELINE.into(),
-                    stars: 0,
-                    release_date: None,
-                    site: Some(site),
-                    kept_back: false,
-                },
-                None => BaselineRow {
-                    significance: ABSENT_BASELINE.into(),
-                    stars: 0,
-                    release_date: prev_date,
-                    site: Some(site),
-                    kept_back: false,
-                },
-            };
-            next_frozen.insert(c.variation_id, frozen_row);
+            );
+            None
+        } else {
+            let active = named.iter().copied().filter(|s| !s.withdrawn).collect();
+            run.tell(c, active, baseline, frozen.is_some())
+        };
+        // The same change for a guardian. Where the two agree, one event serves every reader.
+        let of_shown = apart.compare(&run, c, &named, &place);
+        let told: Vec<(Option<bool>, Told)> = if of_all == of_shown {
+            of_all.map(|t| (None, t)).into_iter().collect()
+        } else {
+            let of_shown = of_shown.map(|t| (Some(true), t));
+            of_shown.into_iter().chain(of_all.map(|t| (Some(false), t))).collect()
+        };
+        if told.is_empty() {
             continue;
         }
-        if !own {
-            spent.insert(c.variation_id);
-        }
-        // A record whose baseline is still the genome file is compared as on a first comparison.
-        let from_facts = baseline.is_some_and(|b| b.significance == FACTS_BASELINE);
-        let was_absent = baseline.is_some_and(|b| b.significance == ABSENT_BASELINE);
-        let first_run = first_run || from_facts;
-        let prev_class = baseline.filter(|_| !from_facts && !was_absent);
-        let effective_from = if from_facts {
-            facts_release.clone()
-        } else if let Some(b) = frozen {
-            b.release_date.map(|d| d.to_string()).or_else(|| release_from.clone())
-        } else {
-            release_from.clone()
-        };
-        let release_from = &effective_from;
-        let mut matches: Vec<&FactSite> = named.into_iter().filter(|s| !s.withdrawn).collect();
-        matches.sort_by_key(|s| !s.plp);
-        let fact = matches.first().copied();
-        let old: Option<Before> = if first_run {
-            fact.filter(|f| f.plp).map(|f| Before {
-                class: "plp",
-                stars: f.stars,
-            })
-        } else {
-            prev_class.map(|b| Before {
-                class: class_of(&b.significance),
-                stars: Some(b.stars),
-            })
-        };
-        let new_class = class_of(&c.significance);
-        // A move inside one class (Pathogenic to Likely_pathogenic, same stars) is still a change.
-        let moved = !first_run && prev_class.is_some_and(|b| !same_significance(&b.significance, &c.significance));
-        let Some(kind) =
-            event_kind(old.as_ref(), new_class, c.stars, first_run).or(moved.then_some("significance_changed"))
-        else {
-            continue;
-        };
-        let gene = c.gene.as_deref();
-        let sensitive = fact.is_some_and(|f| f.sensitive)
-            || is_sensitive_gene(gene)
-            || sensitive_gene_at(&c.chrom, c.key.1).is_some();
-        let adult_onset = fact.is_some_and(|f| f.adult_onset);
-        let carrier = match fact {
-            Some(f) => f.carrier,
-            None => !carrier_spans_overlapping(&c.chrom, c.key.1, c.key.1).is_empty(),
-        };
-        let minor_gated = minor && (sensitive || adult_onset || carrier);
-        let shown_plp = match fact {
-            Some(f) if f.plp => !f.hidden && !minor_gated,
-            _ => old.as_ref().and_then(|o| o.stars).unwrap_or(0) >= ALERT_MIN_STARS && !minor_gated,
-        };
-        let alerted = is_current && alerts(kind, old.as_ref(), c.stars, is_sf_gene(gene), shown_plp);
-        let old_json = match &old {
-            None if first_run => json!({}),
-            None => json!({"in_previous_release": false}),
-            Some(o) => {
-                let mut m = json!({"class": o.class, "stars": o.stars});
-                if !first_run && let Some(b) = prev_class {
-                    m["significance"] = json!(b.significance);
-                }
-                if let Some(f) = fact {
-                    m["fact_id"] = json!(f.fact_id);
-                }
-                m
-            }
-        };
-        let new_json = json!({"class": new_class, "significance": c.significance, "stars": c.stars});
-        let event_id: Uuid = sqlx::query_scalar(
-            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
-             carrier, old, new, release_from, release_to, alerted, fact_id, chrom, pos, ref_allele, alt_allele) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) returning id",
-        )
-        .bind(ds.profile_id)
-        .bind(ds.id)
-        .bind(c.variation_id)
-        .bind(kind)
-        .bind(gene)
-        .bind(sensitive)
-        .bind(adult_onset)
-        .bind(carrier)
-        .bind(&old_json)
-        .bind(&new_json)
-        .bind(release_from)
-        .bind(&release_to)
-        .bind(alerted)
-        .bind(fact.map(|f| f.fact_id.as_str()))
-        .bind(&site.0)
-        .bind(site.1)
-        .bind(&site.2)
-        .bind(&site.3)
-        .fetch_one(&mut *tx)
-        .await?;
         report.events += 1;
-        if !alerted {
-            continue;
+        let mut alerted: Vec<(bool, Uuid, &Told)> = Vec::new();
+        for (reader, t) in &told {
+            let event_id = store_event(&mut tx, ds, c, &site, t, &release_to, *reader).await?;
+            if t.alerted {
+                alerted.push((reader.is_none_or(|for_minor| for_minor == minor), event_id, t));
+            }
         }
-        let withheld = minor_gated || (sensitive && !profile.genome_sensitive_ui);
+        // One change has one alert, whoever reads it. It names the event that is read now, if that one alerts, and
+        // [`alert_shown`] gives each reader their own.
+        alerted.sort_by_key(|(read_now, _, _)| !read_now);
+        let Some((read_now, event_id, t)) = alerted.first().copied() else {
+            continue;
+        };
+        let minor_gated = minor && (t.sensitive || t.adult_onset || t.carrier);
+        let withheld = !read_now || minor_gated || (t.sensitive && !profile.genome_sensitive_ui);
         // Nothing that names the variant or the way its class moved goes into the item: a reviewer
         // may lack read:genome or read:sensitive, and the subject's switch may change later. The kind
         // stays on genome_event, read through the gated events route by event_id.
@@ -1262,7 +1703,7 @@ async fn diff_dataset(
             "event_id": event_id,
             "withheld": withheld,
             "unconfirmed": unconfirmed,
-            "release_from": release_from,
+            "release_from": t.release_from,
             "release_to": release_to,
         });
         with_summaries(&mut payload, withheld, unconfirmed);
@@ -1310,12 +1751,8 @@ async fn diff_dataset(
     // is still withdrawn or has since been restored: the baseline is consumed only when the record
     // returns in `carried` and is compared.
     for (vid, baseline) in &prev_frozen {
-        if !seen.contains(vid) || (omitted.contains(vid) && own_baseline(&baseline)) {
+        if !places.contains_key(vid) {
             next_frozen.insert(*vid, baseline.clone());
-            omitted.remove(vid);
-        } else if minor && !own_baseline(&baseline) && !spent.contains(vid) {
-            // no finding that shows was compared with it, so it waits until the person is of age
-            next_frozen.entry(*vid).or_insert_with(|| baseline.clone());
         }
     }
     // Retain carried baselines for exclusively-withdrawn records even when this release omits them,
@@ -1323,52 +1760,22 @@ async fn diff_dataset(
     // rows have no stored site; when the dataset has a withdrawn allele-only finding and no finding
     // explicitly names the variation by id, conservatively retain the siteless baseline so omission
     // behaves as if the release had not happened. Active findings keep normal removal otherwise.
-    let by_allele_only: Vec<&FactSite> = sites.iter().filter(|s| s.variation_id.is_none()).collect();
-    let shown_by_allele_only = minor && by_allele_only.iter().any(|s| !s.kept_back());
-    let any_withdrawn_allele_only = by_allele_only.iter().any(|s| s.withdrawn);
-    let has_withdrawn_allele_only = deciding(by_allele_only, minor, true).iter().any(|s| s.withdrawn);
+    let has_withdrawn_allele_only = sites.iter().any(|s| s.withdrawn && s.variation_id.is_none());
     for (vid, baseline) in &prev_carried {
-        let takes_place = omitted.contains(vid) && own_baseline(&baseline);
-        // An older baseline stays, but one of a finding kept back gives way to that of a finding that shows.
-        let stays = |b: &BaselineRow| own_baseline(&b) || !own_baseline(&baseline);
-        if !takes_place && (seen.contains(vid) || next_frozen.get(vid).is_some_and(stays)) {
+        if places.contains_key(vid) || next_frozen.contains_key(vid) {
             continue;
         }
-        let site_key = baseline
-            .site
-            .as_ref()
-            .and_then(|(chrom, pos, r, a)| contig_rank(chrom).map(|rank| ((rank, *pos), trim_alleles(r, a))));
-        let named = sites
+        let place = baseline.place();
+        let named: Vec<&FactSite> = sites
             .iter()
             .filter(|s| {
-                s.variation_id == Some(*vid)
-                    || site_key
-                        .as_ref()
-                        .is_some_and(|(key, alleles)| s.key == *key && s.alleles == *alleles)
+                s.variation_id == Some(*vid) || place.as_ref().is_some_and(|p| s.key == p.0 && s.alleles == p.1)
             })
-            // A row with no site can also be the record of a finding that shows and is known by its alleles alone.
-            .filter(|s| baseline.site.is_some() || !shown_by_allele_only || !s.kept_back())
             .collect();
-        let named = deciding(named, minor, own_baseline(&baseline));
         if (!named.is_empty() && named.iter().all(|s| s.withdrawn))
             || (baseline.site.is_none() && named.is_empty() && has_withdrawn_allele_only)
         {
             next_frozen.insert(*vid, baseline.clone());
-        } else if shown_by_allele_only && baseline.site.is_none() && !next_frozen.contains_key(vid) {
-            // What an adult's comparison keeps. It is marked, so nothing that shows to the minor's guardians uses it,
-            // and a change is told after the person comes of age.
-            let mut named = sites.iter().filter(|s| s.variation_id == Some(*vid)).peekable();
-            if (named.peek().is_none() && any_withdrawn_allele_only)
-                || (named.peek().is_some() && named.all(|s| s.withdrawn))
-            {
-                next_frozen.insert(
-                    *vid,
-                    BaselineRow {
-                        kept_back: true,
-                        ..baseline.clone()
-                    },
-                );
-            }
         }
     }
     // On a dataset's first comparison, an exclusively-withdrawn finding whose VariationID is
@@ -1380,28 +1787,24 @@ async fn diff_dataset(
             let Some(vid) = s.variation_id else {
                 continue;
             };
-            if !omitted.contains(&vid) && (seen.contains(&vid) || next_frozen.contains_key(&vid)) {
+            if places.contains_key(&vid) || next_frozen.contains_key(&vid) {
                 continue;
             }
-            let named = sites
+            let mut named = sites
                 .iter()
-                .filter(|o| o.variation_id == Some(vid) || (o.key == s.key && o.alleles == s.alleles))
-                .collect();
-            let named = deciding(named, minor, true);
-            if named.iter().any(|o| std::ptr::eq(*o, s)) && named.iter().all(|o| o.withdrawn) {
+                .filter(|o| o.variation_id == Some(vid) || (o.key == s.key && o.alleles == s.alleles));
+            if named.all(|o| o.withdrawn) {
                 next_frozen.insert(
                     vid,
                     BaselineRow {
-                        significance: FACTS_BASELINE.into(),
-                        stars: 0,
-                        release_date: None,
                         site: Some((s.chrom.clone(), s.key.1, s.alleles.0.clone(), s.alleles.1.clone())),
-                        kept_back: false,
+                        ..BaselineRow::facts()
                     },
                 );
             }
         }
     }
+    apart.keep_omitted(&places);
     sqlx::query("delete from clinvar_carried where dataset_id = $1")
         .bind(ds.id)
         .execute(&mut *tx)
@@ -1469,7 +1872,7 @@ async fn diff_dataset(
                     f_alts.push(Some(a));
                 }
                 None => {
-                    f_chroms.push(row.kept_back.then(|| KEPT_BACK_PLACE.to_string()));
+                    f_chroms.push(None);
                     f_positions.push(None);
                     f_refs.push(None);
                     f_alts.push(None);
@@ -1494,6 +1897,32 @@ async fn diff_dataset(
         .execute(&mut *tx)
         .await?;
     }
+    let waiting: Vec<Value> = apart
+        .next
+        .iter()
+        .map(|((fact_id, vid), b)| {
+            json!({"fact_id": fact_id, "variation_id": vid, "significance": b.significance, "stars": b.stars,
+                   "release_date": b.release_date})
+        })
+        .collect();
+    sqlx::query("delete from clinvar_finding_baseline where dataset_id = $1")
+        .bind(ds.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "insert into clinvar_finding_baseline (dataset_id, fact_id, variation_id, significance, stars, release_date) \
+         select $1, r.fact_id, r.variation_id, r.significance, r.stars, r.release_date from jsonb_to_recordset($2) \
+         as r(fact_id text, variation_id bigint, significance text, stars smallint, release_date date)",
+    )
+    .bind(ds.id)
+    .bind(Value::Array(waiting))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("insert into clinvar_finding_state (dataset_id, release_date) values ($1, $2) on conflict do nothing")
+        .bind(ds.id)
+        .bind(date)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "update genome_dataset set clinvar_compared = $2, clinvar_state = 'compared', clinvar_basis = $3, \
          clinvar_checked_release = greatest(coalesce(clinvar_checked_release, $2), $2), \
@@ -1584,7 +2013,8 @@ struct AlertEvent {
 /// nothing stored changes, so the alert shows once the person is of age. It also shows when another
 /// current file of the person has the same change and the rule lets that one show, as the list of changes
 /// does; no second alert is raised for it. It then tells of that change alone: its id, releases, words, file and
-/// day, whatever the stored alert says. An alert of an adult always shows.
+/// day, whatever the stored alert says. A change that reads in two ways ([`other_reader_sql`]) has one alert: it tells
+/// of the event this reader has, and does not show if that one raises none. Any other alert of an adult shows.
 pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &Profile) -> Result<Option<ShownAlert>> {
     let as_raised = |payload: Value| ShownAlert {
         payload,
@@ -1593,19 +2023,29 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
     };
     let aom = majority(&mut *conn, profile.household_id).await?;
     let minor = profile.is_minor(today(), aom);
-    if !minor && item.payload["withheld"] != true {
+    let of_other_reader: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select exists (select 1 from genome_event e where e.id = $1 and {})",
+        other_reader_sql("e", minor)
+    )))
+    .bind(item.ref_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !minor && !of_other_reader && item.payload["withheld"] != true {
         return Ok(Some(as_raised(item.payload.clone())));
     }
-    let event: Option<AlertEvent> = sqlx::query_as(
+    let event: Option<AlertEvent> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select o.id, o.sensitive, d.assay in ('chip', 'chip_imputed') as unconfirmed, o.release_from, o.release_to, \
          d.document_id, o.created_at from genome_event e \
          join genome_event o on o.profile_id = e.profile_id and o.variation_id = e.variation_id \
          and o.release_to = e.release_to join genome_dataset d on d.id = o.dataset_id \
-         where e.id = $1 and e.profile_id = $2 and (o.id = e.id or (o.alerted and d.status = 'current' \
-         and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted'))) \
-         and not ($3 and (o.sensitive or o.adult_onset or o.carrier)) \
-         order by o.id = e.id desc, d.assay in ('chip', 'chip_imputed'), o.created_at, o.id limit 1",
-    )
+         where e.id = $1 and e.profile_id = $2 and (o.id = e.id or (o.alerted and (o.dataset_id = e.dataset_id \
+         or (d.status = 'current' and not exists (select 1 from document doc where doc.id = d.document_id \
+         and doc.status = 'retracted'))))) \
+         and not ($3 and (o.sensitive or o.adult_onset or o.carrier)) and not {} \
+         order by o.id = e.id desc, o.dataset_id = e.dataset_id desc, d.assay in ('chip', 'chip_imputed'), \
+         o.created_at, o.id limit 1",
+        other_reader_sql("o", minor)
+    )))
     .bind(item.ref_id)
     .bind(profile.id)
     .bind(minor)
@@ -1613,18 +2053,19 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
     .await?;
     let mut payload = item.payload.clone();
     let Some(event) = event else {
-        return Ok((!minor).then(|| as_raised(payload)));
+        return Ok((!minor && !of_other_reader).then(|| as_raised(payload)));
     };
-    // Only a minor's alert can show another event than its own: its own is kept back, so nothing of it is told.
+    // An alert that shows another event than its own tells nothing of its own: this reader does not have it.
     if item.ref_id != Some(event.id) {
+        let withheld = event.sensitive && !profile.genome_sensitive_ui;
         let mut payload = json!({
             "event_id": event.id,
-            "withheld": false,
+            "withheld": withheld,
             "unconfirmed": event.unconfirmed,
             "release_from": event.release_from,
             "release_to": event.release_to,
         });
-        with_summaries(&mut payload, false, event.unconfirmed);
+        with_summaries(&mut payload, withheld, event.unconfirmed);
         return Ok(Some(ShownAlert {
             payload,
             document_id: event.document_id,
@@ -1672,16 +2113,17 @@ pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Res
         None => false,
     };
     for (item, mut payload) in open {
-        let other: Option<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(
+        let other: Option<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select g2.id, d2.assay, d2.document_id, g2.release_from from review_item r join genome_event g on g.id = r.ref_id \
              join genome_event g2 on g2.profile_id = g.profile_id and g2.variation_id = g.variation_id \
              and g2.release_to = g.release_to and g2.alerted and g2.id <> g.id \
              join genome_dataset d2 on d2.id = g2.dataset_id \
              where r.id = $1 and d2.status = 'current' and d2.document_id is distinct from $2 \
              and not exists (select 1 from document doc where doc.id = d2.document_id and doc.status = 'retracted') \
-             order by $3 and (g2.sensitive or g2.adult_onset or g2.carrier), \
+             order by {}, $3 and (g2.sensitive or g2.adult_onset or g2.carrier), \
              d2.assay in ('chip', 'chip_imputed'), g2.created_at, g2.id limit 1",
-        )
+            other_reader_sql("g2", minor)
+        )))
         .bind(item)
         .bind(document_id)
         .bind(minor)
