@@ -1,8 +1,9 @@
 //! Which open review items a reader is shown: the one rule behind REST `GET /api/review`, its `open`
 //! total and `open_by_kind`, `review_open` on `/api/me` and the dashboard, a document's `open_review`, and MCP
-//! get_health_status `review_open`, so no count holds an item the list hides.
+//! get_health_status `review_open`, so no count holds an item the list hides, and behind the waiting rows
+//! of MCP list_pending_documents ([`shown_held_rows`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::Result;
@@ -632,6 +633,54 @@ pub async fn count_shown_by_kind(
         }
     }
     Ok(shown)
+}
+
+/// The document and page of every open row read from a document (`candidate_row`) on the profile of
+/// `perm` that the review list would show the caller, each pair once: what MCP list_pending_documents
+/// counts as waiting (issue 556). A row that names no page keeps its document with no page. It asks for
+/// no review right, as an agent that may only propose lists the documents too.
+pub async fn shown_held_rows(conn: &mut PgConnection, perm: &Permission) -> Result<BTreeSet<(Uuid, Option<i32>)>> {
+    let mut scan = Scan::new(
+        ItemQuery {
+            household_id: Some(perm.profile.household_id),
+            profile_ids: Some(vec![perm.profile.id]),
+            status: Some("open".into()),
+            kind: Some("candidate_row".into()),
+            ..ItemQuery::default()
+        },
+        &[],
+    );
+    let mut decided = Opens::default();
+    let mut shown = BTreeSet::new();
+    loop {
+        let batch = scan.next(&mut *conn).await?;
+        if batch.is_empty() {
+            break;
+        }
+        decided.batch = ReviewBatch::read(&mut *conn, &batch).await?;
+        for i in &batch {
+            let Some(doc) = i.document_id.filter(|_| i.profile_id == Some(perm.profile.id)) else {
+                continue;
+            };
+            if shown_on(&mut *conn, i, perm, &mut decided).await? {
+                shown.insert((doc, held_page(&i.payload)));
+            }
+        }
+    }
+    Ok(shown)
+}
+
+/// The page a held row was read from: its own `page_no`, else its source's.
+fn held_page(payload: &Value) -> Option<i32> {
+    let page = [payload.get("page_no"), payload.pointer("/src/page_no")]
+        .into_iter()
+        .flatten()
+        .find(|page| !page.is_null())?;
+    match page {
+        Value::String(page) => page.parse().ok(),
+        page => page.as_i64().and_then(|page| i32::try_from(page).ok()),
+    }
+    .filter(|page| *page >= 0)
 }
 
 /// The profiles whose held imaging studies the caller sees: review and read:records ([`visible`]).
