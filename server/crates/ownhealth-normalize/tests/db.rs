@@ -3675,6 +3675,143 @@ async fn a_method_from_an_explicit_code_is_not_alias_derived() -> R {
     Ok(())
 }
 
+/// A `normalize.rederive` job for `profile`, created and finished the given minutes ago.
+async fn past_job(
+    c: &mut PgConnection,
+    profile: Uuid,
+    key: Option<&str>,
+    state: &str,
+    created: i32,
+    finished: Option<i32>,
+) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "insert into job (queue, kind, payload, dedupe_key, state, created_at, finished_at) \
+         values ('core', 'normalize.rederive', jsonb_build_object('profile_id', $1::text), $2, $3, \
+                 now() - make_interval(mins => $4), now() - make_interval(mins => $5)) returning id",
+    )
+    .bind(profile)
+    .bind(key)
+    .bind(state)
+    .bind(created)
+    .bind(finished)
+    .fetch_one(c)
+    .await?)
+}
+
+/// Issue 531: the re-derivation of a corrected sex at birth ran out of retries. The result keeps the
+/// flag of the old sex, under the current version, until a start queues the profile again. A repair
+/// that is lost too is queued again by the next start, and one that ran is not.
+#[tokio::test]
+async fn a_lost_rederivation_of_a_corrected_sex_is_queued_again_at_start() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let alex = f.profile("alex");
+    let sex = "update profile set sex_at_birth = $2 where id = $1";
+    sqlx::query(sex).bind(alex).bind("male").execute(&mut *tx).await?;
+    let range = "Hombres: 13,5 - 17,5; Mujeres: 12,0 - 16,0";
+    commit_row(&mut tx, &f, "Hemoglobina", "13,0", "g/dL", range).await?;
+    let flag = "select interpretation from observation where profile_id = $1 and status = 'current' \
+                and superseded_at is null";
+    let before: Option<String> = sqlx::query_scalar(flag).bind(alex).fetch_one(&mut *tx).await?;
+    assert_eq!(before.as_deref(), Some("L"));
+
+    sqlx::query(sex).bind(alex).bind("female").execute(&mut *tx).await?;
+    let key = format!("normalize.rederive:identity:{alex}");
+    let lost = past_job(&mut tx, alex, Some(&key), "dead", 30, Some(10)).await?;
+    assert_eq!(enqueue_outdated(&mut tx).await?, 1);
+    assert_eq!(enqueue_outdated(&mut tx).await?, 0, "a second start queued another");
+    let (repair, payload): (i64, Value) =
+        sqlx::query_as("select id, payload from job where state = 'queued' and dedupe_key = $1")
+            .bind(format!("{key}:repair:{lost}"))
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(payload, json!({"profile_id": alex.to_string()}));
+
+    let end = "update job set state = $2, finished_at = now() where id = $1";
+    sqlx::query(end).bind(repair).bind("dead").execute(&mut *tx).await?;
+    assert_eq!(
+        enqueue_outdated(&mut tx).await?,
+        1,
+        "the lost repair was not queued again"
+    );
+    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 1);
+    let after: Option<String> = sqlx::query_scalar(flag).bind(alex).fetch_one(&mut *tx).await?;
+    assert_eq!(after.as_deref(), Some("N"));
+    sqlx::query("update job set state = 'done', finished_at = now() where state = 'queued'")
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(
+        enqueue_outdated(&mut tx).await?,
+        0,
+        "a repair that ran was queued again"
+    );
+    Ok(())
+}
+
+/// Issue 531: which lost job is queued again. One for a corrected identity is, under each key it can
+/// have, unless a later re-derivation of the same profile read the corrected values.
+#[tokio::test]
+async fn only_a_rederivation_created_after_a_lost_one_ended_replaces_it() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let (alex, sam) = (f.profile("alex"), f.profile("sam"));
+    let identity = format!("normalize.rederive:identity:{sam}");
+    let next = format!("{identity}:next");
+    let version = format!("normalize.rederive:{}:{sam}", derivation_version());
+    let mut queued = Vec::new();
+    // each lost job ended 10 minutes ago
+    for (case, key, other) in [
+        ("alone", Some(&identity), None),
+        ("follow-up", Some(&next), None),
+        ("no key", None, None),
+        ("of a version", Some(&version), None),
+        (
+            "done, created before",
+            Some(&identity),
+            Some((sam, "done", 20, Some(5))),
+        ),
+        (
+            "running, created before",
+            Some(&identity),
+            Some((sam, "running", 20, None)),
+        ),
+        ("done, created after", Some(&identity), Some((sam, "done", 5, Some(2)))),
+        (
+            "running, created after",
+            Some(&identity),
+            Some((sam, "running", 5, None)),
+        ),
+        ("queued", Some(&identity), Some((sam, "queued", 20, None))),
+        ("another profile", Some(&identity), Some((alex, "done", 5, Some(2)))),
+    ] {
+        sqlx::query("delete from job").execute(&mut *tx).await?;
+        past_job(&mut tx, sam, key.map(String::as_str), "dead", 30, Some(10)).await?;
+        if let Some((profile, state, created, finished)) = other {
+            let key = format!("normalize.rederive:other:{profile}");
+            past_job(&mut tx, profile, Some(&key), state, created, finished).await?;
+        }
+        queued.push((case, enqueue_outdated(&mut tx).await?));
+    }
+    assert_eq!(
+        queued,
+        [
+            ("alone", 1),
+            ("follow-up", 1),
+            ("no key", 1),
+            ("of a version", 0),
+            ("done, created before", 1),
+            ("running, created before", 1),
+            ("done, created after", 0),
+            ("running, created after", 0),
+            ("queued", 0),
+            ("another profile", 1),
+        ]
+    );
+    Ok(())
+}
+
 /// Issue 391: a start after an upgrade queues one re-derivation per profile whose rows an earlier
 /// version derived, and only once per version: a row the job leaves unchanged keeps its old
 /// version, and its job keeps later starts from queueing the profile again.
