@@ -6489,14 +6489,28 @@ async fn clearing_a_card_that_shows_no_range_never_brings_the_queued_one_back() 
             json!({"printed_ref_range": null}),
             &none,
         ),
-        ("synthetic-clear-high", "male", json!({"ref_high": null}), &picked),
-        ("synthetic-clear-low", "male", json!({"ref_low": null}), &picked),
+        (
+            "synthetic-clear-high",
+            "male",
+            json!({"ref_high": null, "shown_range": null}),
+            &picked,
+        ),
+        (
+            "synthetic-clear-low",
+            "male",
+            json!({"ref_low": null, "shown_range": null}),
+            &picked,
+        ),
     ] {
         set_sex(&mut tx, alex, queued_for).await?;
         let sent = glucose(id, 60.0, json!([men]));
         let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].id;
         set_sex(&mut tx, alex, "female").await?;
         assert_eq!(card(&mut tx, item).await?.0, none, "{id}, the card");
+        let mut edit = edit;
+        if edit.get("shown_range").is_some() {
+            edit["shown_range"] = shown_range(&mut tx, item).await?;
+        }
         let row = review::accept(&mut tx, item, reviewer, Some(&edit)).await?[0];
         let (flag, low, high, basis) = bounds(&mut tx, row).await?;
         assert_eq!((flag, low, high, basis["unfit"] == true), none, "{id}: {basis}");

@@ -821,16 +821,15 @@ impl ObservationEdit {
     /// does not say it is refused when it would pass for no edit only because the range moved since the
     /// item was queued: a limit a person typed is never dropped without a word.
     pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> Result<ObservationIn> {
-        let moved = match &self.shown_range {
-            Some(shown) => {
-                (shown.ref_low, shown.ref_high, &shown.printed_ref_range)
-                    != (now.ref_low, now.ref_high, &now.printed_ref_range)
-            }
-            None => self.changes_range(&obs) && !self.changes_range(&now),
-        };
-        if moved {
+        let range = (now.ref_low, now.ref_high, &now.printed_ref_range);
+        let stale = self
+            .shown_range
+            .as_ref()
+            .is_some_and(|shown| (shown.ref_low, shown.ref_high, &shown.printed_ref_range) != range);
+        if stale {
             return Err(Error::Review(RANGE_MOVED.into()));
         }
+        let edits_queued = self.changes_range(&obs);
         if !self.touches_range() {
             return Ok(obs);
         }
@@ -855,6 +854,9 @@ impl ObservationEdit {
         let unit_stated = picked_again && now.ref_basis.as_ref().is_some_and(states_unit);
         if obs.ref_basis.is_some() || unit_stated {
             obs.ref_basis = now.ref_basis;
+        }
+        if self.shown_range.is_none() && edits_queued && !self.changes_range(&obs) {
+            return Err(Error::Review(RANGE_MOVED.into()));
         }
         Ok(obs)
     }
