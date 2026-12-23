@@ -871,6 +871,67 @@ async fn an_alert_the_rule_lets_through_shows_for_a_child() -> R {
     Ok(())
 }
 
+/// Two variants in one gene show each other to a child's guardians. While one is withdrawn, the alert about the other
+/// does not show; after a restore it shows with its own words again (#580), unless another reason withholds it.
+#[tokio::test]
+async fn an_alert_gets_its_words_back_when_the_second_variant_is_restored() -> R {
+    let one = |pos: i64, reference: &str, alt: &str, rsid: &str| {
+        let vrs = synthetic::vrs_id("chr6", pos, reference, alt);
+        json!({
+            "id": fact_id("monogenic_pathogenic", "HFE", &vrs),
+            "category": "monogenic_pathogenic",
+            "gene": "HFE",
+            "variants": [{"chrom": "chr6", "pos": pos, "ref": reference, "alt": alt, "rsid": rsid, "vrs_id": vrs,
+                "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+            "condition": {"name": "Made-up condition", "inheritance": "AR"},
+            "summary": "SYNTHETIC-TEXT",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        })
+    };
+    let mut doc = synthetic::sam_facts();
+    doc["subject"]["sample_id"] = json!("SF-01");
+    doc["facts"] = json!([
+        one(26_092_913, "G", "A", "rs999000560"),
+        one(26_091_128, "C", "G", "rs999000561")
+    ]);
+    let id = |i: usize| doc["facts"][i]["id"].as_str().unwrap_or_default().to_string();
+    for (flag, after) in [("", vec![CHANGED]), ("sensitive", vec![]), ("adult_onset", vec![])] {
+        let e = env().await?;
+        let lucia = e.fam.profile("lucia");
+        let mut c = e.db.pool.acquire().await?;
+        let house = e.fam.household_id;
+        synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], "genome-facts.json", None).await?;
+        let event: Uuid = sqlx::query_scalar(
+            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+             carrier, old, new, release_from, release_to, alerted, fact_id) select profile_id, id, 999001, \
+             'significance_changed', 'HFE', $2 = 'sensitive', $2 = 'adult_onset', false, '{}', \
+             '{\"class\": \"plp\", \"stars\": 2}', '2026-10-05', '2026-10-12', true, $3 from genome_dataset \
+             where profile_id = $1 returning id",
+        )
+        .bind(lucia)
+        .bind(flag)
+        .bind(id(1))
+        .fetch_one(&mut *c)
+        .await?;
+        e.alert(event, !flag.is_empty()).await?;
+        assert_eq!(e.alerts("lucia").await?, after, "{flag}: before");
+        let gone = withdrawal::withdraw(&mut c, lucia, &id(0), "a made-up reason", None).await?;
+        assert_eq!(e.alerts("lucia").await?, Vec::<String>::new(), "{flag}: withdrawn");
+        let withheld: bool =
+            sqlx::query_scalar("select (payload ->> 'withheld')::boolean from review_item where ref_id = $1")
+                .bind(event)
+                .fetch_one(&mut *c)
+                .await?;
+        assert!(withheld, "{flag}: the stored words did not change");
+        let withdrawn = gone["withdrawal_id"].as_str().unwrap_or_default().parse()?;
+        withdrawal::restore(&mut c, lucia, &id(0), withdrawn, None).await?;
+        assert_eq!(e.alerts("lucia").await?, after, "{flag}: restored");
+    }
+    Ok(())
+}
+
 /// The alert about a sensitive result of an adult stays as it was: it shows, without saying what changed.
 #[tokio::test]
 async fn an_adult_s_withheld_alert_still_shows() -> R {
