@@ -1500,19 +1500,12 @@ async fn the_gene_boxes_name_the_source_of_the_guidance() -> R {
 /// never a hidden one.
 #[tokio::test]
 async fn a_finding_outside_the_gene_boxes_names_the_source_of_its_guidance() -> R {
-    let facts = synthetic::alex_facts();
-    let marker = facts["facts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|f| f["gene"] == "LPA");
-    let Some(marker) = marker else {
-        anyhow::bail!("the synthetic file has an LPA marker");
-    };
-    assert_eq!(marker["category"], "risk_marker", "not a pgx or hla finding");
-    let result = text_file(marker, "codeine", "high", "Text of the result", "2026-09");
+    let mut marker = cyp2d6();
+    marker["id"] = json!(fact_id("risk_marker", "CYP2D6", "CYP2D6"));
+    marker["category"] = json!("risk_marker");
+    let result = text_file(&marker, "codeine", "high", "Text of the result", "2026-09");
     for hidden in [false, true] {
-        let mut other = text_file(marker, "codeine", "medium", "Text of the other", "2026-12");
+        let mut other = text_file(&marker, "codeine", "medium", "Text of the other", "2026-12");
         if hidden {
             other["facts"][0]["sensitivity"]["level"] = json!("sensitive");
         }
