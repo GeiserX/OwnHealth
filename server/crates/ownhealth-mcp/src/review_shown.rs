@@ -719,3 +719,27 @@ pub fn gap_review_profiles<'a>(perms: impl IntoIterator<Item = &'a Permission>) 
         .map(|p| p.profile.id)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::held_page;
+
+    #[test]
+    fn a_held_row_names_its_page_or_none() {
+        for (payload, page) in [
+            (json!({"page_no": 2, "src": {"page_no": 5}}), Some(2)),
+            (json!({"page_no": null, "src": {"page_no": 5}}), Some(5)),
+            (json!({"src": {"page_no": "3"}}), Some(3)),
+            (json!({"page_no": 0}), Some(0)),
+            (json!({"page_no": -1}), None),
+            (json!({"page_no": "two"}), None),
+            (json!({"page_no": 99_999_999_999_i64}), None),
+            (json!({"src": {}}), None),
+            (json!({}), None),
+        ] {
+            assert_eq!(held_page(&payload), page, "{payload}");
+        }
+    }
+}

@@ -351,3 +351,28 @@ async fn hidden_held_rows_take_no_place_on_a_page() -> R {
     assert!(page["next_cursor"].is_string(), "{page}");
     Ok(())
 }
+
+/// A held row that names no page still lists its document, with no page to read.
+#[tokio::test]
+async fn a_held_row_with_no_page_lists_its_document() -> R {
+    let w = world().await?;
+    let doc = read_documents(&w, 1).await?[0];
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, payload) \
+         values ($1, $2, 'candidate_row', $3, $4)",
+    )
+    .bind(w.family.household_id)
+    .bind(w.pid("alex"))
+    .bind(doc)
+    .bind(json!({"observation": shown_result()}))
+    .execute(&w.db.pool)
+    .await?;
+    let c = w.connect(&roomy_token(&w).await?).await?;
+    let page = c.call("list_pending_documents", json!({"profile": "alex"})).await?.ok();
+    assert_eq!(
+        waiting_on(&page, doc),
+        Some((json!([]), json!(["needs_review"]))),
+        "{page}"
+    );
+    Ok(())
+}

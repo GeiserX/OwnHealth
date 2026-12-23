@@ -392,8 +392,9 @@ async fn both_exports_of_a_shared_day_are_audited_and_reach_a_later_proposal() -
             .await?;
         assert!(!r.is_error, "{}", r.raw);
         let mut context: Vec<String> = sqlx::query_scalar::<_, Option<Vec<String>>>(
-            "select context_src_ids from review_item where kind = 'agent_proposal' order by created_at desc limit 1",
+            "select context_src_ids from review_item where kind = 'agent_proposal' and proposed_by_token = $1",
         )
+        .bind(w.token_id(&token).await?)
         .fetch_one(&w.db.pool)
         .await?
         .unwrap_or_default();
