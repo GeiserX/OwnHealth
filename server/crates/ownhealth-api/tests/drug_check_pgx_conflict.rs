@@ -251,9 +251,9 @@ async fn cyp2d6_activity_score_disagreement_shows_both_results_in_either_import_
         let out = check_of("alex", "codeine", "en", &files).await?;
         let rows = pgx_rows(&out, "CYP2D6");
         assert_eq!(rows.len(), 2, "both results must show: {}", out["pgx"]);
-        assert_eq!(rows[0]["activity_score"], json!("0"));
+        assert_eq!(rows[0]["activity_score"], json!("0.0"));
         assert_eq!(rows[0]["confidence"], json!("low"));
-        assert_eq!(rows[1]["activity_score"], json!("2"));
+        assert_eq!(rows[1]["activity_score"], json!("2.0"));
         assert_eq!(rows[1]["confidence"], json!("high"));
         let poor_src = rows[0]["src"].as_str().unwrap_or_default();
         let guidance = out["guidance"].as_array().cloned().unwrap_or_default();
@@ -366,7 +366,7 @@ async fn two_results_with_the_same_text_both_show() -> R {
         assert_eq!(rows.len(), 2, "both results must show: {}", out["pgx"]);
         assert_eq!(
             (&rows[0]["activity_score"], &rows[0]["confidence"]),
-            (&json!("2"), &json!("high"))
+            (&json!("2.0"), &json!("high"))
         );
         assert_eq!(
             (&rows[1]["activity_score"], &rows[1]["confidence"]),
@@ -406,7 +406,7 @@ async fn a_missing_score_does_not_hide_two_results_that_differ() -> R {
         let out = check_of("alex", "codeine", "en", &files).await?;
         let rows = pgx_rows(&out, "CYP2D6");
         let scores: Vec<_> = rows.iter().map(|r| r["activity_score"].clone()).collect();
-        assert_eq!(scores, [json!("0"), Value::Null, json!("2")], "{}", out["pgx"]);
+        assert_eq!(scores, [json!("0.0"), Value::Null, json!("2.0")], "{}", out["pgx"]);
         assert!(notes(&out).contains("disagree on CYP2D6"), "{}", notes(&out));
         assert_eq!(
             quotes(&out, "Avoid codeine").len(),
@@ -596,14 +596,15 @@ async fn a_text_over_two_disputed_genes_carries_the_lower_confidence() -> R {
     Ok(())
 }
 
-/// The text for a positive marker that CPIC gives without CYP2C9 names no CYP2C9 result and no confidence of one.
+/// CPIC has no phenytoin row for an ultrarapid CYP2C9 result, so the text for the positive marker answers without
+/// that gene. It names no CYP2C9 result and no confidence of one.
 #[tokio::test]
 async fn a_marker_text_without_the_disputed_gene_carries_no_confidence_of_it() -> R {
     let one = [
         hla_b_1502(true),
         result("CYP2C9", "*1/*1", "Normal Metabolizer", Some(2.0), "high"),
     ];
-    let two = [result("CYP2C9", "*1/*99", "Not a CPIC phenotype", None, "low")];
+    let two = [result("CYP2C9", "*1/*99", "Ultrarapid Metabolizer", None, "low")];
     let out = check_of("alex", "phenytoin", "en", &[&one[..], &two[..]]).await?;
     assert_eq!(pgx_rows(&out, "CYP2C9").len(), 2, "{}", out["pgx"]);
     let marker = pgx_rows(&out, "HLA-B")[0]["src"].clone();
