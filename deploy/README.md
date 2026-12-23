@@ -294,6 +294,8 @@ A push inbox has no schedule, so OwnHealth never marks it stale; the second rule
 
 ## Backups
 
+The ZIP from "Export everything" in Settings does not replace this backup. It holds one profile, and it leaves out sensitive genome findings and original genome files while "Show in the app" is off under "Sensitive genome findings". That switch is off by default. A minor's ZIP never holds them, and a guardian's ZIP holds only what their access opens.
+
 `ownhealth backup` writes three parts into one directory.
 
 - `db.dump`: `pg_dump -Fc` of the database, without the profile keys (`--exclude-table-data=profile_key`). Each held mail's key is still in it, encrypted under `secrets/secrets_key`: a backup taken while a mail was held still opens that mail, until retention removes the snapshot.

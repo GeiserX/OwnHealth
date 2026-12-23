@@ -42,7 +42,7 @@
 	import { intlLocale } from '#lib/i18n/langs';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import { countryName } from '#lib/logic/country';
-	import { around, deletedNoteKeys, identityNameProblem, lastSignIn, nameTaken, todayIso } from '#lib/logic/people';
+	import { around, deletedNoteKeys, exportGap, identityNameProblem, lastSignIn, nameTaken, todayIso } from '#lib/logic/people';
 	import { app, setProfile } from '#lib/state/app.svelte';
 
 	const LOCKABLE: Scope[] = ['read:labs', 'read:vitals', 'read:wearables', 'read:records', 'read:genome', 'read:genome_raw', 'read:sensitive', 'read:documents_text'];
@@ -390,6 +390,7 @@
 			{/if}
 		</div>
 		{#each managed as p (p.id)}
+			{@const gap = exportGap(p)}
 			<section class="card">
 				<h3>{p.display_name}<span class="r">{t('r_' + p.role)}{p.is_minor ? ' · ' + t('i2_minor') : ''}</span></h3>
 				{@render fail(p.slug)}
@@ -457,8 +458,11 @@
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('st_data')}</div>
 				<div class="set">
 					<div style="flex:1;min-width:0"><div>{t('st_export')}</div><div class="dim" style="font-size:11px">{t('st_export_d')}</div></div>
-					<button class="btn sm" disabled={busy} onclick={() => download(p.slug)} aria-label="{t('st_export')} · {p.display_name}">{t('st_export_btn')}</button>
+					<button class="btn sm" disabled={busy} onclick={() => download(p.slug)} aria-label="{t('st_export')} · {p.display_name}" aria-describedby={gap ? `export-gap-${p.slug}` : undefined}>{t('st_export_btn')}</button>
 				</div>
+				{#if gap}
+					<div class="note" id="export-gap-{p.slug}" style="display:block">{t(gap.note)}{#if gap.fix}{' '}{tf('st_export_gap_fix', { switch: t('i2_sens_ui'), group: t('i2_sensitive') })}{/if}</div>
+				{/if}
 				<div class="set">
 					<div style="flex:1;min-width:0"><div>{t('st_delete')}</div><div class="dim" style="font-size:11px">{t('st_delete_d')}</div></div>
 					<button class="btn sm no" disabled={busy} onclick={() => ((deleting = deleting === p.slug ? null : p.slug), (confirmSlug = ''))} aria-expanded={deleting === p.slug}>{t('st_delete_btn')}</button>
