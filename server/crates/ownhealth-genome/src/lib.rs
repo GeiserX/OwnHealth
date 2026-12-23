@@ -314,3 +314,25 @@ pub fn register() {
     demo::register_demo_hook("genome", 400, demo_hook);
     clinvar_fetch::register();
 }
+
+#[cfg(test)]
+mod marker_tests {
+    use super::marker_present;
+    use serde_json::json;
+
+    #[test]
+    fn an_hla_marker_is_found_absent_or_not_known() {
+        for (value, call_state, want) in [
+            (json!({"present": true}), None, Some(true)),
+            (json!({"present": false}), None, Some(false)),
+            (json!({"present": false}), Some("ref"), Some(false)),
+            (json!({"present": false}), Some("alt"), Some(true)),
+            (json!({}), Some("alt"), Some(true)),
+            (json!({}), Some("ref"), Some(false)),
+            (json!({}), None, None),
+            (json!({"present": false}), Some("no_call"), None),
+        ] {
+            assert_eq!(marker_present(&value, call_state), want, "{value} {call_state:?}");
+        }
+    }
+}

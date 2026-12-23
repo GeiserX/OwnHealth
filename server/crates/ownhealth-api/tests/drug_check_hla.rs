@@ -58,15 +58,17 @@ async fn allopurinol_of(files: &[&[Value]]) -> anyhow::Result<(Value, Option<Str
         let name = "genome-facts.json";
         synthetic::seed_genome(&mut c, &blobs, fam.household_id, alex, &doc, &[], name, None).await?;
     }
-    let own = sqlx::query_scalar("select src_id from genome_finding where fact_id = $1 and call_state = 'alt'")
-        .bind(id(OWN))
-        .fetch_optional(&mut *c)
-        .await?;
+    let own = sqlx::query_scalar(
+        "select src_id from genome_finding where fact_id = $1 and fact #>> '{value,present}' = 'true'",
+    )
+    .bind(id(OWN))
+    .fetch_optional(&mut *c)
+    .await?;
     let out = check_drug(&mut c, alex, "allopurinol", &all_scopes(), "en", None).await?;
     Ok((out, own))
 }
 
-/// The call state and the source of the HLA-B row in the answer.
+/// The phenotype and the source of the HLA-B row in the answer.
 fn answer(out: &Value) -> (Option<&str>, Option<&str>) {
     let row = out["pgx"]
         .as_array()
@@ -74,7 +76,7 @@ fn answer(out: &Value) -> (Option<&str>, Option<&str>) {
         .flatten()
         .find(|p| p["gene"] == "HLA-B");
     (
-        row.and_then(|r| r["call_state"].as_str()),
+        row.and_then(|r| r["phenotype"].as_str()),
         row.and_then(|r| r["src"].as_str()),
     )
 }
@@ -89,7 +91,7 @@ async fn a_normal_marker_of_another_drug_does_not_hide_a_positive_one() -> R {
     for other in OTHERS {
         let (out, own) = allopurinol(&[hla(OWN, true), hla(other, false)]).await?;
         assert!(own.is_some());
-        if answer(&out) != (Some("alt"), own.as_deref()) {
+        if answer(&out).1 != own.as_deref() {
             wrong.push(format!("next to a normal {other}: {}", out["pgx"]));
         }
     }
@@ -99,8 +101,9 @@ async fn a_normal_marker_of_another_drug_does_not_hide_a_positive_one() -> R {
 
 #[tokio::test]
 async fn a_positive_marker_brings_the_recommendation_for_it() -> R {
-    let (out, _) = allopurinol(&[hla(OWN, true)]).await?;
-    assert_eq!(answer(&out).0, Some("alt"));
+    let (out, own) = allopurinol(&[hla(OWN, true)]).await?;
+    assert!(own.is_some());
+    assert_eq!(answer(&out).1, own.as_deref(), "{}", out["pgx"]);
     let quotes: Vec<&str> = out["guidance"]
         .as_array()
         .into_iter()
@@ -132,7 +135,12 @@ async fn two_files_that_disagree_on_a_marker_show_the_positive_and_say_so() -> R
     for files in [[&positive[..], &normal[..]], [&normal[..], &positive[..]]] {
         let (out, own) = allopurinol_of(&files).await?;
         assert!(own.is_some());
-        assert_eq!(answer(&out), (Some("alt"), own.as_deref()), "{}", out["pgx"]);
+        assert_eq!(
+            answer(&out),
+            (Some("HLA-B*58:01 positive"), own.as_deref()),
+            "{}",
+            out["pgx"]
+        );
         assert!(says_disagree(&out), "{}", out["limitations"]);
     }
     let (out, _) = allopurinol_of(&[&positive, &positive]).await?;
@@ -140,7 +148,7 @@ async fn two_files_that_disagree_on_a_marker_show_the_positive_and_say_so() -> R
     let mut unread = hla(OWN, false);
     unread["value"]["call_state"] = json!("no_call");
     let (out, _) = allopurinol_of(&[&positive, &[unread]]).await?;
-    assert_eq!(answer(&out).0, Some("alt"));
+    assert_eq!(answer(&out).0, Some("HLA-B*58:01 positive"));
     assert!(
         !says_disagree(&out),
         "a marker that was not read: {}",
@@ -156,4 +164,22 @@ fn says_disagree(out: &Value) -> bool {
         .flatten()
         .filter_map(Value::as_str)
         .any(|l| l.contains("disagree on HLA-B*58:01"))
+}
+
+/// A marker that was not read is not known, never a negative.
+#[tokio::test]
+async fn a_marker_that_was_not_read_is_not_known() -> R {
+    let mut unread = hla(OWN, false);
+    unread["value"]["call_state"] = json!("no_call");
+    let (out, _) = allopurinol(&[unread, hla(OTHERS[0], false)]).await?;
+    assert_eq!(answer(&out), (None, None), "{}", out["pgx"]);
+    assert_eq!(out["guidance"], json!([]));
+    assert!(
+        out["not_assessed"]
+            .to_string()
+            .contains("HLA-B*58:01: no genome finding on record"),
+        "{}",
+        out["not_assessed"]
+    );
+    Ok(())
 }
