@@ -257,15 +257,15 @@ async fn a_minor_s_events_are_withheld_by_the_minor_rule() -> R {
     // Lucía's first run against her facts: CFTR P -> benign, APOE risk factor -> P.
     let (status, body) = e.get("alex", "/api/profiles/lucia/genome/events").await?;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["withheld"]["minor_rule"], 2, "{body}");
-    assert_eq!(genes(&body), vec!["-", "-"]);
+    // both are on file, and the list does not say so
+    let stored: i64 = sqlx::query_scalar("select count(*) from genome_event where profile_id = $1")
+        .bind(e.fam.profile("lucia"))
+        .fetch_one(&e.db.pool)
+        .await?;
+    assert_eq!(stored, 2);
+    assert_eq!(body["withheld"], json!({"sensitive": 0, "minor_rule": 1}), "{body}");
+    assert_eq!(body["events"], json!([]));
     assert!(!body.to_string().contains("CFTR") && !body.to_string().contains("APOE"));
-    for ev in body["events"].as_array().into_iter().flatten() {
-        assert_eq!(ev["withheld"], "minor", "{ev}");
-        for key in ["dataset_id", "kind", "gene", "variation_id", "old", "new", "alerted"] {
-            assert!(ev.get(key).is_none(), "{key} in {ev}");
-        }
-    }
     Ok(())
 }
 

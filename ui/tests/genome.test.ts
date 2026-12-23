@@ -321,3 +321,11 @@ test('an HLA row keeps a non-null stale warning from any grouped marker and stay
 	assert.equal(allCurrent.length, 1);
 	assert.equal(allCurrent[0].stale, null, 'an all-current group must stay unstale');
 });
+
+test('a minor reads the same words in a gene box whether or not a call is kept back', () => {
+	const box = row({ status: 'not_assessed', coverage: { state: 'assessed', reason: null } });
+	assert.equal(gridCall(box, en, true), 'no result shown');
+	assert.equal(gridCall(box, en), 'assessed · no call in the file');
+	// the note names no number, gene or category
+	for (const lang of ['en', 'es'] as const) assert.doesNotMatch((dict[lang] as Record<string, string>).i2_minor_rule, /\{/);
+});

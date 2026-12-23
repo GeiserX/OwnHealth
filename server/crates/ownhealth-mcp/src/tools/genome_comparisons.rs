@@ -345,7 +345,6 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
     let mut before_bound = HashSet::new();
     for row in rows {
         if gate.minor && (row.sensitive || row.adult_onset || row.carrier) {
-            withheld.minor_rule += 1;
             continue;
         }
         if row.sensitive && !gate.include_sensitive {

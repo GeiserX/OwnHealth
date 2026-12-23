@@ -67,7 +67,7 @@ async fn minor_rule_withholds_whatever_the_switches() -> R {
     for gate in [Gate::new(true, true), Gate::new(false, true)] {
         let found = find(&mut c, lucia, &gate, ev("E4")).await?;
         assert_eq!(genes(&found), vec!["TPMT"]); // PGx guides a child's prescriptions; it stays
-        assert_eq!(found.withheld_minor, 3); // carrier, APOE, PRS
+        assert_eq!(found.withheld_minor, 1); // the rule applies: never how many it hides
     }
     let adult = find(&mut c, lucia, &open(), ev("E4")).await?;
     assert_eq!((adult.withheld_minor, adult.findings.len()), (0, 4));
