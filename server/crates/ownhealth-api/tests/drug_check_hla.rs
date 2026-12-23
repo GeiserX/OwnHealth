@@ -592,6 +592,48 @@ async fn seed(
 }
 
 #[tokio::test]
+async fn bare_positive_with_a_stored_call_in_both_import_orders() -> R {
+    let negative = hla(OWN, false);
+    let mut failures = Vec::new();
+    for state in ["ref", "alt"] {
+        let mut other = hla(OTHERS[0], true);
+        other["value"] = json!({"marker":OTHERS[0],"phenotype":"POSITIVE"});
+        if state == "ref" {
+            other["value"]["present"] = json!(true);
+        }
+        other["variants"] =
+            json!([{"chrom":"chr6","pos":31000001,"ref":"A","alt":"C","genotype":{"call_state":state}}]);
+        assert_eq!(ownhealth_genome::ingest::finding_call_state(&other), Some(state));
+        let db = TestDb::new().await?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::new(dir.path())?;
+        let mut c = db.pool.acquire().await?;
+        let fam = create_rivera_family(&mut c, "Rivera").await?;
+        for (slug, files) in [("alex", [&negative, &other]), ("sam", [&other, &negative])] {
+            for (sample, fact) in ["BARE-1", "BARE-2"].into_iter().zip(files) {
+                seed(&mut c, &blobs, &fam, slug, sample, fact).await?;
+            }
+            let out = check_drug(&mut c, fam.profile(slug), "allopurinol", &all_scopes(), "en", None).await?;
+            let ok = if state == "ref" {
+                out["pgx"] == json!([]) && out["guidance"] == json!([]) && out["not_assessed"].to_string().contains(OWN)
+            } else {
+                let own = check_drug(&mut c, fam.profile(slug), "abacavir", &all_scopes(), "en", None).await?;
+                assert_eq!(own["guidance"][0]["recommendation_id"], 8608484, "{own}");
+                out["guidance"][0]["recommendation_id"] == 8608485
+            };
+            if !ok {
+                failures.push(format!(
+                    "{slug} {state} got {}",
+                    out["guidance"][0]["recommendation_id"]
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn review_different_markers_with_the_same_pgx_id_both_answer() -> R {
     let mut low = pgx(OWN, true);
     low["confidence"]["level"] = json!("low");
