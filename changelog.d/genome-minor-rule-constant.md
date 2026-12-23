@@ -10,5 +10,5 @@
 
 ### Changed
 
-- **The `state_hash` of a minor's health status can change once with this version (#561).** The number of hidden findings is no longer part of the status. An agent that watches the hash can see one change for a minor, without new data behind it.
+- **The `state_hash` of a minor's health status can change once with this version (#561).** The number of hidden findings is no longer part of the status. An agent that watches the hash can see one change for a minor, without new data behind it. Backups from older versions still verify.
 - **Genome: withdrawing or restoring a finding that the switch for sensitive results hides answers like an unknown finding (#561).** This is for an adult whose switch is off. Before, the restore had other words, and an empty reason got another error.

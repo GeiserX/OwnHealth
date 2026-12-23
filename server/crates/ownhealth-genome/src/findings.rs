@@ -226,6 +226,20 @@ async fn rows_of(
     Ok(dedupe(rows))
 }
 
+/// How many findings the minor rule keeps back on `as_of`. Only the hash in a backup's manifest reads this
+/// (`ownhealth_rules::backup_hash`): the number must not reach an answer, a page or a stored state.
+pub async fn hidden_by_minor_rule(conn: &mut PgConnection, profile_id: Uuid, as_of: NaiveDate) -> Result<i64> {
+    let known_at = as_of_bound(Some(as_of));
+    let datasets = current_datasets(&mut *conn, profile_id, known_at).await?;
+    let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
+    let gate = Gate::new(false, true);
+    let rows = dedupe(visible_rows(&mut *conn, profile_id, known_at).await?);
+    let hidden = rows
+        .iter()
+        .filter(|r| ids.contains(&r.dataset_id) && withheld_reason(r, &gate) == Some("minor"));
+    Ok(hidden.count() as i64)
+}
+
 /// The current rows of the profile's finding `fact_id`, withdrawn or not, ungated: what a withdrawal or a
 /// restore acts on. A superseded row, or one of a retracted dataset, is not among them.
 pub async fn current_rows_of(conn: &mut PgConnection, profile_id: Uuid, fact_id: &str) -> Result<Vec<FindingRow>> {

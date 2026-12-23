@@ -6,8 +6,8 @@
 //! old schema, migrated with every HEAD migration, and checked against itself only, because each demo
 //! seed draws random src ids and two fixtures never share a hash:
 //!
-//! - every profile's HEAD state_hash, at the manifest's `as_of`, equals the fixture's `golden.json`
-//!   (recorded with 1.0's rule pack; a mismatch prints the hashes HEAD gave);
+//! - every profile's HEAD hash for a backup (`ownhealth_rules::backup_hash`), at the manifest's
+//!   `as_of`, equals the fixture's `golden.json` (recorded with 1.0's rule pack; a mismatch prints the hashes HEAD gave);
 //! - for 0.4.0, the state_hash its own backup recorded equals the HEAD hash too (no pack bump in 1.0).
 //!   0.1.1, 0.2.0 and 0.3.0 recorded their hashes with rule pack 0.1.0 (`rules_version` in their
 //!   manifests), and pack 0.2.0 in 0.4.0 moved every hash once, on purpose
@@ -200,8 +200,21 @@ async fn state_hashes(conn: &mut PgConnection, as_of: chrono::NaiveDate) -> anyh
         .await?;
     let mut out = BTreeMap::new();
     for id in ids {
-        let state = ownhealth_rules::build_state(&mut *conn, id, as_of, None).await?;
-        out.insert(id.to_string(), state["state_hash"].clone());
+        let hash = ownhealth_rules::backup_hash(&mut *conn, id, as_of).await?;
+        // The state a person or an agent sees has the same hash, except for a minor: it does not cover how
+        // many findings the minor rule keeps back (#561).
+        let shown = ownhealth_rules::build_state(&mut *conn, id, as_of, None).await?;
+        if shown["withheld"]["minor_rule"].as_i64().unwrap_or(0) == 0 {
+            assert_eq!(shown["state_hash"], json!(hash), "{id}");
+        } else {
+            assert_eq!(shown["withheld"]["minor_rule"], 1, "{id}");
+            assert_ne!(
+                shown["state_hash"],
+                json!(hash),
+                "{id}: the fixture's child has several"
+            );
+        }
+        out.insert(id.to_string(), json!(hash));
     }
     Ok(out)
 }
