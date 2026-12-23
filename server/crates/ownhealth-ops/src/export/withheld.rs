@@ -63,8 +63,6 @@ pub(super) struct Withheld {
     references: HashSet<String>,
     /// The genome fact ids (`f_…`) of the hidden findings.
     facts: HashSet<String>,
-    /// The row ids of the hidden findings and ClinVar changes, and the sources that only findings cite.
-    genome: HashSet<String>,
     reach: Option<ExportReach>,
 }
 
@@ -182,9 +180,7 @@ impl Withheld {
         }
         out.reach = Some(reach);
         let mut sources: HashSet<String> = HashSet::new();
-        let mut genome_sources: HashSet<String> = HashSet::new();
         for (table, when) in sensitive_rows(reach) {
-            let genome = table == "genome_finding";
             // the earlier versions of a sensitive record are the same record
             let rows: Vec<HiddenRow> = sqlx::query_as(AssertSqlSafe(format!(
                 "with recursive hidden(id) as (
@@ -202,12 +198,7 @@ impl Withheld {
             .await?;
             for (id, src, resource, received) in rows {
                 out.rows.insert(id.to_string());
-                if genome {
-                    out.genome.insert(id.to_string());
-                    genome_sources.extend(src);
-                } else {
-                    sources.extend(src);
-                }
+                sources.extend(src);
                 if let (Some(resource), Some(received)) = (resource, received) {
                     out.references.insert(format!("{resource}/{received}"));
                 }
@@ -221,7 +212,6 @@ impl Withheld {
             .fetch_all(&mut *conn)
             .await?;
             out.rows.extend(events.iter().map(Uuid::to_string));
-            out.genome.extend(events.iter().map(Uuid::to_string));
             let facts: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "select fact_id from genome_finding where profile_id = $1 and {flagged}
                  union select fact_id from genome_event where profile_id = $1 and {flagged} and fact_id is not null"
@@ -258,8 +248,6 @@ impl Withheld {
         .fetch_all(&mut *conn)
         .await?;
         sources.extend(more);
-        out.genome.extend(genome_sources.difference(&sources).cloned());
-        sources.extend(genome_sources);
         out.hide_sources(&mut *conn, sources).await?;
         // a note about a hidden record goes with it, its earlier versions and its quotes too
         let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
@@ -421,19 +409,6 @@ impl Withheld {
             })
             .map(|(id, ..)| id)
             .collect())
-    }
-
-    /// Whether a stored log entry names a hidden id other than those of the genome. Such an entry stays out of a
-    /// minor's archive. One that names only hidden genome ids stays in without them ([`shown_for_a_minor`]), as a
-    /// missing entry would tell that there is a hidden result.
-    pub(super) fn entry_names_other(&self, entry: &Value, hidden: &ProfileIds) -> bool {
-        let mut entry = entry.clone();
-        for key in ["resource_ids", "src_ids"] {
-            if let Some(ids) = entry.get_mut(key).and_then(Value::as_array_mut) {
-                ids.retain(|id| !id.as_str().is_some_and(|id| self.genome.contains(id)));
-            }
-        }
-        hidden.names(&entry)
     }
 
     pub(super) fn row(&self, id: &str) -> bool {
