@@ -115,8 +115,8 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                     // The review screen checks these sources before showing the previous fields.
                     draft.based_on.push(old.src().into());
                 }
-                // the reviewer without read:sensitive is shown the checks judged without a recorded
-                // pregnancy, stored beside the full ones only when they differ (issue 432)
+                // the checks for a date no pregnancy covers, stored beside the others only when they
+                // differ: the review card picks one of the two when it is read (issue 522)
                 let unassessed_checks = (judged.unassessed != judged.stored).then_some(judged.unassessed);
                 Ok(PreparedChange {
                     document: candidate.label,
@@ -552,9 +552,26 @@ async fn prepare(
                 _ => None,
             };
             let input = observation_input(conn, ctx, draft, fields, old).await?;
+            let actual = if input.pregnant {
+                &input.pregnancy_checks
+            } else {
+                &input.unassessed_checks
+            };
             checks = JudgedChecks {
-                stored: input.checks,
-                shown: input.shown_checks,
+                shown: if ctx
+                    .permission
+                    .may_read_sensitive(category_scope(&input.observation.category))
+                {
+                    actual.clone()
+                } else {
+                    input.unassessed_checks.clone()
+                },
+                // the card can only follow the pregnancies of a date the proposal says
+                stored: if change::change_date(Some(fields), Some(&before)).is_some() {
+                    input.pregnancy_checks
+                } else {
+                    actual.clone()
+                },
                 unassessed: input.unassessed_checks,
             };
         }
@@ -713,9 +730,9 @@ fn range_change_checks(checks: &[ownhealth_core::acceptance::Check]) -> Vec<Chan
         .collect()
 }
 
-/// The range checks of a proposed observation: the ones stored for the reviewer, judged with the
-/// profile's facts, the ones the proposer is shown, and the ones a reader without `read:sensitive`
-/// is shown (issue 432).
+/// The range checks of a proposed observation: the ones stored for a date a pregnancy covers, the ones
+/// the proposer is shown, and the ones for any other date, which are all a reader without
+/// `read:sensitive` is shown (issue 432).
 #[derive(Default)]
 struct JudgedChecks {
     stored: Vec<ChangeCheck>,
@@ -727,10 +744,10 @@ struct JudgedChecks {
 struct ObservationInput {
     observation: ObservationIn,
     timing: EffectiveTiming,
-    checks: Vec<ChangeCheck>,
-    /// The checks the proposer is shown: `checks`, or for a proposer who may not read the
-    /// profile's reproductive facts, `unassessed_checks`.
-    shown_checks: Vec<ChangeCheck>,
+    /// Whether a pregnancy recorded now covers its date.
+    pregnant: bool,
+    /// The checks while a recorded pregnancy covers its date, whether or not one does now.
+    pregnancy_checks: Vec<ChangeCheck>,
     /// The checks of a judgement without a recorded pregnancy, the same inside and outside one:
     /// what a reader without `read:sensitive` is shown (issue 432). A new entry has none.
     unassessed_checks: Vec<ChangeCheck>,
@@ -898,7 +915,6 @@ async fn observation_input(
         document_id: old.and_then(|row| row.document_id),
     };
     let corrected_value = parsed.filter(|_| value_changed || requested_code.is_some_and(ordinal_code));
-    let mut checks = Vec::new();
     let mut unassessed_checks = Vec::new();
     let mut obs = if let Some(old) = old {
         let keep_fields = !value_changed
@@ -911,11 +927,8 @@ async fn observation_input(
         // the row is judged as if no pregnancy were recorded, as every stored row is (issue 517).
         // Its checks are what a reader who may not read the profile's reproductive facts (the
         // proposing agent, a reviewer) is shown: they never tell a date a pregnancy covers (issue 432)
-        let normalized = normalize_correction_edited(conn, &inputs, old, value.clone(), edited("loinc"), false).await?;
+        let normalized = normalize_correction_edited(conn, &inputs, old, value, edited("loinc")).await?;
         unassessed_checks = range_change_checks(&normalized.checks);
-        // any other reader is shown the checks a recorded pregnancy decides
-        let aware = normalize_correction_edited(conn, &inputs, old, value, edited("loinc"), true).await?;
-        checks = range_change_checks(&aware.checks);
         let judged = normalized.observation;
         let identity = DerivedIdentity::from_observation(&judged);
         let mut observation = if keep_fields {
@@ -960,16 +973,27 @@ async fn observation_input(
         obs.unit_canonical = None;
         obs.interpretation = None;
     }
-    let shown_checks = if ctx.permission.may_read_sensitive(category_scope(&obs.category)) {
-        checks.clone()
+    // a range with a band for pregnancy judges no result of a date a pregnancy covers, for any sex but
+    // male; the sex is read with the pregnancy, so the stored checks depend on neither. A range kept
+    // as evidence only judges nothing on any date
+    let banded = old.is_some()
+        && !obs.ref_basis.as_ref().is_some_and(|basis| basis.inactive)
+        && ownhealth_normalize::pregnancy_band_could_judge(
+            obs.printed_ref_range.as_deref(),
+            obs.ref_basis.as_ref(),
+            None,
+        );
+    let pregnancy_checks = if banded {
+        range_change_checks(&[ownhealth_normalize::pregnancy_unjudged_check()])
     } else {
         unassessed_checks.clone()
     };
+    let pregnant = change::pregnancy_covers(conn, ctx.permission, timing.calendar_date()).await?;
     Ok(ObservationInput {
         observation: obs,
         timing,
-        checks,
-        shown_checks,
+        pregnant,
+        pregnancy_checks,
         unassessed_checks,
     })
 }

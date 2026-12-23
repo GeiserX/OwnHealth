@@ -3621,8 +3621,8 @@ fn first_flag(data: &Value) -> Option<Value> {
 }
 
 /// Issues 432 and 517: an agent without `read:sensitive` is shown a judgement made without a recorded
-/// pregnancy, and the row its approval stores is judged that way too. The proposal keeps the checks
-/// judged with the pregnancy for a reviewer who may read it. The two scenarios differ only by that
+/// pregnancy, and the row its approval stores is judged that way too. The proposal keeps the
+/// same checks in both, and the review card picks them when it is read (issue 522). The two scenarios differ only by that
 /// pregnancy. The agent's answer is the same, and so is its observation search of the row, byte for
 /// byte once ids and instants are normalized: it reads the row unassessed in both. A token with
 /// `read:sensitive` reads the row unassessed where the pregnancy covers it.
@@ -3644,7 +3644,7 @@ async fn an_approved_correction_stores_the_same_row_whatever_the_pregnancy() -> 
         pregnant.row,
         control.row
     );
-    // the reviewer's card carries the check judged with the pregnancy
+    // the proposal stores the check for a covered date, whether or not a pregnancy is recorded
     assert!(
         pregnant
             .stored_checks
@@ -3653,7 +3653,7 @@ async fn an_approved_correction_stores_the_same_row_whatever_the_pregnancy() -> 
         "{}",
         pregnant.stored_checks
     );
-    assert_eq!(control.stored_checks, json!([]));
+    assert_eq!(pregnant.stored_checks, control.stored_checks);
     // the agent's read of the row is the same, byte for byte
     assert_eq!(
         pregnant.search, control.search,

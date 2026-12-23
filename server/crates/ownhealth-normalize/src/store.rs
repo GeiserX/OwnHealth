@@ -609,20 +609,18 @@ pub async fn normalize_correction(
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
-    normalize_correction_edited(conn, row, previous, corrected_value, false, false).await
+    normalize_correction_edited(conn, row, previous, corrected_value, false).await
 }
 
 /// Like [`normalize_correction`], with `loinc_edited` telling whether the caller explicitly edited
-/// (including cleared) `loinc`, so clearing a pinned LOINC drops `keep_identity`.
-/// `reproductive_facts` false judges without a recorded pregnancy, as every stored row is judged
-/// (issue 517). With `true` only the checks are used, shown to a caller who may read those facts.
+/// (including cleared) `loinc`, so clearing a pinned LOINC drops `keep_identity`. It judges without a
+/// recorded pregnancy, as every stored row is judged (issue 517).
 pub async fn normalize_correction_edited(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
     loinc_edited: bool,
-    reproductive_facts: bool,
 ) -> Result<Normalized> {
     normalize_with_previous(
         conn,
@@ -634,7 +632,7 @@ pub async fn normalize_correction_edited(
         loinc_edited,
         None,
         None,
-        reproductive_facts,
+        false,
     )
     .await
 }
