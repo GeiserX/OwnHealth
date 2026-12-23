@@ -129,6 +129,7 @@ async fn review_full_findings_never_copy_unread_or_withheld_guidance() -> R {
     let mut c = w.conn().await?;
     let visible = hla("HLA-B*58:01", true);
     let mut unread = hla("HLA-B*58:01", false);
+    unread["confidence"]["level"] = json!("low");
     unread["value"]["call_state"] = json!("no_call");
     unread["drug_guidance"] =
         json!([{"drug":"allopurinol","level":"A","source":"DPWG","recommendation":"Excluded text"}]);
@@ -140,7 +141,7 @@ async fn review_full_findings_never_copy_unread_or_withheld_guidance() -> R {
     ] {
         for (n, fact) in files.into_iter().enumerate() {
             let mut doc = synthetic::sam_facts();
-            doc["subject"]["sample_id"] = json!(format!("FULL-{n}"));
+            doc["subject"]["sample_id"] = json!(format!("FULL-{slug}-{n}"));
             doc["facts"] = json!([fact]);
             synthetic::seed_genome(
                 &mut c,

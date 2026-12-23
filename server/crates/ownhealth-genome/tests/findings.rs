@@ -428,3 +428,78 @@ async fn a_retracted_facts_file_drives_nothing() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn scope_an_e3_winner_does_not_resurrect_a_weaker_chip_copy() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut chip = synthetic::chip_with_rare_brca2();
+    let mut genome = chip.clone();
+    genome["assay"] = json!({"type":"wgs","build":"GRCh38"});
+    let row = fact_mut(&mut genome, "BRCA2");
+    row["confidence"]["level"] = json!("high");
+    row["evidence"]["level"] = json!("E3");
+    for (slug, reverse) in [("alex", false), ("sam", true)] {
+        chip["subject"]["sample_id"] = json!(format!("chip-{slug}"));
+        genome["subject"]["sample_id"] = json!(format!("wgs-{slug}"));
+        let docs = if reverse { [&genome, &chip] } else { [&chip, &genome] };
+        for doc in docs {
+            e.seed(&mut c, slug, doc, &[]).await?;
+        }
+        let found = find(&mut c, e.profile(slug), &open(), gene("BRCA2")).await?;
+        assert!(found.findings.is_empty(), "{:?}", found.findings);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_non_hla_own_guidance_is_preserved() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::sam_facts();
+    let row = fact_mut(&mut doc, "CYP2D6");
+    row["value"]["phenotype"] = json!("Unknown");
+    row["value"]["call_state"] = json!("no_call");
+    e.seed(&mut c, "sam", &doc, &[]).await?;
+    let found = find(&mut c, e.profile("sam"), &closed(), gene("CYP2D6")).await?;
+    assert_eq!(found.findings[0]["drug_guidance"][0]["drug"], "codeine");
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_same_phenotype_keeps_newer_guidance_across_scores() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut old = synthetic::sam_facts();
+    fact_mut(&mut old, "CYP2D6")["confidence"]["level"] = json!("high");
+    let mut new = synthetic::sam_facts();
+    new["subject"]["sample_id"] = json!("RECENT");
+    new["provenance"]["db_versions"]["cpic"] = json!("2026-12");
+    fact_mut(&mut new, "CYP2D6")["value"]["activity_score"] = json!(1.5);
+    fact_mut(&mut new, "CYP2D6")["drug_guidance"][0]["recommendation"] = json!("Newer text");
+    for doc in [&old, &new] {
+        e.seed(&mut c, "sam", doc, &[]).await?;
+    }
+    let found = find(&mut c, e.profile("sam"), &closed(), gene("CYP2D6")).await?;
+    assert_eq!(found.findings[0]["activity_score"], 2.0);
+    assert!(found.findings[0]["drug_guidance"].to_string().contains("Newer text"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_release_keeps_confidence_ranking_for_non_hla() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let old = synthetic::sam_facts();
+    let mut new = old.clone();
+    new["subject"]["sample_id"] = json!("HIGH");
+    let row = fact_mut(&mut new, "CYP2D6");
+    row["confidence"]["level"] = json!("high");
+    row["variants"] = json!([{"chrom":"chr22","pos":42000001,"ref":"C","alt":"T","genotype":{"call_state":"no_call"}}]);
+    for doc in [&old, &new] {
+        e.seed(&mut c, "sam", doc, &[]).await?;
+    }
+    let found = find(&mut c, e.profile("sam"), &closed(), gene("CYP2D6")).await?;
+    assert_eq!(found.findings[0]["confidence"], "high");
+    Ok(())
+}
