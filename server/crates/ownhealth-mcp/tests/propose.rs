@@ -1270,6 +1270,100 @@ async fn a_repeated_proposal_that_waited_follows_the_access_it_finds() -> R {
     Ok(())
 }
 
+fn ferritin(w: &World, value: &str, rows: usize) -> Value {
+    let row = json!({"name": "Ferritina", "value": value, "unit": "ng/mL", "date": "2026-05-05", "page": 1});
+    json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": w.doc_id, "rows": vec![row; rows]}})
+}
+
+async fn sensitive_ferritin(w: &World) -> anyhow::Result<Uuid> {
+    let mut conn = w.conn().await?;
+    let o = obs(
+        "Ferritina",
+        "120",
+        Some("ng/mL"),
+        "ferritin",
+        Some("2276-4"),
+        "2026-05-05",
+    )
+    .sensitive("mental_health");
+    let src = add_obs(&mut conn, w.pid("alex"), o, None).await?;
+    Ok(sqlx::query_scalar("select id from observation where src_id = $1")
+        .bind(src)
+        .fetch_one(&mut *conn)
+        .await?)
+}
+
+/// Issue 550: an agent that proposes a result learns nothing of a matching one it may not read. The first
+/// answer, a repeat and the answer for an open proposal are the same as when none is on file, and only
+/// the stored rows keep the match, for the reviewer. A match it may read is still told.
+#[tokio::test]
+async fn a_proposed_result_never_tells_of_one_the_agent_may_not_read() -> R {
+    let w = world().await?;
+    let c = w
+        .connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?)
+        .await?;
+    let values = [("120", "duplicate"), ("150", "conflict")];
+    let mut before = Vec::new();
+    for (value, _) in values {
+        let args = ferritin(&w, value, 1);
+        let new = proposed(&c, &args, Uuid::new_v4()).await?;
+        c.call_tool("propose", args.clone()).await?.ok();
+        let open = told(&c.call_tool("propose", args).await?.ok());
+        assert_eq!(open["duplicate_of_open_proposal"], true, "{open}");
+        before.push((new, open));
+    }
+    let hidden = sensitive_ferritin(&w).await?;
+    for ((value, name), (new, open)) in values.into_iter().zip(before) {
+        let args = ferritin(&w, value, 1);
+        let id = Uuid::new_v4();
+        let mut call = args.clone();
+        call["request_id"] = json!(id);
+        let first = c.call_tool("propose", call).await?.ok();
+        assert_eq!(told(&first).to_string(), new.to_string(), "{name}");
+        assert_eq!(proposed(&c, &args, id).await?.to_string(), new.to_string(), "{name}");
+        let again = told(&c.call_tool("propose", args).await?.ok());
+        assert_eq!(again.to_string(), open.to_string(), "{name}");
+
+        let it = item(&w, first["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+        let row = &it["payload"]["rows"][0];
+        assert_eq!(row["hidden_checks"][0]["name"], name, "{row}");
+        assert!(row["hidden_checks"].to_string().contains(&hidden.to_string()), "{row}");
+        assert!(!strs(&it["reasons"]).contains(&name.to_string()), "{it}");
+    }
+
+    // the control: an agent that may read the result is told of it, until it may not
+    let c = w.connect_real(&w.tok().await?).await?;
+    for ((value, name), id) in values.into_iter().zip([Uuid::new_v4(), Uuid::new_v4()]) {
+        let args = ferritin(&w, value, 1);
+        let shown = proposed(&c, &args, id).await?;
+        assert!(strs(&shown["rows"][0]["failed"]).contains(&name.to_string()), "{shown}");
+        assert_eq!(proposed(&c, &args, id).await?, shown);
+        grant(&w, "read:sensitive", false).await?;
+        let new = proposed(&c, &args, Uuid::new_v4()).await?;
+        assert!(!strs(&new["rows"][0]["failed"]).contains(&name.to_string()), "{new}");
+        assert_eq!(proposed(&c, &args, id).await?.to_string(), new.to_string(), "{name}");
+        grant(&w, "read:sensitive", true).await?;
+    }
+    Ok(())
+}
+
+/// Issue 550: a match the agent may not read, stored between two pages of its answer, does not end the walk.
+#[tokio::test]
+async fn a_hidden_match_never_ends_a_paged_answer() -> R {
+    let w = world().await?;
+    let c = w
+        .connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?)
+        .await?;
+    let mut args = ferritin(&w, "120", 60);
+    let first = c.call_tool("propose", args.clone()).await?.ok();
+    assert!(first["next_cursor"].is_string(), "{}", first["budget"]);
+    sensitive_ferritin(&w).await?;
+    args["cursor"] = first["next_cursor"].clone();
+    let next = c.call_tool("propose", args).await?.ok();
+    assert_eq!(next["data"]["proposal_id"], first["data"]["proposal_id"], "{next}");
+    Ok(())
+}
+
 /// A request_id names its own proposal: a new one queues a new review item even while an open one
 /// holds the same payload. The same request_id replays, and a call without one still finds the open item.
 #[tokio::test]

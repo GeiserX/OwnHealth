@@ -502,6 +502,89 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
     normalize_with_previous(conn, row, None, None, None, false, false, None, None, false).await
 }
 
+/// [`normalize_row`] for a row an agent proposes. The checks compare it only with the results `reader`
+/// may read. The second list holds a check found by comparing it with every result, when that one is
+/// for a result `reader` may not read: it is for the reviewer (issue 550).
+pub async fn normalize_proposed_row(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    reader: &Permission,
+) -> Result<(Normalized, Vec<Check>)> {
+    let mut normalized = normalize_row(&mut *conn, row).await?;
+    let Some(at) = normalized.checks.iter().position(|check| compares(&check.name)) else {
+        return Ok((normalized, Vec::new()));
+    };
+    let observation = &normalized.observation;
+    let derived = Derived {
+        loinc: observation.loinc.clone(),
+        alias_group: observation.alias_group.clone(),
+        method: observation.method.clone(),
+        unit_ucum: observation.unit_ucum.clone(),
+        value_canonical: observation.value_canonical,
+        unit_canonical: observation.unit_canonical.clone(),
+        interpretation: None,
+        specimen: observation.specimen.clone(),
+    };
+    let value = ParsedValue {
+        printed: observation.printed_value.clone(),
+        value: observation.value_num,
+        comparator: observation.value_cmp.clone(),
+        text_code: observation.value_code.clone(),
+        reason: None,
+    };
+    let shown = duplicates(conn, row, &derived, &value, false, Some(reader)).await?;
+    let (mut hidden, mut checks): (Vec<Check>, Vec<Check>) = std::mem::take(&mut normalized.checks)
+        .into_iter()
+        .partition(|check| compares(&check.name));
+    hidden.retain(|check| !shown.contains(check));
+    checks.splice(at..at, shown);
+    normalized.checks = checks;
+    Ok((normalized, hidden))
+}
+
+/// Whether a check of this name compares a row with the accepted results.
+fn compares(name: &str) -> bool {
+    matches!(name, "duplicate" | "conflict")
+}
+
+/// The accepted result a stored `duplicate` or `conflict` check names, in the detail [`duplicates`] gives it.
+pub fn matched_observation(check: &Value) -> Option<Uuid> {
+    if !check["name"].as_str().is_some_and(compares) {
+        return None;
+    }
+    check["detail"]
+        .as_str()?
+        .split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+        .find_map(|word| Uuid::parse_str(word).ok())
+}
+
+/// Whether `reader` may read all of these results of the profile, each in its later versions too: one marked
+/// sensitive since is sensitive.
+pub async fn observations_readable(conn: &mut PgConnection, reader: &Permission, ids: &[Uuid]) -> Result<bool> {
+    if ids.is_empty() {
+        return Ok(true);
+    }
+    let versions: Vec<(Uuid, Uuid, String, Vec<String>)> = sqlx::query_as(
+        "with recursive version as ( \
+           select id, profile_id, category, sensitivity from observation where id = any($1) \
+           union select o.id, o.profile_id, o.category, o.sensitivity \
+           from observation o join version v on o.supersedes = v.id) \
+         select id, profile_id, category, sensitivity from version",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+    Ok(ids.iter().all(|id| versions.iter().any(|(version, ..)| version == id))
+        && versions.iter().all(|(_, profile, category, sensitivity)| {
+            *profile == reader.profile.id && may_compare(reader, category, sensitivity)
+        }))
+}
+
+fn may_compare(reader: &Permission, category: &str, sensitivity: &[String]) -> bool {
+    let scope = ownhealth_core::observations::category_scope(category);
+    reader.has(scope) && (sensitivity.is_empty() || reader.may_read_sensitive(scope))
+}
+
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
     normalize_with_previous(conn, row, None, None, None, true, false, None, None, false).await
@@ -1100,11 +1183,8 @@ async fn duplicates(
     let mut conflict: Option<Uuid> = None;
     let mut uncertain: Option<Uuid> = None;
     for r in &rows {
-        if let Some(permission) = reviewer {
-            let scope = ownhealth_core::observations::category_scope(&r.category);
-            if !permission.has(scope) || (!r.sensitivity.is_empty() && !permission.may_read_sensitive(scope)) {
-                continue;
-            }
+        if reviewer.is_some_and(|permission| !may_compare(permission, &r.category, &r.sensitivity)) {
+            continue;
         }
         if blank(&r.method) != blank(&derived.method) {
             continue;

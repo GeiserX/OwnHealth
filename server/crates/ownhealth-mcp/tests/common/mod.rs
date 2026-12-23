@@ -1389,7 +1389,7 @@ impl Services for Fakes {
         &'a self,
         conn: &'a mut PgConnection,
         row: &'a ProposedRow,
-    ) -> BoxFuture<'a, Result<Normalized>> {
+    ) -> BoxFuture<'a, Result<(Normalized, Vec<ownhealth_core::acceptance::Check>)>> {
         Box::pin(async move {
             let text = row.printed_value.replace(',', ".");
             let value: rust_decimal::Decimal = text
@@ -1440,10 +1440,11 @@ impl Services for Fakes {
             let check: ownhealth_core::acceptance::Check = serde_json::from_value(
                 json!({"name": "plausible", "ok": plausible, "reason": if plausible { Value::Null } else { json!("implausible") }}),
             )?;
-            Ok(Normalized {
+            let normalized = Normalized {
                 observation: obs,
                 checks: vec![check],
-            })
+            };
+            Ok((normalized, Vec::new()))
         })
     }
 
@@ -1572,7 +1573,7 @@ impl Services for RealWords {
         &'a self,
         conn: &'a mut PgConnection,
         row: &'a ProposedRow,
-    ) -> BoxFuture<'a, Result<Normalized>> {
+    ) -> BoxFuture<'a, Result<(Normalized, Vec<ownhealth_core::acceptance::Check>)>> {
         Box::pin(Lanes.normalize_row(conn, row))
     }
     fn ground_value<'a>(

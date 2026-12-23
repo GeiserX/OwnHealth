@@ -37,6 +37,9 @@ use crate::services::ProposedRow;
 
 pub const PROPOSAL_SOURCE_MISMATCH: &str = "the proposal row cites a different document";
 
+/// The field of a stored row with the checks for results the agent may not read (issue 550).
+pub const HIDDEN_CHECKS: &str = "hidden_checks";
+
 pub(super) const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
 
 #[allow(clippy::unwrap_used)]
@@ -745,12 +748,13 @@ fn wrap(s: Option<&str>) -> Value {
     untrusted(s, "agent_note").unwrap_or(Value::Null)
 }
 
-/// What an outcome tells of: the medications its match found, and the document its rows were compared
-/// with, with the pages the caller could read. A receipt keeps it, so a repeat of the call knows whether
+/// What an outcome tells of: the medications its match found, the accepted results its rows match, and the
+/// document they were compared with, with the pages the caller could read. A receipt keeps it, so a repeat of the call knows whether
 /// the caller may still read all of it.
 #[derive(Default, Serialize, Deserialize)]
 struct Basis {
     medications: Vec<Uuid>,
+    results: Vec<Uuid>,
     document: Option<(Uuid, Vec<i32>)>,
 }
 
@@ -826,6 +830,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     let mut stored = Vec::new();
     let mut reasons = Vec::new();
     let mut any_ungrounded = false;
+    let mut results = Vec::new();
     let language = ownhealth_normalize::printed_language(doc.as_ref().and_then(|d| d.language.as_deref()), &call.lang);
     for row in &p.rows {
         let page = i32::try_from(row.page).unwrap_or(i32::MAX);
@@ -859,13 +864,16 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             // the report's numbers are read in the report's language, never the reader's
             lang: language.locale.to_string(),
             provider,
+            reader: perm.clone(),
         };
         // a savepoint, so a row the normalizer cannot read does not abort the call's transaction
         let mut observation: Option<ObservationIn> = None;
+        let mut hidden = Vec::new();
         let mut sp = Connection::begin(&mut *call.conn).await?;
         match call.svc.normalize_row(&mut sp, &input).await {
-            Ok(norm) => {
+            Ok((norm, for_reviewer)) => {
                 sp.commit().await?;
+                hidden = for_reviewer;
                 let mut obs = norm.observation;
                 obs.document_id = row_doc.map(|d| d.id);
                 for c in norm.checks {
@@ -1005,6 +1013,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
                 ));
             }
         }
+        results.extend(checks.iter().filter_map(ownhealth_normalize::matched_observation));
         let failed: Vec<&Value> = checks
             .iter()
             .filter(|c| c.get("ok") != Some(&Value::Bool(true)))
@@ -1031,14 +1040,20 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             Some(o) => serde_json::to_value(o).map_err(Error::Json)?,
             None => Value::Null,
         };
-        stored.push(json!({
+        let mut kept = json!({
             "input": row.dump(),
             "observation": obs_json,
             "checks": checks,
             "grounded": grounded,
             "grounding": grounding,
             "bbox": bbox.map(|b| b.to_vec()),
-        }));
+        });
+        // a match with a result the agent may not read: only the review card says so, and only to a
+        // reviewer who may read it. Neither the answer nor the item's reasons change with it
+        if !hidden.is_empty() {
+            kept[HIDDEN_CHECKS] = json!(hidden);
+        }
+        stored.push(kept);
     }
     let mut shown = Map::new();
     // counts first: they stay whole when the rows are paged
@@ -1060,6 +1075,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     pages.sort_unstable();
     Ok(Outcome {
         basis: Basis {
+            results,
             document: doc.map(|d| (d.id, pages)),
             ..Basis::default()
         },
@@ -1413,9 +1429,15 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     // grounding or a decision between pages must never refresh or requeue the proposal, and the
     // cursor is sealed to the rows of the first page's answer.
     if call.offset > 0 {
-        let same = unchanged.is_some_and(|(id, _, _)| {
-            call.inner_cursor.as_ref().and_then(Value::as_str)
-                == Some(page_seal(&proposal_handle(*id), out.shown.get("rows")).as_str())
+        // what the reviewer alone is told may change meanwhile: the agent is not told that it did
+        let same = existing.as_ref().is_some_and(|(id, document, stored)| {
+            *document == out.document_id
+                && out
+                    .stored
+                    .iter()
+                    .all(|(key, value)| stored.get(key).map(for_agent) == Some(for_agent(value)))
+                && call.inner_cursor.as_ref().and_then(Value::as_str)
+                    == Some(page_seal(&proposal_handle(*id), out.shown.get("rows")).as_str())
         });
         if !same || receipt.is_some() {
             return Err(ToolError::fix(
@@ -1426,7 +1448,8 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             .into());
         }
     }
-    let item_id = match unchanged.map(|(id, _, _)| *id).or(settled) {
+    let paged = existing.as_ref().filter(|_| call.offset > 0);
+    let item_id = match unchanged.or(paged).map(|(id, _, _)| *id).or(settled) {
         Some(id) => id,
         None => {
             // only ids of this profile are kept: a token on two profiles never names the other one's
@@ -1580,6 +1603,17 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     Ok(a)
 }
 
+/// A stored part of a proposal without the checks only a reviewer may see.
+fn for_agent(value: &Value) -> Value {
+    let mut value = value.clone();
+    for row in value.as_array_mut().into_iter().flatten() {
+        if let Some(row) = row.as_object_mut() {
+            row.shift_remove(HIDDEN_CHECKS);
+        }
+    }
+    value
+}
+
 fn proposal_handle(id: Uuid) -> String {
     format!("prop_{}", &id.simple().to_string()[..8])
 }
@@ -1631,9 +1665,15 @@ async fn replay(call: &mut Call<'_>, payload: &Payload, stored: Value) -> ToolRe
             if keep { None } else { Some(medication(call, p).await?) }
         }
         Payload::Observations(p) => {
-            let keep = match basis.map(|basis| basis.document) {
-                Some(Some((id, pages))) => pages_readable(call, id, &pages).await?,
-                Some(None) => true,
+            let keep = match basis {
+                Some(basis) => {
+                    let perm = call.perm()?.clone();
+                    ownhealth_normalize::observations_readable(&mut *call.conn, &perm, &basis.results).await?
+                        && match basis.document {
+                            Some((id, pages)) => pages_readable(call, id, &pages).await?,
+                            None => true,
+                        }
+                }
                 None => false,
             };
             if keep { None } else { Some(observations(call, p).await?) }

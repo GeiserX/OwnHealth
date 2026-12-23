@@ -6164,6 +6164,113 @@ async fn a_proposed_row_is_shown_with_the_pregnancy_applied() -> R {
     Ok(())
 }
 
+/// Issue 550: the card of a proposed result names a matching accepted one only to a reviewer who may read
+/// it, also when the proposal is from before the match was kept apart, or the match became sensitive since.
+#[tokio::test]
+async fn a_proposed_row_names_a_match_only_to_who_may_read_it() -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut c = a.conn().await?;
+    let n = ownhealth_normalize::normalize_row(
+        &mut c,
+        &ownhealth_normalize::RowIn {
+            profile_id: carmen,
+            printed_name: "Ferritina",
+            printed_value: "120",
+            printed_unit: Some("ng/mL"),
+            printed_range: None,
+            printed_flag: None,
+            timing: EffectiveTiming::unspecified(chrono::DateTime::parse_from_rfc3339("2026-05-05T00:00:00Z")?),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?;
+    let src = SrcRef::New(SrcIn::manual(None));
+    let store = async |c: &mut sqlx::PgConnection, sensitive: bool| -> anyhow::Result<Uuid> {
+        let mut o = n.observation.clone();
+        if sensitive {
+            o.sensitivity = vec!["mental_health".into()];
+        }
+        Ok(commit_observation(c, &o, &src, CommitOptions::new("person")).await?.id)
+    };
+    let sensitive = store(&mut c, true).await?;
+    let ordinary = store(&mut c, false).await?;
+    let observation = serde_json::to_value(&n.observation)?;
+    let ungrounded = json!({"name": "grounding", "ok": false, "reason": "not_grounded"});
+    let found = |name: &str, id: Uuid| json!({"name": name, "ok": false, "reason": name, "detail": format!("accepted as observation {id}")});
+    let mut items = Vec::new();
+    for (row, reasons) in [
+        (
+            json!({"observation": observation, "checks": [ungrounded], "hidden_checks": [found("conflict", sensitive)]}),
+            vec!["not_grounded"],
+        ),
+        (
+            json!({"observation": observation, "checks": [ungrounded, found("conflict", sensitive)]}),
+            vec!["conflict", "not_grounded"],
+        ),
+        (
+            json!({"observation": observation, "checks": [ungrounded, found("duplicate", ordinary)]}),
+            vec!["duplicate", "not_grounded"],
+        ),
+    ] {
+        let item = ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(carmen),
+            kind: "agent_proposal".into(),
+            reasons: reasons.into_iter().map(String::from).collect(),
+            payload: json!({"kind": "observations", "rows": [row]}),
+            ..ReviewItemIn::default()
+        };
+        items.push(create_item(&mut c, &item).await?);
+    }
+    drop(c);
+    // the names of the checks on the card, and its reasons
+    let shown = async |scopes: &[&str], id: Uuid| -> anyhow::Result<[Vec<String>; 2]> {
+        alex_on_carmen(&a, scopes).await?;
+        let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(!v.to_string().contains("hidden_checks"), "{v}");
+        let names = |v: &Value, key: Option<&str>| {
+            let mut names: Vec<String> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| key.map_or(c, |key| &c[key]).as_str().map(String::from))
+                .collect();
+            names.sort();
+            names
+        };
+        Ok([
+            names(&v["payload"]["rows"][0]["checks"], Some("name")),
+            names(&v["reasons"], None),
+        ])
+    };
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    let card = |name: Option<&str>| {
+        let list = |rest: &str| -> Vec<String> { name.into_iter().chain([rest]).map(String::from).collect() };
+        [list("grounding"), list("not_grounded")]
+    };
+    for id in &items[..2] {
+        assert_eq!(shown(&full, *id).await?, card(Some("conflict")));
+        assert_eq!(
+            shown(&lab, *id).await?,
+            card(None),
+            "the card tells of a sensitive result"
+        );
+    }
+    assert_eq!(shown(&full, items[2]).await?, card(Some("duplicate")));
+    assert_eq!(shown(&lab, items[2]).await?, card(Some("duplicate")));
+    Ok(())
+}
+
 /// Issue 432: a re-derivation item of a result a band for pregnancy could judge has nothing to show a
 /// reader without read:sensitive, who reads that result unassessed: it is not listed, not counted,
 /// and answers as an unknown id does. Once granted read:sensitive the reader is shown it.

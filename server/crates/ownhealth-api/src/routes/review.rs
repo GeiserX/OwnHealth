@@ -310,6 +310,11 @@ async fn shown_payload_issuer(
 /// not a pregnancy is recorded (issue 432). Any other reviewer is shown it unassessed when a recorded
 /// pregnancy covers its date, with the check that says why. An agent's change to one record holds no
 /// judged result, only checks ([`ownhealth_mcp::tools::change::settle_checks`]).
+///
+/// A check that a held result repeats or contradicts an accepted one names that one, so it is shown only to
+/// a reviewer who may read it. A row an agent proposed keeps such a check apart when the agent may not
+/// read that result ([`ownhealth_mcp::tools::propose::HIDDEN_CHECKS`], issue 550): the field never shows,
+/// and its checks join the others for a reviewer who may.
 async fn show_held_judgement(
     conn: &mut PgConnection,
     perms: &[Permission],
@@ -320,6 +325,12 @@ async fn show_held_judgement(
         .profile_id
         .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
     else {
+        let rows = out.get_mut("payload").and_then(|payload| payload.get_mut("rows"));
+        for row in rows.and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(row) = row.as_object_mut() {
+                row.shift_remove(ownhealth_mcp::tools::propose::HIDDEN_CHECKS);
+            }
+        }
         return Ok(());
     };
     let Some(payload) = out.get_mut("payload") else {
@@ -348,18 +359,24 @@ async fn show_held_judgement(
                 .as_str()
                 .is_none_or(|reason| !withheld.dropped.contains(reason) || withheld.kept.contains(reason))
         });
+        for reason in withheld.added {
+            if !reasons.contains(&json!(reason)) {
+                reasons.push(json!(reason));
+            }
+        }
     }
     Ok(())
 }
 
 /// What the results of one item leave of its reasons once range checks are withheld from a reviewer:
 /// the reasons only a withheld range check gave (`dropped`), those another failed check gives
-/// (`kept`), and whether one of those failed at all.
+/// (`kept`), whether one of those failed at all, and the reasons of the checks added for this reviewer.
 #[derive(Default)]
 struct WithheldReasons {
     any: bool,
     dropped: BTreeSet<String>,
     kept: BTreeSet<String>,
+    added: BTreeSet<String>,
     failed: bool,
 }
 
@@ -411,12 +428,30 @@ async fn show_held_row(
             withhold = true;
         }
     }
-    withheld.any |= withhold;
+    // the matches with accepted results this reviewer may not read go, and those only a reviewer may see
+    // join when this one may
+    let hidden = row.shift_remove(ownhealth_mcp::tools::propose::HIDDEN_CHECKS);
+    let hidden = hidden.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
+    let checks = row.get("checks").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut unreadable = HashSet::new();
+    for id in checks
+        .iter()
+        .chain(&hidden)
+        .filter_map(ownhealth_normalize::matched_observation)
+    {
+        if !ownhealth_normalize::observations_readable(&mut *conn, perm, &[id]).await? {
+            unreadable.insert(id);
+        }
+    }
+    let names_unreadable =
+        |check: &Value| ownhealth_normalize::matched_observation(check).is_some_and(|id| unreadable.contains(&id));
+    let joins: Vec<Value> = hidden.into_iter().filter(|check| !names_unreadable(check)).collect();
+    withheld.any |= withhold || !joins.is_empty() || checks.iter().any(names_unreadable);
     // the checks that tell how the range judged an unassessed result go, with the reasons only they
     // gave; every other failed check of the item keeps its reason
     if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
         checks.retain(|check| {
-            let range = withhold && ownhealth_normalize::check_tells_judgement(check);
+            let range = (withhold && ownhealth_normalize::check_tells_judgement(check)) || names_unreadable(check);
             if check.get("ok").and_then(Value::as_bool) != Some(true) {
                 let reason = check
                     .get("reason")
@@ -432,6 +467,13 @@ async fn show_held_row(
             }
             !range
         });
+        for check in joins {
+            let reason = check["reason"].as_str().map(str::to_string);
+            withheld.failed = true;
+            withheld.kept.extend(reason.clone());
+            withheld.added.extend(reason);
+            checks.push(check);
+        }
         if covered {
             let why = ownhealth_normalize::pregnancy_unjudged_check();
             withheld.failed = true;
