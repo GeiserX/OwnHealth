@@ -1318,6 +1318,10 @@ async fn review_marker_pairs_ignore_order() -> R {
                 let mut row = hla_with_confidence(marker, state, level, &format!("src_g{}", cases.len()));
                 row["category"] = json!(category);
                 row["value"]["present"] = json!(present);
+                row["value"]["call_state"] = json!(state);
+                if state == "unknown" {
+                    row["call_state"] = Value::Null;
+                }
                 cases.push(row);
             }
         }
@@ -1331,9 +1335,9 @@ async fn review_marker_pairs_ignore_order() -> R {
             let reverse = check_drug(&mut tx, pid, "allopurinol", &scopes, "en", Some(as_of())).await?;
             assert_eq!(out, reverse, "{a} {b}");
             let positive = [a, b].iter().any(|r| r["call_state"] == "alt");
-            let ambiguous = [a, b]
-                .iter()
-                .any(|r| r["call_state"] == "no_call" && r["value"]["present"] == true);
+            let ambiguous = [a, b].iter().any(|r| {
+                r["value"]["call_state"] == "unknown" || (r["call_state"] == "no_call" && r["value"]["present"] == true)
+            });
             let negative = [a, b]
                 .iter()
                 .any(|r| r["call_state"] == "ref" && matches!(r["confidence"].as_str(), Some("medium" | "high")));
@@ -1527,17 +1531,49 @@ async fn scope_negative_always_explains_the_visibility_limit() -> R {
     let s = seeded().await?;
     let mut tx = s.pool().begin().await?;
     let pid = s.pid("carmen");
-    for lang in ownhealth_core::langs::LANGS {
+    let texts = [
+        (
+            "en",
+            "This check leaves out results marked as sensitive, even when they are shown elsewhere, and results that are hidden.",
+        ),
+        (
+            "es",
+            "Esta consulta excluye los resultados marcados como sensibles, aunque se muestren en otros lugares, y los resultados ocultos.",
+        ),
+        (
+            "de",
+            "Diese Prüfung lässt als sensibel gekennzeichnete Ergebnisse auch dann außer Betracht, wenn sie an anderer Stelle angezeigt werden, ebenso wie ausgeblendete Ergebnisse.",
+        ),
+        (
+            "fr",
+            "Cette vérification exclut les résultats signalés comme sensibles, même s’ils sont affichés ailleurs, ainsi que les résultats masqués.",
+        ),
+        (
+            "ca",
+            "Aquesta consulta exclou els resultats marcats com a sensibles, encara que es mostren en altres llocs, i els resultats ocults.",
+        ),
+        (
+            "it",
+            "Questa verifica esclude i risultati contrassegnati come sensibili, anche se sono visibili altrove, e i risultati nascosti.",
+        ),
+        (
+            "pt",
+            "Esta verificação exclui os resultados assinalados como sensíveis, mesmo quando são apresentados noutros locais, e os resultados ocultos.",
+        ),
+    ];
+    assert_eq!(texts.len(), ownhealth_core::langs::LANGS.len());
+    let mut missing = Vec::new();
+    for (lang, text) in texts {
         s.set_findings("carmen", vec![hla("HLA-B*58:01", "ref", "src_g12")]);
         let neg = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), lang, Some(as_of())).await?;
         s.set_findings("carmen", vec![hla("HLA-B*58:01", "alt", "src_g12")]);
         let pos = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), lang, Some(as_of())).await?;
-        assert_eq!(
-            neg["limitations"].as_array().map(Vec::len),
-            pos["limitations"].as_array().map(|a| a.len() + 1),
-            "{lang}"
-        );
+        let includes = |out: &Value| out["limitations"].as_array().is_some_and(|a| a.contains(&json!(text)));
+        if !includes(&neg) || includes(&pos) {
+            missing.push(lang);
+        }
     }
+    assert!(missing.is_empty(), "{missing:?}");
     Ok(())
 }
 
@@ -1599,6 +1635,10 @@ async fn scope_phenytoin_dpwg_follows_the_matched_score() -> R {
                 "{quotes}"
             );
             assert_eq!(quotes.contains("Synthetic change text"), keep, "{quotes}");
+            assert!(
+                !out["not_assessed"].to_string().contains("not in this genome file"),
+                "{out}"
+            );
         }
     }
     Ok(())
@@ -1637,7 +1677,178 @@ async fn a_conflicting_score_guards_dpwg_even_with_a_known_hla_result() -> R {
                 .filter_map(|r| r["quote"]["text"].as_str())
                 .collect();
             assert_eq!(quotes, expected.into_iter().collect::<Vec<_>>(), "{out}");
+            assert!(
+                !out["not_assessed"].to_string().contains("not in this genome file"),
+                "{out}"
+            );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn delta_reader_requires_a_single_well_formed_marker() {
+    use ownhealth_genome::normalize_hla_marker;
+    let mut cases = vec![
+        ("HLA-B*58:01", Some(true)),
+        (" b*58:01 ", Some(true)),
+        ("hla-b*58:01", Some(true)),
+        ("B*58:01:01", Some(false)),
+        ("B*58:01:01:01", Some(false)),
+        ("B*123:456", Some(true)),
+        ("B*58:01:123:456", Some(false)),
+    ];
+    for raw in [
+        "B*58:1",
+        "B*058:01",
+        "B*58:001",
+        "B*5801",
+        "HLA-B*5801",
+        "B*5801:01",
+        "B*58",
+        "B*07",
+        "HLA-B*58:",
+        "B*58:01:garbage",
+        "B*58:01:01:01:01",
+        "B*58:01:01:01:01:01",
+        "B*58:01/58:02",
+        "B*58:02/58:01",
+        "B*58:01,B*58:11",
+        "B*58: 01",
+        "B*58:01X",
+        "B*58:01GP",
+        "B*58:01N",
+        "HLA-A*31:01",
+        "B*58:01:1",
+        "B*58:01:01:002",
+    ] {
+        cases.push((raw, None));
+    }
+    let mut failures = Vec::new();
+    for (raw, want) in cases {
+        if normalize_hla_marker("HLA-B", raw).map(|m| m.exact) != want {
+            failures.push(raw);
+        }
+    }
+    for suffix in ['G', 'P', 'L', 'S', 'C', 'A', 'Q'] {
+        let parsed = normalize_hla_marker("HLA-B", &format!("B*58:01{suffix}"));
+        assert!(parsed.is_some_and(|m| !m.exact && m.canonical == "HLA-B*58:01"));
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn delta_typings_and_marker_claims_in_either_order() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let marker = "HLA-B*58:01";
+    let negative = hla(marker, "ref", "src_g11");
+    let other = hla("HLA-B*57:01", "ref", "src_g12");
+    let positive = hla(marker, "alt", "src_g13");
+    let mut cases = Vec::new();
+    let neg = Some(8608485);
+    let pos = Some(8608486);
+    for (typing, expected) in [
+        (json!(["B*5801", "B*07:02"]), None),
+        (json!(["B*58", "B*07:02"]), None),
+        (json!(["B*58:01,B*58:11", "B*07:02"]), None),
+        (json!("B*58:01/B*07:02"), None),
+        (json!(["B*58:01:01", "B*07:02"]), None),
+        (json!(["B*58:01N"]), None),
+        (json!(42), None),
+        (Value::Null, None),
+        (json!(["B*07:02", 42]), None),
+        (json!(["B*07:02:01,B*07:02:05", "B*44:03"]), neg),
+        (json!(["B*07:02", "B*44:03"]), neg),
+        (json!("B*07 B*44:03"), neg),
+    ] {
+        let mut own = negative.clone();
+        own["value"]["alleles"] = typing.clone();
+        cases.push((vec![own, other.clone()], expected));
+        let mut second = other.clone();
+        second["value"]["alleles"] = typing.clone();
+        cases.push((vec![negative.clone(), second], expected));
+        let mut only = positive.clone();
+        only["value"] = json!({"alleles":typing});
+        cases.push((vec![negative.clone(), only], expected));
+    }
+    for sep in ["/", ",", ";", "+", "|", " ", "\t"] {
+        for (name, expected) in [("B*58:01", None), ("B*44:03", neg)] {
+            let mut row = other.clone();
+            row["value"]["diplotype"] = json!(format!("B*07:02{sep}{name}"));
+            row["diplotype"] = row["value"]["diplotype"].clone();
+            cases.push((vec![negative.clone(), row], expected));
+        }
+    }
+    for name in [
+        "B*58:1",
+        "B*058:01",
+        "B*58:001",
+        "B*5801:01",
+        "B*58:01/58:02",
+        "B*58:01N",
+    ] {
+        let mut row = positive.clone();
+        row["value"] = json!({"marker":name,"present":true});
+        cases.push((vec![negative.clone(), row], None));
+    }
+    for value in [
+        json!({"marker":marker,"present":"true"}),
+        json!({"marker":marker,"present":null}),
+        json!({"marker":marker,"present":false,"diplotype":"B*58:01/B*07:02"}),
+        json!({"marker":marker,"present":false,"alleles":["B*07:02","B*58:01"]}),
+    ] {
+        let mut row = negative.clone();
+        row["value"] = value;
+        cases.push((vec![row, other.clone()], None));
+    }
+    for state in ["no_call", "not_on_array", "not_covered"] {
+        let unread = hla(marker, state, "src_g14");
+        cases.push((vec![unread.clone(), other.clone()], None));
+        cases.push((vec![unread.clone(), negative.clone()], neg));
+        for (key, claim) in [
+            ("present", json!(true)),
+            ("phenotype", json!("HLA-B*58:01 positive")),
+            ("alleles", json!(["B*58"])),
+            ("diplotype", json!("B*58:01/B*07:02")),
+        ] {
+            let mut row = unread.clone();
+            row["value"][key] = claim.clone();
+            if key == "phenotype" {
+                row["phenotype"] = claim;
+            }
+            cases.push((vec![row, negative.clone()], None));
+        }
+    }
+    for state in [json!("unknown"), json!(42), Value::Null] {
+        let mut row = negative.clone();
+        row["call_state"] = Value::Null;
+        row["value"]["call_state"] = state;
+        cases.push((vec![row, negative.clone()], None));
+    }
+    let mut stated = positive.clone();
+    stated["category"] = json!("pgx");
+    stated["call_state"] = Value::Null;
+    stated["phenotype"] = json!("HLA-B*58:01 positive");
+    stated["value"] = json!({"phenotype":"HLA-B*58:01 positive"});
+    cases.push((vec![other.clone(), stated.clone()], pos));
+    cases.push((vec![negative.clone(), stated.clone()], pos));
+    stated["value"]["present"] = json!(false);
+    cases.push((vec![negative.clone(), stated], None));
+    cases.push((vec![positive, negative], pos));
+    let mut failures = Vec::new();
+    for (mut rows, expected) in cases {
+        for _ in 0..2 {
+            s.set_findings("carmen", rows.clone());
+            let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), "en", Some(as_of())).await?;
+            let got = out["guidance"][0]["recommendation_id"].as_u64();
+            if got != expected || (expected.is_none() && (!unknown_gene(&out, marker) || out["pgx"] != json!([]))) {
+                failures.push(format!("{rows:?} got {got:?}, expected {expected:?}"));
+            }
+            rows.reverse();
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }

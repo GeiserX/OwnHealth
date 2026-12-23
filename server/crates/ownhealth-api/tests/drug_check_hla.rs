@@ -778,7 +778,11 @@ async fn a_hidden_positive_does_not_change_a_visible_negative_or_its_warning() -
     let pid = fam.profile("alex");
     seed(&mut c, &blobs, &fam, "alex", "NEG", &hla(OWN, false)).await?;
     let before = check_drug(&mut c, pid, "allopurinol", &all_scopes(), "en", None).await?;
-    assert!(before["limitations"].to_string().contains("hidden by your settings"));
+    assert!(
+        before["limitations"]
+            .to_string()
+            .contains("marked as sensitive, even when they are shown elsewhere")
+    );
     assert_eq!(before["guidance"][0]["recommendation_id"], 8608485);
     seed(&mut c, &blobs, &fam, "alex", "HIDDEN", &hidden).await?;
     let after = check_drug(&mut c, pid, "allopurinol", &all_scopes(), "en", None).await?;
