@@ -649,12 +649,14 @@ impl FactSite {
 
 /// The findings that decide the change of a ClinVar record all of `named` cite. For a minor these are the ones
 /// that show, when there is one (#576): a finding that is kept back must neither stop their change nor cause one.
-/// A record that only findings kept back cite is judged from them, and its event is kept back too.
-fn deciding(named: Vec<&FactSite>, minor: bool) -> Vec<&FactSite> {
-    if !minor || named.iter().all(|s| s.kept_back()) {
+/// `own`: the record is there without the findings kept back. If it is not, or only they cite it, they decide, and
+/// its event is kept back too.
+fn deciding(named: Vec<&FactSite>, minor: bool, own: bool) -> Vec<&FactSite> {
+    if !minor {
         return named;
     }
-    named.into_iter().filter(|s| !s.kept_back()).collect()
+    let (kept_back, shown): (Vec<_>, Vec<_>) = named.into_iter().partition(|s| s.kept_back());
+    if own && !shown.is_empty() { shown } else { kept_back }
 }
 
 /// (fact id, category, sensitive, adult onset, carrier, fact, withdrawn) of one finding row.
@@ -905,17 +907,25 @@ async fn diff_dataset(
     let aom = majority(&mut tx, ds.household_id).await?;
     let minor = profile.is_minor(today(), aom);
     let sites = fact_sites(&mut tx, ds.id).await?;
+    // Whether the person has these alleles whatever a finding kept back says: with no calls VCF, the alleles come
+    // from the findings alone.
+    let own_alleles = |key: Key, alleles: &(String, String)| {
+        let mut here = sites
+            .iter()
+            .filter(|s| s.alt_called && s.key == key && s.alleles == *alleles)
+            .peekable();
+        !minor || ds.vcf.is_some() || here.peek().is_none() || here.any(|s| !s.kept_back())
+    };
+    let own_baseline = |b: &&BaselineRow| {
+        b.site.as_ref().is_none_or(|(chrom, pos, r, a)| {
+            contig_rank(chrom).is_none_or(|rank| own_alleles((rank, *pos), &trim_alleles(r, a)))
+        })
+    };
     let label = format!("the calls VCF of dataset {}", ds.id);
     let (store, vcf, owner) = (blobs.clone(), ds.vcf.clone(), BlobOwner::Profile(ds.profile_id));
     let fact_alleles: Vec<(Key, String, String)> = sites
         .iter()
         .filter(|s| s.alt_called)
-        .filter(|s| {
-            let same = sites.iter().filter(|o| o.key == s.key && o.alleles == s.alleles);
-            deciding(same.collect(), minor)
-                .iter()
-                .any(|d| d.kept_back() == s.kept_back())
-        })
         .map(|s| (s.key, s.alleles.0.clone(), s.alleles.1.clone()))
         .collect();
     let rel = release.to_path_buf();
@@ -1089,12 +1099,14 @@ async fn diff_dataset(
             .iter()
             .filter(|s| s.variation_id == Some(c.variation_id) || (s.key == c.key && s.alleles == alleles))
             .collect();
-        let named = deciding(named, minor);
+        let own = own_alleles(c.key, &alleles);
+        let named = deciding(named, minor, own);
         // The comparison baseline before this release: a frozen pre-withdrawal baseline takes
-        // precedence over the previous release's carried classification.
-        let baseline = prev_frozen
-            .get(&c.variation_id)
-            .or_else(|| prev_carried.get(&c.variation_id));
+        // precedence over the previous release's carried classification. One that only a finding kept
+        // back brought in is no baseline for the others.
+        let frozen = prev_frozen.get(&c.variation_id).filter(|b| !own || own_baseline(b));
+        let carried_before = prev_carried.get(&c.variation_id).filter(|b| !own || own_baseline(b));
+        let baseline = frozen.or(carried_before);
         // A record only withdrawn findings name makes no event while they are withdrawn, and its
         // frozen comparison baseline stays separate from `clinvar_carried`: after a restore,
         // `clinvar_now` describes this release, while the next comparison still diffs against what
@@ -1128,7 +1140,7 @@ async fn diff_dataset(
         let prev_class = baseline.filter(|_| !from_facts && !was_absent);
         let effective_from = if from_facts {
             facts_release.clone()
-        } else if let Some(b) = prev_frozen.get(&c.variation_id) {
+        } else if let Some(b) = frozen {
             b.release_date.map(|d| d.to_string()).or_else(|| release_from.clone())
         } else {
             release_from.clone()
@@ -1276,7 +1288,9 @@ async fn diff_dataset(
     // rows have no stored site; when the dataset has a withdrawn allele-only finding and no finding
     // explicitly names the variation by id, conservatively retain the siteless baseline so omission
     // behaves as if the release had not happened. Active findings keep normal removal otherwise.
-    let has_withdrawn_allele_only = sites.iter().any(|s| s.withdrawn && s.variation_id.is_none());
+    let by_allele_only: Vec<&FactSite> = sites.iter().filter(|s| s.variation_id.is_none()).collect();
+    let shown_by_allele_only = minor && by_allele_only.iter().any(|s| !s.kept_back());
+    let has_withdrawn_allele_only = deciding(by_allele_only, minor, true).iter().any(|s| s.withdrawn);
     for (vid, baseline) in &prev_carried {
         if seen.contains(vid) || next_frozen.contains_key(vid) {
             continue;
@@ -1293,8 +1307,10 @@ async fn diff_dataset(
                         .as_ref()
                         .is_some_and(|(key, alleles)| s.key == *key && s.alleles == *alleles)
             })
+            // A row with no site can also be the record of a finding that shows and is known by its alleles alone.
+            .filter(|s| baseline.site.is_some() || !shown_by_allele_only || !s.kept_back())
             .collect();
-        let named = deciding(named, minor);
+        let named = deciding(named, minor, own_baseline(&baseline));
         if (!named.is_empty() && named.iter().all(|s| s.withdrawn))
             || (baseline.site.is_none() && named.is_empty() && has_withdrawn_allele_only)
         {
@@ -1317,8 +1333,8 @@ async fn diff_dataset(
                 .iter()
                 .filter(|o| o.variation_id == Some(vid) || (o.key == s.key && o.alleles == s.alleles))
                 .collect();
-            let named = deciding(named, minor);
-            if !named.is_empty() && named.iter().all(|o| o.withdrawn) {
+            let named = deciding(named, minor, true);
+            if named.iter().any(|o| std::ptr::eq(*o, s)) && named.iter().all(|o| o.withdrawn) {
                 next_frozen.insert(
                     vid,
                     BaselineRow {
