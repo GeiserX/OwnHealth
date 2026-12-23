@@ -49,7 +49,7 @@ pub use store::{
     carried_ucum_for, derive_canonical_fields, enqueue_outdated, explicit_ucum, has_fhir_bounds, judge, known_sex,
     matched_observation, matched_result, matches_result, normalize_correction, normalize_correction_edited,
     normalize_pdf_row, normalize_proposed_row, normalize_received_row, normalize_received_row_with_facts,
-    normalize_row, observations_readable, parse_typed_bounds_candidates, parse_typed_bounds_text,
+    normalize_row, observations_readable, parse_typed_bounds_candidates, parse_typed_bounds_text, pdf_row_matches,
     pregnancy_assessment_withheld, pregnancy_band_could_judge, pregnancy_unjudged_check, pregnant_on, range_language,
     read_basis, received, rederive, register, register_sent_ranges, report_provider, resolve_stored_range,
     resource_language, row_received, show_judgements, stored_basis, stored_value_ucum, unjudge_fhir, unjudged_flag,

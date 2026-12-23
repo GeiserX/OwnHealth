@@ -367,6 +367,16 @@ async fn show_held_judgement(
     Ok(())
 }
 
+/// The reasons of a held item as its card shows them to `perm`, for a view that lists them without the card.
+pub(super) async fn shown_reasons(conn: &mut PgConnection, perm: &Permission, item: &ReviewItem) -> R<Vec<String>> {
+    let mut out = Map::new();
+    out.insert("payload".into(), item.payload.clone());
+    out.insert("reasons".into(), json!(item.reasons));
+    show_held_judgement(conn, std::slice::from_ref(perm), item, &mut out).await?;
+    let reasons = out.get("reasons").and_then(Value::as_array).into_iter().flatten();
+    Ok(reasons.filter_map(Value::as_str).map(String::from).collect())
+}
+
 /// What the results of one item leave of its reasons once range checks are withheld from a reviewer:
 /// the reasons only a withheld range check gave (`dropped`), those another failed check gives
 /// (`kept`), whether one of those failed at all, and the reasons of the checks added for this reviewer.
@@ -466,7 +476,11 @@ async fn show_held_row(
 /// ([`ownhealth_core::review::HIDDEN_CHECKS`]). When the reviewer may not read all its own checks tell of, or
 /// the first match is not among them (an agent was not told of it), the first readable one is shown in place of
 /// them, so the row reads as if no other were on file. A match always comes after the other checks: its place
-/// must not tell what the agent was told. The field itself never shows.
+/// must not tell what the agent was told.
+///
+/// A row a PDF import held has one check for each result it matches
+/// ([`ownhealth_core::review::STORED_MATCHES`]): every reviewer is shown those of the results they may read, in
+/// place of the row's own. Neither field itself ever shows.
 async fn show_held_match(
     conn: &mut PgConnection,
     perm: Option<&Permission>,
@@ -475,6 +489,8 @@ async fn show_held_match(
 ) -> R<()> {
     let all = row.shift_remove(review::HIDDEN_CHECKS);
     let all = all.as_ref().and_then(Value::as_array);
+    let stored = row.shift_remove(review::STORED_MATCHES);
+    let stored = stored.as_ref().and_then(Value::as_array);
     let Some(checks) = row.get("checks").and_then(Value::as_array) else {
         return Ok(());
     };
@@ -484,12 +500,17 @@ async fn show_held_match(
     let observation = row.get("observation").unwrap_or(&Value::Null);
     let mut shown = Vec::new();
     if let Some(perm) = perm {
-        for check in &told {
+        // a check that names no result is not among the stored ones: it keeps its own rule
+        let unnamed = told
+            .iter()
+            .filter(|check| stored.is_none() || ownhealth_normalize::matched_observation(check).is_none());
+        for check in stored.into_iter().flatten().chain(unnamed) {
             if match_readable(&mut *conn, perm, observation, check).await? {
                 shown.push(check.clone());
             }
         }
-        if let Some(all) = all
+        if stored.is_none()
+            && let Some(all) = all
             && (shown.len() < told.len() || all.first() != told.first())
         {
             shown.clear();

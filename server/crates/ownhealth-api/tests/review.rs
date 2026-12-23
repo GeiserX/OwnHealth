@@ -6464,7 +6464,7 @@ async fn an_imported_row_tells_of_a_match_only_to_who_may_read_it() -> R {
         alex_on_carmen(&a, scopes).await?;
         let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
         assert_eq!(s, StatusCode::OK, "{v}");
-        assert!(!v.to_string().contains("hidden_checks"), "{v}");
+        assert!(!v.to_string().contains("stored_matches"), "{v}");
         Ok(v)
     };
     let lab = ["read:summary", "read:labs"];
@@ -6472,13 +6472,15 @@ async fn an_imported_row_tells_of_a_match_only_to_who_may_read_it() -> R {
     let conflict = json!("conflict");
     let reasons = |v: &Value| v["reasons"].as_array().cloned().unwrap_or_default();
 
-    // who may read the sensitive result is told of it and its value, as before
+    // who may read the sensitive result is told of it and its value, as before, once for each result
     for (id, stored) in [(ferritin_row, ferritin), (glucose_row, hidden_glucose)] {
         let card = shown(&full, id).await?;
         let told = json!(told_matches(&card)).to_string();
         assert!(told.contains("another document holds 123.45 for this date"), "{card}");
         assert!(told.contains(&stored.to_string()), "{card}");
         assert!(reasons(&card).contains(&conflict), "{card}");
+        let count = if id == glucose_row { 2 } else { 1 };
+        assert_eq!(told_matches(&card).len(), count, "{card}");
     }
     // anyone else is not: nothing of the ferritin, and of the glucose only the ordinary result
     let card = shown(&lab, ferritin_row).await?;
@@ -6491,25 +6493,25 @@ async fn an_imported_row_tells_of_a_match_only_to_who_may_read_it() -> R {
     assert!(!card.to_string().contains("123.45"), "{card}");
     let card = shown(&lab, glucose_row).await?;
     let told = told_matches(&card);
-    assert_eq!(told.len(), 1, "{card}");
-    assert!(told[0].to_string().contains(&glucose.to_string()), "{card}");
+    let conflict_with = |value: &str, id: Uuid| {
+        json!([{"name": "conflict", "ok": false, "reason": "conflict",
+                "detail": format!("another document holds {value} for this date ({id})")}])
+    };
+    assert_eq!(json!(told), conflict_with("87.65", glucose), "{card}");
     assert!(reasons(&card).contains(&conflict), "{card}");
     assert!(
         !card.to_string().contains("123.45") && !card.to_string().contains(&hidden_glucose.to_string()),
         "{card}"
     );
-    // a result both may read is told to both alike
+    // the control has no hidden result: its card tells of the ordinary one in the very same way, to both alike
     let card = shown(&lab, creatinine_row).await?;
-    assert!(
-        json!(told_matches(&card)).to_string().contains(&creatinine.to_string()),
-        "{card}"
-    );
+    assert_eq!(json!(told_matches(&card)), conflict_with("0.77", creatinine), "{card}");
     assert_eq!(card, shown(&full, creatinine_row).await?);
 
     // a row queued before the checks named the result: judged by the results of the day
     for (id, value) in [(ferritin_row, "123.45"), (creatinine_row, "0.77")] {
         sqlx::query(
-            "update review_item set reasons = '{conflict}', payload = (payload - 'hidden_checks') || $2 where id = $1",
+            "update review_item set reasons = '{conflict}', payload = (payload - 'stored_matches') || $2 where id = $1",
         )
         .bind(id)
         .bind(
@@ -6530,6 +6532,18 @@ async fn an_imported_row_tells_of_a_match_only_to_who_may_read_it() -> R {
         let card = shown(scopes, id).await?;
         assert_eq!(told_matches(&card).len(), 1, "{card}");
         assert_eq!(card["reasons"], json!(["conflict"]), "{card}");
+    }
+
+    // an older check about an earlier report names nothing to judge it by, whatever is stored for the row's day
+    sqlx::query("update review_item set payload = payload || $2 where id = $1")
+        .bind(creatinine_row)
+        .bind(json!({"checks": [{"name": "edition", "ok": false, "reason": "conflict",
+                                 "detail": "the earlier edition holds another result"}]}))
+        .execute(&a.rt.pool)
+        .await?;
+    for (scopes, told) in [(&lab[..], 0), (&full[..], 1)] {
+        let card = shown(scopes, creatinine_row).await?;
+        assert_eq!(told_matches(&card).len(), told, "{card}");
     }
     Ok(())
 }
@@ -6566,7 +6580,119 @@ async fn a_row_dated_again_names_every_result_it_matches() -> R {
         checks.filter_map(ownhealth_normalize::matched_observation).collect()
     };
     assert_eq!(named(&payload["checks"]), [latest], "{payload}");
-    assert_eq!(named(&payload["hidden_checks"]), [latest, earlier], "{payload}");
+    assert_eq!(named(&payload["stored_matches"]), [latest, earlier], "{payload}");
+    Ok(())
+}
+
+/// Issue 551: the archive preview lists why a row is held on the terms of its card.
+#[tokio::test]
+async fn an_archive_preview_gives_no_reason_of_a_result_the_reviewer_may_not_read() -> R {
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut c = a.conn().await?;
+    let day = "2026-05-05";
+    let hidden = accepted_result(&mut c, carmen, ("Ferritina", "123.45"), day, true).await?;
+    let ordinary = accepted_result(&mut c, carmen, ("Ferritina", "87.65"), day, false).await?;
+    let (doc, _) = lab_document(&mut c, &a, "carmen").await?;
+    sqlx::query("update document set flags = flags || '{\"archive_source\": true}' where id = $1")
+        .bind(doc)
+        .execute(&mut *c)
+        .await?;
+    let mut rows = Vec::new();
+    for old in [hidden, ordinary] {
+        let check = json!({"name": "conflict", "ok": false, "reason": "conflict",
+                           "detail": format!("another document holds a value for this date ({old})")});
+        let item = ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(carmen),
+            document_id: Some(doc),
+            kind: "candidate_row".into(),
+            reasons: vec!["conflict".into()],
+            payload: json!({"observation": lane_i::obs(carmen, "97", json!({})), "archive_pdf": true, "page_no": 1,
+                            "checks": [check], "stored_matches": [check]}),
+            ..ReviewItemIn::default()
+        };
+        rows.push(create_item(&mut c, &item).await?);
+    }
+    drop(c);
+    for (scopes, sees_hidden) in [
+        (&["read:summary", "read:labs"][..], false),
+        (&["read:summary", "read:labs", "read:sensitive"][..], true),
+    ] {
+        alex_on_carmen(&a, scopes).await?;
+        let (s, v) = a.get("alex", &format!("/documents/{doc}/archive")).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        for (id, told) in [(rows[0], sees_hidden), (rows[1], true)] {
+            let listed = v["rows"].as_array().into_iter().flatten();
+            let row = listed.into_iter().find(|row| row["key"] == json!(id));
+            let reasons = row.map(|row| row["reasons"].to_string()).unwrap_or_default();
+            assert!(!reasons.is_empty(), "{v}");
+            assert_eq!(reasons.contains("conflict"), told, "{v}");
+        }
+    }
+    Ok(())
+}
+
+/// Issue 551: an update of a record or a relative shows only to a reviewer who may read the one it would
+/// replace, though the update itself carries no label.
+#[tokio::test]
+async fn an_update_shows_only_to_who_may_read_the_record_it_replaces() -> R {
+    use ownhealth_core::family::{self, MemberIn};
+    use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut c = a.conn().await?;
+    let (doc, _) = lab_document(&mut c, &a, "carmen").await?;
+    let (mut hidden, mut ordinary) = (Vec::new(), Vec::new());
+    for labels in [vec!["mental_health".to_string()], Vec::new()] {
+        let mut input = SrcIn::manual(None);
+        input.profile_id = Some(carmen);
+        let src = create_src(&mut c, &input).await?;
+        let condition: Uuid = sqlx::query_scalar(
+            "insert into condition (profile_id, text, src_id, sensitivity) values ($1, 'Synthetic', $2, $3) returning id",
+        )
+        .bind(carmen)
+        .bind(src)
+        .bind(&labels)
+        .fetch_one(&mut *c)
+        .await?;
+        let mut member = MemberIn::new(carmen, "MGRMTH");
+        member.display_name = Some("Synthetic relative".into());
+        member.sensitivity = labels.clone();
+        let relative = family::add(&mut c, &member, &SrcRef::New(input), "person", None, None)
+            .await?
+            .id;
+        for payload in [
+            json!({"projection": "record", "record_kind": "condition", "supersedes": condition,
+                   "record": {"profile_id": carmen, "text": "Synthetic update"}}),
+            json!({"projection": "family_member", "supersedes": relative,
+                   "member": {"profile_id": carmen, "relationship": "MGRMTH", "sensitivity": []}}),
+        ] {
+            let item = ReviewItemIn {
+                household_id: Some(a.family.household_id),
+                profile_id: Some(carmen),
+                document_id: Some(doc),
+                kind: "fhir_unmapped".into(),
+                payload,
+                ..ReviewItemIn::default()
+            };
+            let id = create_item(&mut c, &item).await?;
+            if labels.is_empty() { &mut ordinary } else { &mut hidden }.push(id);
+        }
+    }
+    drop(c);
+    let ids = [hidden, ordinary.clone()].concat();
+    let records = ["read:summary", "read:labs", "read:records"];
+    let (opened, open) = alex_opens(&a, &records, &ids).await?;
+    assert_eq!(
+        opened, ordinary,
+        "an update tells of a record the reviewer may not read"
+    );
+    assert_eq!(open, json!(2), "the open total follows");
+    let all = [&records[..], &["read:sensitive"]].concat();
+    let (opened, open) = alex_opens(&a, &all, &ids).await?;
+    assert_eq!(opened, ids);
+    assert_eq!(open, json!(4));
     Ok(())
 }
 
@@ -6636,6 +6762,20 @@ async fn an_item_that_replaces_a_result_shows_only_to_who_may_read_that_result()
             json!({"amended_report": count, "candidate_row": count}),
             "{listed}"
         );
+    }
+    // the item's own category does not open a stored result of another one
+    sqlx::query("update observation set category = 'vital-signs' where id = $1")
+        .bind(ordinary)
+        .execute(&a.rt.pool)
+        .await?;
+    for (vitals, expected) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
+        let mut scopes = vec!["read:summary", "read:labs", "read:sensitive"];
+        scopes.extend(vitals.then_some("read:vitals"));
+        alex_on_carmen(&a, &scopes).await?;
+        for (kind, _, id) in items.iter().filter(|(_, old, _)| *old == ordinary) {
+            let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+            assert_eq!(s, expected, "{kind}: {v}");
+        }
     }
     Ok(())
 }

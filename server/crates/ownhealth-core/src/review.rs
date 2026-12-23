@@ -485,9 +485,14 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
     })
 }
 
-/// The field of a held row with the checks for all the stored results it matches, the one that counts first, when
-/// its own checks do not name them all (issues 550 and 551). Only the review card reads it.
+/// The field of a stored row with the checks for all the accepted results it matches, the one that counts first,
+/// when the agent was not told of all of them (issue 550). Only the review card reads it.
 pub const HIDDEN_CHECKS: &str = "hidden_checks";
+
+/// The field of a row a PDF import holds with one check for each stored result it matches (issue 551). What a check
+/// says never depends on the other results, so the review card shows a reviewer exactly those of the results
+/// they may read, in place of the row's own checks. Only the review card reads it.
+pub const STORED_MATCHES: &str = "stored_matches";
 
 /// Archive rows keep the same candidate and page evidence as other PDF review.
 pub fn archive_pdf(item: &ReviewItem) -> bool {

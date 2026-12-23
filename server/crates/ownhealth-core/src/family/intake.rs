@@ -2134,7 +2134,43 @@ pub async fn held_relative_opens(
     if item.profile_id.is_some_and(|p| p != own.profile.id) {
         return Ok(false);
     }
-    file_shows(conn, &own, doc).await
+    Ok(file_shows(&mut *conn, &own, doc).await? && replaced_relative_shows(conn, &own, item).await?)
+}
+
+/// Whether the relative a held one would replace shows to `own`, in its later versions too (issue 551): the
+/// update may carry no label when the stored relative does.
+async fn replaced_relative_shows(
+    conn: &mut PgConnection,
+    own: &crate::access::Permission,
+    item: &ReviewItem,
+) -> Result<bool> {
+    let Some(old) = item.payload.get("supersedes").and_then(Value::as_str) else {
+        return Ok(true);
+    };
+    if own.may_read_sensitive("read:records") {
+        return Ok(true);
+    }
+    let Ok(old) = Uuid::parse_str(old) else {
+        return Ok(false);
+    };
+    let versions: Vec<Uuid> = sqlx::query_scalar(
+        "with recursive version as ( \
+           select id from family_member where id = $1 \
+           union select m.id from family_member m join version v on m.supersedes = v.id) \
+         select id from version",
+    )
+    .bind(old)
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in &versions {
+        let shows = super::get(&mut *conn, *id)
+            .await?
+            .is_some_and(|m| m.profile_id == own.profile.id && super::gate::sees(own, &m));
+        if !shows {
+            return Ok(false);
+        }
+    }
+    Ok(!versions.is_empty())
 }
 
 /// Whether `kind` is one of the shared-relative review kinds.
