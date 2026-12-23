@@ -399,6 +399,139 @@ async fn every_marker_of_a_drug_is_shown_or_named_as_not_known() -> R {
     Ok(())
 }
 
+/// The ids of the rows of the shipped CPIC data for a drug whose lookup key is exactly `key`.
+fn cpic_rows(drug_id: &str, key: &Value) -> anyhow::Result<Vec<String>> {
+    let snap = ownhealth_rules::cpic_snapshot()?;
+    let mut ids: Vec<String> = snap["recommendations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["drugid"] == drug_id && r["lookupkey"] == *key)
+        .map(|r| r["id"].to_string())
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
+fn cyp2c9(phenotype: &str, score: &str) -> Value {
+    json!({"category": "pgx", "gene": "CYP2C9", "status": "found", "phenotype": phenotype, "activity_score": score,
+           "call_state": "alt", "evidence": "E1", "src": "src_g74", "guidance": []})
+}
+
+/// The four drugs with an HLA marker, each with the marker positive, negative and missing. The quotes are the CPIC
+/// rows for exactly these results: a positive marker always has its text, and a missing one is never a negative.
+#[tokio::test]
+async fn each_hla_drug_quotes_the_cpic_rows_of_its_own_results() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let (pos, neg, none) = (Some("alt"), Some("ref"), None);
+    let key = |state: Option<&str>, allele: &str| match state {
+        Some("alt") => format!("{allele} positive"),
+        Some(_) => format!("{allele} negative"),
+        None => "No Result".to_string(),
+    };
+    // (drug, its id, the markers with what was found, CYP2C9, the lookup key of the CPIC rows)
+    type Case = (
+        &'static str,
+        &'static str,
+        Vec<(&'static str, Option<&'static str>)>,
+        Option<Value>,
+        Option<Value>,
+    );
+    let mut cases: Vec<Case> = Vec::new();
+    for b in [pos, neg, none] {
+        for (drug, id, marker, allele) in [
+            ("abacavir", "RxNorm:190521", "HLA-B*57:01", "*57:01"),
+            ("allopurinol", "RxNorm:519", "HLA-B*58:01", "*58:01"),
+        ] {
+            let want = b.map(|_| json!({"HLA-B": key(b, allele)}));
+            cases.push((drug, id, vec![(marker, b)], None, want));
+        }
+        for a in [pos, neg, none] {
+            let want = a
+                .or(b)
+                .map(|_| json!({"HLA-A": key(a, "*31:01"), "HLA-B": key(b, "*15:02")}));
+            let markers = vec![("HLA-A*31:01", a), ("HLA-B*15:02", b)];
+            cases.push(("carbamazepine", "RxNorm:2002", markers, None, want));
+        }
+        let hla_b = key(b, "*15:02");
+        for (row, want) in [
+            (None, b.map(|_| json!({"CYP2C9": "No Result", "HLA-B": hla_b}))),
+            (
+                Some(cyp2c9("Normal Metabolizer", "2.0")),
+                Some(json!({"CYP2C9": "2.0", "HLA-B": hla_b})),
+            ),
+            (
+                Some(cyp2c9("Poor Metabolizer", "0.5")),
+                Some(json!({"CYP2C9": "0.5", "HLA-B": hla_b})),
+            ),
+            // a score no CPIC row has: only a positive marker still has its text
+            (
+                Some(cyp2c9("Normal Metabolizer", "1.75")),
+                (b == pos).then(|| json!({"CYP2C9": "No Result", "HLA-B": hla_b})),
+            ),
+        ] {
+            cases.push(("phenytoin", "RxNorm:8183", vec![("HLA-B*15:02", b)], row, want));
+        }
+    }
+    let mut wrong = Vec::new();
+    for (drug, id, markers, cyp, want) in &cases {
+        // a normal marker of no use for these drugs is always in the file
+        let mut rows = vec![hla("HLA-B*13:01", "ref", "src_g70")];
+        rows.extend(
+            markers
+                .iter()
+                .filter_map(|(m, state)| Some(hla(m, (*state)?, "src_g71"))),
+        );
+        rows.extend(cyp.clone());
+        let what = format!(
+            "{drug} {markers:?} {}",
+            cyp.as_ref().map_or(&Value::Null, |c| &c["activity_score"])
+        );
+        s.set_findings("carmen", rows);
+        let out = check_drug(&mut tx, pid, drug, &all_scopes(), "en", Some(as_of())).await?;
+        let quotes: Vec<&Value> = out["guidance"].as_array().into_iter().flatten().collect();
+        let mut got: Vec<String> = quotes.iter().map(|q| q["recommendation_id"].to_string()).collect();
+        got.sort();
+        let rows = want.as_ref().map(|k| cpic_rows(id, k)).transpose()?.unwrap_or_default();
+        assert_eq!(want.is_some(), !rows.is_empty(), "the CPIC data has rows for {what}");
+        if got != rows {
+            wrong.push(format!("{what}: quotes {got:?}, CPIC rows {rows:?}"));
+        }
+        let warns = quotes.iter().filter_map(|q| q["quote"].as_str()).any(|q| {
+            q.contains("is not recommended")
+                || q.contains("is contraindicated")
+                || q.contains(&format!("do not use {drug}"))
+        });
+        if warns != markers.iter().any(|(_, state)| *state == pos) {
+            wrong.push(format!("{what}: warns {warns}"));
+        }
+        for (marker, state) in markers {
+            let shown = hla_of(&out).iter().any(|(p, _)| p.starts_with(marker));
+            if (shown, unknown_gene(&out, marker)) != (state.is_some(), state.is_none()) {
+                wrong.push(format!("{what}: {marker} is shown {shown}, {}", out["not_assessed"]));
+            }
+        }
+        // a result that fits no row is named, whatever else is quoted
+        let unmatched = cyp.as_ref().is_some_and(|c| c["activity_score"] == "1.75");
+        let named = out["not_assessed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        if named
+            .filter(|n| n.starts_with("CYP2C9: no CPIC recommendation"))
+            .count()
+            != usize::from(unmatched)
+        {
+            wrong.push(format!("{what}: {}", out["not_assessed"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn warfarin_is_named_not_quoted() -> R {
     let s = seeded().await?;
