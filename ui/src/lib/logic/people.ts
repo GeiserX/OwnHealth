@@ -80,6 +80,13 @@ export function deletedNoteKeys(
 	return [filesPending ? 'st_deleted_pending' : 'st_deleted'];
 }
 
+/** Whether the ZIP export leaves out the sensitive genome findings and the original genome files, as the
+ *  server decides it: the profile's switch is off, or the person is a minor, whose archive never has them.
+ *  It takes nothing else, so the note it opens never says whether there are any. */
+export function exportLeavesOutGenome(p: { genome_sensitive_ui: boolean; is_minor: boolean }): boolean {
+	return p.is_minor || !p.genome_sensitive_ui;
+}
+
 /** The origin of a link when it differs from the page's own (an OWNHEALTH_BASE_URL the person may not reach), else null. */
 export function foreignOrigin(url: string, here: string): string | null {
 	try {
