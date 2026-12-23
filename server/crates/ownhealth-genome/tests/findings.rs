@@ -540,7 +540,7 @@ async fn a_withheld_positive_changes_none_of_the_marker_pairs() -> R {
                 let mut row = hidden.clone();
                 row.category = category.into();
                 row.confidence = confidence.into();
-                row.call_state = Some(state.into());
+                row.call_state = (state != "unknown").then(|| state.into());
                 row.sensitive = false;
                 row.src_id = format!("src_g{}", cases.len());
                 row.fact.0 = json!({"value":{"marker":marker,"present":present,"call_state":state}});
