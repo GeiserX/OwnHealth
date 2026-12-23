@@ -268,15 +268,38 @@ pub struct Backfill {
     pub failed: usize,
 }
 
-/// A dataset the backfill may scan: current, its genome-facts document not retracted, not yet scanned.
-const TO_SCAN: &str = "status = 'current' and extents_scanned_at is null and not exists (select 1 from \
-                       document doc where doc.id = genome_dataset.document_id and doc.status = 'retracted')";
+/// The version of the scan, stored with each dataset it read. Raise it when the scan stores something it did
+/// not store before: each dataset an older scan read is then scanned again. 2 keeps the records with a short
+/// END (#546); the scans before it stored no version.
+pub(crate) const SCAN_VERSION: i32 = 2;
+
+/// SQL: whether this version of the scan, or a newer one, read the files of `dataset` (a table or its alias).
+/// An older app that still runs during an upgrade sets the time and no version, so its scan does not count (#565).
+pub(crate) fn scanned_sql(dataset: &str) -> String {
+    format!(
+        "({dataset}.extents_scanned_at is not null and coalesce({dataset}.extents_scan_version, 0) >= {SCAN_VERSION})"
+    )
+}
+
+/// A dataset the backfill may scan: current, its genome-facts document not retracted, not yet scanned by this
+/// version.
+fn to_scan() -> String {
+    format!(
+        "status = 'current' and not {} and not exists (select 1 from document doc \
+         where doc.id = genome_dataset.document_id and doc.status = 'retracted')",
+        scanned_sql("genome_dataset")
+    )
+}
+
+/// Marks a dataset as scanned by this version. The caller read every record of its raw files.
+pub(crate) const MARK_SCANNED: &str =
+    "update genome_dataset set extents_scanned_at = now(), extents_scan_version = $2 where id = $1";
 
 /// Stores the record extents of the datasets imported before the import stored them (#467), or scanned
-/// before the scan kept the records with a short END (#546), so their lookups stop using the 1 Mb
+/// by an older version of the scan ([`SCAN_VERSION`]), so their lookups stop using the 1 Mb
 /// look-back. Safe to repeat and safe when two processes run it: each dataset
 /// is scanned in one transaction under a per-dataset advisory lock (a process that finds it taken skips
-/// the dataset), and `extents_scanned_at` is set only after the files hashed and read, and only while
+/// the dataset), and the dataset is marked as scanned only after the files hashed and read, and only while
 /// the dataset is still one to scan.
 pub async fn backfill_record_extents(pool: &sqlx::PgPool, blobs: &BlobStore) -> Result<Backfill> {
     backfill_record_extents_until(pool, blobs, Arc::new(AtomicBool::new(false))).await
@@ -289,9 +312,10 @@ pub async fn backfill_record_extents_until(
     blobs: &BlobStore,
     cancel: Arc<AtomicBool>,
 ) -> Result<Backfill> {
+    let to_scan = to_scan();
     let todo: Vec<(Uuid, Uuid, Option<String>, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select id, profile_id, encode(vcf_blob, 'hex'), encode(gvcf_blob, 'hex') from genome_dataset \
-         where {TO_SCAN} order by imported_at, id"
+         where {to_scan} order by imported_at, id"
     )))
     .fetch_all(pool)
     .await?;
@@ -307,7 +331,7 @@ pub async fn backfill_record_extents_until(
             .await?;
         let still: Option<i32> = if locked {
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "select 1 from genome_dataset where id = $1 and {TO_SCAN}"
+                "select 1 from genome_dataset where id = $1 and {to_scan}"
             )))
             .bind(dataset_id)
             .fetch_optional(&mut *tx)
@@ -334,13 +358,12 @@ pub async fn backfill_record_extents_until(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let claimed = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "update genome_dataset set extents_scanned_at = now() where id = $1 and {TO_SCAN}"
-        )))
-        .bind(dataset_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        let claimed = sqlx::query(sqlx::AssertSqlSafe(format!("{MARK_SCANNED} and {to_scan}")))
+            .bind(dataset_id)
+            .bind(SCAN_VERSION)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
         if claimed == 0 {
             continue;
         }

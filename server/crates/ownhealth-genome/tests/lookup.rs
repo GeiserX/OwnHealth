@@ -3383,6 +3383,58 @@ async fn a_dataset_scanned_before_the_short_ends_is_scanned_again() -> R {
     Ok(())
 }
 
+/// An app of the version before that finishes its scan while the database is upgraded sets the scan time again,
+/// without the record whose END is short (#565). Its scan does not count: lookups still look back, and the
+/// startup backfill scans the dataset once more.
+#[tokio::test]
+async fn a_scan_the_old_app_finished_during_the_upgrade_is_done_again() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (pos, at, last, bases) = long_ref_deletion();
+    let calls = [VcfRow::new("chr17", pos, &bases, "G", "0/1").block_end(pos)];
+    let block = VcfRow::new("chr17", at - 10, "N", "<NON_REF>", "0/0").block_end(at + 10);
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[block]).await?;
+    let p = e.profile("carmen");
+    // a dataset this version imported is scanned: nothing to do at startup
+    let none = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((none.scanned, none.failed), (0, 0));
+    unscan(&mut c, p).await?;
+    sqlx::query(
+        "update genome_dataset set extents_scanned_at = now(), extents_scan_version = null where profile_id = $1",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+    let before = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_unknown(&before, "not_covered", "gvcf_block", "no_reference_block");
+
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((done.scanned, done.failed), (1, 0));
+    assert_eq!(extents_of(&mut c, p).await?, [("chr17".to_string(), pos, last)]);
+    let after = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_unknown(&after, "not_covered", "gvcf_block", "no_reference_block");
+    let again = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((again.scanned, again.failed), (0, 0));
+    Ok(())
+}
+
+/// The same, read by the startup scan alone.
+#[tokio::test]
+async fn the_startup_scan_does_not_trust_a_scan_without_a_version() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let calls = [VcfRow::new("chr3", 5_000_000, "N", "<DEL>", "0/1").svlen(-2_000_000)];
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[]).await?;
+    let p = e.profile("carmen");
+    sqlx::query("update genome_dataset set extents_scan_version = null where profile_id = $1")
+        .bind(p)
+        .execute(&mut *c)
+        .await?;
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((done.scanned, done.failed), (1, 0));
+    Ok(())
+}
+
 // ------------------------------------------------ findings over open and withheld sites (#471) ----
 
 const NOT_NAMED: &str = "a lookup names no finding";
