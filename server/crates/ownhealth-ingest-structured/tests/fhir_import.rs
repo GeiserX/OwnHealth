@@ -5835,8 +5835,9 @@ async fn a_waiting_printed_result_is_shown_as_it_would_be_accepted() -> R {
     Ok(())
 }
 
-/// A waiting result whose range still stands takes only the flag it is accepted with: the range check that
-/// failed when it was queued is why it waits, so the card keeps it and its reason.
+/// A waiting result queued with no basis whose range still stands takes only the flag it is accepted with: the
+/// range check that failed when it was queued is why it waits, so the card keeps it and its reason. One queued
+/// with its basis was judged then, so a check that no longer holds goes with the flag it told of.
 #[tokio::test]
 async fn a_waiting_result_with_the_same_range_keeps_the_check_it_waits_for() -> R {
     ownhealth_ingest_structured::register_judge();
@@ -5845,27 +5846,33 @@ async fn a_waiting_result_with_the_same_range_keeps_the_check_it_waits_for() -> 
     let fam = family(&mut tx).await?;
     let failed =
         json!([{"name": "range", "ok": false, "reason": "range_parse", "detail": "unit inside the range cell"}]);
-    let mut card = Map::new();
-    card.insert("reasons".into(), json!(["range_parse"]));
-    card.insert(
-        "payload".into(),
-        json!({
-            "observation": {
-                "profile_id": fam.profile("alex"), "printed_name": "syntheticwaiting", "printed_value": "185",
-                "printed_unit": "mg/dL", "printed_ref_range": "< 170 mg/dl", "value_num": "185",
-                "alias_group": "syntheticwaiting", "unit_ucum": "mg/dL",
-                "derivation_version": "v", "effective_at": "2025-05-10T12:00:00Z",
-            },
-            "src": {"kind": "manual", "profile_id": fam.profile("alex")},
-            "checks": failed.clone(),
-        }),
-    );
-    let reader: Option<&ownhealth_core::access::Permission> = None;
-    ownhealth_normalize::show_held_judgement(&mut tx, reader, &mut card).await?;
-    let payload = &card["payload"];
-    assert_eq!(payload["observation"]["interpretation"], "H");
-    assert_eq!(payload["checks"], failed);
-    assert_eq!(card["reasons"], json!(["range_parse"]));
+    for (basis, keeps) in [
+        (Value::Null, true),
+        (json!({"source": "printed", "unit": "mg/dL", "lang": "es"}), false),
+    ] {
+        let mut card = Map::new();
+        card.insert("reasons".into(), json!(["range_parse"]));
+        card.insert(
+            "payload".into(),
+            json!({
+                "observation": {
+                    "profile_id": fam.profile("alex"), "printed_name": "syntheticwaiting", "printed_value": "185",
+                    "printed_unit": "mg/dL", "printed_ref_range": "< 170 mg/dl", "value_num": "185",
+                    "alias_group": "syntheticwaiting", "unit_ucum": "mg/dL", "ref_basis": basis,
+                    "derivation_version": "v", "effective_at": "2025-05-10T12:00:00Z",
+                },
+                "src": {"kind": "manual", "profile_id": fam.profile("alex")},
+                "checks": failed.clone(),
+            }),
+        );
+        let reader: Option<&ownhealth_core::access::Permission> = None;
+        ownhealth_normalize::show_held_judgement(&mut tx, reader, &mut card).await?;
+        let payload = &card["payload"];
+        assert_eq!(payload["observation"]["interpretation"], "H");
+        let waits_for = if keeps { json!(["range_parse"]) } else { json!([]) };
+        assert_eq!(card["reasons"], waits_for, "{payload}");
+        assert_eq!(payload["checks"] == failed, keeps, "{payload}");
+    }
     Ok(())
 }
 

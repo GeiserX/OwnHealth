@@ -139,8 +139,8 @@ struct WithheldReasons {
 }
 
 /// Give a waiting result the range, flag and range checks accepting it now would store, when its range is no
-/// longer the one it was queued with. One whose range still stands takes only the flag: a range check that
-/// failed when it was queued is why it waits, so it stays.
+/// longer the one it was queued with. One queued with no basis, whose range still stands, takes only the flag:
+/// nothing says how its range was judged then, and a range check that failed is why it waits, so it stays.
 async fn show_current_range(
     conn: &mut PgConnection,
     row: &mut Map<String, Value>,
@@ -163,6 +163,7 @@ async fn show_current_range(
     if (was.ref_low, was.ref_high, &was.printed_ref_range, &was.ref_applies)
         == (now.ref_low, now.ref_high, &now.printed_ref_range, &now.ref_applies)
         && says(&was) == says(&now)
+        && (was.ref_basis.is_none() || was.interpretation == now.interpretation)
     {
         if was.interpretation != now.interpretation
             && let Some(observation) = row.get_mut("observation").and_then(Value::as_object_mut)
