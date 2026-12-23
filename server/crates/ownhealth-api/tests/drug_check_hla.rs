@@ -1,0 +1,113 @@
+//! An HLA gene has a row per tested marker, and a drug is tied to one marker of the gene. The drug check answers
+//! with that one, whatever other markers the file holds. All data is made up.
+
+use ownhealth_core::access::all_scopes;
+use ownhealth_core::blobs::BlobStore;
+use ownhealth_core::demo::create_rivera_family;
+use ownhealth_core::testing::TestDb;
+use ownhealth_genome::{fact_id, synthetic};
+use ownhealth_rules::check_drug;
+use serde_json::{Value, json};
+
+type R = anyhow::Result<()>;
+
+/// The marker CPIC ties to allopurinol.
+const OWN: &str = "HLA-B*58:01";
+/// Two markers of other drugs. The ids sort one before the row of `OWN` and one after it.
+const OTHERS: [&str; 2] = ["HLA-B*57:01", "HLA-B*15:02"];
+
+fn id(marker: &str) -> String {
+    fact_id("hla", "HLA-B", marker)
+}
+
+fn hla(marker: &str, present: bool) -> Value {
+    json!({
+        "id": id(marker),
+        "category": "hla",
+        "gene": "HLA-B",
+        "value": {
+            "alleles": ["HLA-B*58:01", "HLA-B*44:02"],
+            "marker": marker,
+            "present": present,
+            "call_state": if present { "alt" } else { "ref" },
+        },
+        "summary": "Made up.",
+        "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": "medium", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    })
+}
+
+/// The answer for allopurinol of an adult whose file holds `facts`, and the source of the row of `OWN`.
+async fn allopurinol(facts: &[Value]) -> anyhow::Result<(Value, Option<String>)> {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    let alex = fam.profile("alex");
+    let mut doc = synthetic::sam_facts();
+    doc["facts"] = json!(facts);
+    let name = "genome-facts.json";
+    synthetic::seed_genome(&mut c, &blobs, fam.household_id, alex, &doc, &[], name, None).await?;
+    let own = sqlx::query_scalar("select src_id from genome_finding where fact_id = $1")
+        .bind(id(OWN))
+        .fetch_optional(&mut *c)
+        .await?;
+    let out = check_drug(&mut c, alex, "allopurinol", &all_scopes(), "en", None).await?;
+    Ok((out, own))
+}
+
+/// The call state and the source of the HLA-B row in the answer.
+fn answer(out: &Value) -> (Option<&str>, Option<&str>) {
+    let row = out["pgx"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["gene"] == "HLA-B");
+    (
+        row.and_then(|r| r["call_state"].as_str()),
+        row.and_then(|r| r["src"].as_str()),
+    )
+}
+
+#[tokio::test]
+async fn a_normal_marker_of_another_drug_does_not_hide_a_positive_one() -> R {
+    assert!(
+        id(OTHERS[0]) < id(OWN) && id(OWN) < id(OTHERS[1]),
+        "one row on each side"
+    );
+    let mut wrong = Vec::new();
+    for other in OTHERS {
+        let (out, own) = allopurinol(&[hla(OWN, true), hla(other, false)]).await?;
+        assert!(own.is_some());
+        if answer(&out) != (Some("alt"), own.as_deref()) {
+            wrong.push(format!("next to a normal {other}: {}", out["pgx"]));
+        }
+    }
+    assert!(wrong.is_empty(), "the positive {OWN} does not answer: {wrong:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_positive_marker_brings_the_recommendation_for_it() -> R {
+    let (out, _) = allopurinol(&[hla(OWN, true)]).await?;
+    assert_eq!(answer(&out).0, Some("alt"));
+    let quotes: Vec<&str> = out["guidance"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g["quote"].as_str())
+        .collect();
+    let snapshot = ownhealth_rules::cpic_snapshot()?;
+    let positive: Vec<&str> = snapshot["recommendations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["lookupkey"]["HLA-B"] == "*58:01 positive")
+        .filter_map(|r| r["drugrecommendation"].as_str())
+        .collect();
+    assert_eq!(positive.len(), 1, "CPIC has one text for a positive marker");
+    assert_eq!(quotes, positive, "{out}");
+    Ok(())
+}
