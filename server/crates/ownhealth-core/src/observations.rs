@@ -1327,6 +1327,15 @@ pub async fn correct_observation(
     if previous.document_id.is_some() || !matches!(previous.source_kind.as_str(), "self_reported" | "agent_written") {
         crate::dedup::link_observation(&mut tx, saved.id, &previous.src_id, previous.document_id).await?;
     }
+    // a received range was picked for the sex and age the source row was judged with, and only a
+    // re-derivation picks it again
+    if replacement
+        .ref_basis
+        .as_ref()
+        .is_some_and(|b| b.source == BoundsSource::Received)
+    {
+        crate::jobs::follow_rederivation(&mut tx, replacement.profile_id).await?;
+    }
     tx.commit().await?;
     Ok(saved)
 }

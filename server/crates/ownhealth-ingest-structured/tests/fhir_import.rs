@@ -5317,3 +5317,142 @@ async fn a_value_only_correction_keeps_the_fhir_instant_for_the_duplicate_check(
     }
     Ok(())
 }
+
+/// A glucose of 60 mg/dL sent with a range for each sex: normal for a man (up to 80), high for a woman
+/// (up to 40).
+fn glucose_by_sex(id: &str) -> Value {
+    let range = |code: &str, high: f64| {
+        json!({"high": ucum(high, "mg/dL", "mg/dL"),
+            "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": code}]}]})
+    };
+    let mut sent = glucose(id, 60.0, json!([range("248153007", 80.0), range("248152002", 40.0)]));
+    sent["code"]["text"] = json!("Glucose");
+    sent
+}
+
+/// Correct the sex at birth of `profile` to female, and queue the re-derivation, as the identity route
+/// does.
+async fn correct_sex(conn: &mut PgConnection, profile: Uuid) -> R {
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(profile)
+        .execute(&mut *conn)
+        .await?;
+    ownhealth_core::jobs::enqueue_after_commit(
+        conn,
+        "normalize.rederive",
+        &json!({"profile_id": profile.to_string()}),
+        &format!("normalize.rederive:identity:{profile}"),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Run the next queued re-derivation as a worker does: claimed, run, completed. False when none waits.
+async fn rederive_next(pool: &sqlx::PgPool) -> anyhow::Result<bool> {
+    let kinds = ["normalize.rederive".to_string()];
+    let Some(job) = ownhealth_core::jobs::claim(pool, "core", "synthetic-worker", Some(&kinds)).await? else {
+        return Ok(false);
+    };
+    let profile = job.payload["profile_id"].as_str().map(Uuid::parse_str).transpose()?;
+    let mut tx = pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, profile, None).await?;
+    tx.commit().await?;
+    anyhow::ensure!(
+        ownhealth_core::jobs::complete(pool, &job, "synthetic-worker", None).await?,
+        "the job lost its lease"
+    );
+    Ok(true)
+}
+
+/// Issue 572: a correction by hand keeps the range the source sent, and the re-derivation that picks it
+/// for a corrected sex has already listed the row this correction replaces. It skips that row and does
+/// not see the new one, so another re-derivation must follow.
+#[tokio::test]
+async fn a_value_corrected_while_results_are_judged_again_gets_the_range_for_the_corrected_sex() -> R {
+    use ownhealth_core::observations::{correct_observation, get_observation_for_profile};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualBuildIn, prepare_manual_observation};
+    let env = Env::new().await?;
+    let pool = env.db.pool.clone();
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (reviewer, alex) = (fam.user("alex"), fam.profile("alex"));
+    let sent = glucose_by_sex("synthetic-corrected-meanwhile");
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "corrected-meanwhile", "urn:labnorte", &sent).await?;
+    let row = review::accept(&mut tx, held[0].id, reviewer, None).await?[0];
+    tx.commit().await?;
+    while rederive_next(&pool).await? {}
+    let mut tx = env.tx().await?;
+    correct_sex(&mut tx, alex).await?;
+    tx.commit().await?;
+
+    let mut entry = env.tx().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *entry)
+        .await?;
+    let previous = get_observation_for_profile(&mut entry, alex, row)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the accepted row"))?;
+    let timing = previous.timing();
+    let prepared = prepare_manual_observation(
+        &mut entry,
+        &ManualBuildIn {
+            profile_id: alex,
+            user_id: reviewer,
+            name: &previous.printed_name,
+            value: "65",
+            value_cmp: None,
+            unit: Some("mg/dL"),
+            ref_low: None,
+            ref_high: None,
+            ref_text: None,
+            timing,
+            category: None,
+            loinc: None,
+            value_code: None,
+            previous: Some(&previous),
+            reproductive_facts: true,
+            clear_range: false,
+        },
+    )
+    .await?;
+    let saved = correct_observation(
+        &mut entry,
+        &previous,
+        prepared.observation,
+        &SrcRef::New(SrcIn::manual(Some(reviewer))),
+        "corrected",
+        reviewer,
+        &timing,
+    )
+    .await?;
+    assert_eq!(bounds(&mut entry, saved.id).await?.2, Some(80.0), "the range it had");
+    let worker = pool.clone();
+    let judging = tokio::spawn(async move { rederive_next(&worker).await });
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&pool)
+            .await?;
+            if waits || judging.is_finished() {
+                return anyhow::Ok(waits);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    entry.commit().await?;
+    judging.await??;
+    while rederive_next(&pool).await? {}
+    assert!(waited, "the re-derivation did not wait for the correction");
+
+    let mut conn = pool.acquire().await?;
+    let current = current_of(&mut conn, row).await?.0;
+    let (flag, _, high, basis) = bounds(&mut conn, current).await?;
+    assert_eq!((flag.as_deref(), high), (Some("H"), Some(40.0)), "{basis}");
+    Ok(())
+}

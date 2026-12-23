@@ -809,13 +809,7 @@ pub async fn set_identity(
         .execute(&mut *conn)
         .await?;
     if (before.birth_date, &before.sex_at_birth) != (after.birth_date, &after.sex_at_birth) {
-        ownhealth_core::jobs::enqueue_after_commit(
-            &mut *conn,
-            "normalize.rederive",
-            &serde_json::json!({"profile_id": profile_id.to_string()}),
-            &format!("normalize.rederive:identity:{profile_id}"),
-        )
-        .await?;
+        ownhealth_core::jobs::enqueue_rederivation(&mut *conn, profile_id).await?;
     }
     Ok((before, after))
 }
