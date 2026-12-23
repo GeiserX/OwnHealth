@@ -1085,24 +1085,17 @@ fn merge<S, T>(
     pos: impl Fn(&T) -> i64,
     mut each: impl FnMut(&S, T),
 ) -> Result<()> {
-    let mut heads = Vec::with_capacity(sources.len());
-    for source in sources.iter_mut() {
-        heads.push(next(source)?);
-    }
-    loop {
-        let first = heads
-            .iter()
-            .enumerate()
-            .filter_map(|(i, head)| head.as_ref().map(|item| (pos(item), i)))
-            .min();
-        let Some((_, i)) = first else {
-            return Ok(());
-        };
-        if let Some(item) = heads[i].take() {
-            each(&sources[i], item);
+    let mut all = Vec::new();
+    for (i, source) in sources.iter_mut().enumerate() {
+        while let Some(item) = next(source)? {
+            all.push((pos(&item), i, item));
         }
-        heads[i] = next(&mut sources[i])?;
     }
+    all.sort_by_key(|(at, i, _)| (*at, *i));
+    for (_, i, item) in all {
+        each(&sources[i], item);
+    }
+    Ok(())
 }
 
 /// The calls of one file in the open parts of a region, under one of the names it has for the chromosome.

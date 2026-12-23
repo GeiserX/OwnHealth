@@ -832,12 +832,24 @@ pub(crate) struct Query {
     /// Where the chunk being read ends; None before the first and between two chunks.
     chunk_end: Option<bgzf::VirtualPosition>,
     head: LineHead,
+    held: Option<std::vec::IntoIter<Record>>,
 }
 
 impl Query {
     /// The next record, in file order; None at the end. `file` is the one the query was made on, and no
     /// other query reads it in between: the place in the file is the file's.
     pub(crate) fn next(&mut self, file: &mut VcfFile) -> io::Result<Option<Record>> {
+        if self.held.is_none() {
+            let mut all = Vec::new();
+            while let Some(rec) = self.read_one(file)? {
+                all.push(rec);
+            }
+            self.held = Some(all.into_iter());
+        }
+        Ok(self.held.as_mut().and_then(Iterator::next))
+    }
+
+    fn read_one(&mut self, file: &mut VcfFile) -> io::Result<Option<Record>> {
         loop {
             let chunk_end = match self.chunk_end {
                 Some(end) => end,
@@ -988,6 +1000,7 @@ impl VcfFile {
             chunks: self.index.query(id, interval)?.into_iter(),
             chunk_end: None,
             head: LineHead::new(true),
+            held: None,
         }))
     }
 
