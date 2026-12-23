@@ -978,14 +978,22 @@ async fn cgm_replay_waits_for_the_profile_delete_lock_before_the_export_key() ->
     tokio::pin!(replay);
     let wait_query = async {
         loop {
-            let query: Option<String> = sqlx::query_scalar(
-                "select query from pg_stat_activity where datname = current_database()
+            let waiter: Option<i32> = sqlx::query_scalar(
+                "select pid from pg_stat_activity where datname = current_database()
                  and $1 = any(pg_blocking_pids(pid))",
             )
             .bind(blocker)
             .fetch_optional(&env.db.pool)
             .await?;
-            if let Some(query) = query {
+            // Read the text after the wait was seen: one read of both can pair the wait with the
+            // statement before it, because PostgreSQL copies the text first.
+            if let Some(waiter) = waiter
+                && let Some(query) =
+                    sqlx::query_scalar::<_, String>("select query from pg_stat_activity where pid = $1")
+                        .bind(waiter)
+                        .fetch_optional(&env.db.pool)
+                        .await?
+            {
                 return anyhow::Ok(query);
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
