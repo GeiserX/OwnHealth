@@ -151,7 +151,7 @@ pub enum HlaEvidence {
 
 /// CPIC can name the marker without its gene. Only an exact positive
 /// statement supplies a call. Other positive claims can still rule out absence.
-fn phenotype_claim(gene: &str, target: &str, text: Option<&str>, own: bool, other_positive: bool) -> HlaEvidence {
+fn phenotype_claim(gene: &str, target: &str, text: Option<&str>) -> HlaEvidence {
     use HlaEvidence::{Ambiguous, Different, Negative, NoCall, Positive};
     let label = text
         .unwrap_or_default()
@@ -160,13 +160,10 @@ fn phenotype_claim(gene: &str, target: &str, text: Option<&str>, own: bool, othe
         .join(" ")
         .to_ascii_lowercase();
     let matches = |name: &str| normalize_hla_marker(gene, name).is_some_and(|m| m.canonical == target);
-    if label == "positive" && other_positive {
-        return Different;
-    }
     if label == "negative" || label.strip_suffix(" negative").is_some_and(matches) {
         return Negative;
     }
-    if (label == "positive" && own) || label.strip_suffix(" positive").is_some_and(matches) {
+    if label.strip_suffix(" positive").is_some_and(matches) {
         return Positive;
     }
     if !label.split(|c: char| !c.is_alphanumeric()).any(|w| w == "positive") {
@@ -201,23 +198,33 @@ pub fn hla_evidence(
         Value::Array(a) => a.iter().map(read).max(),
         _ => Some(read(v)),
     });
-    let diplotype = field("diplotype")
+    let typed_pair = field("diplotype")
         .map(read)
         .or_else(|| diplotype.map(|d| parts(gene, target, Some(d))));
-    let typing = [alleles, diplotype, field("haplotype").map(read)];
+    let typing = [alleles, typed_pair, field("haplotype").map(read)];
     let possible = typing.iter().flatten().any(|p| *p != Part::Different);
     let named = value.get("marker");
     let marker = named
         .and_then(Value::as_str)
         .and_then(|m| normalize_hla_marker(gene, m));
     let own = marker.as_ref().is_some_and(|m| m.canonical == target);
-    let claim = phenotype_claim(
-        gene,
-        target,
-        phenotype.or_else(|| value["phenotype"].as_str()),
-        own,
-        !own && marker.is_some() && value["present"] == true,
-    );
+    let phenotype = phenotype.or_else(|| value["phenotype"].as_str());
+    let claim = if phenotype.is_some_and(|p| p.trim().eq_ignore_ascii_case("positive")) {
+        // A bare positive can exclude another marker only if the named call
+        // is consistent. The second read always has own == true.
+        if own {
+            Positive
+        } else if marker
+            .as_ref()
+            .is_some_and(|m| hla_evidence(gene, &m.canonical, value, stored, phenotype, diplotype) == Positive)
+        {
+            Different
+        } else {
+            Ambiguous
+        }
+    } else {
+        phenotype_claim(gene, target, phenotype)
+    };
     let positive = claim == Positive;
     if claim == Ambiguous && !(own && value["present"] == true) {
         return Ambiguous;
