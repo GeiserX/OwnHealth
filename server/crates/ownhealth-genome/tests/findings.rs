@@ -877,8 +877,8 @@ async fn a_withheld_positive_changes_none_of_the_marker_pairs() -> R {
     for (hidden, gate) in [(&hidden, closed()), (&carrier, Gate::new(false, true))] {
         for a in &cases {
             for b in &cases {
-                let plain = drug_rows(vec![a.clone(), b.clone()], &ids, &gate);
-                let extra = drug_rows(vec![a.clone(), hidden.clone(), b.clone()], &ids, &gate);
+                let plain = drug_rows(vec![a.clone(), b.clone()], &ids, &gate, |_| 1);
+                let extra = drug_rows(vec![a.clone(), hidden.clone(), b.clone()], &ids, &gate, |_| 1);
                 assert_eq!(plain.len(), 2);
                 assert_eq!(extra.len(), 2);
                 for (expected, actual) in plain.iter().zip(&extra) {
@@ -912,7 +912,12 @@ async fn a_childs_withheld_row_supplies_no_quote() -> R {
     carrier.fact.0["drug_guidance"][0]["recommendation"] = json!("Withheld text");
     let ids = [own.dataset_id].into_iter().collect();
     for (minor, text) in [(true, "Visible text"), (false, "Withheld text")] {
-        let rows = drug_rows(vec![own.clone(), carrier.clone()], &ids, &Gate::new(false, minor));
+        let rows = drug_rows(
+            vec![own.clone(), carrier.clone()],
+            &ids,
+            &Gate::new(false, minor),
+            |_| 1,
+        );
         assert_eq!(rows.len(), 1, "minor {minor}");
         assert_eq!(
             rows[0].fact.0["drug_guidance"][0]["recommendation"], text,

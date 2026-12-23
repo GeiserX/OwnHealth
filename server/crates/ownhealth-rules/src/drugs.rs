@@ -611,7 +611,7 @@ pub async fn check_drug(
     let mut pgx = Vec::new();
     let mut findings: Vec<(String, Finding)> = Vec::new();
     // DPWG rows of each kept finding's own drug_guidance (the genome crate keeps only this drug's), by the
-    // finding's place in `findings`
+    // finding's place in `findings`, and the source of their text
     let mut file_guidance = Vec::new();
     let mut dpwg = BTreeSet::new();
     let mut negative_marker = false;
@@ -1164,7 +1164,7 @@ pub async fn check_drug(
             .iter()
             .filter_map(|p| p["gene"].as_str())
             .filter(|g| !dpwg.contains(g) && !held_dpwg.iter().any(|&at| findings[at].0 == *g))
-            .filter(|g| !guarded || !file_guidance.iter().any(|(at, _)| findings[*at].0 == *g))
+            .filter(|g| !guarded || !file_guidance.iter().any(|(at, ..)| findings[*at].0 == *g))
             .collect();
         uncovered.dedup();
         if !uncovered.is_empty() {

@@ -1177,3 +1177,140 @@ async fn a_hidden_file_lends_no_text_and_is_not_named() -> R {
     }
     Ok(())
 }
+
+/// Store the text of the one entry of a file as the object form, which the importer does not write.
+async fn store_text(e: &Asked, src: &str, text: &Value) -> R {
+    let mut tx = e.db.pool.begin().await?;
+    sqlx::query("alter table genome_finding disable trigger genome_finding_lifecycle")
+        .execute(&mut *tx)
+        .await?;
+    let set = "update genome_finding set fact = jsonb_set(fact, '{drug_guidance,0,recommendation}', $2) \
+               where src_id = $1";
+    let done = sqlx::query(set).bind(src).bind(text).execute(&mut *tx).await?;
+    assert_eq!(done.rows_affected(), 1);
+    sqlx::query("alter table genome_finding enable trigger genome_finding_lifecycle")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A newer file whose entry has no usable text does not hide the text of an older one, and the quoted version is
+/// the one of the file that gave the text. A newer usable text still wins.
+#[tokio::test]
+async fn a_newer_file_without_a_usable_text_hides_no_older_text() -> R {
+    use ownhealth_genome::pgx_for_drug;
+    let newer = [
+        (Value::Null, false),
+        (json!(""), false),
+        (json!(" \n "), false),
+        (json!({"text": Value::Null}), false),
+        (json!({"text": ""}), false),
+        (json!({"text": " \n "}), false),
+        (json!("Newer text"), true),
+        (json!({"text": "Newer text"}), true),
+    ];
+    for (drug, code, gene, fact) in [
+        ("allopurinol", "RxNorm:519", "HLA-B", hla(OWN, true)),
+        ("codeine", "RxNorm:2670", "CYP2D6", cyp2d6()),
+    ] {
+        // the newer file has another usable text: of another guideline, or for another drug
+        for beside in [None, Some((drug, "CPIC")), Some(("another-drug", "DPWG"))] {
+            for (text, usable) in &newer {
+                if beside.is_some() && *text != "" && *text != "Newer text" {
+                    continue;
+                }
+                let e = Asked::new().await?;
+                let old = e.seed(&text_file(&fact, drug, "high", "Older text", "2026-09")).await?;
+                let mut doc = text_file(&fact, drug, "medium", "", "2026-12");
+                let entries = &mut doc["facts"][0]["drug_guidance"];
+                match text {
+                    Value::Null => entries[0] = json!({"drug":drug,"source":"DPWG","level":"A"}),
+                    Value::String(_) => entries[0]["recommendation"] = text.clone(),
+                    _ => {}
+                }
+                if let (Some((drug, source)), Some(all)) = (beside, entries.as_array_mut()) {
+                    all.push(json!({"drug":drug,"source":source,"level":"A","recommendation":"Beside text"}));
+                }
+                let new = e.seed(&doc).await?;
+                if text.is_object() {
+                    store_text(&e, &new, text).await?;
+                }
+                let (out, _) = e.ask(drug).await?;
+                let what = format!("{drug} {beside:?} {text}: {out}");
+                let (want, version) = if *usable {
+                    (("Newer text", json!([old, new])), "2026-12")
+                } else {
+                    (("Older text", json!([old])), "2026-09")
+                };
+                assert_eq!(file_quotes(&out), [want], "{what}");
+                assert!(!out["not_assessed"].to_string().contains("DPWG"), "{what}");
+                let mut c = e.db.pool.acquire().await?;
+                let rows = pgx_for_drug(&mut c, e.fam.profile("alex"), code, None).await?;
+                let versions: Vec<_> = rows
+                    .iter()
+                    .filter(|r| r["gene"] == gene)
+                    .map(|r| &r["guidance_cpic_version"])
+                    .collect();
+                assert!(
+                    !versions.is_empty() && versions.iter().all(|v| **v == version),
+                    "{what} {versions:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// When no file has a usable text, the answer still says that it is missing.
+#[tokio::test]
+async fn no_usable_text_in_any_file_is_said_to_be_missing() -> R {
+    for (drug, fact) in [("allopurinol", hla(OWN, true)), ("codeine", cyp2d6())] {
+        let e = Asked::new().await?;
+        let a = e.seed(&text_file(&fact, drug, "high", " ", "2026-09")).await?;
+        let b = e.seed(&text_file(&fact, drug, "medium", "", "2026-12")).await?;
+        let (out, audits) = e.ask(drug).await?;
+        assert!(file_quotes(&out).is_empty(), "{drug}: {out}");
+        assert!(out["not_assessed"].to_string().contains("DPWG"), "{drug}: {out}");
+        for srcs in &audits {
+            assert!(srcs.contains(&a) && !srcs.contains(&b), "{drug}: {srcs:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A newer file with the same result but no entry for the drug leaves the older text, with the older version.
+#[tokio::test]
+async fn a_newer_file_without_an_entry_for_the_drug_hides_no_older_text() -> R {
+    use ownhealth_genome::pgx_for_drug;
+    for (drug, code, gene, fact) in [
+        ("allopurinol", "RxNorm:519", "HLA-B", hla(OWN, true)),
+        ("codeine", "RxNorm:2670", "CYP2D6", cyp2d6()),
+    ] {
+        for empty in [false, true] {
+            let old = text_file(&fact, drug, "high", "Older text", "2026-09");
+            let mut new = text_file(&fact, "another-drug", "medium", "Other text", "2026-12");
+            if empty {
+                new["facts"][0]["drug_guidance"] = json!([]);
+            }
+            for old_first in [true, false] {
+                let e = Asked::new().await?;
+                let (first, second) = if old_first { (&old, &new) } else { (&new, &old) };
+                let srcs = [e.seed(first).await?, e.seed(second).await?];
+                let own = &srcs[usize::from(!old_first)];
+                let (out, _) = e.ask(drug).await?;
+                let what = format!("{drug} {empty} {old_first}: {out}");
+                assert_eq!(file_quotes(&out), [("Older text", json!([own]))], "{what}");
+                let mut c = e.db.pool.acquire().await?;
+                let rows = pgx_for_drug(&mut c, e.fam.profile("alex"), code, None).await?;
+                let row = rows.iter().find(|r| r["gene"] == gene && r["src"] == **own);
+                assert_eq!(
+                    row.map(|r| &r["guidance_cpic_version"]),
+                    Some(&json!("2026-09")),
+                    "{what}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
