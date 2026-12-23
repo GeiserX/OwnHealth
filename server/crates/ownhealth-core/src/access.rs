@@ -201,14 +201,23 @@ impl Profile {
     }
 
     pub fn age_on(&self, on: NaiveDate) -> Option<i32> {
-        let b = self.birth_date?;
-        let before_birthday = (on.month(), on.day()) < (b.month(), b.day());
-        Some(on.year() - b.year() - i32::from(before_birthday))
+        age_on(self.birth_date, on)
     }
 
     pub fn is_minor(&self, on: NaiveDate, age_of_majority: i32) -> bool {
-        self.age_on(on).is_some_and(|a| a < age_of_majority)
+        is_minor(self.birth_date, on, age_of_majority)
     }
+}
+
+fn age_on(birth_date: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
+    let b = birth_date?;
+    let before_birthday = (on.month(), on.day()) < (b.month(), b.day());
+    Some(on.year() - b.year() - i32::from(before_birthday))
+}
+
+/// [`Profile::is_minor`] for a reader that holds only the birth date.
+pub fn is_minor(birth_date: Option<NaiveDate>, on: NaiveDate, age_of_majority: i32) -> bool {
+    age_on(birth_date, on).is_some_and(|a| a < age_of_majority)
 }
 
 #[derive(Debug, Clone, PartialEq)]

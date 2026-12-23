@@ -98,8 +98,8 @@ fn sensitive_rows(reach: ExportReach) -> Vec<(&'static str, String)> {
             format!("{LABELLED} and t.category in ({})", quoted(&results)),
         ));
     }
-    if !reach.sensitive_genome {
-        out.push(("genome_finding", "t.sensitive".into()));
+    if let Some(hidden) = reach.hidden_genome() {
+        out.push(("genome_finding", hidden.into()));
     }
     out
 }
@@ -179,17 +179,18 @@ impl Withheld {
                 }
             }
         }
-        if !reach.sensitive_genome {
-            let events: Vec<Uuid> =
-                sqlx::query_scalar("select id from genome_event where profile_id = $1 and sensitive")
-                    .bind(profile)
-                    .fetch_all(&mut *conn)
-                    .await?;
+        if let Some(flagged) = reach.hidden_genome() {
+            let events: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "select id from genome_event where profile_id = $1 and {flagged}"
+            )))
+            .bind(profile)
+            .fetch_all(&mut *conn)
+            .await?;
             out.rows.extend(events.iter().map(Uuid::to_string));
-            let facts: Vec<String> = sqlx::query_scalar(
-                "select fact_id from genome_finding where profile_id = $1 and sensitive
-                 union select fact_id from genome_event where profile_id = $1 and sensitive and fact_id is not null",
-            )
+            let facts: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "select fact_id from genome_finding where profile_id = $1 and {flagged}
+                 union select fact_id from genome_event where profile_id = $1 and {flagged} and fact_id is not null"
+            )))
             .bind(profile)
             .fetch_all(&mut *conn)
             .await?;
@@ -411,7 +412,7 @@ impl Withheld {
                 return None;
             }
             // how many facts the rules left out as sensitive
-            "state_snapshot" => {
+            "state_snapshot" if !reach.counts_sensitive() => {
                 if let Some(withheld) = row.pointer_mut("/body/withheld").filter(|w| w.is_object()) {
                     *withheld = match withheld["minor_rule"].as_i64() {
                         Some(minor) if minor != 0 => json!({"sensitive": 0, "minor_rule": minor}),
@@ -420,7 +421,7 @@ impl Withheld {
                 }
             }
             // how many sensitive facts an earlier read left out
-            "audit_event" => {
+            "audit_event" if !reach.counts_sensitive() => {
                 if let Some(withheld) = row.get_mut("withheld").and_then(Value::as_object_mut) {
                     if withheld.contains_key("sensitive") {
                         withheld.insert("sensitive".into(), json!(0));
@@ -430,7 +431,7 @@ impl Withheld {
                     }
                 }
             }
-            "review_item" | "src" => {}
+            "state_snapshot" | "audit_event" | "review_item" | "src" => {}
             _ => {
                 if let Some(fields) = row.as_object_mut() {
                     self.unlink(fields);

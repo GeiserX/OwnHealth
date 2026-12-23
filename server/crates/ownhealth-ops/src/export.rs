@@ -21,6 +21,7 @@ use std::io::{self, Read, Seek, Write};
 
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use futures::TryStreamExt;
+use ownhealth_core::access;
 use ownhealth_core::blobs::{BlobError, BlobOwner, BlobStore};
 use ownhealth_core::cycle_reach::ProfileIds;
 use ownhealth_core::family::{self, FamilyCondition};
@@ -85,6 +86,10 @@ const PATIENT_FIELD: [&str; 4] = [
     "FamilyMemberHistory",
     "Immunization",
 ];
+/// What the manifest of every minor's archive says, with or without genome data.
+const MINOR_GENOME: &str = "Until the age of majority, an archive holds no original genome file, and no sensitive, \
+    adult-onset or carrier genome finding.";
+
 const GENOME_FILES: [(&str, &str); 4] = [
     ("facts_blob", "genome-facts.json"),
     ("vcf_blob", "genome.vcf.gz"),
@@ -496,6 +501,10 @@ pub struct ExportReach {
     /// The same for the genome (`read:genome`): sensitive findings and changes, and the genome files,
     /// which hold them all.
     pub sensitive_genome: bool,
+    /// Whether the person is a minor. The exporter sets it from the profile (`for_person`), whatever
+    /// the caller asks for: nobody reads a minor's sensitive, adult-onset and carrier findings, nor the
+    /// genome files, which hold them.
+    pub minor: bool,
 }
 
 impl ExportReach {
@@ -509,6 +518,7 @@ impl ExportReach {
         sensitive_records: true,
         sensitive_summary: true,
         sensitive_genome: true,
+        minor: false,
     };
 
     /// What the caller's own grant reads (`Permission::own_has`, as a change needs it).
@@ -523,7 +533,38 @@ impl ExportReach {
             sensitive_records: own.may_read_sensitive("read:records"),
             sensitive_summary: own.may_read_sensitive("read:summary"),
             sensitive_genome: own.may_read_sensitive("read:genome"),
+            minor: false,
         }
+    }
+
+    /// The same reach on this person's data: a minor's genome opens as if no one read the sensitive part.
+    fn for_person(self, minor: bool) -> ExportReach {
+        ExportReach {
+            sensitive_genome: self.sensitive_genome && !minor,
+            minor,
+            ..self
+        }
+    }
+
+    /// The findings and the ClinVar changes this archive leaves out, as a condition on their flags.
+    fn hidden_genome(self) -> Option<&'static str> {
+        if self.minor {
+            Some("(sensitive or adult_onset or carrier)")
+        } else if !self.sensitive_genome {
+            Some("sensitive")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the caller may know how many sensitive facts a read left out. A minor's genome findings
+    /// have a count of their own (`minor_rule`), which the app shows too.
+    fn counts_sensitive(self) -> bool {
+        ExportReach {
+            sensitive_genome: self.sensitive_genome || self.minor,
+            ..self
+        }
+        .reads_all_sensitive()
     }
 
     /// Whether the caller may read a sensitive result of `category`, by the rule of every other read.
@@ -693,6 +734,7 @@ pub async fn export_profile_for<W: Write + Seek>(
     }
     type ProfileRow = (
         Uuid,
+        Uuid,
         String,
         String,
         Option<NaiveDate>,
@@ -701,14 +743,16 @@ pub async fn export_profile_for<W: Write + Seek>(
         Option<String>,
     );
     let prof: Option<ProfileRow> = sqlx::query_as(
-        "select id, slug, display_name, birth_date, sex_at_birth, deceased, country from profile where id = $1",
+        "select id, household_id, slug, display_name, birth_date, sex_at_birth, deceased, country from profile where id = $1",
     )
     .bind(profile_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((pid, slug, display_name, birth, sex, deceased, country)) = prof else {
+    let Some((pid, household, slug, display_name, birth, sex, deceased, country)) = prof else {
         return Err(Error::NotFound("profile not found".into()));
     };
+    let majority = access::majority(&mut *conn, household).await?;
+    let reach = reach.for_person(access::is_minor(birth, access::today(), majority));
     let mut hidden = ProfileIds::hidden(&mut *conn, profile_id, reach.cycle).await?;
     // A document the reach does not open, by the file route's own rule: the file and every line
     // naming it stay out.
@@ -1633,7 +1677,7 @@ pub async fn export_profile_for<W: Write + Seek>(
     let versions: Vec<i32> = sqlx::query_scalar("select version from schema_migrations order by version")
         .fetch_all(&mut *conn)
         .await?;
-    let manifest = json!({
+    let mut manifest = json!({
         "format": FORMAT,
         "generated_at": py_isoformat_utc(&Utc::now()),
         "ownhealth_version": env!("CARGO_PKG_VERSION"),
@@ -1644,6 +1688,10 @@ pub async fn export_profile_for<W: Write + Seek>(
         "files": w.files,
         "missing_blobs": missing,
     });
+    if reach.minor {
+        // the same line for every minor, so it says nothing about what this one carries
+        manifest["left_out"] = json!([MINOR_GENOME]);
+    }
     blocking(|| w.finish(&manifest))?;
     Ok(manifest)
 }

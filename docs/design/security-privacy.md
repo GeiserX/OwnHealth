@@ -211,7 +211,7 @@ A profile without a login (a minor, an elderly parent) is managed through `guard
 ### 6.4 Minors
 
 - A minor's profile has guardians, no login.
-- Withheld from minors' profiles until majority, in the UI and over MCP, whatever the scopes: adult-onset findings, sensitive genome findings (APOE e4, ACMG SF cancer and cardiac genes), carrier status, and PRS for adult-onset conditions. Shown to guardians: PGx, childhood-onset actionable findings, HLA, traits. This matches [genomics.md §7](genomics.md#7-consent-sensitive-findings-minors).
+- Withheld from minors' profiles until majority, in the UI and over MCP, whatever the scopes: adult-onset findings, sensitive genome findings (APOE e4, ACMG SF cancer and cardiac genes), carrier status, and PRS for adult-onset conditions. Shown to guardians: PGx, childhood-onset actionable findings, HLA, traits. This matches [genomics.md §7](genomics.md#7-consent-sensitive-findings-minors). The full export follows the same rule: a minor's archive has none of these findings and no original genome file, and its manifest says so for every minor.
 - For adults, sensitive genome findings need two separate owner switches: one to show them in the UI, one to share them with agents. Seeing a result yourself is not consent to hand it to an agent.
 - Age of majority for health decisions: default 18, configurable (whether per household or per profile is open: genomics.md open decision 3). Spain gives some health autonomy from 16 (unverified per procedure).
 - At majority (v0.3), the system creates a pending ownership transfer: the young adult enrols a passkey and becomes `owner`; guardian grants end unless the new owner grants them again. Withheld findings appear only after the new owner opts in, one by one.
@@ -336,7 +336,7 @@ https://build.fhir.org/ig/HL7/smart-health-cards-and-links/links-specification.h
 
 | Action | Output | Surface | Phase |
 |---|---|---|---|
-| Full export | Zip: FHIR R4 Bundle (`collection`) of every resource with Provenance, original blobs, genome facts file, raw OwnHealth rows including note versions and their document quotes (`ownhealth/note_quote.ndjson`, excluding quotes from retracted, deleted, or moved documents), `export-manifest.json` with versions and hashes | UI, step-up | v0.1 |
+| Full export | Zip: FHIR R4 Bundle (`collection`) of every resource with Provenance, original blobs, genome facts file, raw OwnHealth rows including note versions and their document quotes (`ownhealth/note_quote.ndjson`, excluding quotes from retracted, deleted, or moved documents), `export-manifest.json` with versions and hashes. Only what the caller's own grant reads; a minor's archive follows section 6.4 | UI, step-up | v0.1 |
 | Round-trip | Import of a full export into an empty instance reproduces each profile's `state_hash`; CI test, first shown to fail on a corrupted zip | CI | v0.1 |
 | IPS summary | FHIR Bundle (`document`) per IPS, plus printable PDF (es/en) | UI | v0.3 |
 | Genome | FHIR Genomics Reporting IG resources inside the export; Phenopackets v2 is a moonshot | UI | v2 |

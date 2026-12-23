@@ -814,3 +814,241 @@ async fn a_daily_state_does_not_count_the_sensitive_facts_in_an_export_without_t
     );
     Ok(())
 }
+
+/// Made-up findings, one per flag: (fact, gene, category, sensitive, adult_onset, carrier).
+const FINDINGS: [(&str, &str, &str, bool, bool, bool); 4] = [
+    ("f_00000000000000a1", "GENEOPEN", "pgx", false, false, false),
+    ("f_00000000000000a2", "GENESENSITIVE", "acmg_sf", true, false, false),
+    (
+        "f_00000000000000a3",
+        "GENEADULT",
+        "monogenic_pathogenic",
+        false,
+        true,
+        false,
+    ),
+    ("f_00000000000000a4", "GENECARRIER", "carrier", false, false, true),
+];
+
+/// One genome of `e.pid`: its file, the document it came in and, per finding, the ClinVar change, the
+/// withdrawal, a note, a review item and an activity log line.
+async fn genome(e: &Env) -> R {
+    let mut c = e.db.pool.acquire().await?;
+    let sha = e
+        .blobs
+        .put_bytes(BlobOwner::Profile(e.pid), b"{\"synthetic\": \"whole genome\"}")?;
+    let document: Uuid = sqlx::query_scalar(
+        "insert into document (profile_id, blob_sha256, filename, mime, size_bytes, doc_type, status) \
+         values ($1, decode($2, 'hex'), 'Synthetic genome.json', 'application/json', 29, 'genomics', 'active') \
+         returning id",
+    )
+    .bind(e.pid)
+    .bind(&sha)
+    .fetch_one(&mut *c)
+    .await?;
+    let src = e.src(&mut c, "minor-facts.json").await?;
+    let dataset: Uuid = sqlx::query_scalar(
+        "insert into genome_dataset (profile_id, sample_id, assay, facts_schema, facts_sha256, facts_blob, \
+         owngenome_version, db_versions, src_id, document_id) values ($1, 'S1', 'wgs', 'ownhealth.genome-facts/v1', \
+         decode($2, 'hex'), decode($2, 'hex'), '1.4.2', '{}', $3, $4) returning id",
+    )
+    .bind(e.pid)
+    .bind(&sha)
+    .bind(&src)
+    .bind(document)
+    .fetch_one(&mut *c)
+    .await?;
+    for (n, (fact, gene, category, sensitive, adult_onset, carrier)) in (1_i64..).zip(FINDINGS) {
+        let src = e.src(&mut c, &format!("minor-facts.json#{gene}")).await?;
+        let finding: Uuid = sqlx::query_scalar(
+            "insert into genome_finding (dataset_id, profile_id, fact_id, category, gene, evidence, confidence, \
+             sensitive, adult_onset, carrier, src_id, fact) \
+             values ($1, $2, $3, $4, $5, 'E1', 'high', $6, $7, $8, $9, '{}') returning id",
+        )
+        .bind(dataset)
+        .bind(e.pid)
+        .bind(fact)
+        .bind(category)
+        .bind(gene)
+        .bind(sensitive)
+        .bind(adult_onset)
+        .bind(carrier)
+        .bind(&src)
+        .fetch_one(&mut *c)
+        .await?;
+        let event: Uuid = sqlx::query_scalar(
+            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+             carrier, old, new, release_to, alerted, fact_id) \
+             values ($1, $2, $3, 'vus_resolved', $4, $5, $6, $7, '{}', '{}', '2026-10', true, $8) returning id",
+        )
+        .bind(e.pid)
+        .bind(dataset)
+        .bind(n)
+        .bind(format!("{gene}-CHANGE"))
+        .bind(sensitive)
+        .bind(adult_onset)
+        .bind(carrier)
+        .bind(fact)
+        .fetch_one(&mut *c)
+        .await?;
+        sqlx::query("insert into genome_finding_withdrawal (profile_id, fact_id, reason) values ($1, $2, $3)")
+            .bind(e.pid)
+            .bind(fact)
+            .bind(format!("{gene}-WITHDRAWN"))
+            .execute(&mut *c)
+            .await?;
+        let note = json!({"kind": "journal", "author_kind": "person", "attach_to": finding,
+            "body": format!("{gene}-NOTE")});
+        e.row(&mut c, "note", note).await?;
+        e.review(&mut c, json!({"event_id": event, "text": format!("{gene}-REVIEW")}))
+            .await?;
+        e.audit(&mut c, "genome_finding", &[finding], &format!("{gene}-LOG"))
+            .await?;
+    }
+    Ok(())
+}
+
+/// What each finding leaves in an archive.
+const TRACES: [&str; 6] = ["", "-CHANGE", "-WITHDRAWN", "-NOTE", "-REVIEW", "-LOG"];
+
+fn assert_genome(all: &str, genes: &[&str], file: bool, who: &str) {
+    for (fact, gene, ..) in FINDINGS {
+        let shown = genes.contains(&gene);
+        assert_eq!(all.contains(fact), shown, "{who}: the fact id of {gene}");
+        for trace in TRACES {
+            assert_eq!(
+                all.contains(&format!("\"{gene}{trace}\"")),
+                shown,
+                "{who}: {gene}{trace}"
+            );
+        }
+    }
+    assert_eq!(all.contains("whole genome"), file, "{who}: the genome file");
+    assert_eq!(
+        all.contains("Synthetic genome.json"),
+        file,
+        "{who}: the genome document"
+    );
+}
+
+/// Issue 547: the app withholds these findings of a minor from everyone, whatever the scopes.
+#[tokio::test]
+async fn an_export_of_a_minor_holds_no_finding_that_the_app_withholds_from_everyone() -> R {
+    let mut e = Env::new().await?;
+    e.pid = e.family.profile("lucia");
+    genome(&e).await?;
+    let mut sensitive = PLAIN.to_vec();
+    sensitive.push("read:sensitive");
+    for (who, reach) in [
+        ("a guardian", e.guardian(&PLAIN).await?),
+        ("a guardian with read:sensitive", e.guardian(&sensitive).await?),
+        ("the whole reach", ExportReach::FULL),
+    ] {
+        assert_genome(&text(&e.archive(reach).await?), &["GENEOPEN"], false, who);
+    }
+    Ok(())
+}
+
+/// The rule ends on the birthday the household's age of majority names, and an unknown birth date is
+/// no minor's, as in the app. An adult's archive follows the caller's grant alone.
+#[tokio::test]
+async fn an_export_opens_the_genome_on_the_day_of_majority() -> R {
+    let mut e = Env::new().await?;
+    e.pid = e.family.profile("lucia");
+    genome(&e).await?;
+    let all = ["GENEOPEN", "GENESENSITIVE", "GENEADULT", "GENECARRIER"];
+    let plain = e.guardian(&PLAIN).await?;
+    let born = async |when: &str| -> R {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update profile set birth_date = {when} where id = $1"
+        )))
+        .bind(e.pid)
+        .execute(&e.db.pool)
+        .await?;
+        Ok(())
+    };
+    let today = "(now() at time zone 'UTC')::date";
+    born(&format!("({today} - interval '18 years' + interval '2 days')::date")).await?;
+    assert_genome(
+        &text(&e.archive(ExportReach::FULL).await?),
+        &all[..1],
+        false,
+        "still 17",
+    );
+    for (who, when) in [
+        ("18 today", format!("({today} - interval '18 years')::date")),
+        ("no birth date", "null".to_string()),
+    ] {
+        born(&when).await?;
+        assert_genome(&text(&e.archive(ExportReach::FULL).await?), &all, true, who);
+        let kept = ["GENEOPEN", "GENEADULT", "GENECARRIER"];
+        assert_genome(&text(&e.archive(plain).await?), &kept, false, who);
+    }
+    // the household's own age of majority decides
+    born(&format!("({today} - interval '17 years')::date")).await?;
+    sqlx::query("insert into household_setting (household_id, key, value) values ($1, 'age_of_majority', '16')")
+        .bind(e.family.household_id)
+        .execute(&e.db.pool)
+        .await?;
+    assert_genome(
+        &text(&e.archive(ExportReach::FULL).await?),
+        &all,
+        true,
+        "17, of age at 16",
+    );
+    Ok(())
+}
+
+/// A minor's archive says that the genome files stay out, whether or not there is one, and keeps the
+/// counts the caller may read.
+#[tokio::test]
+async fn an_export_of_a_minor_says_the_rule_and_keeps_the_counts_the_caller_may_read() -> R {
+    let mut e = Env::new().await?;
+    let left_out = async |pid: Uuid| -> anyhow::Result<Value> {
+        let mut c = e.db.pool.acquire().await?;
+        let mut out = Cursor::new(Vec::new());
+        let manifest = export_profile_for(&mut c, &e.blobs, pid, &mut out, "zip", ExportReach::FULL).await?;
+        Ok(manifest["left_out"].clone())
+    };
+    let (lucia, carmen) = (e.family.profile("lucia"), e.family.profile("carmen"));
+    let before = left_out(lucia).await?;
+    assert!(
+        before[0].as_str().is_some_and(|line| line.contains("genome file")),
+        "a minor's archive names the rule: {before}"
+    );
+    assert_eq!(left_out(carmen).await?, Value::Null, "an adult's archive is as before");
+    e.pid = lucia;
+    genome(&e).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let withheld = json!({"sensitive": 4, "by_scope": ["sensitive"], "minor_rule": 3});
+    write_audit(
+        &mut c,
+        &AuditEvent {
+            profile_id: Some(lucia),
+            withheld: Some(withheld.clone()),
+            ..AuditEvent::new("user", "ui", "search")
+        },
+    )
+    .await?;
+    let manifest = {
+        let mut out = Cursor::new(Vec::new());
+        export_profile_for(&mut c, &e.blobs, lucia, &mut out, "zip", ExportReach::FULL).await?
+    };
+    drop(c);
+    assert_eq!(manifest["left_out"], before, "the line does not depend on the genome");
+    let logged = async |reach: ExportReach| -> anyhow::Result<Value> {
+        let archive = e.archive(reach).await?;
+        let rows: Vec<Value> = archive["ownhealth/audit_event.ndjson"]
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect::<Result<_, _>>()?;
+        let row = rows.into_iter().find(|row| row["action"] == "search");
+        Ok(row.map_or(Value::Null, |row| row["withheld"].clone()))
+    };
+    assert_eq!(logged(ExportReach::FULL).await?, withheld);
+    assert_eq!(
+        logged(e.guardian(&PLAIN).await?).await?,
+        json!({"sensitive": 0, "by_scope": [], "minor_rule": 3})
+    );
+    Ok(())
+}
