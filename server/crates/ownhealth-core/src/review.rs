@@ -393,6 +393,24 @@ pub fn payload_date(payload: &Value) -> Option<chrono::NaiveDate> {
     Some(timing.calendar_date())
 }
 
+/// The result a review payload holds, with the timing and the part of its FHIR resource an accept with no
+/// edits judges it by. None when the payload holds no readable result.
+pub fn held_result(payload: &Value) -> Option<(ObservationIn, EffectiveTiming, Option<crate::fhir::ValuePart>)> {
+    let mut obs = ObservationIn::from_json(payload.get("observation")?.clone()).ok()?;
+    let precision = payload_precision(payload).ok()?;
+    let timing = match legacy_measured(payload, precision) {
+        Some(measured) => {
+            obs.effective_at = measured.at();
+            measured
+        }
+        None => payload_timing(payload, &obs, precision, false),
+    };
+    let src = &payload["src"];
+    let part =
+        (src["kind"] == "fhir_import").then(|| crate::fhir::ValuePart::of_import_ref(src["import_ref"].as_str()));
+    Some((obs, timing, part))
+}
+
 /// The time a FHIR result queued before payloads carried a precision was measured, as its resource
 /// states it. None when the payload has a precision, or the resource states only when it was issued.
 fn legacy_measured(payload: &Value, precision: EffectivePrecision) -> Option<EffectiveTiming> {

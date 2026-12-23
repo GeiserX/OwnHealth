@@ -4161,3 +4161,66 @@ async fn a_printed_range_for_another_sex_or_age_stays_and_judges_nothing() -> R 
     }
     Ok(())
 }
+
+/// Issue 573, for a printed range: the card of a waiting result shows what accepting it now stores, for the
+/// sex the profile has now.
+#[tokio::test]
+async fn a_waiting_printed_result_is_shown_as_it_would_be_accepted() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let pid = f.profile("alex");
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(pid)
+        .fetch_one(&mut *tx)
+        .await?;
+    let payload = json!({
+        "observation": {
+            "profile_id": pid, "printed_name": "syntheticmenonly", "printed_value": "185", "printed_unit": "mg/dL",
+            "printed_ref_range": "Men: <170", "value_num": "185", "ref_high": "170", "ref_applies": {"sex": "male"},
+            "alias_group": "syntheticmenonly", "unit_ucum": "mg/dL", "interpretation": "H",
+            "derivation_version": "v", "effective_at": "2025-05-10T12:00:00Z",
+        },
+        "src": {"kind": "self_reported", "profile_id": pid},
+        "checks": [{"name": "value", "ok": true}, {"name": "range", "ok": true}],
+    });
+    let item = ownhealth_core::review::create_item(
+        &mut tx,
+        &ownhealth_core::review::ReviewItemIn {
+            kind: "candidate_row".into(),
+            household_id: Some(household),
+            profile_id: Some(pid),
+            payload: payload.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    for (sex, expected) in [("male", (Some("H"), false)), ("female", (None, true))] {
+        sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+            .bind(pid)
+            .bind(sex)
+            .execute(&mut *tx)
+            .await?;
+        let mut card = serde_json::Map::new();
+        card.insert("payload".into(), payload.clone());
+        let reader: Option<&ownhealth_core::access::Permission> = None;
+        ownhealth_normalize::show_held_judgement(&mut tx, reader, &mut card).await?;
+        let shown = &card["payload"]["observation"];
+        let unfit = shown["ref_basis"]["unfit"] == true;
+        assert_eq!(
+            (shown["interpretation"].as_str(), unfit),
+            expected,
+            "the card for {sex}"
+        );
+        assert_eq!(shown["printed_ref_range"], "Men: <170");
+    }
+    let row = ownhealth_core::review::accept(&mut tx, item, f.user("alex"), None).await?[0];
+    let stored: (Option<String>, bool) = sqlx::query_as(
+        "select interpretation, coalesce(ref_basis->'unfit' = 'true', false) from observation where id = $1",
+    )
+    .bind(row)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(stored, (None, true), "as the card showed it");
+    Ok(())
+}

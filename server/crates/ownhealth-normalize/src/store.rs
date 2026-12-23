@@ -2749,23 +2749,76 @@ fn sent_pregnancy_repick(
     ctx: &JudgingContext,
     reviewed: Option<ReviewedRange>,
 ) -> Result<Option<(Observation, RefBasis)>> {
+    let row = SentRow {
+        resource: r.source_resource(),
+        as_sent: r.source_fhir.is_some(),
+        loinc: r.loinc.as_deref(),
+        has_basis: r.basis().is_some(),
+        range: StoredRange {
+            low: r.ref_low,
+            high: r.ref_high,
+            text: r.printed_ref_range.clone(),
+            applies: r.ref_applies.clone(),
+        },
+    };
+    let picked = repick_sent_range(&row, ValuePart::of_import_ref(import_ref), basis, ctx, reviewed)?;
+    Ok(picked.map(|(range, basis)| {
+        let row = Observation {
+            ref_low: range.low,
+            ref_high: range.high,
+            printed_ref_range: range.text,
+            ref_applies: range.applies,
+            ..r.clone()
+        };
+        (row, basis)
+    }))
+}
+
+/// The range columns of a result.
+#[derive(Debug, Clone, PartialEq)]
+struct StoredRange {
+    low: Option<Decimal>,
+    high: Option<Decimal>,
+    text: Option<String>,
+    applies: Option<Value>,
+}
+
+/// A result a FHIR source sent, stored or waiting for review, with what picking its range again reads.
+struct SentRow<'a> {
+    resource: &'a Value,
+    /// Whether `resource` is known to be the one the source sent.
+    as_sent: bool,
+    loinc: Option<&'a str>,
+    /// Whether the result says itself where its range came from.
+    has_basis: bool,
+    range: StoredRange,
+}
+
+/// The one rule of [`sent_pregnancy_repick`], for a stored result and for one accepted from the review
+/// queue ([`judge`], issue 573): its range and basis for the profile as `ctx` knows it.
+fn repick_sent_range(
+    r: &SentRow<'_>,
+    part: ValuePart,
+    basis: &RefBasis,
+    ctx: &JudgingContext,
+    reviewed: Option<ReviewedRange>,
+) -> Result<Option<(StoredRange, RefBasis)>> {
     if basis.source != BoundsSource::Received || SENT_RANGES.read().ok().and_then(|r| *r).is_none() {
         return Ok(None);
     }
-    let resource = r.source_resource();
-    let part = ValuePart::of_import_ref(import_ref);
-    let ranges = sent_ranges(resource, part, r.loinc.as_deref())?;
+    let resource = r.resource;
+    let ranges = sent_ranges(resource, part, r.loinc)?;
     match reviewed {
         Some(ReviewedRange::Removed) if !ranges.is_empty() => {
             let mut basis = basis.clone();
             basis.inactive = true;
             basis.pregnancy_range_sent |= crate::sent_pregnancy_range(&ranges);
-            return Ok(Some((r.clone(), basis)));
+            return Ok(Some((r.range.clone(), basis)));
         }
         Some(ReviewedRange::Typed(source)) => {
             let mut basis = basis.clone();
             basis.source = source;
-            return Ok(Some((r.clone(), basis)));
+            return Ok(Some((r.range.clone(), basis)));
         }
         _ => {}
     }
@@ -2774,8 +2827,8 @@ fn sent_pregnancy_repick(
     // range is evidence only and stays. A row with no basis does not say whether a reviewer typed or
     // cleared its bounds: it is picked again only when they are ones its source sent.
     let for_pregnancy = crate::sent_pregnancy_range(&ranges);
-    let bounded = r.ref_low.is_some() || r.ref_high.is_some();
-    let numbers = (r.ref_low, r.ref_high);
+    let bounded = r.range.low.is_some() || r.range.high.is_some();
+    let numbers = (r.range.low, r.range.high);
     let two_scales = |range: &crate::SentRange| {
         bounded
             && range
@@ -2790,7 +2843,7 @@ fn sent_pregnancy_repick(
     // the stored range when it is for a sex or an age that is not known now; a row that does not say
     // whom its range is for has one for everyone, or is an older row, so every sent one with its
     // bounds must need that fact
-    let unknown = match &r.ref_applies {
+    let unknown = match &r.range.applies {
         Some(applies) => needs_unknown_demographic(applies, ctx),
         None => {
             sent_bounds
@@ -2810,7 +2863,7 @@ fn sent_pregnancy_repick(
         });
     let keep = basis.inactive || (bounded && !sent_bounds) || unknown;
     let for_some = !basis.inactive
-        && (r.basis().is_some() || sent_bounds)
+        && (r.has_basis || sent_bounds)
         && ranges.iter().any(|range| {
             let applies = range.applies.as_ref();
             applies.is_some_and(|applies| applies.keys().any(|key| key != "pregnancy"))
@@ -2822,42 +2875,41 @@ fn sent_pregnancy_repick(
     basis.pregnancy_range_sent |= for_pregnancy;
     // the value's unit as its source sent it, as the importer read it
     let sent_code = value_ucum(
-        ValueSource::new(true, Some(resource), import_ref, r.loinc.as_deref()),
+        ValueSource {
+            resource: Some(resource),
+            part,
+            loinc: r.loinc,
+            carried_ucum: None,
+            unit_cleared: false,
+        },
         ReviewedUnit::Stored,
     );
-    let sent_display = ownhealth_core::fhir::value_part(resource, part, r.loinc.as_deref())
+    let sent_display = ownhealth_core::fhir::value_part(resource, part, r.loinc)
         .and_then(|p| p.get("valueQuantity"))
         .and_then(|q| q.get("unit").or_else(|| q.get("code")))
         .and_then(Value::as_str);
     let value_unit = crate::units::unit_of(sent_code.as_deref(), sent_display);
     let lang = basis.lang.clone();
     let picked = crate::pick_sent_range_in(&ranges, ctx, value_unit.as_deref(), &lang);
-    let applies = picked.applies.clone().filter(|a| !a.is_empty()).map(Value::Object);
-    let same = (picked.low, picked.high, picked.text.as_deref(), applies.as_ref())
-        == (
-            r.ref_low,
-            r.ref_high,
-            r.printed_ref_range.as_deref(),
-            r.ref_applies.as_ref(),
-        );
+    let now = StoredRange {
+        low: picked.low,
+        high: picked.high,
+        text: picked.text.clone(),
+        applies: picked.applies.clone().filter(|a| !a.is_empty()).map(Value::Object),
+    };
     // received bounds are cleared only when the resource is known to be the one sent, which a row
     // stored before migration 1804 does not say; bounds sent beside a range for pregnancy alone stay
     // and those already kept as evidence
-    let evidence = !for_some || r.source_fhir.is_none() || basis.unfit;
+    let evidence = !for_some || !r.as_sent || basis.unfit;
     let nothing_better = (picked == crate::SentRange::default() && evidence) || two_scales(&picked);
-    if same || keep || nothing_better {
+    if now == r.range || keep || nothing_better {
         basis.unfit = unfit;
-        return Ok(Some((r.clone(), basis)));
+        return Ok(Some((r.range.clone(), basis)));
     }
-    let mut row = r.clone();
-    row.ref_low = picked.low;
-    row.ref_high = picked.high;
-    row.printed_ref_range.clone_from(&picked.text);
-    row.ref_applies = applies;
     let mut repicked = sent_pick_basis(&picked, value_unit.as_deref(), &lang, Some(&basis));
     repicked.unit_cleared = basis.unit_cleared;
     repicked.pregnancy_range_sent = basis.pregnancy_range_sent;
-    Ok(Some((row, repicked)))
+    Ok(Some((now, repicked)))
 }
 
 /// [`sent_pregnancy_repick`] for a row that replaced a received one and kept its range: a person
@@ -3341,6 +3393,43 @@ fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edite
     Ok(obs)
 }
 
+/// A lab result a review item holds, as accepting the item now stores it when nothing is edited, with
+/// the checks its range gives: what the review card shows once the profile was corrected (issue 573).
+/// None when the payload holds no such result, or one the judge refuses as it stands.
+pub(crate) async fn held_result_now(
+    conn: &mut PgConnection,
+    payload: &Value,
+) -> Result<Option<(ObservationIn, Vec<Check>)>> {
+    let Some((obs, timing, part)) = ownhealth_core::review::held_result(payload) else {
+        return Ok(None);
+    };
+    if obs.category != "laboratory" {
+        return Ok(None);
+    }
+    let edited = Edited::default();
+    let obs = match judge(&mut *conn, obs, timing, part, &edited).await {
+        Ok(obs) => obs,
+        Err(Error::Invalid(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let ctx = JudgingContext::load(&mut *conn, obs.profile_id, timing).await?;
+    let source = value_ucum(ValueSource::committing(&obs, part), ReviewedUnit::Stored);
+    let Some(basis) = obs.ref_basis.as_ref() else {
+        return Ok(None);
+    };
+    let resolved = resolve_stored_range(&RangeInput::committing(&obs, basis, source.as_deref()), &ctx)?;
+    let (_, told) = crate::interpretation(&crate::JudgeIn {
+        value: obs.value_num,
+        comparator: obs.value_cmp.as_deref(),
+        text_code: obs.value_code.as_deref(),
+        printed_value: Some(&obs.printed_value),
+        range: resolved.range(),
+        printed_flag: obs.printed_flag.as_deref(),
+    });
+    let checks = resolved.check().cloned().into_iter().chain(told).collect();
+    Ok(Some((obs, checks)))
+}
+
 /// The judge every lab writer that commits through core runs a row through (registered with
 /// [`register_judge`]; the demo seeder calls it directly): the row as rederive would store it.
 pub fn judge<'c>(
@@ -3455,6 +3544,7 @@ pub fn judge<'c>(
             (None, None) => doc_lang,
         };
         let ctx = JudgingContext::load(&mut *conn, obs.profile_id, timing).await?;
+        let (mut unfit, mut pregnancy_range_sent) = (false, false);
         // a received range picked for a sex or an age is picked again, as the importer picks it, when
         // a reviewer moves the row's date: the age it applies to is the age on the new date. Bounds
         // or a range text a reviewer gave stay theirs
@@ -3478,6 +3568,46 @@ pub fn judge<'c>(
             obs.printed_ref_range = picked.text;
             obs.ref_applies = picked.applies.filter(|a| !a.is_empty()).map(Value::Object);
             obs.ref_basis = Some(basis);
+        } else if !edited.bounds
+            && !edited.range
+            && let Some(resource) = sent
+        {
+            // the sex at birth or the birth date can have been corrected while the row waited, and an
+            // older release queued the first range sent, whoever it was for: the range is picked as
+            // rederive picks it for a stored row (issue 573)
+            let has_basis = obs.ref_basis.is_some();
+            let basis = obs.ref_basis.clone().unwrap_or_else(|| {
+                read_basis(
+                    BoundsSource::Received,
+                    UnitInput::from_stored(orig_fhir_unit.as_deref()),
+                    lang,
+                )
+            });
+            let row = SentRow {
+                resource,
+                // limits an older release queued stay as evidence, as they do on a row it stored
+                as_sent: has_basis,
+                loinc: obs.loinc.as_deref(),
+                has_basis,
+                range: StoredRange {
+                    low: obs.ref_low,
+                    high: obs.ref_high,
+                    text: obs.printed_ref_range.clone(),
+                    applies: obs.ref_applies.clone(),
+                },
+            };
+            if let Some((now, basis)) = repick_sent_range(&row, part, &basis, &ctx, None)? {
+                if has_basis || now != row.range {
+                    obs.ref_low = now.low;
+                    obs.ref_high = now.high;
+                    obs.printed_ref_range = now.text;
+                    obs.ref_applies = now.applies;
+                    obs.ref_basis = Some(basis);
+                } else {
+                    // same limits, and the row does not say their unit: that is read below
+                    (unfit, pregnancy_range_sent) = (basis.unfit, basis.pregnancy_range_sent);
+                }
+            }
         }
         let printed_bounds = match &obs.ref_basis {
             Some(b) => b.source == BoundsSource::Printed,
@@ -3607,6 +3737,8 @@ pub fn judge<'c>(
                 }
             }
         };
+        basis.unfit |= unfit;
+        basis.pregnancy_range_sent |= pregnancy_range_sent;
         basis.carried_ucum = if edited.unit {
             carried_ucum_for(edited.ucum.as_deref(), obs.printed_unit.as_deref()).or_else(|| {
                 // On a received FHIR row whose immutable `source_fhir` still carries the original

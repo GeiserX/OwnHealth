@@ -313,6 +313,7 @@ pub(super) async fn shown_reasons(conn: &mut PgConnection, perm: &Permission, it
     let mut out = Map::new();
     out.insert("payload".into(), item.payload.clone());
     out.insert("reasons".into(), json!(item.reasons));
+    out.insert("status".into(), json!(item.status));
     let reader = Some(perm).filter(|perm| item.profile_id == Some(perm.profile.id));
     ownhealth_normalize::show_held_judgement(conn, reader, &mut out).await?;
     let reasons = out.get("reasons").and_then(Value::as_array).into_iter().flatten();
