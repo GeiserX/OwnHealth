@@ -1,0 +1,3 @@
+### Fixed
+
+- A genome row of the doctor summary names the source of its drug names too. They can come from another genome file than the result. The access log lists that file as well (#591).

@@ -396,7 +396,8 @@ fn decision(m: &Map<String, Value>, l: &Map<String, Value>, as_of: NaiveDate) ->
 
 /// Genome rows: actionable PGx, and sensitive findings when the gate let them through; none whose site was
 /// not read. The title
-/// names the phenotype in the reader's language (`phenotype::words`); the finding keeps the term.
+/// names the phenotype in the reader's language (`phenotype::words`); the finding keeps the term. A row that
+/// prints drug names cites the source of its guidance too, which can be another file than the finding's.
 fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Value> {
     findings
         .get("findings")
@@ -435,6 +436,7 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Valu
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
             let sensitive = f.get("sensitive").is_some_and(truthy);
+            let guidance_src = f.get("guidance_src").filter(|_| !drugs.is_empty());
             json!({
                 "title": title,
                 "category": f.get("category"),
@@ -442,7 +444,7 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Valu
                 "evidence": f.get("evidence"),
                 "sensitive": sensitive,
                 "note": if sensitive { json!(label(l, "sensitive")) } else { Value::Null },
-                "src": f.get("src"),
+                "src": src_list(&json!([f.get("src"), guidance_src])),
             })
         })
         .collect()
@@ -1040,6 +1042,27 @@ mod tests {
             genome_rows(&findings, &l, "en")[0]["title"],
             "CYP2C19 *1/*17 Rapid Metabolizer"
         );
+    }
+
+    #[test]
+    fn a_genome_row_cites_the_source_of_the_drugs_it_prints() {
+        let row = |category: &str, drugs: Value, guidance_src: Value| {
+            let findings = json!({"findings": [{
+                "category": category, "phenotype": "Poor Metabolizer", "title": "Poor Metabolizer",
+                "drugs": drugs, "src": "src_a", "guidance_src": guidance_src,
+            }]});
+            genome_rows(&findings, &Map::new(), "en")[0]["src"].clone()
+        };
+        for category in ["pgx", "hla"] {
+            assert_eq!(
+                row(category, json!(["codeine"]), json!("src_b")),
+                json!(["src_a", "src_b"])
+            );
+            assert_eq!(row(category, json!(["codeine"]), json!("src_a")), json!(["src_a"]));
+            assert_eq!(row(category, json!([]), json!("src_b")), json!(["src_a"]));
+            assert_eq!(row(category, json!([null]), json!("src_b")), json!(["src_a"]));
+            assert_eq!(row(category, json!([]), Value::Null), json!(["src_a"]));
+        }
     }
 
     #[test]
