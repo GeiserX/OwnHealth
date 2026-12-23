@@ -645,7 +645,7 @@ async fn every_sensitive_device_file_and_each_link_to_it_stays_out_without_its_s
     let e = Env::new().await?;
     let mut c = e.db.pool.acquire().await?;
     let mut docs = Vec::new();
-    for name in ["open", "vital", "held", "unread"] {
+    for name in ["open", "vital", "held", "unread", "flagged"] {
         let body = format!("Synthetic device bytes {name}.");
         let sha = e.blobs.put_bytes(BlobOwner::Reference, body.as_bytes())?;
         let new = NewDocument {
@@ -661,8 +661,8 @@ async fn every_sensitive_device_file_and_each_link_to_it_stays_out_without_its_s
         };
         docs.push(create_document(&mut c, &new).await?.id);
     }
-    let &[open, vital, held, unread] = docs.as_slice() else {
-        anyhow::bail!("four files");
+    let &[open, vital, held, unread, flagged] = docs.as_slice() else {
+        anyhow::bail!("five files");
     };
     let row = json!({
         "id": Uuid::new_v4(), "category": "vital-signs", "source_kind": "device", "printed_name": "Synthetic vital",
@@ -695,6 +695,10 @@ async fn every_sensitive_device_file_and_each_link_to_it_stays_out_without_its_s
         .bind(unread)
         .execute(&mut *c)
         .await?;
+    sqlx::query("update document set flags = flags || '{\"sensitive\": true}' where id = $1")
+        .bind(flagged)
+        .execute(&mut *c)
+        .await?;
     sqlx::query(
         "update document set supersedes_document = $2, derived_from = $3, near_duplicate_of = $4 where id = $1",
     )
@@ -709,7 +713,12 @@ async fn every_sensitive_device_file_and_each_link_to_it_stays_out_without_its_s
     let archive = e.archive(no_wearables).await?;
     let all = text(&archive);
     assert!(all.contains("Synthetic device bytes open."), "the open file is gone");
-    for (name, id) in [("vital", vital), ("held", held), ("unread", unread)] {
+    for (name, id) in [
+        ("vital", vital),
+        ("held", held),
+        ("unread", unread),
+        ("flagged", flagged),
+    ] {
         let bytes = format!("Synthetic device bytes {name}.");
         assert!(!all.contains(&bytes), "the closed file shows: {name}");
         assert!(!all.contains(&id.to_string()), "a link names the closed file: {name}");
@@ -737,7 +746,7 @@ async fn every_sensitive_device_file_and_each_link_to_it_stays_out_without_its_s
         ])
         .await?;
     let full = text(&e.archive(reads).await?);
-    for name in ["open", "vital", "held", "unread"] {
+    for name in ["open", "vital", "held", "unread", "flagged"] {
         assert!(
             full.contains(&format!("Synthetic device bytes {name}.")),
             "missing: {name}"
