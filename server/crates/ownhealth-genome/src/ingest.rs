@@ -355,10 +355,16 @@ fn chip_errors(blobs: &BlobStore, owner: BlobOwner, doc: &Value, has_sites: bool
     Ok(chip_site_errors(doc, Some(&probed)))
 }
 
-/// The source id of a finding. The random end is always there, so the form of an id never depends on what is
-/// already stored (#577).
-fn finding_src_id(fact_id: &str) -> String {
-    format!("src_g_{}_{}", fact_id.get(2..12).unwrap_or_default(), short(8))
+async fn finding_src_id(conn: &mut PgConnection, fact_id: &str) -> Result<String> {
+    let mut sid = format!("src_g_{}", fact_id.get(2..12).unwrap_or_default());
+    let taken: Option<i32> = sqlx::query_scalar("select 1 from src where id = $1")
+        .bind(&sid)
+        .fetch_optional(conn)
+        .await?;
+    if taken.is_some() {
+        sid = format!("{sid}_{}", short(4));
+    }
+    Ok(sid)
 }
 
 fn invalid(filename: &str, errors: &[String]) -> Error {
@@ -783,7 +789,7 @@ async fn insert_facts(
         let fid = fid.as_str();
         let gene = s(fact, "gene");
         let category = s(fact, "category").unwrap_or_default();
-        let src_id = finding_src_id(fid);
+        let src_id = finding_src_id(&mut *conn, fid).await?;
         let src = ensure_src(
             &mut *conn,
             &SrcRef::New(to.src(
