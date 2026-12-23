@@ -5317,3 +5317,354 @@ async fn a_value_only_correction_keeps_the_fhir_instant_for_the_duplicate_check(
     }
     Ok(())
 }
+
+/// Issue 532: `resource` as release 1.0.6 left it: a review item queued with the first range it sent,
+/// whoever that is for, in no checked unit, and the row a person accepted it into, with `now` as its
+/// limits and text. Neither says where its limits came from.
+async fn stored_by_1_0_6(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &ownhealth_core::demo::Family,
+    resource: &Value,
+    now: Option<(Option<f64>, Option<f64>)>,
+) -> anyhow::Result<Uuid> {
+    let id = resource["id"].as_str().unwrap_or_default();
+    let held = hold_reviewed_rows(conn, env, fam, id, "urn:labnorte", resource).await?;
+    let row = review::accept(conn, held[0].id, fam.user("alex"), None).await?[0];
+    let first = &resource["referenceRange"][0];
+    let end = |key: &str| first[key]["value"].as_f64();
+    let sent = (end("low"), end("high"));
+    let (low, high) = now.unwrap_or(sent);
+    let text = |(low, high): (Option<f64>, Option<f64>)| match (low, high) {
+        (Some(low), Some(high)) => Some(format!("{low} - {high}")),
+        (None, Some(high)) => Some(format!("< {high}")),
+        (Some(low), None) => Some(format!("> {low}")),
+        (None, None) => None,
+    };
+    let flag = resource["valueQuantity"]["value"].as_f64().and_then(|value| {
+        (low.is_some() || high.is_some()).then(|| {
+            if low.is_some_and(|low| value < low) {
+                "L"
+            } else if high.is_some_and(|high| value > high) {
+                "H"
+            } else {
+                "N"
+            }
+        })
+    });
+    let flag = flag.or(resource["interpretation"][0]["coding"][0]["code"].as_str());
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "update observation set source_fhir = null, ref_basis = null, ref_applies = null, ref_low = $2::float8::numeric, \
+         ref_high = $3::float8::numeric, printed_ref_range = $4, interpretation = $5, \
+         derivation_version = 'norm-0.1.4+t00000000' where id = $1",
+    )
+    .bind(row)
+    .bind(low)
+    .bind(high)
+    .bind(text((low, high)))
+    .bind(flag)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{observation}', (payload->'observation') - 'ref_basis' \
+         - 'ref_applies' || jsonb_build_object('ref_low', $2::text, 'ref_high', $3::text, 'printed_ref_range', $4::text)) \
+         where id = $1",
+    )
+    .bind(held[0].id)
+    .bind(sent.0.map(|v| v.to_string()))
+    .bind(sent.1.map(|v| v.to_string()))
+    .bind(text(sent))
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("set local session_replication_role = origin")
+        .execute(&mut *conn)
+        .await?;
+    Ok(row)
+}
+
+fn sex_range(code: &str, high: f64) -> Value {
+    json!({"high": ucum(high, "mg/dL", "mg/dL"),
+        "appliesTo": [{"coding": [{"system": "http://snomed.info/sct", "code": code}]}]})
+}
+
+const FOR_MEN: &str = "248153007";
+const FOR_WOMEN: &str = "248152002";
+
+/// The flag, the limits and whether they are evidence only, after re-deriving with `sex` twice: the
+/// second pass reads what the first one stored, and must say the same.
+async fn judged_as(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    row: Uuid,
+    sex: Option<&str>,
+) -> anyhow::Result<(Option<String>, Option<f64>, Option<f64>, bool)> {
+    sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+        .bind(profile)
+        .bind(sex)
+        .execute(&mut *conn)
+        .await?;
+    let mut passes = Vec::new();
+    for _ in 0..2 {
+        ownhealth_normalize::rederive(conn, Some(profile), None).await?;
+        let now = current_of(conn, row).await?.0;
+        let (flag, low, high, basis) = bounds(conn, now).await?;
+        passes.push((flag, low, high, basis["unfit"] == true));
+    }
+    assert_eq!(passes[0], passes[1], "a second pass changes the answer for {sex:?}");
+    Ok(passes.remove(0))
+}
+
+/// Issue 532, case 1: limits a reviewer removed before a row said so never come back, whether its
+/// review item still tells or not. A row the import stored on its own is not one of them: it gets the
+/// range for the person.
+#[tokio::test]
+async fn limits_a_reviewer_removed_before_an_upgrade_never_come_back() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let removed = Some((None, None));
+    for (id, change, expected) in [
+        ("synthetic-removed", None, (None, None, None, false)),
+        (
+            "synthetic-removed-no-record",
+            Some("update review_item set result_ids = '{}' where $1 = any(result_ids)"),
+            (None, None, None, false),
+        ),
+        (
+            "synthetic-stored-by-the-import",
+            Some("update observation set accepted_by = 'import' where id = $1"),
+            (Some("H".to_string()), None, Some(50.0), false),
+        ),
+    ] {
+        let ranges = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 50.0)]);
+        let row = stored_by_1_0_6(&mut tx, &env, &fam, &glucose(id, 60.0, ranges), removed).await?;
+        if let Some(sql) = change {
+            as_stored_before(&mut tx, sql, row).await?;
+        }
+        for pass in ["first", "second", "third"] {
+            let now = current_of(&mut tx, row).await?.0;
+            // the first pass after an upgrade can find nothing else to change on the row
+            if pass != "first" || expected.0.is_some() {
+                stale_flag(&mut tx, now).await?;
+            }
+            sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+                .bind(alex)
+                .execute(&mut *tx)
+                .await?;
+            ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+            let again = current_of(&mut tx, row).await?.0;
+            let (flag, low, high, basis) = bounds(&mut tx, again).await?;
+            // the import's own row needs the first pass to learn what its source sent
+            if pass != "first" || expected.0.is_none() {
+                assert_eq!(
+                    (flag, low, high, basis["unfit"] == true),
+                    expected,
+                    "{id} on the {pass} pass: {basis}"
+                );
+                assert_eq!(
+                    basis["inactive"] == true,
+                    expected.0.is_none(),
+                    "{id} on the {pass} pass says its limits were removed: {basis}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Issue 532, case 1 for a value a person corrected later: the older row that replaced the received one
+/// has no limits and no word on why, so none is picked for it on any pass.
+#[tokio::test]
+async fn limits_removed_from_a_corrected_older_result_never_come_back() -> R {
+    use ownhealth_core::observations::{correct_observation, get_observation_for_profile};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualBuildIn, prepare_manual_observation};
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let ranges = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 50.0)]);
+    let mut sent = glucose("synthetic-corrected-removed", 60.0, ranges);
+    sent["code"]["text"] = json!("Glucose");
+    let row = stored_by_1_0_6(&mut tx, &env, &fam, &sent, Some((None, None))).await?;
+    let previous = get_observation_for_profile(&mut tx, alex, row)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the accepted row"))?;
+    let timing = previous.timing();
+    let prepared = prepare_manual_observation(
+        &mut tx,
+        &ManualBuildIn {
+            profile_id: alex,
+            user_id: fam.user("alex"),
+            name: &previous.printed_name,
+            value: "65",
+            value_cmp: None,
+            unit: Some("mg/dL"),
+            ref_low: None,
+            ref_high: None,
+            ref_text: None,
+            timing,
+            category: None,
+            loinc: None,
+            value_code: None,
+            previous: Some(&previous),
+            reproductive_facts: true,
+            clear_range: false,
+        },
+    )
+    .await?;
+    let src = SrcRef::New(SrcIn::manual(Some(fam.user("alex"))));
+    let user = fam.user("alex");
+    let row = correct_observation(
+        &mut tx,
+        &previous,
+        prepared.observation,
+        &src,
+        "corrected",
+        user,
+        &timing,
+    )
+    .await?
+    .id;
+    // as 1.0.6 stored it
+    as_stored_before(&mut tx, "update observation set ref_basis = null where id = $1", row).await?;
+    assert_eq!(bounds(&mut tx, row).await?, (None, None, None, Value::Null));
+    for pass in ["first", "second", "third"] {
+        let now = current_of(&mut tx, row).await?.0;
+        stale_flag(&mut tx, now).await?;
+        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+        let again = current_of(&mut tx, row).await?.0;
+        let (flag, low, high, basis) = bounds(&mut tx, again).await?;
+        assert_eq!((flag, low, high), (None, None, None), "{pass} pass: {basis}");
+    }
+    Ok(())
+}
+
+/// Issue 532, case 2: a low in mmol/L beside a high in mg/dL is no range. An older release stored the
+/// two numbers as one: they stay, and judge nothing, with or without a range for pregnancy beside them.
+#[tokio::test]
+async fn older_limits_on_two_scales_stay_and_judge_nothing() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let mixed = json!({"low": ucum(3.9, "mmol/L", "mmol/L"), "high": ucum(100.0, "mg/dL", "mg/dL")});
+    for (id, ranges) in [
+        ("synthetic-two-scales", json!([mixed])),
+        (
+            "synthetic-two-scales-pregnancy",
+            json!([mixed, sex_range("77386006", 95.0)]),
+        ),
+    ] {
+        let row = stored_by_1_0_6(&mut tx, &env, &fam, &glucose(id, 120.0, ranges), None).await?;
+        assert_eq!(
+            bounds(&mut tx, row).await?.0.as_deref(),
+            Some("H"),
+            "{id} as 1.0.6 judged it"
+        );
+        let now = judged_as(&mut tx, alex, row, Some("male")).await?;
+        assert_eq!(now, (None, Some(3.9), Some(100.0), true), "{id}");
+    }
+    Ok(())
+}
+
+/// Issue 532, case 3: the first range an older release took is for a sex the person is not, and none
+/// that fits was sent. It stays and judges nothing until the profile says otherwise; an unknown sex
+/// rules nothing out. A range that does fit takes its place, and limits a person typed stay and judge.
+#[tokio::test]
+async fn older_limits_for_another_sex_judge_nothing_until_the_profile_fits() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let flag = |code: &str| Some(code.to_string());
+
+    let only_men = |id: &str| glucose(id, 95.0, json!([sex_range(FOR_MEN, 80.0)]));
+    let row = stored_by_1_0_6(&mut tx, &env, &fam, &only_men("synthetic-only-men"), None).await?;
+    for (sex, expected) in [
+        ("female", (None, None, Some(80.0), true)),
+        ("male", (flag("H"), None, Some(80.0), false)),
+    ] {
+        assert_eq!(judged_as(&mut tx, alex, row, Some(sex)).await?, expected, "{sex}");
+    }
+    // a man's result now, with its source stored: corrected once more it is read as a new one is
+    assert_eq!(judged_as(&mut tx, alex, row, Some("female")).await?.0, None);
+    assert_eq!(judged_as(&mut tx, alex, row, Some("male")).await?.0, flag("H"));
+    let row = stored_by_1_0_6(&mut tx, &env, &fam, &only_men("synthetic-unknown-sex"), None).await?;
+    assert_eq!(
+        judged_as(&mut tx, alex, row, None).await?,
+        (flag("H"), None, Some(80.0), false)
+    );
+
+    let both = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 50.0)]);
+    let row = stored_by_1_0_6(
+        &mut tx,
+        &env,
+        &fam,
+        &glucose("synthetic-first-of-two", 60.0, both.clone()),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        judged_as(&mut tx, alex, row, Some("female")).await?,
+        (flag("H"), None, Some(50.0), false)
+    );
+
+    // typed by a reviewer over the queued 80: the women's own number, on a man
+    let typed = stored_by_1_0_6(
+        &mut tx,
+        &env,
+        &fam,
+        &glucose("synthetic-typed-over", 60.0, both),
+        Some((None, Some(50.0))),
+    )
+    .await?;
+    assert_eq!(
+        judged_as(&mut tx, alex, typed, Some("male")).await?,
+        (flag("H"), None, Some(50.0), false)
+    );
+    Ok(())
+}
+
+/// Issue 532: a result whose limits stop judging keeps the flag its lab sent, and its stored resource
+/// offers no limits another reader could judge it by.
+#[tokio::test]
+async fn an_unfit_range_leaves_the_flag_the_lab_sent_and_exports_no_limits() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    // with 95 the old judgement was the lab's own flag: only what the row says of its range changes
+    for (id, value, was) in [("synthetic-lab-flag", 60.0, "N"), ("synthetic-same-flag", 95.0, "H")] {
+        let mut sent = glucose(id, value, json!([sex_range(FOR_MEN, 80.0)]));
+        sent["interpretation"] = json!([{"coding": [{"system":
+            "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation", "code": "H"}]}]);
+        let row = stored_by_1_0_6(&mut tx, &env, &fam, &sent, None).await?;
+        assert_eq!(bounds(&mut tx, row).await?.0.as_deref(), Some(was));
+        assert_eq!(
+            judged_as(&mut tx, alex, row, Some("female")).await?,
+            (Some("H".to_string()), None, Some(80.0), true),
+            "{id}"
+        );
+        let now = current_of(&mut tx, row).await?.0;
+        let fhir: Value = sqlx::query_scalar("select fhir from observation where id = $1")
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+        let range = &fhir["referenceRange"][0];
+        assert!(range.get("low").is_none() && range.get("high").is_none(), "{fhir}");
+        assert!(
+            range.to_string().contains("< 80"),
+            "the text the lab sent stays as evidence: {fhir}"
+        );
+        sqlx::query("update profile set sex_at_birth = 'male' where id = $1")
+            .bind(alex)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}

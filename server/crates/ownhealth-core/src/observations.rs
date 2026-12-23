@@ -168,6 +168,11 @@ pub struct RefBasis {
     /// analyte change or a FHIR endpoint scale conflict) and never judges the row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inactive: bool,
+    /// When true, the stored bounds are evidence only for now (issue 532): every range they can come
+    /// from is for a sex or an age this profile is known not to have, or was sent with its ends on two
+    /// scales. Every re-derivation decides it again, so a corrected profile takes it away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfit: bool,
     /// When true, the row was judged on the general band of a range that also has a band for
     /// pregnancy, with no pregnancy recorded: the judgment assumes the person is not pregnant
     /// (issue 432). A pregnancy recorded later makes `rederive` drop that judgment.

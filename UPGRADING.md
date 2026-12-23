@@ -44,7 +44,7 @@ If the `wearables` profile is on, or was on before, `down -v` also deletes the O
 
 ## Re-deriving age and sex reference bands
 
-`normalize.rederive` may now re-pick age- or sex-banded reference limits from `printed_ref_range` when a profile's demographic details or an observation's date match a different band, saving the new `ref_low`, `ref_high`, and `ref_applies` as a new version that supersedes the row and recording those fields in the `rederive_diff` review item. Band selection never rewrites received FHIR bounds (`fhir_import`) or hand-typed bounds; the scale and text rules below can still drop typed bounds. If no band matches (for example when sex or birth date is unknown, or when a numeric result meets a band with no numbers), the stored numeric bounds are kept and the value is judged against them. Rederive still derives `interpretation` again from the bounds it keeps, so it can differ from the flag the source sent: a received FHIR result of `18` with bounds `10–20` and flag `H` becomes `N`. The flag as received stays unchanged in `printed_flag`. FHIR results imported from now on store the precision and UTC offset the source sent, so they are judged and shown on their local date. Results imported before keep the unspecified precision and their UTC date.
+`normalize.rederive` may now re-pick age- or sex-banded reference limits from `printed_ref_range` when a profile's demographic details or an observation's date match a different band, saving the new `ref_low`, `ref_high`, and `ref_applies` as a new version that supersedes the row and recording those fields in the `rederive_diff` review item. Band selection never rewrites received FHIR bounds (`fhir_import`) or hand-typed bounds; the scale and text rules below can still drop typed bounds. If no band matches because the sex or birth date is unknown, or a numeric result meets a band with no numbers, the stored numeric bounds are kept and the value is judged against them. Bounds that belong only to a sex or an age the profile is known not to have are kept too, but judge nothing. Rederive still derives `interpretation` again from the bounds it keeps, so it can differ from the flag the source sent: a received FHIR result of `18` with bounds `10–20` and flag `H` becomes `N`. The flag as received stays unchanged in `printed_flag`. FHIR results imported from now on store the precision and UTC offset the source sent, so they are judged and shown on their local date. Results imported before keep the unspecified precision and their UTC date.
 
 Migration 1803 adds `observation.ref_basis`: where a lab result's bounds come from, the unit its range was printed for, and the language of the range text. Results stored before it keep `null`, and rederive reads their basis as their writers did (received for a FHIR result or a correction of one, typed for a range typed on a form, else printed; the result's unit, which is the UCUM code its FHIR source sent, else its display unit; the FHIR resource's language, else the report's). The first `normalize.rederive` after the upgrade can supersede some results once, and each change is listed in `rederive_diff`:
 
@@ -54,6 +54,18 @@ Migration 1803 adds `observation.ref_basis`: where a lab result's bounds come fr
 - A FHIR result equal to one of its received bounds is inside the range, since FHIR bounds are inclusive (a result of `5` with a received upper bound of `5` is `N`, not `H`).
 
 Migration 1804 adds `observation.source_fhir`: the FHIR resource a source sent for a lab result, exactly as sent (a reviewer's edit changes only `fhir`). From this version on, `observation.fhir` is built from the row as judged (the flag, the reference range, the value's unit and code, and the effective time), so an export never states a flag or a range the row does not store. Results stored before the upgrade keep `null` in `source_fhir`, and their `fhir` stays as it arrived until a writer or `normalize.rederive` stores them again. Readers fall back to `fhir` when `source_fhir` is `null`.
+
+### Some old results change or lose High or Low
+
+OwnHealth 1.0.6 and earlier did not store where a lab result's limits came from. For a FHIR result they also took the first range the source sent, even when it was for another sex or age, and even when its two ends were in different units. The first re-check after the upgrade corrects this for results you already have:
+
+- **The range is for another sex or age.** If the source also sent a range that fits, the result is judged on that one. If not, the result shows as not assessed. The same applies to a range printed on a PDF report, for example "Men: 13.5 - 17.5" on a woman's result.
+- **The two ends of the range are in different units,** such as 70 mg/dL and 5.6 mmol/L. The result shows as not assessed.
+- **A reviewer removed the range.** It does not come back. A FHIR result that a person accepted and that has no range stays without one.
+
+You do not have to do anything. The stored limits are kept, and the range text the lab sent still shows. A High or Low flag that the lab itself sent still shows too. Each change is listed in the review queue. If the sex or birth date on the profile is wrong, correct it, and the results are judged again.
+
+Some FHIR results cannot be checked: those for which neither the result nor its review item still holds what the source sent. They are judged as before.
 
 ## Private records migrations
 

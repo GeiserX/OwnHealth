@@ -268,6 +268,9 @@ pub struct SentRange {
     /// The two endpoints carried units on incompatible scales; retained text must not be judged in
     /// the observation value's unit.
     pub scale_conflict: bool,
+    /// The two endpoints as sent when they are on two scales. They bound nothing, so `low` and `high`
+    /// are empty; an older release stored them as the row's bounds (issue 532).
+    pub conflicting: Option<(Decimal, Decimal)>,
     /// The range carried `REF_BASIS_UNITLESS_EXTENSION`: its bounds are explicitly unitless.
     pub unitless_bounds: bool,
     /// The range carried `REF_BASIS_INACTIVE_EXTENSION`: it is evidence-only and must not judge.
@@ -564,7 +567,7 @@ impl BoundsJudge {
         let Some(basis) = basis else {
             return true;
         };
-        if basis.inactive {
+        if basis.inactive || basis.unfit {
             return false;
         }
         let key = (
@@ -1403,6 +1406,7 @@ mod tests {
             unit: unit.map(str::to_string),
             lang: "en".into(),
             inactive: false,
+            unfit: false,
             assumed_not_pregnant: false,
             pregnancy_range_sent: false,
             keep_identity: false,

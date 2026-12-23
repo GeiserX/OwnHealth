@@ -1452,12 +1452,13 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange, basis: &RefBasis) -> Ma
     }
     // a stored basis rederive reads another way, its method's origin included. A legacy row has none
     // to compare: it gets one only when it says its range depends on a pregnancy, which a reader's
-    // copy is judged by (`show_judgements`)
+    // copy is judged by (`show_judgements`), or that its range judges nothing, which every reader must
+    // be told even when the flag its lab sent stays the same (issue 532)
     match o.basis() {
         Some(stored) if stored != basis => {
             out.insert("ref_basis".into(), json!([stored, basis]));
         }
-        None if basis.pregnancy_range_sent || basis.assumed_not_pregnant => {
+        None if basis.pregnancy_range_sent || basis.assumed_not_pregnant || basis.unfit || basis.inactive => {
             out.insert("ref_basis".into(), json!([null, basis]));
         }
         _ => {}
@@ -1523,6 +1524,13 @@ pub enum RangeOutcome {
         applies: Option<Value>,
         band: Option<RefRange>,
     },
+    /// Stored bounds of a range that is not this profile's, or that was sent on two scales
+    /// ([`RefBasis::unfit`]): they stay stored and judge nothing.
+    Unfit {
+        low: Option<Decimal>,
+        high: Option<Decimal>,
+        applies: Option<Value>,
+    },
     /// The row stores no numeric bounds and never gains them: the band picked from its printed
     /// range judges it, and only the band's applicability is stored.
     PrintedBand(RefRange),
@@ -1535,7 +1543,7 @@ impl RangeOutcome {
     /// The range the value is judged against.
     fn range(&self) -> Option<&RefRange> {
         match self {
-            RangeOutcome::None => None,
+            RangeOutcome::None | RangeOutcome::Unfit { .. } => None,
             RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) | RangeOutcome::PrintedBand(r) => Some(r),
             RangeOutcome::Received { band, .. } | RangeOutcome::KeptApplies { band, .. } => band.as_ref(),
         }
@@ -1557,7 +1565,7 @@ impl ResolvedRange {
     pub fn ref_low(&self) -> Option<Decimal> {
         match &self.outcome {
             RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) => r.low,
-            RangeOutcome::Received { low, .. } => *low,
+            RangeOutcome::Received { low, .. } | RangeOutcome::Unfit { low, .. } => *low,
             RangeOutcome::None | RangeOutcome::PrintedBand(_) | RangeOutcome::KeptApplies { .. } => None,
         }
     }
@@ -1566,7 +1574,7 @@ impl ResolvedRange {
     pub fn ref_high(&self) -> Option<Decimal> {
         match &self.outcome {
             RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) => r.high,
-            RangeOutcome::Received { high, .. } => *high,
+            RangeOutcome::Received { high, .. } | RangeOutcome::Unfit { high, .. } => *high,
             RangeOutcome::None | RangeOutcome::PrintedBand(_) | RangeOutcome::KeptApplies { .. } => None,
         }
     }
@@ -1578,7 +1586,7 @@ impl ResolvedRange {
             RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) | RangeOutcome::PrintedBand(r) => {
                 non_empty_applies(&r.applies_to)
             }
-            RangeOutcome::Received { applies, .. } => applies.clone(),
+            RangeOutcome::Received { applies, .. } | RangeOutcome::Unfit { applies, .. } => applies.clone(),
             RangeOutcome::KeptApplies { applies, .. } => Some(applies.clone()),
         }
     }
@@ -1611,6 +1619,7 @@ impl ResolvedRange {
 
     fn finish(outcome: RangeOutcome, check: Option<Check>, mut basis: RefBasis, pregnancy: PregnancyEffect) -> Self {
         basis.assumed_not_pregnant = pregnancy == PregnancyEffect::Assumed;
+        basis.unfit = matches!(outcome, RangeOutcome::Unfit { .. });
         ResolvedRange {
             outcome,
             check,
@@ -1635,6 +1644,34 @@ fn non_empty_applies(v: &Value) -> Option<Value> {
 fn needs_unknown_demographic(applies: &Value, ctx: &JudgingContext) -> bool {
     (applies.get("sex").is_some() && ctx.sex().is_none())
         || (AGE_KEYS.iter().any(|k| applies.get(k).is_some()) && ctx.age_at_precision().is_none())
+}
+
+/// Whether `applies` names a sex or an age this profile is known not to have, or a pregnancy for a
+/// male: a range for someone else. What the profile does not say never rules a range out (#261).
+fn for_someone_else(applies: &Value, ctx: &JudgingContext) -> bool {
+    if applies.get("pregnancy") == Some(&Value::Bool(true)) && ctx.pregnancy() == Pregnancy::No {
+        return true;
+    }
+    let mut known = applies.as_object().cloned().unwrap_or_default();
+    known.shift_remove("pregnancy");
+    if ctx.sex().is_none() {
+        known.shift_remove("sex");
+    }
+    if ctx.age_at_precision().is_none() {
+        for key in AGE_KEYS {
+            known.shift_remove(key);
+        }
+    }
+    let band = RefRange {
+        low: None,
+        high: None,
+        text: String::new(),
+        applies_to: Value::Object(known),
+        low_inclusive: true,
+        high_inclusive: true,
+        text_code: None,
+    };
+    pick_range_at(&[band], ctx.sex(), ctx.age_at_precision()).is_none()
 }
 
 /// A band is usable only when its bounds are in order; the same rule rejects a freshly picked
@@ -1714,6 +1751,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
         unit: canonical,
         lang: known_lang(Some(lang)).into(),
         inactive: false,
+        unfit: false,
         assumed_not_pregnant: false,
         pregnancy_range_sent: false,
         keep_identity: false,
@@ -2075,6 +2113,20 @@ pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Resul
         ));
     }
     let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
+    // whom received bounds were sent for is read from the resource, before this
+    // ([`sent_pregnancy_repick`]); a printed range says it itself, below
+    if basis.unfit && basis.source == BoundsSource::Received && stored_bounds {
+        return Ok(ResolvedRange::finish(
+            RangeOutcome::Unfit {
+                low: row.ref_low,
+                high: row.ref_high,
+                applies: row.ref_applies.and_then(non_empty_applies),
+            },
+            None,
+            basis.clone(),
+            PregnancyEffect::None,
+        ));
+    }
     if row.numeric_value
         && !crate::units::same_scale(basis.unit.as_deref(), row.unit.as_deref())
         && !(basis.source == BoundsSource::Received && stored_bounds)
@@ -2375,6 +2427,22 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
                 return Ok((RangeOutcome::Band(new_band.clone()), check, false));
             }
         }
+        // every band is for another sex or age, the stored numbers among them: they stay as evidence
+        // (issue 532). A band that does apply but cannot judge the number (text only, or its ends out of
+        // order) still leaves the stored numbers judging
+        if bands.iter().any(|r| (r.low, r.high) == (row.ref_low, row.ref_high))
+            && bands.iter().all(|r| for_someone_else(&r.applies_to, ctx))
+        {
+            return Ok((
+                RangeOutcome::Unfit {
+                    low: row.ref_low,
+                    high: row.ref_high,
+                    applies: row_applies,
+                },
+                check,
+                false,
+            ));
+        }
         let r = stored_numeric_range(row, picked.or(operator_hint))?;
         return Ok((RangeOutcome::KeptStored(r), check, false));
     }
@@ -2471,11 +2539,12 @@ fn stored_numeric_range(row: &RangeInput<'_>, parsed: Option<RefRange>) -> Resul
 }
 
 /// The flag stored for a lab row: the one its range gives, else, for a row whose bounds its source
-/// sent, the interpretation the source sent (kept as the printed flag). Every writer and rederive
-/// store this, so a received `H` without a range is kept and a range always wins.
+/// sent or whose bounds are someone else's, the flag the source sent (kept as the printed flag).
+/// Every writer and rederive store this, so a received `H` without a range is kept and a range
+/// always wins.
 fn stored_flag(derived: Option<String>, basis: &RefBasis, printed_flag: Option<&str>) -> Option<String> {
     derived.or_else(|| {
-        (basis.source == BoundsSource::Received)
+        (basis.source == BoundsSource::Received || basis.unfit)
             .then(|| crate::text::printed_flag_code(printed_flag).map(String::from))
             .flatten()
     })
@@ -2679,6 +2748,7 @@ fn sent_pregnancy_repick(
     import_ref: Option<&str>,
     basis: &RefBasis,
     ctx: &JudgingContext,
+    reviewed: Option<ReviewedRange>,
 ) -> Result<Option<(Observation, RefBasis)>> {
     if basis.source != BoundsSource::Received || SENT_RANGES.read().ok().and_then(|r| *r).is_none() {
         return Ok(None);
@@ -2686,14 +2756,34 @@ fn sent_pregnancy_repick(
     let resource = r.source_resource();
     let part = ValuePart::of_import_ref(import_ref);
     let ranges = sent_ranges(resource, part, r.loinc.as_deref())?;
+    match reviewed {
+        Some(ReviewedRange::Removed) if !ranges.is_empty() => {
+            let mut basis = basis.clone();
+            basis.inactive = true;
+            basis.pregnancy_range_sent |= crate::sent_pregnancy_range(&ranges);
+            return Ok(Some((r.clone(), basis)));
+        }
+        Some(ReviewedRange::Typed(source)) => {
+            let mut basis = basis.clone();
+            basis.source = source;
+            return Ok(Some((r.clone(), basis)));
+        }
+        _ => {}
+    }
     // A range sent for a sex or an age is picked again too: a corrected sex at birth or birth date
     // can make another one apply, or none, as a fresh import would find (issue 518). An inactive
     // range is evidence only and stays. A row with no basis does not say whether a reviewer typed or
-    // cleared its bounds: it is picked again only when they are ones its source sent. A stored range
-    // for a sex or an age the profile no longer has stays, as for a printed range.
+    // cleared its bounds: it is picked again only when they are ones its source sent.
     let for_pregnancy = crate::sent_pregnancy_range(&ranges);
     let bounded = r.ref_low.is_some() || r.ref_high.is_some();
-    let stored = |range: &&crate::SentRange| bounded && (range.low, range.high) == (r.ref_low, r.ref_high);
+    let numbers = (r.ref_low, r.ref_high);
+    let two_scales = |range: &crate::SentRange| {
+        bounded
+            && range
+                .conflicting
+                .is_some_and(|(low, high)| (Some(low), Some(high)) == numbers)
+    };
+    let stored = |range: &&crate::SentRange| bounded && ((range.low, range.high) == numbers || two_scales(range));
     let sent_bounds = ranges.iter().any(|range| stored(&range));
     // never replaced, also beside a range for pregnancy: an inactive range, and bounds its source
     // never sent. Received bounds are stored as sent, so a reviewer typed those before rows had a
@@ -2711,6 +2801,14 @@ fn sent_pregnancy_repick(
                 })
         }
     };
+    // the stored numbers are only those of ranges for someone else, or with their ends on two scales:
+    // they stay stored and judge nothing, unless a range that applies takes their place (issue 532)
+    let unfit = !basis.inactive
+        && sent_bounds
+        && ranges.iter().filter(stored).all(|range| {
+            let applies = range.applies.clone().map(Value::Object);
+            two_scales(range) || applies.is_some_and(|applies| for_someone_else(&applies, ctx))
+        });
     let keep = basis.inactive || (bounded && !sent_bounds) || unknown;
     let for_some = !basis.inactive
         && (r.basis().is_some() || sent_bounds)
@@ -2718,7 +2816,7 @@ fn sent_pregnancy_repick(
             let applies = range.applies.as_ref();
             applies.is_some_and(|applies| applies.keys().any(|key| key != "pregnancy"))
         });
-    if !for_pregnancy && !for_some {
+    if !for_pregnancy && !for_some && !unfit && !basis.unfit {
         return Ok(None);
     }
     let mut basis = basis.clone();
@@ -2745,8 +2843,11 @@ fn sent_pregnancy_repick(
         );
     // received bounds are cleared only when the resource is known to be the one sent, which a row
     // stored before migration 1804 does not say; bounds sent beside a range for pregnancy alone stay
-    let evidence = !for_some || r.source_fhir.is_none();
-    if same || keep || (picked == crate::SentRange::default() && evidence) {
+    // and those already kept as evidence
+    let evidence = !for_some || r.source_fhir.is_none() || basis.unfit;
+    let nothing_better = (picked == crate::SentRange::default() && evidence) || two_scales(&picked);
+    if same || keep || nothing_better {
+        basis.unfit = unfit;
         return Ok(Some((r.clone(), basis)));
     }
     let mut row = r.clone();
@@ -2765,8 +2866,8 @@ fn sent_pregnancy_repick(
 /// from the resource of the nearest FHIR row it replaces, for the profile as it is now and on the
 /// date that row has: a correction that moves the date keeps the received range, so only a corrected
 /// sex or birth date picks another. A range or bounds that person typed, or cleared, are never
-/// received ones, so never picked again; a row with neither a basis nor bounds does not say which,
-/// and stays.
+/// received ones, so never picked again; an older row with neither a basis nor bounds does not say
+/// which, and stays without a range for good.
 async fn corrected_sent_repick(
     conn: &mut PgConnection,
     r: &Observation,
@@ -2780,8 +2881,7 @@ async fn corrected_sent_repick(
         o: Observation,
         src_import_ref: Option<String>,
     }
-    let says_range = r.basis().is_some() || r.ref_low.is_some() || r.ref_high.is_some();
-    if basis.source != BoundsSource::Received || r.supersedes.is_none() || !says_range {
+    if basis.source != BoundsSource::Received || r.supersedes.is_none() {
         return Ok(None);
     }
     let sent: Option<Sent> = sqlx::query_as(
@@ -2802,13 +2902,72 @@ async fn corrected_sent_repick(
     // One from before migration 1804 is read as its evidence gives it, and clears no range, as for the
     // received row itself
     let legacy = legacy_sent(&mut *conn, &sent.o).await?;
+    let reviewed = if r.basis().is_some() {
+        None
+    } else if r.ref_low.is_none() && r.ref_high.is_none() {
+        Some(ReviewedRange::Removed)
+    } else if (r.ref_low, r.ref_high) != (sent.o.ref_low, sent.o.ref_high) {
+        Some(ReviewedRange::Typed(BoundsSource::Typed))
+    } else {
+        reviewed_range(&mut *conn, &sent.o).await?
+    };
     let row = Observation {
         source_fhir: sent.o.source_fhir,
         fhir: legacy.unwrap_or(sent.o.fhir),
         loinc: sent.o.loinc,
         ..r.clone()
     };
-    sent_pregnancy_repick(&row, sent.src_import_ref.as_deref(), basis, &ctx)
+    sent_pregnancy_repick(&row, sent.src_import_ref.as_deref(), basis, &ctx, reviewed)
+}
+
+/// What a person did to the range of a received row an older release stored, which has no basis to say
+/// it (issue 532).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewedRange {
+    /// Its limits were removed, or no record tells that they were not: none ever comes back.
+    Removed,
+    /// Its range was typed over the one it was sent with: its limits, or only its text.
+    Typed(BoundsSource),
+}
+
+/// The [`ReviewedRange`] of `r`, a received row with no basis: its limits against those its review
+/// item, or that of the nearest row it replaces, was queued with. An accept never changes that item.
+/// None when they are the queued ones, and for a row no person accepted.
+async fn reviewed_range(conn: &mut PgConnection, r: &Observation) -> Result<Option<ReviewedRange>> {
+    if matches!(r.accepted_by.as_str(), "auto" | "import") {
+        return Ok(None);
+    }
+    let bounded = r.ref_low.is_some() || r.ref_high.is_some();
+    let queued: Option<Value> = sqlx::query_scalar(
+        "with recursive chain(id, supersedes, depth) as ( \
+           select id, supersedes, 0 from observation where id = $1 \
+           union all select o.id, o.supersedes, c.depth + 1 from observation o join chain c on o.id = c.supersedes) \
+         select ri.payload->'observation' from chain c join review_item ri on c.id = any(ri.result_ids) \
+         where ri.profile_id = $2 and ri.status = 'accepted' and jsonb_typeof(ri.payload->'observation') = 'object' \
+         order by c.depth, ri.decided_at desc nulls last limit 1",
+    )
+    .bind(r.id)
+    .bind(r.profile_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(queued) = queued else {
+        return Ok((!bounded && r.printed_ref_range.is_none()).then_some(ReviewedRange::Removed));
+    };
+    let bound = |key: &str| match &queued[key] {
+        Value::String(text) => text.parse::<Decimal>().ok(),
+        number => crate::text::exact_decimal(number),
+    };
+    let was = (bound("ref_low"), bound("ref_high"));
+    let now = (r.ref_low, r.ref_high);
+    // a text typed over the sent one is read as printed, as an edit of the text alone is read today
+    let retyped = queued["printed_ref_range"].as_str() != r.printed_ref_range.as_deref();
+    Ok(if !bounded && (was != now || r.printed_ref_range.is_none()) {
+        Some(ReviewedRange::Removed)
+    } else if was != now {
+        Some(ReviewedRange::Typed(BoundsSource::Typed))
+    } else {
+        retyped.then_some(ReviewedRange::Typed(BoundsSource::Printed))
+    })
 }
 
 /// Whether the unit of a kept reference bound is known or cannot be told.
@@ -3398,6 +3557,7 @@ pub fn judge<'c>(
                 Some(basis) => {
                     let mut b = read_basis(basis.source, UnitInput::from_stored(basis.unit.as_deref()), &basis.lang);
                     b.inactive = basis.inactive;
+                    b.unfit = basis.unfit;
                     b.keep_identity = basis.keep_identity;
                     b.keep_method = basis.keep_method;
                     b.method_derived = basis.method_derived;
@@ -3743,7 +3903,16 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         // a received range sent beside one for pregnancy is picked again from the resource, as a
         // fresh import picks it now (issue 432)
         let repicked = if fhir_import {
-            sent_pregnancy_repick(r, row.src_import_ref.as_deref(), &basis, &ctx)?
+            // an older row is read as its evidence gives it, never as an edit rewrote its `fhir`
+            let legacy = legacy_sent(&mut *conn, r)
+                .await?
+                .map(|fhir| Observation { fhir, ..r.clone() });
+            let reviewed = match r.basis() {
+                Some(_) => None,
+                None => reviewed_range(&mut *conn, r).await?,
+            };
+            let sent = legacy.as_ref().unwrap_or(r);
+            sent_pregnancy_repick(sent, row.src_import_ref.as_deref(), &basis, &ctx, reviewed)?
         } else {
             corrected_sent_repick(&mut *conn, r, &basis, row.sex_at_birth.as_deref(), row.birth_date).await?
         };
@@ -4209,6 +4378,7 @@ mod tests {
             unit: None,
             lang: "en".into(),
             inactive: false,
+            unfit: false,
             assumed_not_pregnant: false,
             pregnancy_range_sent: false,
             keep_identity: false,
@@ -4664,6 +4834,7 @@ mod tests {
             unit: Some("mg/dL".into()),
             lang: "en".into(),
             inactive: false,
+            unfit: false,
             assumed_not_pregnant: false,
             pregnancy_range_sent: false,
             keep_identity: false,
