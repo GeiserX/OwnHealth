@@ -6736,7 +6736,8 @@ async fn a_result_with_another_comparator_is_told_as_a_maybe_and_as_a_conflict()
 #[tokio::test]
 async fn an_update_shows_only_to_who_may_read_the_record_it_replaces() -> R {
     use ownhealth_core::family::{self, MemberIn};
-    use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
     let a = app().await?;
     let carmen = a.family.profile("carmen");
     let mut c = a.conn().await?;
@@ -6745,16 +6746,12 @@ async fn an_update_shows_only_to_who_may_read_the_record_it_replaces() -> R {
     for labels in [vec!["mental_health".to_string()], Vec::new()] {
         let mut input = SrcIn::manual(None);
         input.profile_id = Some(carmen);
-        let src = create_src(&mut c, &input).await?;
-        let condition: Uuid = sqlx::query_scalar(
-            "insert into condition (profile_id, text, src_id, sensitivity, fhir) \
-             values ($1, 'Synthetic', $2, $3, '{}') returning id",
-        )
-        .bind(carmen)
-        .bind(src)
-        .bind(&labels)
-        .fetch_one(&mut *c)
-        .await?;
+        let condition = json!({"profile_id": carmen, "text": "Synthetic", "sensitivity": labels});
+        let condition = RecordIn::from_json("condition", condition)?;
+        let src = SrcRef::New(input.clone());
+        let condition = add_record(&mut c, &condition, &src, RecordOptions::new("person"))
+            .await?
+            .id;
         let mut member = MemberIn::new(carmen, "MGRMTH");
         member.display_name = Some("Synthetic relative".into());
         member.sensitivity = labels.clone();

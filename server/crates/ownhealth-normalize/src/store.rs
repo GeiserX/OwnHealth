@@ -4093,7 +4093,8 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
 /// worker moved the saved readings on and left the queued rows on the old tables, so no saved
 /// reading is outdated and only such a job brings the rows back to matching them (#424). A profile
 /// whose re-derivation for a corrected sex at birth or birth date ran out of retries is queued again
-/// too (issue 531). Returns how many jobs it queued.
+/// too (issue 531), and so is one whose last attempt a stopped server left running (issue 584).
+/// Returns how many jobs it queued.
 pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     let version = derivation_version();
     // Two starts at once: the lock holds the check and the inserts in one transaction, so the second
@@ -4152,10 +4153,14 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     // one may have read the profile before the correction was committed. `enqueue_after_commit` gives the job no key when two are
     // already running, and nothing else queues a re-derivation without one. The profile is compared as
     // text: a lost job that names none, or one deleted since, is left out and never fails the start.
+    // A job still running on its last attempt counts as lost, under any key: the server that ran it most
+    // likely stopped, the reaper marks it dead when its lease ends, and nothing queues it then (issue
+    // 584). When a worker does still run it, the repair derives the same rows once more.
     let lost: Vec<(Uuid, i64)> = sqlx::query_as(
         "select p.id, max(d.id) from job d join profile p on p.id::text = d.payload->>'profile_id' \
-         where d.kind = 'normalize.rederive' and d.state = 'dead' \
-         and (d.dedupe_key is null or d.dedupe_key like 'normalize.rederive:identity:%') \
+         where d.kind = 'normalize.rederive' \
+         and ((d.state = 'running' and d.attempts >= d.max_attempts) or (d.state = 'dead' \
+           and (d.dedupe_key is null or d.dedupe_key like 'normalize.rederive:identity:%'))) \
          and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
            and (j.state = 'queued' or (j.state in ('running', 'done') \
              and (j.created_at >= d.finished_at \
