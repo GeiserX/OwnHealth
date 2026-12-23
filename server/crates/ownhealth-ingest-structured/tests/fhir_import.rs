@@ -5552,6 +5552,105 @@ async fn limits_removed_from_a_corrected_older_result_never_come_back() -> R {
     Ok(())
 }
 
+/// Issue 532, case 1 for a range sent as text alone: a value corrected in an older release keeps that text and
+/// has no limits, which is no removal, so it still judges. A row that lost its text, or the limits it was sent
+/// with, had its range removed.
+#[tokio::test]
+async fn a_text_only_range_of_a_corrected_older_result_still_judges() -> R {
+    use ownhealth_core::observations::{correct_observation, get_observation_for_profile};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualBuildIn, prepare_manual_observation};
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+    let text = json!([{"text": "< 100"}]);
+    let limits = json!([{"high": ucum(100.0, "mg/dL", "mg/dL"), "text": "< 100"}]);
+    for (id, range, corrected_to, flag) in [
+        (
+            "synthetic-text-kept",
+            &text,
+            "update observation set source_fhir = null, ref_basis = null, ref_low = null, ref_high = null, \
+             printed_ref_range = '< 100' where id = $1",
+            Some("H"),
+        ),
+        (
+            "synthetic-text-removed",
+            &text,
+            "update observation set source_fhir = null, ref_basis = null, ref_low = null, ref_high = null, \
+             printed_ref_range = null where id = $1",
+            None,
+        ),
+        (
+            "synthetic-limits-removed",
+            &limits,
+            "update observation set source_fhir = null, ref_basis = null, ref_low = null, ref_high = null, \
+             printed_ref_range = '< 100' where id = $1",
+            None,
+        ),
+    ] {
+        let mut sent = glucose(id, 120.0, range.clone());
+        sent["code"]["text"] = json!("Glucose");
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let received = review::accept(&mut tx, held[0].id, user, None).await?[0];
+        // as an older release's import stored it
+        as_stored_before(
+            &mut tx,
+            "update observation set source_fhir = null, ref_basis = null, accepted_by = 'import' where id = $1",
+            received,
+        )
+        .await?;
+        let (_, low, high, _) = bounds(&mut tx, received).await?;
+        assert_eq!((low, high.is_some()), (None, range == &limits), "{id}: the limits sent");
+        let previous = get_observation_for_profile(&mut tx, alex, received)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the received row"))?;
+        let timing = previous.timing();
+        let prepared = prepare_manual_observation(
+            &mut tx,
+            &ManualBuildIn {
+                profile_id: alex,
+                user_id: user,
+                name: &previous.printed_name,
+                value: "125",
+                value_cmp: None,
+                unit: Some("mg/dL"),
+                ref_low: None,
+                ref_high: None,
+                ref_text: None,
+                timing,
+                category: None,
+                loinc: None,
+                value_code: None,
+                previous: Some(&previous),
+                reproductive_facts: true,
+                clear_range: false,
+            },
+        )
+        .await?;
+        let src = SrcRef::New(SrcIn::manual(Some(user)));
+        let new = prepared.observation;
+        let row = correct_observation(&mut tx, &previous, new, &src, "corrected", user, &timing)
+            .await?
+            .id;
+        as_stored_before(&mut tx, corrected_to, row).await?;
+        for pass in ["first", "second"] {
+            let now = current_of(&mut tx, row).await?.0;
+            stale_flag(&mut tx, now).await?;
+            ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+            let again = current_of(&mut tx, row).await?.0;
+            let (now, _, _, basis) = bounds(&mut tx, again).await?;
+            assert_eq!(now.as_deref(), flag, "{id} on the {pass} pass: {basis}");
+            assert_eq!(
+                basis["inactive"] == true,
+                flag.is_none(),
+                "{id} on the {pass} pass: {basis}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Issue 532, case 2: a low in mmol/L beside a high in mg/dL is no range. An older release stored the
 /// two numbers as one: they stay, and judge nothing, with or without a range for pregnancy beside them.
 #[tokio::test]
