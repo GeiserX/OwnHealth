@@ -283,9 +283,10 @@ async fn multi_gene_thiopurine_lookup() -> R {
 }
 
 fn unknown_gene(out: &Value, gene: &str) -> bool {
-    out["not_assessed"]
-        .as_array()
-        .is_some_and(|n| n.contains(&json!(format!("{gene}: no genome finding on record"))))
+    out["not_assessed"].as_array().is_some_and(|n| {
+        n.contains(&json!(format!("{gene}: no genome finding on record")))
+            || n.contains(&json!(format!("The result for {gene} is unknown.")))
+    })
 }
 
 /// One HLA row as the genome crate hands it out.
@@ -1246,5 +1247,222 @@ async fn missing_dpwg_text_is_named_per_gene() -> R {
         na,
         ["DPWG text for the genotype phenotype of NUDT15 not in this genome file"]
     );
+    Ok(())
+}
+
+#[test]
+fn every_hla_recommendation_has_one_reviewed_class() -> R {
+    let classes: Value = serde_json::from_str(include_str!("../../../../data/rules/cpic/hla.json"))?;
+    let mut ids = BTreeSet::new();
+    for r in cpic_snapshot()?["recommendations"].as_array().into_iter().flatten() {
+        let Some(keys) = r["lookupkey"].as_object() else {
+            continue;
+        };
+        if !keys.keys().any(|k| k.starts_with("HLA-")) {
+            continue;
+        }
+        let class = if keys
+            .values()
+            .any(|v| v.as_str().is_some_and(|s| s.ends_with(" positive")))
+        {
+            "positive"
+        } else if r["drugrecommendation"] == "No recommendation" {
+            "no_recommendation"
+        } else if r["drugrecommendation"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("For first dose"))
+        {
+            "dose_change"
+        } else {
+            assert!(
+                r["drugrecommendation"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("Use ") || s.starts_with("No adjustments needed")),
+                "{r}"
+            );
+            "standard"
+        };
+        assert!(
+            classes[class].as_array().is_some_and(|list| list.contains(&r["id"])),
+            "review CPIC {r}"
+        );
+        assert!(ids.insert(r["id"].as_u64()));
+    }
+    let count: usize = classes
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(Value::as_array)
+        .map(Vec::len)
+        .sum();
+    assert_eq!(ids.len(), count);
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_marker_pairs_ignore_order_and_withheld_sources() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let marker = "HLA-B*58:01";
+    let mut cases = Vec::new();
+    for state in ["alt", "ref", "unknown", "no_call"] {
+        for level in [Some("low"), Some("medium"), Some("high"), None] {
+            for category in ["hla", "pgx"] {
+                let mut row = hla_with_confidence(marker, state, level, &format!("src_g{}", cases.len()));
+                row["category"] = json!(category);
+                cases.push(row);
+            }
+        }
+    }
+    let mut hidden = hla_with_confidence(marker, "alt", Some("high"), "src_g99");
+    hidden["sensitive"] = json!(true);
+    hidden["guidance"] = json!([{"source":"DPWG","recommendation":"Hidden text"}]);
+    let scopes = scope_set(["read:genome"]);
+    for (i, a) in cases.iter().enumerate() {
+        for b in &cases[i..] {
+            let mut baseline = None;
+            for (first, second) in [(a, b), (b, a)] {
+                for withheld in [false, true] {
+                    let mut rows = vec![first.clone(), second.clone()];
+                    if withheld {
+                        rows.insert(0, hidden.clone());
+                    }
+                    s.set_findings("carmen", rows);
+                    let out = check_drug(&mut tx, pid, "allopurinol", &scopes, "en", Some(as_of())).await?;
+                    if let Some(want) = &baseline {
+                        assert_eq!(&out, want, "{a} {b} withheld={withheld}");
+                    } else {
+                        let positive = [a, b].iter().any(|r| r["call_state"] == "alt");
+                        let negative = [a, b].iter().any(|r| {
+                            r["call_state"] == "ref" && matches!(r["confidence"].as_str(), Some("medium" | "high"))
+                        });
+                        if positive {
+                            assert_eq!(out["guidance"][0]["recommendation_id"], 8608486, "{a} {b}");
+                            assert_eq!(out["guidance"][0]["quote"], "Allopurinol is contraindicated");
+                        } else if negative {
+                            assert_eq!(out["guidance"][0]["recommendation_id"], 8608485);
+                        } else {
+                            assert_eq!(out["guidance"], json!([]));
+                        }
+                        baseline = Some(out);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_marker_grammar_and_uncertain_positives() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let marker = "HLA-B*58:01";
+    let mut spellings = vec![
+        (" B*58:01 ".to_string(), true),
+        ("hla-b*58:01:01:01".into(), true),
+        ("B*58:01:garbage".into(), false),
+        ("B*58:01:01:01:01:01".into(), false),
+        ("B*58:01:01:01:01".into(), false),
+        ("B*58:01/58:02".into(), false),
+        ("B*58:02/58:01".into(), false),
+        ("B*58: 01".into(), false),
+        ("B*58".into(), false),
+        ("B*58:01X".into(), false),
+        ("B*58:01GP".into(), false),
+    ];
+    for suffix in ['G', 'P', 'L', 'S', 'C', 'A', 'Q', 'N'] {
+        for base in ["B*58:01", "B*58:01:01", "B*58:01:01:01"] {
+            spellings.push((format!("{base}{suffix}"), suffix != 'N'));
+        }
+    }
+    for (name, positive) in spellings {
+        let mut row = hla(marker, "alt", "src_g81");
+        row["value"]["marker"] = json!(name);
+        let neg = hla(marker, "ref", "src_g82");
+        for rows in [vec![row.clone()], vec![row.clone(), neg.clone()], vec![neg, row]] {
+            let paired = rows.len() == 2;
+            s.set_findings("carmen", rows);
+            let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), "en", Some(as_of())).await?;
+            if positive {
+                assert_eq!(out["guidance"][0]["recommendation_id"], 8608486, "{name}: {out}");
+                assert_eq!(out["limitations"].to_string().contains("results disagree"), paired);
+            } else {
+                assert_eq!(out["guidance"], json!([]), "{name}: {out}");
+                assert!(out["not_assessed"].to_string().contains("HLA-B*58:01 is unknown"));
+            }
+        }
+    }
+    let mut wrong = hla("HLA-A*31:01", "alt", "src_g81");
+    wrong["value"]["marker"] = json!("B*58:01");
+    for rows in [
+        vec![wrong.clone(), hla("HLA-B*15:02", "ref", "src_g82")],
+        vec![hla("HLA-B*15:02", "ref", "src_g82"), wrong],
+    ] {
+        s.set_findings("carmen", rows);
+        let out = check_drug(&mut tx, pid, "carbamazepine", &all_scopes(), "en", Some(as_of())).await?;
+        assert_eq!(out["guidance"], json!([]));
+        assert!(out["not_assessed"].to_string().contains("HLA-A*31:01"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_phenytoin_uses_the_matched_score_and_explains_ambiguity() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    for (score, phenotype, ids, conflict) in [
+        ("2.0", "Poor Metabolizer", vec![], true),
+        ("2.0", "Unknown", vec![], true),
+        ("2.0", "Normal Metabolizer", vec![], false),
+        ("1.5", "Intermediate Metabolizer", vec![], false),
+        ("1.0", "Intermediate Metabolizer", vec![8610070, 8610090], false),
+        ("0.5", "Normal Metabolizer", vec![8610071, 8610091], true),
+        ("0.0", "Poor Metabolizer", vec![8610072, 8610092], false),
+        ("", "Poor Metabolizer", vec![8610071, 8610091], false),
+        ("", "Intermediate Metabolizer", vec![], false),
+    ] {
+        let mut cyp = cyp2c9(phenotype, score);
+        if score.is_empty() {
+            cyp["activity_score"] = Value::Null;
+        }
+        let low = hla_with_confidence("HLA-B*15:02", "ref", Some("low"), "src_g81");
+        for rows in [vec![cyp.clone()], vec![low.clone(), cyp.clone()], vec![cyp, low]] {
+            s.set_findings("carmen", rows);
+            let out = check_drug(&mut tx, pid, "phenytoin", &all_scopes(), "en", Some(as_of())).await?;
+            let got: Vec<_> = out["guidance"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|g| &g["recommendation_id"])
+                .collect();
+            assert_eq!(json!(got), json!(ids), "{score} {phenotype}: {out}");
+            assert_eq!(out["limitations"].to_string().contains("inconsistent"), conflict);
+            assert_eq!(
+                out["not_assessed"].to_string().contains("dose change"),
+                score.is_empty() && phenotype.starts_with("Intermediate")
+            );
+            if conflict && !ids.is_empty() {
+                assert!(!out["guidance"][0]["applies_to"].to_string().contains("Normal"));
+            }
+        }
+    }
+    let mut intermediate = cyp2c9("Intermediate Metabolizer", "");
+    intermediate["activity_score"] = Value::Null;
+    for state in ["ref", "alt"] {
+        let marker = hla("HLA-B*15:02", state, "src_g81");
+        for rows in [
+            vec![marker.clone(), intermediate.clone()],
+            vec![intermediate.clone(), marker],
+        ] {
+            s.set_findings("carmen", rows);
+            let out = check_drug(&mut tx, pid, "phenytoin", &all_scopes(), "en", Some(as_of())).await?;
+            assert_eq!(out["guidance"] == json!([]), state == "ref");
+            assert_eq!(out["not_assessed"].to_string().contains("dose change"), state == "ref");
+        }
+    }
     Ok(())
 }

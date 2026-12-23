@@ -95,7 +95,7 @@ impl GenomeSource for FakeGenome {
             let db = db_name(conn).await?;
             Ok(findings(&db, profile_id)
                 .into_iter()
-                .filter(|f| f["category"] == "pgx")
+                .filter(|f| matches!(f["category"].as_str(), Some("pgx" | "hla")))
                 .collect())
         })
     }
