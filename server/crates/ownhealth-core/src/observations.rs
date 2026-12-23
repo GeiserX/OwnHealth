@@ -788,6 +788,31 @@ fn required(name: &str, edit: &Option<Option<String>>, current: &str) -> Result<
 }
 
 impl ObservationEdit {
+    /// The queued result `obs` with the range its reviewer was shown, `now` (what accepting it with no
+    /// edits stores), when these edits touch the range: an edit is one against the card, so a limit typed
+    /// over the shown one is kept, also when it is the one first queued, and the shown one sent back is no
+    /// edit (issue 573). A range the reviewer clears stays an edit when the card already showed none.
+    pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> ObservationIn {
+        let text = self.printed_ref_range.as_ref().map(Option::is_none);
+        let low = self.ref_low.as_ref().map(Option::is_none);
+        let high = self.ref_high.as_ref().map(Option::is_none);
+        let clears = [text, low, high].into_iter().flatten().all(|cleared| cleared);
+        let shows_none = now.printed_ref_range.is_none() && now.ref_low.is_none() && now.ref_high.is_none();
+        if self.touches_range() && !(clears && shows_none) {
+            obs.printed_ref_range = now.printed_ref_range;
+            obs.ref_low = now.ref_low;
+            obs.ref_high = now.ref_high;
+            obs.ref_applies = now.ref_applies;
+            obs.ref_basis = now.ref_basis;
+        }
+        obs
+    }
+
+    /// Whether the edits name a reference limit or the range text.
+    pub(crate) fn touches_range(&self) -> bool {
+        self.printed_ref_range.is_some() || self.ref_low.is_some() || self.ref_high.is_some()
+    }
+
     /// Read an accept's `edits`. A key outside the struct is refused (HTTP 400); a value a column
     /// it names cannot hold is an invalid edit (HTTP 422).
     pub fn from_json(edits: Option<&Value>) -> Result<ObservationEdit> {

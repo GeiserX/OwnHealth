@@ -3394,31 +3394,38 @@ fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edite
     Ok(obs)
 }
 
-/// A lab result a review item holds, as accepting the item now stores it when nothing is edited, with
-/// the checks its range gives: what the review card shows once the profile was corrected (issue 573).
-/// None when the payload holds no such result, or one the judge refuses as it stands.
+/// A lab result a review item holds, as accepting the item now stores it when nothing is edited: what
+/// the review card shows once the profile was corrected (issue 573). None when the payload holds no such
+/// result, or one that cannot be judged as it stands: its item is then shown as it was queued.
 pub(crate) async fn held_result_now(
     conn: &mut PgConnection,
-    payload: &Value,
-) -> Result<Option<(ObservationIn, Vec<Check>)>> {
-    let Some((obs, timing, part)) = ownhealth_core::review::held_result(payload) else {
-        return Ok(None);
-    };
+    obs: ObservationIn,
+    timing: EffectiveTiming,
+    part: Option<ValuePart>,
+) -> Result<Option<ObservationIn>> {
     if obs.category != "laboratory" {
         return Ok(None);
     }
-    let edited = Edited::default();
-    let obs = match judge(&mut *conn, obs, timing, part, &edited).await {
-        Ok(obs) => obs,
-        Err(Error::Invalid(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let ctx = JudgingContext::load(&mut *conn, obs.profile_id, timing).await?;
-    let source = value_ucum(ValueSource::committing(&obs, part), ReviewedUnit::Stored);
+    match judge(conn, obs, timing, part, &Edited::default()).await {
+        Ok(obs) => Ok(Some(obs)),
+        Err(Error::Invalid(_) | Error::NotImplemented(_) | Error::Db(sqlx::Error::RowNotFound)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The range and flag checks of `obs`, a result [`held_result_now`] judged.
+pub(crate) async fn held_range_checks(
+    conn: &mut PgConnection,
+    obs: &ObservationIn,
+    timing: EffectiveTiming,
+    part: Option<ValuePart>,
+) -> Result<Vec<Check>> {
     let Some(basis) = obs.ref_basis.as_ref() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let resolved = resolve_stored_range(&RangeInput::committing(&obs, basis, source.as_deref()), &ctx)?;
+    let ctx = JudgingContext::load(conn, obs.profile_id, timing).await?;
+    let source = value_ucum(ValueSource::committing(obs, part), ReviewedUnit::Stored);
+    let resolved = resolve_stored_range(&RangeInput::committing(obs, basis, source.as_deref()), &ctx)?;
     let (_, told) = crate::interpretation(&crate::JudgeIn {
         value: obs.value_num,
         comparator: obs.value_cmp.as_deref(),
@@ -3427,8 +3434,7 @@ pub(crate) async fn held_result_now(
         range: resolved.range(),
         printed_flag: obs.printed_flag.as_deref(),
     });
-    let checks = resolved.check().cloned().into_iter().chain(told).collect();
-    Ok(Some((obs, checks)))
+    Ok(resolved.check().cloned().into_iter().chain(told).collect())
 }
 
 /// The judge every lab writer that commits through core runs a row through (registered with

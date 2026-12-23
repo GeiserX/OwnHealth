@@ -5805,28 +5805,58 @@ async fn a_reviewers_limits_stand_and_unfit_ones_judge_nothing_when_a_waiting_re
     let fam = family(&mut tx).await?;
     let (alex, reviewer) = (fam.profile("alex"), fam.user("alex"));
     let both = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 40.0)]);
-    let typed = json!({"ref_low": null, "ref_high": "50"});
-    let removed = json!({"printed_ref_range": null});
-    for (id, edit, expected) in [
+    let men = json!([sex_range(FOR_MEN, 80.0)]);
+    let typed = |flag: &str, high: f64| (Some(flag.to_string()), None, Some(high), false);
+    let none = (None, None, None, false);
+    // queued for a man, shown and accepted for a woman, then the profile is corrected back
+    for (id, ranges, edit, expected, later) in [
         (
             "synthetic-typed",
-            &typed,
-            (Some("H".to_string()), None, Some(50.0), false),
+            &both,
+            json!({"ref_low": null, "ref_high": "50"}),
+            typed("H", 50.0),
+            typed("H", 50.0),
         ),
-        ("synthetic-removed", &removed, (None, None, None, false)),
+        // the limit first queued, typed over the one the card shows
+        (
+            "synthetic-typed-queued",
+            &both,
+            json!({"ref_high": "80"}),
+            typed("N", 80.0),
+            typed("N", 80.0),
+        ),
+        // the limit the card shows, sent back as it is: no edit, so a corrected profile picks again
+        (
+            "synthetic-sent-back",
+            &both,
+            json!({"ref_low": null, "ref_high": "40"}),
+            typed("H", 40.0),
+            typed("N", 80.0),
+        ),
+        (
+            "synthetic-removed",
+            &both,
+            json!({"printed_ref_range": null}),
+            none.clone(),
+            none.clone(),
+        ),
+        // removed on a card that shows no range, since none fits a woman
+        (
+            "synthetic-removed-none",
+            &men,
+            json!({"printed_ref_range": null}),
+            none.clone(),
+            none.clone(),
+        ),
     ] {
         set_sex(&mut tx, alex, "male").await?;
-        let sent = glucose(id, 60.0, both.clone());
+        let sent = glucose(id, 60.0, ranges.clone());
         let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].id;
         set_sex(&mut tx, alex, "female").await?;
-        let row = review::accept(&mut tx, item, reviewer, Some(edit)).await?[0];
+        let row = review::accept(&mut tx, item, reviewer, Some(&edit)).await?[0];
         let (flag, low, high, basis) = bounds(&mut tx, row).await?;
-        assert_eq!((flag, low, high, basis["unfit"] == true), expected, "{id}");
-        assert_eq!(
-            judged_as(&mut tx, alex, row, Some("male")).await?,
-            expected,
-            "{id}, later"
-        );
+        assert_eq!((flag, low, high, basis["unfit"] == true), expected, "{id}: {basis}");
+        assert_eq!(judged_as(&mut tx, alex, row, Some("male")).await?, later, "{id}, later");
     }
 
     set_sex(&mut tx, alex, "male").await?;
@@ -5844,5 +5874,72 @@ async fn a_reviewers_limits_stand_and_unfit_ones_judge_nothing_when_a_waiting_re
     let (flag, low, high, basis) = bounds(&mut tx, row).await?;
     assert_eq!((flag, low, high, basis["unfit"] == true), unfit, "accepted");
     assert_eq!(judged_as(&mut tx, alex, row, Some("male")).await?, unfit, "later");
+    Ok(())
+}
+
+/// A reviewer of one profile who may not read its sensitive results.
+struct NoSensitive(Uuid);
+
+impl ownhealth_normalize::ResultReader for NoSensitive {
+    fn profile_id(&self) -> Uuid {
+        self.0
+    }
+
+    fn sex_at_birth(&self) -> Option<&str> {
+        Some("female")
+    }
+
+    fn reads(&self, _scope: &str) -> bool {
+        true
+    }
+
+    fn reads_sensitive(&self, _scope: &str) -> bool {
+        false
+    }
+}
+
+/// Issue 573: an item 1.0.6 queued does not say that its source also sent a range for pregnancy. Its card
+/// reads it from the resource, so a reviewer without `read:sensitive` is shown it unassessed, as the
+/// accepted result is. A result that cannot be judged is shown as it was queued.
+#[tokio::test]
+async fn an_older_waiting_result_with_a_pregnancy_range_is_shown_unassessed_without_the_scope() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    set_sex(&mut tx, alex, "female").await?;
+    let id = "synthetic-waiting-pregnancy";
+    let sent = glucose_with_pregnancy_range(id, 95.0);
+    let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].clone();
+    let mut payload = item.payload.clone();
+    assert_eq!(payload["observation"]["interpretation"], "N");
+    payload["observation"]["ref_basis"] = Value::Null;
+    let mut shown = Map::new();
+    shown.insert("status".into(), json!("open"));
+    shown.insert("payload".into(), payload.clone());
+    ownhealth_normalize::show_held_judgement(&mut tx, Some(&NoSensitive(alex)), &mut shown).await?;
+    let observation = &shown["payload"]["observation"];
+    for key in [
+        "interpretation",
+        "ref_low",
+        "ref_high",
+        "ref_basis",
+        "printed_ref_range",
+    ] {
+        assert_eq!(observation[key], Value::Null, "{key}: {observation}");
+    }
+    let checks = shown["payload"]["checks"].as_array().expect("checks");
+    assert!(
+        !checks.iter().any(ownhealth_normalize::check_tells_judgement),
+        "{checks:?}"
+    );
+
+    payload["observation"]["profile_id"] = json!(Uuid::new_v4());
+    let mut broken = Map::new();
+    broken.insert("status".into(), json!("open"));
+    broken.insert("payload".into(), payload.clone());
+    let reader: Option<&NoSensitive> = None;
+    ownhealth_normalize::show_held_judgement(&mut tx, reader, &mut broken).await?;
+    assert_eq!(broken["payload"]["observation"], payload["observation"]);
     Ok(())
 }

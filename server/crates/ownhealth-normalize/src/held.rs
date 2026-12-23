@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, NaiveDate};
 use ownhealth_core::access::Permission;
+use ownhealth_core::observations::ObservationIn;
 use ownhealth_core::{Result, review};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -144,19 +145,27 @@ async fn show_current_range(
     row: &mut Map<String, Value>,
     withheld: &mut WithheldReasons,
 ) -> Result<()> {
-    let queued = Value::Object(row.clone());
-    let Some((now, checks)) = crate::store::held_result_now(conn, &queued).await? else {
+    let Some((was, timing, part)) = review::held_result(&Value::Object(row.clone())) else {
         return Ok(());
     };
-    let Some((was, ..)) = review::held_result(&queued) else {
+    let Some(now) = crate::store::held_result_now(&mut *conn, was.clone(), timing, part).await? else {
         return Ok(());
     };
-    let unfit = |basis: &Option<RefBasis>| basis.as_ref().is_some_and(|basis| basis.unfit);
-    if (was.ref_low, was.ref_high, &was.printed_ref_range, unfit(&was.ref_basis))
-        == (now.ref_low, now.ref_high, &now.printed_ref_range, unfit(&now.ref_basis))
+    // whether limits judge, and whether the source sent a range for pregnancy, which decides below who is
+    // shown the result assessed: an item an older release queued says neither
+    let says = |obs: &ObservationIn| {
+        let basis = obs.ref_basis.as_ref();
+        basis.map_or((false, false, false), |basis| {
+            (basis.unfit, basis.inactive, basis.pregnancy_range_sent)
+        })
+    };
+    if (was.ref_low, was.ref_high, &was.printed_ref_range, &was.interpretation)
+        == (now.ref_low, now.ref_high, &now.printed_ref_range, &now.interpretation)
+        && says(&was) == says(&now)
     {
         return Ok(());
     }
+    let checks = crate::store::held_range_checks(&mut *conn, &now, timing, part).await?;
     let now = serde_json::to_value(&now)?;
     if let Some(observation) = row.get_mut("observation").and_then(Value::as_object_mut) {
         for key in [
@@ -184,14 +193,16 @@ async fn show_current_range(
             }
             !range
         });
-        // before the checks that tell of stored results, whose place tells nothing
-        for (at, check) in checks.iter().enumerate() {
+        let mut told = Vec::new();
+        for check in &checks {
             let check = serde_json::to_value(check)?;
             if crate::check_tells_judgement(&check) {
                 withheld.judged.extend(reason(&check));
-                shown.insert(at.min(shown.len()), check);
+                told.push(check);
             }
         }
+        // before the checks that tell of stored results, whose place tells nothing
+        shown.splice(0..0, told);
     }
     withheld.any = true;
     Ok(())
