@@ -2460,3 +2460,128 @@ async fn per_dataset_failure_retains_last_successful_release_and_unsupported_bui
     );
     Ok(())
 }
+
+/// What a child's guardian can see of the comparisons of `releases`: each change with whether it raised an alert.
+/// The child's file has a drug-response finding that shows. With `other`, a carrier finding that the minor rule
+/// keeps back cites the same variant. `withdrawn`: the finding that shows is withdrawn during the second release.
+async fn shown_changes(releases: &[(&str, &str)], other: bool, withdrawn: bool) -> anyhow::Result<Vec<Value>> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let site = |vid: Option<i64>| {
+        let mut v = json!({"chrom": "chr1", "pos": DPYD_REF.1, "ref": DPYD_REF.2, "alt": DPYD_REF.3,
+                           "vrs_id": synthetic::vrs_id("chr1", DPYD_REF.1, DPYD_REF.2, DPYD_REF.3),
+                           "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}});
+        if let Some(vid) = vid {
+            v["clinvar_variation_id"] = json!(vid);
+        }
+        v
+    };
+    let call = ownhealth_genome::fact_id("pgx", "DPYD", "DPYD");
+    let mut doc = synthetic::lucia_facts();
+    let mut facts = vec![json!({
+        "id": call, "category": "pgx", "gene": "DPYD", "variants": [site(None)],
+        "value": {"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"},
+        "summary": "A made-up drug-response call.",
+        "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": "high", "basis": "synthetic"}, "sensitivity": {"level": "normal"}})];
+    if other {
+        let vrs = synthetic::vrs_id("chr1", DPYD_REF.1, DPYD_REF.2, DPYD_REF.3);
+        facts.push(json!({
+            "id": ownhealth_genome::fact_id("carrier", "DPYD", &vrs), "category": "carrier", "gene": "DPYD",
+            "variants": [site(Some(900040))],
+            "summary": "A made-up carrier finding.",
+            "evidence": {"level": "E1", "native": "synthetic", "clinvar_stars": 2},
+            "confidence": {"level": "high", "basis": "synthetic"}, "sensitivity": {"level": "normal"}}));
+    }
+    doc["facts"] = json!(facts);
+    e.seed(&mut c, "lucia", &doc, &[]).await?;
+    let kept_back: Vec<bool> =
+        sqlx::query_scalar("select carrier from genome_finding where profile_id = $1 order by category desc")
+            .bind(lucia)
+            .fetch_all(&mut *c)
+            .await?;
+    assert_eq!(kept_back, if other { vec![false, true] } else { vec![false] });
+    let mut removed = None;
+    for (n, &(significance, review)) in releases.iter().enumerate() {
+        if withdrawn && n == 1 {
+            ownhealth_genome::withdrawal::withdraw(&mut c, lucia, &call, "a lab artefact", None).await?;
+            removed = sqlx::query_scalar("select id from genome_finding_withdrawal where profile_id = $1")
+                .bind(lucia)
+                .fetch_optional(&mut *c)
+                .await?;
+        }
+        if withdrawn && n == 2 {
+            let id = removed.unwrap_or_else(Uuid::nil);
+            ownhealth_genome::withdrawal::restore(&mut c, lucia, &call, id, None).await?;
+        }
+        let day = format!("202610{:02}", 5 + 7 * n);
+        let rows = [cv(DPYD_REF, 900040, significance, review, "DPYD")];
+        let release = write_release(e.dir.path(), &format!("{day}.vcf"), &day, &rows, false)?;
+        clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+    }
+    Ok(sqlx::query_scalar(
+        "select jsonb_build_object('to', e.release_to, 'kind', e.kind, 'old', e.old, 'alerted', e.alerted, \
+         'item', exists (select 1 from review_item r where r.ref_id = e.id)) from genome_event e \
+         where e.profile_id = $1 and not (e.sensitive or e.adult_onset or e.carrier) order by e.release_to",
+    )
+    .bind(lucia)
+    .fetch_all(&mut *c)
+    .await?)
+}
+
+/// Each change as its release, its kind and whether it is in the inbox.
+fn told(changes: &[Value]) -> Vec<(&str, &str, bool)> {
+    changes
+        .iter()
+        .map(|c| {
+            assert_eq!(c["alerted"], c["item"], "{c}");
+            (
+                c["to"].as_str().unwrap_or_default(),
+                c["kind"].as_str().unwrap_or_default(),
+                c["item"] == true,
+            )
+        })
+        .collect()
+}
+
+/// A finding of a child that shows is judged from itself alone (#576): the first comparison and a later downgrade
+/// raise the same alerts, whether or not a finding that the minor rule keeps back cites the same variant.
+#[tokio::test]
+async fn a_finding_kept_back_does_not_decide_the_change_of_one_that_shows() -> R {
+    let releases = [("Pathogenic", MULTI), ("Uncertain_significance", MULTI)];
+    let alone = shown_changes(&releases, false, false).await?;
+    assert_eq!(
+        told(&alone),
+        [
+            ("2026-10-05", "upgraded_to_plp", true),
+            ("2026-10-12", "downgraded_from_plp", true)
+        ]
+    );
+    assert_eq!(shown_changes(&releases, true, false).await?, alone);
+    Ok(())
+}
+
+/// The same for a record that is no news for the finding that shows: the other one adds no line and no alert.
+#[tokio::test]
+async fn a_finding_kept_back_adds_no_change_to_one_that_shows() -> R {
+    let releases = [("Uncertain_significance", SINGLE), ("Uncertain_significance", SINGLE)];
+    assert!(shown_changes(&releases, false, false).await?.is_empty());
+    assert!(shown_changes(&releases, true, false).await?.is_empty());
+    Ok(())
+}
+
+/// A change made while the finding that shows was withdrawn is told after its restore, also when a finding that is
+/// kept back cites the same variant and was never withdrawn.
+#[tokio::test]
+async fn a_finding_kept_back_does_not_use_up_a_change_made_during_a_withdrawal() -> R {
+    let releases = [
+        ("Benign", MULTI),
+        ("Likely_pathogenic", MULTI),
+        ("Likely_pathogenic", MULTI),
+    ];
+    let alone = shown_changes(&releases, false, true).await?;
+    assert_eq!(told(&alone), [("2026-10-19", "upgraded_to_plp", true)]);
+    assert_eq!(shown_changes(&releases, true, true).await?, alone);
+    Ok(())
+}
