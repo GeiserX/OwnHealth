@@ -307,7 +307,7 @@ async fn an_export_without_read_sensitive_holds_no_sensitive_record_and_no_hint_
         (
             "observation",
             json!({"category": "laboratory", "source_kind": "clinical", "printed_name": "Synthetic", "alias_group": "synthetic_secret",
-            "printed_value": "1", "derivation_version": "test", "effective_at": "2026-05-01T10:00:00Z",
+            "printed_value": "1", "derivation_version": "test", "accepted_by": "person", "effective_at": "2026-05-01T10:00:00Z",
             "fhir": {"resourceType": "Observation", "code": {"text": "Synthetic secret observation"}}}),
         ),
     ];
@@ -359,9 +359,20 @@ async fn an_export_without_read_sensitive_holds_no_sensitive_record_and_no_hint_
         .bind(ids[1])
         .fetch_one(&mut *c)
         .await?;
-    let comment =
-        json!({"kind": "journal", "author_kind": "person", "attach_to": cited, "body": "Synthetic secret comment"});
-    e.row(&mut c, "note", labelled(comment, &[])).await?;
+    let first = json!({"kind": "journal", "author_kind": "person", "body": "Synthetic secret first comment",
+        "status": "superseded", "status_reason": "corrected"});
+    let first = e.row(&mut c, "note", labelled(first, &[])).await?;
+    let comment = json!({"kind": "journal", "author_kind": "person", "attach_to": cited, "supersedes": first,
+        "body": "Synthetic secret comment"});
+    let comment = e.row(&mut c, "note", labelled(comment, &[])).await?;
+    let quoted = e.src(&mut c, "quote").await?;
+    sqlx::query(
+        "insert into note_quote (note_id, position, src_id, page_no, quoted_text) values ($1, 0, $2, 1, 'Synthetic quote')",
+    )
+    .bind(comment)
+    .bind(&quoted)
+    .execute(&mut *c)
+    .await?;
     drop(c);
 
     let after = e.archive(guardian).await?;
@@ -377,7 +388,7 @@ async fn an_export_without_read_sensitive_holds_no_sensitive_record_and_no_hint_
             "{table}: the full archive lacks it"
         );
     }
-    assert!(full.contains(&printed_twice) && full.contains("Synthetic secret comment"));
+    assert!(full.contains(&printed_twice) && full.contains(&quoted) && full.contains("Synthetic secret comment"));
     Ok(())
 }
 
@@ -485,8 +496,13 @@ async fn an_earlier_version_and_a_link_tell_nothing_of_a_sensitive_record() -> R
     );
     assert!(all.contains("Synthetic open visit"), "the open visit is gone");
     let full = text(&e.archive(ExportReach::FULL).await?);
-    for trace in [old, new, hidden_visit, closed] {
-        assert!(full.contains(&trace.to_string()), "the full archive lacks {trace}");
+    for trace in [
+        hidden_visit.to_string(),
+        closed.to_string(),
+        "Synthetic earlier wording".into(),
+        "Synthetic secret wording".into(),
+    ] {
+        assert!(full.contains(&trace), "the full archive lacks {trace}");
     }
     assert!(full.contains("Condition/c-7"));
     Ok(())
@@ -524,6 +540,7 @@ async fn a_file_with_a_sensitive_record_stays_out_of_an_export_without_read_sens
                 document_id: Some(doc),
                 page_no: Some(1),
                 label: Some(format!("Synthetic label {name}")),
+                import_ref: Some(format!("letter#{text}")),
                 ..SrcIn::new("fhir_import")
             };
             let src = create_src(&mut c, &src).await?;
@@ -553,6 +570,87 @@ async fn a_file_with_a_sensitive_record_stays_out_of_an_export_without_read_sens
         "a readable record is gone"
     );
     assert!(text(&e.archive(ExportReach::FULL).await?).contains("Synthetic letter closed.txt"));
+    Ok(())
+}
+
+/// A device file that holds a sensitive activity result needs the wearables scope for it. A row that
+/// names a file left out keeps its place without the link.
+#[tokio::test]
+async fn a_device_file_with_a_sensitive_result_needs_its_own_scope_in_an_export() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let mut docs = Vec::new();
+    for (name, labels) in [("steps.txt", &[][..]), ("closed-steps.txt", &["sexual_health"][..])] {
+        let body = format!("Synthetic device file {name}");
+        let sha = e.blobs.put_bytes(BlobOwner::Reference, body.as_bytes())?;
+        let doc = create_document(
+            &mut c,
+            &NewDocument {
+                filename: Some(name),
+                doc_type: Some("wearables"),
+                ..NewDocument::upload(
+                    e.family.household_id,
+                    Some(e.pid),
+                    &sha,
+                    "text/plain",
+                    body.len() as i64,
+                )
+            },
+        )
+        .await?
+        .id;
+        let row = json!({
+            "id": Uuid::new_v4(), "category": "activity", "source_kind": "device", "printed_name": name,
+            "alias_group": name, "printed_value": "1", "derivation_version": "test", "document_id": doc,
+            "effective_at": "2026-05-01T10:00:00Z", "accepted_by": "person", "sensitivity": labels,
+            "fhir": {"resourceType": "Observation", "code": {"text": name}},
+        });
+        e.row(&mut c, "observation", row).await?;
+        sqlx::query(
+            "insert into prevention_decision (profile_id, item_key, kind, document_id) values ($1, $2, 'done', $3)",
+        )
+        .bind(e.pid)
+        .bind(name)
+        .bind(doc)
+        .execute(&mut *c)
+        .await?;
+        docs.push(doc);
+    }
+    drop(c);
+    let no_wearables = e.guardian(&["read:summary", "read:records", "read:sensitive"]).await?;
+    let archive = e.archive(no_wearables).await?;
+    let all = text(&archive);
+    assert!(all.contains("Synthetic device file steps.txt") && all.contains(&docs[0].to_string()));
+    assert!(
+        !all.contains("Synthetic device file closed-steps.txt"),
+        "the closed file shows"
+    );
+    assert!(!all.contains(&docs[1].to_string()), "a link names the closed file");
+    assert_eq!(
+        archive["ownhealth/prevention_decision.ndjson"].len(),
+        2,
+        "a decision is gone"
+    );
+    let reads = e
+        .guardian(&["read:summary", "read:records", "read:wearables", "read:sensitive"])
+        .await?;
+    assert!(text(&e.archive(reads).await?).contains("Synthetic device file closed-steps.txt"));
+    Ok(())
+}
+
+/// Emergency access reads in the app and is never exported: only the caller's own grant counts.
+#[tokio::test]
+async fn an_export_follows_the_own_grant_and_not_emergency_access() -> R {
+    let e = Env::new().await?;
+    let own = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let caller = Principal::session(e.family.user("alex"), e.family.household_id);
+    let mut perm = effective_permission(&mut c, &caller, e.pid).await?;
+    perm.break_glass = true;
+    perm.scopes
+        .extend(["read:sensitive", "read:wearables"].map(String::from));
+    assert_eq!(ExportReach::of(&perm), own);
+    assert!(!own.sensitive_labs && !own.wearables.0);
     Ok(())
 }
 
@@ -679,6 +777,33 @@ async fn a_daily_state_does_not_count_the_sensitive_facts_in_an_export_without_t
         rows.sort_by_key(|row| row["as_of"].to_string());
         Ok(rows.iter().map(|row| row["body"]["withheld"].clone()).collect())
     };
+    let mut c = e.db.pool.acquire().await?;
+    write_audit(
+        &mut c,
+        &AuditEvent {
+            profile_id: Some(e.pid),
+            withheld: Some(json!({"sensitive": 4, "by_scope": ["read:labs", "sensitive"], "minor_rule": 0})),
+            ..AuditEvent::new("user", "ui", "search")
+        },
+    )
+    .await?;
+    drop(c);
+    let logged = async |reach| -> anyhow::Result<Vec<Value>> {
+        let rows: Vec<Value> = e.archive(reach).await?["ownhealth/audit_event.ndjson"]
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect::<Result<_, _>>()?;
+        Ok(rows
+            .iter()
+            .filter(|row| row["action"] == "search")
+            .map(|row| row["withheld"].clone())
+            .collect())
+    };
+    assert_eq!(
+        logged(guardian).await?,
+        [json!({"sensitive": 0, "by_scope": ["read:labs"], "minor_rule": 0})]
+    );
+    assert_eq!(logged(ExportReach::FULL).await?[0]["sensitive"], 4);
     assert_eq!(
         counts(guardian).await?,
         [Value::Null, json!({"sensitive": 0, "minor_rule": 3}), Value::Null]

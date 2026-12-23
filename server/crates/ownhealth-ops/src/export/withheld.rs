@@ -116,11 +116,9 @@ fn holds_sensitive(v: &Value, scope: &str, reach: ExportReach) -> bool {
                 _ => scope,
             };
             let labelled = |labels: &Value| labels.as_array().is_some_and(|labels| !labels.is_empty());
-            let held_sensitive = held.get("sensitivity").is_some_and(labelled)
-                || ["restricted", "sensitive"]
-                    .iter()
-                    .any(|key| held.get(*key) == Some(&Value::Bool(true)));
-            if held_sensitive && !reach.reads_sensitive(own) {
+            let held_sensitive =
+                held.get("sensitivity").is_some_and(labelled) || held.get("restricted") == Some(&Value::Bool(true));
+            if (held_sensitive || held.get("sensitive") == Some(&Value::Bool(true))) && !reach.reads_sensitive(own) {
                 return true;
             }
             held.iter().any(|(key, inner)| match key.as_str() {
@@ -225,18 +223,25 @@ impl Withheld {
         .await?;
         sources.extend(more);
         out.hide_sources(&mut *conn, sources).await?;
-        // a note about a hidden record goes with it
-        let notes: Vec<(Uuid, Option<String>)> =
-            sqlx::query_as("select id, src_id from note where profile_id = $1 and attach_to = any($2)")
-                .bind(profile)
-                .bind(out.rows.iter().cloned().collect::<Vec<_>>())
-                .fetch_all(&mut *conn)
-                .await?;
+        // a note about a hidden record goes with it, its earlier versions and its quotes too
+        let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+            "with recursive about(id) as (
+                     select n.id from note n where n.profile_id = $1 and n.attach_to = any($2)
+                     union
+                     select n.supersedes from note n join about a on a.id = n.id where n.supersedes is not null
+                 )
+                 select n.id, n.src_id from note n join about a on a.id = n.id where n.profile_id = $1
+                 union
+                 select q.note_id, q.src_id from note_quote q join about a on a.id = q.note_id",
+        )
+        .bind(profile)
+        .bind(out.rows.iter().cloned().collect::<Vec<_>>())
+        .fetch_all(&mut *conn)
+        .await?;
         let mut sources = HashSet::new();
         for (id, src) in notes {
-            if out.rows.insert(id.to_string()) {
-                sources.extend(src);
-            }
+            out.rows.insert(id.to_string());
+            sources.extend(src);
         }
         out.hide_sources(&mut *conn, sources).await?;
         for id in &out.rows {
@@ -316,8 +321,12 @@ impl Withheld {
 
     /// The documents whose file the caller may not open because of what it holds.
     async fn closed_documents(conn: &mut PgConnection, profile: Uuid, reach: ExportReach) -> Result<HashSet<Uuid>> {
-        let rows: Vec<(Uuid, String, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
-            "select d.id, {}, {}, coalesce(d.flags ? 'archive_private', false) from document d where d.profile_id = $1",
+        let rows: Vec<(Uuid, String, bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+            "select d.id, {}, {}, coalesce(d.flags ? 'archive_private', false),
+             exists (select 1 from observation o left join src s on s.id = o.src_id
+                     where (o.document_id = d.id or s.document_id = d.id)
+                     and o.category = 'activity' and cardinality(o.sensitivity) > 0)
+             from document d where d.profile_id = $1",
             documents::scope_sql(),
             documents::sensitive_document_sql("d.id")
         )))
@@ -326,12 +335,12 @@ impl Withheld {
         .await?;
         Ok(rows
             .into_iter()
-            .filter(|(_, scope, sensitive, private)| {
+            .filter(|(_, scope, sensitive, private, activity)| {
                 let closed = match scope.as_str() {
                     // a genome file is sensitive whatever was read from it
                     "read:genome" => !reach.sensitive_genome,
-                    // a device file can also hold records, which their own scope opens
-                    "read:wearables" => *sensitive && !reach.wearables.1 && !reach.sensitive_records,
+                    // a device file can also hold sensitive records, which their own scope opens
+                    "read:wearables" => *sensitive && !reach.wearables.1 && (*activity || !reach.sensitive_records),
                     scope => *sensitive && !reach.reads_sensitive(scope),
                 };
                 closed || (*private && !reach.sensitive_records)
@@ -410,7 +419,18 @@ impl Withheld {
                     };
                 }
             }
-            "audit_event" | "review_item" | "src" => {}
+            // how many sensitive facts an earlier read left out
+            "audit_event" => {
+                if let Some(withheld) = row.get_mut("withheld").and_then(Value::as_object_mut) {
+                    if withheld.contains_key("sensitive") {
+                        withheld.insert("sensitive".into(), json!(0));
+                    }
+                    if let Some(Value::Array(scopes)) = withheld.get_mut("by_scope") {
+                        scopes.retain(|scope| scope != "sensitive");
+                    }
+                }
+            }
+            "review_item" | "src" => {}
             _ => {
                 if let Some(fields) = row.as_object_mut() {
                     self.unlink(fields);
@@ -440,6 +460,14 @@ impl Withheld {
             if let Some(link) = fields.get_mut(key).filter(|v| hidden(v)) {
                 *link = Value::Null;
             }
+        }
+        let closed = |v: &Value| {
+            v.as_str()
+                .and_then(|id| id.parse().ok())
+                .is_some_and(|id| self.document(id))
+        };
+        if let Some(document) = fields.get_mut("document_id").filter(|v| closed(v)) {
+            *document = Value::Null;
         }
         if let Some(Value::Array(relatives)) = fields.get_mut("relative_ids") {
             relatives.retain(|id| !hidden(id));

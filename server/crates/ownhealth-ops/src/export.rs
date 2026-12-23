@@ -515,11 +515,11 @@ impl ExportReach {
     pub fn of(perm: &ownhealth_core::access::Permission) -> ExportReach {
         let own = perm.own_only();
         ExportReach {
-            cycle: perm.own_has(ownhealth_core::access::CYCLE_DATA),
-            cycle_cgm: perm.own_has(ownhealth_core::access::CYCLE_DATA) && perm.own_has("read:wearables"),
-            wearables: (perm.has("read:wearables"), perm.may_read_sensitive("read:wearables")),
-            sensitive_labs: perm.may_read_sensitive("read:labs"),
-            sensitive_vitals: perm.may_read_sensitive("read:vitals"),
+            cycle: own.has(ownhealth_core::access::CYCLE_DATA),
+            cycle_cgm: own.has(ownhealth_core::access::CYCLE_DATA) && own.has("read:wearables"),
+            wearables: (own.has("read:wearables"), own.may_read_sensitive("read:wearables")),
+            sensitive_labs: own.may_read_sensitive("read:labs"),
+            sensitive_vitals: own.may_read_sensitive("read:vitals"),
             sensitive_records: own.may_read_sensitive("read:records"),
             sensitive_summary: own.may_read_sensitive("read:summary"),
             sensitive_genome: own.may_read_sensitive("read:genome"),
