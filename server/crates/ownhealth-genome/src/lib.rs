@@ -53,65 +53,82 @@ pub fn is_unread(call_state: Option<&str>) -> bool {
     !matches!(call_state, None | Some("ref" | "alt"))
 }
 
-/// The DB column can be NULL for legacy imports. An explicit invalid state in the
-/// file (including a non-string) still makes the result unknown.
-pub fn unread_call(value: &Value, stored: Option<&str>) -> bool {
-    is_unread(stored)
-        || value
-            .get("call_state")
-            .is_some_and(|s| !matches!(s.as_str(), Some("ref" | "alt")))
-}
-
+/// Parsed two-field HLA marker (e.g. `HLA-B*58:01` from `HLA-B*58:01`, `B*58:01`, `hla-b*58:01`,
+/// or `HLA-B*58:01:01`). `exact` is true when given at two-field resolution (can answer both
+/// positive and negative); false at higher resolution (3+ fields: a positive counts for the
+/// two-field group, a negative does not exclude it). One-field (`B*58`) or unparseable returns None.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HlaMarker {
     pub canonical: String,
     pub exact: bool,
 }
 
-/// OwnGenome reports two fields. A more specific allele or a group can supply
-/// positive evidence, but its absence does not exclude the two-field marker.
 pub fn normalize_hla_marker(gene: &str, raw: &str) -> Option<HlaMarker> {
-    let gene = gene.trim().to_ascii_uppercase();
-    let raw = raw.trim().to_ascii_uppercase();
-    let (locus, allele) = raw.strip_prefix("HLA-").unwrap_or(&raw).split_once('*')?;
-    if locus.is_empty() || gene.strip_prefix("HLA-")? != locus {
+    let gene_upper = gene.trim().to_uppercase();
+    let gene_locus = gene_upper.strip_prefix("HLA-")?;
+    if gene_locus.is_empty() {
         return None;
     }
-    let digits = allele
-        .strip_suffix(['G', 'P', 'L', 'S', 'C', 'A', 'Q'])
-        .unwrap_or(allele);
-    let fields: Vec<_> = digits.split(':').take(5).collect();
-    if !(2..=4).contains(&fields.len())
-        || fields
-            .iter()
-            .any(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    let s = raw.trim().to_uppercase();
+    let rest = s.strip_prefix("HLA-").unwrap_or(&s);
+    let (locus, allele) = rest.split_once('*')?;
+    if locus != gene_locus {
+        return None;
+    }
+    let fields: Vec<&str> = allele.split(':').collect();
+    if fields.len() < 2 {
+        return None;
+    }
+    let (f1, f2) = (fields[0], fields[1]);
+    if f1.is_empty()
+        || f2.is_empty()
+        || !f1.chars().all(|c| c.is_ascii_digit())
+        || !f2.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    if fields[2..]
+        .iter()
+        .any(|f| f.is_empty() || !f.chars().all(|c| c.is_ascii_alphanumeric()))
     {
         return None;
     }
     Some(HlaMarker {
-        canonical: format!("{gene}*{}:{}", fields[0], fields[1]),
-        exact: fields.len() == 2 && digits == allele,
+        canonical: format!("HLA-{gene_locus}*{f1}:{f2}"),
+        exact: fields.len() == 2,
     })
 }
 
-pub fn marker_present(value: &Value, stored: Option<&str>) -> Option<bool> {
-    if unread_call(value, stored) {
+/// Whether an HLA finding found its marker (`value.marker`): None when it was not read, carries an
+/// unrecognized call state, or does not say. The file says it in `value.present`, in the call state
+/// or in both. A positive in either one counts.
+pub fn marker_present(value: &Value, call_state: Option<&str>) -> Option<bool> {
+    let value_state = value.get("call_state").and_then(Value::as_str);
+    let effective = call_state.or(value_state);
+    if is_unread(effective) || is_unread(value_state) {
         return None;
     }
-    let embedded = value["call_state"].as_str();
-    match value["present"].as_bool() {
-        _ if stored == Some("alt") || embedded == Some("alt") => Some(true),
-        Some(present) => Some(present),
-        None => stored.or(embedded).map(|_| false),
+    let present = value.get("present").and_then(Value::as_bool);
+    match (present, effective) {
+        (Some(true), _) | (_, Some("alt")) => Some(true),
+        (Some(false), _) | (_, Some("ref")) => Some(false),
+        _ => None,
     }
 }
 
-pub fn hla_marker_result(gene: &str, value: &Value, stored: Option<&str>) -> Option<(String, bool)> {
-    let parsed = normalize_hla_marker(gene, value["marker"].as_str()?)?;
-    let present = marker_present(value, stored)?;
-    (present || parsed.exact).then_some((parsed.canonical, present))
+/// Canonical two-field HLA marker and whether it was found:
+/// - higher-resolution positive (`HLA-B*58:01:01` present) -> `Some(("HLA-B*58:01", true))`
+/// - higher-resolution negative (`HLA-B*58:01:01` absent) -> `None` (does not exclude the group)
+/// - one-field (`B*58`) or unparseable marker, or unread/unrecognized call state -> `None`
+pub fn hla_marker_result(gene: &str, value: &Value, call_state: Option<&str>) -> Option<(String, bool)> {
+    let raw_marker = value.get("marker").and_then(Value::as_str)?;
+    let parsed = normalize_hla_marker(gene, raw_marker)?;
+    let present = marker_present(value, call_state)?;
+    if !present && !parsed.exact {
+        return None;
+    }
+    Some((parsed.canonical, present))
 }
-
 pub const CATEGORIES: [&str; 9] = [
     "pgx",
     "monogenic_pathogenic",
