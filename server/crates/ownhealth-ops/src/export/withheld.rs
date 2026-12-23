@@ -433,11 +433,11 @@ impl Withheld {
                 ids.retain(|id| !id.as_str().is_some_and(|id| self.genome.contains(id)));
             }
         }
-        if let Some(args) = entry.get_mut("args_summary")
-            && let Some(text) = args.as_str()
-        {
-            *args = json!(ownhealth_core::audit::without_genome_ids(text));
-        }
+        // the arguments as the archive shows them: an id that reads as `…` there names nothing
+        let mut shown = entry.clone();
+        let about = entry["resource_type"].as_str().map(str::to_string);
+        ownhealth_core::audit::show_for_a_minor(&mut shown, about.as_deref());
+        entry["args_summary"] = shown["args_summary"].take();
         hidden.names(&entry)
     }
 

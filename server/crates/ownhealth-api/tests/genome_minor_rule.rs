@@ -1146,12 +1146,24 @@ async fn the_log_of_a_child_names_no_genome_id_in_the_arguments() -> R {
         };
         write_audit(&mut c, &entry).await?;
     }
+    // a change is named by its plain id
+    for flag in ["", "sensitive"] {
+        let entry = AuditEvent {
+            tool: Some("get_genome_findings".into()),
+            profile_id: Some(child.fam.profile("lucia")),
+            args_summary: Some(format!("event_id={}", child.event("lucia", flag).await?)),
+            ..AuditEvent::new("token", "mcp", "read")
+        };
+        write_audit(&mut c, &entry).await?;
+    }
     drop(c);
     let archive = child.archive("lucia").await?;
     let log = archive.iter().find(|(file, _)| file == "ownhealth/audit_event.ndjson");
     let rows = log.map(|(_, rows)| rows.as_slice()).unwrap_or_default();
     let kept = rows.iter().filter(|r| r["args_summary"] == "id=…").count();
     assert_eq!(kept, 2 * named.len(), "archive: {log:?}");
+    let changes = rows.iter().filter(|r| r["args_summary"] == "event_id=…").count();
+    assert_eq!(changes, 2, "archive, changes: {log:?}");
 
     // a call of today, for a result that shows
     let query = json!({"profile": "lucia", "gene": "TPMT"});
@@ -1347,13 +1359,44 @@ async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows
     assert!(!format!("{:?}", e.archive("lucia").await?).contains(&own.to_string()));
     assert_eq!(stored().await?, before);
 
-    // the first file is retracted: the alert moves to the other change with its releases
+    // two more files have the change: one is kept back and older, one shows and is newer with the lowest id
+    let of_file = "insert into genome_event (id, created_at, profile_id, dataset_id, variation_id, kind, gene, \
+         sensitive, adult_onset, carrier, old, new, release_from, release_to, alerted) select $3, e.created_at + $4, \
+         e.profile_id, d.id, e.variation_id, e.kind, e.gene, $5, false, false, e.old, e.new, '2026-08-03', \
+         e.release_to, true from genome_event e join genome_dataset d on d.profile_id = e.profile_id \
+         and d.document_id = $2 where e.id = $1";
+    for (name, id, hours, hidden) in [("THIRD", 2, -48, true), ("FOURTH", 1, 48, false)] {
+        doc["subject"]["sample_id"] = json!(name);
+        let mut c = e.db.pool.acquire().await?;
+        let file = format!("{name}.json");
+        let (file, _) = synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], &file, None).await?;
+        sqlx::query(of_file)
+            .bind(other)
+            .bind(file)
+            .bind(Uuid::from_u128(id))
+            .bind(chrono::Duration::hours(hours))
+            .bind(hidden)
+            .execute(&mut *c)
+            .await?;
+    }
+    let (_, one) = e.app("alex", None, &uri).await?;
+    assert_eq!(one["payload"]["event_id"], json!(other), "of several: {one}");
+
+    // the first file is retracted: the alert moves to the change it already told of, with its releases
     let mut tx = e.db.pool.begin().await?;
     let moved = ownhealth_genome::clinvar::hand_over_alerts(&mut tx, first).await?;
     tx.commit().await?;
     assert_eq!(moved, [alert]);
     let after = stored().await?;
-    assert_eq!(after["payload"]["event_id"], json!(other));
+    assert_eq!(after["payload"]["event_id"], json!(other), "moved: {after}");
     assert_eq!(after["payload"]["release_from"], "2026-09-07");
+    // and still has the day and the place of that change
+    let (_, one) = e.app("alex", None, &uri).await?;
+    assert!(
+        one["created_at"].as_str().is_some_and(|at| at.starts_with(&day)),
+        "moved, day {day}: {one}"
+    );
+    let (_, list) = e.app("alex", None, queue).await?;
+    assert_eq!(ids_of(&list), whole, "moved, place");
     Ok(())
 }

@@ -1093,6 +1093,8 @@ async fn diff_dataset(
     // Records that only a finding kept back from a minor brings in: for the findings that show, this release omits
     // them. A baseline of theirs is kept as for an omitted record, and takes the place of the other one.
     let mut omitted: HashSet<i64> = HashSet::new();
+    // Those of them that were compared: the change of the finding kept back is on file, so its baseline is used up.
+    let mut spent: HashSet<i64> = HashSet::new();
     for c in &carried {
         if !seen.insert(c.variation_id) {
             continue;
@@ -1131,8 +1133,9 @@ async fn diff_dataset(
         // was known before withdrawal.
         if !named.is_empty() && named.iter().all(|s| s.withdrawn) {
             let frozen_row = match baseline {
+                // the place says whose baseline it is, so one of a finding kept back never takes that of another
                 Some(b) => BaselineRow {
-                    site: b.site.clone().or(Some(site)),
+                    site: b.site.clone().filter(|_| own).or(Some(site)),
                     kept_back: false,
                     ..b.clone()
                 },
@@ -1153,6 +1156,9 @@ async fn diff_dataset(
             };
             next_frozen.insert(c.variation_id, frozen_row);
             continue;
+        }
+        if !own {
+            spent.insert(c.variation_id);
         }
         // A record whose baseline is still the genome file is compared as on a first comparison.
         let from_facts = baseline.is_some_and(|b| b.significance == FACTS_BASELINE);
@@ -1307,7 +1313,7 @@ async fn diff_dataset(
         if !seen.contains(vid) || (omitted.contains(vid) && own_baseline(&baseline)) {
             next_frozen.insert(*vid, baseline.clone());
             omitted.remove(vid);
-        } else if minor && baseline.kept_back {
+        } else if minor && !own_baseline(&baseline) && !spent.contains(vid) {
             // no finding that shows was compared with it, so it waits until the person is of age
             next_frozen.entry(*vid).or_insert_with(|| baseline.clone());
         }
@@ -1323,7 +1329,9 @@ async fn diff_dataset(
     let has_withdrawn_allele_only = deciding(by_allele_only, minor, true).iter().any(|s| s.withdrawn);
     for (vid, baseline) in &prev_carried {
         let takes_place = omitted.contains(vid) && own_baseline(&baseline);
-        if !takes_place && (seen.contains(vid) || next_frozen.get(vid).is_some_and(|b| !b.kept_back)) {
+        // An older baseline stays, but one of a finding kept back gives way to that of a finding that shows.
+        let stays = |b: &BaselineRow| own_baseline(&b) || !own_baseline(&baseline);
+        if !takes_place && (seen.contains(vid) || next_frozen.get(vid).is_some_and(stays)) {
             continue;
         }
         let site_key = baseline
@@ -1596,7 +1604,7 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
          where e.id = $1 and e.profile_id = $2 and (o.id = e.id or (o.alerted and d.status = 'current' \
          and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted'))) \
          and not ($3 and (o.sensitive or o.adult_onset or o.carrier)) \
-         order by o.id = e.id desc, d.assay in ('chip', 'chip_imputed'), o.id limit 1",
+         order by o.id = e.id desc, d.assay in ('chip', 'chip_imputed'), o.created_at, o.id limit 1",
     )
     .bind(item.ref_id)
     .bind(profile.id)
@@ -1633,16 +1641,36 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
         payload["unconfirmed"] = json!(event.unconfirmed);
         with_summaries(&mut payload, false, event.unconfirmed);
     }
-    Ok(Some(as_raised(payload)))
+    let mut shown = as_raised(payload);
+    if minor {
+        // the alert can have come from another change, also one that is kept back: its day would tell of that one
+        shown.created_at = event.created_at;
+    }
+    Ok(Some(shown))
 }
 
 /// Before a genome file is retracted: each open ClinVar alert raised through that file moves to the
 /// alerted event of the same change (same profile, VariationID and release) in another current
-/// dataset of the person whose file stands, a genome file before a chip. The alert keeps standing
-/// while a file still shows the change. Returns the items moved; the caller dismisses the rest.
+/// dataset of the person whose file stands, a genome file before a chip, then the oldest. For a minor, a change
+/// that shows comes before one that is kept back, so the alert moves to the change that [`alert_shown`] tells of.
+/// The alert keeps standing while a file still shows the change. Returns the items moved; the caller dismisses
+/// the rest.
 pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<Uuid>> {
     let open = ownhealth_core::review_locks::lock_clinvar_handover_items(conn, document_id).await?;
     let mut moved = Vec::new();
+    let owner: Option<Uuid> =
+        sqlx::query_scalar("select profile_id from genome_dataset where document_id = $1 limit 1")
+            .bind(document_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let profile = match owner {
+        Some(id) => get_profile(&mut *conn, id).await?,
+        None => None,
+    };
+    let minor = match &profile {
+        Some(p) => is_minor_now(&mut *conn, p).await?,
+        None => false,
+    };
     for (item, mut payload) in open {
         let other: Option<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(
             "select g2.id, d2.assay, d2.document_id, g2.release_from from review_item r join genome_event g on g.id = r.ref_id \
@@ -1651,10 +1679,12 @@ pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Res
              join genome_dataset d2 on d2.id = g2.dataset_id \
              where r.id = $1 and d2.status = 'current' and d2.document_id is distinct from $2 \
              and not exists (select 1 from document doc where doc.id = d2.document_id and doc.status = 'retracted') \
-             order by d2.assay in ('chip', 'chip_imputed'), d2.imported_at, d2.id limit 1",
+             order by $3 and (g2.sensitive or g2.adult_onset or g2.carrier), \
+             d2.assay in ('chip', 'chip_imputed'), g2.created_at, g2.id limit 1",
         )
         .bind(item)
         .bind(document_id)
+        .bind(minor)
         .fetch_optional(&mut *conn)
         .await?;
         let Some((event_id, assay, doc, release_from)) = other else {

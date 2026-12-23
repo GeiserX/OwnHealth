@@ -510,9 +510,11 @@ fn usual_texts(pack: &Pack, snap: &Value, drug_id: &str) -> BTreeSet<(String, St
         .collect()
 }
 
+/// What two CPIC rows are compared by. It is never quoted: two spellings of a phenotype are one text.
 fn population_and_text(r: &Map<String, Value>) -> (String, String) {
     let of = |k: &str| r.get(k).map(text).unwrap_or_default().trim().to_string();
-    (of("population"), of("drugrecommendation"))
+    let words = of("drugrecommendation").to_lowercase();
+    (of("population"), ownhealth_genome::pgx_result::phenotype_word(&words))
 }
 
 /// What CPIC answers to one reading of the files.
@@ -1344,6 +1346,18 @@ pub async fn check_drug(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two rows that differ only in the spelling of a phenotype have one text. Other words are another text.
+    #[test]
+    fn one_text_in_two_spellings_is_one_text() {
+        let row = |text: &str| {
+            let row = json!({"population": "adults", "drugrecommendation": text});
+            population_and_text(row.as_object().unwrap_or(&Map::new()))
+        };
+        let made_up = row("A made-up text for a Poor Metabolizer.");
+        assert_eq!(row("A made-up text for a poor metaboliser."), made_up, "one text");
+        assert_ne!(row("A made-up text for a Normal Metaboliser."), made_up);
+    }
 
     /// A name the table does not know gets the size of the table and the nearest names: a typo or a
     /// Spanish spelling one letter off, never a far guess, and nothing for a drug that is simply not

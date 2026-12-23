@@ -2776,8 +2776,8 @@ struct Story<'a> {
     /// A finding that the minor rule keeps back.
     kept_back: Option<Value>,
     releases: Vec<Vec<Cv<'a>>>,
-    /// This finding is withdrawn before release `.1` and restored before release `.2`, both counted from 0.
-    away: Option<(Value, usize, usize)>,
+    /// Each finding is withdrawn before release `.1` and restored before release `.2`, both counted from 0.
+    away: Vec<(Value, usize, usize)>,
     /// The first comparison was made by a version that kept no place for a record.
     no_place: bool,
 }
@@ -2813,17 +2813,19 @@ impl Story<'_> {
                     .execute(&mut *c)
                     .await?;
             }
-            if let Some((fact, from, to)) = &self.away {
+            for (fact, from, to) in &self.away {
                 let id = fact["id"].as_str().unwrap_or_default();
                 if n == *from {
                     ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a lab artefact", None).await?;
                 }
                 if n == *to {
-                    let withdrawal: Uuid =
-                        sqlx::query_scalar("select id from genome_finding_withdrawal where profile_id = $1")
-                            .bind(lucia)
-                            .fetch_one(&mut *c)
-                            .await?;
+                    let withdrawal: Uuid = sqlx::query_scalar(
+                        "select id from genome_finding_withdrawal where profile_id = $1 and fact_id = $2",
+                    )
+                    .bind(lucia)
+                    .bind(id)
+                    .fetch_one(&mut *c)
+                    .await?;
                     ownhealth_genome::withdrawal::restore(&mut c, lucia, id, withdrawal, None).await?;
                 }
             }
@@ -2883,7 +2885,7 @@ async fn a_finding_kept_back_does_not_decide_the_change_of_one_that_shows() -> R
         shown: made_up("pgx", DPYD_REF, None),
         kept_back: None,
         releases: vec![dpyd("Pathogenic", MULTI), dpyd("Uncertain_significance", MULTI)],
-        away: None,
+        away: vec![],
         no_place: false,
     };
     let alone = story.changes().await?;
@@ -2907,7 +2909,7 @@ async fn a_record_only_a_finding_kept_back_brings_in_adds_no_change() -> R {
         shown: made_up("monogenic_pathogenic", DPYD_REF, Some(900040)),
         kept_back: None,
         releases: vec![vec![cv(DPYD_OTHER, 900040, "Uncertain_significance", MULTI, "DPYD")]],
-        away: None,
+        away: vec![],
         no_place: false,
     };
     assert_eq!(story.changes().await?, Vec::<Value>::new());
@@ -2929,7 +2931,7 @@ async fn a_finding_kept_back_does_not_use_up_a_change_made_during_a_withdrawal()
             dpyd("Likely_pathogenic", MULTI),
             dpyd("Likely_pathogenic", MULTI),
         ],
-        away: Some((shown, 1, 2)),
+        away: vec![(shown, 1, 2)],
         no_place: false,
     };
     let alone = story.changes().await?;
@@ -2948,7 +2950,7 @@ async fn the_record_number_of_a_finding_kept_back_sets_no_earlier_class() -> R {
         shown: shown.clone(),
         kept_back: None,
         releases: vec![without_dpyd(), dpyd("Uncertain_significance", SINGLE)],
-        away: Some((shown, 0, 1)),
+        away: vec![(shown, 0, 1)],
         no_place: false,
     };
     let alone = story.changes().await?;
@@ -2969,7 +2971,7 @@ async fn a_withdrawn_finding_kept_back_holds_no_record_without_a_place() -> R {
         shown: made_up("pgx", DPYD_REF, None),
         kept_back: None,
         releases: vec![dpyd("Pathogenic", MULTI), without_dpyd(), dpyd("Pathogenic", MULTI)],
-        away: None,
+        away: vec![],
         no_place: true,
     };
     let alone = story.changes().await?;
@@ -2985,7 +2987,7 @@ async fn a_withdrawn_finding_kept_back_holds_no_record_without_a_place() -> R {
         made_up("carrier", DPYD_REF, Some(900040)),
     ] {
         story.kept_back = Some(other.clone());
-        story.away = Some((other, 1, 99));
+        story.away = vec![(other, 1, 99)];
         assert_eq!(story.changes().await?, alone);
     }
     Ok(())
@@ -2998,7 +3000,7 @@ async fn a_withdrawn_finding_kept_back_holds_no_record_without_a_place() -> R {
 async fn a_change_during_the_withdrawal_of_a_finding_kept_back_is_told_once_the_person_is_of_age() -> R {
     let story = |kept_back: Option<Value>, back: usize, last: usize| Story {
         shown: made_up("pgx", DPYD_REF, None),
-        away: kept_back.clone().map(|f| (f, 1, back)),
+        away: kept_back.clone().map(|f| (f, 1, back)).into_iter().collect(),
         kept_back,
         releases: vec![
             dpyd("Pathogenic", MULTI),
@@ -3058,7 +3060,7 @@ async fn a_record_at_the_variant_of_a_finding_kept_back_leaves_the_other_baselin
     for early in [true, false] {
         let story = |kept_back: Option<Value>| Story {
             shown: shown.clone(),
-            away: Some((shown.clone(), 1, 3)),
+            away: vec![(shown.clone(), 1, 3)],
             kept_back,
             releases: vec![
                 dpyd("Pathogenic", MULTI),
@@ -3077,10 +3079,93 @@ async fn a_record_at_the_variant_of_a_finding_kept_back_leaves_the_other_baselin
     Ok(())
 }
 
+/// Two people with the same finding that shows, and one of them also has a withdrawn one that is kept back. The
+/// record stands at the variant of the one or the other. What was known of the hidden finding is no baseline of the
+/// one that shows, and it is not lost either: its change is told once, when the person is of age.
+#[tokio::test]
+async fn the_baselines_of_a_finding_that_shows_and_of_one_kept_back_stay_apart() -> R {
+    let shown = made_up("pgx", DPYD_REF, None);
+    let hidden = made_up("carrier", DPYD_OTHER, None);
+    let here = |class: &'static str| dpyd(class, MULTI);
+    let there = |class: &'static str| vec![cv(DPYD_OTHER, 900040, class, MULTI, "DPYD")];
+    let vus = "Uncertain_significance";
+    // the releases; when the finding that shows is away; when the hidden one is; what each person's guardian is
+    // told last; what the person with both findings is told of the last release when of age before it
+    let cases = [
+        (
+            "no baseline for the other",
+            vec![here("Pathogenic"), there("Pathogenic"), here("Pathogenic")],
+            None,
+            (1, 99),
+            Some(("2026-10-19", "upgraded_to_plp", true)),
+            None,
+        ),
+        (
+            "kept until of age",
+            vec![there("Pathogenic"), there("Pathogenic"), here(vus), here(vus)],
+            None,
+            (1, 3),
+            Some(("2026-10-19", "new_assertion_on_carried_variant", false)),
+            Some(Some(("2026-10-26", "downgraded_from_plp", true))),
+        ),
+        (
+            "used up by its own change",
+            vec![there("Pathogenic"), there("Pathogenic"), there(vus), there(vus)],
+            None,
+            (1, 2),
+            None,
+            Some(None),
+        ),
+        (
+            "the older one stays",
+            vec![there("Pathogenic"), there("Benign"), without_dpyd(), there(vus)],
+            None,
+            (1, 3),
+            None,
+            Some(Some(("2026-10-26", "downgraded_from_plp", true))),
+        ),
+        (
+            "gives way to the other",
+            vec![there("Pathogenic"), here("Pathogenic"), without_dpyd(), here(vus)],
+            Some((2, 3)),
+            (0, 99),
+            Some(("2026-10-26", "downgraded_from_plp", true)),
+            None,
+        ),
+    ];
+    for (what, releases, shown_away, (from, to), last, of_age) in cases {
+        let story = |kept_back: Option<Value>| Story {
+            shown: shown.clone(),
+            away: shown_away
+                .map(|(from, to)| (shown.clone(), from, to))
+                .into_iter()
+                .chain(kept_back.clone().map(|f| (f, from, to)))
+                .collect(),
+            kept_back,
+            releases: releases.clone(),
+            no_place: false,
+        };
+        let alone = story(None).changes().await?;
+        assert_eq!(told(&alone).last().copied(), last, "{what}, alone: {alone:?}");
+        let both = story(Some(hidden.clone()));
+        assert_eq!(both.changes().await?, alone, "{what}, the guardian");
+        if let Some(of_age) = of_age {
+            let grown = both.changes_of(Some(3)).await?;
+            let later = told(&grown).into_iter().find(|(day, _, _)| *day == "2026-10-26");
+            assert_eq!(later, of_age, "{what}, of age: {grown:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Two made-up variants where no gene of the rule lies.
+const SYNTH: (&str, i64, &str, &str) = ("3", 1_000_700, "C", "T");
+const SYNTH_OTHER: (&str, i64, &str, &str) = ("3", 1_000_600, "C", "T");
+
 /// `clinvar_now` of the one finding of Lucia that shows, for a reader under the minor rule and for one without it.
 async fn now_of_shown(e: &Env, c: &mut PgConnection) -> anyhow::Result<[Value; 2]> {
     let lucia = e.profile("lucia");
-    let shown = made_up("monogenic_pathogenic", DPYD_OTHER, Some(900040));
+    let shown = made_up("monogenic_pathogenic", SYNTH, Some(900040));
     let mut now = [Value::Null, Value::Null];
     for (value, minor) in now.iter_mut().zip([true, false]) {
         let gate = Gate::new(false, minor);
@@ -3098,9 +3183,9 @@ async fn now_of_shown(e: &Env, c: &mut PgConnection) -> anyhow::Result<[Value; 2
 /// from its own variant: a finding kept back changes nothing, wherever the release has the record.
 #[tokio::test]
 async fn the_current_class_of_a_finding_that_shows_never_comes_from_one_kept_back() -> R {
-    let shown = made_up("monogenic_pathogenic", DPYD_OTHER, Some(900040));
-    let own = || cv(DPYD_OTHER, 900040, "Likely_pathogenic", MULTI, "DPYD");
-    let elsewhere = || cv(DPYD_REF, 900040, "Benign", SINGLE, "DPYD");
+    let shown = made_up("monogenic_pathogenic", SYNTH, Some(900040));
+    let own = || cv(SYNTH, 900040, "Likely_pathogenic", MULTI, "SYNTH3");
+    let elsewhere = || cv(SYNTH_OTHER, 900040, "Benign", SINGLE, "SYNTH3");
     let class = |now: &Value| now["class"].as_str().map(str::to_string);
     let mut plp = None;
     for (what, rows, own_value) in [
@@ -3109,7 +3194,7 @@ async fn the_current_class_of_a_finding_that_shows_never_comes_from_one_kept_bac
         ("both sites", vec![elsewhere(), own()], true),
     ] {
         let mut seen = Vec::new();
-        for kept_back in [None, Some(made_up("carrier", DPYD_REF, None))] {
+        for kept_back in [None, Some(made_up("carrier", SYNTH_OTHER, None))] {
             let e = env().await?;
             let mut c = e.conn().await?;
             let mut doc = synthetic::lucia_facts();
@@ -3148,20 +3233,20 @@ async fn the_current_class_comes_from_the_newest_file_whose_finding_shows() -> R
     let e = env().await?;
     let mut c = e.conn().await?;
     let mut doc = synthetic::lucia_facts();
-    doc["facts"] = json!([made_up("monogenic_pathogenic", DPYD_OTHER, Some(900040))]);
+    doc["facts"] = json!([made_up("monogenic_pathogenic", SYNTH, Some(900040))]);
     e.seed(&mut c, "lucia", &doc, &[]).await?;
     // the second file has only findings kept back: one at the same variant and one at another
     doc["subject"]["sample_id"] = json!("SECOND");
-    doc["facts"] = json!([made_up("carrier", DPYD_OTHER, None), made_up("carrier", DPYD_REF, None)]);
+    doc["facts"] = json!([made_up("carrier", SYNTH, None), made_up("carrier", SYNTH_OTHER, None)]);
     e.seed(&mut c, "lucia", &doc, &[]).await?;
     for (category, day, site) in [
-        ("monogenic_pathogenic", "2026-10-05", DPYD_OTHER),
-        ("carrier", "2026-10-12", DPYD_OTHER),
-        ("carrier", "2026-10-12", DPYD_REF),
+        ("monogenic_pathogenic", "2026-10-05", SYNTH),
+        ("carrier", "2026-10-12", SYNTH),
+        ("carrier", "2026-10-12", SYNTH_OTHER),
     ] {
         let stored = sqlx::query(
             "insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars, chrom, \
-             pos, ref_allele, alt_allele) select distinct f.dataset_id, $3::date, 900040::bigint, 'DPYD', \
+             pos, ref_allele, alt_allele) select distinct f.dataset_id, $3::date, 900040::bigint, 'SYNTH3', \
              'Likely_pathogenic', 1::smallint, $4, $5::bigint, $6, $7 from genome_finding f \
              where f.profile_id = $1 and f.category = $2 on conflict (dataset_id, variation_id) do update \
              set chrom = excluded.chrom, pos = excluded.pos, ref_allele = excluded.ref_allele, \
