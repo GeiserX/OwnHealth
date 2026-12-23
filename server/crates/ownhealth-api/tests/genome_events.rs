@@ -270,8 +270,8 @@ async fn a_minor_s_events_are_withheld_by_the_minor_rule() -> R {
 }
 
 /// An older ClinVar change without a stored site stays in the list when its finding is withdrawn (#514). The
-/// sensitive and minor rules still hold for it: a reader who may not see the gene learns only that a
-/// withheld result changed.
+/// sensitive and minor rules still hold for it: an adult's reader who may not see the gene learns only that a
+/// withheld result changed, and a child's list does not show that there is a change (#561).
 #[tokio::test]
 async fn a_change_without_a_site_stays_withheld_after_its_finding_is_withdrawn() -> R {
     let e = env().await?;
@@ -337,10 +337,10 @@ async fn a_change_without_a_site_stays_withheld_after_its_finding_is_withdrawn()
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let (_, guardian) = e.get("alex", "/api/profiles/lucia/genome/events").await?;
-    for (body, why) in [(&owner, "sensitive"), (&agent, "sensitive"), (&guardian, "minor")] {
-        assert_eq!(genes(body), vec!["-"], "{why}: {body}");
+    for (body, who) in [(&owner, "owner"), (&agent, "agent")] {
+        assert_eq!(genes(body), vec!["-"], "{who}: {body}");
         let ev = &body["events"][0];
-        assert_eq!(ev["withheld"], why, "{ev}");
+        assert_eq!(ev["withheld"], "sensitive", "{ev}");
         for key in ["dataset_id", "kind", "gene", "variation_id", "old", "new", "alerted"] {
             assert!(ev.get(key).is_none(), "{key} in {ev}");
         }
@@ -348,6 +348,19 @@ async fn a_change_without_a_site_stays_withheld_after_its_finding_is_withdrawn()
             assert!(!ev.to_string().contains(leak), "{leak} in {ev}");
         }
     }
+    // The child's change is still on file, and the answer is the one of a child with nothing to hide.
+    let stored: i64 = sqlx::query_scalar("select count(*) from genome_event where profile_id = $1")
+        .bind(lucia)
+        .fetch_one(&e.db.pool)
+        .await?;
+    assert_eq!(stored, 1);
+    assert_eq!(guardian["events"], json!([]), "{guardian}");
+    assert_eq!(
+        guardian["withheld"],
+        json!({"sensitive": 0, "minor_rule": 1}),
+        "{guardian}"
+    );
+    assert_eq!(leaked_word(&guardian.to_string()), None, "{guardian}");
     Ok(())
 }
 
