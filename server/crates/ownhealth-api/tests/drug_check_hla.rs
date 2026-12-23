@@ -1578,8 +1578,13 @@ async fn a_newer_text_for_another_result_hides_no_older_text() -> R {
                 } else {
                     ("high", "medium")
                 };
-                let old = labelled_file(&fact, drug, old_level, "Older text", "2026-09", Some(own));
-                let new = labelled_file(&fact, drug, new_level, "Newer text", "2026-12", label);
+                let mut old = labelled_file(&fact, drug, old_level, "Older text", "2026-09", Some(own));
+                let mut new = labelled_file(&fact, drug, new_level, "Newer text", "2026-12", label);
+                if drug == "allopurinol" {
+                    // the guideline goes by the marker, so another allele beside it makes no other result
+                    old["facts"][0]["value"]["diplotype"] = json!("B*58:01/B*07:02");
+                    new["facts"][0]["value"]["diplotype"] = json!("B*58:01/B*08:01");
+                }
                 for in_order in [true, false] {
                     let e = Asked::new().await?;
                     let srcs = seed_two(&e, [&old, &new], in_order).await?;
@@ -1735,9 +1740,17 @@ async fn a_text_stays_with_the_result_of_its_own_file() -> R {
                     let own = if text == "Text one" { &a } else { &b };
                     assert_eq!(based_on, json!([own]), "{text}: {what}");
                 }
-                if drug == "codeine" {
-                    assert!(file_quotes(&out).iter().any(|(text, _)| *text == "Text two"), "{what}");
+                // the text for the usual dose of phenytoin waits while the files disagree
+                let mut want = Vec::new();
+                if label == "Intermediate Metabolizer" {
+                    want.push("Text one");
                 }
+                if drug == "codeine" {
+                    want.push("Text two");
+                }
+                let mut texts: Vec<_> = file_quotes(&out).into_iter().map(|(text, _)| text).collect();
+                texts.sort_unstable();
+                assert_eq!(texts, want, "{what}");
             }
         }
     }
@@ -1784,6 +1797,12 @@ async fn a_result_without_a_score_takes_no_text_written_for_one() -> R {
             let from = own.iter().find(|(own, _)| *own == text).map(|(_, src)| json!([src]));
             assert_eq!(Some(based_on), from, "{order:?} {text}: {out}");
         }
+        // the text for the usual dose waits while the files disagree
+        let texts: Vec<_> = file_quotes(&out).into_iter().map(|(text, _)| text).collect();
+        assert!(
+            texts.contains(&"Text for 1.0") && !texts.contains(&"Text for 1.5"),
+            "{order:?} {out}"
+        );
     }
     Ok(())
 }
