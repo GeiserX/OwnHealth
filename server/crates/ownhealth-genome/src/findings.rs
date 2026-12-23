@@ -157,6 +157,15 @@ const FINDING_COLUMNS: &str = "select f.id, f.dataset_id, f.fact_id, f.category,
      f.fact, d.assay, d.owngenome_version, d.db_versions, d.sample_id, d.imported_at from genome_finding f \
      join genome_dataset d on d.id = f.dataset_id where f.profile_id = $1 and d.status <> 'retracted'";
 
+/// The rows with each gene as HGNC writes it, whatever spelling its file used: `C9ORF72` and `C9orf72` in two
+/// files are one gene to every reader. Only these functions read a `FindingRow`, so no reader sees two.
+fn one_spelling(mut rows: Vec<FindingRow>) -> Vec<FindingRow> {
+    for r in &mut rows {
+        r.gene = r.gene.as_deref().map(|g| crate::schema::hgnc_case(&g.to_uppercase()));
+    }
+    rows
+}
+
 /// Every finding row of the profile visible at as_of, with its dataset's columns, ungated. A finding
 /// the person withdrew (`withdrawal.rs`) is not visible from its withdrawal on.
 /// `known_at` is the instant the answer reads the store as of ([`as_of_bound`] for a whole day);
@@ -172,23 +181,25 @@ pub async fn visible_rows(
         visible_sql("f", "$2"),
         not_withdrawn_sql("f", "$2", on_file)
     );
-    Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
+    let rows = sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(known_at)
         .fetch_all(conn)
-        .await?)
+        .await?;
+    Ok(one_spelling(rows))
 }
 
 /// The current rows of the profile's finding `fact_id`, withdrawn or not, ungated: what a withdrawal or a
 /// restore acts on. A superseded row, or one of a retracted dataset, is not among them.
 pub async fn current_rows_of(conn: &mut PgConnection, profile_id: Uuid, fact_id: &str) -> Result<Vec<FindingRow>> {
     let sql = format!("{FINDING_COLUMNS} and {} and f.fact_id = $3", visible_sql("f", "$2"));
-    Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
+    let rows = sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(None::<DateTime<Utc>>)
         .bind(fact_id)
         .fetch_all(conn)
-        .await?)
+        .await?;
+    Ok(one_spelling(rows))
 }
 
 /// The current finding rows of the profile that are withdrawn now, ungated: what the Genome page lists
@@ -200,11 +211,12 @@ pub async fn rows_withdrawn(conn: &mut PgConnection, profile_id: Uuid) -> Result
         visible_sql("f", "$2"),
         withdrawn_sql("f", "$2", on_file)
     );
-    Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
+    let rows = sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(None::<DateTime<Utc>>)
         .fetch_all(conn)
-        .await?)
+        .await?;
+    Ok(one_spelling(rows))
 }
 
 /// One `genome_dataset` row with its raw-file pointers as hex.
@@ -1344,8 +1356,8 @@ pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -
                 .map_or(Value::Null, |c| json!({"state": c["state"], "reason": c["reason"]}));
             let meds = meds.map_or(Value::Null, |m| json!(m.get(&gene).cloned().unwrap_or_default()));
             let mut row = json!({
-                "gene": gene, "status": "", "diplotype": null, "phenotype": null, "activity_score": null,
-                "call_state": null, "markers": [], "evidence": null, "confidence": null, "actionable": false,
+                "gene": crate::schema::hgnc_case(&gene), "status": "", "diplotype": null, "phenotype": null,
+                "activity_score": null, "call_state": null, "markers": [], "evidence": null, "confidence": null, "actionable": false,
                 "stale": null, "coverage": coverage, "sv_coverage": sv_coverage, "meds": meds, "fact_ids": [],
                 "src": null,
             });

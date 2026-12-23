@@ -1,4 +1,5 @@
 // The Genome screen's PGx gene grid: the words of one gene box, in the reader's language.
+import { hgncCase, isOrfSymbol } from './search.ts';
 
 /** The parts of a pgx_grid row these helpers read. */
 export interface GridRow {
@@ -315,11 +316,13 @@ const GENOME_WORDS = /^(gene|genes|gen|genome|genomes|genoma|genomas|genomic|gen
 
 /**
  * What a ?q= from the top-bar search asks of the genome page: an rsID to look up, a gene to find on the
- * page, or nothing ("genome", or a term that cannot be a gene symbol).
+ * page, or nothing ("genome", or a term that cannot be a gene symbol). A gene comes back as HGNC writes it:
+ * capitals, but for the `orf` of an open reading frame gene (C9orf72).
  */
 export function genomeQuery(q: string | null | undefined): { rsid: string } | { gene: string } | null {
 	const v = (q ?? '').trim();
 	if (/^rs\d+$/i.test(v)) return { rsid: v.toLowerCase() };
+	if (isOrfSymbol(v)) return { gene: hgncCase(v) };
 	if (!v || GENOME_WORDS.test(v) || !/^[A-Za-z][A-Za-z0-9-]{1,14}$/.test(v)) return null;
 	return { gene: v.toUpperCase() };
 }

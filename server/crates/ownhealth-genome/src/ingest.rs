@@ -479,7 +479,7 @@ pub async fn import(
             .into_iter()
             .collect();
         let unread: Vec<&Value> = all_facts(&doc)
-            .filter(|(_, fact, structural)| *structural && !have.contains(s(fact, "id").unwrap_or_default()))
+            .filter(|(_, fact, structural)| *structural && !have.contains(&crate::schema::stored_id(fact)))
             .map(|(_, fact, _)| fact)
             .collect();
         if status != "current" || unread.is_empty() {
@@ -785,14 +785,15 @@ async fn insert_facts(
             .unwrap_or(&empty);
         let score = value.get("activity_score").filter(|v| v.is_number());
         let (score_int, score_float) = number_parts(score);
-        let fid = s(fact, "id").unwrap_or_default();
+        let fid = crate::schema::stored_id(fact);
+        let fid = fid.as_str();
         let gene = s(fact, "gene");
         let category = s(fact, "category").unwrap_or_default();
         let src_id = finding_src_id(&mut *conn, fid).await?;
         let src = ensure_src(
             &mut *conn,
             &SrcRef::New(to.src(
-                format!("{}#{fid}", to.filename),
+                format!("{}#{}", to.filename, s(fact, "id").unwrap_or_default()),
                 format!(
                     "{pipeline} {version} · {}",
                     gene.filter(|g| !g.is_empty()).unwrap_or(category)

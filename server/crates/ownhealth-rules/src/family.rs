@@ -1190,6 +1190,8 @@ async fn load_hint_sources(
                     let mut genes: BTreeMap<String, bool> = BTreeMap::new();
                     for (gene, sensitive) in rows {
                         let sensitive = sensitive || ownhealth_genome::is_sensitive_gene(&gene);
+                        // two files may spell one gene `C19orf12` and `C19ORF12`: one hint, not two
+                        let gene = ownhealth_genome::schema::hgnc_case(&gene.to_uppercase());
                         *genes.entry(gene).or_default() |= sensitive;
                     }
                     if !genes.is_empty() {

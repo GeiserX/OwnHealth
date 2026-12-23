@@ -404,3 +404,52 @@ async fn a_box_is_stale_when_any_marker_it_shows_is_stale() -> R {
     assert_eq!(hla_b["stale"]["by"], json!(["PharmCAT 3.4.0"]), "{hla_b}");
     Ok(())
 }
+
+/// Two samples may spell one open reading frame gene in two ways: the overview names the gene once, as HGNC
+/// writes it, and still counts both findings.
+#[tokio::test]
+async fn a_gene_spelled_two_ways_is_named_once_in_the_overview() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    let alex = fam.profile("alex");
+    for (gene, pos, sample) in [("C19ORF12", 29_700_000, "AR-01"), ("C19orf12", 29_700_001, "AR-02")] {
+        let vrs = synthetic::vrs_id("chr19", pos, "A", "G");
+        let mut facts = synthetic::alex_facts();
+        facts["subject"]["sample_id"] = json!(sample);
+        let list = facts["facts"].as_array_mut().expect("facts");
+        list.retain(|f| f["category"] != "carrier");
+        list.push(json!({
+            "id": ownhealth_genome::schema::fact_id("carrier", gene, &vrs),
+            "category": "carrier",
+            "gene": gene,
+            "variants": [{"chrom": "chr19", "pos": pos, "ref": "A", "alt": "G", "vrs_id": vrs,
+                          "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+            "condition": {"name": "Made-up condition", "inheritance": "AR"},
+            "summary": "One copy of a made-up variant (synthetic).",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        }));
+        let name = format!("{sample}.json");
+        synthetic::seed_genome(&mut c, &rt.blobs, fam.household_id, alex, &facts, &[], &name, None).await?;
+    }
+    drop(c);
+    let person = Principal::session(fam.user("alex"), fam.household_id);
+    let body = genome::overview(&rt, &person, "alex", None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let tile = body["tiles"]
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["key"] == "carrier"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        (&tile["value"], &tile["genes"]),
+        (&json!("2"), &json!("C19orf12")),
+        "{tile}"
+    );
+    Ok(())
+}

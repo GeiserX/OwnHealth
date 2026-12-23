@@ -217,7 +217,7 @@
 	// grid cell and finding rows marked, or said missing.
 	const query = $derived(genomeQuery(page.state.q));
 	const qGene = $derived(query && 'gene' in query ? query.gene : null);
-	const geneHit = (gene: string | null | undefined) => !!qGene && (gene ?? '').toUpperCase() === qGene;
+	const geneHit = (gene: string | null | undefined) => !!qGene && (gene ?? '').toUpperCase() === qGene.toUpperCase();
 	const qMissing = $derived(!!qGene && !!g && !grid.some((r) => geneHit(r.gene)) && !g.findings.some((f) => geneHit(f.gene)) && !g.locked.some((l) => geneHit(l.gene)));
 	$effect(() => {
 		const q = query;
