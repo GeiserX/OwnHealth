@@ -389,9 +389,12 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
         fingerprint: &fingerprint,
     };
     match lock.receipt(&mut *call.conn, &key).await? {
-        Receipt::Replay(data) => {
+        Receipt::Replay(mut data) => {
             if draft.record_kind == ownhealth_core::family::TABLE {
                 authorize_family_receipt(&mut *call.conn, &context, &data).await?;
+            }
+            if draft.record_kind == "observation" {
+                data["checks"] = receipt_checks(&mut *call.conn, &context, &data).await?;
             }
             return answer(data, false);
         }
@@ -488,6 +491,24 @@ async fn authorize_family_receipt(conn: &mut PgConnection, ctx: &ChangeContext<'
         return Err(unknown().into());
     }
     Ok(())
+}
+
+/// The checks a repeated proposal of a result is answered with: those its review card would show this
+/// caller now, not those of the first answer, which may tell of a pregnancy the caller may no longer
+/// read (issue 548). None for a proposal that is gone, since nothing tells which of them it may read.
+async fn receipt_checks(conn: &mut PgConnection, ctx: &ChangeContext<'_>, receipt: &Value) -> ToolResult<Value> {
+    let item = match receipt["proposal_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
+        Some(id) => ownhealth_core::review::get_item(&mut *conn, id).await?,
+        None => None,
+    };
+    let Some(Value::Object(mut payload)) = item
+        .filter(|item| item.proposed_by_token == ctx.principal.token_id)
+        .map(|item| item.payload)
+    else {
+        return Ok(json!([]));
+    };
+    settle_checks(conn, Some(ctx.permission), &mut payload).await?;
+    Ok(payload.shift_remove("checks").unwrap_or_else(|| json!([])))
 }
 
 fn answer(data: Value, queued: bool) -> ToolResult<super::Answer> {
