@@ -316,13 +316,255 @@ async fn pgx_for_drug_entries() -> R {
     let wanted = ["CYP2D6", "UGT1A1", "FMR1"].map(String::from);
     let some = pgx_for_drug_with(&mut c, alex, "RxNorm:2670", None, Some(&wanted), None).await?;
     assert_eq!(entry(&some, "CYP2D6")["activity_score"], json!(1.5));
-    assert_eq!(entry(&some, "UGT1A1")["status"], "no_finding");
+    assert_eq!(entry(&some, "UGT1A1")["status"], "not_assessed");
+    assert_eq!(entry(&some, "UGT1A1")["coverage"]["state"], "assessed");
     assert_eq!(entry(&some, "FMR1")["status"], "not_assessed");
     let sam = e.profile("sam");
     e.seed(&mut c, "sam", &synthetic::sam_facts(), &[]).await?;
     let codeine = pgx_for_drug(&mut c, sam, "RxNorm:2670", None).await?;
     let d6 = entry(&codeine, "CYP2D6");
     assert!(d6["diplotype"] == "*1/*1" && d6["call_state"] == "ref" && d6["confidence"] == "medium");
+    Ok(())
+}
+
+/// A gene can be marked as covered and have no call in the file: no answer may then read as a negative. A
+/// normal call is a row of its own and still answers.
+#[tokio::test]
+async fn a_covered_pharmacogene_without_a_call_is_never_a_negative() -> R {
+    for coverage in [
+        json!({"scope": "gene", "id": "CYP2C19", "panel": "cpic", "state": "assessed"}),
+        json!({"scope": "gene", "id": "CYP2C19", "panel": "cpic", "state": "partial", "reason": "other"}),
+    ] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let mut doc = synthetic::alex_facts();
+        if let Some(facts) = doc["facts"].as_array_mut() {
+            facts.retain(|f| f["gene"] != "CYP2C19");
+        }
+        for row in doc["coverage"].as_array_mut().into_iter().flatten() {
+            if row["id"] == "CYP2C19" {
+                *row = coverage.clone();
+            }
+        }
+        let alex = e.profile("alex");
+        e.seed(&mut c, "alex", &doc, &[]).await?;
+
+        let clop = pgx_for_drug(&mut c, alex, "RxNorm:32968", None).await?;
+        let cyp = entry(&clop, "CYP2C19");
+        assert_eq!(cyp["status"], "not_assessed", "{cyp}");
+        assert_eq!(cyp["coverage"]["state"], coverage["state"], "{cyp}");
+
+        let no_call = vec![json!({"gene": "CYP2C19", "panel": "cpic", "reason": "no_call"})];
+        for category in [None, Some("pgx")] {
+            let q = FindingsQuery {
+                category,
+                ..gene("cyp2c19")
+            };
+            let found = find(&mut c, alex, &closed(), q).await?;
+            assert!(found.findings.is_empty());
+            assert_eq!(found.not_assessed, no_call, "{category:?}");
+        }
+        // a question about another category is no question about the PGx call
+        let q = FindingsQuery {
+            category: Some("carrier"),
+            ..gene("CYP2C19")
+        };
+        assert!(find(&mut c, alex, &closed(), q).await?.not_assessed.is_empty());
+
+        // a normal call answers as a finding
+        let fu = pgx_for_drug(&mut c, alex, "RxNorm:4492", None).await?;
+        let dpyd = entry(&fu, "DPYD");
+        assert!(dpyd["status"] == "found" && dpyd["call_state"] == "ref", "{dpyd}");
+        let dpyd = find(&mut c, alex, &closed(), gene("DPYD")).await?;
+        assert!(dpyd.findings.len() == 1 && dpyd.not_assessed.is_empty());
+    }
+    Ok(())
+}
+
+/// A gene on two lists has one coverage row, under the other list's panel: its PGx call is asked for all the same.
+#[tokio::test]
+async fn a_pharmacogene_covered_by_another_panel_without_a_call_is_never_a_negative() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::alex_facts();
+    if let Some(rows) = doc["coverage"].as_array_mut() {
+        rows.push(json!({"scope": "gene", "id": "CYP2D6-SV", "panel": "cpic", "state": "assessed"}));
+        for id in ["RYR1", "CACNA1S"] {
+            rows.push(
+                json!({"scope": "gene", "id": id, "panel": "acmg_sf_v3.3", "state": "partial", "reason": "other"}),
+            );
+        }
+    }
+    let alex = e.profile("alex");
+    e.seed(&mut c, "alex", &doc, &[]).await?;
+    for (g, category) in [
+        ("RYR1", None),
+        ("CACNA1S", Some("pgx")),
+        ("CFTR", Some("pgx")),
+        ("CFTR", None),
+    ] {
+        let found = find(&mut c, alex, &closed(), FindingsQuery { category, ..gene(g) }).await?;
+        let carrier = usize::from(g == "CFTR" && category.is_none());
+        assert_eq!(found.findings.len(), carrier, "{g} {category:?}");
+        assert_eq!(
+            found.not_assessed,
+            [json!({"gene": g, "panel": "cpic", "reason": "no_call"})],
+            "{g} {category:?}"
+        );
+    }
+    // CYP2D6-SV is a coverage target of CYP2D6, not a gene with a call of its own
+    let sv = find(&mut c, alex, &closed(), gene("CYP2D6-SV")).await?;
+    assert!(
+        sv.coverage.len() == 1 && sv.not_assessed.is_empty(),
+        "{:?}",
+        sv.not_assessed
+    );
+    // BRCA1 is no pharmacogene
+    let brca1 = find(&mut c, alex, &closed(), gene("BRCA1")).await?;
+    assert!(brca1.not_assessed.is_empty());
+    Ok(())
+}
+
+/// The category asked for hides a call of the other kind, it does not make it missing.
+#[tokio::test]
+async fn a_call_of_another_category_is_not_reported_as_no_call() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    let alex = e.profile("alex");
+    for (g, category) in [("HLA-B", "pgx"), ("DPYD", "hla")] {
+        let q = FindingsQuery {
+            category: Some(category),
+            ..gene(g)
+        };
+        let found = find(&mut c, alex, &closed(), q).await?;
+        assert!(found.findings.is_empty(), "{g}");
+        assert_eq!(found.not_assessed, Vec::<Value>::new(), "{g} {category}");
+    }
+    Ok(())
+}
+
+/// One gene gets one reason: a coverage row of another scope adds no second one.
+#[tokio::test]
+async fn a_gene_not_assessed_gets_no_second_reason() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::alex_facts();
+    if let Some(facts) = doc["facts"].as_array_mut() {
+        facts.retain(|f| f["gene"] != "CYP2C19");
+    }
+    if let Some(rows) = doc["coverage"].as_array_mut() {
+        rows.retain(|r| r["id"] != "CYP2C19");
+        rows.push(
+            json!({"scope": "gene", "id": "CYP2C19", "panel": "cpic", "state": "not_assessed", "reason": "not_run"}),
+        );
+        rows.push(json!({"scope": "locus", "id": "CYP2C19", "panel": "cpic", "state": "assessed"}));
+    }
+    let alex = e.profile("alex");
+    e.seed(&mut c, "alex", &doc, &[]).await?;
+    let found = find(&mut c, alex, &closed(), gene("CYP2C19")).await?;
+    assert_eq!(found.not_assessed.len(), 1, "{:?}", found.not_assessed);
+    assert_eq!(found.not_assessed[0]["reason"], "not_run");
+    Ok(())
+}
+
+/// A coverage row for one locus does not cover the gene: with no call, the gene still gets a reason.
+#[tokio::test]
+async fn a_locus_row_alone_does_not_cover_a_pharmacogene() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::alex_facts();
+    if let Some(facts) = doc["facts"].as_array_mut() {
+        facts.retain(|f| f["gene"] != "CYP2C19");
+    }
+    if let Some(rows) = doc["coverage"].as_array_mut() {
+        rows.retain(|r| r["id"] != "CYP2C19");
+        rows.push(json!({"scope": "locus", "id": "CYP2C19", "panel": "cpic", "state": "assessed"}));
+    }
+    let alex = e.profile("alex");
+    e.seed(&mut c, "alex", &doc, &[]).await?;
+    let found = find(&mut c, alex, &closed(), gene("CYP2C19")).await?;
+    assert!(found.findings.is_empty());
+    assert_eq!(
+        found.not_assessed,
+        [json!({"gene": "CYP2C19", "panel": "cpic", "reason": "not_in_coverage_map"})]
+    );
+    Ok(())
+}
+
+/// A newer sample that does not name the gene hides neither the older sample's missing call nor its reason,
+/// and an older sample's call still counts.
+#[tokio::test]
+async fn a_missing_call_is_named_across_two_samples() -> R {
+    for (state, reason, wanted) in [
+        ("assessed", None, "no_call"),
+        ("not_assessed", Some("not_run"), "not_run"),
+    ] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let mut older = synthetic::alex_facts();
+        for row in older["coverage"].as_array_mut().into_iter().flatten() {
+            if row["id"] == "CFTR" {
+                *row = json!({"scope": "gene", "id": "CFTR", "panel": "carrier", "state": state});
+                if let Some(r) = reason {
+                    row["reason"] = json!(r);
+                }
+            }
+        }
+        let mut newer = synthetic::alex_facts();
+        newer["subject"]["sample_id"] = json!("AR-02");
+        newer["provenance"]["generated_utc"] = json!("2026-11-01T09:00:00Z");
+        if let Some(facts) = newer["facts"].as_array_mut() {
+            facts.retain(|f| f["gene"] != "CFTR" && f["gene"] != "DPYD");
+        }
+        if let Some(rows) = newer["coverage"].as_array_mut() {
+            rows.retain(|r| r["id"] != "CFTR");
+        }
+        let alex = e.profile("alex");
+        e.seed(&mut c, "alex", &older, &[]).await?;
+        e.seed(&mut c, "alex", &newer, &[]).await?;
+        let cftr = find(&mut c, alex, &closed(), gene("CFTR")).await?;
+        assert_eq!(cftr.findings.len(), 1, "the older sample's carrier finding");
+        assert_eq!(
+            cftr.not_assessed,
+            [json!({"gene": "CFTR", "panel": "cpic", "reason": wanted})]
+        );
+        // the same reason when the category leaves the carrier finding out
+        let q = FindingsQuery {
+            category: Some("pgx"),
+            ..gene("CFTR")
+        };
+        let pgx = find(&mut c, alex, &closed(), q).await?;
+        assert!(pgx.findings.is_empty());
+        assert_eq!(pgx.not_assessed, cftr.not_assessed);
+        let dpyd = find(&mut c, alex, &closed(), gene("DPYD")).await?;
+        assert!(dpyd.findings.len() == 1 && dpyd.not_assessed.is_empty());
+    }
+    Ok(())
+}
+
+/// A call hidden by the gate or by the evidence level asked for exists: it is not reported as no call.
+#[tokio::test]
+async fn a_hidden_pharmacogene_call_is_not_reported_as_no_call() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::alex_facts();
+    fact_mut(&mut doc, "CYP2C19")["evidence"]["level"] = json!("E2");
+    // a sensitive fact must sit in the sensitive gene spans when it has variants: this one has none
+    let tpmt = fact_mut(&mut doc, "TPMT");
+    tpmt["sensitivity"] = json!({"level": "sensitive", "reason": "test"});
+    tpmt["variants"] = json!([]);
+    let alex = e.profile("alex");
+    e.seed(&mut c, "alex", &doc, &[]).await?;
+    let q = FindingsQuery {
+        min_evidence: Some("E1"),
+        ..gene("CYP2C19")
+    };
+    let below = find(&mut c, alex, &closed(), q).await?;
+    assert!(below.findings.is_empty() && below.not_assessed.is_empty());
+    let hidden = find(&mut c, alex, &closed(), gene("TPMT")).await?;
+    assert!(hidden.findings.is_empty() && hidden.withheld_sensitive == 1);
+    assert!(hidden.not_assessed.is_empty());
     Ok(())
 }
 

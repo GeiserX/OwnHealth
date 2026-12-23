@@ -1,0 +1,1 @@
+- **An agent gets a clear refusal when its token is deleted while a call of it waits.** Reading a resource, or calling a tool just as the token went, answered "internal error". The agent now learns that the token has no permission, or that the resource is not available to it.

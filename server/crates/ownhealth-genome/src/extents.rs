@@ -1,9 +1,11 @@
 //! Where the long records of a genome dataset reach (#467, genomics.md 5).
 //!
 //! A tabix index places a record by POS and END, so a symbolic record sized only by SVLEN, or of unknown
-//! length, cannot be found from a site it covers. The import stores the extent (POS to reach) of every
-//! record of the calls VCF and the gVCF that reaches past its REF bases, reference blocks excepted, and
-//! the lookups check that list. Datasets imported before the list existed are scanned by a backfill.
+//! length, cannot be found from a site it covers. Nor can a malformed record whose INFO/END lies before
+//! the end of its REF bases be found from every one of them. The import stores the extent (POS to reach)
+//! of every record of the calls VCF and the gVCF that reaches past its REF bases (reference blocks
+//! excepted) or whose END stops short of them, and the lookups check that list. Datasets imported before the list
+//! existed, or scanned before it held the records with a short END, are scanned by a backfill.
 //!
 //! The scan reads each file front to back as it is stored (a sealed blob is decrypted as it is read,
 //! never copied to disk) and checks its sha256 and its VCF header. Of each line it keeps only what the
@@ -30,7 +32,7 @@ use crate::vcf::{LineHead, UNKNOWN_REACH};
 /// Extents per insert.
 const BATCH: usize = 10_000;
 
-/// One record that reaches past its REF bases: file, normalized chrom, POS, reach.
+/// One record that an index may place too short: file, normalized chrom, POS, reach.
 type Extent = (&'static str, String, i64, i64);
 
 /// A reader that hashes what it reads.
@@ -51,7 +53,8 @@ fn invalid(message: String) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidData, message))
 }
 
-/// The extent of one data line, if its record reaches past its REF bases.
+/// The extent of one data line, if its record reaches past its REF bases or its END stops short of them.
+/// Such an extent is longer than one base: a record with one REF base is indexed at its POS at least.
 fn extent_of(h: &LineHead) -> Option<(String, i64, i64)> {
     // A line a lookup can never return: fewer than 8 columns, or a CHROM that names no contig.
     // Record::parse and the lookup's contig match refuse the same lines.
@@ -65,12 +68,16 @@ fn extent_of(h: &LineHead) -> Option<(String, i64, i64)> {
     let Some(pos) = h.pos().filter(|p| *p >= 1) else {
         return Some((chrom, 1, UNKNOWN_REACH));
     };
-    if h.is_block() || !h.may_reach_past_ref() {
+    if !h.may_reach_past_ref() {
         return None;
     }
-    let (_, reach) = h.end_and_reach(pos);
+    let (end, reach) = h.end_and_reach(pos);
     let ref_end = pos.saturating_add(h.ref_len.max(1) as i64 - 1);
-    (reach > ref_end).then_some((chrom, pos, reach))
+    // An index finds a reference block of one REF base from every site up to its END. A record with more
+    // REF bases is no such block to the lookups, whatever its ALT.
+    let past_ref = reach > ref_end && !h.is_block();
+    let short_end = end < ref_end && ref_end > pos;
+    (past_ref || short_end).then_some((chrom, pos, reach))
 }
 
 fn cancelled() -> Error {
@@ -265,8 +272,9 @@ pub struct Backfill {
 const TO_SCAN: &str = "status = 'current' and extents_scanned_at is null and not exists (select 1 from \
                        document doc where doc.id = genome_dataset.document_id and doc.status = 'retracted')";
 
-/// Stores the record extents of the datasets imported before the import stored them (#467), so their
-/// lookups stop using the 1 Mb look-back. Safe to repeat and safe when two processes run it: each dataset
+/// Stores the record extents of the datasets imported before the import stored them (#467), or scanned
+/// before the scan kept the records with a short END (#546), so their lookups stop using the 1 Mb
+/// look-back. Safe to repeat and safe when two processes run it: each dataset
 /// is scanned in one transaction under a per-dataset advisory lock (a process that finds it taken skips
 /// the dataset), and `extents_scanned_at` is set only after the files hashed and read, and only while
 /// the dataset is still one to scan.
@@ -407,6 +415,23 @@ mod tests {
         assert_eq!(extent_of(&head(block)), None);
         // A deletion with a REF of 4 bases reaches no further than its REF.
         assert_eq!(extent_of(&head(b"chr1\t100\t.\tACGT\tA\t.\t.\t.\n")), None);
+    }
+
+    #[test]
+    fn an_end_short_of_the_ref_bases_is_an_extent() {
+        let of = |line: &str| extent_of(&head(line.as_bytes()));
+        let whole = Some(("chr1".to_string(), 100, 103));
+        // END at POS, inside REF and before POS: the record still covers all of its REF.
+        assert_eq!(of("chr1\t100\t.\tACGT\tA\t.\t.\tEND=100\n"), whole);
+        assert_eq!(of("chr1\t100\t.\tACGT\tA\t.\t.\tEND=102\n"), whole);
+        assert_eq!(of("chr1\t100\t.\tACGT\tA\t.\t.\tEND=9\n"), whole);
+        // An END at the last REF base places the record right.
+        assert_eq!(of("chr1\t100\t.\tACGT\tA\t.\t.\tEND=103\n"), None);
+        // A REF of one base is found from its POS, whatever its END says.
+        assert_eq!(of("chr1\t100\t.\tA\tG\t.\t.\tEND=9\n"), None);
+        // The lookups take a record with several REF bases for no reference block, so its ALT does not matter.
+        assert_eq!(of("chr1\t100\t.\tACGT\t<NON_REF>\t.\t.\tEND=100\n"), whole);
+        assert_eq!(of("chr1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=9\n"), None);
     }
 
     #[test]

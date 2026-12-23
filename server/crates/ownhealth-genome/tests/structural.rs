@@ -175,6 +175,54 @@ async fn an_unread_structural_finding_is_never_read_as_not_detected() -> R {
     Ok(())
 }
 
+/// While sensitive results are off, an unread structural finding tagged `adult_onset` withholds its gene, as
+/// one tagged `sensitive` does: the importer counts both as sensitive. The stored file is swapped in, as
+/// an OwnHealth that did not know `structural_facts` stored it without a look at them.
+#[tokio::test]
+async fn an_unread_adult_onset_structural_finding_withholds_its_gene() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let cn = "ga4gh:CN.synthetic-smn1-exon7-del";
+    e.seed(&mut c, "alex", &synthetic::alex_facts(), &[]).await?;
+    e.seed(&mut c, "sam", &with(synthetic::sam_facts(), smn1_deletion(cn)), &[])
+        .await?;
+    let sam = load_person(&mut c, &e.blobs, e.profile("sam"), "Sam").await?;
+    let off = Gate::new(false, false);
+    let mut answers = Vec::new();
+    for level in ["normal", "sensitive", "adult_onset"] {
+        let mut finding = smn1_deletion(cn);
+        finding["sensitivity"]["level"] = json!(level);
+        let file = with(synthetic::alex_facts(), finding).to_string();
+        let sha = e
+            .blobs
+            .put_bytes(BlobOwner::Profile(e.profile("alex")), file.as_bytes())?;
+        let updated = sqlx::query(
+            "update genome_dataset set facts_blob = decode($1, 'hex') where profile_id = $2 and status = 'current'",
+        )
+        .bind(&sha)
+        .bind(e.profile("alex"))
+        .execute(&mut *c)
+        .await?;
+        assert_eq!(updated.rows_affected(), 1);
+        let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
+        assert!(alex.unread.contains_key("SMN1"), "{level}: {:?}", alex.unread);
+        let couple = join(&alex, &sam, &off, &off, "en")?;
+        let named = json!([couple.rows, couple.import_again]).to_string().contains("SMN1");
+        answers.push((level, named, couple.withheld));
+    }
+    let withheld = answers[0].2;
+    assert_eq!(
+        answers,
+        [
+            ("normal", true, withheld),
+            ("sensitive", false, withheld + 1),
+            ("adult_onset", false, withheld + 1),
+        ],
+        "(level, gene named, rows withheld)"
+    );
+    Ok(())
+}
+
 /// A current dataset whose stored file the store lost may hold structural findings that were never read,
 /// in any gene. That side is "not checked" with the hint to import the file again, never "not detected",
 /// even where the file's coverage says the gene was assessed.

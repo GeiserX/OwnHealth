@@ -123,9 +123,12 @@ async fn alt_call_from_the_vcf() -> R {
     assert!(call["call_state"] == "alt" && call["genotype"] == "G/A" && call["zygosity"] == "het");
     assert!(call["basis"] == "vcf" && call["gq"] == 60);
     assert!(call["src"].as_str().unwrap_or_default().starts_with("src_gd_"));
-    assert!(out["variant"]["gene"] == "CYP2C19" && out["variant"]["pos"] == 94781859);
-    assert_eq!(out["cited_by_findings"].as_array().map(Vec::len), Some(1));
+    assert!(out["variant"]["gene"].is_null() && out["variant"]["pos"] == 94781859);
+    assert_eq!(out["cited_by_findings"], json!([]));
     assert!(out["withheld"].is_null());
+    let opened = look(&e, &mut c, e.profile("alex"), &open(), rsid("rs4244285")).await?;
+    assert_eq!(opened["variant"]["gene"], "CYP2C19");
+    assert_eq!(opened["cited_by_findings"].as_array().map(Vec::len), Some(1));
     Ok(())
 }
 
@@ -2291,7 +2294,14 @@ async fn a_contig_written_with_a_leading_zero_is_read() -> R {
             answers.push(out);
         }
     }
-    assert_eq!(answers[1], answers[0], "open and closed differed for chr7");
+    // a closed answer is the open one and the note that findings are not named
+    let mut shut = answers[1].clone();
+    if let Ok(Some(notes)) = shut.as_mut().map(|v| v["limitations"].as_array_mut()) {
+        let before = notes.len();
+        notes.retain(|n| !n.to_string().contains(NOT_NAMED));
+        assert_eq!(notes.len() + 1, before, "the note is said once: {notes:?}");
+    }
+    assert_eq!(shut, answers[0], "open and closed differed for chr7");
     assert_eq!(answers[2..], answers[..2], "the call under 07 was not read");
     Ok(())
 }
@@ -2802,7 +2812,13 @@ async fn facts_and_records_just_outside_the_flank_answer_normally() -> R {
     let by_rsid = look(&e, &mut c, p, &closed(), rsid("rs999000105")).await?;
     assert!(by_rsid["withheld"].is_null(), "{by_rsid}");
     assert_eq!(state(&by_rsid), "alt", "{by_rsid}");
-    assert_eq!(by_rsid["cited_by_findings"], json!([brca_fid]), "{by_rsid}");
+    assert_eq!(
+        by_rsid["cited_by_findings"],
+        json!([]),
+        "a closed lookup names no finding: {by_rsid}"
+    );
+    let opened = look(&e, &mut c, p, &open(), rsid("rs999000105")).await?;
+    assert_eq!(opened["cited_by_findings"], json!([brca_fid]), "{opened}");
 
     let by_hgvs = look(&e, &mut c, p, &closed(), hgvs(brca_hgvs)).await?;
     assert!(by_hgvs["withheld"].is_null(), "{by_hgvs}");
@@ -2823,7 +2839,13 @@ async fn facts_and_records_just_outside_the_flank_answer_normally() -> R {
     let cftr_rsid = look(&e, &mut c, p, &minor, rsid("rs999000106")).await?;
     assert!(cftr_rsid["withheld"].is_null(), "{cftr_rsid}");
     assert_eq!(state(&cftr_rsid), "alt", "{cftr_rsid}");
-    assert_eq!(cftr_rsid["cited_by_findings"], json!([cftr_fid]), "{cftr_rsid}");
+    assert_eq!(
+        cftr_rsid["cited_by_findings"],
+        json!([]),
+        "a closed lookup names no finding: {cftr_rsid}"
+    );
+    let opened = look(&e, &mut c, p, &open(), rsid("rs999000106")).await?;
+    assert_eq!(opened["cited_by_findings"], json!([cftr_fid]), "{opened}");
 
     let cftr_reg = look(
         &e,
@@ -3272,5 +3294,341 @@ async fn plain_vcf_with_symbolic_and_breakend_alts_imports_and_answers() -> R {
             .map(Vec::len),
         Some(1)
     );
+    Ok(())
+}
+
+// ------------------------------------------------ an INFO/END short of the REF bases (#546) ----
+
+/// A deletion written out in full that reaches the flank before BRCA1, and a site it covers outside that
+/// flank. An index window of 16 kb ends between the two, so an index that places the deletion by an END at
+/// its POS does not return it for the site. Returns (POS, site, last REF base, REF).
+fn long_ref_deletion() -> (i64, i64, i64, String) {
+    let flank = brca1_span() - ownhealth_genome::lookup::FLANK_BP;
+    let window = (flank - 200) / 16_384 * 16_384;
+    let (pos, at, last) = (window - 50, window + 50, flank + 10);
+    let bases = usize::try_from(last - pos).unwrap_or(0);
+    (pos, at, last, format!("G{}", "A".repeat(bases)))
+}
+
+async fn extents_of(c: &mut PgConnection, p: Uuid) -> anyhow::Result<Vec<(String, i64, i64)>> {
+    Ok(sqlx::query_as(
+        "select x.chrom, x.pos, x.reach from genome_record_extent x join genome_dataset d on d.id = x.dataset_id \
+         where d.profile_id = $1 order by x.chrom, x.pos",
+    )
+    .bind(p)
+    .fetch_all(&mut *c)
+    .await?)
+}
+
+/// A withheld record covers a site from every base of its REF, whatever its INFO/END says: a reference
+/// block over the site does not answer ref in its place.
+#[tokio::test]
+async fn a_withheld_record_with_a_short_end_keeps_its_last_ref_bases_unknown() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (pos, at, last, bases) = long_ref_deletion();
+    let deletion = VcfRow::new("chr17", pos, &bases, "G", "0/1").block_end(pos);
+    let block = VcfRow::new("chr17", at - 10, "N", "<NON_REF>", "0/0").block_end(at + 10);
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &[deletion], &[block]).await?;
+    let p = e.profile("carmen");
+    let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_unknown(&shut, "not_covered", "gvcf_block", "no_reference_block");
+    assert_eq!(extents_of(&mut c, p).await?, [("chr17".to_string(), pos, last)]);
+    // Nothing is withheld under an open gate: the block answers.
+    let opened = look(&e, &mut c, p, &open(), hgvs(&chr17(at))).await?;
+    assert_eq!(state(&opened), "ref", "{opened}");
+    Ok(())
+}
+
+/// Migration 1901 has every scanned dataset scanned once more and keeps the extents it has until then.
+#[tokio::test]
+async fn a_dataset_scanned_before_the_short_ends_is_scanned_again() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (pos, at, last, bases) = long_ref_deletion();
+    let calls = [
+        VcfRow::new("chr3", 5_000_000, "N", "<DEL>", "0/1").svlen(-2_000_000),
+        VcfRow::new("chr17", pos, &bases, "G", "0/1").block_end(pos),
+    ];
+    let block = VcfRow::new("chr17", at - 10, "N", "<NON_REF>", "0/0").block_end(at + 10);
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[block]).await?;
+    let p = e.profile("carmen");
+    // As the earlier scan left it: marked as scanned, without the record whose END is short.
+    sqlx::query(
+        "delete from genome_record_extent where chrom = 'chr17' and dataset_id in \
+         (select id from genome_dataset where profile_id = $1)",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+    let kept = ("chr3".to_string(), 5_000_000, 7_000_000);
+    assert!(scanned_at(&mut c, p).await?.is_some());
+    assert_eq!(extents_of(&mut c, p).await?, std::slice::from_ref(&kept));
+
+    sqlx::raw_sql(include_str!("../../../../migrations/1901_genome_extent_rescan.sql"))
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(scanned_at(&mut c, p).await?, None);
+    assert_eq!(extents_of(&mut c, p).await?, std::slice::from_ref(&kept));
+    // The look-back finds the record in the meantime.
+    let before = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_unknown(&before, "not_covered", "gvcf_block", "no_reference_block");
+
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((done.scanned, done.failed), (1, 0));
+    assert!(scanned_at(&mut c, p).await?.is_some());
+    assert_eq!(extents_of(&mut c, p).await?, [("chr17".to_string(), pos, last), kept]);
+    let after = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_unknown(&after, "not_covered", "gvcf_block", "no_reference_block");
+    Ok(())
+}
+
+// ------------------------------------------------ findings over open and withheld sites (#471) ----
+
+const NOT_NAMED: &str = "a lookup names no finding";
+
+/// A made-up variant of a finding, het unless it says otherwise.
+fn cited(chrom: &str, pos: i64, reference: &str, alt: &str, rs: &str, clinvar: i64) -> Value {
+    json!({
+        "chrom": chrom, "pos": pos, "ref": reference, "alt": alt, "rsid": rs,
+        "vrs_id": format!("ga4gh:VA.{rs}"), "clinvar_variation_id": clinvar,
+        "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"},
+    })
+}
+
+/// A made-up trait finding over `variants`, with evidence that speaks of all its sites.
+fn sites_fact(gene: &str, key: &str, native: &str, variants: &[&Value]) -> Value {
+    json!({
+        "id": ownhealth_genome::fact_id("trait", gene, key),
+        "category": "trait",
+        "gene": gene,
+        "variants": variants,
+        "value": {"trait": "synthetic marker", "call": "present"},
+        "summary": "A synthetic marker.",
+        "evidence": {"level": "E3", "native": native, "clinvar_stars": 2},
+        "confidence": {"level": "low", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    })
+}
+
+fn with_facts(sample: &str, fp: char, extra: Vec<Value>) -> Value {
+    let mut doc = facts(sample, "wgs", &fp.to_string().repeat(37));
+    if let Some(all) = doc["facts"].as_array_mut() {
+        all.extend(extra);
+    }
+    doc
+}
+
+/// Three genomes with the same open site. Carmen's finding cites it alone; Lucia's and Sam's cite a withheld
+/// site too, Lucia's under Carmen's id and Sam's as a rule of its own, with another gene and evidence. Every
+/// closed answer about the open site is the same, whole, by rsID and by HGVS, and names no finding.
+#[tokio::test]
+async fn a_finding_over_an_open_and_a_withheld_site_answers_as_the_open_site_alone() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pos = brca1().0 - FLANK - 1;
+    let transcript = "NM_999999.1:c.471A>G";
+    let mut outside = cited("chr17", pos, "A", "G", "rs999000471", 999_471);
+    outside["hgvs_c"] = json!(transcript);
+    let apoe = cited("chr19", 44_908_684, "T", "C", "rs429358", 999_472);
+    let alone = sites_fact("NBR2", "ga4gh:VA.rs999000471", "synthetic", &[&outside]);
+    let same_id = sites_fact("NBR2", "ga4gh:VA.rs999000471", "synthetic", &[&apoe, &outside]);
+    let rule = sites_fact("NBR1", "rule", "two sites, one withheld", &[&outside, &apoe]);
+    let mut answers = Vec::new();
+    for (slug, sample, fp, fact) in [
+        ("carmen", "DL-01", '2', &alone),
+        ("lucia", "DL-02", '1', &same_id),
+        ("sam", "DL-03", '0', &rule),
+    ] {
+        e.seed(&mut c, slug, &with_facts(sample, fp, vec![fact.clone()]), &[])
+            .await?;
+        let p = e.profile(slug);
+        let mut mine = Vec::new();
+        for q in [rsid("rs999000471"), hgvs(transcript), rsid("rs429358")] {
+            mine.push(whole_answer(&e, &mut c, p, &closed(), q).await?);
+        }
+        answers.push(mine);
+
+        // With the gate open, the finding is named, with its gene and evidence, at each site it cites.
+        let cites = fact["variants"].as_array().map_or(0, Vec::len);
+        for (q, on_file) in [("rs999000471", true), ("rs429358", cites == 2)] {
+            let opened = whole_answer(&e, &mut c, p, &open(), rsid(q)).await?;
+            let Ok(opened) = &opened else {
+                assert!(!on_file, "{slug} {q}: {opened:?}");
+                continue;
+            };
+            assert!(on_file, "{slug} {q}: {opened}");
+            assert_eq!(state(opened), "alt", "{slug} {q}: {opened}");
+            assert_eq!(opened["cited_by_findings"], json!([fact["id"]]), "{slug} {q}: {opened}");
+            assert_eq!(opened["variant"]["gene"], fact["gene"], "{slug} {q}: {opened}");
+            assert_eq!(opened["annotations"]["clinvar"]["stars"], 2, "{slug} {q}: {opened}");
+            assert!(!opened["limitations"].to_string().contains(NOT_NAMED), "{opened}");
+        }
+    }
+    assert_eq!(answers[1], answers[0], "the withheld site changed a closed answer");
+    assert_eq!(
+        answers[2], answers[0],
+        "the finding's own labels changed a closed answer"
+    );
+    for by in &answers[0][..2] {
+        let out = by.as_ref().map_err(|err| anyhow::anyhow!("{err}"))?;
+        assert_eq!(state(out), "alt", "{out}");
+        assert_eq!(out["calls"][0]["basis"], "facts_file", "{out}");
+        assert_eq!(out["cited_by_findings"], json!([]), "{out}");
+        assert_eq!(
+            out["annotations"]["clinvar"],
+            json!({"variation_id": 999_471, "stars": null, "native": null}),
+            "{out}"
+        );
+        assert!(out["limitations"].to_string().contains(NOT_NAMED), "{out}");
+    }
+    assert_eq!(
+        answers[0][2].as_ref().err().map(|v| &v["code"]),
+        Some(&json!("rsid_unknown"))
+    );
+    Ok(())
+}
+
+/// A curated rsID with a calls VCF: the call comes from the file, and the finding adds neither its gene nor
+/// its id. A genome without the finding answers the same but for the ClinVar record the finding cites.
+#[tokio::test]
+async fn a_curated_open_site_answers_the_same_whatever_else_its_finding_cites() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pos = brca1().0 - FLANK - 1;
+    let curated = RefSite {
+        alts: vec!["G".into()],
+        gene: Some("CURATED1".into()),
+        ..site("rs999000473", "chr17", i32::try_from(pos)?, "A")
+    };
+    load_ref_sites(&mut c, &[curated], "test").await?;
+    let outside = cited("chr17", pos, "A", "G", "rs999000473", 999_473);
+    let apoe = cited("chr19", 44_908_684, "T", "C", "rs429358", 999_472);
+    let alone = sites_fact("NBR2", "ga4gh:VA.rs999000473", "synthetic", &[&outside]);
+    let both = sites_fact("NBR1", "rule", "two sites, one withheld", &[&apoe, &outside]);
+    let raw = vec![(
+        "calls_vcf".to_string(),
+        write_vcf("open.vcf.gz", &[VcfRow::new("chr17", pos, "A", "G", "0/1")], "SAMPLE")?,
+    )];
+    let mut answers = Vec::new();
+    for (slug, sample, fp, extra) in [
+        ("carmen", "DL-01", '2', vec![alone]),
+        ("lucia", "DL-02", '1', vec![both]),
+        ("sam", "DL-03", '0', vec![]),
+    ] {
+        let doc = with_facts(sample, fp, extra);
+        let (doc, att) = synthetic::with_files(&doc, &e.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+        e.seed(&mut c, slug, &doc, &att).await?;
+        let mut out = look(&e, &mut c, e.profile(slug), &closed(), rsid("rs999000473")).await?;
+        strip_src(&mut out);
+        answers.push(out);
+    }
+    assert_eq!(answers[1], answers[0], "the withheld site changed a closed answer");
+    assert_eq!(answers[0]["calls"][0]["basis"], "vcf", "{}", answers[0]);
+    assert_eq!(answers[0]["variant"]["gene"], "CURATED1", "{}", answers[0]);
+    assert_eq!(answers[2]["annotations"], json!({}), "{}", answers[2]);
+    for (k, v) in answers[2].as_object().into_iter().flatten() {
+        if !["annotations", "variant"].contains(&k.as_str()) {
+            assert_eq!(&answers[0][k], v, "{k}");
+        }
+    }
+    Ok(())
+}
+
+/// The importer takes a drug-response finding that cites a site in a withheld gene. Its open site answers the
+/// same as that of one that does not, and names neither.
+#[tokio::test]
+async fn a_drug_response_finding_that_cites_a_withheld_site_answers_like_one_that_does_not() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let site = cited("chr10", 94_781_859, "G", "A", "rs4244285", 999_474);
+    let apoe = cited("chr19", 44_908_684, "T", "C", "rs429358", 999_472);
+    let mut answers = Vec::new();
+    for (slug, sample, fp, variants) in [
+        ("carmen", "DL-01", '2', json!([site.clone()])),
+        ("lucia", "DL-02", '1', json!([apoe, site])),
+    ] {
+        let mut doc = with_facts(sample, fp, vec![]);
+        for f in doc["facts"].as_array_mut().into_iter().flatten() {
+            if f["gene"] == "CYP2C19" {
+                f["variants"] = variants.clone();
+            }
+        }
+        e.seed(&mut c, slug, &doc, &[]).await?;
+        answers.push(whole_answer(&e, &mut c, e.profile(slug), &closed(), rsid("rs4244285")).await?);
+    }
+    assert_eq!(answers[1], answers[0], "the withheld site changed a closed answer");
+    let out = answers[0].as_ref().map_err(|err| anyhow::anyhow!("{err}"))?;
+    assert_eq!(state(out), "alt", "{out}");
+    assert_eq!(out["cited_by_findings"], json!([]), "{out}");
+    assert!(out["variant"]["gene"].is_null(), "{out}");
+    let id = ownhealth_genome::fact_id("pgx", "CYP2C19", "CYP2C19");
+    let opened = look(&e, &mut c, e.profile("lucia"), &open(), rsid("rs4244285")).await?;
+    assert_eq!(opened["cited_by_findings"], json!([id]), "{opened}");
+    Ok(())
+}
+
+/// The minor gate, with the sensitive switch on: a finding that also cites a carrier-panel gene answers for
+/// its open site as one that cites the open site alone.
+#[tokio::test]
+async fn a_minor_reads_the_open_site_of_a_finding_that_also_cites_a_carrier_gene() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let minor = Gate::new(true, true);
+    let cftr = carrier_spans_overlapping("chr7", 117_559_590, 117_559_590)
+        .into_iter()
+        .find(|s| s.gene == "CFTR")
+        .map_or(0, |s| s.start);
+    let outside = cited("chr7", cftr - 10_001, "A", "G", "rs999000475", 999_475);
+    let inside = cited("chr7", 117_559_590, "A", "G", "rs999000476", 999_476);
+    let alone = sites_fact("ASZ1", "ga4gh:VA.rs999000475", "synthetic", &[&outside]);
+    let both = sites_fact("ASZ1", "rule", "two sites, one withheld", &[&inside, &outside]);
+    let mut answers = Vec::new();
+    for (slug, sample, fp, fact) in [("carmen", "DL-01", '2', alone), ("lucia", "DL-02", '1', both)] {
+        e.seed(&mut c, slug, &with_facts(sample, fp, vec![fact]), &[]).await?;
+        answers.push(whole_answer(&e, &mut c, e.profile(slug), &minor, rsid("rs999000475")).await?);
+    }
+    assert_eq!(answers[1], answers[0], "the withheld site changed a minor's answer");
+    let out = answers[0].as_ref().map_err(|err| anyhow::anyhow!("{err}"))?;
+    assert_eq!(state(out), "alt", "{out}");
+    Ok(())
+}
+
+/// Every closed answer carries the same note, whether the site or region is open or withheld and whether or
+/// not a finding cites it. No open answer does.
+#[tokio::test]
+async fn every_closed_answer_says_that_findings_are_not_named() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    let p = e.profile("alex");
+    for q in [
+        rsid("rs4244285"),
+        rsid("rs3918290"),
+        hgvs("NC_000019.10:g.44908684T>C"),
+        region("chr10:94781000-94782000"),
+        region("chr19:44905000-44910000"),
+    ] {
+        let shut = look(&e, &mut c, p, &closed(), q).await?;
+        assert!(shut["limitations"].to_string().contains(NOT_NAMED), "{shut}");
+        let opened = look(&e, &mut c, p, &open(), q).await?;
+        assert!(!opened["limitations"].to_string().contains(NOT_NAMED), "{opened}");
+    }
+    Ok(())
+}
+
+/// A closed lookup of a site that was read gives no coverage, and says nowhere that the site was not covered.
+#[tokio::test]
+async fn a_closed_lookup_without_coverage_does_not_call_the_site_uncovered() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    let out = look(&e, &mut c, e.profile("alex"), &closed(), rsid("rs4244285")).await?;
+    assert_eq!(state(&out), "alt", "{out}");
+    assert!(out["coverage"].is_null() && out["variant"]["gene"].is_null(), "{out}");
+    let text = out.to_string();
+    for word in ["not_covered", "not covered", "not_assessed", "not_on_array"] {
+        assert!(!text.contains(word), "{word} in {text}");
+    }
     Ok(())
 }

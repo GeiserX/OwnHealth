@@ -30,7 +30,7 @@ use ownhealth_core::access::{Permission, Principal, PrincipalKind, majority, set
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::{Error, Result as CoreResult};
 use ownhealth_genome::findings::{current_rows_of, dedupe, visible_rows};
-use ownhealth_genome::{EVIDENCE, FindingsQuery, Gate, NOTICE, VariantQuery, gate_for, withheld_reason};
+use ownhealth_genome::{EVIDENCE, FindingsQuery, Gate, NOTICE, VariantQuery, gate_for, is_unread, withheld_reason};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use std::collections::HashMap;
@@ -97,11 +97,15 @@ fn first_truthy<'a>(vals: &[&'a Value]) -> &'a Value {
     vals.iter().copied().find(|v| truthy(v)).unwrap_or(vals[vals.len() - 1])
 }
 
-/// `actionable_pgx` is the grid's count, so the tile and the grid frame the same genes.
+/// `actionable_pgx` is the grid's count, so the tile and the grid frame the same genes. A finding whose site
+/// was not read is no result: the table lists it, no tile counts it.
 fn tiles(findings: &[Value], locked: &HashMap<String, i64>, actionable_pgx: usize) -> Vec<Value> {
     let mut out = Vec::new();
     for cat in TILE_CATEGORIES {
-        let rows: Vec<&Value> = findings.iter().filter(|f| f["category"] == cat).collect();
+        let rows: Vec<&Value> = findings
+            .iter()
+            .filter(|f| f["category"] == cat && !is_unread(f["call_state"].as_str()))
+            .collect();
         let hidden = locked.get(cat).copied().unwrap_or(0);
         let actionable = if cat == "pgx" { actionable_pgx } else { 0 };
         // the grid can frame a call the table filters out: the tile still counts it

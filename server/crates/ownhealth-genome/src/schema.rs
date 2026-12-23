@@ -19,7 +19,7 @@ pub const SCHEMA_JSON: &str = include_str!("../../../../data/genome-facts/genome
 pub const CHIP_ASSAYS: [&str; 2] = ["chip", "chip_imputed"];
 pub const UNCONFIRMED_ON_CHIP: [&str; 3] = ["monogenic_pathogenic", "acmg_sf", "carrier"];
 pub const MAX_ERRORS: usize = 20;
-const VARIANT_CATEGORIES: [&str; 3] = ["monogenic_pathogenic", "acmg_sf", "carrier"];
+pub(crate) const VARIANT_CATEGORIES: [&str; 3] = ["monogenic_pathogenic", "acmg_sf", "carrier"];
 const SINGLE_SITE_CATEGORIES: [&str; 2] = ["trait", "risk_marker"];
 const IMPUTED_R2_MEDIUM: f64 = 0.9;
 const MAX_TERM_TOKENS: usize = 6;
@@ -29,6 +29,14 @@ pub const GRCH38_MAX_POS: i64 = 248_956_422;
 // Python's `$` also matches before one final newline; `\n?\z` keeps that.
 static CONTROL: LazyLock<Regex> = LazyLock::new(|| re(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"));
 static GENE_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z0-9][A-Z0-9-]{0,19}\n?\z"));
+/// HGNC writes an open reading frame gene with a lowercase `orf` after its chromosome: `C9orf72`, `CXorf38`,
+/// `C2orf27A`, `C9orf72-AS1`, and a readthrough such as `ZHX1-C8orf76`.
+static ORF_GENE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let part = r"(?:C(?:[1-9]|1[0-9]|2[0-2]|X|Y)orf[1-9][0-9]*[A-Z]?|[A-Z0-9]+)";
+    re(&format!(r"^{part}(?:-{part})*\z"))
+});
+static ORF_UPPER_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^(C(?:[1-9]|1[0-9]|2[0-2]|X|Y))ORF([1-9][0-9]*[A-Z]?)\z"));
+const MAX_GENE_LEN: usize = 20;
 static DRUG_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z][a-z0-9 ,/()-]{0,59}\n?\z"));
 static MONDO_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^MONDO:\d{7}\n?\z"));
 static CODE_TOKEN: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9*:./+()>_-]{1,24}\n?\z"));
@@ -153,6 +161,66 @@ pub(crate) fn int_of(v: Option<&Value>) -> i64 {
     }
 }
 
+/// Whether `gene` has the shape of an HGNC symbol: capitals, digits and hyphens, or an open reading frame gene.
+pub fn gene_symbol_ok(gene: &str) -> bool {
+    GENE_RE.is_match(gene) || (gene.len() <= MAX_GENE_LEN && ORF_GENE_RE.is_match(gene))
+}
+
+/// An upper-case gene key as HGNC writes the symbol, for display: `C9ORF72` is `C9orf72`. Genes are compared
+/// in upper case, and `orf` is the only lowercase part a symbol has. Any other part stays as it is.
+pub fn hgnc_case(gene: &str) -> String {
+    let parts: Vec<_> = gene
+        .split('-')
+        .map(|part| ORF_UPPER_RE.replace(part, "${1}orf${2}"))
+        .collect();
+    parts.join("-")
+}
+
+/// Whether the id of a `category` finding that cites `sites` variants is keyed by one of them.
+fn keyed_by_site(category: &str, sites: usize) -> bool {
+    VARIANT_CATEGORIES.contains(&category) || (SINGLE_SITE_CATEGORIES.contains(&category) && sites == 1)
+}
+
+/// The keys the id of `fact` may hash (genomics.md 2.1), None when the file names none: a multi-site rule
+/// (APOE) and ancestry.
+fn id_keys(fact: &Value) -> Option<Vec<&str>> {
+    let category = s(fact, "category").unwrap_or_default();
+    let variants = arr(fact, "variants");
+    let value = |k: &str| fact.get("value").and_then(|v| s(v, k));
+    match category {
+        _ if keyed_by_site(category, variants.len()) => Some(variants.iter().filter_map(|v| s(v, "vrs_id")).collect()),
+        "pgx" => Some(vec![s(fact, "gene").unwrap_or_default()]),
+        "hla" => value("marker").map(|m| vec![m]),
+        "prs" => value("pgs_id").map(|p| vec![p]),
+        _ => None,
+    }
+}
+
+/// The id a finding is stored under: the file's own, but for an open reading frame gene the one its gene
+/// gives in capitals. The id hashes the gene as spelled, so `C9orf72` and `C9ORF72` would make one finding
+/// two: a withdrawal, a re-run and a second source must all meet the same id. A key the file does not name
+/// (a multi-site rule) cannot be hashed again, so that id stays as it is.
+pub(crate) fn stored_id(fact: &Value) -> String {
+    let id = s(fact, "id").unwrap_or_default();
+    let (category, gene) = (
+        s(fact, "category").unwrap_or_default(),
+        s(fact, "gene").unwrap_or_default(),
+    );
+    let upper = gene.to_uppercase();
+    if upper == gene {
+        return id.to_string();
+    }
+    let key = id_keys(fact)
+        .into_iter()
+        .flatten()
+        .find(|key| fact_id(category, gene, key) == id);
+    match key {
+        Some(_) if category == "pgx" => fact_id(category, &upper, &upper),
+        Some(key) => fact_id(category, &upper, key),
+        None => id.to_string(),
+    }
+}
+
 /// A phenotype or diplotype term: short, and every word a phenotype word, the gene, or allele-shaped.
 pub fn term_ok(value: &str, gene: Option<&str>) -> bool {
     let n = value.chars().count();
@@ -179,7 +247,7 @@ fn vocabulary_errors(at: &str, fact: &Value) -> Vec<String> {
     let mut errors = Vec::new();
     let gene_v = fact.get("gene").filter(|g| !g.is_null());
     if let Some(g) = gene_v
-        && !g.as_str().is_some_and(|g| GENE_RE.is_match(g))
+        && !g.as_str().is_some_and(gene_symbol_ok)
     {
         errors.push(format!("{at}.gene: not an HGNC gene symbol"));
     }
@@ -217,50 +285,34 @@ fn vocabulary_errors(at: &str, fact: &Value) -> Vec<String> {
 fn id_errors(at: &str, fact: &Value) -> Vec<String> {
     let cat = s(fact, "category").unwrap_or_default();
     let gene = s(fact, "gene").unwrap_or_default();
-    let value = obj(fact, "value");
     let variants = arr(fact, "variants");
-    let keys: Vec<String> =
-        if VARIANT_CATEGORIES.contains(&cat) || (SINGLE_SITE_CATEGORIES.contains(&cat) && variants.len() == 1) {
-            let missing: Vec<String> = variants
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| s(v, "vrs_id").is_none_or(str::is_empty))
-                .map(|(j, _)| format!("variants[{j}]"))
-                .collect();
-            if !missing.is_empty() || variants.is_empty() {
-                let what = if missing.is_empty() {
-                    "variants".to_string()
-                } else {
-                    missing.join(", ")
-                };
-                return vec![format!(
-                    "{at}.{what}: a {cat} finding needs vrs_id on every variant it cites"
-                )];
-            }
-            variants
-                .iter()
-                .filter_map(|v| s(v, "vrs_id"))
-                .map(str::to_string)
-                .collect()
-        } else if cat == "pgx" {
-            vec![gene.to_string()]
-        } else if cat == "hla" {
-            match value.and_then(|v| v.get("marker")).and_then(Value::as_str) {
-                Some(m) => vec![m.to_string()],
-                None => {
-                    return vec![format!(
-                        "{at}.value.marker: an hla finding needs the tested allele, its id key"
-                    )];
-                }
-            }
-        } else if cat == "prs" {
-            match value.and_then(|v| v.get("pgs_id")).and_then(Value::as_str) {
-                Some(p) => vec![p.to_string()],
-                None => return vec![format!("{at}.value.pgs_id: a prs finding needs its PGS id, its id key")],
-            }
-        } else {
-            return Vec::new();
+    if keyed_by_site(cat, variants.len()) {
+        let missing: Vec<String> = variants
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| s(v, "vrs_id").is_none_or(str::is_empty))
+            .map(|(j, _)| format!("variants[{j}]"))
+            .collect();
+        if !missing.is_empty() || variants.is_empty() {
+            let what = if missing.is_empty() {
+                "variants".to_string()
+            } else {
+                missing.join(", ")
+            };
+            return vec![format!(
+                "{at}.{what}: a {cat} finding needs vrs_id on every variant it cites"
+            )];
+        }
+    }
+    let Some(keys) = id_keys(fact) else {
+        return match cat {
+            "hla" => vec![format!(
+                "{at}.value.marker: an hla finding needs the tested allele, its id key"
+            )],
+            "prs" => vec![format!("{at}.value.pgs_id: a prs finding needs its PGS id, its id key")],
+            _ => Vec::new(),
         };
+    };
     let id = s(fact, "id").unwrap_or_default();
     if keys.iter().any(|k| fact_id(cat, gene, k) == id) {
         return Vec::new();
@@ -708,9 +760,11 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
     let assay = doc.get("assay").and_then(|a| s(a, "type")).unwrap_or_default();
     let chip = CHIP_ASSAYS.contains(&assay);
     let mut seen: HashSet<&str> = HashSet::new();
+    let mut stored: HashSet<String> = HashSet::new();
     for (at, fact, structural) in all_facts(doc) {
         let id = s(fact, "id").unwrap_or_default();
-        if !seen.insert(id) {
+        let new_id = seen.insert(id);
+        if !stored.insert(stored_id(fact)) || !new_id {
             errors.push(format!("{at}.id: duplicate fact id {id}"));
         }
         for (j, v) in arr(fact, "variants").iter().enumerate() {
@@ -785,6 +839,112 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_orf_gene_symbol_is_accepted_and_other_lowercase_is_not() {
+        for g in [
+            "C9orf72",
+            "C19orf12",
+            "C22orf15",
+            "CXorf38",
+            "CYorf15A",
+            "C2orf27A",
+            "C9orf72-AS1",
+            "C15orf38-AP3S2",
+            "ZHX1-C8orf76",
+            "C9orf12345",
+            "C15orf38-C1orf2",
+            "CYP2C19",
+            "HLA-B",
+            "MT-RNR1",
+            "C9ORF72",
+        ] {
+            assert!(gene_symbol_ok(g), "{g}");
+        }
+        for g in [
+            "",
+            "c9orf72",
+            "C9Orf72",
+            "C9oRF72",
+            "C0orf1",
+            "C23orf1",
+            "C09orf72",
+            "CZorf1",
+            "Corf72",
+            "C9orf",
+            "C9orf0",
+            "C9orf72-",
+            "C9orf72-as1",
+            "C9orf72 ",
+            "C9orf72\n",
+            "C9orf72 AS1",
+            "xC9orf72",
+            "brca1",
+            "Brca1",
+            "Cyp2c19",
+            "MORF4orf1",
+            "C9orf72-AAAAAAAAAAAAA",
+        ] {
+            assert!(!gene_symbol_ok(g), "{g:?}");
+        }
+    }
+
+    #[test]
+    fn a_gene_key_shows_as_hgnc_writes_it() {
+        for g in [
+            "C9orf72",
+            "C19orf12",
+            "CXorf38",
+            "C9orf72-AS1",
+            "ZHX1-C8orf76",
+            "CYP2C19",
+            "HLA-B",
+            "MORF4",
+        ] {
+            assert_eq!(hgnc_case(&g.to_uppercase()), g);
+            assert_eq!(hgnc_case(g), g);
+        }
+        assert_eq!(hgnc_case("C9ORF72ABC"), "C9ORF72ABC");
+        assert_eq!(hgnc_case("C9ORF72ABC-C1ORF2"), "C9ORF72ABC-C1orf2");
+    }
+
+    #[test]
+    fn both_spellings_of_a_gene_are_stored_under_one_id() {
+        let orf = "C19orf12";
+        let upper = "C19ORF12";
+        for (category, key, extra) in [
+            (
+                "carrier",
+                "ga4gh:VA.x",
+                json!({"variants": [{"vrs_id": "ga4gh:VA.y"}, {"vrs_id": "ga4gh:VA.x"}]}),
+            ),
+            ("prs", "PGS000018", json!({"value": {"pgs_id": "PGS000018"}})),
+            ("hla", "made-up", json!({"value": {"marker": "made-up"}})),
+        ] {
+            for gene in [orf, upper] {
+                let mut fact = extra.clone();
+                fact["id"] = json!(fact_id(category, gene, key));
+                fact["category"] = json!(category);
+                fact["gene"] = json!(gene);
+                assert_eq!(stored_id(&fact), fact_id(category, upper, key), "{category} {gene}");
+            }
+        }
+        let call = json!({"id": fact_id("pgx", orf, orf), "category": "pgx", "gene": orf});
+        assert_eq!(stored_id(&call), fact_id("pgx", upper, upper));
+        // a multi-site rule named like its gene names no key: its id is not hashed again
+        let rule = json!({"id": fact_id("trait", orf, orf), "category": "trait", "gene": orf,
+                          "variants": [{"vrs_id": "ga4gh:VA.x"}, {"vrs_id": "ga4gh:VA.y"}]});
+        assert_eq!(stored_id(&rule), fact_id("trait", orf, orf));
+        // every other finding keeps the id of its file, one with an unnamed key too
+        for (gene, id) in [
+            ("CYP2C19", fact_id("pgx", "CYP2C19", "CYP2C19")),
+            (orf, fact_id("trait", orf, "rule")),
+        ] {
+            let fact = json!({"id": id, "category": "trait", "gene": gene});
+            assert_eq!(stored_id(&fact), id);
+        }
+    }
 
     #[test]
     fn fact_id_rule() {

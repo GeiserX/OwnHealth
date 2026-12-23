@@ -1855,6 +1855,7 @@ export const fr: Table = {
 	err_rsid_unknown_fix: "Une recherche par position (chrN:pos-pos, GRCh38) est disponible pour un agent via MCP.",
 	g_lim_unknown_not_negative: "not_on_array et not_covered signifient inconnu, pas négatif.",
 	g_lim_one_position: "Cette recherche couvre une seule position ; elle ne teste pas les autres variants du gène.",
+	g_lim_findings_not_named: "Tant que des résultats sont réservés dans cette vue, une recherche ne nomme aucun résultat, même s'il cite cette position. La page Génome affiche les résultats.",
 	g_lim_withheld_minor: "Réservé : la règle des mineurs retient ce site jusqu'à la majorité de la personne.",
 	g_lim_withheld_sensitive: "Réservé : ce site se trouve dans un gène sensible ou à proximité, et ce profil n'affiche pas les résultats sensibles.",
 	err_not_found: "Cela n'existe plus. Rechargez la page.",

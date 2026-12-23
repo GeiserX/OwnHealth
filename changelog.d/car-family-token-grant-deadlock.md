@@ -1,0 +1,1 @@
+- **Deleting a profile no longer fails with "Internal error" when a connected app gets its access at the same moment.** The same could happen to the app, also when it renewed its access. Both requests now finish, or the app gets the normal refusal if the profile was the only one it could read.

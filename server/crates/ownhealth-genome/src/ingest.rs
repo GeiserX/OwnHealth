@@ -24,9 +24,9 @@ use uuid::Uuid;
 
 use crate::blocking;
 pub use crate::extents::{Backfill, backfill_record_extents, backfill_record_extents_until};
-use crate::schema::{ChipSites, all_facts, chip_site_errors, validate_facts};
-use crate::sensitive::is_sensitive_gene;
-use crate::vcf::VcfFile;
+use crate::schema::{ChipSites, all_facts, chip_site_errors, int_of, validate_facts, variant_extent};
+use crate::sensitive::{is_sensitive_gene, norm_chrom, spans_overlapping};
+use crate::vcf::{VcfFile, is_breakend_alt};
 
 /// role -> (data column, index column)
 pub const RAW_ROLES: [(&str, &str, &str); 3] = [
@@ -88,15 +88,113 @@ pub fn finding_call_state(fact: &Value) -> Option<&'static str> {
     None
 }
 
-/// (sensitive, adult_onset, carrier). Sensitive covers the producer's `sensitive` and `adult_onset`
-/// tags and our own gene list, because the consent switch covers both (genomics.md 7). PRS counts as
-/// adult-onset so the minor rule withholds it.
+/// (sensitive, adult_onset, carrier), as `genome_finding` stores them: the one rule every reader of a finding
+/// follows. Sensitive covers the producer's `sensitive` and `adult_onset` tags and our own gene list, because
+/// the consent switch covers both, and any finding that cites a site in a gene of that list, because its text
+/// speaks of every site (genomics.md 7).
 pub fn sensitivity_flags(fact: &Value) -> (bool, bool, bool) {
+    let (sensitive, adult_onset, carrier) = label_flags(fact);
+    (
+        sensitive || arr(fact, "variants").iter().any(in_sensitive_gene),
+        adult_onset,
+        carrier,
+    )
+}
+
+/// True when a cited variant overlaps a sensitive gene span, or joins one as a breakend. A variant that cannot
+/// be placed counts as inside: the importer refuses most of these today, but an earlier version may have stored
+/// one. That is an unknown chromosome or position, a symbolic allele without a usable end, and a breakend whose mate
+/// is missing or unreadable.
+fn in_sensitive_gene(v: &Value) -> bool {
+    let inside = |chrom: Option<String>, pos: i64, end: i64| {
+        pos < 1 || chrom.is_none_or(|c| !spans_overlapping(&c, pos, end).is_empty())
+    };
+    let alt = s(v, "alt").unwrap_or_default();
+    let (pos, end) = variant_extent(v);
+    if inside(s(v, "chrom").and_then(norm_chrom), pos, end) || (alt.starts_with('<') && int_of(v.get("end")) < pos) {
+        return true;
+    }
+    // `G.` and `.G` are breakends that name no mate
+    let single = alt.len() > 1 && (alt.starts_with('.') || alt.ends_with('.'));
+    (single || is_breakend_alt(alt))
+        && breakend_mate(alt).is_none_or(|(chrom, pos)| inside(norm_chrom(chrom), pos, pos))
+}
+
+/// The mate a breakend ALT names between its two brackets: `G]chr17:43000000]` gives chr17 and 43000000. None
+/// for any other shape.
+fn breakend_mate(alt: &str) -> Option<(&str, i64)> {
+    let mut parts = alt.split(['[', ']']);
+    let (before, mate, after) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || before.is_empty() == after.is_empty() {
+        return None;
+    }
+    let (chrom, pos) = mate.rsplit_once(':')?;
+    Some((chrom, pos.parse().ok()?))
+}
+
+/// [`sensitivity_flags`] by the finding's own label, category and gene, whatever sites it cites. PRS counts
+/// as adult-onset so the minor rule withholds it.
+pub(crate) fn label_flags(fact: &Value) -> (bool, bool, bool) {
     let level = fact.get("sensitivity").and_then(|x| s(x, "level")).unwrap_or("normal");
     let category = s(fact, "category").unwrap_or_default();
     let adult_onset = level == "adult_onset" || category == "prs";
     let sensitive = level == "sensitive" || level == "adult_onset" || is_sensitive_gene(s(fact, "gene"));
     (sensitive, adult_onset, category == "carrier")
+}
+
+/// Applies [`sensitivity_flags`] to the findings already stored, and to the ClinVar events and open alerts of
+/// each finding it raises: a finding stored under an earlier rule or gene list is withheld from the first start
+/// on, without a new import. It only ever raises the flag. Returns how many findings it raised.
+pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
+    let mut tx = pool.begin().await?;
+    // before the first migration there is nothing to check
+    let on_file: bool = sqlx::query_scalar("select to_regclass('genome_finding') is not null")
+        .fetch_one(&mut *tx)
+        .await?;
+    if !on_file {
+        return Ok(0);
+    }
+    // one process at a time: the app and a worker may start together
+    sqlx::query("select pg_advisory_xact_lock(555, 0)")
+        .execute(&mut *tx)
+        .await?;
+    let rows: Vec<(Uuid, Json<Value>)> =
+        sqlx::query_as("select id, fact from genome_finding where not sensitive order by id")
+            .fetch_all(&mut *tx)
+            .await?;
+    let raised: Vec<Uuid> = rows
+        .iter()
+        .filter(|(_, fact)| sensitivity_flags(&fact.0).0)
+        .map(|(id, _)| *id)
+        .collect();
+    if raised.is_empty() {
+        return Ok(0);
+    }
+    // An event names its finding in `fact_id`, one from before that column in `old`. One that names none is
+    // matched by the ClinVar record the finding cites.
+    let events: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct e.id from genome_event e join genome_finding f on f.dataset_id = e.dataset_id \
+         where f.id = any($1) and not e.sensitive \
+         and case when coalesce(e.fact_id, e.old ->> 'fact_id') is null \
+         then jsonb_path_exists(f.fact, '$.variants[*] ? (@.clinvar_variation_id == $v)', \
+         jsonb_build_object('v', e.variation_id)) \
+         else coalesce(e.fact_id, e.old ->> 'fact_id') = f.fact_id end",
+    )
+    .bind(&raised)
+    .fetch_all(&mut *tx)
+    .await?;
+    // review items before findings, the order a retraction takes them in: another process may be serving
+    crate::clinvar::withhold_alerts(&mut tx, &events).await?;
+    sqlx::query("update genome_finding set sensitive = true where id = any($1)")
+        .bind(&raised)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update genome_event set sensitive = true where id = any($1)")
+        .bind(&events)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(raised.len())
 }
 
 fn rehash(blobs: &BlobStore, owner: BlobOwner, sha: &str) -> Result<String> {
@@ -479,7 +577,7 @@ pub async fn import(
             .into_iter()
             .collect();
         let unread: Vec<&Value> = all_facts(&doc)
-            .filter(|(_, fact, structural)| *structural && !have.contains(s(fact, "id").unwrap_or_default()))
+            .filter(|(_, fact, structural)| *structural && !have.contains(&crate::schema::stored_id(fact)))
             .map(|(_, fact, _)| fact)
             .collect();
         if status != "current" || unread.is_empty() {
@@ -761,7 +859,7 @@ impl FactTarget<'_> {
 }
 
 /// One `genome_finding` row per fact, each with its own source. `previous` maps a fact id to the row it
-/// supersedes. Returns how many facts the gene list raised to sensitive.
+/// supersedes. Returns how many facts the gene list raised to sensitive, by their gene or a site they cite.
 async fn insert_facts(
     conn: &mut PgConnection,
     to: &FactTarget<'_>,
@@ -785,14 +883,15 @@ async fn insert_facts(
             .unwrap_or(&empty);
         let score = value.get("activity_score").filter(|v| v.is_number());
         let (score_int, score_float) = number_parts(score);
-        let fid = s(fact, "id").unwrap_or_default();
+        let fid = crate::schema::stored_id(fact);
+        let fid = fid.as_str();
         let gene = s(fact, "gene");
         let category = s(fact, "category").unwrap_or_default();
         let src_id = finding_src_id(&mut *conn, fid).await?;
         let src = ensure_src(
             &mut *conn,
             &SrcRef::New(to.src(
-                format!("{}#{fid}", to.filename),
+                format!("{}#{}", to.filename, s(fact, "id").unwrap_or_default()),
                 format!(
                     "{pipeline} {version} · {}",
                     gene.filter(|g| !g.is_empty()).unwrap_or(category)
@@ -945,5 +1044,105 @@ mod tests {
         assert_eq!(files[1]["attached"], true);
         assert!(files[0].get("sha256").is_none());
         assert!(files[1].get("sha256").is_none());
+    }
+
+    /// Any cited site in a sensitive gene makes a finding sensitive: by the bases it covers, and by the mate a
+    /// breakend names. The site next to it, or a flank, does not.
+    #[test]
+    fn a_cited_site_in_a_sensitive_gene_makes_a_finding_sensitive() {
+        let flag = |v: Value| {
+            let open = json!({"chrom": "chr10", "pos": 94_781_859, "ref": "G", "alt": "A"});
+            sensitivity_flags(&json!({"category": "pgx", "gene": "CYP2C19", "variants": [open, v]})).0
+        };
+        let Some(span) = spans_overlapping("chr19", 44_908_684, 44_908_684).first().copied() else {
+            panic!("the APOE span");
+        };
+        for (inside, v) in [
+            (
+                true,
+                json!({"chrom": "chr19", "pos": 44_908_684, "ref": "T", "alt": "C"}),
+            ),
+            (true, json!({"chrom": "19", "pos": span.end, "ref": "T", "alt": "C"})),
+            (
+                false,
+                json!({"chrom": "chr19", "pos": span.end + 1, "ref": "T", "alt": "C"}),
+            ),
+            (
+                false,
+                json!({"chrom": "chr19", "pos": span.start - 1, "ref": "T", "alt": "C"}),
+            ),
+            // the second deleted base is the first of the span
+            (
+                true,
+                json!({"chrom": "chr19", "pos": span.start - 1, "ref": "TG", "alt": "T"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr19", "pos": span.start - 9, "end": span.start, "ref": "T", "alt": "<DEL>"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]chr19:44908684]"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "[19:44908684[G"}),
+            ),
+            (
+                false,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]chr2:2000000]"}),
+            ),
+            (
+                false,
+                json!({"chrom": "chr2", "pos": 1_000_000, "end": 1_000_500, "ref": "G", "alt": "<DEL>"}),
+            ),
+            // none of these can be placed, so none can be shown to be outside
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "end": null, "ref": "G", "alt": "<DEL>"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "end": 999_999, "ref": "G", "alt": "<DEL>"}),
+            ),
+            (true, json!({"chrom": "chr19", "pos": 0, "ref": "G", "alt": "A"})),
+            (true, json!({"chrom": "chr19", "ref": "G", "alt": "A"})),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "<DEL>"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G."}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": ".G"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]chr2:0]"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]chr2:2000000"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]chr2:2000000],G]chr19:44908684]"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]somewhere]"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chrUn_1", "pos": 1_000_000, "ref": "G", "alt": "A"}),
+            ),
+        ] {
+            assert_eq!(flag(v.clone()), inside, "{v}");
+        }
+        let normal = json!({"category": "pgx", "gene": "CYP2C19", "variants": []});
+        assert_eq!(sensitivity_flags(&normal), (false, false, false));
     }
 }

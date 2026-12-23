@@ -22,6 +22,8 @@ type R = anyhow::Result<()>;
 const CLIENT: &str = "https://agent.example/oauth/client.json";
 const RESOURCE: &str = "https://testserver/mcp";
 const REFRESH: &str = "synthetic-refresh-token";
+const CODE: &str = "synthetic-code";
+const CALLBACK: &str = "https://agent.example/cb";
 
 /// A login of Alex's household with no grant, so nothing refuses its closure.
 async fn marta(env: &Env) -> anyhow::Result<Uuid> {
@@ -137,6 +139,52 @@ fn refresh(pool: &PgPool) -> JoinHandle<anyhow::Result<bool>> {
     })
 }
 
+/// What `POST /oauth/token` does with an authorization code: true when it answered tokens.
+fn exchange(pool: &PgPool) -> JoinHandle<anyhow::Result<bool>> {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let answer = oauth::exchange_code(&mut tx, CODE, CLIENT, CALLBACK, &verifier(), None, RESOURCE).await?;
+        tx.commit().await?;
+        Ok(answer.is_ok())
+    })
+}
+
+fn verifier() -> String {
+    "v".repeat(43)
+}
+
+/// A consent of `user` whose default profile is `profile`, with a code and a refresh token but no live
+/// access token: the next grant stores a new one, which points at the profile.
+async fn consent_without_a_token(pool: &PgPool, user: Uuid, profile: Uuid) -> anyhow::Result<Uuid> {
+    let mut c = pool.acquire().await?;
+    let id = token(&mut c, user, profile, true)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no consent"))?;
+    sqlx::query("delete from api_token where consent_id = $1")
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+    sqlx::query("update oauth_consent set default_profile = $2 where id = $1")
+        .bind(id)
+        .bind(profile)
+        .execute(&mut *c)
+        .await?;
+    sqlx::query(
+        "insert into oauth_code (code_sha256, consent_id, client_id, redirect_uri, code_challenge, resource, scopes, \
+         expires_at) values ($1, $2, $3, $4, $5, $6, '{read:summary}', now() + interval '10 minutes')",
+    )
+    .bind(ownhealth_auth::sha256(CODE))
+    .bind(id)
+    .bind(CLIENT)
+    .bind(CALLBACK)
+    .bind(oauth::pkce_s256(&verifier()))
+    .bind(RESOURCE)
+    .execute(&mut *c)
+    .await?;
+    Ok(id)
+}
+
 /// Wait until `n` backends of this database wait for a lock. `task` ending first is a failure: it never met
 /// the row this test holds.
 async fn waiting<T>(pool: &PgPool, n: i64, task: &JoinHandle<T>) -> R {
@@ -239,7 +287,7 @@ async fn a_token_refresh_and_a_closure_both_finish() -> R {
     Ok(())
 }
 
-/// The same refresh beside the deletion of a profile the token names: it takes the tokens, then the consents.
+/// The same refresh beside the deletion of a profile the token names: it takes the consents, then the tokens.
 #[tokio::test]
 async fn a_token_refresh_and_a_profile_deletion_both_finish() -> R {
     let env = Env::new(true).await?;
@@ -264,7 +312,146 @@ async fn a_token_refresh_and_a_profile_deletion_both_finish() -> R {
     Ok(())
 }
 
-/// Deleting a profile takes the relatives it shares, then the tokens that name it. The closing login made
+/// An app that gets its first token beside the deletion of the profile it was given.
+#[tokio::test]
+async fn a_code_exchange_and_a_profile_deletion_both_finish() -> R {
+    new_token_beside_a_deletion(exchange, false).await
+}
+
+/// The same with a refresh that finds no live access token to renew.
+#[tokio::test]
+async fn a_refresh_that_stores_a_new_token_and_a_profile_deletion_both_finish() -> R {
+    new_token_beside_a_deletion(refresh, false).await
+}
+
+/// With another profile left, the app starts again after the deletion and gets its token for that one.
+#[tokio::test]
+async fn a_code_exchange_gets_its_token_after_the_deletion_of_its_default_profile() -> R {
+    new_token_beside_a_deletion(exchange, true).await
+}
+
+async fn new_token_beside_a_deletion(ask: fn(&PgPool) -> JoinHandle<anyhow::Result<bool>>, another: bool) -> R {
+    let env = Env::new(true).await?;
+    let (marta, teo) = (marta(&env).await?, teo(&env).await?);
+    let pool = env.pool().clone();
+    let consent = consent_without_a_token(&pool, marta, teo).await?;
+    if another {
+        sqlx::query("update oauth_consent set profile_ids = profile_ids || $2 where id = $1")
+            .bind(consent)
+            .bind(env.profile("sam"))
+            .execute(&pool)
+            .await?;
+    }
+    let mut busy = pool.begin().await?;
+    sqlx::query("select 1 from oauth_consent where id = $1 for update")
+        .bind(consent)
+        .execute(&mut *busy)
+        .await?;
+    let asking = ask(&pool);
+    waiting(&pool, 1, &asking).await?;
+    let deleting = delete_profile(&pool, teo);
+    waiting(&pool, 2, &deleting).await?;
+    busy.commit().await?;
+    let (answered, deleted) = (asking.await?, deleting.await?);
+    assert!(
+        matches!(answered, Ok(ok) if ok == another) && deleted.is_ok(),
+        "new token {answered:?}, deletion {deleted:?}"
+    );
+    let live: i64 = sqlx::query_scalar("select count(*) from api_token where consent_id = $1 and revoked_at is null")
+        .bind(consent)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(live, i64::from(another), "no token outlives its only profile");
+    Ok(())
+}
+
+/// An app that asks for its first token while the login closes, for the login's own profile: the closure
+/// changes that profile's key late, after it took the consent, so the app must not hold the key by then.
+#[tokio::test]
+async fn a_code_exchange_and_the_closure_of_its_own_profiles_login_both_finish() -> R {
+    let env = Env::new(true).await?;
+    let (alex, sam) = (env.user("alex"), env.user("sam"));
+    let pool = env.pool().clone();
+    let own = env.profile("sam");
+    set_grant(
+        &mut *pool.acquire().await?,
+        alex,
+        own,
+        "guardian",
+        None,
+        Some(sam),
+        None,
+    )
+    .await?;
+    consent_without_a_token(&pool, sam, own).await?;
+    // the closure stops at the account, after the consents
+    let mut busy = pool.begin().await?;
+    sqlx::query("select 1 from app_user where id = $1 for share")
+        .bind(sam)
+        .execute(&mut *busy)
+        .await?;
+    let closing = close_login(&pool, sam);
+    waiting(&pool, 1, &closing).await?;
+    let asking = exchange(&pool);
+    waiting(&pool, 2, &asking).await?;
+    busy.commit().await?;
+    let (closed, answered) = (closing.await?, asking.await?);
+    assert!(
+        closed.is_ok() && matches!(answered, Ok(false)),
+        "closure {closed:?}, new token {answered:?}"
+    );
+    Ok(())
+}
+
+/// Three at once. Sam's closure holds Sam's tokens and then needs the key of Sam's own profile. The deletion
+/// of Teo's profile holds the consent of Alex's app and waits for Sam's token. That app's default is Sam's
+/// profile, so it must not hold the profile's key while it waits for its consent.
+#[tokio::test]
+async fn a_code_exchange_beside_a_deletion_and_another_logins_closure_finishes() -> R {
+    let env = Env::new(true).await?;
+    let (alex, sam) = (env.user("alex"), env.user("sam"));
+    let (own, teo) = (env.profile("sam"), teo(&env).await?);
+    let pool = env.pool().clone();
+    set_grant(
+        &mut *pool.acquire().await?,
+        alex,
+        own,
+        "guardian",
+        None,
+        Some(sam),
+        None,
+    )
+    .await?;
+    let consent = consent_without_a_token(&pool, alex, own).await?;
+    sqlx::query("update oauth_consent set profile_ids = array[$2, $3] where id = $1")
+        .bind(consent)
+        .bind(own)
+        .bind(teo)
+        .execute(&pool)
+        .await?;
+    token(&mut *pool.acquire().await?, sam, teo, false).await?;
+    // the closure stops at the account, after its tokens
+    let mut busy = pool.begin().await?;
+    sqlx::query("select 1 from app_user where id = $1 for share")
+        .bind(sam)
+        .execute(&mut *busy)
+        .await?;
+    let closing = close_login(&pool, sam);
+    waiting(&pool, 1, &closing).await?;
+    let deleting = delete_profile(&pool, teo);
+    waiting(&pool, 2, &deleting).await?;
+    let asking = exchange(&pool);
+    waiting(&pool, 3, &asking).await?;
+    busy.commit().await?;
+    let (closed, deleted, answered) = (closing.await?, deleting.await?, asking.await?);
+    assert!(
+        closed.is_ok() && deleted.is_ok() && matches!(answered, Ok(true)),
+        "closure {closed:?}, deletion {deleted:?}, new token {answered:?}"
+    );
+    Ok(())
+}
+
+/// Deleting a profile takes the tokens that name it, then the relatives it shares. The closing login made
 /// one of those relatives and has such a token, but no longer a grant on the profile.
 #[tokio::test]
 async fn a_profile_deletion_and_a_closure_with_a_token_for_it_both_finish() -> R {

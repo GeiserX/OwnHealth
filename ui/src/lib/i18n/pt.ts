@@ -1855,6 +1855,7 @@ export const pt: Table = {
 	err_rsid_unknown_fix: "Uma pesquisa por posição (chrN:pos-pos, GRCh38) está disponível para um agente através do MCP.",
 	g_lim_unknown_not_negative: "not_on_array e not_covered significam desconhecido, não negativo.",
 	g_lim_one_position: "Esta pesquisa cobre uma só posição; não testa outras variantes do gene.",
+	g_lim_findings_not_named: "Enquanto houver resultados retidos nesta vista, uma pesquisa não nomeia nenhum achado, nem um que cite esta posição. A página Genoma mostra os achados.",
 	g_lim_withheld_minor: "Retido: a regra de menores reserva este local até a pessoa ser adulta.",
 	g_lim_withheld_sensitive: "Retido: este local está num gene sensível ou perto de um, e este perfil não mostra achados sensíveis.",
 	err_not_found: "Já não existe. Recarrega a página.",

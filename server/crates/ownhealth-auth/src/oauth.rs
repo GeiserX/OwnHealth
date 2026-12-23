@@ -22,13 +22,14 @@ use std::collections::BTreeSet;
 
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
-use ownhealth_core::access::{Principal, PrincipalKind, is_scope};
+use ownhealth_core::access::{self, Principal, PrincipalKind, is_scope};
+use ownhealth_core::lock_set::MAX_LOCK_ATTEMPTS;
 use ownhealth_core::net::{self, Egress};
 use ownhealth_core::{Error, Result};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -902,8 +903,32 @@ fn live(c: &ConsentRow) -> bool {
     c.revoked_at.is_none() && c.expires_at > Utc::now()
 }
 
+/// How one attempt at a grant ended.
+enum Grant {
+    Answer(std::result::Result<TokenPair, OAuthError>),
+    /// A new token points at this profile, and another transaction holds the profile's key. The attempt is
+    /// rolled back, so it lets go of the consent, and [`wait_for`] waits for the profile.
+    Busy(Uuid),
+}
+
+/// Wait until the transaction that holds the key of `profile` ends, and hold nothing after it.
+async fn wait_for(conn: &mut PgConnection, profile: Uuid) -> Result<()> {
+    let mut wait = conn.begin().await?;
+    access::lock_profile_for_key_share(&mut wait, profile).await?;
+    Ok(wait.rollback().await?)
+}
+
+fn still_busy() -> Error {
+    Error::Lifecycle("the profile of this consent changed repeatedly; try again".into())
+}
+
 /// Issue (or rotate) the consent's access token and a new refresh token.
-async fn issue(conn: &mut PgConnection, c: &ConsentRow, resource: &str) -> Result<TokenPair> {
+///
+/// The caller holds the consent, and a new token needs the key of its default profile. The deletion of a
+/// profile takes the two the other way round. So the key comes last, after the account's, and without a
+/// wait ([`Grant::Busy`]). A deletion or closure that then wants the profile waits for a grant that has all
+/// its locks.
+async fn issue(conn: &mut PgConnection, c: &ConsentRow, resource: &str) -> Result<Grant> {
     let (prefix, secret) = new_secret();
     let expires = (Utc::now() + Duration::seconds(ACCESS_SECONDS)).min(c.expires_at);
     let existing: Option<Uuid> =
@@ -926,10 +951,15 @@ async fn issue(conn: &mut PgConnection, c: &ConsentRow, resource: &str) -> Resul
             id
         }
         None => {
-            let locale: String = sqlx::query_scalar("select locale from app_user where id = $1")
+            let locale: String = sqlx::query_scalar("select locale from app_user where id = $1 for key share")
                 .bind(c.user_id)
                 .fetch_one(&mut *conn)
                 .await?;
+            if let Some(profile) = c.default_profile
+                && !access::try_lock_profile_for_key_share(&mut *conn, profile).await?
+            {
+                return Ok(Grant::Busy(profile));
+            }
             // app_user.locale holds every planned language; api_token.lang only the MCP ones
             let lang = ownhealth_core::langs::mcp_lang(&locale);
             sqlx::query_scalar(
@@ -964,13 +994,13 @@ async fn issue(conn: &mut PgConnection, c: &ConsentRow, resource: &str) -> Resul
     .bind(c.expires_at)
     .execute(&mut *conn)
     .await?;
-    Ok(TokenPair {
+    Ok(Grant::Answer(Ok(TokenPair {
         access_token: format!("{prefix}_{secret}"),
         token_type: "Bearer",
         expires_in: (expires - Utc::now()).num_seconds().max(0),
         refresh_token: refresh,
         scope: c.scopes.join(" "),
-    })
+    })))
 }
 
 fn check_resource(resource: Option<&str>, expected: &str) -> std::result::Result<(), OAuthError> {
@@ -995,12 +1025,49 @@ pub async fn exchange_code(
     resource: Option<&str>,
     canonical: &str,
 ) -> Result<std::result::Result<TokenPair, OAuthError>> {
-    let grant = |d: &str| Ok(Err(OAuthError::new("invalid_grant", d)));
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        // a savepoint: its rollback lets go of the consent
+        let mut attempt = conn.begin().await?;
+        match exchange_code_once(
+            &mut attempt,
+            code,
+            client_id,
+            redirect_uri,
+            verifier,
+            resource,
+            canonical,
+        )
+        .await?
+        {
+            Grant::Answer(answer) => {
+                attempt.commit().await?;
+                return Ok(answer);
+            }
+            Grant::Busy(profile) => {
+                attempt.rollback().await?;
+                wait_for(&mut *conn, profile).await?;
+            }
+        }
+    }
+    Err(still_busy())
+}
+
+/// One attempt of [`exchange_code`].
+async fn exchange_code_once(
+    conn: &mut PgConnection,
+    code: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    verifier: &str,
+    resource: Option<&str>,
+    canonical: &str,
+) -> Result<Grant> {
+    let grant = |d: &str| Ok(Grant::Answer(Err(OAuthError::new("invalid_grant", d))));
     if !valid_verifier(verifier) {
-        return Ok(Err(OAuthError::new(
+        return Ok(Grant::Answer(Err(OAuthError::new(
             "invalid_request",
             "code_verifier must be 43 to 128 unreserved characters.",
-        )));
+        ))));
     }
     type CodeRow = (
         Uuid,
@@ -1043,13 +1110,13 @@ pub async fn exchange_code(
         return grant("The authorization code expired.");
     }
     if c_resource != canonical {
-        return Ok(Err(OAuthError::new(
+        return Ok(Grant::Answer(Err(OAuthError::new(
             "invalid_target",
             "The code was issued for another resource.",
-        )));
+        ))));
     }
     if let Err(e) = check_resource(resource, canonical) {
-        return Ok(Err(e));
+        return Ok(Grant::Answer(Err(e)));
     }
     let Some(c) = consent_row(&mut *conn, consent_id).await?.filter(live) else {
         return grant("The consent behind this code was revoked or expired.");
@@ -1058,7 +1125,7 @@ pub async fn exchange_code(
         .bind(sha256(code))
         .execute(&mut *conn)
         .await?;
-    Ok(Ok(issue(conn, &c, canonical).await?))
+    issue(conn, &c, canonical).await
 }
 
 /// The `refresh_token` grant: rotates both tokens. A refresh token used twice revokes the consent.
@@ -1069,7 +1136,32 @@ pub async fn refresh(
     resource: Option<&str>,
     canonical: &str,
 ) -> Result<std::result::Result<TokenPair, OAuthError>> {
-    let grant = |d: &str| Ok(Err(OAuthError::new("invalid_grant", d)));
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        // a savepoint: its rollback lets go of the consent
+        let mut attempt = conn.begin().await?;
+        match refresh_once(&mut attempt, refresh_token, client_id, resource, canonical).await? {
+            Grant::Answer(answer) => {
+                attempt.commit().await?;
+                return Ok(answer);
+            }
+            Grant::Busy(profile) => {
+                attempt.rollback().await?;
+                wait_for(&mut *conn, profile).await?;
+            }
+        }
+    }
+    Err(still_busy())
+}
+
+/// One attempt of [`refresh`].
+async fn refresh_once(
+    conn: &mut PgConnection,
+    refresh_token: &str,
+    client_id: &str,
+    resource: Option<&str>,
+    canonical: &str,
+) -> Result<Grant> {
+    let grant = |d: &str| Ok(Grant::Answer(Err(OAuthError::new("invalid_grant", d))));
     let secret = sha256(refresh_token);
     // The consent first, then its tokens: a revocation, the deletion of a profile and the closure of the
     // login take them in that order. A refresh token never changes its consent.
@@ -1100,7 +1192,7 @@ pub async fn refresh(
         return grant("The refresh token was revoked or expired.");
     }
     if let Err(e) = check_resource(resource, canonical) {
-        return Ok(Err(e));
+        return Ok(Grant::Answer(Err(e)));
     }
     let Some(c) = consent.filter(live) else {
         return grant("The consent was revoked or expired.");
@@ -1112,7 +1204,7 @@ pub async fn refresh(
         .bind(id)
         .execute(&mut *conn)
         .await?;
-    Ok(Ok(issue(conn, &c, canonical).await?))
+    issue(conn, &c, canonical).await
 }
 
 #[derive(sqlx::FromRow)]

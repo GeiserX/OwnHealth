@@ -1855,6 +1855,7 @@ export const de: Table = {
 	err_rsid_unknown_fix: "Eine Suche nach Position (chrN:pos-pos, GRCh38) steht einem Agenten über MCP zur Verfügung.",
 	g_lim_unknown_not_negative: "not_on_array und not_covered bedeuten unbekannt, nicht negativ.",
 	g_lim_one_position: "Diese Suche umfasst eine Position; andere Varianten des Gens prüft sie nicht.",
+	g_lim_findings_not_named: "Solange in dieser Ansicht Ergebnisse zurückgehalten werden, nennt eine Suche keinen Befund, auch keinen, der diese Position anführt. Die Genom-Seite zeigt die Befunde.",
 	g_lim_withheld_minor: "Zurückgehalten: Die Regel für Minderjährige hält diese Stelle zurück, bis die Person volljährig ist.",
 	g_lim_withheld_sensitive: "Zurückgehalten: Diese Stelle liegt in oder nahe einem sensiblen Gen, und dieses Profil zeigt keine sensiblen Befunde.",
 	err_not_found: "Das gibt es nicht mehr. Lade die Seite neu.",

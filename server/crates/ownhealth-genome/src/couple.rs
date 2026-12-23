@@ -9,7 +9,7 @@
 //! probed sites" (a chip); "not assessed"; or "no genome data" (no current dataset). A gene named by a
 //! structural finding that the dataset's own stored file holds but that was never read (an OwnHealth
 //! that predates `structural_facts` skipped it) is "not assessed" with a hint to import the file again,
-//! never "not detected"; such a finding in a sensitive gene withholds the row as a read one would. A
+//! never "not detected"; such a finding withholds the row when a read one would. A
 //! current dataset whose stored file is lost or no longer parses may hold such findings in any gene:
 //! every gene without a finding on that side reads "not checked" with the same hint, and no figure rests
 //! on that side. All of one answer is read from one snapshot (`begin_read`).
@@ -29,9 +29,10 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::Gate;
 use crate::findings::{FindingRow, coverage_rows, current_datasets, visible_rows};
+use crate::schema::{hgnc_case, stored_id};
 use crate::sensitive::is_sensitive_gene;
+use crate::{Gate, is_unread};
 
 const COUPLE_JSON: &str = include_str!("../../../../data/genome/couple.json");
 const CARRIER_TSV: &str = include_str!("../../../../data/genome/carrier_genes.tsv");
@@ -214,6 +215,9 @@ pub struct Person {
     /// Genes (upper case) of structural findings a current dataset's stored file holds but that were
     /// never read, and whether any of them is sensitive.
     pub unread: BTreeMap<String, bool>,
+    /// Genes (upper case) of a variant finding whose site was not read, and that no other source read,
+    /// and whether any of them is sensitive.
+    pub not_called: BTreeMap<String, bool>,
     /// A current dataset's stored file is lost or no longer parses, so what it left unread cannot be
     /// told: no gene without a finding reads as not detected, and no figure rests on this person.
     pub unreadable: bool,
@@ -289,9 +293,9 @@ fn is_carrier_row(r: &FindingRow) -> Option<String> {
 }
 
 /// The structural findings each of `datasets` holds in its stored file but has no finding row for:
-/// gene (upper case) -> whether any is sensitive. A reader that predates `structural_facts` skipped
-/// them and still stored the whole file, so the file says what was left unread. The flag is true when
-/// a file is lost or no longer parses: what that file left unread is then not known.
+/// gene (upper case) -> whether the importer would count any as sensitive. A reader that predates
+/// `structural_facts` skipped them and still stored the whole file, so the file says what was left unread.
+/// The flag is true when a file is lost or no longer parses: what that file left unread is then not known.
 async fn unread_structural(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -335,10 +339,10 @@ async fn unread_structural(
             else {
                 continue;
             };
-            if read.contains(f["id"].as_str().unwrap_or_default()) {
+            if read.contains(&stored_id(f)) {
                 continue;
             }
-            let sensitive = f["sensitivity"]["level"] == "sensitive" || is_sensitive_gene(Some(&gene));
+            let (sensitive, ..) = crate::ingest::sensitivity_flags(f);
             *out.entry(gene).or_default() |= sensitive;
         }
     }
@@ -357,7 +361,16 @@ pub async fn begin_read(pool: &PgPool) -> sqlx::Result<Transaction<'static, Post
 pub async fn load_person(conn: &mut PgConnection, blobs: &BlobStore, profile_id: Uuid, name: &str) -> Result<Person> {
     let mut carried: BTreeMap<String, Carried> = BTreeMap::new();
     let mut other: BTreeMap<String, Other> = BTreeMap::new();
-    for r in visible_rows(&mut *conn, profile_id, None).await? {
+    let found = visible_rows(&mut *conn, profile_id, None).await?;
+    let read: BTreeSet<String> = found
+        .iter()
+        .filter(|r| r.status == "current" && !is_unread(r.call_state.as_deref()))
+        .map(|r| r.fact_id.clone())
+        .collect();
+    let mut not_called: BTreeMap<String, bool> = BTreeMap::new();
+    // the genes each dataset names a variant finding in that it did not read
+    let mut missed: HashMap<Uuid, Vec<String>> = HashMap::new();
+    for r in found {
         let Some(gene) = r
             .gene
             .as_deref()
@@ -366,6 +379,17 @@ pub async fn load_person(conn: &mut PgConnection, blobs: &BlobStore, profile_id:
         else {
             continue;
         };
+        if r.status == "current"
+            && r.verification_status != "refuted"
+            && crate::schema::VARIANT_CATEGORIES.contains(&r.category.as_str())
+            && is_unread(r.call_state.as_deref())
+        {
+            if !read.contains(&r.fact_id) {
+                *not_called.entry(gene.clone()).or_default() |= r.sensitive;
+            }
+            missed.entry(r.dataset_id).or_default().push(gene);
+            continue;
+        }
         let Some(inheritance) = is_carrier_row(&r) else {
             if is_present(&r) {
                 let o = other.entry(gene.clone()).or_default();
@@ -409,11 +433,16 @@ pub async fn load_person(conn: &mut PgConnection, blobs: &BlobStore, profile_id:
     let coverage = datasets
         .iter()
         .map(|d| {
-            let genes = rows
+            let mut genes: HashMap<String, String> = rows
                 .iter()
                 .filter(|c| c.dataset_id == d.id && c.scope == "gene" && coverage_counts(&d.assay, c.panel.as_deref()))
                 .map(|c| (c.target.to_uppercase(), c.state.clone()))
                 .collect();
+            // the coverage may call the gene assessed, but this source left a site of it unread: it cannot
+            // say that the gene holds no variant
+            for gene in missed.get(&d.id).into_iter().flatten() {
+                genes.insert(gene.clone(), "not_assessed".into());
+            }
             (d.assay.clone(), genes)
         })
         .collect();
@@ -425,6 +454,7 @@ pub async fn load_person(conn: &mut PgConnection, blobs: &BlobStore, profile_id:
         other,
         coverage,
         unread,
+        not_called,
         unreadable,
     })
 }
@@ -569,8 +599,10 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
             })
             .collect();
         let inheritance = carried.first().map(|c| c.inheritance.clone()).unwrap_or_default();
-        // An unread structural finding counts as a read one would: a sensitive one withholds the row.
-        let unread_sensitive = [a, b].iter().any(|p| p.unread.get(gene.as_str()) == Some(&true));
+        // An unread finding counts as a read one would: a sensitive one withholds the row.
+        let unread_sensitive = [a, b]
+            .iter()
+            .any(|p| p.unread.get(gene.as_str()) == Some(&true) || p.not_called.get(gene.as_str()) == Some(&true));
         let sensitive = carried.iter().any(|c| c.sensitive)
             || others.iter().any(|o| o.sensitive)
             || unread_sensitive
@@ -602,12 +634,12 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
             }
         }
         let (mut k, cite_id) = kind(&inheritance, &sa, &sb);
-        // What a file left unread, or a file that cannot be read, may hold a second altered copy of the
+        // A site not read, what a file left unread, or a file that cannot be read, may hold a second altered copy of the
         // gene: the figure assumes one copy per partner, so it is not given.
         let uncertain = k == "ar_both"
-            && [a, b]
-                .iter()
-                .any(|p| p.unreadable || p.unread.contains_key(gene.as_str()));
+            && [a, b].iter().any(|p| {
+                p.unreadable || p.unread.contains_key(gene.as_str()) || p.not_called.contains_key(gene.as_str())
+            });
         if uncertain {
             k = "ar_both_no_figure";
         }
@@ -621,8 +653,9 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
         } else {
             (&b.name, &a.name)
         };
+        let symbol = hgnc_case(gene);
         let vars = [
-            ("gene", gene.as_str()),
+            ("gene", symbol.as_str()),
             ("carrier", carrier.as_str()),
             ("other", other.as_str()),
         ];
@@ -631,7 +664,7 @@ pub fn join(a: &Person, b: &Person, gate_a: &Gate, gate_b: &Gate, lang: &str) ->
             gene.clone(),
             json!({
                 "kind": k,
-                "gene": gene,
+                "gene": symbol,
                 "inheritance": inheritance,
                 "condition": carried.iter().find_map(|c| c.condition.clone()),
                 "a": side_out(&sa, lang),
@@ -681,6 +714,7 @@ mod tests {
             carried: genes.iter().map(|(g, c)| ((*g).to_string(), c.clone())).collect(),
             other: BTreeMap::new(),
             unread: BTreeMap::new(),
+            not_called: BTreeMap::new(),
             unreadable: false,
             coverage: coverage
                 .iter()
