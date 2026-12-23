@@ -496,6 +496,14 @@ export function rangeClearing(clear: boolean): {
 	};
 }
 
+/** Whether the server refused a correction or a withdrawal because the value is no longer the current
+ * version: someone else, or a new judgement of the stored results, replaced or withdrew it while the
+ * form was open (409 `conflict`). Nothing was saved. */
+export function changedMeanwhile(e: unknown): boolean {
+	const x = e as { status?: unknown; code?: unknown } | null;
+	return x?.status === 409 && x.code === 'conflict';
+}
+
 /** Seed a correction in the manual grammar. A report can use grouping commas ("5,000"),
  * while a manual comma is always decimal. Preserve exact digits when they already agree with
  * the reported number, and never send grouping separators or an exponent to the manual parser. */

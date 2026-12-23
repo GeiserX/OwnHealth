@@ -778,6 +778,44 @@ test('a lab value corrected from its table keeps its draw time, and a reason of 
 	expect(sql(`select status from observation where supersedes = '${first.id}'`)).toBe('retracted');
 });
 
+// The value was replaced by another session while its form was open: nothing is saved over the newer
+// version, and the page says so and shows that version instead of the server's own words.
+test('a lab value changed elsewhere while its form is open is not saved over, and the page shows the new version', async ({ page }) => {
+	const add = async (data: Record<string, string>) => {
+		const res = await page.request.post('/api/profiles/lucia/manual-observations', {
+			data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', effective_at: '2025-03-08T08:00:00+01:00', ...data }
+		});
+		expect(res.ok()).toBe(true);
+		return (await res.json()) as { id: string; alias_group: string };
+	};
+	const first = await add({ value: '111' });
+	await page.goto(`/biomarkers?code=${encodeURIComponent(first.alias_group)}&lang=es`);
+	const row = page.locator('tr', { hasText: '2025-03-08' });
+	const form = page.locator('form.p2row');
+	const changed = page.getByRole('status').filter({ hasText: 'Este valor se ha cambiado o retirado mientras tanto' });
+
+	await row.getByRole('button', { name: 'Corregir' }).click();
+	await expect(form.getByLabel('Valor')).toHaveValue('111');
+	await form.getByLabel('Valor').fill('112');
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
+	const second = await add({ value: '113', corrects: first.id, reason: 'Otra sesión' });
+	await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(changed).toBeVisible();
+	await expect(form).toHaveCount(0);
+	await expect(row).toHaveCount(1);
+	await expect(row.locator('td').nth(1)).toContainText('113');
+
+	await row.getByRole('button', { name: 'Retirar' }).click();
+	await expect(changed).toHaveCount(0);
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Muestra equivocada');
+	await add({ value: '114', corrects: second.id, reason: 'Otra sesión' });
+	await form.getByRole('button', { name: 'Retirar' }).click();
+	await expect(changed).toBeVisible();
+	await expect(form).toHaveCount(0);
+	await expect(row).toHaveCount(1);
+	await expect(row.locator('td').nth(1)).toContainText('114');
+});
+
 test('a unit-only lab correction keeps the numeric result and comparator from a grouped report', async ({ page }) => {
 	const db = process.env.OWNHEALTH_E2E_DB ?? '';
 	const sql = (statement: string) => execFileSync('docker', [

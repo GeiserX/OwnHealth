@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, askLater, conditionEndMax, correctionLab, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay, visitDayMax } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, askLater, changedMeanwhile, conditionEndMax, correctionLab, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay, visitDayMax } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
@@ -537,6 +537,19 @@ test('a correction reads its range-clearing choice once, when it is sent', () =>
 	const afterSend = src.slice(src.indexOf('await addManualObservation('), src.indexOf("done(t('bio_done_correct'))"));
 	assert.ok(afterSend.length > 0 && !afterSend.includes('clearRange'), afterSend);
 	assert.match(src, /bind:checked=\{clearRange\} disabled=\{!row \|\| busy\}/);
+});
+
+test('a value that changed while its form was open is reported in words and loaded again', () => {
+	assert.equal(changedMeanwhile({ status: 409, code: 'conflict' }), true);
+	for (const other of [{ status: 409, code: 'upload_removed' }, { status: 422, code: 'conflict' }, { status: 404, code: 'unknown' }, new Error('Failed to fetch'), null]) {
+		assert.equal(changedMeanwhile(other), false, JSON.stringify(other));
+	}
+	// the page's save callback closes the form, shows the line and loads the values again
+	const src = readFileSync(new URL('../src/lib/components/ObservationFix.svelte', import.meta.url), 'utf8');
+	assert.match(src, /if \(changedMeanwhile\(err\)\) done\(t\('bio_fix_changed'\)\);/);
+	for (const lang of ['en', 'es', 'ca', 'de', 'fr', 'it', 'pt'] as Lang[]) {
+		assert.ok((tableOf(lang) as Record<string, string>).bio_fix_changed, lang);
+	}
 });
 
 test('a medicine form sends its days and times as a structured schedule and reads it back', () => {
