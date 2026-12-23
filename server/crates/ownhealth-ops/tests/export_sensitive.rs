@@ -254,11 +254,11 @@ async fn an_export_without_read_sensitive_holds_no_sensitive_record_and_no_hint_
     let seeds = [
         (
             "allergy",
-            json!({"substance": "Synthetic secret allergy", "fhir": {"resourceType": "AllergyIntolerance"}}),
+            json!({"substance": "Synthetic secret allergy", "fhir": {"resourceType": "AllergyIntolerance", "note": [{"text": "Synthetic secret allergy"}]}}),
         ),
         (
             "condition",
-            json!({"text": "Synthetic secret condition", "fhir": {"resourceType": "Condition", "id": "c-7"}}),
+            json!({"text": "Synthetic secret condition", "fhir": {"resourceType": "Condition", "id": "c-7", "code": {"text": "Synthetic secret condition"}}}),
         ),
         (
             "encounter",
@@ -267,16 +267,16 @@ async fn an_export_without_read_sensitive_holds_no_sensitive_record_and_no_hint_
         ),
         (
             "immunization",
-            json!({"vaccine": "Synthetic secret immunization", "fhir": {"resourceType": "Immunization"}}),
+            json!({"vaccine": "Synthetic secret immunization", "fhir": {"resourceType": "Immunization", "note": [{"text": "Synthetic secret immunization"}]}}),
         ),
         (
             "medication_statement",
             json!({"name": "Synthetic secret medication_statement",
-            "fhir": {"resourceType": "MedicationStatement"}}),
+            "fhir": {"resourceType": "MedicationStatement", "note": [{"text": "Synthetic secret medication_statement"}]}}),
         ),
         (
             "procedure",
-            json!({"text": "Synthetic secret procedure", "fhir": {"resourceType": "Procedure"}}),
+            json!({"text": "Synthetic secret procedure", "fhir": {"resourceType": "Procedure", "note": [{"text": "Synthetic secret procedure"}]}}),
         ),
         (
             "appointment",
