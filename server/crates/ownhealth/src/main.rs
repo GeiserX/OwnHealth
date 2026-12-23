@@ -231,6 +231,7 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
         Cmd::ClinvarDiff { path } => {
             let rt = Runtime::new(settings)?;
             app::check_profile_keys(&rt).await?;
+            app::recheck_genome_flags(&rt).await?;
             let r = ownhealth_genome::clinvar::diff_release(&rt.pool, &rt.blobs, &path).await?;
             println!("{}", serde_json::to_string_pretty(&r)?);
             // A dataset that could not be read is reported and the others still run; the exit code
@@ -330,6 +331,7 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
             let rt = Runtime::new(settings)?;
             migrate::check_schema_known(&rt.pool).await?;
             app::check_profile_keys(&rt).await?;
+            app::recheck_genome_flags(&rt).await?;
             app::sweep_spools(&rt);
             app::sweep_unkeyed(&rt).await;
             app::requeue_dead_removals(&rt).await;

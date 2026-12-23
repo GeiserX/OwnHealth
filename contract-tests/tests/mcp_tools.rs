@@ -267,7 +267,9 @@ async fn lookups_hold_the_sensitive_gate_and_count_against_the_quota() -> anyhow
         )
         .await?;
     let d = &env["data"];
-    assert_eq!(d["variant"]["gene"], "CYP2C19");
+    // the agents switch is off: the call answers, and no finding is named, nor its gene
+    assert_eq!(d["variant"]["gene"], Value::Null);
+    assert_eq!(d["cited_by_findings"], json!([]));
     assert_eq!(
         (
             d["calls"][0]["gt"].clone(),

@@ -1858,6 +1858,7 @@ export const ca: Table = {
 	err_rsid_unknown_fix: "La cerca per posició (chrN:pos-pos, GRCh38) està disponible per a un agent per MCP.",
 	g_lim_unknown_not_negative: "not_on_array i not_covered volen dir desconegut, no negatiu.",
 	g_lim_one_position: "Aquesta cerca cobreix una sola posició; no comprova altres variants del gen.",
+	g_lim_findings_not_named: "Mentre es retinguin resultats en aquesta vista, una cerca no anomena cap troballa, ni tan sols una que citi aquesta posició. La pàgina Genoma mostra les troballes.",
 	g_lim_withheld_minor: "Retingut: la regla de menors reserva aquest lloc fins que la persona sigui adulta.",
 	g_lim_withheld_sensitive: "Retingut: aquest lloc és en un gen sensible o a prop d'un, i aquest perfil no mostra troballes sensibles.",
 	err_not_found: "Ja no existeix. Torna a carregar la pàgina.",

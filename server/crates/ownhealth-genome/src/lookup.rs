@@ -27,8 +27,8 @@ use uuid::Uuid;
 
 use crate::findings::{
     CoverageRow, DatasetRow, FindingRow, coverage_rows, coverage_short, current_datasets, truthy, visible_rows,
-    withheld_reason,
 };
+use crate::ingest::label_flags;
 use crate::schema::{int_of, py_repr, variant_extent};
 use crate::sensitive::{
     GeneSpan, carrier_spans_overlapping, norm_chrom, pgx_site_at, pgx_site_by_rsid, spans_overlapping,
@@ -67,12 +67,17 @@ const REGION_SPANNING_NOTE: &str = "A record that reaches into a withheld gene i
 const REGION_UNREADABLE_NOTE: &str =
     "A record in this region is too long to read and is not listed, so this answer is incomplete.";
 
+/// In every answer of a closed gate, whatever the genome holds.
+const FINDINGS_NOT_NAMED_NOTE: &str = "While results are withheld from this view, a lookup names no finding, even \
+     one that cites this position. The Genome page lists the findings.";
+
 /// The code of a lookup's limitation sentence, so the UI can say it in its language; "" for a
 /// sentence with none. MCP keeps sending the English sentence.
 pub fn limitation_code(text: &str) -> &'static str {
     [
         (UNKNOWN_NOTE, "unknown_not_negative"),
         (ONE_POSITION_NOTE, "one_position"),
+        (FINDINGS_NOT_NAMED_NOTE, "findings_not_named"),
         (WITHHELD_MINOR_NOTE, "withheld_minor"),
         (WITHHELD_SENSITIVE_NOTE, "withheld_sensitive"),
         (REGION_RECORDS_NOTE, "region_records"),
@@ -518,51 +523,61 @@ fn matches_query(v: &Value, rsid: Option<&str>, hgvs: Option<&str>) -> bool {
 /// chrom, pos, ref, alts, gene of a `genome_ref_site` row.
 type RefRow = (String, i32, String, Vec<String>, Option<String>);
 
-/// A site: the person's own facts first, then the curated rsID index, then the catalogued drug-response
-/// sites. Never a remote lookup.
+/// An rsID in the curated index, then among the catalogued drug-response sites. The same for every person.
+async fn curated(conn: &mut PgConnection, rsid: &str) -> Result<Option<RefRow>> {
+    let row: Option<RefRow> = sqlx::query_as(
+        "select chrom, pos, ref, alts, gene from genome_ref_site where rsid = $1 order by chrom, pos limit 1",
+    )
+    .bind(rsid)
+    .fetch_optional(conn)
+    .await?;
+    let listed = || {
+        let s = pgx_site_by_rsid(rsid)?;
+        let pos = i32::try_from(s.pos).ok()?;
+        Some((
+            s.chrom.clone(),
+            pos,
+            s.reference.clone(),
+            s.alts.clone(),
+            Some(s.gene.clone()),
+        ))
+    };
+    Ok(row.or_else(listed))
+}
+
+/// A site: the person's own facts first (`open`: the variants the gate leaves open), then `curated`.
+/// Never a remote lookup. A finding over several sites may cite a withheld one too, so while the gate
+/// withholds spans the answer takes the variant's own data from it, and nothing that is the finding's: no
+/// gene, id or evidence. Naming some findings and not others would tell which ones cite a withheld site.
 async fn resolve(
     conn: &mut PgConnection,
-    rows: &[FindingRow],
+    gate: &Gate,
+    open: &[(&FindingRow, &Value)],
     rsid: Option<&str>,
     hgvs: Option<&str>,
 ) -> Result<std::result::Result<Site, GenomeQueryError>> {
-    for r in rows {
-        for v in variants(r) {
-            if matches_query(v, rsid, hgvs) {
-                let f = |k: &str| v.get(k).cloned().unwrap_or(Value::Null);
-                return Ok(Ok(Site {
-                    chrom: v["chrom"].as_str().unwrap_or_default().into(),
-                    pos: int_of(v.get("pos")),
-                    reference: f("ref"),
-                    alt: f("alt"),
-                    rsid: f("rsid"),
-                    hgvs_c: f("hgvs_c"),
-                    hgvs_p: f("hgvs_p"),
-                    gene: r.gene.clone(),
-                    reach: variant_extent(v).1,
-                }));
-            }
-        }
-    }
-    if let Some(rsid) = rsid.filter(|r| !r.is_empty()) {
-        let row: Option<RefRow> = sqlx::query_as(
-            "select chrom, pos, ref, alts, gene from genome_ref_site where rsid = $1 order by chrom, pos limit 1",
-        )
-        .bind(rsid)
-        .fetch_optional(conn)
-        .await?;
-        let listed = || {
-            let s = pgx_site_by_rsid(rsid)?;
-            let pos = i32::try_from(s.pos).ok()?;
-            Some((
-                s.chrom.clone(),
-                pos,
-                s.reference.clone(),
-                s.alts.clone(),
-                Some(s.gene.clone()),
-            ))
+    let rsid = rsid.filter(|r| !r.is_empty());
+    if let Some((r, v)) = open.iter().find(|(_, v)| matches_query(v, rsid, hgvs)) {
+        let f = |k: &str| v.get(k).cloned().unwrap_or(Value::Null);
+        let gene = match rsid {
+            _ if span_reason(gate).is_none() => r.gene.clone(),
+            Some(rsid) => curated(conn, rsid).await?.and_then(|row| row.4),
+            None => None,
         };
-        let Some((chrom, pos, reference, alts, gene)) = row.or_else(listed) else {
+        return Ok(Ok(Site {
+            chrom: v["chrom"].as_str().unwrap_or_default().into(),
+            pos: int_of(v.get("pos")),
+            reference: f("ref"),
+            alt: f("alt"),
+            rsid: f("rsid"),
+            hgvs_c: f("hgvs_c"),
+            hgvs_p: f("hgvs_p"),
+            gene,
+            reach: variant_extent(v).1,
+        }));
+    }
+    if let Some(rsid) = rsid {
+        let Some((chrom, pos, reference, alts, gene)) = curated(conn, rsid).await? else {
             return Ok(Err(GenomeQueryError::new(
                 "rsid_unknown",
                 format!("{rsid} is not in the curated rsID index, and remote lookups are off (they leak interest)."),
@@ -632,6 +647,12 @@ fn gate_at(gate: &Gate, chrom: &str, pos: i64, end: i64) -> Gate {
     }
 }
 
+/// Like [`crate::withheld_reason`], but not for a site the finding cites: a lookup gates each site by itself.
+fn withheld_by_label(r: &FindingRow, gate: &Gate) -> bool {
+    let (sensitive, ..) = label_flags(&r.fact.0);
+    (gate.minor && (sensitive || r.adult_onset || r.carrier)) || (sensitive && !gate.sensitive)
+}
+
 fn span_reason(gate: &Gate) -> Option<&'static str> {
     if gate.minor {
         return Some("minor");
@@ -653,7 +674,7 @@ fn withheld(query: &str, why: &str, variant: Value) -> Value {
         "annotations": {},
         "cited_by_findings": [],
         "coverage": null,
-        "limitations": [limitation],
+        "limitations": [limitation, FINDINGS_NOT_NAMED_NOTE],
     })
 }
 
@@ -814,13 +835,19 @@ pub async fn lookup(
         )));
     }
     let current: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    // Flagged findings never participate, even in resolving an identifier. An otherwise visible
-    // finding that overlaps a protected span or its flank cannot supply a call, annotation or variant either.
-    let (rows, excluded): (Vec<_>, Vec<_>) = visible_rows(&mut *conn, profile_id, None)
+    // A finding withheld by its label or gene never participates, even in resolving an identifier. One that is
+    // withheld for a site it cites is not dropped whole, or its open sites would show it. Of any finding, a variant
+    // that overlaps a protected span or its flank supplies nothing, and its other variants answer as they
+    // would without it: the answer about an open site never shows that the finding cites a withheld one.
+    let rows: Vec<FindingRow> = visible_rows(&mut *conn, profile_id, None)
         .await?
         .into_iter()
-        .filter(|r| current.contains(&r.dataset_id) && withheld_reason(r, gate).is_none())
-        .partition(|r| variants(r).iter().all(|v| fact_open(gate, v)));
+        .filter(|r| current.contains(&r.dataset_id) && !withheld_by_label(r, gate))
+        .collect();
+    let (open, excluded): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .flat_map(|r| variants(r).iter().map(move |v| (r, v)))
+        .partition(|(_, v)| fact_open(gate, v));
     if let Some(region) = region {
         let (store, gate, region, cursor) = (
             blobs.clone(),
@@ -831,7 +858,7 @@ pub async fn lookup(
         return blocking(move || region_answer(&store, owner, &datasets, &gate, &region, cursor.as_deref())).await;
     }
     let query = rsid.or(hgvs).unwrap_or_default();
-    let mut site = match resolve(&mut *conn, &rows, rsid, hgvs).await? {
+    let mut site = match resolve(&mut *conn, gate, &open, rsid, hgvs).await? {
         Ok(s) => s,
         Err(e) => {
             // Only after public resolution fails: an unplaceable-chromosome fact still answers via
@@ -839,8 +866,7 @@ pub async fn lookup(
             // resolution, so a genome with the protected fact and one without answer identically.
             if excluded
                 .iter()
-                .flat_map(variants)
-                .any(|v| matches_query(v, rsid, hgvs) && v["chrom"].as_str().and_then(norm_chrom).is_none())
+                .any(|(_, v)| matches_query(v, rsid, hgvs) && v["chrom"].as_str().and_then(norm_chrom).is_none())
             {
                 return Ok(unplaced(query, gate));
             }
@@ -874,9 +900,8 @@ pub async fn lookup(
         return Ok(Ok(withheld(query, why, variant)));
     }
 
-    let cited_rows: Vec<(&FindingRow, &Value)> = rows
-        .iter()
-        .flat_map(|r| variants(r).iter().map(move |v| (r, v)))
+    let cited_rows: Vec<(&FindingRow, &Value)> = open
+        .into_iter()
         .filter(|(_, v)| {
             v["chrom"].as_str().and_then(norm_chrom).as_ref() == Some(&site.chrom) && int_of(v.get("pos")) == site.pos
         })
@@ -935,7 +960,14 @@ pub async fn lookup(
         .iter()
         .find(|(_, v)| v.get("clinvar_variation_id").is_some_and(truthy))
         .map(|(r, v)| {
-            let ev = r.fact.0.get("evidence").cloned().unwrap_or_else(|| json!({}));
+            // The evidence is the finding's, over all its sites; the record's id is the variant's own.
+            let ev = r
+                .fact
+                .0
+                .get("evidence")
+                .filter(|_| span_reason(gate).is_none())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             json!({
                 "variation_id": v["clinvar_variation_id"],
                 "stars": ev.get("clinvar_stars").cloned().unwrap_or(Value::Null),
@@ -951,7 +983,14 @@ pub async fn lookup(
         limitations.push(UNKNOWN_NOTE.to_string());
     }
     limitations.push(ONE_POSITION_NOTE.into());
-    let cited: BTreeSet<&str> = cited_rows.iter().map(|(r, _)| r.fact_id.as_str()).collect();
+    if span_reason(gate).is_some() {
+        limitations.push(FINDINGS_NOT_NAMED_NOTE.into());
+    }
+    let cited: BTreeSet<&str> = cited_rows
+        .iter()
+        .filter(|_| span_reason(gate).is_none())
+        .map(|(r, _)| r.fact_id.as_str())
+        .collect();
     Ok(Ok(json!({
         "query": query,
         "variant": variant,
@@ -1115,6 +1154,7 @@ fn region_answer(
     // Said whenever spans are withheld, whether or not a record was left out, so it reveals none.
     if span_reason(gate).is_some() {
         limitations.push(REGION_SPANNING_NOTE.into());
+        limitations.push(FINDINGS_NOT_NAMED_NOTE.into());
     }
     if unreadable {
         limitations.push(REGION_UNREADABLE_NOTE.into());

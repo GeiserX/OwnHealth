@@ -227,14 +227,20 @@ async fn a_second_site_that_was_not_read_leaves_no_figure() -> R {
 /// sensitive results are switched off, whether or not the site was read.
 #[tokio::test]
 async fn a_sensitive_site_that_was_not_read_withholds_its_row() -> R {
-    // a made-up gene at positions inside BRCA2, which is on the sensitive and on the carrier list
-    let genome = |pos: i64, state: &str, level: &str| {
+    // a made-up gene at a position on the carrier list; a tagged one sits inside BRCA2, which is on the
+    // sensitive list too
+    let genome = |state: &str, level: &str| {
+        let (chrom, pos) = if level == "normal" {
+            ("chr7", 117_570_000)
+        } else {
+            ("chr13", 32_330_000)
+        };
         let mut doc = sam_genome("SR-01", &[(pos, state)]);
-        let vrs = synthetic::vrs_id("chr13", pos, "A", "G");
+        let vrs = synthetic::vrs_id(chrom, pos, "A", "G");
         let fact = fact_mut(&mut doc, "CFTR");
         fact["id"] = json!(fact_id("carrier", "MADEUP1", &vrs));
         fact["gene"] = json!("MADEUP1");
-        fact["variants"][0]["chrom"] = json!("chr13");
+        fact["variants"][0]["chrom"] = json!(chrom);
         fact["variants"][0]["vrs_id"] = json!(vrs);
         fact["sensitivity"]["level"] = json!(level);
         doc
@@ -249,9 +255,9 @@ async fn a_sensitive_site_that_was_not_read_withholds_its_row() -> R {
         let e = env().await?;
         let mut c = e.conn().await?;
         let mut carrier = synthetic::alex_facts();
-        *fact_mut(&mut carrier, "CFTR") = fact_mut(&mut genome(32_320_000, "alt", "normal"), "MADEUP1").clone();
+        *fact_mut(&mut carrier, "CFTR") = fact_mut(&mut genome("alt", "normal"), "MADEUP1").clone();
         e.seed(&mut c, "alex", &carrier, &[]).await?;
-        e.seed(&mut c, "sam", &genome(32_330_000, state, level), &[]).await?;
+        e.seed(&mut c, "sam", &genome(state, level), &[]).await?;
         let alex = load_person(&mut c, &e.blobs, e.profile("alex"), "Alex").await?;
         let sam = load_person(&mut c, &e.blobs, e.profile("sam"), "Sam").await?;
         for open in [false, true] {
