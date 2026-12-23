@@ -1420,8 +1420,10 @@ async fn run(
         collect_src_ids(&data)
     };
     let mut srcs: Vec<String> = ids.into_iter().take(500).collect();
-    if v2_call(Some(spec), args)
+    // the source a read opened is named by `src_id`, not by a `src` beside a fact (issue 553)
+    if (v2_call(Some(spec), args) || spec.name == source::SPEC.name)
         && let Some(id) = data.get("src_id").and_then(Value::as_str)
+        && !srcs.iter().any(|src| src == id)
     {
         srcs.push(id.into());
     }

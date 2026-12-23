@@ -1358,6 +1358,43 @@ async fn a_proposed_result_never_tells_of_one_the_agent_may_not_read() -> R {
     Ok(())
 }
 
+/// Issue 553: a source the agent opened with `get_source` is shown to the reviewer with the document it
+/// cites, as one from a search is. A source it was refused is not.
+#[tokio::test]
+async fn a_source_the_agent_opened_joins_the_item() -> R {
+    let w = world().await?;
+    let hidden = sensitive_ferritin(&w).await?;
+    let refused: String = sqlx::query_scalar("select src_id from observation where id = $1")
+        .bind(hidden)
+        .fetch_one(&w.db.pool)
+        .await?;
+    let c = w
+        .connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?)
+        .await?;
+    let opened = w.s("vitd");
+    let note = |text: &str| json!({"profile": "alex", "kind": "note", "payload": {"text": text}});
+    let mut items = Vec::new();
+    for (text, src) in [
+        ("Synthetic note one.", None),
+        ("Synthetic note two.", Some(&refused)),
+        ("Synthetic note three.", Some(&opened)),
+    ] {
+        if let Some(src) = src {
+            let read = c.call("get_source", json!({"src_id": src})).await?;
+            assert_eq!(read.is_error, *src == refused, "{}", read.raw);
+        }
+        let env = c.call_tool("propose", note(text)).await?.ok();
+        items.push(item(&w, env["data"]["proposal_id"].as_str().unwrap_or_default()).await?);
+    }
+    for it in &items[..2] {
+        assert!(it["context_src_ids"].is_null(), "{it}");
+        assert!(it["context_documents"].is_null(), "{it}");
+    }
+    assert_eq!(items[2]["context_src_ids"], json!([opened]), "{}", items[2]);
+    assert_eq!(items[2]["context_documents"], json!([w.doc_id]), "{}", items[2]);
+    Ok(())
+}
+
 /// Issue 550: a new match changes only the checks and reasons of an open proposal, whether or not the agent may
 /// read it. What the agent read since then does not join the item, which would tell a reviewer without
 /// access that something changed.
