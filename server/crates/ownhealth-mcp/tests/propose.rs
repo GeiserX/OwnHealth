@@ -6,6 +6,8 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
+use ownhealth_core::provenance::SrcRef;
+use ownhealth_core::records::{RecordIn, supersede_record};
 use ownhealth_core::review;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -948,6 +950,323 @@ async fn a_retry_whose_original_is_settled_meanwhile_queues_nothing_new() -> R {
     // the rows this retry computed are no part of the proposal the reviewer decided
     assert!(answer["data"].get("rows").is_none(), "{answer}");
     assert!(answer["data"].get("checks").is_none(), "{answer}");
+    Ok(())
+}
+
+/// Takes `scope` from Alex's grant, or gives it back: the token keeps it, the next call follows the grant.
+async fn grant(w: &World, scope: &str, on: bool) -> R {
+    let changed = sqlx::query(
+        "update profile_grant set categories = array_remove(categories, $3::text) || \
+         case when $4::bool then array[$3::text] else '{}'::text[] end where user_id = $1 and profile_id = $2",
+    )
+    .bind(w.user("alex"))
+    .bind(w.pid("alex"))
+    .bind(scope)
+    .bind(on)
+    .execute(&w.db.pool)
+    .await?
+    .rows_affected();
+    assert_eq!(changed, 1);
+    Ok(())
+}
+
+/// What an answer tells besides which proposal it is and how that stands, in the order it was sent.
+fn told(answer: &Value) -> Value {
+    let mut data = answer["data"].clone();
+    if let Some(data) = data.as_object_mut() {
+        for key in ["status", "review_status", "replayed"] {
+            data.shift_remove(key);
+        }
+        for key in ["proposal_id", "review_url"] {
+            data.insert(key.into(), Value::Null);
+        }
+    }
+    data
+}
+
+async fn proposed(c: &Client, args: &Value, request_id: Uuid) -> anyhow::Result<Value> {
+    let mut args = args.clone();
+    args["request_id"] = json!(request_id);
+    Ok(told(&c.call_tool("propose", args).await?.ok()))
+}
+
+fn stop(name: &str) -> Value {
+    json!({"profile": "alex", "kind": "medication",
+           "payload": {"action": "stop", "name": name, "date": "2026-11-01"}})
+}
+
+fn one_ldl(w: &World) -> Value {
+    json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": w.doc_id, "rows": [
+        {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": 1}
+    ]}})
+}
+
+/// Issue 549: a repeated proposal to stop a medication names the match only while the agent may read
+/// that record. Afterwards it is answered as a new call would be, also when only the number of matches
+/// told of a sensitive one, or when the record became sensitive later.
+#[tokio::test]
+async fn a_repeated_medication_proposal_never_tells_of_a_sensitive_one() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    for (name, sensitivity) in [
+        ("Synthetic tablet A", json!(["mental_health"])),
+        ("Synthetic tablet B", json!(["mental_health"])),
+        ("Synthetic tablet B", json!([])),
+        ("Synthetic tablet C", json!([])),
+        ("Synthetic tablet D", json!([])),
+        ("Synthetic tablet D", json!([])),
+    ] {
+        let med = json!({"profile_id": alex, "name": name, "started": "2026-03-10", "sensitivity": sensitivity});
+        add_record_json(&mut conn, "medication", med, alex).await?;
+    }
+    let token = w.tok_scopes(scopes(&["read:records", "read:sensitive", "write:propose"]));
+    let c = w.connect(&token.await?).await?;
+    let names = [
+        "Synthetic tablet A",
+        "Synthetic tablet B",
+        "Synthetic tablet C",
+        "Atorvastatin 20 mg",
+        "Synthetic tablet D",
+    ];
+    let mut calls = Vec::new();
+    for name in names {
+        let id = Uuid::new_v4();
+        let first = proposed(&c, &stop(name), id).await?;
+        let conflict = ["Synthetic tablet B", "Synthetic tablet D"].contains(&name);
+        assert_eq!(first["checks"][0]["reason"] == "conflict", conflict, "{first}");
+        assert_eq!(first["matched"].is_object(), !conflict, "{first}");
+        // the control: while the agent may read the records, the repeat is the first answer
+        assert_eq!(proposed(&c, &stop(name), id).await?, first, "{name}");
+        calls.push((name, id, first));
+    }
+
+    let old: Uuid = sqlx::query_scalar("select id from medication_statement where profile_id = $1 and name = $2")
+        .bind(alex)
+        .bind("Synthetic tablet C")
+        .fetch_one(&mut *conn)
+        .await?;
+    let marked = json!({"profile_id": alex, "name": "Synthetic tablet C", "started": "2026-03-10",
+                        "sensitivity": ["mental_health"]});
+    supersede_record(
+        &mut conn,
+        old,
+        &RecordIn::from_json("medication", marked)?,
+        &SrcRef::New(manual(alex)),
+        "person",
+        "synthetic",
+    )
+    .await?;
+    grant(&w, "read:sensitive", false).await?;
+    // more calls than one burst of the call budget
+    w.exec("update mcp_rate set tokens = 20").await?;
+    for (name, id, first) in &calls {
+        let repeated = proposed(&c, &stop(name), *id).await?;
+        let new = proposed(&c, &stop(name), Uuid::new_v4()).await?;
+        // as text: the order of the keys would tell the two apart too
+        assert_eq!(repeated.to_string(), new.to_string(), "{name}");
+        let ordinary = ["Atorvastatin 20 mg", "Synthetic tablet D"].contains(name);
+        assert_eq!(repeated == *first, ordinary, "{name}: {repeated}");
+    }
+    // more records the agent may read change nothing in what the first answer said
+    let med = json!({"profile_id": alex, "name": "Synthetic tablet D", "started": "2026-03-10"});
+    add_record_json(&mut conn, "medication", med, alex).await?;
+    let (name, id, first) = &calls[4];
+    assert_eq!(proposed(&c, &stop(name), *id).await?, *first);
+    // a record the agent may read is named again after its stop was accepted, as the first answer did
+    let (name, id, first) = &calls[3];
+    let mut call = stop(name);
+    call["request_id"] = json!(id);
+    let handle = c.call_tool("propose", call).await?.ok()["data"]["proposal_id"].clone();
+    let it = item(&w, handle.as_str().unwrap_or_default()).await?;
+    review::accept(&mut conn, item_id(&it)?, w.user("alex"), None).await?;
+    assert_eq!(proposed(&c, &stop(name), *id).await?, *first);
+    Ok(())
+}
+
+/// Issue 549: a repeated note says that the record it is attached to was found only while the agent may
+/// read that record.
+#[tokio::test]
+async fn a_repeated_note_never_tells_of_a_record_the_agent_may_not_read() -> R {
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let args =
+        |src: &str| json!({"profile": "alex", "kind": "note", "payload": {"text": "Synthetic", "attach_to": src}});
+    let mut calls = Vec::new();
+    for key in ["phq9", "vitd"] {
+        let (args, id) = (args(&w.s(key)), Uuid::new_v4());
+        let first = proposed(&c, &args, id).await?;
+        assert_eq!(first["checks"][0]["ok"], true, "{key}: {first}");
+        assert_eq!(proposed(&c, &args, id).await?, first, "{key}");
+        calls.push((key, args, id, first));
+    }
+    grant(&w, "read:sensitive", false).await?;
+    for (key, args, id, first) in calls {
+        let repeated = proposed(&c, &args, id).await?;
+        let new = proposed(&c, &args, Uuid::new_v4()).await?;
+        assert_eq!(repeated, new, "{key}");
+        assert_eq!(repeated == first, key == "vitd", "{key}: {repeated}");
+    }
+    Ok(())
+}
+
+/// Marks the report sensitive, so that reading it needs `read:sensitive`.
+async fn sensitive_report(w: &World) -> R {
+    sqlx::query("update document set flags = flags || '{\"sensitive\": true}' where id = $1")
+        .bind(w.doc_id)
+        .execute(&w.db.pool)
+        .await?;
+    Ok(())
+}
+
+/// Issue 549: a repeated batch of results says what the document prints only while the agent may read the
+/// document, also when the receipt is from before it kept what its answer tells of.
+#[tokio::test]
+async fn repeated_results_never_tell_what_a_document_the_agent_may_not_read_prints() -> R {
+    let w = world().await?;
+    sensitive_report(&w).await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let args = one_ldl(&w);
+    let (id, older) = (Uuid::new_v4(), Uuid::new_v4());
+    let first = proposed(&c, &args, id).await?;
+    assert_eq!(first["rows"][0]["grounded"], true, "{first}");
+    assert_eq!(proposed(&c, &args, id).await?, first);
+    proposed(&c, &args, older).await?;
+    sqlx::query("update mcp_receipt set response = (response::jsonb - 'basis')::json where request_id = $1")
+        .bind(older)
+        .execute(&w.db.pool)
+        .await?;
+    assert_eq!(proposed(&c, &args, older).await?, first);
+
+    grant(&w, "read:sensitive", false).await?;
+    let new = proposed(&c, &args, Uuid::new_v4()).await?;
+    assert_eq!(new["rows"][0]["grounded"], false, "{new}");
+    assert_eq!(proposed(&c, &args, id).await?.to_string(), new.to_string());
+    assert_eq!(proposed(&c, &args, older).await?, new);
+    Ok(())
+}
+
+/// Issue 549: a page of a repeated batch never continues rows other than those its cursor was made for,
+/// whether the agent lost access to the document since or got it back.
+#[tokio::test]
+async fn a_cursor_never_continues_rows_from_before_the_access_changed() -> R {
+    let w = world().await?;
+    sensitive_report(&w).await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let mut args = one_ldl(&w);
+    args["payload"]["rows"] = json!(vec![args["payload"]["rows"][0].clone(); 60]);
+    args["request_id"] = json!(Uuid::new_v4());
+    let next = |page: &Value| {
+        assert!(page["next_cursor"].is_string(), "{}", page["budget"]);
+        let mut next = args.clone();
+        next["cursor"] = page["next_cursor"].clone();
+        next
+    };
+    let page = c.call_tool("propose", args.clone()).await?.ok();
+    assert_eq!(page["data"]["rows"][0]["grounded"], true);
+    let grounded = next(&page);
+    let page = c.call_tool("propose", grounded.clone()).await?.ok();
+    assert_eq!(page["data"]["rows"][0]["grounded"], true);
+
+    grant(&w, "read:sensitive", false).await?;
+    let refused = c.call_tool("propose", grounded.clone()).await?.err();
+    assert_eq!(refused["code"], "bad_input", "{refused}");
+    let page = c.call_tool("propose", args.clone()).await?.ok();
+    let withheld = next(&page);
+    let page = c.call_tool("propose", withheld.clone()).await?.ok();
+    assert_eq!(page["data"]["rows"][0]["grounded"], false);
+
+    grant(&w, "read:sensitive", true).await?;
+    let refused = c.call_tool("propose", withheld).await?.err();
+    assert_eq!(refused["code"], "bad_input", "{refused}");
+    let page = c.call_tool("propose", grounded).await?.ok();
+    assert_eq!(page["data"]["rows"][0]["grounded"], true);
+    Ok(())
+}
+
+/// Issue 549: the language of a report decides how its numbers are read, also on a page the agent may not
+/// read, so a repeat follows the access to the report there too.
+#[tokio::test]
+async fn a_repeated_result_never_tells_the_language_of_a_report_the_agent_may_not_read() -> R {
+    let w = world().await?;
+    sqlx::query("update document set language = 'es' where id = $1")
+        .bind(w.doc_id)
+        .execute(&w.db.pool)
+        .await?;
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, payload, document_id) \
+         values ($1, $2, 'pending_document', '{\"pages\": [1]}'::jsonb, $3)",
+    )
+    .bind(w.family.household_id)
+    .bind(w.pid("alex"))
+    .bind(w.doc_id)
+    .execute(&w.db.pool)
+    .await?;
+    let token = w.tok_scopes(scopes(&["read:documents_text", "read:labs", "write:propose"]));
+    let c = w.connect(&token.await?).await?;
+    let mut args = one_ldl(&w);
+    args["payload"]["rows"][0]["value"] = json!("6.800");
+    let id = Uuid::new_v4();
+    let first = proposed(&c, &args, id).await?;
+    assert_eq!(first["rows"][0]["grounded"], false, "{first}");
+    assert_eq!(proposed(&c, &args, id).await?, first);
+
+    grant(&w, "read:documents_text", false).await?;
+    let new = proposed(&c, &args, Uuid::new_v4()).await?;
+    assert_ne!(new, first, "the language of the report changed nothing");
+    assert_eq!(proposed(&c, &args, id).await?.to_string(), new.to_string());
+    Ok(())
+}
+
+/// Issue 549: access that is taken away while a repeated proposal waits for its turn counts for its answer.
+#[tokio::test]
+async fn a_repeated_proposal_that_waited_follows_the_access_it_finds() -> R {
+    use std::time::Duration;
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let med = json!({"profile_id": alex, "name": "Synthetic tablet A", "started": "2026-03-10",
+                     "sensitivity": ["mental_health"]});
+    add_record_json(&mut conn, "medication", med, alex).await?;
+    let token = w.tok().await?;
+    let c = w.connect(&token).await?;
+    let id = Uuid::new_v4();
+    let args = stop("Synthetic tablet A");
+    let first = proposed(&c, &args, id).await?;
+    assert!(first["matched"].is_object(), "{first}");
+
+    let mut holder = w.db.pool.begin().await?;
+    ownhealth_core::mcp_receipts::lock_token(&mut holder, w.token_id(&token).await?).await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    let revoke = async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let waits: bool = sqlx::query_scalar(
+                    "select exists (select 1 from pg_stat_activity where wait_event_type = 'Lock' \
+                     and $1 = any(pg_blocking_pids(pid)))",
+                )
+                .bind(holder_pid)
+                .fetch_one(&w.db.pool)
+                .await?;
+                if waits {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the repeat never waited for the token"))??;
+        grant(&w, "read:sensitive", false).await?;
+        holder.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (repeated, revoked) = tokio::join!(proposed(&c, &args, id), revoke);
+    revoked?;
+    let new = proposed(&c, &args, Uuid::new_v4()).await?;
+    assert_eq!(repeated?.to_string(), new.to_string());
+    assert!(new.get("matched").is_none(), "{new}");
     Ok(())
 }
 
