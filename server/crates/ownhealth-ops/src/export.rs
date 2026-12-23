@@ -38,8 +38,10 @@ use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+mod review_items;
 mod withheld;
 
+use review_items::{Caller, Items, without_internal_fields};
 use withheld::Withheld;
 
 pub const FORMAT: &str = "ownhealth.export/v1";
@@ -754,22 +756,6 @@ async fn unjudged_in_pregnancy(
         .collect())
 }
 
-/// Leaves out of a review item's payload what it keeps of every stored result a held row matches: only the
-/// review card reads that, and judges each one by who asks (issues 550 and 551).
-fn forget_other_matches(payload: &mut Value) {
-    use ownhealth_core::review::{HIDDEN_CHECKS, STORED_MATCHES};
-    let forget = |row: &mut Value| {
-        if let Some(row) = row.as_object_mut() {
-            row.shift_remove(HIDDEN_CHECKS);
-            row.shift_remove(STORED_MATCHES);
-        }
-    };
-    forget(payload);
-    if let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut) {
-        rows.iter_mut().for_each(forget);
-    }
-}
-
 /// [`export_profile`], holding only what `reach` allows.
 pub async fn export_profile_for<W: Write + Seek>(
     conn: &mut PgConnection,
@@ -909,7 +895,13 @@ pub async fn export_profile_for<W: Write + Seek>(
             hidden.hide(doc_id.to_string());
         }
     }
-    let withheld = Withheld::load(&mut *conn, profile_id, reach, &mut hidden).await?;
+    let caller = Caller {
+        profile: profile_id,
+        sex_at_birth: sex.as_deref(),
+        reach,
+    };
+    let items = Items::load(&mut *conn, &caller).await?;
+    let withheld = Withheld::load(&mut *conn, profile_id, reach, &items, &mut hidden).await?;
     let mut w = Writer::new(out, hidden.clone());
     // A hidden standalone id in the profile's display name redacts only that field rather than
     // dropping the whole Patient resource; the manifest uses the same redacted display name.
@@ -1579,7 +1571,12 @@ pub async fn export_profile_for<W: Write + Seek>(
             .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(row) = rows.try_next().await? {
-            let Some(mut row) = withheld.raw_row(table, row) else {
+            let row = if table == "review_item" {
+                items.shown(row)
+            } else {
+                Some(row)
+            };
+            let Some(mut row) = row.and_then(|row| withheld.raw_row(table, row)) else {
                 continue;
             };
             // a review item shows without the hidden ids its agent read, or not at all when it is
@@ -1589,7 +1586,7 @@ pub async fn export_profile_for<W: Write + Seek>(
                     continue;
                 };
                 row = shown;
-                forget_other_matches(&mut row["payload"]);
+                without_internal_fields(&mut row);
             }
             if table == "document"
                 && !row["id"]

@@ -1611,3 +1611,330 @@ async fn an_export_says_the_genome_switch_is_off_without_saying_what_the_genome_
     );
     Ok(())
 }
+
+/// A stored result of the profile with these privacy labels.
+async fn result(e: &Env, c: &mut PgConnection, name: &str, value: &str, labels: &[&str]) -> anyhow::Result<Uuid> {
+    let row = json!({
+        "id": Uuid::new_v4(), "category": "laboratory", "source_kind": "clinical", "printed_name": name, "alias_group": name,
+        "printed_value": value, "derivation_version": "test", "effective_at": "2026-05-01T10:00:00Z", "status": "current",
+        "accepted_by": "person", "recorded_at": "2026-05-02T10:00:00Z", "sensitivity": labels,
+        "fhir": {"resourceType": "Observation", "code": {"text": name}},
+    });
+    e.row(c, "observation", row).await
+}
+
+/// One review item of the profile with these columns.
+async fn held(e: &Env, c: &mut PgConnection, kind: &str, reasons: &[&str], payload: Value) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "insert into review_item (household_id, profile_id, kind, reasons, payload, created_at)
+         values ($1, $2, $3, $4, $5, '2026-05-03T10:00:00Z') returning id",
+    )
+    .bind(e.family.household_id)
+    .bind(e.pid)
+    .bind(kind)
+    .bind(reasons)
+    .bind(payload)
+    .fetch_one(c)
+    .await?)
+}
+
+/// Issue 559: a held row says which stored results it repeats or contradicts, with their values. The archive of a
+/// caller who may not read one holds the row as it would be with no such result on file.
+#[tokio::test]
+async fn a_held_row_tells_an_export_nothing_of_a_result_the_caller_may_not_read() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let plain = result(&e, &mut c, "synthetic-a", "87.65", &[]).await?;
+    let fine = json!({"name": "grounded", "ok": true});
+    let conflict = |value: &str, id: Option<Uuid>| {
+        let named = id.map(|id| format!(" ({id})")).unwrap_or_default();
+        json!({"name": "conflict", "ok": false, "reason": "conflict",
+               "detail": format!("another document holds {value} for this date{named}")})
+    };
+    let observation = |group: &str| {
+        json!({"category": "laboratory", "alias_group": group, "printed_name": group, "printed_value": "1",
+               "effective_at": "2026-05-01T10:00:00Z"})
+    };
+    let readable = conflict("87.65", Some(plain));
+    let secret = Uuid::new_v4();
+    let hidden = conflict("123.45", Some(secret));
+    let unnamed = conflict("123.45", None);
+    let range = json!({"name": "range", "ok": false, "reason": "range_parse", "detail": "judged in 123.45"});
+    // (kind, the row with no sensitive result on file, the same row with one)
+    let rows = [
+        (
+            "candidate_row",
+            (
+                vec![],
+                json!({"observation": observation("synthetic-a"), "checks": [fine], "why_not": []}),
+            ),
+            (
+                vec!["conflict"],
+                json!({"observation": observation("synthetic-a"), "checks": [fine, hidden], "stored_matches": [hidden],
+                       "why_not": ["a check failed"]}),
+            ),
+        ),
+        // the readable match stays, in the place of the hidden one
+        (
+            "candidate_row",
+            (
+                vec!["conflict"],
+                json!({"observation": observation("synthetic-a"), "checks": [fine, readable], "why_not": ["a check failed"]}),
+            ),
+            (
+                vec!["conflict"],
+                json!({"observation": observation("synthetic-a"), "checks": [fine, hidden],
+                       "stored_matches": [hidden, readable], "why_not": ["a check failed"]}),
+            ),
+        ),
+        // a check of an older import names no result
+        (
+            "candidate_row",
+            (
+                vec![],
+                json!({"observation": observation("synthetic-b"), "checks": [fine], "why_not": []}),
+            ),
+            (
+                vec!["conflict"],
+                json!({"observation": observation("synthetic-b"), "checks": [fine, unnamed], "why_not": ["a check failed"]}),
+            ),
+        ),
+        // each row an agent proposes has its own checks
+        (
+            "agent_proposal",
+            (
+                vec!["conflict"],
+                json!({"rows": [{"observation": observation("synthetic-a"), "checks": [fine]},
+                                {"observation": observation("synthetic-a"), "checks": [fine, readable]}]}),
+            ),
+            (
+                vec!["conflict"],
+                json!({"rows": [{"observation": observation("synthetic-a"), "checks": [fine], "hidden_checks": [hidden]},
+                                {"observation": observation("synthetic-a"), "checks": [fine, readable],
+                                 "hidden_checks": [hidden, readable]}]}),
+            ),
+        ),
+        // the two lists of checks an item queued before issue 517 holds, and those of a proposed change
+        (
+            "candidate_row",
+            (
+                vec![],
+                json!({"observation": observation("synthetic-a"), "checks": [fine]}),
+            ),
+            (
+                vec![],
+                json!({"observation": observation("synthetic-a"), "checks": [range], "routing_checks": [fine]}),
+            ),
+        ),
+        (
+            "mcp_change",
+            (
+                vec![],
+                json!({"category": "read:labs", "draft": {"fields": {}}, "checks": [fine]}),
+            ),
+            (
+                vec![],
+                json!({"category": "read:labs", "draft": {"fields": {}}, "checks": [range], "unassessed_checks": [fine]}),
+            ),
+        ),
+    ];
+    let mut later = Vec::new();
+    for (kind, (reasons, payload), after) in rows {
+        later.push((held(&e, &mut c, kind, &reasons, payload).await?, after));
+    }
+    let before = e.archive(guardian).await?;
+    assert_eq!(before["ownhealth/review_item.ndjson"].len(), later.len());
+    assert!(text(&before).contains("holds 87.65"), "a readable match is gone");
+
+    for (id, (reasons, payload)) in later {
+        sqlx::query("update review_item set reasons = $2, payload = $3 where id = $1")
+            .bind(id)
+            .bind(reasons)
+            .bind(payload)
+            .execute(&mut *c)
+            .await?;
+    }
+    result(&e, &mut c, "synthetic-b", "123.45", &["sexual_health"]).await?;
+    let id = result(&e, &mut c, "synthetic-a", "123.45", &["sexual_health"]).await?;
+    sqlx::query("update review_item set payload = replace(payload::text, $1, $2)::jsonb where profile_id = $3")
+        .bind(secret.to_string())
+        .bind(id.to_string())
+        .bind(e.pid)
+        .execute(&mut *c)
+        .await?;
+    drop(c);
+    let after = e.archive(guardian).await?;
+    assert_eq!(
+        difference(&before, &after),
+        Vec::<String>::new(),
+        "the sensitive result shows"
+    );
+
+    // who may read it is told, as on the review card, and nobody gets the fields the card reads
+    let reads = e.guardian(&[&PLAIN[..], &["read:sensitive"]].concat()).await?;
+    for reach in [reads, ExportReach::FULL] {
+        let items = e.archive(reach).await?["ownhealth/review_item.ndjson"].join("\n");
+        assert_eq!(items.lines().count(), 6, "{items}");
+        assert!(items.matches("holds 123.45").count() >= 3, "{items}");
+        for field in ["stored_matches", "hidden_checks", "routing_checks", "unassessed_checks"] {
+            assert!(!items.contains(field), "{field}: {items}");
+        }
+    }
+    Ok(())
+}
+
+/// Issue 559: a re-derivation lists the results it rewrote and those it held. A caller who may not read one is given
+/// the list without it, and no item when none is left.
+#[tokio::test]
+async fn a_rederivation_lists_only_the_results_the_caller_may_read_in_an_export() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let plain = result(&e, &mut c, "synthetic-a", "87.65", &[]).await?;
+    let entry = |id: Uuid, value: &str| json!({"old": id, "new": id, "changed": {"value_canonical": ["1", value]}});
+    let mixed = held(
+        &e,
+        &mut c,
+        "rederive_diff",
+        &[],
+        json!({"derivation_version": "test", "rows": [entry(plain, "87.65")]}),
+    )
+    .await?;
+    let before = e.archive(guardian).await?;
+    assert_eq!(
+        before["ownhealth/review_item.ndjson"].len(),
+        1,
+        "a readable re-derivation is gone"
+    );
+    assert!(before["ownhealth/review_item.ndjson"][0].contains("87.65"));
+
+    let secret = result(&e, &mut c, "synthetic-b", "123.45", &["sexual_health"]).await?;
+    let only = json!({"derivation_version": "test", "rows": [entry(secret, "123.45")], "held": [{"old": secret}]});
+    held(&e, &mut c, "rederive_diff", &[], only.clone()).await?;
+    sqlx::query("update review_item set payload = $2 where id = $1")
+        .bind(mixed)
+        .bind(
+            json!({"derivation_version": "test", "rows": [entry(secret, "123.45"), entry(plain, "87.65")],
+                     "held": [{"old": secret}]}),
+        )
+        .execute(&mut *c)
+        .await?;
+    drop(c);
+    let after = e.archive(guardian).await?;
+    assert_eq!(
+        difference(&before, &after),
+        Vec::<String>::new(),
+        "the sensitive result shows"
+    );
+    let full = e.archive(ExportReach::FULL).await?;
+    assert_eq!(full["ownhealth/review_item.ndjson"].len(), 2);
+    assert_eq!(
+        full["ownhealth/review_item.ndjson"]
+            .join("\n")
+            .matches("123.45")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+/// Issue 559: a held result a range for pregnancy could judge is exported unassessed, as a stored one is, so the
+/// archive of a caller without read:sensitive tells no pregnancy apart.
+#[tokio::test]
+async fn a_held_result_a_pregnancy_could_change_is_exported_unassessed() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let judged = json!({
+        "observation": {"category": "laboratory", "alias_group": "synthetic-a", "printed_name": "Synthetic",
+                        "printed_value": "11,5", "effective_at": "2026-05-12T07:00:00Z", "interpretation": "L",
+                        "printed_ref_range": "Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0"},
+        "checks": [{"name": "range", "ok": true}],
+    });
+    held(&e, &mut c, "candidate_row", &[], judged).await?;
+    drop(c);
+    let item = async |reach: ExportReach| -> anyhow::Result<Value> {
+        let lines = e.archive(reach).await?["ownhealth/review_item.ndjson"].clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        Ok(serde_json::from_str(&lines[0])?)
+    };
+    let shown = item(guardian).await?;
+    assert_eq!(
+        shown["payload"]["observation"]["interpretation"],
+        Value::Null,
+        "{shown}"
+    );
+    assert_eq!(shown["payload"]["checks"], json!([]), "{shown}");
+    let full = item(ExportReach::FULL).await?;
+    assert_eq!(full["payload"]["observation"]["interpretation"], "L", "{full}");
+    Ok(())
+}
+
+/// Issue 559: a file that looks like a closed one tells of it, and so does a conflict about a sensitive relative.
+/// The fields of a relative's item that the review card shows nobody are in no archive.
+#[tokio::test]
+async fn an_item_about_a_closed_file_or_relative_stays_out_of_an_export() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let open = e.device_file(&mut c, "open.txt").await?;
+    let before = e.archive(guardian).await?;
+    let closed = e.device_file(&mut c, "closed.txt").await?;
+    sqlx::query("update document set flags = coalesce(flags, '{}') || '{\"sensitive\": 1}' where id = $1")
+        .bind(closed)
+        .execute(&mut *c)
+        .await?;
+    let copy = held(
+        &e,
+        &mut c,
+        "near_duplicate",
+        &["near_duplicate"],
+        json!({"document_id": open, "same_as": closed, "pages": 1}),
+    )
+    .await?;
+    sqlx::query("update review_item set document_id = $2, ref_table = 'document', ref_id = $3 where id = $1")
+        .bind(copy)
+        .bind(open)
+        .bind(closed)
+        .execute(&mut *c)
+        .await?;
+    held(
+        &e,
+        &mut c,
+        "family_conflict",
+        &[],
+        json!({"ancestor_id": Uuid::new_v4(), "fields": ["Synthetic secret condition"], "digest_seen": "synthetic"}),
+    )
+    .await?;
+    held(
+        &e,
+        &mut c,
+        "mcp_change",
+        &[],
+        json!({"category": "read:records", "draft": {"fields": {}}, "record_source_access": {"sources": []}}),
+    )
+    .await?;
+    drop(c);
+    let after = e.archive(guardian).await?;
+    let items = &after["ownhealth/review_item.ndjson"];
+    assert_eq!(items.len(), 1, "only the proposed change shows: {items:?}");
+    assert!(items[0].contains("mcp_change") && !items[0].contains("record_source_access"));
+    for (name, lines) in &before {
+        if name != "ownhealth/review_item.ndjson" && name != "manifest" {
+            assert_eq!(&after[name], lines, "{name}");
+        }
+    }
+    let full = e.archive(ExportReach::FULL).await?["ownhealth/review_item.ndjson"].join("\n");
+    assert_eq!(full.lines().count(), 3, "{full}");
+    assert!(full.contains(&closed.to_string()), "{full}");
+    for field in [
+        "ancestor_id",
+        "Synthetic secret condition",
+        "digest_seen",
+        "record_source_access",
+    ] {
+        assert!(!full.contains(field), "{field}: {full}");
+    }
+    Ok(())
+}

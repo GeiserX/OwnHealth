@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
+use super::review_items::Items;
 use super::{ExportReach, proposal_evidence, quote};
 
 /// The clinical tables whose own labels say a row is sensitive, beside the health log kinds, the
@@ -149,6 +150,7 @@ impl Withheld {
         conn: &mut PgConnection,
         profile: Uuid,
         reach: ExportReach,
+        shown: &Items,
         hidden: &mut ProfileIds,
     ) -> Result<Withheld> {
         let mut out = Withheld::default();
@@ -250,16 +252,24 @@ impl Withheld {
         for id in &out.rows {
             hidden.hide(id.clone());
         }
-        // the review items that hold a sensitive fact, or say which hidden row they were about
+        // the review items that hold a sensitive fact, or say which hidden row they were about, once the
+        // caller's form of them leaves out the checks that only quote one
         let mut items: Vec<String> = Vec::new();
         {
-            let mut rows = sqlx::query_scalar::<_, Value>(
-                "select to_jsonb(r.*) - 'context_documents' - 'context_src_ids' from review_item r
-                 where r.profile_id = $1",
-            )
-            .bind(profile)
-            .fetch(&mut *conn);
-            while let Some(item) = rows.try_next().await? {
+            let mut rows =
+                sqlx::query_scalar::<_, Value>("select to_jsonb(r.*) from review_item r where r.profile_id = $1")
+                    .bind(profile)
+                    .fetch(&mut *conn);
+            while let Some(stored) = rows.try_next().await? {
+                let id = stored["id"].as_str().map(str::to_string);
+                let Some(mut item) = shown.shown(stored) else {
+                    items.extend(id);
+                    continue;
+                };
+                if let Some(columns) = item.as_object_mut() {
+                    columns.shift_remove("context_documents");
+                    columns.shift_remove("context_src_ids");
+                }
                 let payload = &item["payload"];
                 let kind = payload["record_kind"]
                     .as_str()
@@ -268,7 +278,7 @@ impl Withheld {
                     || hidden.names(&item)
                     || holds_sensitive(payload, "read:records", reach)
                 {
-                    items.extend(item["id"].as_str().map(str::to_string));
+                    items.extend(id);
                 }
             }
         }
@@ -597,6 +607,7 @@ impl Withheld {
             return None;
         }
         let change = row["kind"] == MCP_CHANGE_KIND;
+        let duplicate = row["kind"] == "near_duplicate";
         let nothing_read = row["context_documents"].as_array().is_none_or(Vec::is_empty);
         // The ids a change read, or requires, say which files its handles mean. An older one with a
         // label and without those ids does not show in the app either.
@@ -611,7 +622,8 @@ impl Withheld {
         }
         let stored = row.clone();
         self.forget_documents(&mut row, false, !change);
-        if change && row != stored {
+        // a copy of a closed file, with the link emptied, would tell that there is such a file
+        if (change || duplicate) && row != stored {
             return None;
         }
         if !nothing_read && row["context_documents"].as_array().is_some_and(Vec::is_empty) {
