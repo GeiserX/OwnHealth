@@ -129,7 +129,7 @@ def warm_connections():
         f"{len(from_warm)} on an old connection, {reused} for a statement that connection had already prepared and run")
     for p in reads():
         s, b = call(p)
-        if s == 200 and re.search(r"genome_reinterpretation|upgraded_to_plp|downgraded|variation_id", b): say("1 LEAK CHECK", p, "still answers with an event or an alert")
+        if s == 200 and re.search(r"genome_reinterpretation|upgraded_to_plp|downgraded_from_plp|event_id", b): say("1 LEAK CHECK", p, "still answers with an event or an alert")
     say("5 access log and daily state", "reads only, after the move", f"the old app wrote to tables that did not move: {diff(c0, c1)}")
     own = sql("select max(id) from audit_event", db)
     s, b = call("/api/audit?limit=5"); say("5 access log", "read after the move", f"{s}; shows rows written after the move: {any(str(i) in b for i in range(int(own) - 4, int(own) + 1))}")
@@ -166,7 +166,7 @@ def request_during():
     with cf.ThreadPoolExecutor(12) as ex:
         fs = [(p, ex.submit(call, p)) for p in paths]; n = waiting(db, 2); s.do("commit;"); got = [(p, f.result()) for p, f in fs]
     s.end()
-    leak = [p for p, (st, b) in got if st == 200 and re.search(r"genome_reinterpretation|variation_id", b)]
+    leak = [p for p, (st, b) in got if st == 200 and re.search(r"genome_reinterpretation|upgraded_to_plp|downgraded_from_plp|event_id", b)]
     say("3b request that waits for the move", f"{n} waited for its locks, then commit", "  ".join(f"{p.split('?')[0].replace('/api/','')}={st}" for p, (st, _) in got) + f"; answers with an event or alert: {leak or 'none'}")
 
 
@@ -186,7 +186,12 @@ def take_job(name, kind, payload, lock):
         time.sleep(0.5)
         if not int(sql("select count(*) from pg_stat_activity where usename='ownhealth_app' and datname=current_database() and state<>'idle'", db)): break
     time.sleep(3)
-    if not ok: say(f"4 job {kind}", f"taken ({state}), waits at {lock}, then the move", f"move stopped: {why}"); return
+    if not ok:
+        row = sql(f"select state||' err='||coalesce(left(last_error,90),'-') from job where kind='{kind}' order by id desc limit 1", db)
+        clean = sql("select (select count(*) from schema_migrations where version = 1906), to_regnamespace('ownhealth_live') is null", db)
+        say(f"4 job {kind}", f"taken ({state}), waits at {lock}, then the move", f"move stopped after {secs} s: {why}; left of it (migration rows | no new schema): {clean}; the old job then: {row}, "
+            f"wrote {diff(c0, counts(db))}; old app: {table(reads()[:4])}; the move again: {switch(db)}")
+        return
     say(f"4 job {kind}", f"taken ({state}), waits at {lock}, then the move", f"the job still wrote {diff(c0, counts(db))}; its row: {live_jobs(db, kind)}")
 
 
@@ -248,11 +253,7 @@ for p in reads(): call(p)
 print("profiles", call("/api/profiles")[1][:400])
 docs = json.loads(call("/api/profiles/alex/documents")[1])
 print("documents", json.dumps(docs)[:1500])
-FACTS = None
-gen = sql("select d.id from document d join profile p on p.id = d.profile_id where p.slug='alex' and d.id in (select document_id from genome_dataset) limit 1", "ownhealth")
-if gen:
-    st, body = call(f"/api/documents/{gen}/file"); print("genome file", gen, st, body[:80].replace("\n", " "))
-    if st == 200: FACTS = body.encode() + b"\n"
+FACTS = open("fixtures/genome/alex-rivera.genome-facts.json", "rb").read() + b"\n"
 sh("docker", "rm", "-f", "sw-app")
 BASELINE = counts("ownhealth")
 print("BASELINE", BASELINE, "events", sql("select count(*) from genome_event", "ownhealth"), "alerts", sql("select count(*) from review_item where kind='genome_reinterpretation'", "ownhealth"))
