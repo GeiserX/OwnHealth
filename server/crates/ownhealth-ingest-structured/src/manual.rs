@@ -221,7 +221,8 @@ pub struct ManualCommit {
 /// Judge one typed value as it will be stored. Call it inside the transaction that stores the result: it
 /// first locks the profile `FOR KEY SHARE`, so a correction of sex at birth or birth date, which locks
 /// it `FOR UPDATE`, waits for that commit and its re-derivation finds the result; a correction already
-/// under way is waited for, and its values judge the result (issue 523). Imports, which hold the
+/// under way is waited for, and its values judge the result (issue 523). They matter when a person
+/// corrects a stored result whose report prints a range per sex or age. Imports, which hold the
 /// profile `FOR NO KEY UPDATE`, block no entry. Outside a transaction the lock ends at once.
 pub async fn prepare_manual_observation(
     conn: &mut PgConnection,
