@@ -7,8 +7,8 @@
 //! ```
 //!
 //! Both need step-up and write one audit row. The zip needs the right to manage the profile (owner,
-//! or guardian of an unclaimed profile), and holds the cycle history only when the caller's own grant
-//! reads it (`ExportReach`); it is built in a temporary file under the data directory and
+//! or guardian of an unclaimed profile), and holds the cycle history and every sensitive record only
+//! when the caller's own grant reads them (`ExportReach`); it is built in a temporary file under the data directory and
 //! streamed, and the file is unlinked once it is open for sending, so no copy stays on the server.
 //! The IPS (`ownhealth_ops::ips`, a FHIR document Bundle as JSON) is the printed doctor summary's
 //! twin, so it needs what printing does: `read:summary`, each part following the caller's scopes.
@@ -94,7 +94,8 @@ async fn export(
         OpenOptions::new().create_new(true).read(true).write(true).open(&path)
     })
     .map_err(internal)?;
-    // The cycle history and derived wearables go into the archive only for a caller whose grant reads them.
+    // The cycle history, derived wearables and sensitive records go into the archive only for a caller
+    // whose grant reads them.
     let reach = ExportReach::of(&perm);
     // Totals that count cycle content follow the cycle gate in the audit log.
     let cycle_content =

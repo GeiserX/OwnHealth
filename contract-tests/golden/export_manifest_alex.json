@@ -63,6 +63,9 @@
   },
   "format": "string",
   "generated_at": "datetime_offset",
+  "left_out": {
+    "[]": "string"
+  },
   "missing_blobs": {
     "[]": "empty"
   },
