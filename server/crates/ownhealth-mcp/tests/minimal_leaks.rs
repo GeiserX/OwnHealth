@@ -30,6 +30,11 @@ use uuid::Uuid;
 /// A calendar date written with dashes, or as 8 digits on its own (`LN-20260914-AL9`).
 #[allow(clippy::unwrap_used)]
 static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]{4}-[0-9]{2}-[0-9]{2}|(?-u:\b[0-9]{8}\b)").unwrap());
+/// A complete UUID with a version and variant of RFC 9562. Its first block can be 8 digits that read as a date.
+#[allow(clippy::unwrap_used)]
+static UUID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}").unwrap()
+});
 /// The synthetic household, its slugs, its labs and the initials of the fixture's report key.
 #[allow(clippy::unwrap_used)]
 static WHO: LazyLock<Regex> = LazyLock::new(|| {
@@ -77,6 +82,15 @@ fn own_clock(s: &str, start: usize, at: &str) -> bool {
         || (!s[..start].contains('\n') && s[..start].ends_with("as of "))
 }
 
+/// Whether the match at `start..end` of `s` is part of a complete UUID that stands on its own: no letter,
+/// digit, `_` or `-` touches either end.
+fn in_uuid(s: &str, start: usize, end: usize) -> bool {
+    let joined = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    UUID.find_iter(s).any(|u| {
+        u.start() <= start && end <= u.end() && !s[..u.start()].ends_with(joined) && !s[u.end()..].starts_with(joined)
+    })
+}
+
 /// The text around a match, so a report stays short.
 fn around(s: &str, start: usize, end: usize) -> String {
     let from = s[..start].char_indices().rev().nth(40).map_or(0, |(i, _)| i);
@@ -106,6 +120,9 @@ fn leaks(v: &Value, today: &str, at: &str, out: &mut Vec<String>) {
                 return leaks(&inner, today, &format!("{at}~"), out);
             }
             for m in DATE.find_iter(s) {
+                if in_uuid(s, m.start(), m.end()) {
+                    continue;
+                }
                 let format = if m.as_str().len() == 8 { "%Y%m%d" } else { "%Y-%m-%d" };
                 if chrono::NaiveDate::parse_from_str(m.as_str(), format).is_err() {
                     continue;
@@ -1049,6 +1066,56 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
         expect_error(label, ccl.call_tool(tool, args).await?);
     }
     Ok(errors)
+}
+
+/// The dates the scan reports in one text, without the text around them.
+fn dates_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    leaks(&json!({"text": text}), "2026-10-20", "t", &mut out);
+    out.iter()
+        .filter_map(|l| l.strip_prefix("date \"")?.split('"').next().map(str::to_string))
+        .collect()
+}
+
+/// The first block of this random UUID reads as a date in the year 6944 (#552).
+const DATE_LIKE_UUID: &str = "69440111-ecbe-4c59-89c4-68d45e3a2782";
+
+#[test]
+fn the_date_scan_reads_no_date_in_a_complete_uuid() {
+    for text in [
+        DATE_LIKE_UUID.to_string(),
+        DATE_LIKE_UUID.to_uppercase(),
+        format!("https://health.example/review/{DATE_LIKE_UUID}"),
+        format!("Items {DATE_LIKE_UUID}, {DATE_LIKE_UUID}."),
+    ] {
+        assert_eq!(dates_in(&text), Vec::<String>::new(), "{text}");
+    }
+}
+
+#[test]
+fn the_date_scan_still_reports_a_real_date_next_to_a_uuid() {
+    for text in [
+        "LN-20260914-AL9".to_string(),
+        format!("20260914 {DATE_LIKE_UUID}"),
+        format!("review/{DATE_LIKE_UUID}?file=lab-20260914.pdf"),
+        format!("item-20260914 of {DATE_LIKE_UUID}"),
+    ] {
+        assert_eq!(dates_in(&text), ["20260914"], "{text}");
+    }
+    assert_eq!(dates_in(&format!("{DATE_LIKE_UUID} on 2026-09-14")), ["2026-09-14"]);
+    // Not a complete, well-formed UUID on its own: cut short, too long, no such version, no such variant, or
+    // part of a longer name.
+    for text in [
+        "69440111-ecbe-4c59-89c4",
+        "69440111-ecbe-4c59-89c4-68d45e3a278",
+        "69440111-ecbe-4c59-89c4-68d45e3a27820",
+        "69440111-ecbe-0c59-89c4-68d45e3a2782",
+        "69440111-ecbe-4c59-19c4-68d45e3a2782",
+        "LN-69440111-ecbe-4c59-89c4-68d45e3a2782",
+        "69440111-ecbe-4c59-89c4-68d45e3a2782-AL9",
+    ] {
+        assert_eq!(dates_in(text), ["69440111"], "{text}");
+    }
 }
 
 fn assert_no_leaks(payloads: &[(String, Value)], today: &str) {
