@@ -82,6 +82,19 @@ async fn limits_release_1_0_6_stored_judge_only_the_person_they_fit() -> anyhow:
         // the men's range was sent too
         expected.insert(format!("{file}-first-of-two"), judged("N", None, Some(80.0)));
     }
+    // the first start after the upgrade queues the re-derivation that puts them right
+    {
+        let mut tx = db.pool.begin().await?;
+        ownhealth_normalize::enqueue_outdated(&mut tx).await?;
+        let queued: bool = sqlx::query_scalar(
+            "select exists (select 1 from job j join profile p on j.payload->>'profile_id' = p.id::text \
+             where p.slug = 'alex' and j.kind = 'normalize.rederive' and j.state = 'queued')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        assert!(queued, "a start after the upgrade queued no re-derivation");
+        tx.rollback().await?;
+    }
     for pass in ["first", "second", "third"] {
         let mut tx = db.pool.begin().await?;
         ownhealth_normalize::rederive(&mut tx, None, None).await?;
