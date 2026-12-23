@@ -34,6 +34,7 @@ begin
       where w.profile_id = old.profile_id and w.restored_at is not null
         and w.id::text = current_setting('ownhealth.genome_restored', true)
         and f.dataset_id = old.dataset_id and upper(btrim(f.gene)) = upper(btrim(old.gene))
+        and btrim(old.gene) <> ''
     ) then
       frozen := frozen || 'carrier'::text;
     end if;

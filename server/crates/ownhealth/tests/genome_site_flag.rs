@@ -4,8 +4,9 @@
 use ownhealth::app::start;
 use ownhealth_core::Runtime;
 use ownhealth_core::demo::create_rivera_family;
+use ownhealth_core::lock_set::{RowMode, lock_profile};
 use ownhealth_core::testing::TestDb;
-use ownhealth_genome::{fact_id, synthetic};
+use ownhealth_genome::{fact_id, ingest, synthetic};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -310,5 +311,85 @@ async fn the_first_start_withholds_a_childs_carrier_state_stored_before_the_rule
             ]
         );
     }
+    Ok(())
+}
+
+/// Another process deletes the person while this one starts. A deletion takes the person's row first, then the
+/// findings, then the review items. The check at the start waits for it before it changes a review item, so the
+/// two never wait for each other.
+#[tokio::test]
+async fn the_check_at_the_start_waits_for_a_deletion_of_the_person() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
+    let sam: Uuid = {
+        let mut c = db.pool.acquire().await?;
+        let fam = create_rivera_family(&mut c, "Rivera").await?;
+        let sam = fam.profile("sam");
+        let name = "genome-facts.json";
+        synthetic::seed_genome(&mut c, &rt.blobs, fam.household_id, sam, &genome(), &[], name, None).await?;
+        sam
+    };
+    stored_as(&db.pool, false).await?;
+    // an open alert on the finding that the check withholds
+    let event: Uuid = sqlx::query_scalar(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+         carrier, old, new, release_from, release_to, alerted, fact_id) select $1, id, 999001, \
+         'significance_changed', 'CYP2C19', false, false, false, '{}', '{\"class\": \"plp\", \"stars\": 2}', \
+         '2026-10-05', '2026-10-12', true, $2 from genome_dataset where profile_id = $1 returning id",
+    )
+    .bind(sam)
+    .bind(fact_id("pgx", "CYP2C19", "CYP2C19"))
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, ref_table, ref_id, payload) \
+         select household_id, id, 'genome_reinterpretation', 'genome_event', $2, $3 from profile where id = $1",
+    )
+    .bind(sam)
+    .bind(event)
+    .bind(json!({"event_id": event, "withheld": false, "unconfirmed": false, "summary": NAMED_ALERT}))
+    .execute(&db.pool)
+    .await?;
+
+    let mut deletion = db.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *deletion)
+        .await?;
+    assert!(lock_profile(&mut deletion, sam, RowMode::Update).await?);
+    for sql in [
+        "delete from genome_event where profile_id = $1",
+        "delete from genome_finding where profile_id = $1",
+    ] {
+        sqlx::query(sql).bind(sam).execute(&mut *deletion).await?;
+    }
+    let pool = db.pool.clone();
+    let check = tokio::spawn(async move { ingest::recheck_stored_flags(&pool).await });
+    let mut waits = false;
+    while !waits && !check.is_finished() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        waits = sqlx::query_scalar(
+            "select exists (select from pg_stat_activity where datname = current_database() \
+             and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(&db.pool)
+        .await?;
+    }
+    let deleted = sqlx::query("delete from review_item where profile_id = $1")
+        .bind(sam)
+        .execute(&mut *deletion)
+        .await;
+    if deleted.is_ok() {
+        deletion.commit().await?;
+    } else {
+        deletion.rollback().await?;
+    }
+    let checked = check.await?;
+    assert!(
+        deleted.is_ok() && checked.is_ok(),
+        "the check and the deletion waited for each other: {deleted:?} {checked:?}"
+    );
+    assert!(waits, "the check did not wait for the deletion");
     Ok(())
 }

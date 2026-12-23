@@ -4,6 +4,8 @@
 
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use ownhealth_api::ApiError;
+use ownhealth_api::routes::auth::Fail;
 use ownhealth_api::routes::genome;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Principal, set_genome_switches};
@@ -585,10 +587,8 @@ impl Env {
     }
 }
 
-fn says_busy(answer: &Result<Value, ownhealth_api::ApiError>) -> bool {
-    answer
-        .as_ref()
-        .is_err_and(|e| e.status == StatusCode::SERVICE_UNAVAILABLE && e.code == "busy")
+fn says_busy(e: &ApiError) -> bool {
+    e.status == StatusCode::SERVICE_UNAVAILABLE && e.code == "busy"
 }
 
 /// A guardian withdraws a finding while a second file of the child is being imported. The answer is "busy" and
@@ -619,7 +619,7 @@ async fn a_withdrawal_during_an_import_misses_no_imported_copy() -> R {
     );
     let page = e.childs_page().await?;
     assert_eq!(ids(&page), Vec::<&str>::new(), "{page}");
-    assert!(says_busy(&first), "{first:?}");
+    assert!(matches!(&first, Err(Fail::Api(e)) if says_busy(e)), "{first:?}");
     assert_eq!(saved, 0);
 
     let withdrawal: Uuid = sqlx::query_scalar("select id from genome_finding_withdrawal")
@@ -638,7 +638,7 @@ async fn a_withdrawal_during_an_import_misses_no_imported_copy() -> R {
     assert_eq!(e.carrier_flags(&other).await?, [false, false, false]);
     assert_eq!(ids(&e.childs_page().await?).len(), 2);
     assert!(
-        says_busy(&first.map_err(ownhealth_api::ApiError::from)),
+        first.map_err(ApiError::from).is_err_and(|e| says_busy(&e)),
         "the restore did not wait for the import"
     );
     assert_eq!(still_open, 1);
