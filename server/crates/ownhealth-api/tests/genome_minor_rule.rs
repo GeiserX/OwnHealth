@@ -326,7 +326,7 @@ impl Env {
             for entry in list.filter_map(Value::as_object_mut) {
                 n += 1;
                 for time in ["ts", "first_ts", "last_ts"] {
-                    entry.remove(time);
+                    entry.shift_remove(time);
                 }
                 for ids in ["resource_ids", "src_ids"] {
                     if let Some(ids) = entry.get_mut(ids) {

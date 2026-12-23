@@ -59,8 +59,8 @@ pub fn show_for_a_minor(entry: &mut Value, resource_type: Option<&str>) {
         });
     }
     if let Some(withheld) = entry.get_mut("withheld").and_then(Value::as_object_mut) {
-        withheld.remove("minor_rule");
-        withheld.remove("sensitive");
+        withheld.shift_remove("minor_rule");
+        withheld.shift_remove("sensitive");
     }
 }
 
