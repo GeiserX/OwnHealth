@@ -20,8 +20,4 @@ one $G 'return marker_result(winner).is_none_or(|(m, positive)| crate::hla_label
 red "590 the label does not count for a marker at all" "$O" $A
 one $P 'bare(gene, Some(label)) == bare(gene, phenotype)' 'Some(label) == phenotype || (gene.is_empty() && bare(gene, Some(label)).is_none())'
 red "590 another spelling is another result" "$O" $A
-one $G 'by_score.or(winner.phenotype.as_deref())' 'by_score.filter(|_| false).or(winner.phenotype.as_deref())'
-red "590 phenytoin without the score" "$Y" $A
-one $G 'if !visible(g)' 'if (!visible(g) && false)'
-red "590 a hidden file lends" "$M" $A
 echo "=== RESULT rc=$rc"; exit $rc

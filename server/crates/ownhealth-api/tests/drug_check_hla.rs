@@ -1691,3 +1691,79 @@ async fn a_phenytoin_text_fits_the_score() -> R {
     }
     Ok(())
 }
+
+/// Two files can give the same phenotype with another score, and so another dose. The text of one is never quoted for
+/// the result of the other, also when the other has no text that fits.
+#[tokio::test]
+async fn a_text_stays_with_the_result_of_its_own_file() -> R {
+    for (drug, fact, scores) in [("codeine", cyp2d6(), [1.0, 0.5]), ("phenytoin", cyp("alt"), [1.0, 1.5])] {
+        let scored = |score: f64| {
+            let mut fact = fact.clone();
+            fact["value"]["phenotype"] = json!("Intermediate Metabolizer");
+            fact["value"]["activity_score"] = json!(score);
+            fact
+        };
+        for (version, label) in [
+            ("2026-12", "Normal Metabolizer"),
+            ("2026-06", "Normal Metabolizer"),
+            ("2026-06", "Intermediate Metabolizer"),
+        ] {
+            let one = labelled_file(&scored(scores[0]), drug, "high", "Text one", version, Some(label));
+            let other_label = Some("Intermediate Metabolizer");
+            let two = labelled_file(&scored(scores[1]), drug, "medium", "Text two", "2026-09", other_label);
+            for in_order in [true, false] {
+                let e = Asked::new().await?;
+                // phenytoin also reads this marker
+                e.seed(&text_file(
+                    &hla("HLA-B*15:02", false),
+                    "another-drug",
+                    "high",
+                    "Other text",
+                    "2026-03",
+                ))
+                .await?;
+                let [a, b] = seed_two(&e, [&one, &two], in_order).await?;
+                let (out, _) = e.ask(drug).await?;
+                let what = format!("{drug} {version} {label}, in order {in_order}: {out}");
+                let results = out["pgx"].as_array().into_iter().flatten();
+                let results: Vec<_> = results.filter(|r| r["src"] == *a || r["src"] == *b).collect();
+                assert_eq!(results.len(), 2, "{what}");
+                for (text, based_on) in file_quotes(&out) {
+                    let own = if text == "Text one" { &a } else { &b };
+                    assert_eq!(based_on, json!([own]), "{text}: {what}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two files spell one phenotype in two ways. It is one result, so the older text that fits is still found.
+#[tokio::test]
+async fn another_spelling_of_the_result_hides_no_older_text() -> R {
+    let mut spelled = cyp2d6();
+    spelled["value"]["phenotype"] = json!("CYP2D6 Poor Metabolizer");
+    let old = labelled_file(
+        &spelled,
+        "codeine",
+        "medium",
+        "Older text",
+        "2026-09",
+        Some("Poor Metabolizer"),
+    );
+    let wrong = Some("Normal Metabolizer");
+    let new = labelled_file(&cyp2d6(), "codeine", "high", "Newer text", "2026-12", wrong);
+    for in_order in [true, false] {
+        let e = Asked::new().await?;
+        let [a, b] = seed_two(&e, [&old, &new], in_order).await?;
+        let (out, _) = e.ask("codeine").await?;
+        assert_eq!(file_quotes(&out), [("Older text", json!([b, a]))], "{in_order}: {out}");
+        let (found, _) = e.listed().await?;
+        assert_eq!(
+            (&found["src"], &found["guidance_src"]),
+            (&json!(b), &json!(a)),
+            "{in_order}: {found}"
+        );
+    }
+    Ok(())
+}
