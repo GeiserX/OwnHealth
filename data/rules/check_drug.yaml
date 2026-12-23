@@ -75,13 +75,13 @@ templates:
   drug.lim.pgx_conflict:
     en: "The genome files disagree on {genes}. Each result is shown with its source and confidence. A clinical test is needed to confirm which one applies."
     es: "Los archivos genómicos no coinciden en {genes}. Cada resultado se muestra con su fuente y su confianza. Hace falta una prueba clínica para confirmar cuál corresponde."
-    de: "Die Genomdateien stimmen bei {genes} nicht überein. Jedes Ergebnis wird mit Quelle und Zuverlässigkeit gezeigt. Ein klinischer Test muss bestätigen, welches zutrifft."
+    de: "Die Genomdateien stimmen bei {genes} nicht überein. Jedes Ergebnis wird mit Quelle und Zuverlässigkeit gezeigt. Zur Bestätigung, welches zutrifft, ist ein klinischer Test erforderlich."
     fr: "Les fichiers génomiques ne concordent pas pour {genes}. Chaque résultat est affiché avec sa source et sa fiabilité. Un test clinique est nécessaire pour confirmer lequel s'applique."
     ca: "Els fitxers genòmics no coincideixen en {genes}. Cada resultat es mostra amb la seva font i confiança. Cal una prova clínica per confirmar quin correspon."
     it: "I file genomici non concordano su {genes}. Ogni risultato è mostrato con la sua fonte e affidabilità. È necessario un test clinico per confermare quale si applica."
     pt: "Os ficheiros genómicos não coincidem em {genes}. Cada resultado é mostrado com a sua fonte e confiança. É necessário um teste clínico para confirmar qual se aplica."
   drug.lim.pgx_other_text:
-    en: "The results for {genes} do not lead to the same CPIC text. The text for the usual dose is quoted only when every result leads to it."
+    en: "For {genes}, the CPIC text is not the same for every result. The text for the usual dose is quoted only when every result leads to it."
     es: "Los resultados de {genes} no llevan al mismo texto de CPIC. El texto de la dosis habitual solo se cita cuando todos los resultados llevan a él."
     de: "Die Ergebnisse für {genes} führen nicht zum gleichen CPIC-Text. Der Text zur üblichen Dosis wird nur zitiert, wenn alle Ergebnisse zu ihm führen."
     fr: "Les résultats pour {genes} ne mènent pas au même texte du CPIC. Le texte de la dose habituelle n'est cité que si tous les résultats y mènent."
