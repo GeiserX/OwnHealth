@@ -26,14 +26,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
+use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission, get_profile};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::cycle_reach::ReviewBatch;
 use ownhealth_core::family::intake;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
-use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown};
+use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown, is_minor_now};
+use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
     opens_document_in, opens_review_documents, rederive_row_withheld, shows_household_items, visible,
@@ -205,6 +206,17 @@ async fn item_out(
             return Ok(None);
         };
         out.insert("payload".into(), payload);
+    }
+    // the error of a minor's failed genome import names no single fact, as in GET /api/jobs (#561)
+    if item.kind == "job_failed"
+        && item.payload["kind"] == GENOME_JOB
+        && let Some(error) = item.payload["error"].as_str()
+        && let Some(id) = item.profile_id
+        && let Some(profile) = get_profile(&mut *conn, id).await?
+        && is_minor_now(&mut *conn, &profile).await?
+        && let Some(payload) = out.get_mut("payload")
+    {
+        payload["error"] = json!(error_for_a_minor(error));
     }
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
         if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {

@@ -199,6 +199,56 @@ impl Env {
         Ok(items.iter().map(words).collect())
     }
 
+    /// A genome file with a control character in the summary of one gene's fact, imported for the person: the
+    /// error it ends with, stored as a failed job and its inbox item store it.
+    async fn failed_import(&self, slug: &str, mut doc: Value, gene: &str) -> anyhow::Result<String> {
+        for fact in doc["facts"].as_array_mut().into_iter().flatten() {
+            if fact["gene"] == gene {
+                fact["summary"] = json!("a made-up \u{1} summary");
+            }
+        }
+        let (house, person) = (self.fam.household_id, self.fam.profile(slug));
+        let mut tx = self.db.pool.begin().await?;
+        let read = synthetic::seed_genome(&mut tx, &self.rt.blobs, house, person, &doc, &[], "a.json", None).await;
+        tx.rollback().await?;
+        let error = format!("ValueError: {}", read.err().map(|e| e.to_string()).unwrap_or_default());
+        assert!(error.contains("control characters are not allowed"), "{error}");
+        let job: i64 = sqlx::query_scalar(
+            "insert into job (kind, payload, state, last_error) values ('import.genome_facts', \
+             jsonb_build_object('profile_id', $1::text, 'filename', 'a.json'), 'dead', $2) returning id",
+        )
+        .bind(person.to_string())
+        .bind(&error)
+        .fetch_one(&self.db.pool)
+        .await?;
+        sqlx::query(
+            "insert into review_item (household_id, profile_id, kind, payload) values ($1, $2, 'job_failed', $3)",
+        )
+        .bind(house)
+        .bind(person)
+        .bind(json!({"job_id": job, "kind": "import.genome_facts", "attempts": 1, "error": error}))
+        .execute(&self.db.pool)
+        .await?;
+        Ok(error)
+    }
+
+    /// What the app tells the guardian about the person's failed import: the job, the inbox and the item.
+    async fn import_errors(&self, slug: &str) -> anyhow::Result<Vec<String>> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let (_, jobs) = self.app("alex", None, "/api/jobs").await?;
+        let uri = format!("/api/review?status=open&profile={slug}&kind=job_failed");
+        let (_, list) = self.app("alex", None, &uri).await?;
+        let item = &list["items"][0];
+        let (_, one) = self
+            .app("alex", None, &format!("/api/review/{}", text(&item["id"])))
+            .await?;
+        Ok(vec![
+            text(&jobs["jobs"][0]["last_error"]),
+            text(&item["payload"]["error"]),
+            text(&one["payload"]["error"]),
+        ])
+    }
+
     async fn born(&self, slug: &str, years_ago: u32) -> R {
         sqlx::query(
             "update profile set birth_date = (now() - make_interval(years => $2, days => 2))::date where id = $1",
@@ -499,6 +549,33 @@ async fn a_child_with_a_hidden_result_and_one_without_get_the_same_answers() -> 
         differ.len(),
         differ.join("\n")
     );
+    Ok(())
+}
+
+/// The error of a child's failed import says the same whether the fact at fault is hidden or not, and an adult's
+/// names the fact.
+#[tokio::test]
+async fn a_failed_import_of_a_child_names_no_single_fact() -> R {
+    let mut told = Vec::new();
+    for gene in ["APOE", "TPMT"] {
+        let e = env().await?;
+        let stored = e.failed_import("lucia", synthetic::lucia_facts(), gene).await?;
+        assert!(stored.contains("$.facts["), "{stored}");
+        let errors = e.import_errors("lucia").await?;
+        for error in &errors {
+            assert!(!error.contains("$.facts["), "{gene}: {error}");
+            assert!(
+                error.contains(ownhealth_genome::ingest::MINOR_FACT_PROBLEM),
+                "{gene}: {error}"
+            );
+        }
+        told.push(errors);
+    }
+    assert_eq!(told[0], told[1]);
+
+    let e = env().await?;
+    let stored = e.failed_import("alex", synthetic::alex_facts(), "CYP2C19").await?;
+    assert_eq!(e.import_errors("alex").await?, [stored.clone(), stored.clone(), stored]);
     Ok(())
 }
 

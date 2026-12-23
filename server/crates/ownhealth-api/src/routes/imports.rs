@@ -38,6 +38,7 @@ use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
 pub use ownhealth_devices::WEARABLE_JOBS;
 use ownhealth_genome::clinvar::is_minor_now;
+use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
 use ownhealth_mcp::review_shown::{JobReader, job_reader};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -429,8 +430,6 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     .await
 }
 
-const GENOME_JOB: &str = "import.genome_facts";
-
 /// A job's filename, error and result, left out of what the caller is shown.
 fn withhold(j: &mut Value) {
     j["result"] = Value::Null;
@@ -439,9 +438,10 @@ fn withhold(j: &mut Value) {
 }
 
 /// The summary of a genome import counts every fact of the file, the ones the minor rule keeps back too
-/// (#561). For a minor only the document stays in it. The person is a minor when the job's profile or the
+/// (#561), and its error can name one. For a minor only the document stays in the summary, and the error says
+/// nothing of a single fact ([`error_for_a_minor`]). The person is a minor when the job's profile or the
 /// profile the file is on now is one.
-async fn withhold_genome_counts(conn: &mut PgConnection, j: &mut Value) -> Result<(), Error> {
+async fn withhold_genome_details(conn: &mut PgConnection, j: &mut Value) -> Result<(), Error> {
     let own = j["profile_id"].as_str().and_then(|p| Uuid::parse_str(p).ok());
     let doc = j["result"]["document_id"]
         .as_str()
@@ -455,7 +455,12 @@ async fn withhold_genome_counts(conn: &mut PgConnection, j: &mut Value) -> Resul
         if let Some(profile) = get_profile(&mut *conn, id).await?
             && is_minor_now(&mut *conn, &profile).await?
         {
-            j["result"] = json!({"document_id": j["result"]["document_id"]});
+            if !j["result"].is_null() {
+                j["result"] = json!({"document_id": j["result"]["document_id"]});
+            }
+            if let Some(error) = j["last_error"].as_str().map(error_for_a_minor) {
+                j["last_error"] = json!(error);
+            }
             break;
         }
     }
@@ -473,8 +478,8 @@ async fn withhold_genome_counts(conn: &mut PgConnection, j: &mut Value) -> Resul
 ///   review list hides). A job whose document is gone, or is on a profile the caller cannot read with
 ///   that scope, shows none of them; so does a PDF job that names no document. A structured job whose
 ///   document does not exist yet shows its filename and error with read:records on its profile.
-/// - a genome import: as it is, but for a minor its result names the document only
-///   ([`withhold_genome_counts`]).
+/// - a genome import: as it is, but for a minor its result names the document only, and its error names no
+///   single fact ([`withhold_genome_details`]).
 /// - a [`WEARABLE_JOBS`] job: read:wearables on its profile; a DICOM import: read:records.
 ///
 /// A response that shows a job's filename, error or result writes one read audit row per profile it
@@ -587,8 +592,8 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                 }
             }
         }
-        if j["kind"] == GENOME_JOB && !j["result"].is_null() {
-            withhold_genome_counts(&mut tx, j).await?;
+        if j["kind"] == GENOME_JOB && !(j["result"].is_null() && j["last_error"].is_null()) {
+            withhold_genome_details(&mut tx, j).await?;
         }
         // A filename names a document, an error can quote it, and a result can expose health data. A
         // job that shows none of them (an unfinished poll, a withheld job) is no read.
