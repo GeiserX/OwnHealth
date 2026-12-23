@@ -1413,8 +1413,9 @@ async fn diff_dataset(
 }
 
 /// The open alerts of events that became sensitive after they were raised say what a new one would: a withheld
-/// result changed, unless the person shows sensitive results.
-pub(crate) async fn withhold_alerts(conn: &mut PgConnection, events: &[Uuid]) -> Result<()> {
+/// result changed, unless the person shows sensitive results. `minors_only`: the events tell a carrier state,
+/// which is withheld from a child's guardians alone.
+pub(crate) async fn withhold_alerts(conn: &mut PgConnection, events: &[Uuid], minors_only: bool) -> Result<()> {
     if events.is_empty() {
         return Ok(());
     }
@@ -1430,7 +1431,7 @@ pub(crate) async fn withhold_alerts(conn: &mut PgConnection, events: &[Uuid]) ->
             continue;
         };
         let aom = majority(&mut *conn, profile.household_id).await?;
-        if profile.genome_sensitive_ui && !profile.is_minor(today(), aom) {
+        if (minors_only || profile.genome_sensitive_ui) && !profile.is_minor(today(), aom) {
             continue;
         }
         // only the words change, and only while the item is still about this event

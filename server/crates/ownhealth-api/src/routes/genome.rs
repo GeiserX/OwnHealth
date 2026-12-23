@@ -406,9 +406,11 @@ async fn finding_writer(
         )
         .into());
     }
-    let perm = Caller(principal.clone())
-        .require(&mut *tx, p, Some("read:genome"), Some("write"))
-        .await?;
+    let caller = Caller(principal.clone());
+    let perm = caller.require(&mut *tx, p, Some("read:genome"), Some("write")).await?;
+    ownhealth_genome::withdrawal::lock_person(&mut *tx, perm.profile.id).await?;
+    // what was read before the wait may have changed
+    let perm = caller.require(&mut *tx, p, Some("read:genome"), Some("write")).await?;
     let gate = gate(rt, &mut *tx, &perm, principal).await?;
     // Apply the same effective-row selection as the overview: a lower-confidence sensitive source
     // does not block withdrawing or restoring a higher-confidence normal row, while effectively

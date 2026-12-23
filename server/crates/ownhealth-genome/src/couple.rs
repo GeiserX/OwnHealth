@@ -342,7 +342,7 @@ async fn unread_structural(
             if read.contains(&stored_id(f)) {
                 continue;
             }
-            let (sensitive, ..) = crate::ingest::sensitivity_flags(f);
+            let sensitive = crate::ingest::sensitive_fact(f);
             *out.entry(gene).or_default() |= sensitive;
         }
     }

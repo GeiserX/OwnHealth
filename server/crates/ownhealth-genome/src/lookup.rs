@@ -649,8 +649,8 @@ fn gate_at(gate: &Gate, chrom: &str, pos: i64, end: i64) -> Gate {
 
 /// Like [`crate::withheld_reason`], but not for a site the finding cites: a lookup gates each site by itself.
 fn withheld_by_label(r: &FindingRow, gate: &Gate) -> bool {
-    let (sensitive, ..) = label_flags(&r.fact.0);
-    (gate.minor && (sensitive || r.adult_onset || r.carrier)) || (sensitive && !gate.sensitive)
+    let (sensitive, adult_onset, carrier) = label_flags(&r.fact.0);
+    (gate.minor && (sensitive || adult_onset || carrier)) || (sensitive && !gate.sensitive)
 }
 
 fn span_reason(gate: &Gate) -> Option<&'static str> {

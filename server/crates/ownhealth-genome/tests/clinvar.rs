@@ -1938,15 +1938,15 @@ async fn a_release_where_nothing_is_carried_is_still_the_baseline() -> R {
     Ok(())
 }
 
-/// A minor's finding that carries no sensitive or carrier flag still gets no clinvar_now when its
-/// ClinVar record sits in a carrier-panel gene or ClinVar files it under a sensitive gene: the minor
-/// rule withholds the record as it withholds its event.
+/// A minor's finding that carries no sensitive or carrier flag still gets no clinvar_now when ClinVar files
+/// its record under a sensitive gene: the minor rule withholds the record as it withholds its event. One that
+/// sits in a carrier-panel gene is withheld itself.
 #[tokio::test]
 async fn a_minor_sees_no_clinvar_now_for_a_sensitive_or_carrier_record() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
-    // Two plain trait findings, so nothing flags their rows: SYNTH7 inside the CFTR span, SYNTH3 in
-    // no carrier or sensitive span.
+    // Two trait findings: SYNTH7 inside the CFTR span, so its row has the carrier flag; SYNTH3 in no carrier or
+    // sensitive span, so nothing flags its row.
     let trait_at = |gene: &str, chrom: &str, pos: i64, vid: i64| {
         let site = json!({"chrom": chrom, "pos": pos, "ref": "C", "alt": "T", "clinvar_variation_id": vid,
                           "vrs_id": synthetic::vrs_id(chrom, pos, "C", "T"),
@@ -1997,12 +1997,13 @@ async fn a_minor_sees_no_clinvar_now_for_a_sensitive_or_carrier_record() -> R {
         v.sort();
         v
     };
-    // Without the minor rule both are shown (the sensitive one needs the switch); under it neither,
-    // even with the sensitive switch on.
+    // Without the minor rule both records are shown (the sensitive one needs the switch). Under it SYNTH7 is not
+    // listed at all and SYNTH3 has no record, even with the sensitive switch on.
+    let minors = vec![("SYNTH3".to_string(), false)];
     assert_eq!(sorted(shown(&mut c, Gate::new(true, false)).await?), both(true, true));
     assert_eq!(sorted(shown(&mut c, Gate::new(false, false)).await?), both(true, false));
-    assert_eq!(sorted(shown(&mut c, Gate::new(true, true)).await?), both(false, false));
-    assert_eq!(sorted(shown(&mut c, Gate::new(false, true)).await?), both(false, false));
+    assert_eq!(sorted(shown(&mut c, Gate::new(true, true)).await?), minors);
+    assert_eq!(sorted(shown(&mut c, Gate::new(false, true)).await?), minors);
     Ok(())
 }
 

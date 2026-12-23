@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
-use ownhealth_core::access::Permission;
+use ownhealth_core::access::{Permission, get_profile, majority};
 use ownhealth_core::lifecycle::visible_sql;
 use ownhealth_core::pyjson::{f32_json, py_isoformat_utc};
 use ownhealth_core::{Error, Result};
@@ -27,6 +27,8 @@ use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
+use crate::carrier::{FileFacts, has_unknown_phase};
+use crate::clinvar::PLP_CATEGORIES;
 use crate::is_unread;
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
@@ -104,6 +106,11 @@ pub struct FindingRow {
     pub db_versions: Json<Value>,
     pub sample_id: String,
     pub imported_at: DateTime<Utc>,
+    pub subject: Json<Value>,
+    pub qc: Json<Value>,
+    /// Set by the read: it rests on two variants of one gene that may sit on the same copy of it.
+    #[sqlx(skip)]
+    pub unknown_phase: bool,
     /// Set by the dedupe: how many sources hold this fact id.
     #[sqlx(skip)]
     pub n_sources: usize,
@@ -155,7 +162,7 @@ pub fn withheld_reason(row: &FindingRow, gate: &Gate) -> Option<&'static str> {
 const FINDING_COLUMNS: &str = "select f.id, f.dataset_id, f.fact_id, f.category, f.gene, f.rsid, f.hgvs, \
      f.diplotype, f.phenotype, cast(f.activity_score as float8) as activity_score, f.zygosity, f.evidence, \
      f.confidence, f.call_state, f.verification_status, f.sensitive, f.adult_onset, f.carrier, f.status, f.src_id, \
-     f.fact, d.assay, d.owngenome_version, d.db_versions, d.sample_id, d.imported_at from genome_finding f \
+     f.fact, d.assay, d.owngenome_version, d.db_versions, d.sample_id, d.imported_at, d.subject, d.qc from genome_finding f \
      join genome_dataset d on d.id = f.dataset_id where f.profile_id = $1 and d.status <> 'retracted'";
 
 /// The rows with each gene as HGNC writes it, whatever spelling its file used: `C9ORF72` and `C9orf72` in two
@@ -165,6 +172,16 @@ fn one_spelling(mut rows: Vec<FindingRow>) -> Vec<FindingRow> {
         r.gene = r.gene.as_deref().map(|g| crate::schema::hgnc_case(&g.to_uppercase()));
     }
     rows
+}
+
+/// [`has_unknown_phase`] for a row, by the rows of its own facts file.
+fn unknown_phase(r: &FindingRow, rows: &[FindingRow]) -> bool {
+    if !PLP_CATEGORIES.contains(&r.category.as_str()) || r.carrier {
+        return false;
+    }
+    let same_file = rows.iter().filter(|o| o.dataset_id == r.dataset_id);
+    let file = FileFacts::new(&r.subject.0, &r.qc.0, same_file.map(|o| &o.fact.0).collect());
+    has_unknown_phase(&r.fact.0, &file)
 }
 
 /// Every finding row of the profile visible at as_of, with its dataset's columns, ungated. A finding
@@ -182,11 +199,15 @@ pub async fn visible_rows(
         visible_sql("f", "$2"),
         not_withdrawn_sql("f", "$2", on_file)
     );
-    let rows = sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
+    let mut rows = sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(known_at)
         .fetch_all(conn)
         .await?;
+    let unknown: Vec<bool> = rows.iter().map(|r| unknown_phase(r, &rows)).collect();
+    for (r, unknown) in rows.iter_mut().zip(unknown) {
+        r.unknown_phase = unknown;
+    }
     Ok(one_spelling(rows))
 }
 
@@ -487,6 +508,11 @@ fn prs_refusal(value: &Value) -> Option<&'static str> {
     (!inside).then_some("ancestry_outside_evaluation")
 }
 
+/// The note on a finding that rests on two variants of one gene. It names neither the other finding nor its
+/// site, which may be withheld from this reader.
+const PHASE_UNKNOWN: &str = "The file reports another pathogenic or likely pathogenic variant in this gene. It is \
+     not known whether the two sit on the same copy of the gene or on different copies.";
+
 /// The note a rare P/LP typed on a chip carries: unconfirmed, with the PPV figure and its source.
 fn chip_note(row: &FindingRow) -> Value {
     if CHIP_ASSAYS.contains(&row.assay.as_str()) && UNCONFIRMED_ON_CHIP.contains(&row.category.as_str()) {
@@ -689,7 +715,7 @@ pub fn finding_out(row: &FindingRow) -> Value {
         .iter()
         .map(|t| untrusted_fact_text(Some(t)))
         .collect();
-    json!({
+    let mut out = json!({
         "id": row.fact_id,
         "category": row.category,
         "gene": row.gene,
@@ -724,7 +750,11 @@ pub fn finding_out(row: &FindingRow) -> Value {
         "prs": prs,
         "chip_note": chip_note(row),
         "src": row.src_id,
-    })
+    });
+    if row.unknown_phase {
+        out["phase_note"] = json!({"code": "phase_unknown", "text": PHASE_UNKNOWN});
+    }
+    out
 }
 
 fn rank(list: &[&str], v: &str) -> usize {
@@ -1131,6 +1161,13 @@ const CPIC_GUIDELINE_GENES: [&str; 31] = [
     "RYR1", "SLC6A4", "SLCO1B1", "TPMT", "UGT1A1", "VKORC1",
 ];
 
+/// Whether a drug-response call in `gene` (upper case) guides prescriptions, so that a child's guardians see it
+/// although the gene is on the carrier panel. CFTR is on CPIC's list too, for ivacaftor, but that call names the
+/// child's cystic fibrosis variant: with one copy it says that the child is a carrier, and guides no drug.
+pub(crate) fn is_guided_drug_gene(gene: &str) -> bool {
+    gene != "CFTR" && CPIC_GUIDELINE_GENES.contains(&gene)
+}
+
 struct CpicDrug {
     name: Option<String>,
     genes: Vec<String>,
@@ -1215,7 +1252,8 @@ pub fn actionable_call(f: &Value) -> bool {
 /// `genes`, else the CPIC snapshot pairs) plus any gene whose facts carry guidance for it. A gene with no
 /// PGx or HLA row is `not_assessed`, whatever its `coverage` says: a normal call is a row too, so a missing
 /// row is unknown, never a negative. A row that was not read is `not_assessed` too, with its `call_state`.
-/// Sensitive findings are never returned here.
+/// Sensitive findings are never returned here, and neither is one the minor rule withholds: its gene reads
+/// `not_assessed`, as a gene without a row does.
 pub async fn pgx_for_drug_with(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1231,11 +1269,17 @@ pub async fn pgx_for_drug_with(
         .iter()
         .map(|g| g.to_uppercase())
         .collect();
+    let profile = get_profile(&mut *conn, profile_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("profile {profile_id}")))?;
+    let minor = profile.is_minor(day_of(as_of), majority(&mut *conn, profile.household_id).await?);
+    let gate = Gate::new(false, minor);
     let datasets = current_datasets(&mut *conn, profile_id, as_of_bound(as_of)).await?;
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
     let rows: Vec<FindingRow> = dedupe(visible_rows(&mut *conn, profile_id, as_of_bound(as_of)).await?)
         .into_iter()
-        .filter(|r| ids.contains(&r.dataset_id) && (r.category == "pgx" || r.category == "hla") && !r.sensitive)
+        .filter(|r| ids.contains(&r.dataset_id) && (r.category == "pgx" || r.category == "hla"))
+        .filter(|r| withheld_reason(r, &gate).is_none())
         .collect();
     for r in &rows {
         let guidance = r.fact.0.get("drug_guidance").and_then(Value::as_array);
@@ -1491,6 +1535,9 @@ mod tests {
             db_versions: Json(json!({})),
             sample_id: "S1".into(),
             imported_at: DateTime::<Utc>::default(),
+            subject: Json(json!({})),
+            qc: Json(json!({})),
+            unknown_phase: false,
             n_sources: 1,
             guidance_cpic_version: None,
         };
