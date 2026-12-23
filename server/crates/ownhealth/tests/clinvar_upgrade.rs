@@ -7,9 +7,11 @@
 use std::collections::BTreeMap;
 
 use ownhealth_core::blobs::BlobStore;
-use ownhealth_core::demo::{as_of, seed_demo};
+use ownhealth_core::demo::{as_of, create_rivera_family, seed_demo};
 use ownhealth_core::migrate::{embedded, migrate};
 use ownhealth_core::testing::TestDb;
+use ownhealth_genome::{fact_id, synthetic};
+use serde_json::{Value, json};
 use sqlx::PgConnection;
 use sqlx::types::Uuid;
 
@@ -142,5 +144,192 @@ async fn a_030_database_migrates_diffs_clinvar_and_deletes_a_profile_with_every_
         .fetch_one(&mut *c)
         .await?;
     assert_eq!(left, 1, "Lucía's event stays");
+    Ok(())
+}
+
+/// The migration that lets a finding that shows be compared without one that is kept back (#600).
+const APART: i32 = 1906;
+/// The newest migration of the last release.
+const LAST_RELEASE: i32 = 1802;
+
+/// A made-up DPYD finding. The minor rule keeps a `carrier` one back.
+fn dpyd(category: &str, pos: i64, reference: &str, alt: &str) -> Value {
+    let vrs = synthetic::vrs_id("chr1", pos, reference, alt);
+    let key = if category == "pgx" { "DPYD" } else { vrs.as_str() };
+    let mut fact = json!({
+        "id": fact_id(category, "DPYD", key), "category": category, "gene": "DPYD",
+        "variants": [{"chrom": "chr1", "pos": pos, "ref": reference, "alt": alt, "vrs_id": vrs,
+                      "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+        "summary": "A made-up finding.", "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": "high", "basis": "synthetic"}, "sensitivity": {"level": "normal"}});
+    if category == "pgx" {
+        fact["value"] = json!({"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"});
+    } else {
+        fact["evidence"]["clinvar_stars"] = json!(2);
+        fact["condition"] = json!({"name": "A made-up condition", "inheritance": "AD"});
+    }
+    fact
+}
+
+/// A child's file as an app before migration 1906 left it. The finding that shows was told Pathogenic, then withdrawn
+/// and restored. In between, the hidden finding had the record as Benign, and that is the class on file. Returns
+/// what the guardian is told of the next release.
+async fn next_release_after(old_app: impl Fn(i32) -> bool, sites: bool, hidden: bool) -> anyhow::Result<Vec<Value>> {
+    ownhealth::register_lanes();
+    let db = TestDb::empty().await?;
+    let all = embedded()?;
+    let old: Vec<_> = all.iter().filter(|m| old_app(m.version)).cloned().collect();
+    migrate(&db.pool, &old).await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    let lucia = fam.profile("lucia");
+    let shown = dpyd("pgx", 97_450_058, "C", "T");
+    let other = dpyd("carrier", 97_515_787, "A", "C");
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"] = if hidden { json!([shown, other]) } else { json!([shown]) };
+    synthetic::seed_genome(&mut c, &blobs, fam.household_id, lucia, &doc, &[], "g.json", None).await?;
+    let dataset: Uuid = sqlx::query_scalar("update genome_dataset set clinvar_compared = '2026-10-02' returning id")
+        .fetch_one(&mut *c)
+        .await?;
+    sqlx::query(
+        "insert into genome_finding_withdrawal (profile_id, fact_id, reason, restored_at) \
+         values ($1, $2, 'a made-up reason', now())",
+    )
+    .bind(lucia)
+    .bind(shown["id"].as_str())
+    .execute(&mut *c)
+    .await?;
+    let event = "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+                 carrier, old, new, release_to, alerted) values ($1, $2, 900040, $3, 'DPYD', false, false, $4, $5, $6, \
+                 $7, true)";
+    let plp = json!({"class": "plp", "significance": "Pathogenic", "stars": 2});
+    let blb = json!({"class": "blb", "significance": "Benign", "stars": 2});
+    let mut told = vec![("upgraded_to_plp", false, json!({}), &plp, "2026-10-01")];
+    if hidden {
+        let mut was = plp.clone();
+        was["fact_id"] = other["id"].clone();
+        told.push(("downgraded_from_plp", true, was, &blb, "2026-10-02"));
+        sqlx::query(
+            "insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars) \
+             values ($1, '2026-10-02', 900040, 'DPYD', 'Benign', 2)",
+        )
+        .bind(dataset)
+        .execute(&mut *c)
+        .await?;
+    }
+    for (kind, carrier, was, new, day) in told {
+        sqlx::query(event)
+            .bind(lucia)
+            .bind(dataset)
+            .bind(kind)
+            .bind(carrier)
+            .bind(was)
+            .bind(new)
+            .bind(day)
+            .execute(&mut *c)
+            .await?;
+    }
+    if sites {
+        // the app of migration 1899 and later stored the place of each record
+        for table in ["clinvar_carried", "genome_event"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "update {table} set chrom = '1', pos = 97515787, ref_allele = 'A', alt_allele = 'C'"
+            )))
+            .execute(&mut *c)
+            .await?;
+        }
+        sqlx::query("update genome_event set pos = 97450058, ref_allele = 'C', alt_allele = 'T' where not carrier")
+            .execute(&mut *c)
+            .await?;
+    }
+    let mut kept = Vec::new();
+    for table in ["genome_event", "clinvar_carried", "genome_finding", "genome_dataset"] {
+        kept.push((table, rows(&mut c, table).await?));
+    }
+    drop(c);
+
+    let applied = migrate(&db.pool, &all).await?;
+    assert!(applied.contains(&APART), "{applied:?}");
+    // a connection from before the migration can hold plans for the old rows
+    db.pool.close().await;
+    let pool = sqlx::PgPool::connect(&db.url).await?;
+    let mut c = pool.acquire().await?;
+    for (table, before) in &kept {
+        let after = rows(&mut c, table).await?;
+        assert_eq!(after.len(), before.len(), "{table}");
+        for (before, after) in before.iter().zip(&after) {
+            for (column, was) in before.as_object().into_iter().flatten() {
+                assert_eq!(&after[column], was, "{table}.{column}");
+            }
+        }
+    }
+    for table in [
+        "clinvar_finding_baseline",
+        "clinvar_finding_state",
+        "genome_event_reader",
+    ] {
+        assert_eq!(
+            rows(&mut c, table).await?.len(),
+            0,
+            "{table}: the migration fills nothing"
+        );
+    }
+
+    let release = dir.path().join("next.vcf");
+    std::fs::write(
+        &release,
+        format!(
+            "{}1\t97450058\t900040\tC\tT\t.\t.\tCLNREVSTAT=criteria_provided,_multiple_submitters,_no_conflicts;\
+             CLNSIG=Uncertain_significance;GENEINFO=DPYD:1806\n",
+            HEAD.replace("20261005", "20261003")
+        ),
+    )?;
+    let report = ownhealth_genome::clinvar::diff_release(&pool, &blobs, &release).await?;
+    assert_eq!(report.datasets.len(), 1, "{report:?}");
+    let told = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select jsonb_build_array(e.release_from, e.release_to, e.kind, e.old, e.new, e.alerted, e.fact_id) \
+         from genome_event e where e.profile_id = $1 and not (e.sensitive or e.adult_onset or e.carrier) and not {} \
+         order by e.release_to",
+        ownhealth_genome::clinvar::other_reader_sql("e", true)
+    )))
+    .bind(lucia)
+    .fetch_all(&mut *c)
+    .await?;
+    drop(c);
+    pool.close().await;
+    Ok(told)
+}
+
+async fn rows(c: &mut PgConnection, table: &str) -> anyhow::Result<Vec<Value>> {
+    let sql =
+        format!("select to_jsonb(t) from {table} t order by to_jsonb(t) ->> 'id', to_jsonb(t) ->> 'variation_id'");
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_all(c).await?)
+}
+
+/// An upgrade from the version before migration 1906, and from the last release, changes no row that is on file. The
+/// first comparison after it tells a guardian the same with and without a hidden finding, although the older app
+/// kept one class for both.
+#[tokio::test]
+async fn the_first_comparison_after_the_upgrade_takes_nothing_from_a_hidden_finding() -> anyhow::Result<()> {
+    let before = |v: i32| v < APART;
+    let released = |v: i32| v <= LAST_RELEASE || SEED_NEEDS.contains(&v);
+    let paths: [(&str, fn(i32) -> bool, bool); 3] = [
+        ("before 1906", before, true),
+        ("before 1906, without places", before, false),
+        ("the last release", released, false),
+    ];
+    for (what, old_app, sites) in paths {
+        let with = next_release_after(old_app, sites, true).await?;
+        let alone = next_release_after(old_app, sites, false).await?;
+        assert_eq!(with, alone, "{what}");
+        assert_eq!(with.len(), 2, "{what}: {with:?}");
+        assert_eq!(
+            (&with[1][2], &with[1][5]),
+            (&json!("downgraded_from_plp"), &json!(true)),
+            "{what}"
+        );
+    }
     Ok(())
 }

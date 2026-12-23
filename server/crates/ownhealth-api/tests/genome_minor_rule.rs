@@ -1400,3 +1400,234 @@ async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows
     assert_eq!(ids_of(&list), whole, "moved, place");
     Ok(())
 }
+
+/// A made-up DPYD result at one of two variants. The minor rule keeps a `carrier` one back.
+fn dpyd(category: &str, (pos, alleles): (i64, [&str; 2])) -> Value {
+    let vrs = synthetic::vrs_id("chr1", pos, alleles[0], alleles[1]);
+    let mut fact = hidden_call();
+    let key = if category == "pgx" { "DPYD" } else { vrs.as_str() };
+    fact["id"] = json!(fact_id(category, "DPYD", key));
+    fact["category"] = json!(category);
+    fact["gene"] = json!("DPYD");
+    fact["variants"] = json!([{"chrom": "chr1", "pos": pos, "ref": alleles[0], "alt": alleles[1], "vrs_id": vrs,
+        "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}]);
+    if category == "carrier" {
+        if let Some(own) = fact.as_object_mut() {
+            own.shift_remove("value");
+        }
+        fact["evidence"]["clinvar_stars"] = json!(2);
+        fact["condition"] = json!({"name": "A made-up condition", "inheritance": "AD"});
+    }
+    fact
+}
+
+/// What happens to a child whose one ClinVar record moves between the variant of a result that shows (`A`) and the
+/// one of a hidden result (`B`).
+#[derive(Clone, Copy, Debug)]
+enum Then {
+    Release(&'static str, &'static str),
+    Away(&'static str),
+    Back(&'static str),
+}
+
+const A: (i64, [&str; 2]) = (97_450_058, ["C", "T"]);
+const B: (i64, [&str; 2]) = (97_515_787, ["A", "C"]);
+
+impl Env {
+    async fn then(&self, n: usize, step: Then, hidden: bool) -> R {
+        let own = |name: &str| {
+            if name == "A" {
+                dpyd("pgx", A)
+            } else {
+                dpyd("carrier", B)
+            }
+        };
+        let id = |name: &str| own(name)["id"].as_str().unwrap_or_default().to_string();
+        let lucia = self.fam.profile("lucia");
+        let mut c = self.db.pool.acquire().await?;
+        match step {
+            Then::Release(at, class) => {
+                let (pos, [r, a]) = if at == "A" { A } else { B };
+                let file = self._dir.path().join(format!("{n}.vcf"));
+                std::fs::write(
+                    &file,
+                    format!(
+                        "##fileformat=VCFv4.1\n##fileDate=202610{:02}\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                         1\t{pos}\t900040\t{r}\t{a}\t.\t.\tCLNREVSTAT=criteria_provided,_multiple_submitters,\
+                         _no_conflicts;CLNSIG={class};GENEINFO=DPYD:1806\n",
+                        n + 1
+                    ),
+                )?;
+                let done = ownhealth_genome::clinvar::diff_release(&self.db.pool, &self.rt.blobs, &file).await?;
+                anyhow::ensure!(done.datasets.iter().all(|d| d.error.is_none() && d.skipped.is_none()));
+            }
+            Then::Away(name) if name == "A" || hidden => {
+                withdrawal::withdraw(&mut c, lucia, &id(name), "a made-up reason", None).await?;
+            }
+            Then::Back(name) if name == "A" || hidden => {
+                let open: Uuid = sqlx::query_scalar(
+                    "select id from genome_finding_withdrawal where fact_id = $1 and restored_at is null",
+                )
+                .bind(id(name))
+                .fetch_one(&mut *c)
+                .await?;
+                withdrawal::restore(&mut c, lucia, &id(name), open, None).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Every list that tells of a ClinVar change: the page, an agent, the inbox, the counts and the archive.
+    async fn told(&self) -> anyhow::Result<Vec<(String, Value)>> {
+        let page = events(&self.rt, &self.guardian(), "lucia").await;
+        let mut out = vec![("page".to_string(), page.map_err(|e| anyhow::anyhow!("{e:?}"))?)];
+        for view in ["events", "datasets"] {
+            let args = json!({"profile": "lucia", "view": view});
+            out.push((
+                format!("agent {view}"),
+                self.tool("list_genome_comparisons", args).await?,
+            ));
+        }
+        let status = self.tool("get_health_status", json!({"profile": "lucia"})).await?;
+        out.push(("agent status".into(), status["data"].clone()));
+        for uri in ["/api/review?profile=lucia", "/api/profiles/lucia/documents", "/api/me"] {
+            let (status, said) = self.app("alex", None, uri).await?;
+            assert_eq!(status, StatusCode::OK, "{uri}: {said}");
+            let said = match uri {
+                "/api/me" => said["review_open"].clone(),
+                "/api/profiles/lucia/documents" => {
+                    let mut open = Vec::new();
+                    values_of(&said, "open_review", &mut open);
+                    json!(open)
+                }
+                _ => said,
+            };
+            out.push((uri.to_string(), said));
+        }
+        for (file, rows) in self.archive("lucia").await? {
+            out.push((format!("archive {file}"), json!(rows)));
+        }
+        Ok(out)
+    }
+}
+
+/// `told` without what differs between two databases.
+fn compared(told: &[(String, Value)]) -> Vec<(String, Value)> {
+    let own = |(name, v): &(String, Value)| {
+        let mut v = v.clone();
+        if name.starts_with("archive ") {
+            let mut rows: Vec<String> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| stored_words(r.clone()).to_string())
+                .collect();
+            rows.sort();
+            v = json!(rows);
+        } else {
+            v = stored_words(v);
+        }
+        (name.clone(), v)
+    };
+    told.iter().map(own).collect()
+}
+
+/// Two children have the same result that shows, and one of them has a hidden one with the same ClinVar record. After
+/// every release and withdrawal the guardians read the same everywhere, alerts and archive included (#600). Of age,
+/// the person reads the change as the whole history tells it, and not a second time.
+#[tokio::test]
+async fn a_change_that_reads_in_two_ways_never_tells_a_guardian_of_the_other_one() -> R {
+    use Then::{Away, Back, Release};
+    let (plp, vus, blb) = ("Pathogenic", "Uncertain_significance", "Benign");
+    let histories: [(&str, Vec<Then>, &[&str]); 3] = [
+        (
+            "one upgrade",
+            vec![
+                Release("A", blb),
+                Away("A"),
+                Release("B", plp),
+                Release("B", plp),
+                Back("A"),
+                Release("A", plp),
+            ],
+            &["upgraded_to_plp"],
+        ),
+        (
+            "a downgrade after two withdrawals",
+            vec![
+                Release("B", plp),
+                Away("B"),
+                Release("B", blb),
+                Away("A"),
+                Release("A", vus),
+                Back("A"),
+                Back("B"),
+                Release("A", vus),
+            ],
+            &["downgraded_from_plp"],
+        ),
+        (
+            "two readings of one alert",
+            vec![Release("B", blb), Release("A", plp)],
+            &["upgraded_to_plp", "downgraded_from_plp"],
+        ),
+    ];
+    for (what, steps, of_age) in histories {
+        let (with, without) = (env().await?, env().await?);
+        for (e, hidden) in [(&with, true), (&without, false)] {
+            let mut doc = synthetic::lucia_facts();
+            doc["facts"] = json!([dpyd("pgx", A)]);
+            if hidden {
+                doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+            }
+            let mut c = e.db.pool.acquire().await?;
+            let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+            synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], "g.json", None).await?;
+        }
+        let ids = async |minor: bool| -> anyhow::Result<Vec<Uuid>> {
+            Ok(
+                sqlx::query_scalar("select event_id from genome_event_reader where minor = $1")
+                    .bind(minor)
+                    .fetch_all(&with.db.pool)
+                    .await?,
+            )
+        };
+        let names = |told: &[(String, Value)], ids: &[Uuid]| {
+            let text = format!("{told:?}");
+            ids.iter().any(|id| text.contains(&id.to_string()))
+        };
+        for (n, step) in steps.iter().enumerate() {
+            with.then(n, *step, true).await?;
+            without.then(n, *step, false).await?;
+            let (seen, alone) = (with.told().await?, without.told().await?);
+            for (a, b) in compared(&seen).iter().zip(&compared(&alone)) {
+                assert_eq!(a, b, "{what}, after step {n}, {step:?}");
+            }
+            assert_eq!(seen.len(), alone.len());
+            assert!(
+                !names(&seen, &ids(false).await?),
+                "{what}, after step {n}: the other reading"
+            );
+            assert!(
+                !format!("{seen:?}").contains("clinvar_finding"),
+                "{what}: a table of this rule"
+            );
+        }
+        let (minor, grown) = (ids(true).await?, ids(false).await?);
+        assert!(!minor.is_empty() && !grown.is_empty(), "{what}: two readings on file");
+
+        with.born("lucia", 30).await?;
+        let seen = with.told().await?;
+        assert!(!names(&seen, &minor), "{what}: the reading of a guardian, of age");
+        let kinds: Vec<&str> = seen[0].1["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["kind"].as_str())
+            .collect();
+        assert_eq!(kinds, of_age, "{what}, of age: {}", seen[0].1);
+        assert_eq!(with.alerts("lucia").await?.len(), of_age.len(), "{what}, alerts of age");
+    }
+    Ok(())
+}

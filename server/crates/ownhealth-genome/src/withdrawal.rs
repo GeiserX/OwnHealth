@@ -113,11 +113,11 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
          and {event}.ref_allele is not null and {event}.alt_allele is not null \
          union all \
          select chrom, pos, ref_allele, alt_allele from clinvar_carried \
-         where dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
+         where {event}.pos is null and dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
          and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null \
          union all \
          select chrom, pos, ref_allele, alt_allele from clinvar_withdrawn_baseline \
-         where dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
+         where {event}.pos is null and dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
          and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null)"
     );
     let site_match = format!(
@@ -140,7 +140,7 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
         ks_chrom = norm_chrom_sql("ks.chrom"),
     );
     let cites = |f: &str| {
-        // When a site for the event is known (its own, or its variation_id's in this dataset's
+        // When a site for the event is known (its own, or, without one, its variation_id's in this dataset's
         // clinvar_carried or clinvar_withdrawn_baseline), require a verified site-and-allele match
         // using the comparison's trim_alleles normalisation, never gene alone. The gene decides only
         // when no site is known and no calls VCF could hold another variant of the gene.
