@@ -1997,6 +1997,28 @@ async fn delta_typings_and_marker_claims_in_either_order() -> R {
         ],
         neg,
     ));
+    // A bare positive belongs to its named marker only if both call states agree with it.
+    for (stored, embedded, present, expected) in [
+        ("ref", None, Some(true), None),
+        ("ref", Some("alt"), Some(true), None),
+        ("alt", Some("ref"), Some(true), None),
+        ("no_call", Some("alt"), Some(true), None),
+        ("alt", Some("no_call"), Some(true), None),
+        ("alt", Some("alt"), Some(false), None),
+        ("alt", Some("alt"), Some(true), neg),
+        ("alt", None, None, neg),
+        ("alt", Some("alt"), None, neg),
+    ] {
+        let mut row = hla("HLA-B*57:01", stored, "src_g16");
+        row["value"] = json!({"marker":"HLA-B*57:01"});
+        if let Some(state) = embedded {
+            row["value"]["call_state"] = json!(state);
+        }
+        if let Some(flag) = present {
+            row["value"]["present"] = json!(flag);
+        }
+        cases.push((vec![negative.clone(), with_phenotype(row, "POSITIVE")], expected));
+    }
     let mut stated = positive.clone();
     stated["category"] = json!("pgx");
     stated["call_state"] = Value::Null;
