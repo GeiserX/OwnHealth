@@ -3835,6 +3835,8 @@ async fn a_malformed_lost_rederivation_does_not_stop_the_others() -> R {
     }
     let key = format!("normalize.rederive:identity:{sam}");
     let lost = past_job(&mut tx, sam, Some(&key), "dead", 30, None).await?;
+    // it can be older than a correction that joined the lost job, so it replaces nothing
+    past_job(&mut tx, sam, None, "done", 20, Some(15)).await?;
     let first = enqueue_outdated(&mut tx).await.map_err(|e| e.to_string());
     assert_eq!(first, Ok(1));
     let queued: Vec<String> = sqlx::query_scalar("select dedupe_key from job where state = 'queued'")

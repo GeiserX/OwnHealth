@@ -3992,8 +3992,8 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     // retries left results judged on the old values although their version is current, so the check
     // above never finds them: the profile is queued again, unless a re-derivation that reads the
     // corrected values replaces the lost one (issue 531). One still queued does. One running or done
-    // does only when it was created after the lost job ended: an earlier one may have read the profile
-    // before the correction was committed. `enqueue_after_commit` gives the job no key when two are
+    // does only when it was created after the lost job ended, or is the repair of that job: an earlier
+    // one may have read the profile before the correction was committed. `enqueue_after_commit` gives the job no key when two are
     // already running, and nothing else queues a re-derivation without one. The profile is compared as
     // text: a lost job that names none, or one deleted since, is left out and never fails the start.
     let lost: Vec<(Uuid, i64)> = sqlx::query_as(
@@ -4002,7 +4002,8 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
          and (d.dedupe_key is null or d.dedupe_key like 'normalize.rederive:identity:%') \
          and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
            and (j.state = 'queued' or (j.state in ('running', 'done') \
-             and j.created_at >= coalesce(d.finished_at, d.created_at))) \
+             and (j.created_at >= d.finished_at \
+               or j.dedupe_key = 'normalize.rederive:identity:' || p.id::text || ':repair:' || d.id::text))) \
            and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = d.payload->>'profile_id')) \
          group by 1",
     )
