@@ -1482,6 +1482,200 @@ async fn an_allele_only_finding_matching_the_carried_site_and_trimmed_alleles_hi
     Ok(())
 }
 
+/// Another variant Alex's calls VCF holds in LCT, which no finding names. Synthetic, like its record 900021.
+const LCT_OTHER: (&str, i64, &str, &str) = ("2", LCT.1 + 100, "C", "T");
+
+/// Alex's genome with its calls VCF, `LCT_OTHER` among the calls. Returns the dataset and the LCT finding.
+async fn seed_two_lct_calls(e: &Env, c: &mut PgConnection) -> anyhow::Result<(Uuid, String)> {
+    let mut calls = alex_calls();
+    calls.push(VcfRow::new("chr2", LCT_OTHER.1, LCT_OTHER.2, LCT_OTHER.3, "0/1"));
+    let raw = vec![("calls_vcf".to_string(), write_vcf("AR-01.vcf.gz", &calls, "AR-01")?)];
+    let (facts, att) = synthetic::with_files(
+        &synthetic::alex_facts(),
+        &e.blobs,
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &raw,
+    )?;
+    e.seed(&mut *c, "alex", &facts, &att).await?;
+    let alex = e.profile("alex");
+    let dataset = sqlx::query_scalar("select id from genome_dataset where profile_id = $1 and status = 'current'")
+        .bind(alex)
+        .fetch_one(&mut *c)
+        .await?;
+    let lct = sqlx::query_scalar("select fact_id from genome_finding where profile_id = $1 and gene = 'LCT'")
+        .bind(alex)
+        .fetch_one(&mut *c)
+        .await?;
+    Ok((dataset, lct))
+}
+
+/// Events as an older version stored them, tied to no finding and without a site: one for LCT's own record
+/// (900020) and one for `LCT_OTHER`'s (900021).
+async fn old_lct_events(c: &mut PgConnection, alex: Uuid, dataset: Uuid) -> R {
+    sqlx::query(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+         carrier, old, new, release_from, release_to, alerted) \
+         select $1, $2, v, 'upgraded_to_plp', 'LCT', false, false, false, '{}'::jsonb, \
+         '{\"class\":\"plp\",\"significance\":\"Likely_pathogenic\",\"stars\":2}'::jsonb, \
+         '2026-09-21', '2026-09-28', true from unnest(array[900020, 900021]::bigint[]) v",
+    )
+    .bind(alex)
+    .bind(dataset)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+type EventSite = (i64, Option<String>, Option<i64>, Option<String>, Option<String>);
+
+async fn lct_event_sites(c: &mut PgConnection, alex: Uuid) -> anyhow::Result<Vec<EventSite>> {
+    Ok(sqlx::query_as(
+        "select variation_id, chrom, pos, ref_allele, alt_allele from genome_event \
+         where profile_id = $1 and variation_id in (900020, 900021) order by variation_id, release_to",
+    )
+    .bind(alex)
+    .fetch_all(&mut *c)
+    .await?)
+}
+
+fn event_site(vid: i64, (chrom, pos, r, a): (&str, i64, &str, &str)) -> EventSite {
+    (vid, Some(chrom.into()), Some(pos), Some(r.into()), Some(a.into()))
+}
+
+/// Withdrawing LCT's finding hides the event of its own record and keeps the other variant's; a restore
+/// brings the hidden one back.
+async fn assert_only_the_own_event_leaves(c: &mut PgConnection, alex: Uuid, lct: &str) -> R {
+    let shown = vec!["upgraded_to_plp".to_string()];
+    let out = ownhealth_genome::withdrawal::withdraw(&mut *c, alex, lct, "a lab artefact", None).await?;
+    assert_eq!(
+        shown_kinds(&mut *c, alex, 900021).await?,
+        shown,
+        "the event of another variant in the gene stays"
+    );
+    assert_eq!(
+        shown_kinds(&mut *c, alex, 900020).await?,
+        Vec::<String>::new(),
+        "the withdrawn finding's own event leaves"
+    );
+    let wid = Uuid::parse_str(out["withdrawal_id"].as_str().unwrap_or_default())?;
+    ownhealth_genome::withdrawal::restore(&mut *c, alex, lct, wid, None).await?;
+    assert_eq!(shown_kinds(&mut *c, alex, 900020).await?, shown);
+    Ok(())
+}
+
+/// A comparison stores the site of an older event, and the event keeps it when a later release drops its
+/// record (#514).
+#[tokio::test]
+async fn a_comparison_gives_an_older_event_its_site() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let (dataset, lct) = seed_two_lct_calls(&e, &mut c).await?;
+    old_lct_events(&mut c, alex, dataset).await?;
+    let cftr = cv(CFTR, 7105, "Pathogenic", EXPERT, "CFTR");
+    let named = [
+        cftr,
+        cv(LCT, 900020, "Benign", MULTI, "LCT"),
+        cv(LCT_OTHER, 900021, "Benign", MULTI, "LCT"),
+    ];
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &named, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &[cftr], false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    let carried: i64 =
+        sqlx::query_scalar("select count(*) from clinvar_carried where variation_id in (900020, 900021)")
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(carried, 0, "the second release dropped both records");
+    assert_eq!(
+        lct_event_sites(&mut c, alex).await?,
+        [event_site(900020, LCT), event_site(900021, LCT_OTHER)]
+    );
+    assert_only_the_own_event_leaves(&mut c, alex, &lct).await
+}
+
+/// A new event stores its own site: the event of a call no finding names stays when a finding in the same
+/// gene is withdrawn, also after a release dropped its record (#514).
+#[tokio::test]
+async fn a_new_event_keeps_its_site_after_its_record_is_dropped() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let (_, lct) = seed_two_lct_calls(&e, &mut c).await?;
+    let cftr = cv(CFTR, 7105, "Pathogenic", EXPERT, "CFTR");
+    let named = [
+        cftr,
+        cv(LCT, 900020, "Likely_pathogenic", SINGLE, "LCT"),
+        cv(LCT_OTHER, 900021, "Likely_pathogenic", SINGLE, "LCT"),
+    ];
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &named, false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &[cftr], false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+    assert_eq!(
+        lct_event_sites(&mut c, alex).await?,
+        [event_site(900020, LCT), event_site(900021, LCT_OTHER)]
+    );
+    assert_only_the_own_event_leaves(&mut c, alex, &lct).await
+}
+
+/// Migration 1902 gives the events on file the sites the database still has (#514).
+#[tokio::test]
+async fn the_migration_gives_events_the_sites_still_stored() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let (dataset, lct) = seed_two_lct_calls(&e, &mut c).await?;
+    old_lct_events(&mut c, alex, dataset).await?;
+    for (table, vid, site) in [
+        ("clinvar_carried", 900021_i64, LCT_OTHER),
+        ("clinvar_withdrawn_baseline", 900020, LCT),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into {table} (dataset_id, release_date, variation_id, significance, stars, chrom, pos, \
+             ref_allele, alt_allele) values ($1, '2026-09-28', $2, 'Likely_pathogenic', 2, $3, $4, $5, $6)"
+        )))
+        .bind(dataset)
+        .bind(vid)
+        .bind(site.0)
+        .bind(site.1)
+        .bind(site.2)
+        .bind(site.3)
+        .execute(&mut *c)
+        .await?;
+    }
+    sqlx::raw_sql(include_str!("../../../../migrations/1902_genome_event_site.sql"))
+        .execute(&mut *c)
+        .await?;
+    for table in ["clinvar_carried", "clinvar_withdrawn_baseline"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("delete from {table}")))
+            .execute(&mut *c)
+            .await?;
+    }
+    assert_eq!(
+        lct_event_sites(&mut c, alex).await?,
+        [event_site(900020, LCT), event_site(900021, LCT_OTHER)]
+    );
+    assert_only_the_own_event_leaves(&mut c, alex, &lct).await
+}
+
+/// An older event without a stored site stays when a finding in its gene is withdrawn, if the genome has a
+/// calls VCF: the event may be of any other call in the gene (#514).
+#[tokio::test]
+async fn an_event_without_a_site_stays_when_the_genome_has_a_calls_vcf() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let (dataset, lct) = seed_two_lct_calls(&e, &mut c).await?;
+    old_lct_events(&mut c, alex, dataset).await?;
+    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
+    assert_eq!(
+        shown_kinds(&mut c, alex, 900021).await?,
+        vec!["upgraded_to_plp".to_string()]
+    );
+    Ok(())
+}
+
 /// Two findings of one dataset cite the same ClinVar record and one of them is withdrawn: the event the
 /// comparison tied to the other one stays in the history.
 #[tokio::test]

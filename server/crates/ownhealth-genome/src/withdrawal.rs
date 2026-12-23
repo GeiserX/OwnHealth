@@ -75,13 +75,23 @@ pub fn withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
 /// the dataset's findings that cite its ClinVar variation, and only while every one of them is withdrawn,
 /// as the comparison holds back a record only withdrawn findings name. Such an event leaves every reader,
 /// REST and MCP, as the finding left every other read, and comes back with a restore.
+///
+/// A finding without a VariationID cites the event by site and alleles. Without a stored site (an event from
+/// before migration 1902 that no comparison has filled) the gene decides, but only in a dataset without a
+/// calls VCF: there every compared record is a finding's own variant. With a calls VCF the record may be
+/// any other call in the gene, so the event stays (#514). What a reader may see of it is the reader's gate,
+/// not this filter.
 pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
     if !on_file {
         return "false".into();
     }
     let fact = format!("coalesce({event}.fact_id, {event}.old ->> 'fact_id')");
     let known_sites = format!(
-        "(select chrom, pos, ref_allele, alt_allele from clinvar_carried \
+        "(select {event}.chrom, {event}.pos, {event}.ref_allele, {event}.alt_allele \
+         where {event}.chrom is not null and {event}.pos is not null \
+         and {event}.ref_allele is not null and {event}.alt_allele is not null \
+         union all \
+         select chrom, pos, ref_allele, alt_allele from clinvar_carried \
          where dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
          and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null \
          union all \
@@ -115,10 +125,10 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
         ks_chrom = norm_chrom("ks.chrom"),
     );
     let cites = |f: &str| {
-        // When a site for the event's variation_id is known in this dataset (from clinvar_carried
-        // or clinvar_withdrawn_baseline), require a verified site-and-allele match using the
-        // comparison's trim_alleles normalisation, never gene alone. Keep the gene fallback only
-        // when no site is known (legacy pre-1899 data has no other link).
+        // When a site for the event is known (its own, or its variation_id's in this dataset's
+        // clinvar_carried or clinvar_withdrawn_baseline), require a verified site-and-allele match
+        // using the comparison's trim_alleles normalisation, never gene alone. The gene decides only
+        // when no site is known and no calls VCF could hold another variant of the gene.
         format!(
             "exists (select 1 from jsonb_array_elements(case when jsonb_typeof({f}.fact -> 'variants') = 'array' \
              then {f}.fact -> 'variants' else '[]'::jsonb end) v where \
@@ -127,6 +137,8 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
              and coalesce(v -> 'genotype' ->> 'call_state', '') = 'alt' \
              and ({site_match} \
              or (not exists (select 1 from {known_sites} ks) \
+             and not exists (select 1 from genome_dataset gd where gd.id = {event}.dataset_id \
+             and gd.vcf_blob is not null) \
              and {event}.gene is not null \
              and upper(coalesce({f}.gene, '')) = upper({event}.gene)))))"
         )

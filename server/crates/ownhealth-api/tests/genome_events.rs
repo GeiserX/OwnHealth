@@ -269,6 +269,88 @@ async fn a_minor_s_events_are_withheld_by_the_minor_rule() -> R {
     Ok(())
 }
 
+/// An older ClinVar change without a stored site stays in the list when its finding is withdrawn (#514). The
+/// sensitive and minor rules still hold for it: a reader who may not see the gene learns only that a
+/// withheld result changed.
+#[tokio::test]
+async fn a_change_without_a_site_stays_withheld_after_its_finding_is_withdrawn() -> R {
+    let e = env().await?;
+    let (alex, lucia) = (e.fam.profile("alex"), e.fam.profile("lucia"));
+    let mut c = e.db.pool.acquire().await?;
+    let facts = synthetic::lucia_facts();
+    let sample = facts["subject"]["sample_id"].as_str().unwrap_or_default().to_string();
+    let call = synthetic::VcfRow::new("chr19", 44908684, "T", "C", "0/1");
+    let raw = vec![(
+        "calls_vcf".to_string(),
+        synthetic::write_vcf(&format!("{sample}.vcf.gz"), &[call], &sample)?,
+    )];
+    let (facts, att) = synthetic::with_files(&facts, &e.rt.blobs, ownhealth_core::blobs::BlobOwner::Reference, &raw)?;
+    synthetic::seed_genome(
+        &mut c,
+        &e.rt.blobs,
+        e.fam.household_id,
+        lucia,
+        &facts,
+        &att,
+        "l.json",
+        None,
+    )
+    .await?;
+    // No event of this version, and no site on file for the older one.
+    for table in ["genome_event", "clinvar_carried", "clinvar_withdrawn_baseline"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("delete from {table}")))
+            .execute(&mut *c)
+            .await?;
+    }
+    for p in [alex, lucia] {
+        let inserted = sqlx::query(
+            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+             carrier, old, new, release_from, release_to, alerted) \
+             select profile_id, id, 17864, 'upgraded_to_plp', 'APOE', true, false, false, '{}'::jsonb, \
+             '{\"class\":\"plp\",\"significance\":\"Pathogenic\",\"stars\":1}'::jsonb, \
+             '2026-09-21', '2026-09-28', true from genome_dataset \
+             where profile_id = $1 and status = 'current' and vcf_blob is not null",
+        )
+        .bind(p)
+        .execute(&mut *c)
+        .await?;
+        assert_eq!(inserted.rows_affected(), 1);
+        let apoe: Vec<String> = sqlx::query_scalar(
+            "select fact_id from genome_finding where profile_id = $1 and gene = 'APOE' and status = 'current'",
+        )
+        .bind(p)
+        .fetch_all(&mut *c)
+        .await?;
+        assert!(!apoe.is_empty());
+        for f in &apoe {
+            ownhealth_genome::withdrawal::withdraw(&mut c, p, f, "a lab artefact", None).await?;
+        }
+    }
+    // The agents switch is on, so only the missing read:sensitive holds the gene back from the agent.
+    sqlx::query("update profile set genome_sensitive_agents = true where id = $1")
+        .bind(alex)
+        .execute(&mut *c)
+        .await?;
+    drop(c);
+    let (_, owner) = e.get("alex", "/api/profiles/alex/genome/events").await?;
+    let agent = events(&e.rt, &e.token(&["read:genome"]), "alex")
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let (_, guardian) = e.get("alex", "/api/profiles/lucia/genome/events").await?;
+    for (body, why) in [(&owner, "sensitive"), (&agent, "sensitive"), (&guardian, "minor")] {
+        assert_eq!(genes(body), vec!["-"], "{why}: {body}");
+        let ev = &body["events"][0];
+        assert_eq!(ev["withheld"], why, "{ev}");
+        for key in ["dataset_id", "kind", "gene", "variation_id", "old", "new", "alerted"] {
+            assert!(ev.get(key).is_none(), "{key} in {ev}");
+        }
+        for leak in ["APOE", "17864", "upgraded", "Pathogenic"] {
+            assert!(!ev.to_string().contains(leak), "{leak} in {ev}");
+        }
+    }
+    Ok(())
+}
+
 fn is_token_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }

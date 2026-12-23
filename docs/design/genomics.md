@@ -491,6 +491,7 @@ flowchart TD
 ```
 
 - Event types: `upgraded_to_plp`, `downgraded_from_plp`, `stars_changed`, `became_conflicting`, `vus_resolved`, `new_assertion_on_carried_variant`. Each keeps both ClinVar releases and the fact's previous version.
+- Each event stores the site and alleles of its ClinVar record. Withdrawing a finding takes the events of the finding's own variant out of the history, and a restore brings them back; other events in the same gene stay. An older event with no stored position can stay in the list after its finding is withdrawn, until the next comparison stores it, or for good if ClinVar dropped the record. The sensitive and minor rules apply to such an event as to any other.
 - The diff is a lookup over the person's own calls, not re-annotation: no VEP, no BAM. Chip sources get the same diff; their events inherit `unconfirmed` and read "worth a clinical test", not an alarm.
 - Sensitive and minor gating apply to alerts: a withheld fact's alert shows as "a withheld result changed".
 - CPIC and PharmCAT: a weekly check of CPIC API guideline dates and PharmCAT releases marks affected PGx facts `stale` with the release that superseded their `db_versions`. OwnHealth does not re-run PharmCAT; the page names the OwnGenome steps to re-run (7, 27, 36). The same holds for VEP, PCGR, IPD-IMGT/HLA and PGS Catalog updates.
