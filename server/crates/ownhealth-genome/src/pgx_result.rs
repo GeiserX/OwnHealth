@@ -1,10 +1,17 @@
 //! What one genome file says about a drug gene, and whether two files say different things (#567).
 
+const POOR: &str = "poor metabolizer";
+const INTERMEDIATE: &str = "intermediate metabolizer";
+const NORMAL: &str = "normal metabolizer";
+const ULTRARAPID: &str = "ultrarapid metabolizer";
+
 /// One file's result for a non-HLA drug gene, without the spelling that differs between files.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PgxResult {
     phenotype: Option<String>,
     score: Option<String>,
+    /// The phenotype that CPIC gives the score.
+    scored_as: Option<&'static str>,
     genotype: Option<Genotype>,
 }
 
@@ -39,6 +46,21 @@ fn bare(gene: &str, v: Option<&str>) -> Option<String> {
     (!v.is_empty()).then(|| v.to_string())
 }
 
+/// The phenotype that CPIC gives an activity score, for the genes it looks up by score.
+fn scored_as(gene: &str, score: f64) -> Option<&'static str> {
+    let is = |values: &[f64]| values.iter().any(|v| (v - score).abs() < 1e-9);
+    match gene.to_uppercase().as_str() {
+        "CYP2D6" if is(&[0.0]) => Some(POOR),
+        "CYP2D6" if score > 0.0 && score < 1.25 => Some(INTERMEDIATE),
+        "CYP2D6" if (1.25..=2.25).contains(&score) => Some(NORMAL),
+        "CYP2D6" if score > 2.25 => Some(ULTRARAPID),
+        "CYP2C9" | "DPYD" if is(&[0.0, 0.5]) => Some(POOR),
+        "CYP2C9" | "DPYD" if is(&[1.0, 1.5]) => Some(INTERMEDIATE),
+        "CYP2C9" | "DPYD" if is(&[2.0]) => Some(NORMAL),
+        _ => None,
+    }
+}
+
 fn differ<T: PartialEq>(a: Option<&T>, b: Option<&T>) -> bool {
     matches!((a, b), (Some(a), Some(b)) if a != b)
 }
@@ -61,13 +83,15 @@ impl PgxResult {
         PgxResult {
             phenotype: bare(gene, phenotype),
             score: score.map(|s| s.to_string()),
+            scored_as: score.and_then(|s| scored_as(gene, s)),
             genotype,
         }
     }
 
     /// Whether the two are different results. A field that only one file gives is no difference in itself. It is
     /// no agreement either: two results that share neither a phenotype nor a score are not known to agree, and
-    /// neither hides the other. Two notations of a genotype are not compared.
+    /// neither hides the other. A score that CPIC reads as another phenotype than the one a file without a score
+    /// gives is a difference. Two notations of a genotype are not compared.
     pub fn differs(&self, other: &PgxResult) -> bool {
         if self == other {
             return false;
@@ -77,10 +101,20 @@ impl PgxResult {
             | (Some(Genotype::Other(a)), Some(Genotype::Other(b))) => a != b,
             _ => false,
         };
+        // `plain` has a phenotype and no score, and the score of `scored` stands for another one
+        let score_says_other = |plain: &PgxResult, scored: &PgxResult| {
+            let known = plain
+                .phenotype
+                .as_deref()
+                .filter(|p| [POOR, INTERMEDIATE, NORMAL, ULTRARAPID].contains(p));
+            plain.score.is_none() && differ(known.as_ref(), scored.scored_as.as_ref())
+        };
         let shared =
             (self.phenotype.is_some() && other.phenotype.is_some()) || (self.score.is_some() && other.score.is_some());
         genotype
             || !shared
+            || score_says_other(self, other)
+            || score_says_other(other, self)
             || differ(self.phenotype.as_ref(), other.phenotype.as_ref())
             || differ(self.score.as_ref(), other.score.as_ref())
     }
@@ -146,6 +180,9 @@ mod tests {
             plain.differs(&r("", None, "*4/*4")),
             "a genotype alone says no phenotype"
         );
+        // the score of a file that contradicts its own phenotype is not hidden by a file that gives no score
+        let odd = r("Normal Metabolizer", Some(0.0), "");
+        assert!(plain.differs(&odd) && odd.differs(&plain));
         let blank = r("", None, "A/G");
         assert!(!blank.differs(&r("", None, "G/A")));
         assert!(blank.differs(&r("", None, "A/A")));

@@ -608,8 +608,11 @@ pub async fn check_drug(
     let mut disagree: Vec<String> = Vec::new();
     // the other genes for which the files give different results
     let mut pgx_disagree: Vec<String> = Vec::new();
-    // the results, by place in `findings`, whose usual-dose text is not quoted
+    // by place in `findings`: the results whose usual-dose text from CPIC, or from the file, is not quoted, and
+    // the CPIC texts quoted for each result
     let mut held: BTreeSet<usize> = BTreeSet::new();
+    let mut held_dpwg: BTreeSet<usize> = BTreeSet::new();
+    let mut quoted: BTreeMap<usize, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut inconsistent = false;
     let markers = drug_id.as_deref().map(|id| hla_markers(snap, id)).unwrap_or_default();
     let finding =
@@ -978,7 +981,6 @@ pub async fn check_drug(
                 rows.peek().is_some() && rows.all(|r| is_usual(r))
             })
         };
-        let mut quoted: BTreeSet<usize> = BTreeSet::new();
         let mut seen: BTreeSet<(String, String, String, String)> = BTreeSet::new();
         for Answer {
             kind,
@@ -1005,7 +1007,9 @@ pub async fn check_drug(
                     held.extend(differing.values());
                     continue;
                 }
-                quoted.extend(differing.values());
+                for &at in differing.values() {
+                    quoted.entry(at).or_default().insert(population_and_text(r));
+                }
                 let phen = lookup
                     .iter()
                     .map(|g| {
@@ -1094,10 +1098,9 @@ pub async fn check_drug(
             .filter(|at| pgx_disagree.contains(&findings[*at].0))
             .filter(|&at| {
                 let mut others = (0..findings.len()).filter(|&o| findings[o].0 == findings[at].0);
-                (held.contains(&at) && !quoted.contains(&at)) || (normal(at) && others.any(|o| !normal(o)))
+                (held.contains(&at) && !quoted.contains_key(&at)) || (normal(at) && others.any(|o| !normal(o)))
             })
             .collect();
-        let mut dpwg_held = BTreeSet::new();
         for (at, entry) in &file_guidance {
             let (gene, f) = &findings[*at];
             let mut phenotype = f.phenotype.as_deref();
@@ -1115,8 +1118,7 @@ pub async fn check_drug(
                 continue;
             };
             if waits.contains(at) {
-                held.insert(*at);
-                dpwg_held.insert(gene.as_str());
+                held_dpwg.insert(*at);
                 continue;
             }
             dpwg.insert(gene.as_str());
@@ -1144,7 +1146,7 @@ pub async fn check_drug(
         let mut uncovered: Vec<&str> = pgx
             .iter()
             .filter_map(|p| p["gene"].as_str())
-            .filter(|g| !dpwg.contains(g) && !dpwg_held.contains(g))
+            .filter(|g| !dpwg.contains(g) && !held_dpwg.iter().any(|&at| findings[at].0 == *g))
             .filter(|g| !guarded || !file_guidance.iter().any(|(at, _)| findings[*at].0 == *g))
             .collect();
         uncovered.dedup();
@@ -1174,7 +1176,7 @@ pub async fn check_drug(
         }
     }
 
-    for &at in &held {
+    for &at in held.union(&held_dpwg) {
         pgx[at]["usual_dose_not_quoted"] = json!(true);
     }
 
@@ -1267,18 +1269,10 @@ pub async fn check_drug(
     let (mut same, mut other) = (Vec::new(), Vec::new());
     for gene in &pgx_disagree {
         let results = || findings.iter().enumerate().filter(|(_, (g, _))| g == gene);
-        let texts: Vec<BTreeSet<String>> = results()
-            .map(|(_, (_, f))| {
-                guidance
-                    .iter()
-                    .filter(|g| g["source"] == "CPIC" && g["results"][gene] == json!(f.src))
-                    .map(|g| format!("{} {}", g["population"], g["quote"]))
-                    .collect()
-            })
-            .collect();
+        let texts: Vec<_> = results().map(|(at, _)| quoted.get(&at)).collect();
         if results().any(|(at, _)| held.contains(&at)) || texts.iter().any(|t| *t != texts[0]) {
             other.push(gene.as_str());
-        } else if !texts[0].is_empty() {
+        } else if texts[0].is_some() {
             same.push(gene.as_str());
         }
     }
