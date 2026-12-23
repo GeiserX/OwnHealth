@@ -6588,6 +6588,15 @@ async fn an_imported_row_tells_of_a_match_only_to_who_may_read_it() -> R {
     Ok(())
 }
 
+/// A transaction that may edit stored results in place, to set up what an import or a person left there.
+async fn editing_stored(a: &App) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = a.rt.pool.begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 /// What Alex may see of the second of two reports of 5 May for Carmen (issue 560).
 struct SecondReport {
     app: App,
@@ -6627,13 +6636,15 @@ async fn earlier_report(
             .fetch_one(&a.rt.pool)
             .await?;
     assert_eq!(stored, names.len() as i64, "the earlier report is stored whole");
+    let mut tx = editing_stored(a).await?;
     sqlx::query(
         "update observation set sensitivity = '{mental_health}' where document_id = $1 and printed_name = any($2)",
     )
     .bind(doc)
     .bind(sensitive.iter().map(|name| name.to_string()).collect::<Vec<_>>())
-    .execute(&a.rt.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if !has_sample {
         sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
             .bind(doc)
@@ -6799,6 +6810,7 @@ async fn a_sensitive_result_does_not_make_an_ordinary_row_an_amendment() -> R {
 
 /// Gives `result` the printed range, flag and reading of `like`, as if one report had printed both.
 async fn print_like(a: &App, result: Uuid, like: Uuid) -> R {
+    let mut tx = editing_stored(a).await?;
     let done = sqlx::query(
         "update observation o set printed_ref_range = l.printed_ref_range, printed_flag = l.printed_flag, \
            interpretation = l.interpretation, unit_ucum = l.unit_ucum \
@@ -6806,8 +6818,9 @@ async fn print_like(a: &App, result: Uuid, like: Uuid) -> R {
     )
     .bind(result)
     .bind(like)
-    .execute(&a.rt.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     assert_eq!(done.rows_affected(), 1);
     Ok(())
 }
@@ -6829,6 +6842,7 @@ async fn a_final_row_asks_about_an_equal_sensitive_result_only_who_may_read_it()
     let mut c = a.conn().await?;
     let hidden = accepted_result(&mut c, carmen, ("Glucosa", "99"), "2026-05-05", true).await?;
     drop(c);
+    let mut tx = editing_stored(&a).await?;
     sqlx::query(
         "update observation o set document_id = $2, status = 'provisional', value_num = l.value_num, \
            printed_value = l.printed_value from observation l where o.id = $1 and l.id = $3",
@@ -6836,8 +6850,9 @@ async fn a_final_row_asks_about_an_equal_sensitive_result_only_who_may_read_it()
     .bind(hidden)
     .bind(earlier)
     .bind(ordinary)
-    .execute(&a.rt.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     print_like(&a, hidden, ordinary).await?;
 
     let names = ["Ferritina", "Glucosa", "Creatinina"];
@@ -6908,12 +6923,14 @@ async fn a_sensitive_result_of_the_same_test_leaves_the_amendment_of_an_ordinary
             let carmen = a.family.profile("carmen");
             let hidden = accepted_result(&mut c, carmen, ("Glucosa", value), "2026-05-05", true).await?;
             drop(c);
+            let mut tx = editing_stored(&a).await?;
             sqlx::query("update observation set document_id = $2, status = $3 where id = $1")
                 .bind(hidden)
                 .bind(holder)
                 .bind(status)
-                .execute(&a.rt.pool)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
             print_like(&a, hidden, ordinary).await?;
             let report = SecondReport::after(a, earlier, &second).await?;
 
