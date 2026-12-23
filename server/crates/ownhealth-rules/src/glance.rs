@@ -558,9 +558,8 @@ pub async fn build_dashboard(
     }
 
     let mut genome = Value::Null;
-    // the minor rule shows no number here: it would say that a child has a hidden result
-    let hidden = ev.genome_withheld_sensitive;
-    let any_withheld = hidden != 0;
+    let hidden = ev.genome_withheld_sensitive + ev.genome_withheld_minor;
+    let any_withheld = ev.genome_withheld_sensitive != 0 || ev.genome_withheld_minor != 0;
     if genome_ok && (!on_file.is_empty() || any_withheld) {
         let pgx: Vec<_> = findings
             .iter()
