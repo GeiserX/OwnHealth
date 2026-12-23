@@ -28,10 +28,12 @@ for _ in $(seq 1 60); do
   docker exec "$tag-db" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && break
   sleep 1
 done
+# Its keys are drawn for this run and thrown away: the backup leaves them out.
 docker run -d --name "$tag-app" --network "$tag" -p "127.0.0.1:$port:8080" \
   -e OWNHEALTH_DATABASE_URL=postgresql://postgres:fixture-only@db:5432/postgres \
   -e OWNHEALTH_BASE_URL="http://127.0.0.1:$port" -e OWNHEALTH_JOB_POLL_SECONDS=1 \
   -e OWNHEALTH_DEMO=1 -e OWNHEALTH_DEV_AUTH=1 \
+  -e OWNHEALTH_SECRETS_KEY="$(openssl rand -base64 32)" -e OWNHEALTH_SECRET_KEY="$(openssl rand -hex 48)" \
   "drumsergio/ownhealth:$v" ownhealth serve >/dev/null
 ok=
 for _ in $(seq 1 120); do
