@@ -6,6 +6,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
+use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::records::{RecordIn, supersede_record};
 use ownhealth_core::review;
@@ -1362,15 +1363,21 @@ async fn a_proposed_result_never_tells_of_one_the_agent_may_not_read() -> R {
 #[tokio::test]
 async fn a_hidden_match_changes_nothing_else_of_an_open_proposal() -> R {
     let w = world().await?;
-    let c = w
-        .connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?)
-        .await?;
+    let token = w.tok_scopes(without(&["read:sensitive"])).await?;
+    let c = w.connect_real(&token).await?;
     let args = ferritin(&w, "120", 1);
     let first = c.call_tool("propose", args.clone()).await?.ok();
     let handle = first["data"]["proposal_id"].as_str().unwrap_or_default().to_string();
     let before = item(&w, &handle).await?;
-    let read = c.call_tool("get_source", json!({"src_id": w.s("vitd")}));
-    read.await?.ok();
+    assert!(!strs(&before["context_src_ids"]).contains(&w.s("vitd")), "{before}");
+    // what a tool audits when the agent reads a source
+    let read = AuditEvent {
+        token_id: Some(w.token_id(&token).await?),
+        profile_id: Some(w.pid("alex")),
+        src_ids: Some(vec![w.s("vitd")]),
+        ..AuditEvent::new("token", "mcp", "read")
+    };
+    write_audit(&mut *w.conn().await?, &read).await?;
     c.call_tool("propose", args.clone()).await?.ok();
     assert_eq!(item(&w, &handle).await?, before);
 
