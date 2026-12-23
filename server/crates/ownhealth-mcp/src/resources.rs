@@ -365,6 +365,7 @@ pub async fn read(
         limits: lim,
         day,
         wait,
+        gone,
         egress,
     } = Admission::take(rt, principal, is_reference(uri))
         .await
@@ -373,7 +374,9 @@ pub async fn read(
     // a throttled read still counts as a call and leaves a denied audit row, as a throttled
     // tools/call does; only its answer differs
     let throttled = wait.map(|w| (INVALID_PARAMS, format!("rate_limited: retry in {} s", py_float(w))));
-    let outcome = if throttled.is_some() {
+    let outcome = if gone {
+        Err(tool_err("scope_missing", "The token was deleted."))
+    } else if throttled.is_some() {
         Err(tool_err("rate_limited", "Too many calls for this token."))
     } else {
         async {
@@ -387,43 +390,35 @@ pub async fn read(
         .await
         .map_err(internal)?
     };
-    let code = match outcome {
+    let refusal = match outcome {
         Ok(v) => return Ok(egress.resource(uri, v)),
-        Err(Fail::Tool(t)) => t.code,
-        Err(Fail::Core(Error::AccessDenied { code, .. })) => code,
-        Err(Fail::Core(e)) => return Err(internal(e)),
+        Err(Fail::Tool(t)) => Ok(t.code),
+        Err(Fail::Core(Error::AccessDenied { code, .. })) => Ok(code),
+        Err(Fail::Core(e)) => Err(e),
     };
-    async {
-        let mut tx = conn.begin().await?;
-        limits::add_usage(
-            &mut tx,
-            token_id,
-            day,
-            Usage {
-                calls: 1,
-                ..Usage::default()
-            },
-        )
-        .await?;
-        let mut e = token_event(principal, meta, "resources/read".into());
-        e.resource_type = if uri.matches('/').count() >= 2 {
-            resource_type(uri)
-        } else {
-            None
-        };
-        if profile_source_uri(uri).is_some() {
-            e.client = None;
-        } else {
-            e.resource_ids = Some(vec![uri.chars().take(200).collect()]);
-        }
-        e.result_kind = Some("denied".into());
-        write_audit(&mut tx, &e).await?;
-        tx.commit().await?;
-        Ok::<_, Error>(())
+    let mut tx = conn.begin().await.map_err(|e| internal(Error::Db(e)))?;
+    let counted = limits::count_refused(&mut tx, token_id, day).await.map_err(internal)?;
+    let code = match refusal {
+        // The token is gone, maybe with its profile: whatever ended the read, this is why.
+        _ if !counted => "scope_missing".to_string(),
+        Ok(code) => code,
+        Err(e) => return Err(internal(e)),
+    };
+    let mut e = token_event(principal, meta, "resources/read".into());
+    e.resource_type = if uri.matches('/').count() >= 2 {
+        resource_type(uri)
+    } else {
+        None
+    };
+    if profile_source_uri(uri).is_some() {
+        e.client = None;
+    } else {
+        e.resource_ids = Some(vec![uri.chars().take(200).collect()]);
     }
-    .await
-    .map_err(internal)?;
-    if let Some(t) = throttled {
+    e.result_kind = Some("denied".into());
+    write_audit(&mut tx, &e).await.map_err(internal)?;
+    tx.commit().await.map_err(|e| internal(Error::Db(e)))?;
+    if counted && let Some(t) = throttled {
         return Err(t);
     }
     // one answer for every refusal, so a uri never tells whether its target exists
