@@ -2268,6 +2268,45 @@ async fn profile_export_leaves_a_result_a_pregnancy_covers_unjudged() -> R {
     Ok(())
 }
 
+/// Issues 550 and 551: a held row keeps every stored result it matches for the review card alone, which judges
+/// each by who asks. The archive holds the row without that list.
+#[tokio::test]
+async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (held rows)").await?;
+    let pid = family.profile("alex");
+    let other = json!([{"name": "conflict", "ok": false, "reason": "conflict",
+                        "detail": "another document holds 123.45 for this date"}]);
+    for (kind, payload) in [
+        ("candidate_row", json!({"checks": [], "stored_matches": other})),
+        (
+            "mcp_proposal",
+            json!({"rows": [{"printed_name": "Synthetic", "hidden_checks": other}]}),
+        ),
+    ] {
+        let item = ReviewItemIn {
+            household_id: Some(family.household_id),
+            profile_id: Some(pid),
+            kind: kind.into(),
+            payload,
+            ..ReviewItemIn::default()
+        };
+        create_item(&mut c, &item).await?;
+    }
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let items = ndjson(&read(&mut zip, "ownhealth/review_item.ndjson")?)?;
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert!(!json!(items).to_string().contains("123.45"), "{items:?}");
+    assert!(json!(items).to_string().contains("Synthetic"), "{items:?}");
+    Ok(())
+}
+
 /// A guardian without read:sensitive exports a result a pregnancy could change unassessed, whether or
 /// not one is recorded: its FHIR form does not tell the two apart.
 #[tokio::test]
@@ -3263,44 +3302,5 @@ async fn cr_zip_export_redacts_hidden_cycle_id_in_profile_display_name() -> R {
         json!("[redacted]"),
         "manifest must use the same redacted display_name: {manifest}"
     );
-    Ok(())
-}
-
-/// Issues 550 and 551: a held row keeps every stored result it matches for the review card alone, which judges
-/// each by who asks. The archive holds the row without that list.
-#[tokio::test]
-async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
-    use ownhealth_core::review::{ReviewItemIn, create_item};
-    let db = TestDb::new().await?;
-    let dir = tempfile::tempdir()?;
-    let blobs = BlobStore::new(dir.path())?;
-    let mut c = db.pool.acquire().await?;
-    let family = create_rivera_family(&mut c, "Rivera (held rows)").await?;
-    let pid = family.profile("alex");
-    let other = json!([{"name": "conflict", "ok": false, "reason": "conflict",
-                        "detail": "another document holds 123.45 for this date"}]);
-    for (kind, payload) in [
-        ("candidate_row", json!({"checks": [], "stored_matches": other})),
-        (
-            "mcp_proposal",
-            json!({"rows": [{"printed_name": "Synthetic", "hidden_checks": other}]}),
-        ),
-    ] {
-        let item = ReviewItemIn {
-            household_id: Some(family.household_id),
-            profile_id: Some(pid),
-            kind: kind.into(),
-            payload,
-            ..ReviewItemIn::default()
-        };
-        create_item(&mut c, &item).await?;
-    }
-    let mut out = Cursor::new(Vec::new());
-    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
-    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
-    let items = ndjson(&read(&mut zip, "ownhealth/review_item.ndjson")?)?;
-    assert_eq!(items.len(), 2, "{items:?}");
-    assert!(!json!(items).to_string().contains("123.45"), "{items:?}");
-    assert!(json!(items).to_string().contains("Synthetic"), "{items:?}");
     Ok(())
 }
