@@ -72,3 +72,53 @@ async fn an_agent_gets_the_answer_of_the_drug_check_page() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn an_agent_and_the_page_agree_on_low_confidence_hla() -> R {
+    let w = world().await?;
+    let mut c = w.conn().await?;
+    let pid = w.pid("alex");
+    let mut low_neg = hla("HLA-B*58:01", false);
+    low_neg["confidence"]["level"] = json!("low");
+    let mut low_pos = hla("HLA-B*57:01", true);
+    low_pos["confidence"]["level"] = json!("low");
+    let mut doc = synthetic::sam_facts();
+    doc["subject"]["sample_id"] = json!("HM-LOW");
+    doc["facts"] = json!([low_neg, low_pos]);
+    synthetic::seed_genome(
+        &mut c,
+        &w.rt.blobs,
+        w.family.household_id,
+        pid,
+        &doc,
+        &[],
+        "genome-facts.json",
+        None,
+    )
+    .await?;
+    drop(c);
+    let agent = w.connect_real(&w.tok().await?).await?;
+    for (drug, has_guidance) in [("allopurinol", false), ("abacavir", true)] {
+        let mut c = w.conn().await?;
+        let page = ownhealth_rules::check_drug(&mut c, pid, drug, &all_scopes(), "en", None).await?;
+        drop(c);
+        let env = agent
+            .call_tool("check_drug", json!({"profile": "alex", "drug": drug}))
+            .await?
+            .ok();
+        assert_eq!(
+            page["guidance"].as_array().is_some_and(|g| !g.is_empty()),
+            has_guidance,
+            "{drug}: {page}"
+        );
+        assert_eq!(env["data"]["pgx"], page["pgx"], "{drug}");
+        assert_eq!(env["data"]["guidance"], page["guidance"], "{drug}");
+        for part in ["not_assessed", "limitations"] {
+            let told = env[part].as_array().cloned().unwrap_or_default();
+            for line in page[part].as_array().into_iter().flatten() {
+                assert!(told.contains(line), "{drug} {part}: {line} is not in {told:?}");
+            }
+        }
+    }
+    Ok(())
+}

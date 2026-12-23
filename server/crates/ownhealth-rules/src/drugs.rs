@@ -359,6 +359,12 @@ fn unread(row: &Value) -> bool {
     ownhealth_genome::is_unread(row["call_state"].as_str())
 }
 
+/// Whether a negative HLA result has enough confidence to reassure: only `high` or `medium`.
+/// A chip HLA call is capped at `low` (genomics.md 4); `unconfirmed` or missing is no better.
+fn confident_negative(confidence: &Value) -> bool {
+    matches!(confidence.as_str(), Some("high" | "medium"))
+}
+
 /// mcp.md 5.6 `data`: drug, pgx[], phenoconversion[], current_medications_relevant[],
 /// relevant_labs[], guidance[] (quoted, cited), not_assessed[], withheld.by_scope. An unknown drug is
 /// `Error::NotFound` (never "no interaction").
@@ -448,6 +454,8 @@ pub async fn check_drug(
     let mut stale: HashMap<String, Value> = HashMap::new();
     // the markers one genome file found and another did not
     let mut disagree: Vec<String> = Vec::new();
+    // an HLA marker whose negative call is too low in confidence to reassure
+    let mut low_confidence: HashMap<String, String> = HashMap::new();
     let markers = drug_id.as_deref().map(|id| hla_markers(snap, id)).unwrap_or_default();
     let finding =
         |findings: &[(String, Finding)], gene: &str| findings.iter().find(|(g, _)| g == gene).map(|(_, f)| f.clone());
@@ -474,6 +482,10 @@ pub async fn check_drug(
                     )) else {
                         continue;
                     };
+                    if !present && !confident_negative(&f.confidence) {
+                        low_confidence.insert(gene.to_string(), marker.to_string());
+                        continue;
+                    }
                     f.phenotype = Some(format!("{marker} {}", if present { "positive" } else { "negative" }));
                     if raw["conflict"] == true {
                         disagree.push(marker.to_string());
@@ -494,6 +506,10 @@ pub async fn check_drug(
             }
             for gene in &genes {
                 let Some(f) = finding(&findings, gene) else {
+                    if let Some(marker) = low_confidence.get(gene) {
+                        not_assessed.push(own_text("drug.na.hla_low_confidence", lang)?.replace("{marker}", marker));
+                        continue;
+                    }
                     // an HLA gene without the marker of this drug: name the marker, the gene may have others
                     let what = markers.get(gene).map_or_else(
                         || gene.clone(),
@@ -946,8 +962,13 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../data/rules/check_drug.yaml");
         let file = crate::cited::load(&path)?;
         assert_eq!(file.version, "check_drug 0.1.0");
-        for key in ["drug.na.dpwg", "drug.lim.dpwg", "drug.lim.conflict"] {
-            for lang in ["en", "es"] {
+        for key in [
+            "drug.na.dpwg",
+            "drug.lim.dpwg",
+            "drug.lim.conflict",
+            "drug.na.hla_low_confidence",
+        ] {
+            for lang in ownhealth_core::langs::LANGS {
                 assert!(!own_text(key, lang)?.is_empty(), "{key} {lang}");
             }
         }
