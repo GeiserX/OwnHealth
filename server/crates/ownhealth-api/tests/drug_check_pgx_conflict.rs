@@ -125,7 +125,7 @@ fn notes(out: &Value) -> String {
 }
 
 const SAME_TEXT: &str = "lead to the same CPIC text";
-const OTHER_TEXT: &str = "do not lead to the same CPIC text";
+const OTHER_TEXT: &str = "the CPIC text is not the same for every result";
 
 fn pgx_rows<'a>(out: &'a Value, gene: &str) -> Vec<&'a Value> {
     out["pgx"]
@@ -196,7 +196,7 @@ async fn cyp2c19_disagreement_shows_both_results_in_either_import_order() -> R {
             "{}",
             out["limitations"]
         );
-        orders.push((pairs, guidance.len()));
+        orders.push((format!("{pairs:?}"), guidance.len()));
     }
     assert_eq!(orders[0], orders[1]);
 
@@ -656,7 +656,11 @@ async fn no_note_compares_cpic_texts_where_there_are_none() -> R {
     assert_eq!(rows[1]["usual_dose_not_quoted"], true, "{}", out["pgx"]);
     assert!(guidance(&out).is_empty(), "{}", out["guidance"]);
     assert!(notes(&out).contains("disagree on CYP2C9"), "{}", notes(&out));
-    assert!(!notes(&out).contains("same CPIC text"), "{}", notes(&out));
+    assert!(
+        !notes(&out).contains(SAME_TEXT) && !notes(&out).contains(OTHER_TEXT),
+        "{}",
+        notes(&out)
+    );
     Ok(())
 }
 
