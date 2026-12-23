@@ -93,6 +93,8 @@ jobs:
       # write (crates/ownhealth/tests/wording_all.rs), as its own step so a wording failure is named.
       - name: Wording lint
         run: cargo test -p ownhealth --test wording_all --locked
+      - name: Red proof (fix reverted)
+        run: cargo test -p ownhealth-api --test drug_check_hla --locked review_
       - name: Build the app image for the deploy tests
         working-directory: .
         shell: bash
