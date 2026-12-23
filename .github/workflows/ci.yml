@@ -84,7 +84,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: server/crates/ownhealth-mcp/tests/py/mcp_client.py.lock
       - run: mkdir -p static # the UI build is embedded only in release builds; tests serve their own
-      - name: red proof: both fixes reverted
+      - name: red proof, both fixes reverted
         run: |
           rc=0
           cargo test --locked -p ownhealth-genome --test clinvar accession || rc=1
