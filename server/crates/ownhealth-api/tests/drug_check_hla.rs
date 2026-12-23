@@ -1453,3 +1453,45 @@ async fn the_list_names_no_guidance_source_without_guidance() -> R {
     }
     Ok(())
 }
+
+/// The gene boxes read findings that the table leaves out at the level asked for. The audit entry names the source of
+/// their guidance too, and never a hidden one.
+#[tokio::test]
+async fn the_gene_boxes_name_the_source_of_the_guidance() -> R {
+    let mut fact = cyp2d6();
+    fact["evidence"]["level"] = json!("E2");
+    let result = text_file(&fact, "codeine", "high", "Text of the result", "2026-09");
+    for hidden in [false, true] {
+        let mut other = text_file(&fact, "codeine", "medium", "Text of the other", "2026-12");
+        if hidden {
+            other["facts"][0]["sensitivity"]["level"] = json!("sensitive");
+        }
+        for result_first in [true, false] {
+            let e = Asked::new().await?;
+            let (a, b) = if result_first {
+                let a = e.seed(&result).await?;
+                (a, e.seed(&other).await?)
+            } else {
+                let b = e.seed(&other).await?;
+                (e.seed(&result).await?, b)
+            };
+            let page = e.page("/api/profiles/alex/genome?min_evidence=E1").await?;
+            assert_eq!(page["findings"], json!([]), "{page}");
+            let boxed = page["pgx_grid"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| r["gene"] == "CYP2D6");
+            assert_eq!(boxed.map(|r| &r["fact_ids"]), Some(&json!([fact["id"]])), "{page}");
+            let srcs = e.audited("GET /api/profiles/{p}/genome").await?;
+            for (src, named) in [(&a, 1), (&b, usize::from(!hidden))] {
+                assert_eq!(
+                    srcs.iter().filter(|s| *s == src).count(),
+                    named,
+                    "{hidden} {result_first}: {srcs:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
