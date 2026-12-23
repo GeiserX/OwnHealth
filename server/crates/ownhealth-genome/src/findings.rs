@@ -791,7 +791,19 @@ fn known_result(r: &FindingRow) -> bool {
 fn guidance_matches_call(source: &FindingRow, winner: &FindingRow, own: bool) -> bool {
     if is_hla(winner) {
         // PGx ids can cover different markers with a null phenotype.
-        return marker_result(source).is_some_and(|m| Some(m) == marker_result(winner));
+        return match marker_result(winner) {
+            Some(m) => marker_result(source) == Some(m),
+            // without a marker, only its own text, and only for a positive that its phenotype names
+            None => {
+                own && crate::hla_positive_by_phenotype(
+                    winner.gene.as_deref().unwrap_or_default(),
+                    &winner.fact.0["value"],
+                    winner.call_state.as_deref(),
+                    winner.phenotype.as_deref(),
+                    winner.diplotype.as_deref(),
+                )
+            }
+        };
     }
     if own {
         return true;
@@ -1331,6 +1343,25 @@ pub fn drug_rows(stored: Vec<FindingRow>, ids: &HashSet<Uuid>, gate: &Gate) -> V
     rows
 }
 
+/// The row whose guidance for a drug an HLA row quotes: among `rows`, the newest CPIC version with an entry that
+/// fits the same marker and result (genomics.md 4). It never changes which row answers. The other genes went
+/// through [`dedupe_with`], which picks their guidance.
+fn guidance_row<'a>(r: &'a FindingRow, rows: &[&'a FindingRow], for_drug: impl Fn(&Value) -> bool) -> &'a FindingRow {
+    let Some((marker, positive)) = is_hla(r).then(|| marker_result(r)).flatten() else {
+        return r;
+    };
+    let quotes = |o: &FindingRow| {
+        o.fact.0["drug_guidance"].as_array().into_iter().flatten().any(|g| {
+            for_drug(g) && crate::hla_label_fits(&marker, positive, g.get("phenotype").and_then(Value::as_str))
+        })
+    };
+    rows.iter()
+        .copied()
+        .filter(|o| marker_result(o).is_some_and(|(m, p)| m == marker && p == positive) && quotes(o))
+        .max_by_key(|o| (o.cpic_version(), o.src_id == r.src_id, o.imported_at, o.src_id.clone()))
+        .unwrap_or(r)
+}
+
 /// PGx (and HLA) findings relevant to one drug: one entry per gene CPIC ties to the drug (from
 /// `genes`, else the CPIC snapshot pairs) plus any gene whose facts carry guidance for it. A gene with no
 /// PGx or HLA row is `not_assessed`, whatever its `coverage` says: a normal call is a row too, so a missing
@@ -1394,15 +1425,21 @@ pub async fn pgx_for_drug_with(
             );
             continue;
         }
-        for r in hits {
+        for &r in &hits {
             let f = finding_out(r);
-            let guidance: Vec<Value> = f["drug_guidance"]
+            let source = guidance_row(r, &hits, |g| guidance_matches(g, cpic_drug_id, name.as_deref()));
+            let guidance: Vec<Value> = finding_out(source)["drug_guidance"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|g| guidance_matches(g, cpic_drug_id, name.as_deref()))
                 .cloned()
                 .collect();
+            let quoted_version = if is_hla(r) && !guidance.is_empty() {
+                json!(Some(source.cpic_version()).filter(|v| !v.is_empty()))
+            } else {
+                f["guidance_cpic_version"].clone()
+            };
             out.push(json!({
                 "gene": r.gene,
                 "status": if is_unread(r.call_state.as_deref()) { "not_assessed" } else { "found" },
@@ -1419,7 +1456,7 @@ pub async fn pgx_for_drug_with(
                 "call_state": f["call_state"],
                 "actionable": actionable(&f, &guidance),
                 "guidance": guidance,
-                "guidance_cpic_version": f["guidance_cpic_version"],
+                "guidance_cpic_version": quoted_version,
                 "coverage": coverage,
                 "stale": stale_of(r, day_of(as_of)),
                 "src": f["src"],

@@ -290,6 +290,41 @@ fn hla_marker_result(gene: &str, value: &Value, stored: Option<&str>) -> Option<
     Some((m.canonical, present))
 }
 
+/// Whether a row without a marker is a positive call for the one marker that its phenotype names, as in
+/// "*58:01 positive".
+fn hla_positive_by_phenotype(
+    gene: &str,
+    value: &Value,
+    stored: Option<&str>,
+    phenotype: Option<&str>,
+    diplotype: Option<&str>,
+) -> bool {
+    let label = phenotype.or_else(|| value["phenotype"].as_str()).unwrap_or_default();
+    let label = label.trim().to_ascii_lowercase();
+    value["marker"].is_null()
+        && label
+            .strip_suffix(" positive")
+            .and_then(|name| normalize_hla_marker(gene, name))
+            .is_some_and(|m| {
+                hla_evidence(gene, &m.canonical, value, stored, phenotype, diplotype) == HlaEvidence::Positive
+            })
+}
+
+/// Whether the phenotype of a guidance entry fits the call for `marker`. An entry without one, or with a bare
+/// "positive" or "negative", speaks of the marker of its own fact.
+pub fn hla_label_fits(marker: &str, positive: bool, label: Option<&str>) -> bool {
+    let Some(label) = label else { return true };
+    if label.trim().eq_ignore_ascii_case("positive") {
+        return positive;
+    }
+    let gene = marker.split('*').next().unwrap_or_default();
+    match phenotype_claim(gene, marker, Some(label)) {
+        HlaEvidence::Positive => positive,
+        HlaEvidence::Negative => !positive,
+        _ => false,
+    }
+}
+
 pub const CATEGORIES: [&str; 9] = [
     "pgx",
     "monogenic_pathogenic",
