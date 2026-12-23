@@ -990,6 +990,7 @@ pub async fn export_profile_for<W: Write + Seek>(
             }
             if let Some(resource) = fhir.as_mut() {
                 withheld.unreference(resource);
+                withheld.forget_documents(resource, true, true);
             }
             let mut res = match fhir {
                 Some(Value::Object(m)) => m,
@@ -1230,7 +1231,8 @@ pub async fn export_profile_for<W: Write + Seek>(
     let mut written_docs: HashSet<Uuid> = HashSet::new();
     for (id, sha, filename, mime, size, doc_type, status, collected, created) in &docs {
         let sha = hex::encode(sha);
-        let path = format!("files/{sha}/{}", safe_name(filename.as_deref()));
+        let filename = filename.as_ref().filter(|name| !withheld.names_document(name));
+        let path = format!("files/{sha}/{}", safe_name(filename.map(String::as_str)));
         let doc = json!({
             "resourceType": "DocumentReference",
             "id": id.to_string(),

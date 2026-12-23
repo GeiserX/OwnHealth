@@ -8,6 +8,7 @@
 //! read keeps its place with the link to a hidden row emptied: a hidden link reads as no link.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use futures::TryStreamExt;
 use ownhealth_core::cycle_reach::ProfileIds;
@@ -332,6 +333,7 @@ impl Withheld {
              or (not $2 and exists (
                  select 1 from note n join src s on s.id = n.src_id
                  where s.document_id = d.id and cardinality(n.sensitivity) > 0 and n.kind = any($3)))
+             or exists (select 1 from wearable_derivation w where w.document_id = d.id and w.sensitive)
              or (coalesce(d.flags ? 'sensitive', false) and not (
                  d.flags->'sensitive' = 'true'::jsonb
                  and exists (select 1 from src s where s.document_id = d.id and (
@@ -387,52 +389,100 @@ impl Withheld {
             .is_some_and(|id| self.document(id))
     }
 
-    /// Whether `text` holds the id of a closed file, or the `doc_<day>_<8 hex>` handle of one.
-    pub(super) fn names_document(&self, text: &str) -> bool {
+    /// Where `text` names a closed file: by its id or by its `doc_<day>_<8 hex>` handle. A
+    /// `record_document_<digest>` handle does not say which file it means, so with `keyed` it counts.
+    fn mentions(&self, text: &str, keyed: bool) -> Vec<Range<usize>> {
+        let mut found = Vec::new();
         // no id and no handle is shorter
         if self.documents.is_empty() || text.len() < 20 {
-            return false;
+            return found;
         }
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
-            .any(|word| {
-                let handle = word.strip_prefix("doc_").and_then(|rest| rest.rsplit_once('_'));
-                handle.is_some_and(|(_, hex)| {
-                    hex.len() == 8 && self.documents.iter().any(|id| id.simple().to_string().starts_with(hex))
-                }) || word
-                    .split('_')
-                    .any(|part| part.parse().is_ok_and(|id| self.document(id)))
-            })
+        for (hyphen, _) in text.match_indices('-') {
+            if let Some(start) = hyphen.checked_sub(8)
+                && text.as_bytes().get(start + 13) == Some(&b'-')
+                && let Some(id) = text.get(start..start + 36)
+                && id.parse().is_ok_and(|id| self.document(id))
+            {
+                found.push(start..start + 36);
+            }
+        }
+        for (start, _) in text.match_indices("doc_") {
+            if let Some((day, _)) = text[start + 4..].split_once('_')
+                && let from = start + 4 + day.len() + 1
+                && let Some(hex) = text.get(from..from + 8)
+                && let Ok(first) = u32::from_str_radix(hex, 16)
+                && self.documents.iter().any(|id| id.as_fields().0 == first)
+            {
+                found.push(start..from + 8);
+            }
+        }
+        if keyed {
+            const HANDLE: &str = "record_document_";
+            for (start, _) in text.match_indices(HANDLE) {
+                let digest = text[start + HANDLE.len()..]
+                    .bytes()
+                    .take_while(u8::is_ascii_alphanumeric)
+                    .count();
+                found.push(start..start + HANDLE.len() + digest);
+            }
+        }
+        found.sort_by_key(|place| place.start);
+        found
     }
 
-    /// Take the closed files out of `v`, wherever it names one. True when `v` itself is such a name.
-    fn forget_documents(&self, v: &mut Value) -> bool {
+    pub(super) fn names_document(&self, text: &str) -> bool {
+        !self.mentions(text, true).is_empty()
+    }
+
+    /// Take the closed files out of a stored row or a resource, wherever it names one. A column keeps
+    /// its place: an id alone reads as null, any other word as empty. Inside a column, and with
+    /// `whole` in the object itself, the key or the element goes, because an empty one would tell.
+    pub(super) fn forget_documents(&self, v: &mut Value, whole: bool, keyed: bool) {
+        if self.documents.is_empty() {
+            return;
+        }
         match v {
-            Value::String(text) if self.names_document(text) => {
-                if !text.contains(char::is_whitespace) {
-                    return true;
-                }
-                // prose keeps its other words
-                *text = text
-                    .split_inclusive(char::is_whitespace)
-                    .filter(|word| !self.names_document(word))
-                    .collect();
-                false
-            }
-            Value::Array(items) => {
-                items.retain_mut(|item| !self.forget_documents(item));
-                false
-            }
-            Value::Object(fields) => {
-                fields.retain(|key, _| !self.names_document(key));
-                for field in fields.values_mut() {
-                    if self.forget_documents(field) {
-                        *field = Value::Null;
+            Value::Object(columns) if !whole => {
+                for column in columns.values_mut() {
+                    if self.forget_inside(column, keyed) {
+                        *column = match column.as_str() {
+                            Some(text) if text.parse::<Uuid>().is_err() => json!(""),
+                            _ => Value::Null,
+                        };
                     }
                 }
-                false
             }
-            _ => false,
+            _ => {
+                self.forget_inside(v, keyed);
+            }
         }
+    }
+
+    /// True when `v` itself is only the name of a closed file.
+    fn forget_inside(&self, v: &mut Value, keyed: bool) -> bool {
+        match v {
+            Value::String(text) => {
+                let places = self.mentions(text, keyed);
+                if places.is_empty() || !text.contains(char::is_whitespace) {
+                    return !places.is_empty();
+                }
+                // prose keeps its other words
+                let mut kept = String::with_capacity(text.len());
+                let mut end = 0;
+                for place in places {
+                    kept.push_str(text.get(end..place.start).unwrap_or_default());
+                    end = end.max(place.end);
+                }
+                kept.push_str(&text[end..]);
+                *text = kept;
+            }
+            Value::Array(items) => items.retain_mut(|item| !self.forget_inside(item, keyed)),
+            Value::Object(fields) => {
+                fields.retain(|key, field| self.mentions(key, keyed).is_empty() && !self.forget_inside(field, keyed))
+            }
+            _ => {}
+        }
+        false
     }
 
     /// Whether the archive does not even name `table`: every row of it is sensitive.
@@ -512,15 +562,18 @@ impl Withheld {
             "src" => {
                 // the writer empties the place in a file it left out together with the link to it
                 let document = row["document_id"].take();
-                self.forget_documents(&mut row);
+                self.forget_documents(&mut row, false, true);
                 row["document_id"] = document;
+                return Some(row);
             }
             _ => {
                 if let Some(fields) = row.as_object_mut() {
                     self.clear_links(fields);
                 }
-                self.forget_documents(&mut row);
             }
+        }
+        if table != "audit_event" {
+            self.forget_documents(&mut row, false, true);
         }
         Some(row)
     }
@@ -531,22 +584,17 @@ impl Withheld {
         if self.closed(&row["document_id"]) || proposal_evidence(row.get("payload")).any(|id| self.document(id)) {
             return None;
         }
-        let read_closed = row["context_documents"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| self.closed(id)));
+        let change = row["kind"] == MCP_CHANGE_KIND;
+        let nothing_read = row["context_documents"].as_array().is_none_or(Vec::is_empty);
         let stored = row.clone();
-        self.forget_documents(&mut row);
-        if row["kind"] == MCP_CHANGE_KIND && row != stored {
+        // the ids a change read say which files its handles mean; an older one without them does not
+        // show in the app either
+        self.forget_documents(&mut row, false, !change || nothing_read);
+        if change && row != stored {
             return None;
         }
-        if read_closed {
-            if row["context_documents"].as_array().is_some_and(Vec::is_empty) {
-                row["context_documents"] = Value::Null;
-            }
-            // a keyed handle does not say which file it means, so none stays
-            if let Some(Value::Array(cited)) = row.pointer_mut("/payload/based_on") {
-                cited.retain(|id| !id.as_str().is_some_and(|id| id.starts_with("record_document_")));
-            }
+        if !nothing_read && row["context_documents"].as_array().is_some_and(Vec::is_empty) {
+            row["context_documents"] = Value::Null;
         }
         Some(row)
     }
@@ -622,6 +670,50 @@ mod tests {
         ] {
             assert!(!holds_sensitive(&payload, "read:records", NO_RECORDS), "{payload}");
         }
+    }
+
+    #[test]
+    fn the_name_of_a_closed_file_goes_wherever_it_stands() {
+        let (closed, open) = (Uuid::from_u128(7 << 96), Uuid::from_u128(8 << 96));
+        let withheld = Withheld {
+            documents: HashSet::from([closed]),
+            reach: Some(NO_RECORDS),
+            ..Withheld::default()
+        };
+        for named in [
+            closed.to_string(),
+            closed.to_string().to_uppercase(),
+            format!("export-{closed}-p1"),
+            format!("https://example.invalid/{closed}_1?x=1"),
+            "doc_2026-05-01_00000007".into(),
+            "doc_undated_00000007_p1".into(),
+            "record_document_synthetic".into(),
+        ] {
+            assert!(withheld.names_document(&named), "{named}");
+        }
+        for other in [
+            open.to_string(),
+            "doc_2026-05-01_00000008".into(),
+            "2026-05-01T10:00:00.000000+00:00".into(),
+            "Synthetic é-é-é-é-é words with - hyphens".into(),
+        ] {
+            assert!(!withheld.names_document(&other), "{other}");
+        }
+        let mut row = json!({
+            "document_id": closed, "body": format!("https://example.invalid/{closed}"),
+            "text": format!("Read {closed}, then {open}."),
+            "flags": {"parent_document": closed, "read": [closed, open], "pages": 2},
+        });
+        let mut resource = row.clone();
+        withheld.forget_documents(&mut row, false, true);
+        let text = format!("Read , then {open}.");
+        let flags = json!({"read": [open], "pages": 2});
+        assert_eq!(
+            row,
+            json!({"document_id": null, "body": "", "text": text, "flags": flags})
+        );
+        withheld.forget_documents(&mut resource, true, true);
+        assert_eq!(resource, json!({"text": text, "flags": flags}));
     }
 
     #[test]
