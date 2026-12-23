@@ -292,7 +292,7 @@ mod tests {
         let without = |k: &str, zygosity: &str, gt: &str| {
             let mut v = hfe(zygosity, gt);
             if let Some(g) = v["genotype"].as_object_mut() {
-                g.remove(k);
+                g.shift_remove(k);
             }
             v
         };

@@ -833,7 +833,7 @@ async fn the_drug_check_has_no_result_for_a_childs_carrier_state() -> R {
             .collect()
     };
     let is = |a: &str, b: &str| [("CFTR".to_string(), a.to_string()), ("DPYD".to_string(), b.to_string())];
-    let mut adults = genome_doc("SF-03", '3', true);
+    let mut adults = genome_doc("SF-03", '0', true);
     adults["facts"] = doc["facts"].clone();
     e.seed("alex", &adults).await?;
     e.seed("lucia", &doc).await?;
