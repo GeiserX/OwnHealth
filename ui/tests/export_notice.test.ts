@@ -7,7 +7,7 @@ import { LANGS } from '../src/lib/i18n/langs.ts';
 import { exportGap } from '../src/lib/logic/people.ts';
 
 const ALL = ['read:summary', 'read:genome', 'read:genome_raw', 'read:sensitive'];
-const gap = (genome_sensitive_ui: boolean, is_minor = false, scopes = ALL) => exportGap({ genome_sensitive_ui, is_minor, scopes });
+const gap = (genome_sensitive_ui: boolean, is_minor = false, own_scopes = ALL) => exportGap({ genome_sensitive_ui, is_minor, own_scopes });
 const without = (scope: string) => ALL.filter((s) => s !== scope);
 
 test('an adult with full access: the switch alone decides, and the note says where it is', () => {
@@ -25,6 +25,13 @@ test('closed access keeps the note with the switch on, and never sends the reade
 	// the findings are in the ZIP, so the note names only the files
 	assert.deepEqual(gap(true, false, without('read:genome_raw')), { note: 'st_export_gap_files', fix: false });
 	assert.deepEqual(gap(false, false, without('read:genome_raw')), { note: 'st_export_gap', fix: false });
+});
+
+test('emergency access opens the data in the app and adds nothing to the ZIP, so the note stays', () => {
+	const open = { genome_sensitive_ui: true, is_minor: false, scopes: ALL };
+	assert.deepEqual(exportGap({ ...open, own_scopes: without('read:genome') }), { note: 'st_export_gap', fix: false });
+	assert.deepEqual(exportGap({ ...open, own_scopes: without('read:genome_raw') }), { note: 'st_export_gap_files', fix: false });
+	assert.deepEqual(exportGap({ ...open, own_scopes: [] }), { note: 'st_export_gap', fix: false });
 });
 
 test('every language names the switch and its group, and the row no longer promises every file', () => {

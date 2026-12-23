@@ -83,6 +83,22 @@
       "locks": {
         "[]": "empty"
       },
+      "own_scopes": {
+        "[]": {
+          "|": [
+            "=read:documents_text",
+            "=read:genome",
+            "=read:genome_raw",
+            "=read:labs",
+            "=read:records",
+            "=read:sensitive",
+            "=read:summary",
+            "=read:vitals",
+            "=read:wearables",
+            "=write:propose"
+          ]
+        }
+      },
       "relationship": {
         "|": [
           "=child",

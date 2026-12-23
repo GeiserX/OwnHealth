@@ -51,6 +51,8 @@ export interface ProfileSummary {
 	unit_pref: 'si' | 'conventional' | 'as_reported';
 	genome_sensitive_ui: boolean;
 	scopes: Scope[];
+	/** The scopes of the caller's own grant, without what emergency access adds: the ZIP export reads with these. */
+	own_scopes: Scope[];
 	/** an emergency grant: it reads, and never shares (routes/shl.rs) */
 	break_glass: boolean;
 	/** Archive uploads require the caller's own grant, independent of emergency access. */
