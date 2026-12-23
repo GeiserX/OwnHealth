@@ -1,7 +1,7 @@
 //! The parts of `normalize/__init__.py` that read or write the database: `normalize_row` with its
 //! duplicate check, household aliases, `rederive` and its job.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
@@ -17,6 +17,7 @@ use ownhealth_core::observations::{
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
+use ownhealth_core::review_locks::{RESULTS_ARRIVED, lock_rederived_documents};
 use ownhealth_core::{Error, Result};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -3989,9 +3990,52 @@ pub fn judge<'c>(
 /// review item lists what changed, and each touched profile gets a `state.rebuild` job. Returns
 /// the changed count. Runs that touch the same profile take turns ([`lock_rederivation`]).
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {
-    lock_rederivation(&mut *conn, profile_id).await?;
-    // the queued archive rows first: an accept locks its review item before the observations it writes
-    refresh_archive_rows(&mut *conn, profile_id).await?;
+    rederive_in_order(conn, profile_id.as_ref().map(std::slice::from_ref), since).await
+}
+
+/// [`rederive`] for several profiles in one transaction: the locks of all of them come before the
+/// first result of any.
+pub async fn rederive_profiles(conn: &mut PgConnection, profiles: &[Uuid]) -> Result<i64> {
+    rederive_in_order(conn, Some(profiles), None).await
+}
+
+/// Take every lock of a re-derivation in the lock order (`lock_set.rs`), then derive the results: the
+/// run's own turn, the profiles and documents, the queued archive rows (an accept locks its review item
+/// before the observations it writes), and the results last. In a transaction of its own under a bare
+/// connection, so the locks hold until the results are stored.
+async fn rederive_in_order(
+    conn: &mut PgConnection,
+    profiles: Option<&[Uuid]>,
+    since: Option<NaiveDate>,
+) -> Result<i64> {
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    let targets: BTreeSet<Option<Uuid>> = match profiles {
+        Some(ids) => ids.iter().copied().map(Some).collect(),
+        None => BTreeSet::from([None]),
+    };
+    for &target in &targets {
+        lock_rederivation(&mut tx, target).await?;
+    }
+    let documents = lock_rederived_documents(&mut tx, profiles).await?;
+    for &target in &targets {
+        refresh_archive_rows(&mut tx, target).await?;
+    }
+    let mut changed = 0;
+    for &target in &targets {
+        changed += rederive_results(&mut tx, target, since, &documents).await?;
+    }
+    tx.commit().await?;
+    Ok(changed)
+}
+
+/// Derive the current lab results of `profile_id` (every profile when none) again. `documents` are the
+/// ones the run holds.
+async fn rederive_results(
+    conn: &mut PgConnection,
+    profile_id: Option<Uuid>,
+    since: Option<NaiveDate>,
+    documents: &BTreeSet<Uuid>,
+) -> Result<i64> {
     let version = derivation_version();
     let since = since.and_then(|d| {
         let midnight = d.and_hms_opt(0, 0, 0)?;
@@ -4012,6 +4056,18 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         .bind(since)
         .fetch_all(&mut *conn)
         .await?;
+    // results stored since the documents were locked, that name one the run does not hold
+    let late: HashSet<Uuid> = sqlx::query_scalar(
+        "select id from observation where id = any($1) and document_id is not null and document_id <> all($2) \
+         union select observation_id from observation_link where observation_id = any($1) \
+         and document_id is not null and document_id <> all($2)",
+    )
+    .bind(rows.iter().map(|row| row.o.id).collect::<Vec<_>>())
+    .bind(documents.iter().copied().collect::<Vec<_>>())
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
     // rows whose re-derived value the plausibility check refused: kept, and left for a person. The
     // notice names the row only, never a value: a reader shows the stored value live, under the
@@ -4156,6 +4212,11 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         }
         if changed.is_empty() {
             continue;
+        }
+        // Waiting for its document here could deadlock with a move, and leaving it out would let the job
+        // finish as if it were derived: the run stops, and the job runs again.
+        if late.contains(&r.id) {
+            return Err(Error::Lifecycle(RESULTS_ARRIVED.into()));
         }
         let new = ObservationIn {
             profile_id: r.profile_id,
