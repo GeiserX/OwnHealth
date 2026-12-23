@@ -1667,6 +1667,26 @@ pub async fn lock_mcp_change_documents(
     Ok(())
 }
 
+/// The documents a correction of `observation` names in the version it stores: the one the result came
+/// from and those that cite it. The insert checks them, and that check waits for a move or a retraction
+/// of the document, which in turn waits for the result to withdraw it. So a correction takes them before
+/// the result's row (step 3 before step 9); one that waited then reads the row as the move left it.
+pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<()> {
+    let documents: Vec<Uuid> = sqlx::query_scalar(
+        "select document_id from observation where id = $1 and document_id is not null \
+         union select document_id from observation_link where observation_id = $1 and document_id is not null",
+    )
+    .bind(observation)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut set = LockSet::new();
+    for document in documents {
+        set.document(document, RowMode::KeyShare);
+    }
+    set.acquire(conn).await?;
+    Ok(())
+}
+
 /// Finish locking a queued decision after taking any document locks the decision needs.
 pub async fn lock_mcp_change_after_dependencies(conn: &mut PgConnection, hint: &ReviewItem) -> Result<ReviewItem> {
     lock_mcp_change_item(conn, hint, false).await
