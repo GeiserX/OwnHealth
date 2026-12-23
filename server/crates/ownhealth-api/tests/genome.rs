@@ -431,3 +431,37 @@ async fn a_lost_raw_genome_file_is_a_server_error_that_names_no_hash() -> R {
 fn arr_has(v: &Value, s: &str) -> bool {
     v.as_array().is_some_and(|a| a.iter().any(|x| x == s))
 }
+
+#[tokio::test]
+async fn scope_a_locked_hla_winner_hides_the_weaker_copy() -> R {
+    let env = genome_family().await?;
+    let sam = env.login("sam", true).await?;
+    let mut c = env.db.pool.acquire().await?;
+    let marker = "HLA-B*58:01";
+    let id = ownhealth_genome::fact_id("hla", "HLA-B", marker);
+    for (sample, level, gate) in [("H1", "low", "normal"), ("H2", "high", "sensitive")] {
+        let mut doc = synthetic::sam_facts();
+        doc["subject"]["sample_id"] = json!(sample);
+        doc["facts"] = json!([{"id":id,"gene":"HLA-B","category":"hla","value":{"marker":marker,"present":true,"call_state":"alt"},
+        "evidence":{"level":"E1","native":"synthetic"},"confidence":{"level":level,"basis":"synthetic"},
+        "sensitivity":{"level":gate},"summary":"Synthetic."}]);
+        synthetic::seed_genome(
+            &mut c,
+            &env.rt.blobs,
+            env.fam.household_id,
+            env.fam.profile("sam"),
+            &doc,
+            &[],
+            "genome-facts.json",
+            None,
+        )
+        .await?;
+    }
+    drop(c);
+    let (status, body) = env.get(&sam, "/api/profiles/sam/genome").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["withheld"]["sensitive"], 1);
+    assert!(!genes(&body).iter().any(|g| g == "HLA-B"), "{body}");
+
+    Ok(())
+}

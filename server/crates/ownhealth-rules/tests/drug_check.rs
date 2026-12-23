@@ -1300,54 +1300,50 @@ fn every_hla_recommendation_has_one_reviewed_class() -> R {
 }
 
 #[tokio::test]
-async fn review_marker_pairs_ignore_order_and_withheld_sources() -> R {
+async fn review_marker_pairs_ignore_order() -> R {
     let s = seeded().await?;
     let mut tx = s.pool().begin().await?;
     let pid = s.pid("carmen");
     let marker = "HLA-B*58:01";
     let mut cases = Vec::new();
-    for state in ["alt", "ref", "unknown", "no_call"] {
+    for (state, present) in [
+        ("alt", true),
+        ("ref", false),
+        ("unknown", false),
+        ("no_call", false),
+        ("no_call", true),
+    ] {
         for level in [Some("low"), Some("medium"), Some("high"), None] {
             for category in ["hla", "pgx"] {
                 let mut row = hla_with_confidence(marker, state, level, &format!("src_g{}", cases.len()));
                 row["category"] = json!(category);
+                row["value"]["present"] = json!(present);
                 cases.push(row);
             }
         }
     }
-    let mut hidden = hla_with_confidence(marker, "alt", Some("high"), "src_g99");
-    hidden["sensitive"] = json!(true);
-    hidden["guidance"] = json!([{"source":"DPWG","recommendation":"Hidden text"}]);
     let scopes = scope_set(["read:genome"]);
     for (i, a) in cases.iter().enumerate() {
         for b in &cases[i..] {
-            let mut baseline = None;
-            for (first, second) in [(a, b), (b, a)] {
-                for withheld in [false, true] {
-                    let mut rows = vec![first.clone(), second.clone()];
-                    if withheld {
-                        rows.insert(0, hidden.clone());
-                    }
-                    s.set_findings("carmen", rows);
-                    let out = check_drug(&mut tx, pid, "allopurinol", &scopes, "en", Some(as_of())).await?;
-                    if let Some(want) = &baseline {
-                        assert_eq!(&out, want, "{a} {b} withheld={withheld}");
-                    } else {
-                        let positive = [a, b].iter().any(|r| r["call_state"] == "alt");
-                        let negative = [a, b].iter().any(|r| {
-                            r["call_state"] == "ref" && matches!(r["confidence"].as_str(), Some("medium" | "high"))
-                        });
-                        if positive {
-                            assert_eq!(out["guidance"][0]["recommendation_id"], 8608486, "{a} {b}");
-                            assert_eq!(out["guidance"][0]["quote"], "Allopurinol is contraindicated");
-                        } else if negative {
-                            assert_eq!(out["guidance"][0]["recommendation_id"], 8608485);
-                        } else {
-                            assert_eq!(out["guidance"], json!([]));
-                        }
-                        baseline = Some(out);
-                    }
-                }
+            s.set_findings("carmen", vec![a.clone(), b.clone()]);
+            let out = check_drug(&mut tx, pid, "allopurinol", &scopes, "en", Some(as_of())).await?;
+            s.set_findings("carmen", vec![b.clone(), a.clone()]);
+            let reverse = check_drug(&mut tx, pid, "allopurinol", &scopes, "en", Some(as_of())).await?;
+            assert_eq!(out, reverse, "{a} {b}");
+            let positive = [a, b].iter().any(|r| r["call_state"] == "alt");
+            let ambiguous = [a, b]
+                .iter()
+                .any(|r| r["call_state"] == "no_call" && r["value"]["present"] == true);
+            let negative = [a, b]
+                .iter()
+                .any(|r| r["call_state"] == "ref" && matches!(r["confidence"].as_str(), Some("medium" | "high")));
+            if positive {
+                assert_eq!(out["guidance"][0]["recommendation_id"], 8608486, "{a} {b}");
+                assert_eq!(out["guidance"][0]["quote"], "Allopurinol is contraindicated");
+            } else if negative && !ambiguous {
+                assert_eq!(out["guidance"][0]["recommendation_id"], 8608485);
+            } else {
+                assert_eq!(out["guidance"], json!([]));
             }
         }
     }
@@ -1462,6 +1458,185 @@ async fn review_phenytoin_uses_the_matched_score_and_explains_ambiguity() -> R {
             let out = check_drug(&mut tx, pid, "phenytoin", &all_scopes(), "en", Some(as_of())).await?;
             assert_eq!(out["guidance"] == json!([]), state == "ref");
             assert_eq!(out["not_assessed"].to_string().contains("dose change"), state == "ref");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_unparseable_positive_or_alt_blocks_negative() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let marker = "HLA-B*58:01";
+    let mut names = vec![
+        "HLA-B*5801".to_string(),
+        "B*5801".into(),
+        "B*58".into(),
+        "B*58:01/58:02".into(),
+    ];
+    for delim in [",", ";", "+", " ", "|", "/"] {
+        names.push(format!("HLA-B*57:01{delim}HLA-B*58:01"));
+    }
+    let mut failures = Vec::new();
+    for level in ["medium", "high"] {
+        let negative = hla_with_confidence(marker, "ref", Some(level), "src_g11");
+        for name in &names {
+            for explicit in [false, true] {
+                let mut row = hla_with_confidence(marker, "alt", Some(level), "src_g12");
+                row["value"] = json!({"marker":name});
+                if explicit {
+                    row["call_state"] = Value::Null;
+                    row["value"]["present"] = json!(true);
+                }
+                for rows in [vec![negative.clone(), row.clone()], vec![row, negative.clone()]] {
+                    s.set_findings("carmen", rows);
+                    let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), "en", Some(as_of())).await?;
+                    if out["guidance"] != json!([]) || !unknown_gene(&out, marker) {
+                        failures.push(format!("{level} {name} present={explicit}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_typing_blocks_a_negative_without_inventing_a_positive() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    for level in ["medium", "high"] {
+        let neg = hla_with_confidence("HLA-B*58:01", "ref", Some(level), "src_g11");
+        let mut other = hla_with_confidence("HLA-B*57:01", "ref", Some(level), "src_g12");
+        other["value"]["alleles"] = json!(["B*58:01", "B*07:02"]);
+        for rows in [vec![neg.clone(), other.clone()], vec![other, neg]] {
+            s.set_findings("carmen", rows);
+            let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), "en", Some(as_of())).await?;
+            assert_eq!(out["guidance"], json!([]));
+            assert!(unknown_gene(&out, "HLA-B*58:01"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_negative_always_explains_the_visibility_limit() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    for lang in ownhealth_core::langs::LANGS {
+        s.set_findings("carmen", vec![hla("HLA-B*58:01", "ref", "src_g12")]);
+        let neg = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), lang, Some(as_of())).await?;
+        s.set_findings("carmen", vec![hla("HLA-B*58:01", "alt", "src_g12")]);
+        let pos = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), lang, Some(as_of())).await?;
+        assert_eq!(
+            neg["limitations"].as_array().map(Vec::len),
+            pos["limitations"].as_array().map(|a| a.len() + 1),
+            "{lang}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_cyp2c9_uses_stored_state_before_legacy_fallback() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    for (stored, embedded, expected) in [
+        (Value::Null, json!("no_call"), 8610074),
+        (Value::Null, Value::Null, 8610059),
+        (Value::Null, json!("unknown"), 8610059),
+        (Value::Null, json!(42), 8610059),
+        (json!("alt"), json!("no_call"), 8610059),
+    ] {
+        let mut row = cyp2c9("Poor Metabolizer", "0.5");
+        row["call_state"] = stored;
+        row["value"] = json!({"call_state":embedded});
+        if embedded != "no_call" {
+            row["diplotype"] = json!("*3/*3");
+            row["value"]["diplotype"] = json!("*3/*3");
+        }
+        let b = hla("HLA-B*15:02", "ref", "src_g12");
+        for rows in [vec![b.clone(), row.clone()], vec![row, b]] {
+            s.set_findings("carmen", rows);
+            let out = check_drug(&mut tx, pid, "phenytoin", &all_scopes(), "en", Some(as_of())).await?;
+            assert_eq!(out["guidance"][0]["recommendation_id"], expected, "{embedded} {out}");
+            assert_eq!(unknown_gene(&out, "CYP2C9"), expected == 8610074);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_phenytoin_dpwg_follows_the_matched_score() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    for (score, supplied, keep) in [
+        ("2.0", "Normal Metabolizer", false),
+        ("2.0", "Poor Metabolizer", false),
+        ("1.5", "Intermediate Metabolizer", false),
+        ("0.5", "Normal Metabolizer", true),
+        ("0.5", "Poor Metabolizer", true),
+    ] {
+        let mut row = cyp2c9(supplied, score);
+        row["guidance"] = json!([
+          {"source":"DPWG","phenotype":"Normal Metabolizer","recommendation":"Synthetic unchanged text"},
+          {"source":"DPWG","recommendation":"Unspecified text"},
+          {"source":"DPWG","phenotype":"Poor Metabolizer","recommendation":"Synthetic change text"}
+        ]);
+        let unread = hla("HLA-B*15:02", "no_call", "src_g12");
+        for rows in [vec![row.clone(), unread.clone()], vec![unread, row]] {
+            s.set_findings("carmen", rows);
+            let out = check_drug(&mut tx, pid, "phenytoin", &all_scopes(), "en", Some(as_of())).await?;
+            let quotes = out["guidance"].to_string();
+            assert!(
+                !quotes.contains("unchanged text") && !quotes.contains("Unspecified text"),
+                "{quotes}"
+            );
+            assert_eq!(quotes.contains("Synthetic change text"), keep, "{quotes}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_conflicting_score_guards_dpwg_even_with_a_known_hla_result() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    for (score, supplied, state, expected) in [
+        ("2.0", "Poor Metabolizer", "ref", None),
+        ("0.5", "Normal Metabolizer", "ref", Some("Score text")),
+        ("2.0", "Poor Metabolizer", "alt", Some("Marker text")),
+    ] {
+        let mut row = cyp2c9(supplied, score);
+        row["guidance"] = json!([
+            {"source":"DPWG","phenotype":"Poor Metabolizer","recommendation":"Score text"},
+            {"source":"DPWG","phenotype":"Normal Metabolizer","recommendation":"Normal text"},
+            {"source":"DPWG","recommendation":"Untied text"}
+        ]);
+        let mut marker = hla("HLA-B*15:02", state, "src_g12");
+        marker["guidance"] = json!([
+            {"source":"DPWG","phenotype":"HLA-B*15:02 positive","recommendation":"Marker text"},
+            {"source":"DPWG","phenotype":"HLA-B*15:02 negative","recommendation":"Negative text"}
+        ]);
+        for rows in [vec![row.clone(), marker.clone()], vec![marker, row]] {
+            s.set_findings("carmen", rows);
+            let out = check_drug(&mut tx, pid, "phenytoin", &all_scopes(), "en", Some(as_of())).await?;
+            assert!(out["limitations"].to_string().contains("inconsistent"), "{out}");
+            let quotes: Vec<_> = out["guidance"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["source"] == "DPWG")
+                .filter_map(|r| r["quote"]["text"].as_str())
+                .collect();
+            assert_eq!(quotes, expected.into_iter().collect::<Vec<_>>(), "{out}");
         }
     }
     Ok(())

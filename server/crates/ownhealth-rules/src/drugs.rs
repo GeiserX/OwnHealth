@@ -54,9 +54,6 @@ fn own_text(key: &str, lang: &str) -> Result<String> {
 /// (genotype) phenotype. The file is untrusted: its url is kept only as an https URL and its level
 /// only as a short code, so neither carries free text past the quote's untrusted wrapper.
 fn dpwg_row(gene: &str, phenotype: Option<&str>, d: &Value) -> Option<Value> {
-    if d["source"] != "DPWG" {
-        return None;
-    }
     let text = d["recommendation"]["text"]
         .as_str()
         .or_else(|| d["recommendation"].as_str())?;
@@ -354,21 +351,6 @@ fn hla_markers(snap: &Value, drug_id: &str) -> BTreeMap<String, BTreeSet<String>
     out
 }
 
-/// A malformed positive is never a call. If its numeric fields could include
-/// this marker, it also makes a negative inconclusive. A different unambiguous
-/// marker (including one whose call state is invalid) stays independent.
-fn could_include(marker: &str, raw: &Value) -> bool {
-    let Some(name) = raw.as_str() else { return true };
-    let target = marker.split_once('*').map_or(marker, |(_, a)| a);
-    name.split('/').any(|part| {
-        let allele = part.split_once('*').map_or(part, |(_, a)| a);
-        allele.split(':').zip(target.split(':')).all(|(field, want)| {
-            let digits = field.trim().trim_end_matches(|c: char| !c.is_ascii_digit());
-            digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || digits == want
-        })
-    })
-}
-
 #[derive(Default)]
 struct MarkerCall<'a> {
     row: Option<&'a Value>,
@@ -383,27 +365,34 @@ struct MarkerCall<'a> {
 fn marker_call<'a>(rows: &'a [Value], gene: &str, marker: &str) -> MarkerCall<'a> {
     let mut call = MarkerCall::default();
     let mut best = None;
-    for row in rows.iter().filter(|r| {
-        r["gene"] == gene && r["sensitive"] != true && matches!(r["category"].as_str(), Some("hla" | "pgx"))
-    }) {
+    for row in rows
+        .iter()
+        .filter(|r| r["gene"] == gene && matches!(r["category"].as_str(), Some("hla" | "pgx")))
+    {
         let value = &row["value"];
-        let result = if row.get("status").is_some_and(|s| s != "found")
-            || !(row["call_state"].is_null() || row["call_state"].is_string())
-        {
-            None
-        } else {
-            ownhealth_genome::hla_marker_result(gene, value, row["call_state"].as_str())
-        };
-        let Some((name, positive)) = result else {
-            if could_include(marker, &value["marker"]) {
-                call.unknown = true;
-                call.ambiguous |= value["present"] == true;
-            }
-            continue;
-        };
-        if name != marker {
+        let parse = |v: &Value| ownhealth_genome::normalize_hla_marker(gene, v.as_str()?);
+        // A typing can contradict a reported absence, even on another marker's row.
+        call.ambiguous |= value["alleles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(parse)
+            .any(|m| m.canonical == marker);
+        let parsed = parse(&value["marker"]);
+        if parsed.as_ref().is_some_and(|m| m.canonical != marker) {
             continue;
         }
+        let result = parsed.and_then(|m| {
+            if row.get("status").is_some_and(|s| s != "found") {
+                return None;
+            }
+            m.result(value, row["call_state"].as_str())
+        });
+        let Some(positive) = result else {
+            call.unknown = true;
+            call.ambiguous |= value["present"] == true || row["call_state"] == "alt" || value["call_state"] == "alt";
+            continue;
+        };
         call.positive |= positive;
         call.negative |= !positive;
         let confidence = row["confidence"].as_str().unwrap_or_default();
@@ -531,7 +520,9 @@ pub async fn check_drug(
     let mut pgx = Vec::new();
     let mut findings: Vec<(String, Finding)> = Vec::new();
     // DPWG rows of each kept finding's own drug_guidance (the genome crate keeps only this drug's)
-    let mut dpwg: Vec<(String, Value)> = Vec::new();
+    let mut file_guidance = Vec::new();
+    let mut dpwg = BTreeSet::new();
+    let mut negative_marker = false;
     let mut disagree: Vec<String> = Vec::new();
     let mut inconsistent = false;
     let markers = drug_id.as_deref().map(|id| hla_markers(snap, id)).unwrap_or_default();
@@ -554,6 +545,7 @@ pub async fn check_drug(
                         not_assessed.push(line);
                         continue;
                     };
+                    negative_marker |= !call.positive;
                     if call.positive && call.negative {
                         disagree.push(marker.clone());
                     }
@@ -566,11 +558,19 @@ pub async fn check_drug(
                 } else {
                     // A missing gene is CPIC No Result, never an empty phenotype.
                     let Some(raw) = raws.iter().find(|r| {
-                        r["gene"] == *gene
-                            && !gene.starts_with("HLA-")
-                            && (markers.is_empty()
-                                || (r.get("status").is_none_or(|s| s == "found")
-                                    && !ownhealth_genome::unread_call(&r["value"], r["call_state"].as_str())))
+                        if r["gene"] != *gene || gene.starts_with("HLA-") {
+                            return false;
+                        }
+                        if markers.is_empty() {
+                            return true;
+                        }
+                        let stored = r["call_state"].as_str();
+                        let unread = if key == "phenytoin" && gene == "CYP2C9" {
+                            ownhealth_genome::unread_cyp2c9(stored, &r["value"])
+                        } else {
+                            ownhealth_genome::is_unread(stored)
+                        };
+                        r.get("status").is_none_or(|s| s == "found") && !unread
                     }) else {
                         not_assessed.push(t("drug.na.gene", &[("gene", P::from(gene))])?);
                         continue;
@@ -578,8 +578,8 @@ pub async fn check_drug(
                     (raw, Finding::from_value(raw))
                 };
                 for d in raw["guidance"].as_array().into_iter().flatten() {
-                    if let Some(d) = dpwg_row(gene, f.phenotype.as_deref(), d) {
-                        dpwg.push((gene.clone(), d));
+                    if d["source"] == "DPWG" {
+                        file_guidance.push((gene.clone(), d.clone()));
                     }
                 }
                 pgx.push(json!({
@@ -724,6 +724,8 @@ pub async fn check_drug(
                 )
             })
             .collect();
+        let unknown_hla = !person.contains_key("HLA-B");
+        let mut dose_phenotype = None;
         let mut variants = vec![("genotype", person.clone())];
         if !functional.is_empty() {
             let mut both = person;
@@ -789,6 +791,16 @@ pub async fn check_drug(
                             || (!unknown
                                 && !inconsistent
                                 && (ids.standard.contains(&id) || ids.no_recommendation.contains(&id)))
+                    });
+                }
+                if scored && *kind == "genotype" {
+                    dose_phenotype = rows.iter().find_map(|r| {
+                        let id = r.get("id")?.as_u64()?;
+                        if ids.dose_change.contains(&id) {
+                            cyp_phenotype(r)
+                        } else {
+                            None
+                        }
                     });
                 }
                 suppressed_guidance |= rows.is_empty();
@@ -864,10 +876,27 @@ pub async fn check_drug(
             }
         }
         let cpic_empty = guidance.is_empty();
-        // DPWG beside CPIC: the genome file's own text, for the genotype phenotype only
-        for (gene, d) in &dpwg {
+        // In guarded cases a free-text quote needs an explicit phenotype
+        // supported by the lookup. Never infer its meaning from its wording.
+        let guarded = key == "phenytoin" && (unknown_hla || inconsistent);
+        for (gene, entry) in &file_guidance {
             let Some(f) = finding(&findings, gene) else { continue };
-            let phen = format!("{gene} {}", words(f.phenotype.as_deref().unwrap_or(NO_RESULT), lang));
+            let mut phenotype = f.phenotype.as_deref();
+            if guarded {
+                if entry["phenotype"].as_str().is_none() {
+                    continue;
+                }
+                match gene.as_str() {
+                    "CYP2C9" if dose_phenotype.is_some() => phenotype = dose_phenotype,
+                    "HLA-B" if phenotype.is_some_and(|p| p.ends_with(" positive")) => {}
+                    _ => continue,
+                }
+            }
+            let Some(d) = dpwg_row(gene, phenotype, entry) else {
+                continue;
+            };
+            dpwg.insert(gene.as_str());
+            let phen = format!("{gene} {}", words(phenotype.unwrap_or(NO_RESULT), lang));
             guidance.push(json!({
                 "source": "DPWG",
                 "level": d["level"],
@@ -886,7 +915,7 @@ pub async fn check_drug(
         let uncovered: Vec<&str> = pgx
             .iter()
             .filter_map(|p| p["gene"].as_str())
-            .filter(|g| !dpwg.iter().any(|(d, _)| d == g))
+            .filter(|g| !dpwg.contains(g))
             .collect();
         if !uncovered.is_empty() {
             not_assessed.push(own_text("drug.na.dpwg", lang)?.replace("{genes}", &uncovered.join(", ")));
@@ -980,6 +1009,9 @@ pub async fn check_drug(
     let mut limitations = vec![t("drug.lim.snapshot", &[("date", P::from(&retrieved))])?];
     if !phenoconversion.is_empty() {
         limitations.push(t("drug.lim.phenoconversion", &[])?);
+    }
+    if negative_marker {
+        limitations.push(own_text("drug.lim.hla_visibility", lang)?);
     }
     if !dpwg.is_empty() {
         limitations.push(own_text("drug.lim.dpwg", lang)?);
@@ -1079,6 +1111,7 @@ mod tests {
             "drug.lim.dpwg",
             "drug.lim.conflict",
             "drug.lim.cyp_conflict",
+            "drug.lim.hla_visibility",
             "drug.na.cyp_score",
             "drug.na.hla_unknown",
             "drug.na.hla_low_confidence",
