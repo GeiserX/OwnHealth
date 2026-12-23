@@ -211,6 +211,19 @@ pub async fn visible_rows(
     Ok(one_spelling(rows))
 }
 
+/// One row per finding ([`dedupe`]) from the files of `datasets` alone. A file that no longer answers, such as
+/// one retracted after `known_at`, is left out first: its row must not win and then take the finding with it.
+async fn rows_of(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    known_at: Option<DateTime<Utc>>,
+    datasets: &HashSet<Uuid>,
+) -> Result<Vec<FindingRow>> {
+    let mut rows = visible_rows(conn, profile_id, known_at).await?;
+    rows.retain(|r| datasets.contains(&r.dataset_id));
+    Ok(dedupe(rows))
+}
+
 /// The current rows of the profile's finding `fact_id`, withdrawn or not, ungated: what a withdrawal or a
 /// restore acts on. A superseded row, or one of a retracted dataset, is not among them.
 pub async fn current_rows_of(conn: &mut PgConnection, profile_id: Uuid, fact_id: &str) -> Result<Vec<FindingRow>> {
@@ -1018,10 +1031,7 @@ pub async fn collect_findings(
 
     let mut shown = Vec::new();
     let mut has_call = false;
-    for r in dedupe(visible_rows(&mut *conn, profile_id, known_at).await?) {
-        if !ids.contains(&r.dataset_id) {
-            continue;
-        }
+    for r in rows_of(&mut *conn, profile_id, known_at, &ids).await? {
         if let Some(g) = &want_gene
             && r.gene.as_deref().unwrap_or_default().to_uppercase() != *g
         {
@@ -1276,9 +1286,10 @@ pub async fn pgx_for_drug_with(
     let gate = Gate::new(false, minor);
     let datasets = current_datasets(&mut *conn, profile_id, as_of_bound(as_of)).await?;
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    let rows: Vec<FindingRow> = dedupe(visible_rows(&mut *conn, profile_id, as_of_bound(as_of)).await?)
+    let rows: Vec<FindingRow> = rows_of(&mut *conn, profile_id, as_of_bound(as_of), &ids)
+        .await?
         .into_iter()
-        .filter(|r| ids.contains(&r.dataset_id) && (r.category == "pgx" || r.category == "hla"))
+        .filter(|r| r.category == "pgx" || r.category == "hla")
         .filter(|r| withheld_reason(r, &gate).is_none())
         .collect();
     for r in &rows {
