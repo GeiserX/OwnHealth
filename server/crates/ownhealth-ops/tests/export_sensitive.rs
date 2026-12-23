@@ -638,6 +638,115 @@ async fn a_device_file_with_a_sensitive_result_needs_its_own_scope_in_an_export(
     Ok(())
 }
 
+/// A device file closes to a caller without the wearables scope whatever makes it sensitive, as the
+/// file route closes it, and no document, study or proposal that stays names it.
+#[tokio::test]
+async fn every_sensitive_device_file_and_each_link_to_it_stays_out_without_its_scope() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let mut docs = Vec::new();
+    for name in ["open", "vital", "held", "unread"] {
+        let body = format!("Synthetic device bytes {name}.");
+        let sha = e.blobs.put_bytes(BlobOwner::Reference, body.as_bytes())?;
+        let new = NewDocument {
+            filename: Some(name),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(
+                e.family.household_id,
+                Some(e.pid),
+                &sha,
+                "text/plain",
+                body.len() as i64,
+            )
+        };
+        docs.push(create_document(&mut c, &new).await?.id);
+    }
+    let &[open, vital, held, unread] = docs.as_slice() else {
+        anyhow::bail!("four files");
+    };
+    let row = json!({
+        "id": Uuid::new_v4(), "category": "vital-signs", "source_kind": "device", "printed_name": "Synthetic vital",
+        "alias_group": "vital", "printed_value": "1", "derivation_version": "test", "document_id": vital,
+        "effective_at": "2026-05-01T10:00:00Z", "accepted_by": "person", "sensitivity": ["sexual_health"],
+        "fhir": {"resourceType": "Observation", "code": {"text": "Synthetic vital"}},
+    });
+    e.row(&mut c, "observation", row).await?;
+    let review = "insert into review_item (household_id, profile_id, kind, payload, document_id, context_documents) \
+                  values ($1, $2, $3, $4, $5, $6)";
+    let payload = json!({"observation": {"category": "activity", "sensitivity": ["sexual_health"]}});
+    let proposal = json!({"text": "Synthetic proposal"});
+    let change = json!({"text": "Synthetic change"});
+    for (kind, payload, document, read) in [
+        ("candidate_row", payload, Some(held), None),
+        ("agent_proposal", proposal, None, Some(vec![open, vital])),
+        ("mcp_change", change, None, Some(vec![open, vital])),
+    ] {
+        sqlx::query(review)
+            .bind(e.family.household_id)
+            .bind(e.pid)
+            .bind(kind)
+            .bind(payload)
+            .bind(document)
+            .bind(read)
+            .execute(&mut *c)
+            .await?;
+    }
+    sqlx::query("update document set flags = flags || '{\"unprojected\": {\"Basic\": 1}}' where id = $1")
+        .bind(unread)
+        .execute(&mut *c)
+        .await?;
+    sqlx::query(
+        "update document set supersedes_document = $2, derived_from = $3, near_duplicate_of = $4 where id = $1",
+    )
+    .bind(open)
+    .bind(vital)
+    .bind(held)
+    .bind(unread)
+    .execute(&mut *c)
+    .await?;
+    drop(c);
+    let no_wearables = e.guardian(&["read:summary", "read:records", "read:sensitive"]).await?;
+    let archive = e.archive(no_wearables).await?;
+    let all = text(&archive);
+    assert!(all.contains("Synthetic device bytes open."), "the open file is gone");
+    for (name, id) in [("vital", vital), ("held", held), ("unread", unread)] {
+        let bytes = format!("Synthetic device bytes {name}.");
+        assert!(!all.contains(&bytes), "the closed file shows: {name}");
+        assert!(!all.contains(&id.to_string()), "a link names the closed file: {name}");
+    }
+    let items: Vec<Value> = archive["ownhealth/review_item.ndjson"]
+        .iter()
+        .map(|line| serde_json::from_str(line))
+        .collect::<Result<_, _>>()?;
+    let shown: Vec<(&Value, &Value)> = items
+        .iter()
+        .map(|item| (&item["kind"], &item["context_documents"]))
+        .collect();
+    assert_eq!(
+        shown,
+        [(&json!("agent_proposal"), &json!([open]))],
+        "the proposal stays, the change goes"
+    );
+    let reads = e
+        .guardian(&[
+            "read:summary",
+            "read:records",
+            "read:vitals",
+            "read:wearables",
+            "read:sensitive",
+        ])
+        .await?;
+    let full = text(&e.archive(reads).await?);
+    for name in ["open", "vital", "held", "unread"] {
+        assert!(
+            full.contains(&format!("Synthetic device bytes {name}.")),
+            "missing: {name}"
+        );
+    }
+    assert!(full.contains("Synthetic change"));
+    Ok(())
+}
+
 /// Emergency access reads in the app and is never exported: only the caller's own grant counts.
 #[tokio::test]
 async fn an_export_follows_the_own_grant_and_not_emergency_access() -> R {
@@ -838,10 +947,11 @@ async fn genome(e: &Env) -> R {
         .blobs
         .put_bytes(BlobOwner::Profile(e.pid), b"{\"synthetic\": \"whole genome\"}")?;
     let document: Uuid = sqlx::query_scalar(
-        "insert into document (profile_id, blob_sha256, filename, mime, size_bytes, doc_type, status) \
-         values ($1, decode($2, 'hex'), 'Synthetic genome.json', 'application/json', 29, 'genomics', 'active') \
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, status) \
+         values ($1, $2, decode($3, 'hex'), 'Synthetic genome.json', 'application/json', 29, 'genomics', 'active') \
          returning id",
     )
+    .bind(e.family.household_id)
     .bind(e.pid)
     .bind(&sha)
     .fetch_one(&mut *c)
@@ -897,7 +1007,7 @@ async fn genome(e: &Env) -> R {
             .bind(format!("{gene}-WITHDRAWN"))
             .execute(&mut *c)
             .await?;
-        let note = json!({"kind": "journal", "author_kind": "person", "attach_to": finding,
+        let note = json!({"kind": "journal", "author_kind": "person", "attach_to": src,
             "body": format!("{gene}-NOTE")});
         e.row(&mut c, "note", note).await?;
         e.review(&mut c, json!({"event_id": event, "text": format!("{gene}-REVIEW")}))

@@ -86,6 +86,7 @@ const PATIENT_FIELD: [&str; 4] = [
     "FamilyMemberHistory",
     "Immunization",
 ];
+
 /// What the manifest of every minor's archive says, with or without genome data.
 const MINOR_GENOME: &str = "Until the age of majority, an archive holds no original genome file, and no sensitive, \
     adult-onset or carrier genome finding.";
