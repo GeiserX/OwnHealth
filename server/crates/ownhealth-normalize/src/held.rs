@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, NaiveDate};
 use ownhealth_core::access::Permission;
+use ownhealth_core::observations::ObservationIn;
 use ownhealth_core::{Result, review};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -69,6 +70,9 @@ impl ResultReader for Permission {
 /// pregnancy covers its date, with the check that says why. An agent's change to one record holds no
 /// judged result, only checks ([`settle_change_checks`]).
 ///
+/// While the item waits, its result is shown with the range accepting it now would store: the sex at birth or
+/// the birth date can have been corrected since it was queued ([`show_current_range`], issue 573).
+///
 /// A check that a held result repeats or contradicts an accepted one names that one, so it is shown only to
 /// a reviewer who may read it ([`show_held_match`], issues 550 and 551). A caller with no permission on the item's
 /// profile (no `reader`) is shown none.
@@ -80,16 +84,17 @@ pub async fn show_held_judgement<R: ResultReader>(
     reader: Option<&R>,
     item: &mut Map<String, Value>,
 ) -> Result<()> {
+    let waits = item.get("status").is_none_or(|status| status == "open");
     let Some(payload) = item.get_mut("payload") else {
         return Ok(());
     };
     let mut withheld = WithheldReasons::default();
     let mut days = None;
     if payload.get("observation").is_some_and(Value::is_object) {
-        show_held_row(conn, reader, payload, &mut days, &mut withheld).await?;
+        show_held_row(conn, reader, payload, waits, &mut days, &mut withheld).await?;
     } else if let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut) {
         for row in rows {
-            show_held_row(conn, reader, row, &mut days, &mut withheld).await?;
+            show_held_row(conn, reader, row, waits, &mut days, &mut withheld).await?;
         }
     }
     if !withheld.any {
@@ -106,6 +111,8 @@ pub async fn show_held_judgement<R: ResultReader>(
                 .as_str()
                 .is_none_or(|reason| !withheld.dropped.contains(reason) || withheld.kept.contains(reason))
         });
+        withheld.judged.retain(|reason| withheld.kept.contains(reason));
+        withheld.added.append(&mut withheld.judged);
         for reason in withheld.added {
             if !reasons.contains(&json!(reason)) {
                 reasons.push(json!(reason));
@@ -126,7 +133,86 @@ struct WithheldReasons {
     dropped: BTreeSet<String>,
     kept: BTreeSet<String>,
     added: BTreeSet<String>,
+    /// The reasons of the checks the range gives now ([`show_current_range`]).
+    judged: BTreeSet<String>,
     failed: bool,
+}
+
+/// Give a waiting result the range, flag and range checks accepting it now would store, when its range is no
+/// longer the one it was queued with. One queued with no basis, whose range still stands, takes only the flag:
+/// nothing says how its range was judged then, and a range check that failed is why it waits, so it stays.
+async fn show_current_range(
+    conn: &mut PgConnection,
+    row: &mut Map<String, Value>,
+    withheld: &mut WithheldReasons,
+) -> Result<()> {
+    let Some((was, timing, part)) = review::held_result(&Value::Object(row.clone())) else {
+        return Ok(());
+    };
+    let Some(now) = crate::store::held_result_now(&mut *conn, was.clone(), timing, part).await? else {
+        return Ok(());
+    };
+    // whether limits judge, and whether the source sent a range for pregnancy, which decides below who is
+    // shown the result assessed: an item an older release queued says neither
+    let says = |obs: &ObservationIn| {
+        let basis = obs.ref_basis.as_ref();
+        basis.map_or((false, false, false), |basis| {
+            (basis.unfit, basis.inactive, basis.pregnancy_range_sent)
+        })
+    };
+    if (was.ref_low, was.ref_high, &was.printed_ref_range, &was.ref_applies)
+        == (now.ref_low, now.ref_high, &now.printed_ref_range, &now.ref_applies)
+        && says(&was) == says(&now)
+        && (was.ref_basis.is_none() || was.interpretation == now.interpretation)
+    {
+        if was.interpretation != now.interpretation
+            && let Some(observation) = row.get_mut("observation").and_then(Value::as_object_mut)
+        {
+            observation.insert("interpretation".into(), json!(now.interpretation));
+        }
+        return Ok(());
+    }
+    let checks = crate::store::held_range_checks(&mut *conn, &now, timing, part).await?;
+    let now = serde_json::to_value(&now)?;
+    if let Some(observation) = row.get_mut("observation").and_then(Value::as_object_mut) {
+        for key in [
+            "ref_low",
+            "ref_high",
+            "printed_ref_range",
+            "ref_applies",
+            "ref_basis",
+            "interpretation",
+        ] {
+            observation.insert(key.into(), now[key].clone());
+        }
+    }
+    let reason = |check: &Value| {
+        check["reason"]
+            .as_str()
+            .filter(|_| check["ok"] != true)
+            .map(String::from)
+    };
+    if let Some(shown) = row.get_mut("checks").and_then(Value::as_array_mut) {
+        shown.retain(|check| {
+            let range = crate::check_tells_judgement(check);
+            if range {
+                withheld.dropped.extend(reason(check));
+            }
+            !range
+        });
+        let mut told = Vec::new();
+        for check in &checks {
+            let check = serde_json::to_value(check)?;
+            if crate::check_tells_judgement(&check) {
+                withheld.judged.extend(reason(&check));
+                told.push(check);
+            }
+        }
+        // before the checks that tell of stored results, whose place tells nothing
+        shown.splice(0..0, told);
+    }
+    withheld.any = true;
+    Ok(())
 }
 
 /// [`show_held_judgement`] for one held result: `row` has its `observation` and its `checks`. `days`
@@ -135,6 +221,7 @@ async fn show_held_row<R: ResultReader>(
     conn: &mut PgConnection,
     reader: Option<&R>,
     row: &mut Value,
+    waits: bool,
     days: &mut Option<crate::PregnantDays>,
     withheld: &mut WithheldReasons,
 ) -> Result<()> {
@@ -143,6 +230,9 @@ async fn show_held_row<R: ResultReader>(
         return Ok(());
     };
     review::settle_legacy_checks(row);
+    if waits {
+        show_current_range(&mut *conn, row, withheld).await?;
+    }
     // whether the result is shown unassessed, and whether a recorded pregnancy is why
     let (mut withhold, mut covered) = (false, false);
     if let Some(reader) = reader

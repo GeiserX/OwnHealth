@@ -166,10 +166,9 @@ async fn a_token_sees_a_gene_only_with_read_genome_read_sensitive_and_the_agents
     Ok(())
 }
 
-/// The status of a minor never carries a genome hint, and her own results feed no one's.
-#[tokio::test]
-async fn no_genome_hint_from_or_to_a_minor_in_the_status() -> R {
-    let w = world().await?;
+/// Alex and his daughter Lucía (8), each on the other's history with everything shared: an LDL-C over the
+/// hint's limit and a sensitive finding on both sides.
+async fn alex_and_lucia(w: &World) -> anyhow::Result<String> {
     let mut c = w.conn().await?;
     relative(&mut c, w.pid("lucia"), "FTH", Some(w.pid("alex")), None).await?;
     relative(&mut c, w.pid("alex"), "DAU", Some(w.pid("lucia")), None).await?;
@@ -180,12 +179,18 @@ async fn no_genome_hint_from_or_to_a_minor_in_the_status() -> R {
     share(&mut c, w.pid("alex"), w.pid("lucia"), &["labs", "cascade"]).await?;
     share(&mut c, w.pid("lucia"), w.pid("alex"), &["labs", "cascade"]).await?;
     drop(c);
-    let tok = w
-        .token(Tok {
-            profiles: vec!["alex", "lucia"],
-            ..Tok::default()
-        })
-        .await?;
+    w.token(Tok {
+        profiles: vec!["alex", "lucia"],
+        ..Tok::default()
+    })
+    .await
+}
+
+/// The status of a minor never carries a genome hint, and her own results feed no one's.
+#[tokio::test]
+async fn no_genome_hint_from_or_to_a_minor_in_the_status() -> R {
+    let w = world().await?;
+    let tok = alex_and_lucia(&w).await?;
     // Alex as Lucía's guardian: the lab hint about her, never the genome one
     let lucia = status(&w, &tok, "lucia").await?.ok();
     assert_eq!(
@@ -196,6 +201,94 @@ async fn no_genome_hint_from_or_to_a_minor_in_the_status() -> R {
     // Lucía is never a source
     let alex = status(&w, &tok, "alex").await?.ok();
     assert!(alex["data"].get("family").is_none(), "{alex}");
+    Ok(())
+}
+
+/// The rules of the hints in the status of `slug` on `day` (today when none), sorted.
+async fn hint_rules(w: &World, tok: &str, slug: &str, day: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let mut args = json!({"profile": slug});
+    if let Some(day) = day {
+        args["as_of"] = json!(day);
+    }
+    let r = w
+        .connect_real(tok)
+        .await?
+        .call_tool("get_health_status", args)
+        .await?
+        .ok();
+    let mut rules: Vec<String> = r["data"]["family"]["hints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| h["rule"].as_str())
+        .map(str::to_owned)
+        .collect();
+    rules.sort();
+    Ok(rules)
+}
+
+const LAB: &str = "lab.ldl_fh";
+const GENOME: &str = "genome.cascade";
+
+/// A day on which Lucía is of age, asked for today, opens nothing on her own page: she is a minor now.
+#[tokio::test]
+async fn a_later_day_gives_a_minor_no_genome_hint() -> R {
+    let w = world().await?;
+    let tok = alex_and_lucia(&w).await?;
+    for day in [None, Some("2060-01-01")] {
+        assert_eq!(hint_rules(&w, &tok, "lucia", day).await?, [LAB], "{day:?}");
+    }
+    Ok(())
+}
+
+/// Nor do her own results reach a relative's page through such a day.
+#[tokio::test]
+async fn a_later_day_makes_no_minor_a_source() -> R {
+    let w = world().await?;
+    let tok = alex_and_lucia(&w).await?;
+    let none: [&str; 0] = [];
+    for day in [None, Some("2060-01-01")] {
+        assert_eq!(hint_rules(&w, &tok, "alex", day).await?, none, "{day:?}");
+    }
+    Ok(())
+}
+
+/// Lucía came of age today: today's answers carry every hint, and an earlier day still follows the minor
+/// rule of that day.
+#[tokio::test]
+async fn an_earlier_day_shows_no_more_than_today() -> R {
+    let w = world().await?;
+    let tok = alex_and_lucia(&w).await?;
+    let today = ownhealth_core::access::today();
+    let born = today
+        .checked_sub_months(chrono::Months::new(18 * 12))
+        .expect("eighteen years ago");
+    sqlx::query("update profile set birth_date = $2 where id = $1")
+        .bind(w.pid("lucia"))
+        .bind(born)
+        .execute(&w.db.pool)
+        .await?;
+    // everything on file a month ago, so the earlier day reads the same records
+    for (table, column) in [
+        ("observation", "recorded_at"),
+        ("genome_finding", "recorded_at"),
+        ("family_member", "recorded_at"),
+        ("family_share", "granted_at"),
+    ] {
+        w.exec(&format!(
+            "alter table {table} disable trigger user;
+             update {table} set {column} = {column} - interval '30 days';
+             alter table {table} enable trigger user;"
+        ))
+        .await?;
+    }
+    let both = [GENOME, LAB];
+    assert_eq!(hint_rules(&w, &tok, "lucia", None).await?, both);
+    assert_eq!(hint_rules(&w, &tok, "alex", None).await?, both);
+    let earlier = (today - chrono::Days::new(10)).to_string();
+    assert_eq!(hint_rules(&w, &tok, "lucia", Some(&earlier)).await?, [LAB]);
+    let none: [&str; 0] = [];
+    assert_eq!(hint_rules(&w, &tok, "alex", Some(&earlier)).await?, none);
     Ok(())
 }
 

@@ -88,11 +88,12 @@ export interface ExportGap {
 
 /** The genome data the ZIP export leaves out for this reader, by the server's own rule (`ExportReach`), or
  *  null. A minor's archive never has it. An adult's needs the profile's switch and the reader's access:
- *  read:genome and read:sensitive for the findings, read:genome_raw too for the original files. It takes
- *  nothing about the profile's data, so the note never says whether there is any. */
-export function exportGap(p: { genome_sensitive_ui: boolean; is_minor: boolean; scopes: readonly string[] }): ExportGap | null {
-	const findings = p.scopes.includes('read:genome') && p.scopes.includes('read:sensitive');
-	const files = findings && p.scopes.includes('read:genome_raw');
+ *  read:genome and read:sensitive for the findings, read:genome_raw too for the original files. That is the
+ *  reader's own access: emergency access adds nothing to an archive. It takes nothing about the profile's
+ *  data, so the note never says whether there is any. */
+export function exportGap(p: { genome_sensitive_ui: boolean; is_minor: boolean; own_scopes: readonly string[] }): ExportGap | null {
+	const findings = p.own_scopes.includes('read:genome') && p.own_scopes.includes('read:sensitive');
+	const files = findings && p.own_scopes.includes('read:genome_raw');
 	if (p.is_minor || !p.genome_sensitive_ui || !findings) return { note: 'st_export_gap', fix: !p.is_minor && files };
 	return files ? null : { note: 'st_export_gap_files', fix: false };
 }

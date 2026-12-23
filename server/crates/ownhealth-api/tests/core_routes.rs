@@ -96,6 +96,7 @@ async fn test_me_profiles_and_roles() -> R {
             "unit_pref",
             "genome_sensitive_ui",
             "scopes",
+            "own_scopes",
             "break_glass",
             "archive_intake"
         ]

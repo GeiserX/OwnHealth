@@ -332,21 +332,22 @@ fn walk(v: &Value, f: &mut dyn FnMut(&Value)) {
     }
 }
 
-/// Every src id cited anywhere in `v`, in first-seen order.
+/// The fields that cite a source: a fact's own, the others it rests on (`based_on`, such as the earlier
+/// import of a day two imports share), and the ones that say the same.
+const SOURCE_FIELDS: [&str; 3] = ["src", "based_on", "corroborating_sources"];
+
+/// Every src id cited anywhere in `v`, in first-seen order: the one collector for every form of call, so
+/// the audit log names each source an answer cites (issue 557).
 pub fn collect_src_ids(v: &Value) -> Vec<String> {
-    collect_sources(v, &["src", "corroborating_sources"])
-}
-
-pub(crate) fn collect_v2_src_ids(v: &Value) -> Vec<String> {
-    collect_sources(v, &["src", "based_on", "corroborating_sources"])
-}
-
-fn collect_sources(v: &Value, keys: &[&str]) -> Vec<String> {
     let mut seen = Vec::new();
     let mut set = std::collections::HashSet::new();
     walk(v, &mut |node| {
         if let Some(node) = node.as_object() {
-            for id in keys.iter().filter_map(|key| node.get(*key)).flat_map(src_values) {
+            for id in SOURCE_FIELDS
+                .iter()
+                .filter_map(|key| node.get(*key))
+                .flat_map(src_values)
+            {
                 if set.insert(id.clone()) {
                     seen.push(id);
                 }
@@ -440,5 +441,7 @@ mod tests {
         let v = json!({"a": {"src": "src_a"}, "b": [{"src": ["src_b", "src_a"]}, {"src": ""}]});
         assert_eq!(collect_src_ids(&v), vec!["src_a", "src_b", ""]);
         assert_eq!(count_facts(&v), 2);
+        let day = json!({"src": "src_new", "based_on": ["src_old"], "corroborating_sources": ["src_same"]});
+        assert_eq!(collect_src_ids(&day), vec!["src_new", "src_old", "src_same"]);
     }
 }

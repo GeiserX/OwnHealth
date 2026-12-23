@@ -168,6 +168,11 @@ pub struct RefBasis {
     /// analyte change or a FHIR endpoint scale conflict) and never judges the row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inactive: bool,
+    /// When true, the stored bounds are evidence only for now (issue 532): every range they can come
+    /// from is for a sex or an age this profile is known not to have, or was sent with its ends on two
+    /// scales. Every re-derivation decides it again, so a corrected profile takes it away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfit: bool,
     /// When true, the row was judged on the general band of a range that also has a band for
     /// pregnancy, with no pregnancy recorded: the judgment assumes the person is not pregnant
     /// (issue 432). A pregnancy recorded later makes `rederive` drop that judgment.
@@ -783,6 +788,45 @@ fn required(name: &str, edit: &Option<Option<String>>, current: &str) -> Result<
 }
 
 impl ObservationEdit {
+    /// The queued result `obs` with the range its reviewer was shown, `now` (what accepting it with no
+    /// edits stores), when these edits touch the range: an edit is one against the card, so a limit typed
+    /// over the shown one is kept, also when it is the one first queued, and the shown one sent back is no
+    /// edit (issue 573). The range text cleared on a card that shows no range of the source's is an edit
+    /// too: the reviewer wants none, whichever the profile would pick later.
+    pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> ObservationIn {
+        if !self.touches_range() {
+            return obs;
+        }
+        let received = now
+            .ref_basis
+            .as_ref()
+            .is_some_and(|basis| basis.source == BoundsSource::Received);
+        let picked_again =
+            (now.ref_low, now.ref_high, &now.ref_applies) != (obs.ref_low, obs.ref_high, &obs.ref_applies);
+        obs.printed_ref_range = now.printed_ref_range;
+        if received && self.printed_ref_range == Some(None) && obs.printed_ref_range.is_none() {
+            // an empty text, so that clearing it differs from what is there
+            obs.printed_ref_range = Some(String::new());
+        }
+        obs.ref_low = now.ref_low;
+        obs.ref_high = now.ref_high;
+        obs.ref_applies = now.ref_applies;
+        // the limits of an item queued with no basis do not say their unit, and a basis judged now would
+        // claim it is known: only limits picked again now bring theirs, when their source stated one. An
+        // inactive basis is that of limits the source never sent, or sent on two scales
+        let states_unit = |basis: &RefBasis| !basis.inactive && basis.unit.is_some();
+        let unit_stated = picked_again && now.ref_basis.as_ref().is_some_and(states_unit);
+        if obs.ref_basis.is_some() || unit_stated {
+            obs.ref_basis = now.ref_basis;
+        }
+        obs
+    }
+
+    /// Whether the edits name a reference limit or the range text.
+    pub(crate) fn touches_range(&self) -> bool {
+        self.printed_ref_range.is_some() || self.ref_low.is_some() || self.ref_high.is_some()
+    }
+
     /// Read an accept's `edits`. A key outside the struct is refused (HTTP 400); a value a column
     /// it names cannot hold is an invalid edit (HTTP 422).
     pub fn from_json(edits: Option<&Value>) -> Result<ObservationEdit> {
@@ -1326,6 +1370,15 @@ pub async fn correct_observation(
     .await?;
     if previous.document_id.is_some() || !matches!(previous.source_kind.as_str(), "self_reported" | "agent_written") {
         crate::dedup::link_observation(&mut tx, saved.id, &previous.src_id, previous.document_id).await?;
+    }
+    // a received range was picked for the sex and age the source row was judged with, and only a
+    // re-derivation picks it again
+    if replacement
+        .ref_basis
+        .as_ref()
+        .is_some_and(|b| b.source == BoundsSource::Received)
+    {
+        crate::jobs::follow_rederivation(&mut tx, replacement.profile_id).await?;
     }
     tx.commit().await?;
     Ok(saved)
