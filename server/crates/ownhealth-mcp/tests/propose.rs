@@ -1363,7 +1363,7 @@ async fn a_proposed_result_never_tells_of_one_the_agent_may_not_read() -> R {
 /// access that something changed.
 #[tokio::test]
 async fn a_hidden_match_changes_nothing_else_of_an_open_proposal() -> R {
-    for (scopes, told) in [(without(&["read:sensitive"]), false), (all_scopes(), true)] {
+    for (scopes, told) in [(without(&["read:sensitive"]), false), (without(&[]), true)] {
         let w = world().await?;
         let token = w.tok_scopes(scopes).await?;
         let c = w.connect_real(&token).await?;
