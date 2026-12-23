@@ -5447,7 +5447,10 @@ async fn limits_a_reviewer_removed_before_an_upgrade_never_come_back() -> R {
         }
         for pass in ["first", "second", "third"] {
             let now = current_of(&mut tx, row).await?.0;
-            stale_flag(&mut tx, now).await?;
+            // the first pass after an upgrade can find nothing else to change on the row
+            if pass != "first" || expected.0.is_some() {
+                stale_flag(&mut tx, now).await?;
+            }
             sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
                 .bind(alex)
                 .execute(&mut *tx)
@@ -5461,6 +5464,11 @@ async fn limits_a_reviewer_removed_before_an_upgrade_never_come_back() -> R {
                     (flag, low, high, basis["unfit"] == true),
                     expected,
                     "{id} on the {pass} pass: {basis}"
+                );
+                assert_eq!(
+                    basis["inactive"] == true,
+                    expected.0.is_none(),
+                    "{id} on the {pass} pass says its limits were removed: {basis}"
                 );
             }
         }
@@ -5630,26 +5638,34 @@ async fn an_unfit_range_leaves_the_flag_the_lab_sent_and_exports_no_limits() -> 
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
     let alex = fam.profile("alex");
-    let mut sent = glucose("synthetic-lab-flag", 60.0, json!([sex_range(FOR_MEN, 80.0)]));
-    sent["interpretation"] = json!([{"coding": [{"system":
-        "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation", "code": "H"}]}]);
-    let row = stored_by_1_0_6(&mut tx, &env, &fam, &sent, None).await?;
-    assert_eq!(bounds(&mut tx, row).await?.0.as_deref(), Some("N"));
-    assert_eq!(
-        judged_as(&mut tx, alex, row, Some("female")).await?,
-        (Some("H".to_string()), None, Some(80.0), true)
-    );
-    let now = current_of(&mut tx, row).await?.0;
-    let fhir: Value = sqlx::query_scalar("select fhir from observation where id = $1")
-        .bind(now)
-        .fetch_one(&mut *tx)
-        .await?;
-    let range = &fhir["referenceRange"][0];
-    assert!(range.get("low").is_none() && range.get("high").is_none(), "{fhir}");
-    assert!(
-        range.to_string().contains("< 80"),
-        "the text the lab sent stays as evidence: {fhir}"
-    );
+    // with 95 the old judgement was the lab's own flag: only what the row says of its range changes
+    for (id, value, was) in [("synthetic-lab-flag", 60.0, "N"), ("synthetic-same-flag", 95.0, "H")] {
+        let mut sent = glucose(id, value, json!([sex_range(FOR_MEN, 80.0)]));
+        sent["interpretation"] = json!([{"coding": [{"system":
+            "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation", "code": "H"}]}]);
+        let row = stored_by_1_0_6(&mut tx, &env, &fam, &sent, None).await?;
+        assert_eq!(bounds(&mut tx, row).await?.0.as_deref(), Some(was));
+        assert_eq!(
+            judged_as(&mut tx, alex, row, Some("female")).await?,
+            (Some("H".to_string()), None, Some(80.0), true),
+            "{id}"
+        );
+        let now = current_of(&mut tx, row).await?.0;
+        let fhir: Value = sqlx::query_scalar("select fhir from observation where id = $1")
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+        let range = &fhir["referenceRange"][0];
+        assert!(range.get("low").is_none() && range.get("high").is_none(), "{fhir}");
+        assert!(
+            range.to_string().contains("< 80"),
+            "the text the lab sent stays as evidence: {fhir}"
+        );
+        sqlx::query("update profile set sex_at_birth = 'male' where id = $1")
+            .bind(alex)
+            .execute(&mut *tx)
+            .await?;
+    }
     Ok(())
 }
 

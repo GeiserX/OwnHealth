@@ -17,9 +17,12 @@ use sqlx::PgConnection;
 /// The flag, the low and the high limit of a result.
 type Judged = (Option<String>, Option<f64>, Option<f64>);
 
+/// [`Judged`] with the id its resource had.
+type Named = (String, Option<String>, Option<f64>, Option<f64>);
+
 /// Every result of the fixture's two files as it is now, by the id its resource had.
 async fn results(conn: &mut PgConnection) -> anyhow::Result<BTreeMap<String, Judged>> {
-    let rows: Vec<(String, Option<String>, Option<f64>, Option<f64>)> = sqlx::query_as(
+    let rows: Vec<Named> = sqlx::query_as(
         "select substring(s.import_ref from '(?:imported|reviewed)-(?:two|only|first|every|range)[a-z-]*'), \
          o.interpretation, o.ref_low::float8, o.ref_high::float8 from observation o join src s on s.id = o.src_id \
          where o.status = 'current' and s.import_ref ~ '(imported|reviewed)-(two|only|first|every|range)'",
