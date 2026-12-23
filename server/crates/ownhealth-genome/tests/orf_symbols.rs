@@ -117,7 +117,7 @@ async fn a_withdrawal_and_a_restore_hold_whatever_the_spelling_of_the_gene() -> 
         import(&e, &mut c, "alex", &run(gene, n)).await;
         let found = by_gene(&e, &mut c, &gate, gene).await?;
         assert!(found.findings.is_empty(), "{gene}, run {n}: {:?}", found.findings);
-        let (listed, _) = list_withdrawn(&mut c, alex, |_| false).await?;
+        let (listed, _) = list_withdrawn(&mut c, alex, false, |_| false).await?;
         assert_eq!(listed.len(), 1, "{gene}, run {n}: {listed:?}");
         assert_eq!(listed[0]["reason"], "not confirmed (made up)");
         assert_eq!(listed[0]["gene"], "C19orf12", "{gene}, run {n}");

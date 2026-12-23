@@ -582,11 +582,44 @@ async fn finding_src_id(conn: &mut PgConnection, fact_id: &str) -> Result<String
     Ok(sid)
 }
 
+/// The kind of the job that reads a genome-facts file.
+pub const JOB: &str = "import.genome_facts";
+/// What joins the file name and the first problem in the error of a file that breaks the import rules.
+const INVALID_FILE: &str = " is not a valid genome-facts file:\n- ";
+/// What a minor's failed import says in place of every problem with a single fact.
+pub const MINOR_FACT_PROBLEM: &str = "Some facts in the file break the import rules. The details are not shown for a \
+                                      minor, because they can name a hidden result. Check the file in OwnGenome, \
+                                      which made it.";
+
 fn invalid(filename: &str, errors: &[String]) -> Error {
-    import_error(format!(
-        "{filename} is not a valid genome-facts file:\n- {}",
-        errors.join("\n- ")
-    ))
+    import_error(format!("{filename}{INVALID_FILE}{}", errors.join("\n- ")))
+}
+
+/// The stored error of a failed import as a reader of a minor's data may have it (#561). A problem with a
+/// single fact names its place, category or position, so it could name a result the minor rule keeps back.
+/// From the first such line on, one fixed sentence stands for the rest, whichever fact it is and however many
+/// there are. A problem with the file itself stays when it comes first. The stored text can be cut short.
+pub fn error_for_a_minor(text: &str) -> String {
+    let Some((name, problems)) = text.split_once(INVALID_FILE) else {
+        return text.to_string();
+    };
+    let about_the_file = |line: &&str| {
+        let of_a_fact = ["$.facts", "$.structural_facts"]
+            .iter()
+            .any(|path| line.starts_with(path) || path.starts_with(line));
+        let of_the_file = line.starts_with("$.")
+            || (line.starts_with("$: ") && line.ends_with(" is a required property"))
+            || line.starts_with("unsupported genome-facts version ")
+            || line.starts_with("not a genome-facts document: ");
+        of_the_file && !of_a_fact
+    };
+    let lines: Vec<&str> = problems.split("\n- ").collect();
+    let mut shown: Vec<&str> = lines.iter().copied().take_while(about_the_file).collect();
+    if shown.len() == lines.len() {
+        return text.to_string();
+    }
+    shown.push(MINOR_FACT_PROBLEM);
+    format!("{name}{INVALID_FILE}{}", shown.join("\n- "))
 }
 
 /// Python `a or b` over two JSON values.
@@ -1278,5 +1311,33 @@ mod tests {
         let normal = json!({"category": "pgx", "gene": "CYP2C19", "variants": []});
         let alone = FileFacts::new(&json!({}), &json!({}), vec![&normal]);
         assert_eq!(sensitivity_flags(&normal, &alone), (false, false, false));
+    }
+
+    #[test]
+    fn a_minor_s_import_error_names_no_single_fact() {
+        let told = |problems: &str| error_for_a_minor(&format!("ValueError: a.json{INVALID_FILE}{problems}"));
+        let fixed = format!("ValueError: a.json{INVALID_FILE}{MINOR_FACT_PROBLEM}");
+        for problems in [
+            "$.facts[0].id: duplicate fact id f_1",
+            "$.facts[7].variants[0]: a carrier fact from chip_imputed rests on an imputed site",
+            "$.facts[0].id: duplicate fact id f_1\n- $.facts[3].gene: not an HGNC gene symbol\n- $.files[0]: no index",
+            "$.structural_facts[2].sv_type: a structural variant names its type",
+            "$.facts: 3 is not of type \"array\"",
+            // cut short where the job keeps its first 500 characters
+            "$.fac",
+            "",
+        ] {
+            assert_eq!(told(problems), fixed, "{problems}");
+        }
+        // what is wrong with the file itself stays, and so does any other error
+        let own = "$.assay.type: \"x\" is not one of the assays";
+        assert_eq!(told(own), format!("ValueError: a.json{INVALID_FILE}{own}"));
+        assert_eq!(
+            told(&format!("{own}\n- $.facts[1].gene: not an HGNC gene symbol")),
+            format!("ValueError: a.json{INVALID_FILE}{own}\n- {MINOR_FACT_PROBLEM}")
+        );
+        for text in ["ValueError: a.json: not valid JSON (EOF)", ""] {
+            assert_eq!(error_for_a_minor(text), text);
+        }
     }
 }

@@ -4,8 +4,8 @@
 //! Gating happens here, in the server, never in a prompt:
 //! - sensitive findings (APOE e4, SF cancer and cardiac genes, producer-tagged sensitive or adult-onset)
 //!   need `gate.sensitive`; otherwise they are counted in `withheld_sensitive` and not described;
-//! - for a minor, sensitive, adult-onset, carrier and PRS findings are counted in `withheld_minor`,
-//!   whatever the switches say.
+//! - for a minor, sensitive, adult-onset, carrier and PRS findings are left out, whatever the switches say.
+//!   `withheld_minor` is 1 for every minor, and the answer is the same with a hidden finding and without one.
 //!
 //! Three readings protect the person from a number that no longer holds (v0.3): a PGx call made
 //! against an older CPIC change log or PharmCAT minor carries `stale` with the OwnGenome steps to
@@ -67,7 +67,7 @@ pub fn gate_for(perm: &Permission, surface: &str, on: NaiveDate, age_of_majority
         genome: perm.has("read:genome"),
         raw: perm.has("read:genome_raw"),
         sensitive: perm.opens_sensitive_genome(switch),
-        minor: p.is_minor(on, age_of_majority),
+        minor: p.is_minor_now_or_on(on, age_of_majority),
         at_pgx_site: false,
     })
 }
@@ -209,6 +209,21 @@ pub async fn visible_rows(
         r.unknown_phase = unknown;
     }
     Ok(one_spelling(rows))
+}
+
+/// One row per finding ([`dedupe`]) from the files of `datasets` alone. A file that no longer answers, such as
+/// one retracted after `known_at`, is left out first: its row must not win and then take the finding with it.
+/// So is a row the minor rule keeps back: a hidden copy must not win, count as a source or lend its guidance.
+async fn rows_of(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    known_at: Option<DateTime<Utc>>,
+    datasets: &HashSet<Uuid>,
+    gate: &Gate,
+) -> Result<Vec<FindingRow>> {
+    let mut rows = visible_rows(conn, profile_id, known_at).await?;
+    rows.retain(|r| datasets.contains(&r.dataset_id) && withheld_reason(r, gate) != Some("minor"));
+    Ok(dedupe(rows))
 }
 
 /// The current rows of the profile's finding `fact_id`, withdrawn or not, ungated: what a withdrawal or a
@@ -950,6 +965,8 @@ pub struct Findings {
     pub findings: Vec<Value>,
     pub not_assessed: Vec<Value>,
     pub withheld_sensitive: i64,
+    /// Whether the minor rule applies to this person: 1 or 0, never a count. A number, or one that moves with a
+    /// filter, would tell a guardian that something is hidden.
     pub withheld_minor: i64,
     pub db_versions: Value,
     pub assay: Option<Value>,
@@ -994,6 +1011,7 @@ pub async fn collect_findings(
     let datasets = current_datasets(&mut *conn, profile_id, known_at).await?;
     let mut result = Findings {
         db_versions: json!({}),
+        withheld_minor: i64::from(gate.minor),
         ..Default::default()
     };
     let Some(newest) = datasets.first() else {
@@ -1018,15 +1036,14 @@ pub async fn collect_findings(
 
     let mut shown = Vec::new();
     let mut has_call = false;
-    for r in dedupe(visible_rows(&mut *conn, profile_id, known_at).await?) {
-        if !ids.contains(&r.dataset_id) {
-            continue;
-        }
+    for r in rows_of(&mut *conn, profile_id, known_at, &ids, gate).await? {
         if let Some(g) = &want_gene
             && r.gene.as_deref().unwrap_or_default().to_uppercase() != *g
         {
             continue;
         }
+        // a row the minor rule keeps back is not among them: the answer is the one of a child whose file does
+        // not hold this result
         let why = withheld_reason(&r, gate);
         // read before every filter: a call the filters or the gate hide is still a call. A row that was not
         // read is none, but a hidden one is not told apart: that would say something of a hidden result
@@ -1043,16 +1060,9 @@ pub async fn collect_findings(
         {
             result.withheld_genes.push(g);
         }
-        match why {
-            Some("minor") => {
-                result.withheld_minor += 1;
-                continue;
-            }
-            Some(_) => {
-                result.withheld_sensitive += 1;
-                continue;
-            }
-            None => {}
+        if why.is_some() {
+            result.withheld_sensitive += 1;
+            continue;
         }
         let below = r.evidence.as_str() > min_evidence
             || (r.fact.0.get("hidden_by_default").is_some_and(truthy) && min_evidence != "E4");
@@ -1120,6 +1130,8 @@ pub async fn collect_findings(
             let reason = match covering {
                 None => json!("not_in_coverage_map"),
                 Some(c) if c.state == "not_assessed" => not_assessed(c)["reason"].clone(),
+                // for a minor the file may hold one that the minor rule keeps back
+                Some(_) if gate.minor => json!("none_or_withheld"),
                 Some(_) => json!("no_call"),
             };
             result
@@ -1129,7 +1141,6 @@ pub async fn collect_findings(
         if result.not_assessed.is_empty()
             && result.coverage.is_empty()
             && result.findings.is_empty()
-            && result.withheld_minor == 0
             && result.withheld_sensitive == 0
         {
             result.not_assessed.push(json!({
@@ -1272,13 +1283,14 @@ pub async fn pgx_for_drug_with(
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("profile {profile_id}")))?;
-    let minor = profile.is_minor(day_of(as_of), majority(&mut *conn, profile.household_id).await?);
+    let minor = profile.is_minor_now_or_on(day_of(as_of), majority(&mut *conn, profile.household_id).await?);
     let gate = Gate::new(false, minor);
     let datasets = current_datasets(&mut *conn, profile_id, as_of_bound(as_of)).await?;
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    let rows: Vec<FindingRow> = dedupe(visible_rows(&mut *conn, profile_id, as_of_bound(as_of)).await?)
+    let rows: Vec<FindingRow> = rows_of(&mut *conn, profile_id, as_of_bound(as_of), &ids, &gate)
+        .await?
         .into_iter()
-        .filter(|r| ids.contains(&r.dataset_id) && (r.category == "pgx" || r.category == "hla"))
+        .filter(|r| r.category == "pgx" || r.category == "hla")
         .filter(|r| withheld_reason(r, &gate).is_none())
         .collect();
     for r in &rows {

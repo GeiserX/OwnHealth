@@ -181,7 +181,7 @@ pub struct GenomeGate {
 pub fn genome_gate(perm: &Permission, as_of: NaiveDate, age_of_majority: i32) -> GenomeGate {
     GenomeGate {
         include_sensitive: perm.profile.genome_sensitive_agents && perm.may_read_sensitive("read:genome"),
-        minor: perm.profile.is_minor(as_of, age_of_majority),
+        minor: perm.profile.is_minor_now_or_on(as_of, age_of_majority),
     }
 }
 
@@ -207,6 +207,7 @@ pub enum Why {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Withheld {
     pub sensitive: i64,
+    /// Counted while an answer is put together. The envelope says 1 or 0: whether the rule applies to the person.
     pub minor_rule: i64,
     pub by_scope: BTreeSet<String>,
     /// Days of wearable data from a provider whose terms keep it from agents
@@ -461,11 +462,11 @@ pub(crate) async fn hidden_reasons_for(
             hide(&mut out, &sid, Why::Foreign);
         }
         need(&mut out, &sid, "read:genome");
-        if sensitive && !gate.include_sensitive {
-            hide(&mut out, &sid, Why::Sensitive);
-        }
+        // the minor rule first: a hidden result of a child is never counted as a sensitive one
         if gate.minor && (adult_onset || sensitive || carrier) {
             hide(&mut out, &sid, Why::Minor);
+        } else if sensitive && !gate.include_sensitive {
+            hide(&mut out, &sid, Why::Sensitive);
         }
     }
 

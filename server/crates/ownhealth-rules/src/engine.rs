@@ -1091,7 +1091,7 @@ pub async fn evaluate_through(
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("profile {profile_id} not found")))?;
-    let minor = profile.is_minor(as_of, majority(&mut *conn, profile.household_id).await?);
+    let minor = profile.is_minor_now_or_on(as_of, majority(&mut *conn, profile.household_id).await?);
     let age = profile.age_on(as_of);
     let (series, sensitive) = load_points(
         &mut *conn, profile_id, as_of, known_at, only_group, pack, through, categories,

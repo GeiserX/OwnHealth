@@ -67,7 +67,7 @@ async fn minor_rule_withholds_whatever_the_switches() -> R {
     for gate in [Gate::new(true, true), Gate::new(false, true)] {
         let found = find(&mut c, lucia, &gate, ev("E4")).await?;
         assert_eq!(genes(&found), vec!["TPMT"]); // PGx guides a child's prescriptions; it stays
-        assert_eq!(found.withheld_minor, 3); // carrier, APOE, PRS
+        assert_eq!(found.withheld_minor, 1); // the rule applies: never how many it hides
     }
     let adult = find(&mut c, lucia, &open(), ev("E4")).await?;
     assert_eq!((adult.withheld_minor, adult.findings.len()), (0, 4));
@@ -668,5 +668,104 @@ async fn a_retracted_facts_file_drives_nothing() -> R {
         pgx.iter().all(|x| x["coverage"].is_null() && x["phenotype"].is_null()),
         "{pgx:?}"
     );
+    Ok(())
+}
+
+/// Two files of Alex hold the same findings: the one of 3 October was retracted later, the one of 2 October stays.
+async fn one_file_left(e: &common::Env, c: &mut PgConnection) -> R {
+    let mut newest = None;
+    for (sample, day) in [("AR-01", 2), ("AR-02", 3)] {
+        let mut facts = synthetic::alex_facts();
+        facts["subject"]["sample_id"] = json!(sample);
+        let at = Utc.with_ymd_and_hms(2026, 10, day, 8, 0, 0).single();
+        let (house, alex) = (e.fam.household_id, e.profile("alex"));
+        let (doc, _) = synthetic::seed_genome(&mut *c, &e.blobs, house, alex, &facts, &[], "g.json", at).await?;
+        newest = Some(doc);
+    }
+    let q = FindingsQuery {
+        as_of: NaiveDate::from_ymd_opt(2026, 10, 5),
+        ..gene("CYP2C19")
+    };
+    let both = find(&mut *c, e.profile("alex"), &closed(), q).await?;
+    assert_eq!((both.findings.len(), &both.findings[0]["n_sources"]), (1, &json!(2)));
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(newest)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+/// A view for a past date answers from the file that is left, not from the one that was retracted later.
+#[tokio::test]
+async fn a_past_date_keeps_the_finding_of_the_file_that_is_left() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    one_file_left(&e, &mut c).await?;
+    let q = FindingsQuery {
+        as_of: NaiveDate::from_ymd_opt(2026, 10, 5),
+        ..gene("CYP2C19")
+    };
+    let found = find(&mut c, e.profile("alex"), &closed(), q).await?;
+    assert_eq!(genes(&found), ["CYP2C19"], "{:?}", found.not_assessed);
+    assert_eq!(found.findings[0]["n_sources"], json!(1));
+    Ok(())
+}
+
+/// The same for a drug.
+#[tokio::test]
+async fn a_past_date_keeps_the_drug_response_of_the_file_that_is_left() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    one_file_left(&e, &mut c).await?;
+    let past = NaiveDate::from_ymd_opt(2026, 10, 5);
+    let found = pgx_for_drug(&mut c, e.profile("alex"), "RxNorm:32968", past).await?;
+    let cyp = entry(&found, "CYP2C19");
+    assert_eq!(cyp["status"], "found", "{cyp}");
+    assert_eq!(cyp["phenotype"], "Intermediate Metabolizer", "{cyp}");
+    Ok(())
+}
+
+/// A second file holds a copy of a child's finding that the minor rule keeps back. The finding of the first file
+/// answers as if the copy were not there: its own row, one source, and the same drug check.
+#[tokio::test]
+async fn a_hidden_copy_of_a_child_s_finding_changes_nothing() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let minor = Gate::new(false, true);
+    let mut only = synthetic::lucia_facts();
+    if let Some(facts) = only["facts"].as_array_mut() {
+        facts.retain(|f| f["gene"] == "TPMT");
+    }
+    let mut copy = None;
+    for (sample, day) in [("LR-01", 2), ("LR-02", 3)] {
+        only["subject"]["sample_id"] = json!(sample);
+        let at = Utc.with_ymd_and_hms(2026, 10, day, 8, 0, 0).single();
+        let house = e.fam.household_id;
+        let (doc, _) = synthetic::seed_genome(&mut c, &e.blobs, house, lucia, &only, &[], "g.json", at).await?;
+        copy = Some(doc);
+    }
+    let both = find(&mut c, lucia, &minor, ev("E4")).await?;
+    assert_eq!(
+        (genes(&both), &both.findings[0]["n_sources"]),
+        (vec!["TPMT".to_string()], &json!(2))
+    );
+    let hidden = sqlx::query(
+        "update genome_finding set carrier = true where dataset_id in (select id from genome_dataset where document_id = $1)",
+    )
+    .bind(copy)
+    .execute(&mut *c)
+    .await?;
+    assert_eq!(hidden.rows_affected(), 1);
+    let found = find(&mut c, lucia, &minor, ev("E4")).await?;
+    assert_eq!(genes(&found), ["TPMT"]);
+    assert_eq!(found.findings[0]["n_sources"], 1);
+    assert_eq!(found.findings[0]["source"]["sample_id"], "LR-01");
+    // also for a day on which the child is of age
+    for day in [as_of(), NaiveDate::from_ymd_opt(2060, 1, 1).unwrap_or_default()] {
+        let drug = pgx_for_drug(&mut c, lucia, "mercaptopurine", Some(day)).await?;
+        assert_eq!(entry(&drug, "TPMT")["status"], "found", "{day}");
+        assert_eq!(entry(&drug, "TPMT")["src"], found.findings[0]["src"], "{day}");
+    }
     Ok(())
 }

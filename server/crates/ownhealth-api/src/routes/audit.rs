@@ -3,7 +3,8 @@
 //!
 //! A person sees every event on a profile they manage (owner, or guardian of an unclaimed profile),
 //! and their own actions everywhere, including what their tokens did. A viewer of someone else's
-//! profile does not see who else read it.
+//! profile does not see who else read it. An entry about a minor's genome shows no count and no id
+//! ([`show_for_a_minor`], #561).
 
 use axum::Router;
 use axum::extract::{Query, State};
@@ -12,10 +13,12 @@ use axum::routing::get;
 use chrono::{DateTime, Utc};
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::Runtime;
-use ownhealth_core::access::accessible_profiles;
+use ownhealth_core::access::{accessible_profiles, get_profile, majority, today};
+use ownhealth_core::audit::show_for_a_minor;
 use ownhealth_core::cycle_reach::{audit_rows_sql, readers};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use super::auth::{R, detail, ok};
@@ -41,6 +44,7 @@ struct Row {
     user_name: Option<String>,
     token_label: Option<String>,
     client: Option<String>,
+    profile_id: Option<Uuid>,
     profile_slug: Option<String>,
 }
 
@@ -92,7 +96,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
     let sql = format!(
         "select e.id, e.ts, e.actor_kind, e.via, e.action, e.tool, e.resource_type, e.resource_ids, e.src_ids, \
          e.args_summary, e.rows_out, e.bytes_out, e.result_kind, e.withheld, u.display_name as user_name, \
-         t.label as token_label, e.client, p.slug as profile_slug \
+         t.label as token_label, e.client, e.profile_id, p.slug as profile_slug \
          from {} left join app_user u on u.id = e.actor_id \
          left join api_token t on t.id = e.token_id left join profile p on p.id = e.profile_id \
          where (e.profile_id = any($1) or e.actor_id = $2) and ($3::uuid is null or e.profile_id = $3) \
@@ -110,6 +114,23 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
         .bind(&cycle_readers)
         .fetch_all(&mut *tx)
         .await?;
+    let mut minors = HashSet::new();
+    let mut ages = HashMap::new();
+    for id in rows.iter().filter_map(|r| r.profile_id).collect::<HashSet<_>>() {
+        let Some(person) = get_profile(&mut tx, id).await? else {
+            // Deleted: nothing says any more whether the person was a minor, so the rule applies.
+            minors.insert(id);
+            continue;
+        };
+        let aom = match ages.get(&person.household_id) {
+            Some(aom) => *aom,
+            None => majority(&mut tx, person.household_id).await?,
+        };
+        ages.insert(person.household_id, aom);
+        if person.is_minor(today(), aom) {
+            minors.insert(id);
+        }
+    }
     tx.commit().await?;
     let items: Vec<Value> = rows
         .into_iter()
@@ -120,7 +141,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
                 r.token_label.as_deref(),
                 r.client.as_deref(),
             );
-            json!({
+            let mut entry = json!({
                 "id": r.id,
                 "ts": pydantic_datetime_utc(&r.ts),
                 "actor": actor,
@@ -129,7 +150,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
                 "action": r.action,
                 "tool": r.tool,
                 "profile": r.profile_slug,
-                "resource_type": r.resource_type,
+                "resource_type": &r.resource_type,
                 "resource_ids": r.resource_ids.unwrap_or_default(),
                 "src_ids": r.src_ids.unwrap_or_default(),
                 "args_summary": r.args_summary,
@@ -137,7 +158,11 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
                 "bytes_out": r.bytes_out,
                 "result_kind": r.result_kind,
                 "withheld": r.withheld,
-            })
+            });
+            if r.profile_id.is_some_and(|id| minors.contains(&id)) {
+                show_for_a_minor(&mut entry, r.resource_type.as_deref());
+            }
+            entry
         })
         .collect();
     let next = if items.len() as i64 == limit {

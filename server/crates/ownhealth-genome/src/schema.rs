@@ -740,6 +740,15 @@ fn schema_errors(doc: &Value) -> Vec<String> {
     found.into_iter().map(|(_, line)| line).collect()
 }
 
+fn holds_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(holds_nul),
+        Value::Object(map) => map.iter().any(|(key, value)| key.contains('\0') || holds_nul(value)),
+        _ => false,
+    }
+}
+
 /// Every problem with a genome-facts document, as `$.path: message` lines; empty when valid.
 pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
     if let Some(err) = version_error(doc) {
@@ -771,6 +780,11 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
             if !genotype(v).is_some_and(|g| g.contains_key("call_state")) {
                 errors.push(format!("{at}.variants[{j}]: a variant needs genotype.call_state"));
             }
+        }
+        if holds_nul(fact) {
+            errors.push(format!(
+                "{at}: a NUL character is not allowed, and the database cannot store it"
+            ));
         }
         let cat = s(fact, "category").unwrap_or_default();
         let level = fact.get("confidence").and_then(|c| s(c, "level")).unwrap_or_default();

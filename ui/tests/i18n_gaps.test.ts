@@ -61,7 +61,6 @@ test('a pedigree parent-link conflict is said in the reader language, not in Eng
 });
 
 const COUNTS: [string, string][] = [
-	['i2_minor_rule', 'routes/genome/+page.svelte'],
 	['due_withheld', 'routes/due/+page.svelte'],
 	['gap_withheld', 'lib/components/GapsCard.svelte'],
 	['gd_more', 'lib/components/GedcomImport.svelte'],
