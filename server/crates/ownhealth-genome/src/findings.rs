@@ -67,7 +67,7 @@ pub fn gate_for(perm: &Permission, surface: &str, on: NaiveDate, age_of_majority
         genome: perm.has("read:genome"),
         raw: perm.has("read:genome_raw"),
         sensitive: switch && perm.may_read_sensitive("read:genome"),
-        minor: p.is_minor(on, age_of_majority),
+        minor: p.is_minor_now_or_on(on, age_of_majority),
         at_pgx_site: false,
     })
 }
@@ -213,14 +213,16 @@ pub async fn visible_rows(
 
 /// One row per finding ([`dedupe`]) from the files of `datasets` alone. A file that no longer answers, such as
 /// one retracted after `known_at`, is left out first: its row must not win and then take the finding with it.
+/// So is a row the minor rule keeps back: a hidden copy must not win, count as a source or lend its guidance.
 async fn rows_of(
     conn: &mut PgConnection,
     profile_id: Uuid,
     known_at: Option<DateTime<Utc>>,
     datasets: &HashSet<Uuid>,
+    gate: &Gate,
 ) -> Result<Vec<FindingRow>> {
     let mut rows = visible_rows(conn, profile_id, known_at).await?;
-    rows.retain(|r| datasets.contains(&r.dataset_id));
+    rows.retain(|r| datasets.contains(&r.dataset_id) && withheld_reason(r, gate) != Some("minor"));
     Ok(dedupe(rows))
 }
 
@@ -1034,17 +1036,15 @@ pub async fn collect_findings(
 
     let mut shown = Vec::new();
     let mut has_call = false;
-    for r in rows_of(&mut *conn, profile_id, known_at, &ids).await? {
+    for r in rows_of(&mut *conn, profile_id, known_at, &ids, gate).await? {
         if let Some(g) = &want_gene
             && r.gene.as_deref().unwrap_or_default().to_uppercase() != *g
         {
             continue;
         }
+        // a row the minor rule keeps back is not among them: the answer is the one of a child whose file does
+        // not hold this result
         let why = withheld_reason(&r, gate);
-        // the minor rule: the answer is the one of a child whose file does not hold this result
-        if why == Some("minor") {
-            continue;
-        }
         // read before every filter: a call the filters or the gate hide is still a call. A row that was not
         // read is none, but a hidden one is not told apart: that would say something of a hidden result
         has_call |=
@@ -1283,11 +1283,11 @@ pub async fn pgx_for_drug_with(
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("profile {profile_id}")))?;
-    let minor = profile.is_minor(day_of(as_of), majority(&mut *conn, profile.household_id).await?);
+    let minor = profile.is_minor_now_or_on(day_of(as_of), majority(&mut *conn, profile.household_id).await?);
     let gate = Gate::new(false, minor);
     let datasets = current_datasets(&mut *conn, profile_id, as_of_bound(as_of)).await?;
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    let rows: Vec<FindingRow> = rows_of(&mut *conn, profile_id, as_of_bound(as_of), &ids)
+    let rows: Vec<FindingRow> = rows_of(&mut *conn, profile_id, as_of_bound(as_of), &ids, &gate)
         .await?
         .into_iter()
         .filter(|r| r.category == "pgx" || r.category == "hla")

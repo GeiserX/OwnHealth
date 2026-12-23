@@ -420,10 +420,12 @@ async fn finding_writer(
     // Apply the same effective-row selection as the overview: a lower-confidence sensitive source
     // does not block withdrawing or restoring a higher-confidence normal row, while effectively
     // withheld findings stay inaccessible.
-    let withheld = dedupe(current_rows_of(&mut *tx, perm.profile.id, fact_id).await?)
-        .iter()
-        .any(|r| withheld_reason(r, &gate).is_some());
-    if withheld {
+    let mut rows = current_rows_of(&mut *tx, perm.profile.id, fact_id).await?;
+    rows.retain(|r| withheld_reason(r, &gate) != Some("minor"));
+    // For a minor, a finding with no row to show is unknown, before any withdrawal is looked up: one that is
+    // still open on a hidden finding of a retracted file would answer otherwise.
+    let unknown_to_a_minor = gate.minor && rows.is_empty();
+    if unknown_to_a_minor || dedupe(rows).iter().any(|r| withheld_reason(r, &gate).is_some()) {
         return Err(Error::NotFound(format!("{fact_id}: {unknown}")).into());
     }
     Ok(perm)
@@ -485,9 +487,10 @@ pub async fn withdrawn(rt: &Runtime, principal: &Principal, p: &str) -> R<Value>
         .require(&mut tx, p, Some("read:genome"), None)
         .await?;
     let gate = gate(rt, &mut tx, &perm, principal).await?;
-    let (items, hidden) =
-        ownhealth_genome::withdrawal::list_withdrawn(&mut tx, perm.profile.id, |r| withheld_reason(r, &gate).is_some())
-            .await?;
+    let (items, hidden) = ownhealth_genome::withdrawal::list_withdrawn(&mut tx, perm.profile.id, gate.minor, |r| {
+        withheld_reason(r, &gate).is_some()
+    })
+    .await?;
     let mut e = event(principal, &perm, "read", "GET /api/profiles/{p}/genome/withdrawn");
     e.resource_type = Some("genome_finding".into());
     e.resource_ids = Some(items.iter().map(|f| py_str(&f["fact_id"])).collect());

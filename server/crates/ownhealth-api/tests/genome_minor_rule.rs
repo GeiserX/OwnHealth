@@ -95,11 +95,20 @@ impl Env {
         let mut doc = synthetic::lucia_facts();
         // the gene of the hidden results was read: a file without a call in it says so
         if let Some(coverage) = doc["coverage"].as_array_mut() {
-            coverage.push(json!({"scope": "gene", "id": "CFTR", "panel": "cpic", "state": "assessed"}));
+            for gene in ["CFTR", "CYP2C19"] {
+                coverage.push(json!({"scope": "gene", "id": gene, "panel": "cpic", "state": "assessed"}));
+            }
         }
         if let Some(facts) = doc["facts"].as_array_mut() {
             if hidden {
                 facts.push(hidden_call());
+                let alex = synthetic::alex_facts();
+                let drug_call = alex["facts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|f| f["gene"] == "CYP2C19");
+                facts.extend(drug_call.cloned());
             } else {
                 facts.retain(|f| f["gene"] == "TPMT");
             }
@@ -125,6 +134,11 @@ impl Env {
         // one hidden result changed in ClinVar, and one was withdrawn
         self.alert(self.event("lucia", "carrier").await?, true).await?;
         withdrawal::withdraw(&mut c, lucia, &hidden_id("APOE"), "a made-up reason", None).await?;
+        // a call that would answer the drug check, kept back
+        let kept_back = sqlx::query("update genome_finding set carrier = true where gene = 'CYP2C19'")
+            .execute(&mut *c)
+            .await?;
+        anyhow::ensure!(kept_back.rows_affected() == 1);
         Ok(())
     }
 
@@ -299,6 +313,10 @@ impl Env {
         let res = ownhealth_mcp::router(self.rt.clone()).oneshot(req).await?;
         assert_eq!(res.status(), StatusCode::OK, "{name}");
         let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await?)?;
+        // two answers that are the same error compare nothing. Raw genotypes are the one thing not granted here
+        if name != "lookup_variant" {
+            assert_ne!(body["result"]["isError"], true, "{name}: {body}");
+        }
         Ok(body["result"]["structuredContent"].clone())
     }
 
@@ -348,7 +366,6 @@ impl Env {
             let mut args = query.clone();
             args["profile"] = json!("lucia");
             let found = self.tool("get_genome_findings", args).await?;
-            assert_eq!(found["withheld"]["minor_rule"], 1, "{query}: {found}");
             out.push((format!("agent findings {query}"), found));
         }
         for (name, args) in [
@@ -357,17 +374,29 @@ impl Env {
                 "list_genome_comparisons",
                 json!({"profile": "lucia", "view": "datasets"}),
             ),
-            ("check_drug", json!({"profile": "lucia", "drug": "ivacaftor"})),
+            ("check_drug", json!({"profile": "lucia", "drug": "clopidogrel"})),
+            (
+                "check_drug",
+                json!({"profile": "lucia", "drug": "clopidogrel", "as_of": "2060-01-01"}),
+            ),
             ("lookup_variant", json!({"profile": "lucia", "rsid": "rs113993960"})),
         ] {
             let what = format!("agent {name} {args}");
             out.push((what, self.tool(name, args).await?));
         }
-        let status = self.tool("get_health_status", json!({"profile": "lucia"})).await?;
-        out.push((
-            "agent health status".into(),
-            json!({"withheld": status["withheld"], "review_open": status["data"]["review_open"]}),
-        ));
+        // today, and on a day on which the child is of age
+        for args in [
+            json!({"profile": "lucia"}),
+            json!({"profile": "lucia", "as_of": "2060-01-01"}),
+        ] {
+            let status = self.tool("get_health_status", args.clone()).await?;
+            assert!(status["withheld"].is_object(), "{args}: {status}");
+            out.push((
+                format!("agent health status {args}"),
+                json!({"withheld": status["withheld"], "limitations": status["limitations"],
+                    "review_open": status["data"]["review_open"]}),
+            ));
+        }
 
         // the inbox, its counts, and an alert asked for by its id
         for uri in [
@@ -465,6 +494,12 @@ impl Env {
                 .fetch_one(&self.db.pool)
                 .await?;
         assert_eq!(kept, 0, "the retraction takes the hidden findings too");
+        // the withdrawal of a hidden finding is still open after its file is gone
+        let id = hidden_id("APOE");
+        let r = genome::withdraw_finding(rt, &who, "lucia", &id, "a made-up reason").await;
+        out.push(("withdraw after the retraction".into(), json!(format!("{r:?}"))));
+        let r = genome::restore_finding(rt, &who, "lucia", &id, Uuid::nil()).await;
+        out.push(("restore after the retraction".into(), json!(format!("{r:?}"))));
         Ok(out.into_iter().map(|(k, v)| (k, same_words(v))).collect())
     }
 }

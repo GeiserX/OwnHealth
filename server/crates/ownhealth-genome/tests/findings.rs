@@ -724,3 +724,47 @@ async fn a_past_date_keeps_the_drug_response_of_the_file_that_is_left() -> R {
     assert_eq!(cyp["phenotype"], "Intermediate Metabolizer", "{cyp}");
     Ok(())
 }
+
+/// A second file holds a copy of a child's finding that the minor rule keeps back. The finding of the first file
+/// answers as if the copy were not there: its own row, one source, and the same drug check.
+#[tokio::test]
+async fn a_hidden_copy_of_a_child_s_finding_changes_nothing() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let minor = Gate::new(false, true);
+    let mut only = synthetic::lucia_facts();
+    if let Some(facts) = only["facts"].as_array_mut() {
+        facts.retain(|f| f["gene"] == "TPMT");
+    }
+    let mut copy = None;
+    for (sample, day) in [("LR-01", 2), ("LR-02", 3)] {
+        only["subject"]["sample_id"] = json!(sample);
+        let at = Utc.with_ymd_and_hms(2026, 10, day, 8, 0, 0).single();
+        let house = e.fam.household_id;
+        let (doc, _) = synthetic::seed_genome(&mut c, &e.blobs, house, lucia, &only, &[], "g.json", at).await?;
+        copy = Some(doc);
+    }
+    let both = find(&mut c, lucia, &minor, ev("E4")).await?;
+    assert_eq!(
+        (genes(&both), &both.findings[0]["n_sources"]),
+        (vec!["TPMT".to_string()], &json!(2))
+    );
+    let hidden = sqlx::query(
+        "update genome_finding set carrier = true where dataset_id in (select id from genome_dataset where document_id = $1)",
+    )
+    .bind(copy)
+    .execute(&mut *c)
+    .await?;
+    assert_eq!(hidden.rows_affected(), 1);
+    let found = find(&mut c, lucia, &minor, ev("E4")).await?;
+    assert_eq!(genes(&found), ["TPMT"]);
+    assert_eq!(found.findings[0]["n_sources"], 1);
+    assert_eq!(found.findings[0]["source"]["sample_id"], "LR-01");
+    // also for a day on which the child is of age
+    for day in [as_of(), NaiveDate::from_ymd_opt(2060, 1, 1).unwrap_or_default()] {
+        let drug = pgx_for_drug(&mut c, lucia, "mercaptopurine", Some(day)).await?;
+        assert_eq!(entry(&drug, "TPMT")["status"], "found", "{day}");
+    }
+    Ok(())
+}

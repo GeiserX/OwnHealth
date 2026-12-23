@@ -181,7 +181,7 @@ pub struct GenomeGate {
 pub fn genome_gate(perm: &Permission, as_of: NaiveDate, age_of_majority: i32) -> GenomeGate {
     GenomeGate {
         include_sensitive: perm.profile.genome_sensitive_agents && perm.may_read_sensitive("read:genome"),
-        minor: perm.profile.is_minor(as_of, age_of_majority),
+        minor: perm.profile.is_minor_now_or_on(as_of, age_of_majority),
     }
 }
 

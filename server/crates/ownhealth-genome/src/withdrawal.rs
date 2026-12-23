@@ -363,10 +363,12 @@ fn listed(r: &FindingRow, id: Uuid, reason: &str, at: &DateTime<Utc>) -> Value {
 }
 
 /// The profile's findings withdrawn now, newest withdrawal first, each once. Rows the gate withholds
-/// (`withheld`: sensitive or the minor rule) are counted, not listed.
+/// (`withheld`: sensitive or the minor rule) are counted, not listed. For a `minor` they are left out before
+/// the effective source is chosen, so a hidden copy of a finding changes nothing.
 pub async fn list_withdrawn(
     conn: &mut PgConnection,
     profile_id: Uuid,
+    minor: bool,
     withheld: impl Fn(&FindingRow) -> bool,
 ) -> Result<(Vec<Value>, usize)> {
     let reasons: Vec<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
@@ -376,7 +378,11 @@ pub async fn list_withdrawn(
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
-    let rows = dedupe(rows_withdrawn(&mut *conn, profile_id).await?);
+    let mut rows = rows_withdrawn(&mut *conn, profile_id).await?;
+    if minor {
+        rows.retain(|r| !withheld(r));
+    }
+    let rows = dedupe(rows);
     let mut out = Vec::new();
     let mut hidden = 0;
     for (id, fact_id, reason, at) in &reasons {
