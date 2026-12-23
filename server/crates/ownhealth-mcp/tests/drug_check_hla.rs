@@ -1,0 +1,74 @@
+//! The agent tool gives the answer of the drug check page for the four drugs with an HLA marker. The page shows what
+//! `ownhealth_rules::check_drug` returns. All data is made up.
+
+mod common;
+
+use common::*;
+use ownhealth_core::access::all_scopes;
+use ownhealth_genome::{fact_id, synthetic};
+use serde_json::{Value, json};
+
+fn hla(marker: &str, present: bool) -> Value {
+    let gene = marker.split('*').next().unwrap_or_default();
+    json!({
+        "id": fact_id("hla", gene, marker),
+        "category": "hla",
+        "gene": gene,
+        "value": {"alleles": [], "marker": marker, "present": present,
+                  "call_state": if present { "alt" } else { "ref" }},
+        "summary": "Made up.",
+        "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": "medium", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    })
+}
+
+#[tokio::test]
+async fn an_agent_gets_the_answer_of_the_drug_check_page() -> R {
+    let w = world().await?;
+    let mut c = w.conn().await?;
+    let pid = w.pid("alex");
+    // HLA-A*31:01 is not in the files, and they disagree on HLA-B*58:01
+    let first = [("HLA-B*15:02", true), ("HLA-B*57:01", false), ("HLA-B*58:01", true)];
+    for (n, markers) in [&first[..], &[("HLA-B*58:01", false)][..]].iter().enumerate() {
+        let mut doc = synthetic::sam_facts();
+        doc["subject"]["sample_id"] = json!(format!("HM-{n}"));
+        doc["facts"] = markers.iter().map(|(m, present)| hla(m, *present)).collect();
+        let name = "genome-facts.json";
+        synthetic::seed_genome(&mut c, &w.rt.blobs, w.family.household_id, pid, &doc, &[], name, None).await?;
+    }
+    drop(c);
+    let agent = w.connect_real(&w.tok().await?).await?;
+    for (drug, marker, disagree) in [
+        ("abacavir", "HLA-B*57:01 negative", false),
+        ("allopurinol", "HLA-B*58:01 positive", true),
+        ("carbamazepine", "HLA-B*15:02 positive", false),
+        ("phenytoin", "HLA-B*15:02 positive", false),
+    ] {
+        let mut c = w.conn().await?;
+        let page = ownhealth_rules::check_drug(&mut c, pid, drug, &all_scopes(), "en", None).await?;
+        drop(c);
+        let env = agent
+            .call_tool("check_drug", json!({"profile": "alex", "drug": drug}))
+            .await?
+            .ok();
+        assert!(
+            page["pgx"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|p| p["phenotype"] == marker)),
+            "{page}"
+        );
+        assert!(page["guidance"].as_array().is_some_and(|g| !g.is_empty()), "{page}");
+        assert_eq!(env["data"]["pgx"], page["pgx"], "{drug}");
+        assert_eq!(env["data"]["guidance"], page["guidance"], "{drug}");
+        for part in ["not_assessed", "limitations"] {
+            let told = env[part].as_array().cloned().unwrap_or_default();
+            for line in page[part].as_array().into_iter().flatten() {
+                assert!(told.contains(line), "{drug} {part}: {line} is not in {told:?}");
+            }
+        }
+        let says = env["limitations"].to_string().contains("disagree on HLA-B*58:01");
+        assert_eq!(says, disagree, "{drug}: {}", env["limitations"]);
+    }
+    Ok(())
+}

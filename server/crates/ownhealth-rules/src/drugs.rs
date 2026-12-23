@@ -238,6 +238,13 @@ fn matches(rec: &Map<String, Value>, person: &HashMap<String, Person>) -> bool {
     true
 }
 
+/// Whether an HLA marker of the drug was found.
+fn has_positive_marker(person: &HashMap<String, Person>) -> bool {
+    person
+        .iter()
+        .any(|(g, p)| g.starts_with("HLA-") && p.phenotype.as_deref().is_some_and(|p| p.ends_with(" positive")))
+}
+
 fn lookup_values(r: &Map<String, Value>) -> Vec<String> {
     r.get("lookupkey")
         .and_then(Value::as_object)
@@ -330,7 +337,6 @@ fn med_label(m: &Map<String, Value>) -> String {
         .join(" ")
 }
 
-/// A row whose site was not read: unknown, so no result, whatever phenotype it carries.
 /// The HLA marker CPIC ties to this drug, per gene: the snapshot keys a recommendation by `*58:01 positive`.
 fn hla_markers(snap: &Value, drug_id: &str) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -348,6 +354,7 @@ fn hla_markers(snap: &Value, drug_id: &str) -> BTreeMap<String, BTreeSet<String>
     out
 }
 
+/// A row whose site was not read: unknown, so no result, whatever phenotype it carries.
 fn unread(row: &Value) -> bool {
     ownhealth_genome::is_unread(row["call_state"].as_str())
 }
@@ -648,7 +655,25 @@ pub async fn check_drug(
             .and_then(|p| p.get("src").and_then(Value::as_str).map(str::to_string));
         let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
         for (kind, values) in &variants {
-            for r in guidance_for(snap, drug_id, values) {
+            let mut rows = guidance_for(snap, drug_id, values);
+            let mut read = values.clone();
+            // a positive marker keeps its text when another gene's result fits no CPIC row: the row for the
+            // marker without that gene answers, and the gene is named. A negative one gets no such text
+            if rows.is_empty() && has_positive_marker(values) {
+                read.retain(|g, _| g.starts_with("HLA-"));
+                rows = guidance_for(snap, drug_id, &read);
+                for (gene, p) in values
+                    .iter()
+                    .filter(|(g, _)| !rows.is_empty() && !read.contains_key(*g))
+                {
+                    let phenotype = P::from(words(p.phenotype.as_deref().unwrap_or(NO_RESULT), lang));
+                    let line = t("drug.na.no_rec", &[("gene", P::from(gene)), ("phenotype", phenotype)])?;
+                    if !not_assessed.contains(&line) {
+                        not_assessed.push(line);
+                    }
+                }
+            }
+            for r in rows {
                 let lookup: BTreeSet<&String> = r
                     .get("lookupkey")
                     .and_then(Value::as_object)
@@ -659,8 +684,8 @@ pub async fn check_drug(
                     .map(|g| {
                         // a lookup by activity score names no phenotype on the finding: the row's own
                         // phenotype for the gene says what the score stands for
-                        let term = values.get(*g).and_then(|p| p.phenotype.as_deref()).or_else(|| {
-                            values.get(*g)?;
+                        let term = read.get(*g).and_then(|p| p.phenotype.as_deref()).or_else(|| {
+                            read.get(*g)?;
                             r.get("phenotypes")?
                                 .get(g.as_str())?
                                 .as_str()
