@@ -24,3 +24,11 @@ templates:
     ca: "El text de DPWG es cita del fitxer genòmic tal com va arribar; correspon només al fenotip per genotip, no a un fenotip canviat per un medicament."
     it: "Il testo DPWG è citato dal file genomico così come è arrivato; vale solo per il fenotipo da genotipo, non per un fenotipo modificato da un farmaco."
     pt: "O texto do DPWG é citado do ficheiro genómico tal como chegou; corresponde só ao fenótipo por genótipo, não a um fenótipo alterado por um medicamento."
+  drug.lim.conflict:
+    en: "The genome files disagree on {markers}: one found it and another did not. The answer uses the positive result; confirm it with a clinical test."
+    es: "Los archivos genómicos no coinciden en {markers}: uno lo encontró y otro no. La respuesta usa el resultado positivo; confírmalo con una prueba clínica."
+    de: "Die Genomdateien stimmen bei {markers} nicht überein: eine hat es gefunden, eine andere nicht. Die Antwort nutzt den positiven Befund; er sollte mit einem klinischen Test bestätigt werden."
+    fr: "Les fichiers génomiques ne concordent pas pour {markers} : l'un l'a trouvé et un autre non. La réponse utilise le résultat positif ; à confirmer par un test clinique."
+    ca: "Els fitxers genòmics no coincideixen en {markers}: un l'ha trobat i un altre no. La resposta fa servir el resultat positiu; confirma'l amb una prova clínica."
+    it: "I file genomici non concordano su {markers}: uno lo ha trovato e un altro no. La risposta usa il risultato positivo; va confermato con un test clinico."
+    pt: "Os ficheiros genómicos não coincidem em {markers}: um encontrou-o e outro não. A resposta usa o resultado positivo; confirme-o com um teste clínico."

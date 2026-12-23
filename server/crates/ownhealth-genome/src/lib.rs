@@ -51,6 +51,19 @@ pub const CALL_STATES: [&str; 5] = ["ref", "alt", "no_call", "not_on_array", "no
 pub fn is_unread(call_state: Option<&str>) -> bool {
     matches!(call_state, Some("no_call" | "not_on_array" | "not_covered"))
 }
+/// Whether an HLA finding found its marker (`value.marker`): None when it was not read or does not say. The file
+/// says it in `value.present`, in the call state or in both. A positive in either one counts.
+pub fn marker_present(value: &Value, call_state: Option<&str>) -> Option<bool> {
+    if is_unread(call_state) {
+        return None;
+    }
+    let present = value.get("present").and_then(Value::as_bool);
+    match (present, call_state) {
+        (Some(true), _) | (_, Some("alt")) => Some(true),
+        (Some(false), _) | (_, Some("ref")) => Some(false),
+        _ => None,
+    }
+}
 pub const CATEGORIES: [&str; 9] = [
     "pgx",
     "monogenic_pathogenic",
