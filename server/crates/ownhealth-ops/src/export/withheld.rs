@@ -252,8 +252,9 @@ impl Withheld {
         for id in &out.rows {
             hidden.hide(id.clone());
         }
-        // the review items that hold a sensitive fact, or say which hidden row they were about, once the
-        // caller's form of them leaves out the checks that only quote one
+        out.documents = Self::closed_documents(&mut *conn, profile, reach).await?;
+        // the review items that hold a sensitive fact, are about a closed file, or say which hidden row they
+        // were about, once the caller's form of them leaves out the checks that only quote one
         let mut items: Vec<String> = Vec::new();
         {
             let mut rows =
@@ -266,6 +267,10 @@ impl Withheld {
                     items.extend(id);
                     continue;
                 };
+                if out.review_row(item.clone()).is_none() {
+                    items.extend(id);
+                    continue;
+                }
                 if let Some(columns) = item.as_object_mut() {
                     columns.shift_remove("context_documents");
                     columns.shift_remove("context_src_ids");
@@ -285,7 +290,6 @@ impl Withheld {
         for id in items {
             hidden.hide(id);
         }
-        out.documents = Self::closed_documents(&mut *conn, profile, reach).await?;
         Ok(out)
     }
 
@@ -621,6 +625,7 @@ impl Withheld {
             return None;
         }
         let stored = row.clone();
+        self.empty_links(&mut row["payload"]);
         self.forget_documents(&mut row, false, !change);
         // a copy of a closed file, with the link emptied, would tell that there is such a file
         if (change || duplicate) && row != stored {
@@ -630,6 +635,24 @@ impl Withheld {
             row["context_documents"] = Value::Null;
         }
         Some(row)
+    }
+
+    /// Empty the links of an item's payload to a closed file. They are there for a fact without a file too, so
+    /// one that is gone would tell.
+    fn empty_links(&self, v: &mut Value) {
+        match v {
+            Value::Object(fields) => {
+                for (key, field) in fields.iter_mut() {
+                    if matches!(key.as_str(), "document_id" | "old_document_id") && self.closed(field) {
+                        *field = Value::Null;
+                    } else {
+                        self.empty_links(field);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| self.empty_links(item)),
+            _ => {}
+        }
     }
 
     fn audit_traces(&self, row: &Value, reach: ExportReach) -> bool {

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use ownhealth_core::Result;
 use ownhealth_core::family::intake;
-use ownhealth_core::review::{MCP_CHANGE_KIND, RECORD_SOURCE_ACCESS};
+use ownhealth_core::review::{HIDDEN_CHECKS, MCP_CHANGE_KIND, RECORD_SOURCE_ACCESS, STORED_MATCHES};
 use ownhealth_normalize::{RefBasis, ResultReader};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
@@ -99,7 +99,11 @@ async fn shown(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) ->
     ownhealth_normalize::show_held_judgement(&mut *conn, Some(caller), fields).await?;
     let shows = match fields.get_mut("payload").and_then(Value::as_object_mut) {
         Some(payload) if kind == "rederive_diff" => show_rederived(conn, caller, payload).await?,
-        Some(payload) if kind == intake::CONFLICT => relative_shows(conn, caller, payload).await?,
+        Some(payload) if kind == intake::CONFLICT => relative_shows(conn, caller, payload.get("ancestor_id")).await?,
+        // it is only there because the shared relative it suggests is
+        Some(payload) if kind == intake::ADOPT => {
+            relative_shows(conn, caller, payload.get("suggested_ancestor_id")).await?
+        }
         _ => true,
     };
     Ok(shows.then_some(item))
@@ -164,14 +168,13 @@ async fn show_rederived(
     Ok(left || !had)
 }
 
-/// Whether the shared relative a conflict is about shows to this caller: a sensitive one, or one that is gone,
-/// only to a reader of sensitive records.
-async fn relative_shows(conn: &mut PgConnection, caller: &Caller<'_>, payload: &Map<String, Value>) -> Result<bool> {
+/// Whether the shared relative an item is about shows to this caller: a sensitive one, or one that is gone, only
+/// to a reader of sensitive records.
+async fn relative_shows(conn: &mut PgConnection, caller: &Caller<'_>, ancestor: Option<&Value>) -> Result<bool> {
     if caller.reach.sensitive_records {
         return Ok(true);
     }
-    let ancestor = payload.get("ancestor_id").and_then(Value::as_str);
-    let Some(ancestor) = ancestor.and_then(|id| id.parse::<Uuid>().ok()) else {
+    let Some(ancestor) = ancestor.and_then(Value::as_str).and_then(|id| id.parse::<Uuid>().ok()) else {
         return Ok(false);
     };
     let sensitive: Option<bool> =
@@ -182,16 +185,30 @@ async fn relative_shows(conn: &mut PgConnection, caller: &Caller<'_>, payload: &
     Ok(sensitive == Some(false))
 }
 
+/// The lists of checks an item keeps for the card's rules. They have been read by now ([`Items`]).
+const KEPT_CHECKS: [&str; 4] = [HIDDEN_CHECKS, STORED_MATCHES, "routing_checks", "unassessed_checks"];
+
 /// Take out of an item what the review card shows nobody: the relatives and fields only the family preview
-/// lists, and which sources an agent could read.
+/// lists, which sources an agent could read, and the lists its checks were chosen from.
 pub(super) fn without_internal_fields(item: &mut Value) {
     let kind = item["kind"].as_str().unwrap_or_default().to_string();
     if intake::is_family_kind(&kind) {
         intake::public_payload(&kind, &mut item["payload"]);
         item["result_ids"] = Value::Null;
-    } else if kind == MCP_CHANGE_KIND
-        && let Some(payload) = item["payload"].as_object_mut()
-    {
+    }
+    let Some(payload) = item["payload"].as_object_mut() else {
+        return;
+    };
+    if kind == MCP_CHANGE_KIND {
         payload.shift_remove(RECORD_SOURCE_ACCESS);
+    }
+    for key in KEPT_CHECKS {
+        payload.shift_remove(key);
+    }
+    let rows = payload.get_mut("rows").and_then(Value::as_array_mut);
+    for row in rows.into_iter().flatten().filter_map(Value::as_object_mut) {
+        for key in KEPT_CHECKS {
+            row.shift_remove(key);
+        }
     }
 }

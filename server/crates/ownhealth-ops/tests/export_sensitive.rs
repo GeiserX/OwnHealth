@@ -1915,18 +1915,39 @@ async fn an_item_about_a_closed_file_or_relative_stays_out_of_an_export() -> R {
         json!({"category": "read:records", "draft": {"fields": {}}, "record_source_access": {"sources": []}}),
     )
     .await?;
+    let adopt = json!({"member_id": Uuid::new_v4(), "suggested_ancestor_id": Uuid::new_v4()});
+    held(
+        &e,
+        &mut c,
+        "family_adopt",
+        &["a shared relative looks like the same person"],
+        adopt,
+    )
+    .await?;
+    // the earlier result is an ordinary one, in a file with a sensitive one
+    let amended = json!({"old_printed_value": "1", "old_document_id": closed});
+    held(&e, &mut c, "amended_report", &["amended_value"], amended).await?;
+    e.audit(&mut c, "review_item", &[copy], "action=dismiss").await?;
     drop(c);
     let after = e.archive(guardian).await?;
     let items = &after["ownhealth/review_item.ndjson"];
-    assert_eq!(items.len(), 1, "only the proposed change shows: {items:?}");
-    assert!(items[0].contains("mcp_change") && !items[0].contains("record_source_access"));
+    let mut items: Vec<Value> = items
+        .iter()
+        .map(|line| serde_json::from_str(line))
+        .collect::<Result<_, _>>()?;
+    items.sort_by_key(|item| item["kind"].to_string());
+    let kinds: Vec<&Value> = items.iter().map(|item| &item["kind"]).collect();
+    assert_eq!(kinds, ["amended_report", "mcp_change"], "{items:?}");
+    let unlinked = json!({"old_printed_value": "1", "old_document_id": null});
+    assert_eq!(items[0]["payload"], unlinked, "the link reads as no link");
+    assert_eq!(items[1]["payload"].get("record_source_access"), None, "{items:?}");
     for (name, lines) in &before {
         if name != "ownhealth/review_item.ndjson" && name != "manifest" {
             assert_eq!(&after[name], lines, "{name}");
         }
     }
     let full = e.archive(ExportReach::FULL).await?["ownhealth/review_item.ndjson"].join("\n");
-    assert_eq!(full.lines().count(), 3, "{full}");
+    assert_eq!(full.lines().count(), 5, "{full}");
     assert!(full.contains(&closed.to_string()), "{full}");
     for field in [
         "ancestor_id",
@@ -1936,5 +1957,26 @@ async fn an_item_about_a_closed_file_or_relative_stays_out_of_an_export() -> R {
     ] {
         assert!(!full.contains(field), "{field}: {full}");
     }
+    Ok(())
+}
+
+/// Issue 559: an item about a shared relative that is not sensitive stays, without the fields only the preview lists.
+#[tokio::test]
+async fn an_item_about_an_ordinary_shared_relative_stays_in_an_export() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let ancestor: Uuid = sqlx::query_scalar("insert into family_ancestor (household_id) values ($1) returning id")
+        .bind(e.family.household_id)
+        .fetch_one(&mut *c)
+        .await?;
+    let conflict = json!({"ancestor_id": ancestor, "fields": [], "digest_seen": "synthetic"});
+    held(&e, &mut c, "family_conflict", &[], conflict).await?;
+    let adopt = json!({"suggested_ancestor_id": ancestor});
+    held(&e, &mut c, "family_adopt", &[], adopt).await?;
+    drop(c);
+    let items = e.archive(guardian).await?["ownhealth/review_item.ndjson"].join("\n");
+    assert_eq!(items.lines().count(), 2, "{items}");
+    assert!(!items.contains(&ancestor.to_string()), "{items}");
     Ok(())
 }

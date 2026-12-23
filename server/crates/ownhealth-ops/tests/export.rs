@@ -2283,10 +2283,13 @@ async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
     let other = json!([{"name": "conflict", "ok": false, "reason": "conflict",
                         "detail": "another document holds 123.45 for this date"}]);
     for (kind, payload) in [
-        ("candidate_row", json!({"checks": [], "stored_matches": other})),
+        (
+            "candidate_row",
+            json!({"observation": {}, "checks": [], "stored_matches": other}),
+        ),
         (
             "agent_proposal",
-            json!({"rows": [{"printed_name": "Synthetic", "hidden_checks": other}]}),
+            json!({"rows": [{"printed_name": "Synthetic", "checks": [], "hidden_checks": other}]}),
         ),
     ] {
         let item = ReviewItemIn {
