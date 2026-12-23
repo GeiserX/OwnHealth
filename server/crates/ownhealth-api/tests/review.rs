@@ -3240,6 +3240,11 @@ async fn correction_during_a_document_move(agent: bool) -> R {
     let actor = a.family.user("alex");
     let mut setup = a.rt.pool.begin().await?;
     let (document, _) = lab_document(&mut setup, &a, slug).await?;
+    // as its import classifies it: the agent reads lab results, and not every record
+    sqlx::query("update document set doc_type = 'lab_report' where id = $1")
+        .bind(document)
+        .execute(&mut *setup)
+        .await?;
     setup.commit().await?;
     let (uri, body) = if agent {
         let row = json!({"document_id": document});
