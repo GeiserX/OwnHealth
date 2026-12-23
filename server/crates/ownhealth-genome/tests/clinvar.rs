@@ -3162,10 +3162,20 @@ async fn the_baselines_of_a_finding_that_shows_and_of_one_kept_back_stay_apart()
 const SYNTH: (&str, i64, &str, &str) = ("3", 1_000_700, "C", "T");
 const SYNTH_OTHER: (&str, i64, &str, &str) = ("3", 1_000_600, "C", "T");
 
+/// A made-up finding at one of them. The one of SYNTH3 shows. One of DPYD, a gene of the carrier panel, is kept back.
+fn synth(gene: &str, at: (&str, i64, &str, &str), vid: Option<i64>) -> Value {
+    let category = "monogenic_pathogenic";
+    let mut fact = made_up(category, at, vid);
+    let vrs = fact["variants"][0]["vrs_id"].as_str().unwrap_or_default().to_string();
+    fact["id"] = json!(ownhealth_genome::fact_id(category, gene, &vrs));
+    fact["gene"] = json!(gene);
+    fact
+}
+
 /// `clinvar_now` of the one finding of Lucia that shows, for a reader under the minor rule and for one without it.
 async fn now_of_shown(e: &Env, c: &mut PgConnection) -> anyhow::Result<[Value; 2]> {
     let lucia = e.profile("lucia");
-    let shown = made_up("monogenic_pathogenic", SYNTH, Some(900040));
+    let shown = synth("SYNTH3", SYNTH, Some(900040));
     let mut now = [Value::Null, Value::Null];
     for (value, minor) in now.iter_mut().zip([true, false]) {
         let gate = Gate::new(false, minor);
@@ -3183,7 +3193,7 @@ async fn now_of_shown(e: &Env, c: &mut PgConnection) -> anyhow::Result<[Value; 2
 /// from its own variant: a finding kept back changes nothing, wherever the release has the record.
 #[tokio::test]
 async fn the_current_class_of_a_finding_that_shows_never_comes_from_one_kept_back() -> R {
-    let shown = made_up("monogenic_pathogenic", SYNTH, Some(900040));
+    let shown = synth("SYNTH3", SYNTH, Some(900040));
     let own = || cv(SYNTH, 900040, "Likely_pathogenic", MULTI, "SYNTH3");
     let elsewhere = || cv(SYNTH_OTHER, 900040, "Benign", SINGLE, "SYNTH3");
     let class = |now: &Value| now["class"].as_str().map(str::to_string);
@@ -3194,7 +3204,7 @@ async fn the_current_class_of_a_finding_that_shows_never_comes_from_one_kept_bac
         ("both sites", vec![elsewhere(), own()], true),
     ] {
         let mut seen = Vec::new();
-        for kept_back in [None, Some(made_up("carrier", SYNTH_OTHER, None))] {
+        for kept_back in [None, Some(synth("DPYD", SYNTH_OTHER, None))] {
             let e = env().await?;
             let mut c = e.conn().await?;
             let mut doc = synthetic::lucia_facts();
@@ -3233,27 +3243,27 @@ async fn the_current_class_comes_from_the_newest_file_whose_finding_shows() -> R
     let e = env().await?;
     let mut c = e.conn().await?;
     let mut doc = synthetic::lucia_facts();
-    doc["facts"] = json!([made_up("monogenic_pathogenic", SYNTH, Some(900040))]);
+    doc["facts"] = json!([synth("SYNTH3", SYNTH, Some(900040))]);
     e.seed(&mut c, "lucia", &doc, &[]).await?;
     // the second file has only findings kept back: one at the same variant and one at another
     doc["subject"]["sample_id"] = json!("SECOND");
-    doc["facts"] = json!([made_up("carrier", SYNTH, None), made_up("carrier", SYNTH_OTHER, None)]);
+    doc["facts"] = json!([synth("DPYD", SYNTH, None), synth("DPYD", SYNTH_OTHER, None)]);
     e.seed(&mut c, "lucia", &doc, &[]).await?;
-    for (category, day, site) in [
-        ("monogenic_pathogenic", "2026-10-05", SYNTH),
-        ("carrier", "2026-10-12", SYNTH),
-        ("carrier", "2026-10-12", SYNTH_OTHER),
+    for (gene, day, site) in [
+        ("SYNTH3", "2026-10-05", SYNTH),
+        ("DPYD", "2026-10-12", SYNTH),
+        ("DPYD", "2026-10-12", SYNTH_OTHER),
     ] {
         let stored = sqlx::query(
             "insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars, chrom, \
              pos, ref_allele, alt_allele) select distinct f.dataset_id, $3::date, 900040::bigint, 'SYNTH3', \
              'Likely_pathogenic', 1::smallint, $4, $5::bigint, $6, $7 from genome_finding f \
-             where f.profile_id = $1 and f.category = $2 on conflict (dataset_id, variation_id) do update \
+             where f.profile_id = $1 and f.gene = $2 on conflict (dataset_id, variation_id) do update \
              set chrom = excluded.chrom, pos = excluded.pos, ref_allele = excluded.ref_allele, \
              alt_allele = excluded.alt_allele",
         )
         .bind(e.profile("lucia"))
-        .bind(category)
+        .bind(gene)
         .bind(day)
         .bind(site.0)
         .bind(site.1)
