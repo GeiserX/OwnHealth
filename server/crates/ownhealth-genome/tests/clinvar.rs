@@ -2654,3 +2654,241 @@ async fn per_dataset_failure_retains_last_successful_release_and_unsupported_bui
     );
     Ok(())
 }
+
+/// A second made-up variant of the same gene.
+const DPYD_OTHER: (&str, i64, &str, &str) = ("1", 97515787, "A", "C");
+
+/// A made-up DPYD finding of a child. A carrier one is kept back.
+fn made_up(category: &str, at: (&str, i64, &str, &str), vid: Option<i64>) -> Value {
+    let chrom = format!("chr{}", at.0);
+    let vrs = synthetic::vrs_id(&chrom, at.1, at.2, at.3);
+    let mut site = json!({"chrom": chrom, "pos": at.1, "ref": at.2, "alt": at.3, "vrs_id": vrs,
+                          "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}});
+    if let Some(vid) = vid {
+        site["clinvar_variation_id"] = json!(vid);
+    }
+    let key = if category == "pgx" { "DPYD" } else { vrs.as_str() };
+    let mut fact = json!({
+        "id": ownhealth_genome::fact_id(category, "DPYD", key), "category": category, "gene": "DPYD",
+        "variants": [site], "summary": "A made-up finding.",
+        "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": "high", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"}});
+    if category == "pgx" {
+        fact["value"] = json!({"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"});
+    } else {
+        fact["evidence"]["clinvar_stars"] = json!(2);
+        fact["condition"] = json!({"name": "A made-up condition", "inheritance": "AD"});
+    }
+    fact
+}
+
+/// The findings of a child's file, the releases it is compared with one after the other, and what happens between.
+struct Story<'a> {
+    /// The finding that shows.
+    shown: Value,
+    /// A finding that the minor rule keeps back.
+    kept_back: Option<Value>,
+    releases: Vec<Vec<Cv<'a>>>,
+    /// This finding is withdrawn before release `.1` and restored before release `.2`, both counted from 0.
+    away: Option<(Value, usize, usize)>,
+    /// The first comparison was made by a version that kept no place for a record.
+    no_place: bool,
+}
+
+impl Story<'_> {
+    /// What the child's guardian can see: each change with whether it raised an alert.
+    async fn changes(&self) -> anyhow::Result<Vec<Value>> {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let lucia = e.profile("lucia");
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = json!([self.shown]);
+        if let Some(other) = &self.kept_back {
+            doc["facts"] = json!([self.shown, other]);
+        }
+        e.seed(&mut c, "lucia", &doc, &[]).await?;
+        let shows: Vec<String> = sqlx::query_scalar(
+            "select fact_id from genome_finding where profile_id = $1 and not (sensitive or adult_onset or carrier)",
+        )
+        .bind(lucia)
+        .fetch_all(&mut *c)
+        .await?;
+        assert_eq!(json!(shows), json!([self.shown["id"]]));
+        for (n, rows) in self.releases.iter().enumerate() {
+            if let Some((fact, from, to)) = &self.away {
+                let id = fact["id"].as_str().unwrap_or_default();
+                if n == *from {
+                    ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a lab artefact", None).await?;
+                }
+                if n == *to {
+                    let withdrawal: Uuid =
+                        sqlx::query_scalar("select id from genome_finding_withdrawal where profile_id = $1")
+                            .bind(lucia)
+                            .fetch_one(&mut *c)
+                            .await?;
+                    ownhealth_genome::withdrawal::restore(&mut c, lucia, id, withdrawal, None).await?;
+                }
+            }
+            let day = format!("202610{:02}", 5 + 7 * n);
+            let release = write_release(e.dir.path(), &format!("{day}.vcf"), &day, rows, false)?;
+            clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+            if self.no_place && n == 0 {
+                sqlx::query(
+                    "update clinvar_carried set chrom = null, pos = null, ref_allele = null, alt_allele = null",
+                )
+                .execute(&mut *c)
+                .await?;
+            }
+        }
+        Ok(sqlx::query_scalar(
+            "select jsonb_build_object('to', e.release_to, 'kind', e.kind, 'old', e.old, 'alerted', e.alerted, \
+             'item', exists (select 1 from review_item r where r.ref_id = e.id)) from genome_event e \
+             where e.profile_id = $1 and not (e.sensitive or e.adult_onset or e.carrier) order by e.release_to",
+        )
+        .bind(lucia)
+        .fetch_all(&mut *c)
+        .await?)
+    }
+}
+
+/// The record of the made-up variant in one release.
+fn dpyd<'a>(significance: &'a str, review: &'a str) -> Vec<Cv<'a>> {
+    vec![cv(DPYD_REF, 900040, significance, review, "DPYD")]
+}
+
+/// A release without that record.
+fn without_dpyd() -> Vec<Cv<'static>> {
+    vec![cv(MTHFR, 3520, "Benign", SINGLE, "MTHFR")]
+}
+
+/// Each change as its release, its kind and whether it is in the inbox.
+fn told(changes: &[Value]) -> Vec<(&str, &str, bool)> {
+    changes
+        .iter()
+        .map(|c| {
+            assert_eq!(c["alerted"], c["item"], "{c}");
+            (
+                c["to"].as_str().unwrap_or_default(),
+                c["kind"].as_str().unwrap_or_default(),
+                c["item"] == true,
+            )
+        })
+        .collect()
+}
+
+/// A finding of a child that shows is judged from itself alone (#576): the first comparison and a later downgrade
+/// raise the same alerts, whether or not a finding that the minor rule keeps back cites the same variant.
+#[tokio::test]
+async fn a_finding_kept_back_does_not_decide_the_change_of_one_that_shows() -> R {
+    let mut story = Story {
+        shown: made_up("pgx", DPYD_REF, None),
+        kept_back: None,
+        releases: vec![dpyd("Pathogenic", MULTI), dpyd("Uncertain_significance", MULTI)],
+        away: None,
+        no_place: false,
+    };
+    let alone = story.changes().await?;
+    assert_eq!(
+        told(&alone),
+        [
+            ("2026-10-05", "upgraded_to_plp", true),
+            ("2026-10-12", "downgraded_from_plp", true)
+        ]
+    );
+    story.kept_back = Some(made_up("carrier", DPYD_REF, Some(900040)));
+    assert_eq!(story.changes().await?, alone);
+    Ok(())
+}
+
+/// A record that the person has only through a finding kept back is no news for the one that shows, also when both
+/// name the record: the release has it at the other finding's variant.
+#[tokio::test]
+async fn a_record_only_a_finding_kept_back_brings_in_adds_no_change() -> R {
+    let mut story = Story {
+        shown: made_up("monogenic_pathogenic", DPYD_REF, Some(900040)),
+        kept_back: None,
+        releases: vec![vec![cv(DPYD_OTHER, 900040, "Uncertain_significance", MULTI, "DPYD")]],
+        away: None,
+        no_place: false,
+    };
+    assert_eq!(story.changes().await?, Vec::<Value>::new());
+    story.kept_back = Some(made_up("carrier", DPYD_OTHER, Some(900040)));
+    assert_eq!(story.changes().await?, Vec::<Value>::new());
+    Ok(())
+}
+
+/// A change made while the finding that shows was withdrawn is told after its restore, also when a finding that is
+/// kept back cites the same variant and was never withdrawn.
+#[tokio::test]
+async fn a_finding_kept_back_does_not_use_up_a_change_made_during_a_withdrawal() -> R {
+    let shown = made_up("pgx", DPYD_REF, None);
+    let mut story = Story {
+        shown: shown.clone(),
+        kept_back: None,
+        releases: vec![
+            dpyd("Benign", MULTI),
+            dpyd("Likely_pathogenic", MULTI),
+            dpyd("Likely_pathogenic", MULTI),
+        ],
+        away: Some((shown, 1, 2)),
+        no_place: false,
+    };
+    let alone = story.changes().await?;
+    assert_eq!(told(&alone), [("2026-10-19", "upgraded_to_plp", true)]);
+    story.kept_back = Some(made_up("carrier", DPYD_REF, Some(900040)));
+    assert_eq!(story.changes().await?, alone);
+    Ok(())
+}
+
+/// The number of a record that only a finding kept back names gives the one that shows no earlier class: withdrawn
+/// before the first comparison and restored after it, it gets a silent line and no alert.
+#[tokio::test]
+async fn the_record_number_of_a_finding_kept_back_sets_no_earlier_class() -> R {
+    let shown = made_up("monogenic_pathogenic", DPYD_REF, None);
+    let mut story = Story {
+        shown: shown.clone(),
+        kept_back: None,
+        releases: vec![without_dpyd(), dpyd("Uncertain_significance", SINGLE)],
+        away: Some((shown, 0, 1)),
+        no_place: false,
+    };
+    let alone = story.changes().await?;
+    assert_eq!(
+        told(&alone),
+        [("2026-10-12", "new_assertion_on_carried_variant", false)]
+    );
+    story.kept_back = Some(made_up("carrier", DPYD_REF, Some(900040)));
+    assert_eq!(story.changes().await?, alone);
+    Ok(())
+}
+
+/// A record stored without its place is kept through a release that omits it when a withdrawn finding may cite it.
+/// A withdrawn finding that is kept back does not count for that when one that shows is known by its alleles alone.
+#[tokio::test]
+async fn a_withdrawn_finding_kept_back_holds_no_record_without_a_place() -> R {
+    let mut story = Story {
+        shown: made_up("pgx", DPYD_REF, None),
+        kept_back: None,
+        releases: vec![dpyd("Pathogenic", MULTI), without_dpyd(), dpyd("Pathogenic", MULTI)],
+        away: None,
+        no_place: true,
+    };
+    let alone = story.changes().await?;
+    assert_eq!(
+        told(&alone),
+        [
+            ("2026-10-05", "upgraded_to_plp", true),
+            ("2026-10-19", "upgraded_to_plp", true)
+        ]
+    );
+    for other in [
+        made_up("carrier", DPYD_OTHER, None),
+        made_up("carrier", DPYD_REF, Some(900040)),
+    ] {
+        story.kept_back = Some(other.clone());
+        story.away = Some((other, 1, 99));
+        assert_eq!(story.changes().await?, alone);
+    }
+    Ok(())
+}
