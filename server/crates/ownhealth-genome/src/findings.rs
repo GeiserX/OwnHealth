@@ -118,6 +118,9 @@ pub struct FindingRow {
     /// Set by the dedupe: the CPIC version the quoted guidance comes from.
     #[sqlx(skip)]
     pub guidance_cpic_version: Option<String>,
+    /// Set by the dedupe: the source that the quoted guidance comes from.
+    #[sqlx(skip)]
+    pub guidance_src: Option<String>,
 }
 
 impl FindingRow {
@@ -901,6 +904,7 @@ fn dedupe_with(rows: Vec<FindingRow>, visible: impl Fn(&FindingRow) -> bool) -> 
                 obj.insert("drug_guidance".into(), dg.clone());
             }
             r.guidance_cpic_version = Some(group[*si].cpic_version()).filter(|v| !v.is_empty());
+            r.guidance_src = Some(group[*si].src_id.clone());
         } else {
             if is_hla(winner)
                 && let Some(fact) = r.fact.0.as_object_mut()
@@ -908,6 +912,7 @@ fn dedupe_with(rows: Vec<FindingRow>, visible: impl Fn(&FindingRow) -> bool) -> 
                 fact.shift_remove("drug_guidance");
             }
             r.guidance_cpic_version = None;
+            r.guidance_src = None;
         }
         out.push(r);
     }
@@ -1506,6 +1511,7 @@ pub async fn pgx_for_drug_with(
                 "actionable": actionable(&f, &guidance),
                 "guidance": guidance,
                 "guidance_cpic_version": quoted_version,
+                "guidance_src": source.guidance_src.as_ref().unwrap_or(&source.src_id),
                 "coverage": coverage,
                 "stale": stale_of(r, day_of(as_of)),
                 "src": f["src"],
@@ -1706,6 +1712,7 @@ mod tests {
             unknown_phase: false,
             n_sources: 1,
             guidance_cpic_version: None,
+            guidance_src: None,
         };
         let out = finding_out(&row);
         assert_eq!(out["drugs"], json!(["tacrolimus", "voriconazole"]));

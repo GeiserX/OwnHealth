@@ -693,7 +693,11 @@ pub async fn check_drug(
                 for (raw, f) in results {
                     for d in raw["guidance"].as_array().into_iter().flatten() {
                         if d["source"] == "DPWG" {
-                            file_guidance.push((findings.len(), d.clone()));
+                            file_guidance.push((
+                                findings.len(),
+                                d.clone(),
+                                raw["guidance_src"].as_str().map(str::to_string),
+                            ));
                         }
                     }
                     pgx.push(json!({
@@ -1111,7 +1115,7 @@ pub async fn check_drug(
                 (held.contains(&at) && !quoted.contains_key(&at)) || (normal(at) && others.any(|o| !normal(o)))
             })
             .collect();
-        for (at, entry) in &file_guidance {
+        for (at, entry, text_src) in &file_guidance {
             let (gene, f) = &findings[*at];
             let mut phenotype = f.phenotype.as_deref();
             if guarded {
@@ -1133,6 +1137,9 @@ pub async fn check_drug(
             }
             dpwg.insert(gene.as_str());
             let phen = format!("{gene} {}", words(phenotype.unwrap_or(NO_RESULT), lang));
+            // the source of the result, then the one of the text when another file gave it
+            let mut based_on: Vec<&str> = f.src.as_deref().into_iter().collect();
+            based_on.extend(text_src.as_deref().filter(|s| f.src.as_deref() != Some(*s)));
             let mut row = json!({
                 "source": "DPWG",
                 "level": d["level"],
@@ -1144,7 +1151,7 @@ pub async fn check_drug(
                 "recommendation_id": null,
                 "origin": "genome_facts",
                 "license": null,
-                "based_on": f.src.iter().collect::<Vec<_>>(),
+                "based_on": based_on,
             });
             if pgx_disagree.contains(gene) {
                 row["confidence"] = f.confidence.clone();
