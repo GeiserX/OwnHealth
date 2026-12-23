@@ -104,5 +104,33 @@ async fn limits_release_1_0_6_stored_judge_only_the_person_they_fit() -> anyhow:
         }
     }
     assert_eq!(now["reviewed-range-removed"], judged("", None, None));
+
+    // a result 1.0.6 queued with the women's limits and a person accepts now is judged as a man's (issue 573)
+    sqlx::query("update profile set sex_at_birth = 'male' where slug = 'alex'")
+        .execute(&mut *tx)
+        .await?;
+    let item: uuid::Uuid = sqlx::query_scalar(
+        "select id from review_item where status = 'open' and payload->'src'->>'import_ref' ~ 'reviewed-waiting'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let queued: Option<String> =
+        sqlx::query_scalar("select payload->'observation'->>'interpretation' from review_item where id = $1")
+            .bind(item)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(queued.as_deref(), Some("H"), "as 1.0.6 queued it");
+    let reviewer: uuid::Uuid = sqlx::query_scalar(
+        "select u.id from app_user u join profile p on p.household_id = u.household_id where p.slug = 'alex' limit 1",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let row = ownhealth_core::review::accept(&mut tx, item, reviewer, None).await?[0];
+    let now: Judged =
+        sqlx::query_as("select interpretation, ref_low::float8, ref_high::float8 from observation where id = $1")
+            .bind(row)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(now, judged("N", None, Some(80.0)));
     Ok(())
 }

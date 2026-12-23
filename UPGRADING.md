@@ -65,6 +65,8 @@ OwnHealth 1.0.6 and earlier did not store where a lab result's limits came from.
 
 You do not have to do anything. The stored limits are kept, and the range text the lab sent still shows. A High or Low flag that the lab itself sent still shows too. Each change is listed in the review queue. If the sex or birth date on the profile is wrong, correct it, and the results are judged again.
 
+Results that still wait for review follow the same rules. The review card shows the range that fits the profile now, and accepting the result stores that range. Limits you type or remove while you review stay as you leave them.
+
 Some FHIR results cannot be checked: those for which neither the result nor its review item still holds what the source sent. They are judged as before.
 
 ## Private records migrations

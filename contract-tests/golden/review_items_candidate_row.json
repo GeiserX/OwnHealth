@@ -58,7 +58,12 @@
         "document_id": "uuid",
         "effective_at": "datetime_Z",
         "fhir": "null",
-        "interpretation": "null",
+        "interpretation": {
+          "|": [
+            "=H",
+            "=N"
+          ]
+        },
         "loinc": {
           "|": [
             "null",

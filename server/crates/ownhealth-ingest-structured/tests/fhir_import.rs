@@ -3907,20 +3907,28 @@ async fn a_kept_bound_of_an_item_queued_without_a_basis_is_read_in_its_sent_unit
     let (_, low, high, _) = bounds(&mut tx, kept[0]).await?;
     assert_eq!((low, high), (Some(60.0), Some(100.0)));
 
-    let unknown = glucose("synthetic-legacy-unknown-bound", 100.0, mgdl_range());
-    let held = hold_reviewed_rows(&mut tx, &env, &fam, "legacy-unknown", "urn:labnorte", &unknown).await?;
-    queued_before(held[0].id).execute(&mut *tx).await?;
-    sqlx::query(
-        "update review_item set payload = jsonb_set(payload, '{observation,ref_high}', '\"90\"') where id = $1",
-    )
-    .bind(held[0].id)
-    .execute(&mut *tx)
-    .await?;
-    let refused = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await;
-    assert!(
-        matches!(&refused, Err(Error::Invalid(m)) if m.contains("cannot be told")),
-        "{refused:?}"
-    );
+    // an empty scope says no more than none
+    for (id, applies) in [
+        ("synthetic-legacy-unknown-bound", Value::Null),
+        ("synthetic-legacy-empty-scope", json!({})),
+    ] {
+        let unknown = glucose(id, 100.0, mgdl_range());
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &unknown).await?;
+        queued_before(held[0].id).execute(&mut *tx).await?;
+        sqlx::query(
+            "update review_item set payload = jsonb_set(jsonb_set(payload, '{observation,ref_high}', '\"90\"'), \
+             '{observation,ref_applies}', $2) where id = $1",
+        )
+        .bind(held[0].id)
+        .bind(&applies)
+        .execute(&mut *tx)
+        .await?;
+        let refused = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await;
+        assert!(
+            matches!(&refused, Err(Error::Invalid(m)) if m.contains("cannot be told")),
+            "{id}: {refused:?}"
+        );
+    }
     Ok(())
 }
 
@@ -5849,4 +5857,460 @@ async fn a_value_corrected_while_results_are_judged_again_gets_the_range_for_the
 #[tokio::test]
 async fn a_value_corrected_before_results_are_judged_again_gets_the_range_for_the_corrected_sex() -> R {
     corrected_during_a_rederivation(false).await
+}
+
+/// The flag, the limits and whether they are unfit, of a waiting item as its review card shows them.
+type Shown = (Option<String>, Option<f64>, Option<f64>, bool);
+
+/// `item` as its review card shows it now: its result, and its checks that tell of the range.
+async fn card(conn: &mut PgConnection, item: Uuid) -> anyhow::Result<(Shown, Vec<Value>)> {
+    let item = review::get_item(&mut *conn, item).await?.expect("the item");
+    let mut shown = Map::new();
+    shown.insert("status".into(), json!(item.status));
+    shown.insert("payload".into(), item.payload.clone());
+    shown.insert("reasons".into(), json!(item.reasons));
+    let reader: Option<&ownhealth_core::access::Permission> = None;
+    ownhealth_normalize::show_held_judgement(conn, reader, &mut shown).await?;
+    let observation = &shown["payload"]["observation"];
+    let limit = |key: &str| match &observation[key] {
+        Value::String(text) => text.parse().ok(),
+        number => number.as_f64(),
+    };
+    let checks = shown["payload"]["checks"].as_array().cloned().unwrap_or_default();
+    let result = (
+        observation["interpretation"].as_str().map(String::from),
+        limit("ref_low"),
+        limit("ref_high"),
+        observation["ref_basis"]["unfit"] == true,
+    );
+    let told = checks.into_iter().filter(ownhealth_normalize::check_tells_judgement);
+    Ok((result, told.collect()))
+}
+
+async fn set_sex(conn: &mut PgConnection, profile: Uuid, sex: &str) -> R {
+    sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+        .bind(profile)
+        .bind(sex)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The payload of `item` as release 1.0.6 queued it: the first range sent, whoever it is for, and nothing
+/// that says where it came from.
+async fn queued_by_1_0_6(conn: &mut PgConnection, item: Uuid, first: f64, flag: &str) -> R {
+    sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{observation}', (payload->'observation') || $2) \
+         where id = $1",
+    )
+    .bind(item)
+    .bind(
+        json!({"ref_low": null, "ref_high": first.to_string(), "printed_ref_range": format!("< {first}"),
+        "ref_applies": null, "ref_basis": null, "interpretation": flag}),
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Issue 573: a result that waits for review is accepted with the range for the profile as it is then, and
+/// its card shows that range before the accept.
+#[tokio::test]
+async fn a_waiting_result_is_shown_and_accepted_with_the_range_for_the_corrected_sex() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, reviewer) = (fam.profile("alex"), fam.user("alex"));
+    let man = (Some("N".to_string()), None, Some(80.0), false);
+    let woman = (Some("H".to_string()), None, Some(40.0), false);
+    for old in [false, true] {
+        set_sex(&mut tx, alex, "male").await?;
+        let id = format!("synthetic-waiting-{old}");
+        // the women's range first, as the one 1.0.6 took
+        let sent = glucose(&id, 60.0, json!([sex_range(FOR_WOMEN, 40.0), sex_range(FOR_MEN, 80.0)]));
+        let item = hold_reviewed_rows(&mut tx, &env, &fam, &id, "urn:labnorte", &sent).await?[0].id;
+        if old {
+            queued_by_1_0_6(&mut tx, item, 40.0, "H").await?;
+        }
+        for (sex, expected) in [("male", &man), ("female", &woman), ("male", &man), ("female", &woman)] {
+            set_sex(&mut tx, alex, sex).await?;
+            assert_eq!(
+                &card(&mut tx, item).await?.0,
+                expected,
+                "the card for {sex}, old: {old}"
+            );
+        }
+        let row = review::accept(&mut tx, item, reviewer, None).await?[0];
+        let (flag, low, high, basis) = bounds(&mut tx, row).await?;
+        assert_eq!((flag, low, high, basis["unfit"] == true), woman, "accepted, old: {old}");
+        // the next passes leave it, and a profile corrected back judges it again
+        assert_eq!(judged_as(&mut tx, alex, row, Some("female")).await?, woman);
+        assert_eq!(judged_as(&mut tx, alex, row, Some("male")).await?, man);
+        // decided: the item reads as it was queued
+        let first = if old { &woman } else { &man };
+        assert_eq!(&card(&mut tx, item).await?.0, first, "the decided card, old: {old}");
+    }
+    Ok(())
+}
+
+/// Issue 573, for a printed range: the card of a waiting result shows what accepting it now stores, for the
+/// sex the profile has now.
+#[tokio::test]
+async fn a_waiting_printed_result_is_shown_as_it_would_be_accepted() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (pid, reviewer) = (fam.profile("alex"), fam.user("alex"));
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(pid)
+        .fetch_one(&mut *tx)
+        .await?;
+    let payload = json!({
+        "observation": {
+            "profile_id": pid, "printed_name": "syntheticmenonly", "printed_value": "185", "printed_unit": "mg/dL",
+            "printed_ref_range": "Men: <170", "value_num": "185", "ref_high": "170", "ref_applies": {"sex": "male"},
+            "alias_group": "syntheticmenonly", "unit_ucum": "mg/dL", "interpretation": "H",
+            "derivation_version": "v", "effective_at": "2025-05-10T12:00:00Z",
+        },
+        "src": {"kind": "manual", "profile_id": pid},
+        "checks": [{"name": "value", "ok": true}, {"name": "range", "ok": true}],
+    });
+    let item = review::create_item(
+        &mut tx,
+        &review::ReviewItemIn {
+            kind: "candidate_row".into(),
+            household_id: Some(household),
+            profile_id: Some(pid),
+            payload: payload.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    for (sex, expected) in [("male", (Some("H"), false)), ("female", (None, true))] {
+        sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+            .bind(pid)
+            .bind(sex)
+            .execute(&mut *tx)
+            .await?;
+        let mut card = serde_json::Map::new();
+        card.insert("payload".into(), payload.clone());
+        let reader: Option<&ownhealth_core::access::Permission> = None;
+        ownhealth_normalize::show_held_judgement(&mut tx, reader, &mut card).await?;
+        let shown = &card["payload"]["observation"];
+        let unfit = shown["ref_basis"]["unfit"] == true;
+        assert_eq!(
+            (shown["interpretation"].as_str(), unfit),
+            expected,
+            "the card for {sex}"
+        );
+        assert_eq!(shown["printed_ref_range"], "Men: <170");
+    }
+    let row = review::accept(&mut tx, item, reviewer, None).await?[0];
+    let stored: (Option<String>, bool) = sqlx::query_as(
+        "select interpretation, coalesce(ref_basis->'unfit' = 'true', false) from observation where id = $1",
+    )
+    .bind(row)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(stored, (None, true), "as the card showed it");
+    Ok(())
+}
+
+/// A waiting result queued with no basis whose range still stands takes only the flag it is accepted with: the
+/// range check that failed when it was queued is why it waits, so the card keeps it and its reason. One queued
+/// with its basis was judged then, so a check that no longer holds goes with the flag it told of.
+#[tokio::test]
+async fn a_waiting_result_with_the_same_range_keeps_the_check_it_waits_for() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let failed =
+        json!([{"name": "range", "ok": false, "reason": "range_parse", "detail": "unit inside the range cell"}]);
+    for (basis, keeps) in [
+        (Value::Null, true),
+        (json!({"source": "printed", "unit": "mg/dL", "lang": "es"}), false),
+    ] {
+        let mut card = Map::new();
+        card.insert("reasons".into(), json!(["range_parse"]));
+        card.insert(
+            "payload".into(),
+            json!({
+                "observation": {
+                    "profile_id": fam.profile("alex"), "printed_name": "syntheticwaiting", "printed_value": "185",
+                    "printed_unit": "mg/dL", "printed_ref_range": "< 170 mg/dl", "value_num": "185",
+                    "alias_group": "syntheticwaiting", "unit_ucum": "mg/dL", "ref_basis": basis,
+                    "derivation_version": "v", "effective_at": "2025-05-10T12:00:00Z",
+                },
+                "src": {"kind": "manual", "profile_id": fam.profile("alex")},
+                "checks": failed.clone(),
+            }),
+        );
+        let reader: Option<&ownhealth_core::access::Permission> = None;
+        ownhealth_normalize::show_held_judgement(&mut tx, reader, &mut card).await?;
+        let payload = &card["payload"];
+        assert_eq!(payload["observation"]["interpretation"], "H");
+        let waits_for = if keeps { json!(["range_parse"]) } else { json!([]) };
+        assert_eq!(card["reasons"], waits_for, "{payload}");
+        assert_eq!(payload["checks"] == failed, keeps, "{payload}");
+    }
+    Ok(())
+}
+
+/// Issue 573: a limit of the range picked now for an item an older release queued is kept beside a typed one
+/// in the unit that range was sent in, also when a range for someone else has the same number in another unit.
+#[tokio::test]
+async fn a_limit_picked_now_for_an_older_waiting_result_is_kept_in_its_own_unit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, reviewer) = (fam.profile("alex"), fam.user("alex"));
+    let mut other_unit = sex_range(FOR_MEN, 40.0);
+    other_unit["high"] = ucum(40.0, "mmol/L", "mmol/L");
+    let ranges = json!([sex_range(FOR_MEN, 80.0), other_unit, sex_range(FOR_WOMEN, 40.0)]);
+    set_sex(&mut tx, alex, "female").await?;
+    let id = "synthetic-waiting-two-units";
+    let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &glucose(id, 60.0, ranges)).await?[0].id;
+    queued_by_1_0_6(&mut tx, item, 80.0, "N").await?;
+    assert_eq!(
+        card(&mut tx, item).await?.0,
+        (Some("H".to_string()), None, Some(40.0), false)
+    );
+    let row = review::accept(&mut tx, item, reviewer, Some(&json!({"ref_low": "5"}))).await?[0];
+    let (flag, low, high, basis) = bounds(&mut tx, row).await?;
+    assert_eq!((flag.as_deref(), low, high), (Some("H"), Some(5.0), Some(40.0)));
+    assert_eq!(
+        (&basis["source"], &basis["unit"]),
+        (&json!("typed"), &json!("mg/dL")),
+        "{basis}"
+    );
+    Ok(())
+}
+
+/// Issue 573: a result accepted with the range of the sex the profile had when it was queued is put right by
+/// the pass of issue 532, whichever release accepted it.
+#[tokio::test]
+async fn a_result_accepted_with_the_range_of_the_former_sex_is_repaired_by_the_next_pass() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, reviewer) = (fam.profile("alex"), fam.user("alex"));
+    let ranges = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 40.0)]);
+    let older = stored_by_1_0_6(
+        &mut tx,
+        &env,
+        &fam,
+        &glucose("synthetic-kept-old", 60.0, ranges.clone()),
+        None,
+    )
+    .await?;
+    let sent = glucose("synthetic-kept-new", 60.0, ranges);
+    let item = hold_reviewed_rows(&mut tx, &env, &fam, "synthetic-kept-new", "urn:labnorte", &sent).await?[0].id;
+    let newer = review::accept(&mut tx, item, reviewer, None).await?[0];
+    for row in [older, newer] {
+        let (flag, _, high, _) = bounds(&mut tx, row).await?;
+        assert_eq!((flag.as_deref(), high), (Some("N"), Some(80.0)), "the range for a man");
+        assert_eq!(
+            judged_as(&mut tx, alex, row, Some("female")).await?,
+            (Some("H".to_string()), None, Some(40.0), false)
+        );
+        set_sex(&mut tx, alex, "male").await?;
+        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+    }
+    Ok(())
+}
+
+/// Issue 573: limits a reviewer typed or removed on the item are stored as they left them, for a corrected
+/// profile too, and limits of an older item that fit nobody else judge nothing on the card or once stored.
+#[tokio::test]
+async fn a_reviewers_limits_stand_and_unfit_ones_judge_nothing_when_a_waiting_result_is_accepted() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, reviewer) = (fam.profile("alex"), fam.user("alex"));
+    let both = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 40.0)]);
+    let men = json!([sex_range(FOR_MEN, 80.0)]);
+    let typed = |flag: &str, high: f64| (Some(flag.to_string()), None, Some(high), false);
+    let none = (None, None, None, false);
+    // queued for a man, shown and accepted for a woman, then the profile is corrected back
+    for (id, ranges, edit, expected, later) in [
+        (
+            "synthetic-typed",
+            &both,
+            json!({"ref_low": null, "ref_high": "50"}),
+            typed("H", 50.0),
+            typed("H", 50.0),
+        ),
+        // the limit first queued, typed over the one the card shows
+        (
+            "synthetic-typed-queued",
+            &both,
+            json!({"ref_high": "80"}),
+            typed("N", 80.0),
+            typed("N", 80.0),
+        ),
+        // the limit the card shows, sent back as it is: no edit, so a corrected profile picks again
+        (
+            "synthetic-sent-back",
+            &both,
+            json!({"ref_low": null, "ref_high": "40"}),
+            typed("H", 40.0),
+            typed("N", 80.0),
+        ),
+        (
+            "synthetic-removed",
+            &both,
+            json!({"printed_ref_range": null}),
+            none.clone(),
+            none.clone(),
+        ),
+        // removed on a card that shows no range, since none fits a woman
+        (
+            "synthetic-removed-none",
+            &men,
+            json!({"printed_ref_range": null}),
+            none.clone(),
+            none.clone(),
+        ),
+    ] {
+        set_sex(&mut tx, alex, "male").await?;
+        let sent = glucose(id, 60.0, ranges.clone());
+        let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].id;
+        set_sex(&mut tx, alex, "female").await?;
+        let row = review::accept(&mut tx, item, reviewer, Some(&edit)).await?[0];
+        let (flag, low, high, basis) = bounds(&mut tx, row).await?;
+        assert_eq!((flag, low, high, basis["unfit"] == true), expected, "{id}: {basis}");
+        assert_eq!(judged_as(&mut tx, alex, row, Some("male")).await?, later, "{id}, later");
+    }
+
+    set_sex(&mut tx, alex, "male").await?;
+    let only = glucose("synthetic-only-women", 60.0, json!([sex_range(FOR_WOMEN, 40.0)]));
+    let item = hold_reviewed_rows(&mut tx, &env, &fam, "synthetic-only-women", "urn:labnorte", &only).await?[0].id;
+    queued_by_1_0_6(&mut tx, item, 40.0, "H").await?;
+    let unfit = (None, None, Some(40.0), true);
+    let (shown, checks) = card(&mut tx, item).await?;
+    assert_eq!(shown, unfit, "the card");
+    assert!(
+        checks.is_empty(),
+        "no check tells of a range that judges nothing: {checks:?}"
+    );
+    let row = review::accept(&mut tx, item, reviewer, None).await?[0];
+    let (flag, low, high, basis) = bounds(&mut tx, row).await?;
+    assert_eq!((flag, low, high, basis["unfit"] == true), unfit, "accepted");
+    assert_eq!(judged_as(&mut tx, alex, row, Some("male")).await?, unfit, "later");
+    Ok(())
+}
+
+/// A reviewer of one profile who may not read its sensitive results.
+struct NoSensitive(Uuid);
+
+impl ownhealth_normalize::ResultReader for NoSensitive {
+    fn profile_id(&self) -> Uuid {
+        self.0
+    }
+
+    fn sex_at_birth(&self) -> Option<&str> {
+        Some("female")
+    }
+
+    fn reads(&self, _scope: &str) -> bool {
+        true
+    }
+
+    fn reads_sensitive(&self, _scope: &str) -> bool {
+        false
+    }
+}
+
+/// Issue 573: an item 1.0.6 queued does not say that its source also sent a range for pregnancy. Its card
+/// reads it from the resource, so a reviewer without `read:sensitive` is shown it unassessed, as the
+/// accepted result is. A result that cannot be judged is shown as it was queued.
+#[tokio::test]
+async fn an_older_waiting_result_with_a_pregnancy_range_is_shown_unassessed_without_the_scope() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    set_sex(&mut tx, alex, "female").await?;
+    let id = "synthetic-waiting-pregnancy";
+    let sent = glucose_with_pregnancy_range(id, 95.0);
+    let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].clone();
+    let mut payload = item.payload.clone();
+    assert_eq!(payload["observation"]["interpretation"], "N");
+    payload["observation"]["ref_basis"] = Value::Null;
+    let mut shown = Map::new();
+    shown.insert("status".into(), json!("open"));
+    shown.insert("payload".into(), payload.clone());
+    ownhealth_normalize::show_held_judgement(&mut tx, Some(&NoSensitive(alex)), &mut shown).await?;
+    let observation = &shown["payload"]["observation"];
+    for key in [
+        "interpretation",
+        "ref_low",
+        "ref_high",
+        "ref_basis",
+        "printed_ref_range",
+    ] {
+        assert_eq!(observation[key], Value::Null, "{key}: {observation}");
+    }
+    let checks = shown["payload"]["checks"].as_array().expect("checks");
+    assert!(
+        !checks.iter().any(ownhealth_normalize::check_tells_judgement),
+        "{checks:?}"
+    );
+
+    payload["observation"]["profile_id"] = json!(Uuid::new_v4());
+    let mut broken = Map::new();
+    broken.insert("status".into(), json!("open"));
+    broken.insert("payload".into(), payload.clone());
+    let reader: Option<&NoSensitive> = None;
+    ownhealth_normalize::show_held_judgement(&mut tx, reader, &mut broken).await?;
+    assert_eq!(broken["payload"]["observation"], payload["observation"]);
+    Ok(())
+}
+
+/// Issue 573: on a card that shows no range, since the only one sent is for men, clearing the text removes the
+/// range for good, whoever the item was queued for; clearing one limit is no edit, and never brings back the
+/// other limit of the range that was queued.
+#[tokio::test]
+async fn clearing_a_card_that_shows_no_range_never_brings_the_queued_one_back() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, reviewer) = (fam.profile("alex"), fam.user("alex"));
+    let mut men = sex_range(FOR_MEN, 80.0);
+    men["low"] = ucum(10.0, "mg/dL", "mg/dL");
+    let none = (None, None, None, false);
+    let picked = (Some("N".to_string()), Some(10.0), Some(80.0), false);
+    for (id, queued_for, edit, later) in [
+        (
+            "synthetic-clear-text-man",
+            "male",
+            json!({"printed_ref_range": null}),
+            &none,
+        ),
+        (
+            "synthetic-clear-text-woman",
+            "female",
+            json!({"printed_ref_range": null}),
+            &none,
+        ),
+        ("synthetic-clear-high", "male", json!({"ref_high": null}), &picked),
+        ("synthetic-clear-low", "male", json!({"ref_low": null}), &picked),
+    ] {
+        set_sex(&mut tx, alex, queued_for).await?;
+        let sent = glucose(id, 60.0, json!([men]));
+        let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].id;
+        set_sex(&mut tx, alex, "female").await?;
+        assert_eq!(card(&mut tx, item).await?.0, none, "{id}, the card");
+        let row = review::accept(&mut tx, item, reviewer, Some(&edit)).await?[0];
+        let (flag, low, high, basis) = bounds(&mut tx, row).await?;
+        assert_eq!((flag, low, high, basis["unfit"] == true), none, "{id}: {basis}");
+        assert_eq!(
+            &judged_as(&mut tx, alex, row, Some("male")).await?,
+            later,
+            "{id}, later"
+        );
+    }
+    Ok(())
 }
