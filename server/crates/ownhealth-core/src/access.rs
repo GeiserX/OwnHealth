@@ -209,6 +209,12 @@ impl Profile {
     pub fn is_minor(&self, on: NaiveDate, age_of_majority: i32) -> bool {
         self.age_on(on).is_some_and(|a| a < age_of_majority)
     }
+
+    /// [`Self::is_minor`] on the day a view is asked for, or today: a view of a later day opens nothing the
+    /// minor rule keeps back now.
+    pub fn is_minor_now_or_on(&self, day: NaiveDate, age_of_majority: i32) -> bool {
+        self.is_minor(day.min(today()), age_of_majority)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
