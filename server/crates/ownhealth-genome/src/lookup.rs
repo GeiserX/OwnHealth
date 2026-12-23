@@ -296,7 +296,8 @@ impl AtSite {
                 self.block = Some(rec);
             }
         } else if rec.pos == pos {
-            let asked = site.alt_str().is_some_and(|alt| rec.alts.iter().any(|a| a == alt));
+            let alt = site.alt_str().filter(|alt| !alt.is_empty());
+            let asked = alt.is_some_and(|alt| rec.alts.iter().any(|a| a == alt));
             let slot = if asked { &mut self.exact } else { &mut self.other };
             if slot.is_none() {
                 *slot = Some(rec);
