@@ -831,12 +831,27 @@ fn guidance_matches_call(source: &FindingRow, winner: &FindingRow, own: bool) ->
     {
         return false;
     }
-    known_result(source) && known_result(winner) && same_phenotype(source, winner)
+    // the same phenotype with another score can mean another dose, and a file without a score does not say which
+    let (from, to) = (pgx_result_of(source), pgx_result_of(winner));
+    known_result(source)
+        && known_result(winner)
+        && same_phenotype(source, winner)
+        && from.same_score(&to)
+        && !from.differs(&to)
+}
+
+fn pgx_result_of(r: &FindingRow) -> PgxResult {
+    PgxResult::new(
+        r.gene.as_deref().unwrap_or_default(),
+        r.phenotype.as_deref(),
+        r.activity_score,
+        r.diplotype.as_deref(),
+    )
 }
 
 fn same_phenotype(a: &FindingRow, b: &FindingRow) -> bool {
-    let gene = b.gene.as_deref().unwrap_or_default();
-    pgx_result::label_fits(gene, b.phenotype.as_deref(), a.phenotype.as_deref().unwrap_or_default())
+    a.phenotype.as_deref().unwrap_or_default().to_lowercase()
+        == b.phenotype.as_deref().unwrap_or_default().to_lowercase()
 }
 
 /// 1 for a guidance entry with a text that can be quoted, else 0: a missing, empty or blank text says nothing.
@@ -871,7 +886,7 @@ fn label_fits(winner: &FindingRow, g: &Value) -> bool {
 /// One row per fact id across sources: a call wins over a site that was not read, then the higher
 /// confidence wins, then the newer import. The count of sources is
 /// kept. Drug guidance is quoted from the source with the newest CPIC version that carries guidance
-/// for the winning phenotype (genomics.md 4), so an older call never brings older guidance with it. A source
+/// for the winning result (genomics.md 4), so an older call never brings older guidance with it. A source
 /// whose guidance has no text to quote, or only texts written for another result, never hides one that has.
 pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
     dedupe_with(rows, |_| true, quotable)
@@ -1388,21 +1403,12 @@ pub fn actionable_call(f: &Value) -> bool {
 }
 
 /// The usual winner of each finding. When visible files give different results for it, one row for each of the
-/// other results follows (#567), and a text stays with the result of its own file: the same phenotype with another
-/// score can mean another dose. A withheld winner still withholds the finding.
+/// other results follows (#567). A withheld winner still withholds the finding.
 fn every_result(
     rows: Vec<FindingRow>,
     visible: impl Fn(&FindingRow) -> bool + Copy,
     rank: impl Fn(&Value) -> u8 + Copy,
 ) -> Vec<FindingRow> {
-    let result = |r: &FindingRow| {
-        PgxResult::new(
-            r.gene.as_deref().unwrap_or_default(),
-            r.phenotype.as_deref(),
-            r.activity_score,
-            r.diplotype.as_deref(),
-        )
-    };
     let called =
         |r: &FindingRow| !is_unread(r.call_state.as_deref()) && !is_unread(r.fact.0["value"]["call_state"].as_str());
     let mut out = Vec::new();
@@ -1412,22 +1418,11 @@ fn every_result(
             .iter()
             .filter(|r| r.fact_id == winner.fact_id && visible(r) && called(r))
         {
-            by_result.entry(result(r)).or_default().push(r.clone());
+            by_result.entry(pgx_result_of(r)).or_default().push(r.clone());
         }
         let different = any_differ(&by_result.keys().cloned().collect::<Vec<_>>());
-        let own = result(&winner);
-        if different {
-            let agrees =
-                |r: &&FindingRow| r.fact_id == winner.fact_id && visible(r) && called(r) && !result(r).differs(&own);
-            let agree = rows.iter().filter(agrees).cloned().collect();
-            let alone = dedupe_with(agree, visible, rank)
-                .into_iter()
-                .find(|r| r.id == winner.id);
-            out.push(alone.unwrap_or(winner));
-        } else {
-            out.push(winner);
-        }
-        by_result.remove(&own);
+        by_result.remove(&pgx_result_of(&winner));
+        out.push(winner);
         if different {
             out.extend(by_result.into_values().flat_map(|g| dedupe_with(g, visible, rank)));
         }

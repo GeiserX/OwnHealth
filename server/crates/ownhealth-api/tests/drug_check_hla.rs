@@ -1461,11 +1461,14 @@ async fn the_gene_boxes_name_the_source_of_the_guidance() -> R {
     let mut fact = cyp2d6();
     fact["evidence"]["level"] = json!("E2");
     let result = text_file(&fact, "codeine", "high", "Text of the result", "2026-09");
-    for hidden in [false, true] {
+    for (hidden, score) in [(false, 0.0), (true, 0.0), (false, 0.25)] {
         let mut other = text_file(&fact, "codeine", "medium", "Text of the other", "2026-12");
         if hidden {
             other["facts"][0]["sensitivity"]["level"] = json!("sensitive");
         }
+        // a file with another score gives no guidance to this result
+        other["facts"][0]["value"]["activity_score"] = json!(score);
+        let hidden = hidden || score != 0.0;
         for result_first in [true, false] {
             let e = Asked::new().await?;
             let (a, b) = if result_first {
@@ -1732,38 +1735,197 @@ async fn a_text_stays_with_the_result_of_its_own_file() -> R {
                     let own = if text == "Text one" { &a } else { &b };
                     assert_eq!(based_on, json!([own]), "{text}: {what}");
                 }
+                if drug == "codeine" {
+                    assert!(file_quotes(&out).iter().any(|(text, _)| *text == "Text two"), "{what}");
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Two files spell one phenotype in two ways. It is one result, so the older text that fits is still found.
+/// A result without a score agrees with two files whose scores differ. It takes the text of neither.
 #[tokio::test]
-async fn another_spelling_of_the_result_hides_no_older_text() -> R {
-    let mut spelled = cyp2d6();
-    spelled["value"]["phenotype"] = json!("CYP2D6 Poor Metabolizer");
-    let old = labelled_file(
-        &spelled,
-        "codeine",
-        "medium",
-        "Older text",
-        "2026-09",
-        Some("Poor Metabolizer"),
-    );
-    let wrong = Some("Normal Metabolizer");
-    let new = labelled_file(&cyp2d6(), "codeine", "high", "Newer text", "2026-12", wrong);
-    for in_order in [true, false] {
+async fn a_result_without_a_score_takes_no_text_written_for_one() -> R {
+    let label = Some("Intermediate Metabolizer");
+    let file = |score: Option<f64>, confidence: &str, text: &str, version: &str| {
+        let mut fact = cyp("alt");
+        fact["value"] = json!({"phenotype": "Intermediate Metabolizer", "call_state": "alt"});
+        if let Some(score) = score {
+            fact["value"]["activity_score"] = json!(score);
+        }
+        labelled_file(&fact, "phenytoin", confidence, text, version, label)
+    };
+    let docs = [
+        file(None, "high", "Text without a score", "2026-09"),
+        file(Some(1.5), "medium", "Text for 1.5", "2026-12"),
+        file(Some(1.0), "medium", "Text for 1.0", "2026-06"),
+        text_file(
+            &hla("HLA-B*15:02", false),
+            "another-drug",
+            "high",
+            "Other text",
+            "2026-03",
+        ),
+    ];
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2]] {
         let e = Asked::new().await?;
-        let [a, b] = seed_two(&e, [&old, &new], in_order).await?;
-        let (out, _) = e.ask("codeine").await?;
-        assert_eq!(file_quotes(&out), [("Older text", json!([b, a]))], "{in_order}: {out}");
-        let (found, _) = e.listed().await?;
-        assert_eq!(
-            (&found["src"], &found["guidance_src"]),
-            (&json!(b), &json!(a)),
-            "{in_order}: {found}"
-        );
+        let mut srcs = vec![String::new(); docs.len()];
+        for at in order {
+            srcs[at] = e.seed(&docs[at]).await?;
+        }
+        let (out, _) = e.ask("phenytoin").await?;
+        let own = [
+            ("Text without a score", &srcs[0]),
+            ("Text for 1.5", &srcs[1]),
+            ("Text for 1.0", &srcs[2]),
+        ];
+        for (text, based_on) in file_quotes(&out) {
+            let from = own.iter().find(|(own, _)| *own == text).map(|(_, src)| json!([src]));
+            assert_eq!(Some(based_on), from, "{order:?} {text}: {out}");
+        }
+    }
+    Ok(())
+}
+
+/// The findings list and the drug check show a text of another file only when both files give the same score, or
+/// neither gives one. The summary and the audit entries name no other file. Without such a text the finding has
+/// none, and names no source for one.
+#[tokio::test]
+async fn a_text_of_another_file_needs_the_same_score() -> R {
+    let label = Some("Intermediate Metabolizer");
+    let file = |score: Option<f64>, confidence: &str, text: &str, version: &str| {
+        let mut fact = cyp2d6();
+        fact["value"] = json!({"phenotype": "Intermediate Metabolizer", "call_state": "alt"});
+        if let Some(score) = score {
+            fact["value"]["activity_score"] = json!(score);
+        }
+        labelled_file(&fact, "codeine", confidence, text, version, label)
+    };
+    let bare = |mut doc: Value| {
+        doc["facts"][0]["drug_guidance"] = json!([]);
+        doc
+    };
+    let hidden = |mut doc: Value| {
+        doc["facts"][0]["sensitivity"]["level"] = json!("sensitive");
+        doc
+    };
+    let with = |mut doc: Value, diplotype: &str| {
+        doc["facts"][0]["value"]["diplotype"] = json!(diplotype);
+        doc
+    };
+    let own = |score| file(score, "high", "Own text", "2026-09");
+    let other = |score| file(score, "medium", "Other text", "2026-12");
+    let (high, low) = (Some(1.0), Some(0.5));
+    // (case, the file with the result, the other file, the text shown)
+    let cases = [
+        ("another score", own(high), other(low), Some("Own text")),
+        (
+            "another score, the other way round",
+            own(low),
+            other(high),
+            Some("Own text"),
+        ),
+        ("another score, no own text", bare(own(high)), other(low), None),
+        ("the other gives no score", own(high), other(None), Some("Own text")),
+        (
+            "the other gives no score, no own text",
+            bare(own(high)),
+            other(None),
+            None,
+        ),
+        ("only the other gives a score", own(None), other(low), Some("Own text")),
+        (
+            "only the other gives a score, no own text",
+            bare(own(None)),
+            other(low),
+            None,
+        ),
+        ("no score", own(None), other(None), Some("Other text")),
+        (
+            "the same score, another genotype",
+            with(own(high), "*1/*4"),
+            with(other(high), "*1/*5"),
+            Some("Own text"),
+        ),
+        (
+            "the same score, one genotype",
+            with(own(high), "*1/*4"),
+            other(high),
+            Some("Other text"),
+        ),
+        ("the same score", own(high), other(high), Some("Other text")),
+        (
+            "the same score, no own text",
+            bare(own(high)),
+            other(high),
+            Some("Other text"),
+        ),
+        (
+            "the same score, hidden",
+            own(high),
+            hidden(other(high)),
+            Some("Own text"),
+        ),
+        (
+            "the same score, hidden, no own text",
+            bare(own(high)),
+            hidden(other(high)),
+            None,
+        ),
+    ];
+    for (case, result, other, text) in &cases {
+        for in_order in [true, false] {
+            let e = Asked::new().await?;
+            let [a, b] = seed_two(&e, [result, other], in_order).await?;
+            let (found, told) = e.listed().await?;
+            let what = format!("{case}, in order {in_order}: {found}");
+            let (from, version) = match *text {
+                Some("Own text") => (json!(a), json!("2026-09")),
+                Some(_) => (json!(b), json!("2026-12")),
+                None => (Value::Null, Value::Null),
+            };
+            assert_eq!(found["src"], json!(a), "{what}");
+            assert_eq!(found.get("guidance_src"), Some(&from), "{what}");
+            assert_eq!(found["guidance_cpic_version"], version, "{what}");
+            let shown = found["drug_guidance"].as_array().into_iter().flatten();
+            let shown: Vec<_> = shown.filter_map(|g| g["recommendation"]["text"].as_str()).collect();
+            assert_eq!(shown, text.iter().copied().collect::<Vec<_>>(), "{what}");
+            let lent = from == json!(b);
+            for (answer, audit) in &told {
+                assert_eq!(answer.contains(&b), lent, "{what} {answer}");
+                assert!(audit.contains(&a), "{audit:?} {what}");
+                assert_eq!(audit.contains(&b), lent, "{audit:?} {what}");
+            }
+            let opts = ownhealth_rules::summary::Options {
+                lang: "en".into(),
+                specialty: "gp".into(),
+                sensitive_open: false,
+                as_of: chrono::Utc::now().date_naive(),
+            };
+            let mut c = e.db.pool.acquire().await?;
+            let pid = e.fam.profile("alex");
+            let sheet = ownhealth_rules::summary::build(&mut c, pid, &all_scopes(), &opts).await?;
+            let named = if lent { json!([a, b]) } else { json!([a]) };
+            assert_eq!(sheet["genome"][0]["src"], named, "{what}");
+            drop(c);
+
+            let (out, audits) = e.ask("codeine").await?;
+            let what = format!("{case}, in order {in_order}: {out}");
+            let quotes = file_quotes(&out);
+            // the quotes for the result that the list shows, which is the first source of each
+            let for_result: Vec<_> = quotes.iter().filter(|(_, srcs)| srcs[0] == *a).collect();
+            let wanted: Vec<_> = text.iter().map(|t| (*t, named.clone())).collect();
+            assert_eq!(for_result, wanted.iter().collect::<Vec<_>>(), "{what}");
+            let others = quotes.iter().filter(|(_, srcs)| srcs[0] != *a);
+            assert!(others.into_iter().all(|q| *q == ("Other text", json!([b]))), "{what}");
+            let answers = |src: &String| out["pgx"].as_array().into_iter().flatten().any(|r| r["src"] == **src);
+            for audit in &audits {
+                assert!(audit.contains(&a), "{audit:?} {what}");
+                assert_eq!(audit.contains(&b), lent || answers(&b), "{audit:?} {what}");
+            }
+            assert!(!case.contains("hidden") || !out.to_string().contains(&b), "{what}");
+        }
     }
     Ok(())
 }
