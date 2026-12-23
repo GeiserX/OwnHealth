@@ -45,21 +45,15 @@ where
 pub const FACTS_SCHEMA: &str = "ownhealth.genome-facts/v1";
 /// Exactly five values, everywhere (mcp.md 5.5). A contract test rejects any other.
 pub const CALL_STATES: [&str; 5] = ["ref", "alt", "no_call", "not_on_array", "not_covered"];
-/// Whether a finding's call state says its site was not read (or carries an unrecognized state).
-/// Such a finding is unknown, whatever phenotype it carries: every reader that acts on a result
-/// (a flag, a badge, a count, guidance) must leave it out.
-/// A finding with no call state (`None`) is not one of them: the file states a result without naming its state.
+/// Missing states are allowed for older imports.
 pub fn is_unread(call_state: Option<&str>) -> bool {
-    !matches!(call_state, None | Some("ref" | "alt"))
+    matches!(call_state, Some("no_call" | "not_on_array" | "not_covered"))
 }
 
-/// The DB column can be NULL for legacy imports. An explicit invalid state in the
-/// file (including a non-string) still makes the result unknown.
-pub fn unread_call(value: &Value, stored: Option<&str>) -> bool {
-    is_unread(stored)
-        || value
-            .get("call_state")
-            .is_some_and(|s| !matches!(s.as_str(), Some("ref" | "alt")))
+/// Older imports without cited sites can lack a stored state. Only the
+/// phenytoin lookup needs this fallback for its CYP2C9 partner.
+pub fn unread_cyp2c9(stored: Option<&str>, value: &Value) -> bool {
+    is_unread(stored.or_else(|| value["call_state"].as_str()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,22 +88,38 @@ pub fn normalize_hla_marker(gene: &str, raw: &str) -> Option<HlaMarker> {
     })
 }
 
-pub fn marker_present(value: &Value, stored: Option<&str>) -> Option<bool> {
-    if unread_call(value, stored) {
+impl HlaMarker {
+    /// Only an exact, two-field result can establish absence.
+    pub fn result(&self, value: &Value, stored: Option<&str>) -> Option<bool> {
+        let present = marker_present(value, stored)?;
+        (present || self.exact).then_some(present)
+    }
+}
+
+fn marker_present(value: &Value, stored: Option<&str>) -> Option<bool> {
+    // A missing state is allowed. Every state explicitly supplied for an HLA
+    // marker, including the one inside the file, must be a known call.
+    if !matches!(stored, None | Some("ref" | "alt"))
+        || value
+            .get("call_state")
+            .is_some_and(|s| !matches!(s.as_str(), Some("ref" | "alt")))
+    {
         return None;
     }
     let embedded = value["call_state"].as_str();
+    let alt = stored == Some("alt") || embedded == Some("alt");
     match value["present"].as_bool() {
-        _ if stored == Some("alt") || embedded == Some("alt") => Some(true),
+        Some(false) if alt => None,
+        None if alt => Some(true),
         Some(present) => Some(present),
         None => stored.or(embedded).map(|_| false),
     }
 }
 
-pub fn hla_marker_result(gene: &str, value: &Value, stored: Option<&str>) -> Option<(String, bool)> {
+fn hla_marker_result(gene: &str, value: &Value, stored: Option<&str>) -> Option<(String, bool)> {
     let parsed = normalize_hla_marker(gene, value["marker"].as_str()?)?;
-    let present = marker_present(value, stored)?;
-    (present || parsed.exact).then_some((parsed.canonical, present))
+    let present = parsed.result(value, stored)?;
+    Some((parsed.canonical, present))
 }
 
 pub const CATEGORIES: [&str; 9] = [
@@ -375,7 +385,8 @@ mod marker_tests {
             (json!({"present": true}), None, Some(true)),
             (json!({"present": false}), None, Some(false)),
             (json!({"present": false}), Some("ref"), Some(false)),
-            (json!({"present": false}), Some("alt"), Some(true)),
+            (json!({"present": false}), Some("alt"), None),
+            (json!({"present": false, "call_state":"alt"}), None, None),
             (json!({}), Some("alt"), Some(true)),
             (json!({}), Some("ref"), Some(false)),
             (json!({}), None, None),

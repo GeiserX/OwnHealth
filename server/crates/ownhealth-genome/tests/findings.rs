@@ -670,3 +670,118 @@ async fn a_retracted_facts_file_drives_nothing() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn scope_an_e3_winner_does_not_resurrect_a_weaker_chip_copy() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut chip = synthetic::chip_with_rare_brca2();
+    let mut genome = chip.clone();
+    genome["assay"] = json!({"type":"wgs","build":"GRCh38"});
+    let row = fact_mut(&mut genome, "BRCA2");
+    row["confidence"]["level"] = json!("high");
+    row["evidence"]["level"] = json!("E3");
+    for (slug, reverse) in [("alex", false), ("sam", true)] {
+        chip["subject"]["sample_id"] = json!(format!("chip-{slug}"));
+        genome["subject"]["sample_id"] = json!(format!("wgs-{slug}"));
+        let docs = if reverse { [&genome, &chip] } else { [&chip, &genome] };
+        for doc in docs {
+            e.seed(&mut c, slug, doc, &[]).await?;
+        }
+        let found = find(&mut c, e.profile(slug), &open(), gene("BRCA2")).await?;
+        assert!(found.findings.is_empty(), "{:?}", found.findings);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_non_hla_own_guidance_is_preserved() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::sam_facts();
+    let row = fact_mut(&mut doc, "CYP2D6");
+    row["value"]["phenotype"] = json!("Unknown");
+    row["value"]["call_state"] = json!("no_call");
+    e.seed(&mut c, "sam", &doc, &[]).await?;
+    let found = find(&mut c, e.profile("sam"), &closed(), gene("CYP2D6")).await?;
+    assert_eq!(found.findings[0]["drug_guidance"][0]["drug"], "codeine");
+    Ok(())
+}
+
+#[tokio::test]
+async fn scope_same_phenotype_keeps_newer_guidance_across_scores() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut old = synthetic::sam_facts();
+    fact_mut(&mut old, "CYP2D6")["confidence"]["level"] = json!("high");
+    let mut new = synthetic::sam_facts();
+    new["subject"]["sample_id"] = json!("RECENT");
+    new["provenance"]["db_versions"]["cpic"] = json!("2026-12");
+    fact_mut(&mut new, "CYP2D6")["value"]["activity_score"] = json!(1.5);
+    fact_mut(&mut new, "CYP2D6")["drug_guidance"][0]["recommendation"] = json!("Newer text");
+    for doc in [&old, &new] {
+        e.seed(&mut c, "sam", doc, &[]).await?;
+    }
+    let found = find(&mut c, e.profile("sam"), &closed(), gene("CYP2D6")).await?;
+    assert_eq!(found.findings[0]["activity_score"], 2.0);
+    assert!(found.findings[0]["drug_guidance"].to_string().contains("Newer text"));
+    Ok(())
+}
+
+// The same matrix as the rules test, at the actual visibility boundary.
+// The column is non-null, so the empty string stands for missing confidence.
+#[tokio::test]
+async fn a_withheld_positive_changes_none_of_the_marker_pairs() -> R {
+    use ownhealth_genome::findings::{drug_rows, finding_out, visible_rows};
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::sam_facts();
+    let marker = "HLA-B*58:01";
+    doc["facts"] = json!([{
+        "id": ownhealth_genome::fact_id("hla","HLA-B",marker), "category":"hla","gene":"HLA-B",
+        "value":{"marker":marker,"present":true,"call_state":"alt"},
+        "evidence":{"level":"E1","native":"synthetic"}, "confidence":{"level":"high","basis":"synthetic"},
+        "sensitivity":{"level":"sensitive"},"summary":"Synthetic.",
+        "drug_guidance":[{"drug":"allopurinol","source":"DPWG","level":"A","recommendation":"Hidden text"}]
+    }]);
+    e.seed(&mut c, "sam", &doc, &[]).await?;
+    let hidden = visible_rows(&mut c, e.profile("sam"), None)
+        .await?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing row"))?;
+    assert!(hidden.sensitive);
+    let ids = [hidden.dataset_id].into_iter().collect();
+    let mut cases = Vec::new();
+    for (state, present) in [
+        ("alt", true),
+        ("ref", false),
+        ("unknown", false),
+        ("no_call", false),
+        ("no_call", true),
+    ] {
+        for confidence in ["low", "medium", "high", ""] {
+            for category in ["hla", "pgx"] {
+                let mut row = hidden.clone();
+                row.category = category.into();
+                row.confidence = confidence.into();
+                row.call_state = Some(state.into());
+                row.sensitive = false;
+                row.src_id = format!("src_g{}", cases.len());
+                row.fact.0 = json!({"value":{"marker":marker,"present":present,"call_state":state}});
+                cases.push(row);
+            }
+        }
+    }
+    for a in &cases {
+        for b in &cases {
+            let plain = drug_rows(vec![a.clone(), b.clone()], &ids);
+            let extra = drug_rows(vec![a.clone(), hidden.clone(), b.clone()], &ids);
+            assert_eq!(plain.len(), 2);
+            assert_eq!(extra.len(), 2);
+            for (expected, actual) in plain.iter().zip(&extra) {
+                assert_eq!(finding_out(expected), finding_out(actual));
+            }
+        }
+    }
+    Ok(())
+}
