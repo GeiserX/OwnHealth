@@ -9,7 +9,7 @@
 //! probed sites" (a chip); "not assessed"; or "no genome data" (no current dataset). A gene named by a
 //! structural finding that the dataset's own stored file holds but that was never read (an OwnHealth
 //! that predates `structural_facts` skipped it) is "not assessed" with a hint to import the file again,
-//! never "not detected"; such a finding in a sensitive gene withholds the row as a read one would. A
+//! never "not detected"; such a finding withholds the row when a read one would. A
 //! current dataset whose stored file is lost or no longer parses may hold such findings in any gene:
 //! every gene without a finding on that side reads "not checked" with the same hint, and no figure rests
 //! on that side. All of one answer is read from one snapshot (`begin_read`).
@@ -30,6 +30,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::findings::{FindingRow, coverage_rows, current_datasets, visible_rows};
+use crate::ingest::sensitivity_flags;
 use crate::sensitive::is_sensitive_gene;
 use crate::{Gate, is_unread};
 
@@ -291,9 +292,9 @@ fn is_carrier_row(r: &FindingRow) -> Option<String> {
 }
 
 /// The structural findings each of `datasets` holds in its stored file but has no finding row for:
-/// gene (upper case) -> whether any is sensitive. A reader that predates `structural_facts` skipped
-/// them and still stored the whole file, so the file says what was left unread. The flag is true when
-/// a file is lost or no longer parses: what that file left unread is then not known.
+/// gene (upper case) -> whether the importer would count any as sensitive. A reader that predates
+/// `structural_facts` skipped them and still stored the whole file, so the file says what was left unread.
+/// The flag is true when a file is lost or no longer parses: what that file left unread is then not known.
 async fn unread_structural(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -340,7 +341,7 @@ async fn unread_structural(
             if read.contains(f["id"].as_str().unwrap_or_default()) {
                 continue;
             }
-            let sensitive = f["sensitivity"]["level"] == "sensitive" || is_sensitive_gene(Some(&gene));
+            let (sensitive, ..) = sensitivity_flags(f);
             *out.entry(gene).or_default() |= sensitive;
         }
     }
