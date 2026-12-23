@@ -657,6 +657,12 @@ async fn import_locked(
             } else {
                 submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
             };
+            if !doc.reviewed_ingest {
+                // an archive row is compared here only by the normalizer
+                let others = normalizer_matches(&mut *conn, &input).await?;
+                let matches = stored_matches(Vec::new(), &[], &cand.observation, others, Vec::new(), &cand.checks);
+                keep_matches(&mut *conn, result.review_item_id, &matches).await?;
+            }
             summary.queued += 1;
             for reason in &result.reasons {
                 bump(&mut summary, reason);
@@ -793,16 +799,7 @@ async fn import_locked(
             let same = same_fact_checks(&mut *conn, facts, sample_hash.as_deref()).await?;
             let others = normalizer_matches(&mut *conn, &input).await?;
             let matches = stored_matches(same, &day, &cand.observation, others, editions, &cand.checks);
-            if !matches.is_empty() {
-                sqlx::query(
-                    "update review_item set payload = payload || jsonb_build_object($2::text, $3::jsonb) where id = $1",
-                )
-                .bind(result.review_item_id)
-                .bind(STORED_MATCHES)
-                .bind(serde_json::to_value(&matches)?)
-                .execute(&mut *conn)
-                .await?;
-            }
+            keep_matches(&mut *conn, result.review_item_id, &matches).await?;
             summary.queued += 1;
             for r in &result.reasons {
                 bump(&mut summary, r);
@@ -1286,6 +1283,20 @@ fn conflict_check(old: &OldObs) -> Check {
 /// The conflict with the latest of the results other documents hold for the day ([`day_results`]).
 pub(crate) fn latest_conflict(day: &[OldObs], obs: &ObservationIn) -> Option<Check> {
     day.first().filter(|old| !same_value(old, obs)).map(conflict_check)
+}
+
+/// Keeps the checks of [`stored_matches`] on the review item of a held row.
+async fn keep_matches(conn: &mut PgConnection, item: Option<Uuid>, matches: &[Check]) -> Result<()> {
+    if matches.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("update review_item set payload = payload || jsonb_build_object($2::text, $3::jsonb) where id = $1")
+        .bind(item)
+        .bind(STORED_MATCHES)
+        .bind(serde_json::to_value(matches)?)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// What an earlier edition's result says of a row of the same analyte.
