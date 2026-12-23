@@ -13,9 +13,10 @@
 //! `genome_reinterpretation` review item: an upgrade to P/LP with at least 1 star, a downgrade of a
 //! P/LP the person was shown, and any change in an ACMG SF gene. Everything else is a silent event.
 //! The review item names nothing: it reads "a result you carry changed" (or "a withheld result
-//! changed" behind the sensitive switch or the minor rule), and a chip result adds "worth a clinical
-//! test". The gene and both classes are read from `GET /genome/events`, where the reader's own gate
-//! decides at read time.
+//! changed" behind the sensitive switch), and a chip result adds "worth a clinical test". The gene
+//! and both classes are read from `GET /genome/events`, where the reader's own gate decides at read
+//! time. An alert about a change the minor rule keeps back stays stored and does not show while the
+//! person is a minor ([`alert_shown`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -24,9 +25,9 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use ownhealth_core::access::{get_profile, majority, today};
+use ownhealth_core::access::{Profile, get_profile, majority, today};
 use ownhealth_core::blobs::{BlobOwner, BlobReader, BlobStore};
-use ownhealth_core::review::{ReviewItemIn, create_item};
+use ownhealth_core::review::{ReviewItem, ReviewItemIn, create_item};
 use ownhealth_core::{Error, Result};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -38,6 +39,8 @@ use crate::sensitive::{acmg_sf_genes, carrier_spans_overlapping, is_sensitive_ge
 use crate::vcf::{MAX_LINE, Record};
 
 const WORDING: &str = include_str!("../../../../data/genome/clinvar_alerts.json");
+/// The review item of a change that alerts.
+pub const ALERT_KIND: &str = "genome_reinterpretation";
 /// An upgrade alerts from this many ClinVar review stars.
 pub const ALERT_MIN_STARS: i16 = 1;
 /// A dataset's frozen baseline row for a record no comparison has told yet, because only withdrawn
@@ -1223,7 +1226,7 @@ async fn diff_dataset(
         create_item(
             &mut tx,
             &ReviewItemIn {
-                kind: "genome_reinterpretation".into(),
+                kind: ALERT_KIND.into(),
                 household_id: Some(ds.household_id),
                 profile_id: Some(ds.profile_id),
                 payload,
@@ -1431,6 +1434,46 @@ pub(crate) async fn withhold_alerts(conn: &mut PgConnection, events: &[Uuid], mi
             .await?;
     }
     Ok(())
+}
+
+/// The payload of a ClinVar alert as a reader of `profile` may have it, or None when the alert does not
+/// show. For a minor, an alert about a change the minor rule keeps back would say that a result is hidden
+/// (#561), so it does not show: not in a list, a count or a decision. This is decided on each read and
+/// nothing stored changes, so the alert shows once the person is of age. It also shows when another
+/// current file of the person has the same change and the rule lets that one show, as the list of changes
+/// does; no second alert is raised for it. An alert of an adult always shows.
+pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &Profile) -> Result<Option<Value>> {
+    let aom = majority(&mut *conn, profile.household_id).await?;
+    let minor = profile.is_minor(today(), aom);
+    if !minor && !profile.is_minor(item.created_at.date_naive(), aom) {
+        return Ok(Some(item.payload.clone()));
+    }
+    let event: Option<(Uuid, bool, bool)> = sqlx::query_as(
+        "select o.id, o.sensitive, d.assay in ('chip', 'chip_imputed') from genome_event e \
+         join genome_event o on o.profile_id = e.profile_id and o.variation_id = e.variation_id \
+         and o.release_to = e.release_to join genome_dataset d on d.id = o.dataset_id \
+         where e.id = $1 and e.profile_id = $2 and (o.id = e.id or (o.alerted and d.status = 'current' \
+         and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted'))) \
+         and not ($3 and (o.sensitive or o.adult_onset or o.carrier)) \
+         order by o.id = e.id desc, d.assay in ('chip', 'chip_imputed'), o.id limit 1",
+    )
+    .bind(item.ref_id)
+    .bind(profile.id)
+    .bind(minor)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let mut payload = item.payload.clone();
+    let Some((id, sensitive, unconfirmed)) = event else {
+        return Ok((!minor).then_some(payload));
+    };
+    // raised while the rule kept it back, so worded as withheld: from now on only the switch withholds it
+    if payload["withheld"] == true && !(sensitive && !profile.genome_sensitive_ui) {
+        payload["event_id"] = json!(id);
+        payload["withheld"] = json!(false);
+        payload["unconfirmed"] = json!(unconfirmed);
+        with_summaries(&mut payload, false, unconfirmed);
+    }
+    Ok(Some(payload))
 }
 
 /// Before a genome file is retracted: each open ClinVar alert raised through that file moves to the

@@ -1,12 +1,14 @@
 //! The minor rule must not say that a child has a hidden result (#561). Two children have the same genome file, but
 //! one file also holds results the rule keeps back. Every answer is the same for both. All data is made up.
 
+use axum::Router;
 use axum::body::{Body, to_bytes};
 use http::{Request, StatusCode, header};
 use ownhealth_api::routes::genome::{self, events::events};
+use ownhealth_auth::sessions;
 use ownhealth_auth::tokens::{TokenIn, create_token};
 use ownhealth_core::Runtime;
-use ownhealth_core::access::{Principal, all_scopes};
+use ownhealth_core::access::{Principal, all_scopes, set_grant};
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::{fact_id, synthetic, withdrawal};
@@ -21,6 +23,7 @@ struct Env {
     db: TestDb,
     _dir: tempfile::TempDir,
     rt: Runtime,
+    app: Router,
     fam: Family,
     token: String,
 }
@@ -28,7 +31,12 @@ struct Env {
 async fn env() -> anyhow::Result<Env> {
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
-    let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
+    let mut settings = db.settings(dir.path())?;
+    settings.dev_auth = false;
+    let rt = Runtime::with_pool(settings, db.pool.clone())?;
+    let app = Router::new()
+        .nest("/api", ownhealth_api::router())
+        .with_state(rt.clone());
     let mut c = db.pool.acquire().await?;
     let fam = create_rivera_family(&mut c, "Rivera").await?;
     let token = create_token(
@@ -52,10 +60,14 @@ async fn env() -> anyhow::Result<Env> {
         db,
         _dir: dir,
         rt,
+        app,
         fam,
         token,
     })
 }
+
+const WITHHELD: &str = "A withheld result changed in ClinVar.";
+const CHANGED: &str = "A result you carry changed in ClinVar.";
 
 /// A drug-response call in CFTR: the minor rule keeps it back.
 fn hidden_call() -> Value {
@@ -93,22 +105,107 @@ impl Env {
             }
         }
         let mut c = self.db.pool.acquire().await?;
+        // Sam only reads here: an id that does not exist and a hidden alert get one answer from a reader too
+        set_grant(&mut c, self.fam.user("sam"), lucia, "viewer", None, None, None).await?;
         let (house, name) = (self.fam.household_id, "genome-facts.json");
         synthetic::seed_genome(&mut c, &self.rt.blobs, house, lucia, &doc, &[], name, None).await?;
         if !hidden {
             return Ok(());
         }
         // one hidden result changed in ClinVar, and one was withdrawn
-        sqlx::query(
+        self.alert(self.event("lucia", "carrier").await?, true).await?;
+        withdrawal::withdraw(&mut c, lucia, &hidden_id("APOE"), "a made-up reason", None).await?;
+        Ok(())
+    }
+
+    /// A ClinVar change on file for the person, with one flag of the rule or none (`""`).
+    async fn event(&self, slug: &str, flag: &str) -> anyhow::Result<Uuid> {
+        Ok(sqlx::query_scalar(
             "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
              carrier, old, new, release_from, release_to, alerted, fact_id) select profile_id, id, 999001, \
-             'significance_changed', 'CFTR', false, false, true, '{}', '{\"class\": \"plp\", \"stars\": 2}', \
-             '2026-10-05', '2026-10-12', false, null from genome_dataset where profile_id = $1",
+             'significance_changed', 'CFTR', $2 = 'sensitive', $2 = 'adult_onset', $2 = 'carrier', '{}', \
+             '{\"class\": \"plp\", \"stars\": 2}', '2026-10-05', '2026-10-12', true, null from genome_dataset \
+             where profile_id = $1 returning id",
         )
-        .bind(lucia)
-        .execute(&mut *c)
+        .bind(self.fam.profile(slug))
+        .bind(flag)
+        .fetch_one(&self.db.pool)
+        .await?)
+    }
+
+    /// The open alert of a change, worded as the ClinVar check words it when it raises one.
+    async fn alert(&self, event: Uuid, withheld: bool) -> anyhow::Result<Uuid> {
+        let words = if withheld { WITHHELD } else { CHANGED };
+        let payload = json!({"event_id": event, "withheld": withheld, "unconfirmed": false, "summary": words,
+            "summary_en": words, "release_from": "2026-10-05", "release_to": "2026-10-12"});
+        Ok(sqlx::query_scalar(
+            "insert into review_item (household_id, profile_id, kind, ref_table, ref_id, document_id, reasons, payload) \
+             select d.household_id, e.profile_id, 'genome_reinterpretation', 'genome_event', e.id, d.document_id, \
+             '{clinvar_change}', $2 from genome_event e join genome_dataset d on d.id = e.dataset_id \
+             where e.id = $1 returning id",
+        )
+        .bind(event)
+        .bind(payload)
+        .fetch_one(&self.db.pool)
+        .await?)
+    }
+
+    /// The answer of the app to `who`: the status and the body.
+    async fn app(&self, who: &str, post: Option<Value>, uri: &str) -> anyhow::Result<(StatusCode, Value)> {
+        let mut c = self.db.pool.acquire().await?;
+        let user = self.fam.user(who);
+        let secret = sessions::create_session_with(&mut c, user, None, None, "passkey", Some(false)).await?;
+        let (req, body) = match post {
+            None => (Request::get(uri), Body::empty()),
+            Some(v) => (Request::post(uri), Body::from(v.to_string())),
+        };
+        let req = req
+            .header("cookie", format!("{}={secret}", sessions::COOKIE))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)?;
+        let res = self.app.clone().oneshot(req).await?;
+        let status = res.status();
+        let body = to_bytes(res.into_body(), 1 << 24).await?;
+        Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+    }
+
+    /// The words of the person's open ClinVar alerts in the inbox. The counts say the same number.
+    async fn alerts(&self, slug: &str) -> anyhow::Result<Vec<String>> {
+        let uri = format!("/api/review?status=open&profile={slug}&kind=genome_reinterpretation");
+        let (status, list) = self.app("alex", None, &uri).await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let items = list["items"].as_array().cloned().unwrap_or_default();
+        let counted = list["open_by_kind"]["genome_reinterpretation"].as_u64().unwrap_or(0);
+        assert_eq!(counted, items.len() as u64, "{list}");
+        for item in &items {
+            let uri = format!("/api/review/{}", item["id"].as_str().unwrap_or_default());
+            let (status, one) = self.app("alex", None, &uri).await?;
+            assert_eq!(status, StatusCode::OK, "{one}");
+            assert_eq!(one["payload"], item["payload"]);
+            let withheld = item["payload"]["withheld"] == true;
+            assert_eq!(item["payload"]["summary"], if withheld { WITHHELD } else { CHANGED });
+        }
+        let words = |i: &Value| i["payload"]["summary_en"].as_str().unwrap_or_default().to_string();
+        Ok(items.iter().map(words).collect())
+    }
+
+    async fn born(&self, slug: &str, years_ago: u32) -> R {
+        sqlx::query(
+            "update profile set birth_date = (now() - make_interval(years => $2, days => 2))::date where id = $1",
+        )
+        .bind(self.fam.profile(slug))
+        .bind(i32::try_from(years_ago)?)
+        .execute(&self.db.pool)
         .await?;
-        withdrawal::withdraw(&mut c, lucia, &hidden_id("APOE"), "a made-up reason", None).await?;
+        Ok(())
+    }
+
+    async fn switch(&self, slug: &str, on: bool) -> R {
+        sqlx::query("update profile set genome_sensitive_ui = $2 where id = $1")
+            .bind(self.fam.profile(slug))
+            .bind(on)
+            .execute(&self.db.pool)
+            .await?;
         Ok(())
     }
 
@@ -198,7 +295,56 @@ impl Env {
             out.push((what, self.tool(name, args).await?));
         }
         let status = self.tool("get_health_status", json!({"profile": "lucia"})).await?;
-        out.push(("agent health status".into(), status["withheld"].clone()));
+        out.push((
+            "agent health status".into(),
+            json!({"withheld": status["withheld"], "review_open": status["data"]["review_open"]}),
+        ));
+
+        // the inbox, its counts, and an alert asked for by its id
+        for uri in [
+            "/api/review",
+            "/api/review?status=",
+            "/api/review?profile=lucia",
+            "/api/review?profile=lucia&kind=genome_reinterpretation",
+        ] {
+            let (status, list) = self.app("alex", None, uri).await?;
+            assert_eq!(status, StatusCode::OK, "{uri}: {list}");
+            out.push((format!("inbox {uri}"), list));
+        }
+        for (uri, at) in [
+            ("/api/me", "/review_open"),
+            ("/api/profiles/lucia/dashboard", "/review_open"),
+        ] {
+            let (_, page) = self.app("alex", None, uri).await?;
+            let open = page.pointer(at).cloned();
+            assert!(open.as_ref().is_some_and(Value::is_number), "{uri}: {page}");
+            out.push((format!("open items on {uri}"), json!(open)));
+        }
+        let (status, files) = self.app("alex", None, "/api/profiles/lucia/documents").await?;
+        assert_eq!(status, StatusCode::OK, "{files}");
+        let mut open = Vec::new();
+        values_of(&files, "open_review", &mut open);
+        out.push(("open items of each file".into(), json!(open)));
+        let alert: Option<Uuid> =
+            sqlx::query_scalar("select id from review_item where kind = 'genome_reinterpretation'")
+                .fetch_optional(&self.db.pool)
+                .await?;
+        let id = alert.unwrap_or_else(Uuid::new_v4);
+        for who in ["alex", "sam"] {
+            for (what, post) in [
+                ("", None),
+                ("/accept", Some(())),
+                ("/reject", Some(())),
+                ("/dismiss", Some(())),
+            ] {
+                let body = post.map(|()| json!({"reason": "a made-up reason"}));
+                let (status, said) = self.app(who, body, &format!("/api/review/{id}{what}")).await?;
+                out.push((
+                    format!("alert by its id {what} as {who}"),
+                    json!([status.as_u16(), said.to_string().replace(&id.to_string(), "id")]),
+                ));
+            }
+        }
 
         // a hidden result by its id, beside an id that is no result
         for (what, id) in [
@@ -213,6 +359,20 @@ impl Env {
             out.push((format!("restore {what}"), json!(format!("{r:?}"))));
         }
         Ok(out.into_iter().map(|(k, v)| (k, same_words(v))).collect())
+    }
+}
+
+/// Every value under `key`, at any depth.
+fn values_of(v: &Value, key: &str, out: &mut Vec<Value>) {
+    match v {
+        Value::Object(m) => m.iter().for_each(|(k, v)| {
+            if k == key {
+                out.push(v.clone());
+            }
+            values_of(v, key, out);
+        }),
+        Value::Array(a) => a.iter().for_each(|v| values_of(v, key, out)),
+        _ => {}
     }
 }
 
@@ -264,6 +424,10 @@ async fn a_child_with_a_hidden_result_and_one_without_get_the_same_answers() -> 
             .fetch_one(&with.db.pool)
             .await?;
     assert!(hidden >= 3, "{hidden}");
+    let alerts: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'genome_reinterpretation'")
+        .fetch_one(&with.db.pool)
+        .await?;
+    assert_eq!(alerts, 1);
     let (a, b) = (with.answers().await?, without.answers().await?);
     assert_eq!(a.len(), b.len());
     let differ: Vec<String> = a
@@ -293,5 +457,69 @@ async fn the_field_says_whether_the_rule_applies_to_the_person() -> R {
         let found = e.tool("get_genome_findings", json!({"profile": who})).await?;
         assert_eq!(found["withheld"]["minor_rule"], applies, "{who}: {found}");
     }
+    Ok(())
+}
+
+/// An alert the rule keeps back is stored and does not show. It shows by the normal rules once the person is of
+/// age: only the switch for sensitive results still withholds its words.
+#[tokio::test]
+async fn a_hidden_alert_of_a_child_shows_once_the_child_is_of_age() -> R {
+    for flag in ["carrier", "adult_onset", "sensitive"] {
+        let e = env().await?;
+        e.child(false).await?;
+        let alert = e.alert(e.event("lucia", flag).await?, true).await?;
+        assert_eq!(e.alerts("lucia").await?, Vec::<String>::new(), "{flag}");
+        let stored: (String, bool) =
+            sqlx::query_as("select status, (payload ->> 'withheld')::boolean from review_item where id = $1")
+                .bind(alert)
+                .fetch_one(&e.db.pool)
+                .await?;
+        assert_eq!(stored, ("open".to_string(), true), "{flag}");
+
+        // the alert is four days old, and the birthday was two days ago
+        sqlx::query("update review_item set created_at = now() - interval '4 days' where id = $1")
+            .bind(alert)
+            .execute(&e.db.pool)
+            .await?;
+        e.born("lucia", 18).await?;
+        let first = if flag == "sensitive" { WITHHELD } else { CHANGED };
+        assert_eq!(e.alerts("lucia").await?, [first], "{flag}");
+        e.switch("lucia", true).await?;
+        assert_eq!(e.alerts("lucia").await?, [CHANGED], "{flag}");
+    }
+    Ok(())
+}
+
+/// A change the rule lets through alerts as for anyone: at once, and also when the first alert was hidden and a
+/// newer reading of the same change is not.
+#[tokio::test]
+async fn an_alert_the_rule_lets_through_shows_for_a_child() -> R {
+    let e = env().await?;
+    e.child(false).await?;
+    e.alert(e.event("lucia", "").await?, false).await?;
+    assert_eq!(e.alerts("lucia").await?, [CHANGED]);
+
+    let e = env().await?;
+    e.child(false).await?;
+    e.alert(e.event("lucia", "carrier").await?, true).await?;
+    assert_eq!(e.alerts("lucia").await?, Vec::<String>::new());
+    e.event("lucia", "").await?;
+    assert_eq!(e.alerts("lucia").await?, [CHANGED]);
+    Ok(())
+}
+
+/// The alert about a sensitive result of an adult stays as it was: it shows, without saying what changed.
+#[tokio::test]
+async fn an_adult_s_withheld_alert_still_shows() -> R {
+    let e = env().await?;
+    let alex = e.fam.profile("alex");
+    let mut c = e.db.pool.acquire().await?;
+    let (house, facts) = (e.fam.household_id, synthetic::alex_facts());
+    synthetic::seed_genome(&mut c, &e.rt.blobs, house, alex, &facts, &[], "genome-facts.json", None).await?;
+    drop(c);
+    e.alert(e.event("alex", "sensitive").await?, true).await?;
+    assert_eq!(e.alerts("alex").await?, [WITHHELD]);
+    e.switch("alex", true).await?;
+    assert_eq!(e.alerts("alex").await?, [WITHHELD]);
     Ok(())
 }
