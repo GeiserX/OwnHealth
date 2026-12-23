@@ -271,6 +271,17 @@ async fn following_what_a_closed_lookup_names_tells_two_genomes_apart_nowhere() 
     Ok(())
 }
 
+/// An agent whose token covers the child.
+async fn guardians_agent(w: &World) -> anyhow::Result<Client> {
+    let token = w
+        .token(Tok {
+            profiles: vec!["lucia"],
+            ..Tok::default()
+        })
+        .await?;
+    w.connect_real(&token).await
+}
+
 /// An agent of a guardian: a child's one copy of a variant in a carrier-panel gene is withheld whatever category
 /// the file gives it, in the list and by its source.
 #[tokio::test]
@@ -278,7 +289,7 @@ async fn an_agent_does_not_read_a_childs_carrier_state_under_another_category() 
     let w = world().await?;
     let one_copy = finding("HFE", &[site("chr6", 26_092_913, "G", "A", "rs999000559")]);
     let src = seed(&w, "lucia", one_copy).await?;
-    let c = w.connect_real(&w.tok().await?).await?;
+    let c = guardians_agent(&w).await?;
     let list = c
         .call_tool(
             "get_genome_findings",
@@ -309,7 +320,7 @@ async fn an_agent_reads_the_note_on_one_of_two_variants_and_nothing_of_the_other
     other["summary"] = json!("OTHER-TEXT");
     let other_id = other["id"].as_str().unwrap_or_default().to_string();
     seed_all(&w, "lucia", &[shown, other]).await?;
-    let c = w.connect_real(&w.tok().await?).await?;
+    let c = guardians_agent(&w).await?;
     let list = c
         .call_tool(
             "get_genome_findings",
@@ -338,7 +349,7 @@ async fn the_drug_check_does_not_tell_a_childs_carrier_state() -> R {
         call["gene"] = json!("DPYD");
         call["id"] = json!(fact_id("pgx", "DPYD", "DPYD"));
         seed(&w, "lucia", call).await?;
-        let c = w.connect_real(&w.tok().await?).await?;
+        let c = guardians_agent(&w).await?;
         let r = c
             .call_tool("check_drug", json!({"profile": "lucia", "drug": "fluorouracil"}))
             .await?
