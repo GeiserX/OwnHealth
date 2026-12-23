@@ -803,7 +803,7 @@ async fn the_drug_check_has_no_result_for_a_childs_carrier_state() -> R {
             "category": "pgx",
             "gene": gene,
             "variants": sites,
-            "value": {"diplotype": "made-up", "phenotype": "Made-up Metabolizer"},
+            "value": {"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"},
             "summary": "SYNTHETIC-TEXT",
             "evidence": {"level": "E1", "native": "synthetic"},
             "confidence": {"level": "high", "basis": "synthetic"},
@@ -839,7 +839,7 @@ async fn the_drug_check_has_no_result_for_a_childs_carrier_state() -> R {
     e.seed("lucia", &doc).await?;
     let child = check("lucia").await?;
     assert_eq!(status(&child), is("not_assessed", "not_assessed"), "{child:?}");
-    assert!(!json!(child).to_string().contains("Made-up"), "{child:?}");
+    assert!(!json!(child).to_string().contains("Intermediate"), "{child:?}");
     assert_eq!(status(&check("alex").await?), is("found", "found"));
     e.seed("sam", &open).await?;
     sqlx::query("update profile set birth_date = (select birth_date from profile where id = $2) where id = $1")
