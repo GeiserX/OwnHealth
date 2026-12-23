@@ -731,9 +731,44 @@ fn rank(list: &[&str], v: &str) -> usize {
     list.iter().position(|x| *x == v).unwrap_or(usize::MAX)
 }
 
-fn same_phenotype(a: &FindingRow, b: &FindingRow) -> bool {
-    a.phenotype.as_deref().unwrap_or_default().to_lowercase()
-        == b.phenotype.as_deref().unwrap_or_default().to_lowercase()
+fn unread(r: &FindingRow) -> bool {
+    crate::unread_call(&r.fact.0["value"], r.call_state.as_deref())
+}
+
+fn is_hla(r: &FindingRow) -> bool {
+    r.gene.as_deref().is_some_and(|g| g.starts_with("HLA-"))
+}
+
+/// A null phenotype is common for HLA. The marker and its result must
+/// agree before sharing guidance, even when two PGx ids are identical.
+#[derive(PartialEq)]
+enum GuidanceResult<'a> {
+    Marker(String, bool),
+    Phenotype(String, Option<f64>),
+    Genotype(Option<&'a str>, Option<&'a str>, Option<f64>),
+}
+
+fn guidance_result(r: &FindingRow) -> Option<GuidanceResult<'_>> {
+    if is_hla(r) {
+        let (marker, present) =
+            crate::hla_marker_result(r.gene.as_deref()?, &r.fact.0["value"], r.call_state.as_deref())?;
+        return (present || matches!(r.confidence.as_str(), "high" | "medium"))
+            .then_some(GuidanceResult::Marker(marker, present));
+    }
+    if unread(r) {
+        return None;
+    }
+    let phenotype = r.phenotype.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+    match phenotype.as_str() {
+        "unknown" | "no result" | "indeterminate" => None,
+        "" if r.activity_score.is_none() && r.diplotype.is_none() && r.call_state.is_none() => None,
+        "" => Some(GuidanceResult::Genotype(
+            r.diplotype.as_deref(),
+            r.call_state.as_deref(),
+            r.activity_score,
+        )),
+        _ => Some(GuidanceResult::Phenotype(phenotype, r.activity_score)),
+    }
 }
 
 /// One row per fact id across sources: a call wins over a site that was not read, then the higher
@@ -750,18 +785,9 @@ pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
             order.push(fid.clone());
             Vec::new()
         });
-        let effective_state = |r: &FindingRow| {
-            r.call_state.as_deref().or_else(|| {
-                r.fact
-                    .0
-                    .get("value")
-                    .and_then(|v| v.get("call_state"))
-                    .and_then(Value::as_str)
-            })
-        };
         let order = |r: &FindingRow| {
             (
-                is_unread(effective_state(r)),
+                unread(r),
                 rank(&CONFIDENCE, &r.confidence),
                 -r.imported_at.timestamp_micros(),
             )
@@ -786,8 +812,9 @@ pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
         // newest CPIC version first; on a tie the winning call's own guidance (Python's max keeps the
         // first maximal element)
         let mut source: Option<(usize, (String, bool))> = None;
+        let result = guidance_result(winner);
         for (i, g) in group.iter().enumerate() {
-            if !(g.fact.0.get("drug_guidance").is_some_and(truthy) && same_phenotype(g, winner)) {
+            if !g.fact.0.get("drug_guidance").is_some_and(truthy) || result.is_none() || guidance_result(g) != result {
                 continue;
             }
             let k = (g.cpic_version(), i == bi);
@@ -803,40 +830,14 @@ pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
             }
             r.guidance_cpic_version = Some(group[*si].cpic_version()).filter(|v| !v.is_empty());
         } else {
+            if let Some(fact) = r.fact.0.as_object_mut() {
+                fact.shift_remove("drug_guidance");
+            }
             r.guidance_cpic_version = None;
         }
         out.push(r);
     }
     out
-}
-
-fn hla_result_of(r: &FindingRow) -> Option<(String, bool)> {
-    let gene = r.gene.as_deref()?;
-    if !gene.to_uppercase().starts_with("HLA-") {
-        return None;
-    }
-    let value = r.fact.0.get("value").unwrap_or(&Value::Null);
-    crate::hla_marker_result(gene, value, r.call_state.as_deref())
-}
-
-/// Canonical two-field HLA markers (`HLA-B*58:01`) that one row found and another did not, across
-/// any spelling (`B*58:01`, `HLA-B*58:01:01`) and both `hla` and `pgx` categories. A drug check
-/// must not pick one of the two by confidence or date: it answers with the positive one and says
-/// that the files disagree.
-fn split_markers<'a>(rows: impl Iterator<Item = &'a FindingRow>) -> HashSet<String> {
-    let (mut found, mut absent) = (HashSet::new(), HashSet::new());
-    for r in rows {
-        match hla_result_of(r) {
-            Some((marker, true)) => {
-                found.insert(marker);
-            }
-            Some((marker, false)) => {
-                absent.insert(marker);
-            }
-            None => {}
-        }
-    }
-    found.intersection(&absent).cloned().collect()
 }
 
 fn sort_key(r: &FindingRow) -> (String, usize, String, String) {
@@ -1026,10 +1027,17 @@ pub async fn collect_findings(
 
     let mut shown = Vec::new();
     let mut has_call = false;
-    for r in dedupe(visible_rows(&mut *conn, profile_id, known_at).await?) {
-        if !ids.contains(&r.dataset_id) {
-            continue;
-        }
+    // Keep the locked counts, but never merge a hidden source into a visible one.
+    let below = |r: &FindingRow| {
+        r.evidence.as_str() > min_evidence
+            || (r.fact.0.get("hidden_by_default").is_some_and(truthy) && min_evidence != "E4")
+    };
+    let (visible, hidden) = visible_rows(&mut *conn, profile_id, known_at)
+        .await?
+        .into_iter()
+        .filter(|r| ids.contains(&r.dataset_id))
+        .partition(|r| withheld_reason(r, gate).is_none() && !below(r));
+    for r in dedupe(visible).into_iter().chain(dedupe(hidden)) {
         if let Some(g) = &want_gene
             && r.gene.as_deref().unwrap_or_default().to_uppercase() != *g
         {
@@ -1062,9 +1070,7 @@ pub async fn collect_findings(
             }
             None => {}
         }
-        let below = r.evidence.as_str() > min_evidence
-            || (r.fact.0.get("hidden_by_default").is_some_and(truthy) && min_evidence != "E4");
-        if below {
+        if below(&r) {
             // a PGx or HLA call under the level asked for is hidden, never "no call in the file"; a row that
             // was not read is no call at any level
             if (r.category == "pgx" || r.category == "hla")
@@ -1281,12 +1287,10 @@ pub async fn pgx_for_drug_with(
             && !r.adult_onset
             && !r.carrier
     });
-    let split = split_markers(stored.iter());
-    stored.retain(|r| match hla_result_of(r) {
-        Some((marker, present)) if split.contains(&marker) => present,
-        _ => true,
-    });
-    let rows: Vec<FindingRow> = dedupe(stored);
+    // PGx ids are gene-wide and HLA ids are spelling-specific. Neither is
+    // a marker key. Pass every eligible HLA row to the drug's marker lookup.
+    let (mut rows, other): (Vec<_>, _) = stored.into_iter().partition(is_hla);
+    rows.extend(dedupe(other));
     for r in &rows {
         let guidance = r.fact.0.get("drug_guidance").and_then(Value::as_array);
         if guidance
@@ -1329,9 +1333,9 @@ pub async fn pgx_for_drug_with(
                 .filter(|g| guidance_matches(g, cpic_drug_id, name.as_deref()))
                 .cloned()
                 .collect();
-            let mut row = json!({
+            out.push(json!({
                 "gene": r.gene,
-                "status": if is_unread(r.call_state.as_deref()) { "not_assessed" } else { "found" },
+                "status": if unread(r) { "not_assessed" } else { "found" },
                 "fact_id": f["id"],
                 "category": f["category"],
                 "diplotype": f["diplotype"],
@@ -1349,11 +1353,7 @@ pub async fn pgx_for_drug_with(
                 "coverage": coverage,
                 "stale": stale_of(r, day_of(as_of)),
                 "src": f["src"],
-            });
-            if hla_result_of(r).is_some_and(|(m, _)| split.contains(&m)) {
-                row["conflict"] = json!(true);
-            }
-            out.push(row);
+            }));
         }
     }
     Ok(out)

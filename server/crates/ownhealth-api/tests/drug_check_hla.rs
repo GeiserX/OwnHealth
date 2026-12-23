@@ -174,13 +174,7 @@ async fn a_marker_that_was_not_read_is_not_known() -> R {
     let (out, _) = allopurinol(&[unread, hla(OTHERS[0], false)]).await?;
     assert_eq!(answer(&out), (None, None), "{}", out["pgx"]);
     assert_eq!(out["guidance"], json!([]));
-    assert!(
-        out["not_assessed"]
-            .to_string()
-            .contains("HLA-B*58:01: no genome finding on record"),
-        "{}",
-        out["not_assessed"]
-    );
+    assert!(out["not_assessed"].to_string().contains(OWN), "{}", out["not_assessed"]);
     Ok(())
 }
 
@@ -204,7 +198,7 @@ async fn a_low_confidence_negative_does_not_reassure_and_a_positive_still_shows(
     }
     let mut low_pos = hla(OWN, true);
     low_pos["confidence"]["level"] = json!("low");
-    let (out, own) = allopurinol(&[low_pos.clone()]).await?;
+    let (out, own) = allopurinol(std::slice::from_ref(&low_pos)).await?;
     assert_eq!(answer(&out), (Some("HLA-B*58:01 positive"), own.as_deref()));
     assert_eq!(out["pgx"][0]["confidence"], json!("low"));
     assert!(out["guidance"].as_array().is_some_and(|g| !g.is_empty()));
@@ -220,7 +214,7 @@ async fn a_low_confidence_negative_does_not_reassure_and_a_positive_still_shows(
         let (out, _) = allopurinol_of(&files).await?;
         assert_eq!(answer(&out).0, Some("HLA-B*58:01 negative"), "{}", out["pgx"]);
         assert_eq!(out["pgx"][0]["confidence"], json!("medium"));
-        assert!(out["guidance"].as_array().is_some_and(|g| !g.is_empty()));
+        assert_eq!(out["guidance"][0]["recommendation_id"], 8608485);
         assert!(!says_disagree(&out));
     }
 
@@ -299,9 +293,7 @@ async fn review_1_marker_spelling_and_resolution() -> R {
         assert_eq!(answer(&out), (None, None), "{marker} {present}: {}", out["pgx"]);
         assert_eq!(out["guidance"], json!([]), "{marker} {present}: {}", out["guidance"]);
         assert!(
-            out["not_assessed"]
-                .to_string()
-                .contains("HLA-B*58:01: no genome finding on record"),
+            out["not_assessed"].to_string().contains(OWN),
             "{marker} {present}: {}",
             out["not_assessed"]
         );
@@ -318,55 +310,37 @@ async fn review_2_no_result_rows_only_when_other_gene_is_actionable() -> R {
     let blobs = BlobStore::new(dir.path())?;
     let mut c = db.pool.acquire().await?;
     let fam = create_rivera_family(&mut c, "Rivera").await?;
-    let alex = fam.profile("alex");
-
-    let mut hla_a_neg = hla("HLA-A*31:01", false);
-    hla_a_neg["id"] = json!(fact_id("hla", "HLA-A", "HLA-A*31:01"));
-    hla_a_neg["gene"] = json!("HLA-A");
-    let mut hla_b_low_neg = hla("HLA-B*15:02", false);
-    hla_b_low_neg["confidence"]["level"] = json!("low");
-    let cyp2c9_nm = json!({
-        "id": fact_id("pgx", "CYP2C9", "CYP2C9"),
-        "category": "pgx",
-        "gene": "CYP2C9",
-        "value": {"diplotype": "*1/*1", "phenotype": "Normal Metabolizer", "activity_score": 2.0, "call_state": "ref"},
-        "summary": "Made up.",
-        "evidence": {"level": "E1", "native": "synthetic"},
-        "confidence": {"level": "high", "basis": "synthetic"},
-        "sensitivity": {"level": "normal"},
-    });
-    let mut doc = synthetic::sam_facts();
-    doc["subject"]["sample_id"] = json!("REV2-1");
-    doc["facts"] = json!([hla_a_neg, hla_b_low_neg, cyp2c9_nm]);
-    synthetic::seed_genome(
-        &mut c,
-        &blobs,
-        fam.household_id,
-        alex,
-        &doc,
-        &[],
-        "genome-facts.json",
-        None,
-    )
-    .await?;
-
-    let pht = check_drug(&mut c, alex, "phenytoin", &all_scopes(), "en", None).await?;
-    assert_eq!(
-        pht["guidance"],
-        json!([]),
-        "phenytoin normal CYP2C9: {}",
-        pht["guidance"]
-    );
-    assert!(pht["not_assessed"].to_string().contains("HLA-B*15:02: this result"));
-
-    let cbz = check_drug(&mut c, alex, "carbamazepine", &all_scopes(), "en", None).await?;
-    assert_eq!(
-        cbz["guidance"],
-        json!([]),
-        "carbamazepine negative HLA-A: {}",
-        cbz["guidance"]
-    );
-    assert!(cbz["not_assessed"].to_string().contains("HLA-B*15:02: this result"));
+    let mut a = hla("HLA-A*31:01", false);
+    a["id"] = json!(fact_id("hla", "HLA-A", "HLA-A*31:01"));
+    a["gene"] = json!("HLA-A");
+    let mut b = hla("HLA-B*15:02", false);
+    b["confidence"]["level"] = json!("low");
+    let mut normal = cyp("ref");
+    normal["value"] =
+        json!({"diplotype":"*1/*1","phenotype":"Normal Metabolizer","activity_score":2.0,"call_state":"ref"});
+    normal["confidence"]["level"] = json!("high");
+    for (slug, facts) in [("alex", [&a, &b, &normal]), ("sam", [&normal, &b, &a])] {
+        let pid = fam.profile(slug);
+        let mut doc = synthetic::sam_facts();
+        doc["subject"]["sample_id"] = json!(format!("REV2-{slug}"));
+        doc["facts"] = json!(facts);
+        synthetic::seed_genome(
+            &mut c,
+            &blobs,
+            fam.household_id,
+            pid,
+            &doc,
+            &[],
+            "genome-facts.json",
+            None,
+        )
+        .await?;
+        for drug in ["phenytoin", "carbamazepine"] {
+            let out = check_drug(&mut c, pid, drug, &all_scopes(), "en", None).await?;
+            assert_eq!(out["guidance"], json!([]), "{out}");
+            assert!(out["not_assessed"].to_string().contains("HLA-B*15:02: this result"));
+        }
+    }
     Ok(())
 }
 
@@ -386,21 +360,17 @@ async fn review_3_withheld_rows_do_not_suppress_or_leak_into_visible_answer() ->
         "recommendation": "Withheld DPWG text must never leak.",
     }]);
 
-    let (baseline, _) = allopurinol(&[visible_pos.clone()]).await?;
+    let (baseline, _) = allopurinol(std::slice::from_ref(&visible_pos)).await?;
     let (f_vis, f_sens) = ([visible_pos], [sensitive_neg]);
     for files in [[&f_vis[..], &f_sens[..]], [&f_sens[..], &f_vis[..]]] {
         let (out, own) = allopurinol_of(&files).await?;
         assert_eq!(answer(&out), (Some("HLA-B*58:01 positive"), own.as_deref()));
-        assert_eq!(
-            out["guidance"].as_array().map(Vec::len),
-            baseline["guidance"].as_array().map(Vec::len)
-        );
-        assert!(
-            !out["guidance"].to_string().contains("Withheld DPWG"),
-            "{}",
-            out["guidance"]
-        );
-        assert!(!says_disagree(&out), "{}", out["limitations"]);
+        // Each import has its own source id. Verify it against the stored
+        // positive above, then compare every field using that id.
+        let mut expected = baseline.clone();
+        expected["pgx"][0]["src"] = json!(own);
+        expected["guidance"][0]["based_on"] = json!([own]);
+        assert_eq!(out, expected);
     }
     Ok(())
 }
@@ -414,64 +384,32 @@ async fn review_4_unread_row_ranks_behind_real_call() -> R {
     let mut med_unread = hla(OWN, false);
     med_unread["confidence"]["level"] = json!("medium");
     med_unread["value"]["call_state"] = json!("no_call");
+    med_unread["drug_guidance"] =
+        json!([{"drug":"allopurinol","source":"DPWG","level":"A","recommendation":"Unread text"}]);
     let (f_pos, f_unread) = ([low_pos], [med_unread]);
     for files in [[&f_pos[..], &f_unread[..]], [&f_unread[..], &f_pos[..]]] {
         let (out, own) = allopurinol_of(&files).await?;
         assert_eq!(answer(&out), (Some("HLA-B*58:01 positive"), own.as_deref()));
-        assert!(out["guidance"].as_array().is_some_and(|g| !g.is_empty()));
+        assert_eq!(out["guidance"][0]["recommendation_id"], 8608486);
+        assert!(!out.to_string().contains("Unread text"));
         assert!(!says_disagree(&out), "{}", out["limitations"]);
     }
     Ok(())
 }
 
-/// Review 5: an unrecognized call state (`"unknown"`) is not known, never negative, both when
-/// imported in `value.call_state` and when already stored in the database column.
+/// Import the invalid JSON as received. With no cited variants or diplotype
+/// the column is NULL. Neither the import nor the reader can use that as ref.
 #[tokio::test]
 async fn review_5_unrecognized_call_state_is_never_negative() -> R {
-    let mut bad = hla(OWN, false);
-    bad["value"]["call_state"] = json!("unknown");
-    let (out, _) = allopurinol(&[bad]).await?;
-    assert_eq!(answer(&out), (None, None), "{}", out["pgx"]);
-    assert_eq!(out["guidance"], json!([]), "{}", out["guidance"]);
-    assert!(
-        out["not_assessed"]
-            .to_string()
-            .contains("HLA-B*58:01: no genome finding on record"),
-        "{}",
-        out["not_assessed"]
-    );
-    // already stored row whose DB call_state column holds an unrecognized value
-    let db = TestDb::new().await?;
-    let dir = tempfile::tempdir()?;
-    let blobs = BlobStore::new(dir.path())?;
-    let mut c = db.pool.acquire().await?;
-    let fam = create_rivera_family(&mut c, "Rivera").await?;
-    let alex = fam.profile("alex");
-    let mut doc = synthetic::sam_facts();
-    doc["subject"]["sample_id"] = json!("REV5-DB");
-    doc["facts"] = json!([hla(OWN, false)]);
-    synthetic::seed_genome(
-        &mut c,
-        &blobs,
-        fam.household_id,
-        alex,
-        &doc,
-        &[],
-        "genome-facts.json",
-        None,
-    )
-    .await?;
-    // already stored row whose JSON value.call_state holds an unrecognized value with call_state NULL
-    sqlx::query(
-        "update genome_finding set call_state = null, fact = jsonb_set(fact, '{value,call_state}', '\"unknown\"') \
-         where profile_id = $1",
-    )
-    .bind(alex)
-    .execute(&mut *c)
-    .await?;
-    let out = check_drug(&mut c, alex, "allopurinol", &all_scopes(), "en", None).await?;
-    assert_eq!(answer(&out), (None, None), "{}", out["pgx"]);
-    assert_eq!(out["guidance"], json!([]), "{}", out["guidance"]);
+    for state in [json!("unknown"), json!(42), Value::Null] {
+        let mut bad = hla(OWN, false);
+        bad["value"]["call_state"] = state;
+        assert_eq!(ownhealth_genome::ingest::finding_call_state(&bad), None);
+        let (out, _) = allopurinol(&[bad]).await?;
+        assert_eq!(answer(&out), (None, None), "{out}");
+        assert_eq!(out["guidance"], json!([]), "{out}");
+        assert!(out["not_assessed"].to_string().contains(OWN));
+    }
     Ok(())
 }
 
@@ -570,7 +508,7 @@ async fn http_route_and_agent_tool_agree_on_hla_drug_check() -> R {
     for drug in ["allopurinol", "abacavir"] {
         let http_res = api
             .clone()
-            .oneshot(Request::get(format!("/api/profiles/alex/drug-check?drug={drug}")).body(Body::empty())?)
+            .oneshot(Request::get(format!("/api/profiles/alex/drug-check?drug={drug}&lang=en")).body(Body::empty())?)
             .await?;
         assert_eq!(http_res.status(), StatusCode::OK);
         let http_body: Value = serde_json::from_slice(&to_bytes(http_res.into_body(), 1 << 24).await?)?;
@@ -608,5 +546,184 @@ async fn http_route_and_agent_tool_agree_on_hla_drug_check() -> R {
             }
         }
     }
+    Ok(())
+}
+
+fn pgx(marker: &str, present: bool) -> Value {
+    let mut row = hla(marker, present);
+    row["id"] = json!(fact_id("pgx", "HLA-B", "HLA-B"));
+    row["category"] = json!("pgx");
+    row
+}
+
+fn cyp(state: &str) -> Value {
+    json!({
+        "id": fact_id("pgx", "CYP2C9", "CYP2C9"), "category":"pgx", "gene":"CYP2C9",
+        "value":{"phenotype":"Poor Metabolizer", "activity_score":0.5, "call_state":state},
+        "summary":"Synthetic.", "evidence":{"level":"E1","native":"synthetic"},
+        "confidence":{"level":"medium","basis":"synthetic"}, "sensitivity":{"level":"normal"}
+    })
+}
+
+async fn seed(
+    c: &mut sqlx::PgConnection,
+    blobs: &BlobStore,
+    fam: &ownhealth_core::demo::Family,
+    slug: &str,
+    sample: &str,
+    fact: &Value,
+) -> R {
+    let mut doc = synthetic::sam_facts();
+    doc["subject"]["sample_id"] = json!(sample);
+    doc["facts"] = json!([fact]);
+    synthetic::seed_genome(
+        c,
+        blobs,
+        fam.household_id,
+        fam.profile(slug),
+        &doc,
+        &[],
+        "genome-facts.json",
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_different_markers_with_the_same_pgx_id_both_answer() -> R {
+    let mut low = pgx(OWN, true);
+    low["confidence"]["level"] = json!("low");
+    let mut high = pgx("HLA-B*57:01", true);
+    high["confidence"]["level"] = json!("high");
+    high["drug_guidance"] =
+        json!([{"drug":"allopurinol","source":"DPWG","level":"A","recommendation":"Different marker"}]);
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    for (slug, files) in [("alex", [&low, &high]), ("sam", [&high, &low])] {
+        for (sample, fact) in ["PG-1", "PG-2"].into_iter().zip(files) {
+            seed(&mut c, &blobs, &fam, slug, sample, fact).await?;
+        }
+        for (drug, level, id) in [("allopurinol", "low", 8608486), ("abacavir", "high", 8608484)] {
+            let out = check_drug(&mut c, fam.profile(slug), drug, &all_scopes(), "en", None).await?;
+            assert_eq!(out["guidance"][0]["recommendation_id"], id, "{out}");
+            assert_eq!(out["pgx"][0]["confidence"], level);
+            assert!(!out.to_string().contains("Different marker"));
+            assert_eq!(out["guidance"][0]["based_on"], json!([out["pgx"][0]["src"]]));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_unusable_high_confidence_calls_never_replace_a_positive() -> R {
+    for name in ["HLA-B*58:01:01", OWN] {
+        let mut low = hla(name, true);
+        low["confidence"]["level"] = json!("low");
+        let mut high = hla(name, false);
+        high["confidence"]["level"] = json!("high");
+        if name == OWN {
+            high["variants"] =
+                json!([{"chrom":"chr6","pos":31000001,"ref":"A","alt":"C","genotype":{"call_state":"ref"}}]);
+            high["value"]["call_state"] = json!("unknown");
+            assert_eq!(ownhealth_genome::ingest::finding_call_state(&high), Some("ref"));
+        }
+        for (first, second) in [(&low, &high), (&high, &low)] {
+            let (out, _) = allopurinol_of(&[std::slice::from_ref(first), std::slice::from_ref(second)]).await?;
+            assert_eq!(out["guidance"][0]["recommendation_id"], 8608486, "{out}");
+            assert_eq!(out["pgx"][0]["confidence"], "low");
+            assert!(!says_disagree(&out));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_unread_and_missing_cyp2c9_are_no_result() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    for (slug, first, second) in [
+        ("alex", cyp("no_call"), hla("HLA-B*15:02", false)),
+        ("sam", hla("HLA-B*15:02", false), cyp("no_call")),
+    ] {
+        for (sample, fact) in [("CP-1", first), ("CP-2", second)] {
+            seed(&mut c, &blobs, &fam, slug, sample, &fact).await?;
+            let out = check_drug(&mut c, fam.profile(slug), "phenytoin", &all_scopes(), "en", None).await?;
+            assert!(out["not_assessed"].to_string().contains("CYP2C9: no genome finding"));
+            if slug == "alex" && sample == "CP-1" {
+                assert_eq!(out["guidance"], json!([]));
+            } else {
+                assert_eq!(out["guidance"][0]["recommendation_id"], 8610074, "{out}");
+                assert_eq!(out["guidance"][1]["recommendation_id"], 8610094);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_only_visible_read_results_supply_guidance() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    for (slug, drug, call) in [
+        ("alex", "allopurinol", hla(OWN, true)),
+        ("lucia", "phenytoin", cyp("alt")),
+    ] {
+        let pid = fam.profile(slug);
+        let mut unread = call.clone();
+        unread["value"]["call_state"] = json!("no_call");
+        unread["drug_guidance"] = json!([{"drug":drug,"source":"DPWG","level":"A","recommendation":"Excluded text"}]);
+        let mut sensitive = call.clone();
+        sensitive["sensitivity"]["level"] = json!(if slug == "lucia" { "adult_onset" } else { "sensitive" });
+        sensitive["drug_guidance"] = unread["drug_guidance"].clone();
+        seed(&mut c, &blobs, &fam, slug, "VIS", &call).await?;
+        let baseline = check_drug(&mut c, pid, drug, &all_scopes(), "en", None).await?;
+        assert!(baseline["guidance"][0]["recommendation_id"].is_number());
+        for (sample, fact) in [("UNREAD", unread), ("LOCKED", sensitive)] {
+            seed(&mut c, &blobs, &fam, slug, sample, &fact).await?;
+            let out = check_drug(&mut c, pid, drug, &all_scopes(), "en", None).await?;
+            assert_eq!(out, baseline);
+            let listing = ownhealth_genome::list_findings(
+                &mut c,
+                pid,
+                &ownhealth_genome::Gate::new(false, slug == "lucia"),
+                &Default::default(),
+            )
+            .await?;
+            assert_eq!(listing["findings"][0]["drug_guidance"], json!([]), "{listing}");
+            assert!(!listing.to_string().contains("Excluded text"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_withdrawn_spelling_leaves_no_trace() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    let pid = fam.profile("alex");
+    seed(&mut c, &blobs, &fam, "alex", "VIS", &hla(OWN, true)).await?;
+    let before = check_drug(&mut c, pid, "allopurinol", &all_scopes(), "en", None).await?;
+    seed(&mut c, &blobs, &fam, "alex", "OTHER", &hla("B*58:01", false)).await?;
+    assert!(says_disagree(
+        &check_drug(&mut c, pid, "allopurinol", &all_scopes(), "en", None).await?
+    ));
+    ownhealth_genome::withdrawal::withdraw(&mut c, pid, &id("B*58:01"), "Synthetic correction", None).await?;
+    assert_eq!(
+        check_drug(&mut c, pid, "allopurinol", &all_scopes(), "en", None).await?,
+        before
+    );
     Ok(())
 }

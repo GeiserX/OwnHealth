@@ -122,3 +122,64 @@ async fn an_agent_and_the_page_agree_on_low_confidence_hla() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn review_full_findings_never_copy_unread_or_withheld_guidance() -> R {
+    let w = world().await?;
+    let mut c = w.conn().await?;
+    let visible = hla("HLA-B*58:01", true);
+    let mut unread = hla("HLA-B*58:01", false);
+    unread["value"]["call_state"] = json!("no_call");
+    unread["drug_guidance"] =
+        json!([{"drug":"allopurinol","level":"A","source":"DPWG","recommendation":"Excluded text"}]);
+    let mut hidden = unread.clone();
+    hidden["sensitivity"]["level"] = json!("sensitive");
+    for (slug, files) in [
+        ("alex", [&visible, &hidden, &unread]),
+        ("sam", [&unread, &hidden, &visible]),
+    ] {
+        for (n, fact) in files.into_iter().enumerate() {
+            let mut doc = synthetic::sam_facts();
+            doc["subject"]["sample_id"] = json!(format!("FULL-{n}"));
+            doc["facts"] = json!([fact]);
+            synthetic::seed_genome(
+                &mut c,
+                &w.rt.blobs,
+                w.family.household_id,
+                w.pid(slug),
+                &doc,
+                &[],
+                "genome-facts.json",
+                None,
+            )
+            .await?;
+        }
+    }
+    drop(c);
+    for slug in ["alex", "sam"] {
+        let token = w
+            .token(Tok {
+                user: slug,
+                profiles: vec![slug],
+                ..Tok::default()
+            })
+            .await?;
+        let client = w.connect_real(&token).await?;
+        let env = client
+            .call_tool(
+                "get_genome_findings",
+                json!({"profile":slug,"gene":"HLA-B","detail":"full"}),
+            )
+            .await?
+            .ok();
+        assert_eq!(env["data"]["findings"][0]["drug_guidance"], json!([]), "{env}");
+        assert!(!env.to_string().contains("Excluded text"));
+        let drug = client
+            .call_tool("check_drug", json!({"profile":slug,"drug":"allopurinol"}))
+            .await?
+            .ok();
+        assert_eq!(drug["data"]["guidance"][0]["recommendation_id"], 8608486, "{drug}");
+        assert!(!drug.to_string().contains("Excluded text"));
+    }
+    Ok(())
+}
