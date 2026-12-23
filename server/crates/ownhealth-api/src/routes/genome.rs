@@ -191,7 +191,14 @@ pub async fn overview(rt: &Runtime, principal: &Principal, p: &str, min_evidence
     let mut e = event(principal, &perm, "read", "GET /api/profiles/{p}/genome");
     e.resource_type = Some("genome_finding".into());
     e.resource_ids = Some(found.findings.iter().map(|f| py_str(&f["id"])).collect());
-    e.src_ids = Some(found.findings.iter().map(|f| py_str(&f["src"])).collect());
+    let mut srcs: Vec<String> = found.findings.iter().map(|f| py_str(&f["src"])).collect();
+    // the drug guidance of a finding can come from another source than the finding
+    for src in found.findings.iter().filter_map(|f| f["guidance_src"].as_str()) {
+        if !srcs.iter().any(|s| s == src) {
+            srcs.push(src.to_string());
+        }
+    }
+    e.src_ids = Some(srcs);
     pgx::audit_grid(&mut e, &pgx_grid);
     e.rows_out = i32::try_from(found.findings.len()).ok();
     e.withheld = Some(withheld.clone());

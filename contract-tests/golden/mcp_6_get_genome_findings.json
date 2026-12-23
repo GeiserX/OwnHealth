@@ -66,6 +66,12 @@
         },
         "evidence": "=E1",
         "gene": "string",
+        "guidance_src": {
+          "|": [
+            "null",
+            "src_id"
+          ]
+        },
         "hgvs": {
           "|": [
             "null",

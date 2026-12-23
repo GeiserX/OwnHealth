@@ -1045,26 +1045,31 @@ impl Asked {
         Ok(sqlx::query_scalar(src).bind(id).fetch_one(&mut *c).await?)
     }
 
-    /// The answer over HTTP, after a check that the agent tool gives the same results and texts, and the sources
-    /// that the audit entry of each names.
-    async fn ask(&self, drug: &str) -> anyhow::Result<(Value, [Vec<String>; 2])> {
+    /// The answer of a page's request.
+    async fn page(&self, uri: &str) -> anyhow::Result<Value> {
         use axum::body::{Body, to_bytes};
-        use axum::http::{Request, StatusCode, header};
+        use axum::http::{Request, StatusCode};
         use tower::ServiceExt;
         let api = axum::Router::new()
             .nest("/api", ownhealth_api::router())
             .with_state(self.rt.clone());
-        let uri = format!("/api/profiles/alex/drug-check?drug={drug}&lang=en");
         let res = api.oneshot(Request::get(uri).body(Body::empty())?).await?;
         assert_eq!(res.status(), StatusCode::OK);
-        let page: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 24).await?)?;
+        Ok(serde_json::from_slice(&to_bytes(res.into_body(), 1 << 24).await?)?)
+    }
+
+    /// The answer of an agent tool.
+    async fn agent(&self, tool: &str, args: Value) -> anyhow::Result<Value> {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode, header};
+        use tower::ServiceExt;
         let call = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "check_drug",
-                "arguments": {"profile": "alex", "drug": drug},
+                "name": tool,
+                "arguments": args,
                 "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {},
                           "io.modelcontextprotocol/clientInfo": {"name": "ownhealth-tests", "version": "1"}},
             }
@@ -1076,24 +1081,62 @@ impl Asked {
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .header("mcp-protocol-version", "2026-07-28")
             .header("mcp-method", "tools/call")
-            .header("mcp-name", "check_drug")
+            .header("mcp-name", tool)
             .body(Body::from(call.to_string()))?;
         let res = ownhealth_mcp::router(self.rt.clone()).oneshot(req).await?;
         assert_eq!(res.status(), StatusCode::OK);
         let raw: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 24).await?)?;
-        let agent = &raw["result"]["structuredContent"]["data"];
-        assert!(agent.is_object(), "{raw}");
-        assert_eq!(agent["pgx"], page["pgx"]);
-        assert_eq!(agent["guidance"], page["guidance"]);
-        let mut audits = [Vec::new(), Vec::new()];
-        for (tool, srcs) in ["GET /api/profiles/{p}/drug-check", "check_drug"]
-            .iter()
-            .zip(&mut audits)
-        {
-            let last = "select coalesce(src_ids, '{}') from audit_event where tool = $1 order by id desc limit 1";
-            *srcs = sqlx::query_scalar(last).bind(*tool).fetch_one(&self.db.pool).await?;
-        }
+        let env = raw["result"]["structuredContent"].clone();
+        assert!(env["data"].is_object(), "{raw}");
+        Ok(env)
+    }
+
+    /// The sources that the newest audit entry of a request or a tool names.
+    async fn audited(&self, tool: &str) -> anyhow::Result<Vec<String>> {
+        let last = "select coalesce(src_ids, '{}') from audit_event where tool = $1 order by id desc limit 1";
+        Ok(sqlx::query_scalar(last).bind(tool).fetch_one(&self.db.pool).await?)
+    }
+
+    /// The answer over HTTP, after a check that the agent tool gives the same results and texts, and the sources
+    /// that the audit entry of each names.
+    async fn ask(&self, drug: &str) -> anyhow::Result<(Value, [Vec<String>; 2])> {
+        let page = self
+            .page(&format!("/api/profiles/alex/drug-check?drug={drug}&lang=en"))
+            .await?;
+        let env = self
+            .agent("check_drug", json!({"profile": "alex", "drug": drug}))
+            .await?;
+        assert_eq!(env["data"]["pgx"], page["pgx"]);
+        assert_eq!(env["data"]["guidance"], page["guidance"]);
+        let audits = [
+            self.audited("GET /api/profiles/{p}/drug-check").await?,
+            self.audited("check_drug").await?,
+        ];
         Ok((page, audits))
+    }
+
+    /// The one finding of the list over HTTP, after a check that the agent tool names the same sources and gives
+    /// the same guidance, in both of its views. With it come the full answers, and the sources that the audit
+    /// entry of each names.
+    async fn listed(&self) -> anyhow::Result<(Value, Vec<(String, Vec<String>)>)> {
+        let page = self.page("/api/profiles/alex/genome").await?;
+        assert_eq!(page["findings"].as_array().map(Vec::len), Some(1), "{page}");
+        let found = page["findings"][0].clone();
+        let mut told = vec![(page.to_string(), self.audited("GET /api/profiles/{p}/genome").await?)];
+        for detail in ["summary", "full"] {
+            let env = self
+                .agent("get_genome_findings", json!({"profile": "alex", "detail": detail}))
+                .await?;
+            let agent = &env["data"]["findings"][0];
+            for key in ["src", "guidance_src", "drugs"] {
+                assert_eq!(agent.get(key), found.get(key), "{detail} {key}: {env}");
+            }
+            if detail == "full" {
+                assert_eq!(agent["drug_guidance"], found["drug_guidance"], "{env}");
+            }
+            told.push((env.to_string(), self.audited("get_genome_findings").await?));
+        }
+        Ok((found, told))
     }
 }
 
@@ -1312,6 +1355,101 @@ async fn a_newer_file_without_an_entry_for_the_drug_hides_no_older_text() -> R {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// The findings list names the source of the guidance beside the source of the result, for the page and the agent,
+/// and every audit entry lists both. When one file gives both, only that file is named.
+#[tokio::test]
+async fn the_list_names_the_source_of_the_guidance() -> R {
+    for (drug, fact) in [("allopurinol", hla(OWN, true)), ("codeine", cyp2d6())] {
+        for own_is_newer in [false, true] {
+            let version = if own_is_newer { "2027-06" } else { "2026-09" };
+            let result = text_file(&fact, drug, "high", "Text of the result", version);
+            let other = text_file(&fact, drug, "medium", "Text of the other", "2026-12");
+            for result_first in [true, false] {
+                let e = Asked::new().await?;
+                let (a, b) = if result_first {
+                    let a = e.seed(&result).await?;
+                    (a, e.seed(&other).await?)
+                } else {
+                    let b = e.seed(&other).await?;
+                    (e.seed(&result).await?, b)
+                };
+                let (found, told) = e.listed().await?;
+                let what = format!("{drug} {own_is_newer} {result_first}: {found}");
+                let (text, from) = if own_is_newer {
+                    ("Text of the result", &a)
+                } else {
+                    ("Text of the other", &b)
+                };
+                assert_eq!(found["src"], json!(a), "{what}");
+                assert_eq!(found["drug_guidance"][0]["recommendation"]["text"], text, "{what}");
+                assert_eq!(found["guidance_src"], json!(from), "{what}");
+                for (answer, srcs) in &told {
+                    assert!(srcs.contains(&a), "{srcs:?} {what}");
+                    assert_eq!(srcs.contains(&b), !own_is_newer, "{srcs:?} {what}");
+                    assert_eq!(answer.contains(&b), !own_is_newer, "{answer}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A hidden file lends the list no text, and neither an answer nor an audit entry names it.
+#[tokio::test]
+async fn the_list_never_names_a_hidden_source() -> R {
+    for (drug, fact) in [("allopurinol", hla(OWN, true)), ("codeine", cyp2d6())] {
+        let mut hidden = text_file(&fact, drug, "medium", "Hidden text", "2026-12");
+        hidden["facts"][0]["sensitivity"]["level"] = json!("sensitive");
+        let shown = text_file(&fact, drug, "high", "Shown text", "2026-09");
+        for hidden_first in [true, false] {
+            let e = Asked::new().await?;
+            let (a, b) = if hidden_first {
+                let b = e.seed(&hidden).await?;
+                (e.seed(&shown).await?, b)
+            } else {
+                let a = e.seed(&shown).await?;
+                (a, e.seed(&hidden).await?)
+            };
+            let (found, told) = e.listed().await?;
+            assert_eq!(
+                (&found["src"], &found["guidance_src"]),
+                (&json!(a), &json!(a)),
+                "{found}"
+            );
+            assert_eq!(
+                found["drug_guidance"][0]["recommendation"]["text"], "Shown text",
+                "{found}"
+            );
+            for (answer, srcs) in &told {
+                assert!(!answer.contains(&b) && !answer.contains("Hidden text"), "{answer}");
+                assert!(srcs.contains(&a) && !srcs.contains(&b), "{drug}: {srcs:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A finding without guidance names no source for it, also when the only guidance is in a hidden file.
+#[tokio::test]
+async fn the_list_names_no_guidance_source_without_guidance() -> R {
+    let mut hidden = text_file(&cyp2d6(), "codeine", "medium", "Hidden text", "2026-12");
+    hidden["facts"][0]["sensitivity"]["level"] = json!("sensitive");
+    let mut bare = text_file(&cyp2d6(), "codeine", "high", "", "2026-09");
+    bare["facts"][0]["drug_guidance"] = json!([]);
+    let e = Asked::new().await?;
+    let a = e.seed(&bare).await?;
+    let b = e.seed(&hidden).await?;
+    let (found, told) = e.listed().await?;
+    assert_eq!(found["src"], json!(a), "{found}");
+    assert_eq!(found["drug_guidance"], json!([]), "{found}");
+    assert_eq!(found.get("guidance_src"), Some(&Value::Null), "{found}");
+    for (answer, srcs) in &told {
+        assert!(!answer.contains(&b), "{answer}");
+        assert!(srcs.contains(&a) && !srcs.contains(&b), "{srcs:?}");
     }
     Ok(())
 }

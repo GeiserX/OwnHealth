@@ -806,6 +806,27 @@ mod tests {
     }
 
     #[test]
+    fn the_source_of_a_guidance_text_is_redacted_as_src_is() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
+        for id in ["src_g_ea014b2381_k7m2p9qx", "doc_2026-03-14_ab12cd34"] {
+            let data = serde_json::json!({"src": id, "guidance_src": id});
+            for mode in MODES {
+                for out in [
+                    apply(data.clone(), mode, as_of, &[]),
+                    apply_v2(data.clone(), mode, as_of, &[]),
+                ] {
+                    assert_eq!(out["guidance_src"], out["src"], "{mode} {id}");
+                    assert_eq!(
+                        out["src"] == id,
+                        mode != "minimal" || id.starts_with("src_g_"),
+                        "{mode} {id}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_known_release_versions_pass_untouched() {
         let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
         let hash = "ab".repeat(32);
