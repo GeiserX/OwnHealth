@@ -3776,16 +3776,6 @@ async fn review_lock_order_rederivation_of_every_profile_stops_at_a_new_profile(
     let a = app().await?;
     let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
     let mut setup = a.rt.pool.begin().await?;
-    sqlx::query("select set_config('session_replication_role', 'replica', true)")
-        .execute(&mut *setup)
-        .await?;
-    sqlx::query("delete from observation where profile_id = $1")
-        .bind(lucia)
-        .execute(&mut *setup)
-        .await?;
-    sqlx::query("select set_config('session_replication_role', 'origin', true)")
-        .execute(&mut *setup)
-        .await?;
     let queued = create_item(
         &mut setup,
         &ReviewItemIn {
