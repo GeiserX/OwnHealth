@@ -1482,6 +1482,89 @@ async fn an_allele_only_finding_matching_the_carried_site_and_trimmed_alleles_hi
     Ok(())
 }
 
+/// A file may name a chromosome by its accession, and so may the stored site of an old change (#581). A change
+/// that is tied to no finding still leaves with the withdrawn finding at its site, and one at another site stays.
+#[tokio::test]
+async fn an_event_leaves_with_a_finding_whose_file_names_the_chromosome_by_accession() -> R {
+    // the name in the file, the name on the event, and whether both are one site
+    for (in_file, on_event, same) in [
+        ("NC_000002.12", "2", true),
+        ("CM000664.2", "chr2", true),
+        ("chr2", "NC_000002.12", true),
+        ("nc_000002.12", "CM000664.2", true),
+        ("NC_000002.12", "3", false),
+        ("NC_000002.12", "NC_000003.12", false),
+    ] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let alex = e.profile("alex");
+        let mut chip = alex_chip();
+        chip["facts"][0]["variants"][0]["chrom"] = json!(in_file);
+        e.seed(&mut c, "alex", &chip, &[]).await?;
+        sqlx::query(
+            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+             carrier, old, new, release_from, release_to, alerted, fact_id, chrom, pos, ref_allele, alt_allele) \
+             select profile_id, id, 900020, 'upgraded_to_plp', 'LCT', false, false, false, '{}', \
+             '{\"class\": \"plp\", \"stars\": 2}', '2026-09-28', '2026-10-12', true, null, $2, $3, $4, $5 \
+             from genome_dataset where profile_id = $1",
+        )
+        .bind(alex)
+        .bind(on_event)
+        .bind(LCT.1)
+        .bind(LCT.2)
+        .bind(LCT.3)
+        .execute(&mut *c)
+        .await?;
+        let shown = vec!["upgraded_to_plp".to_string()];
+        assert_eq!(shown_kinds(&mut c, alex, 900020).await?, shown, "{in_file} {on_event}");
+        let lct = chip["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+        let out = ownhealth_genome::withdrawal::withdraw(&mut c, alex, &lct, "a lab artefact", None).await?;
+        let left = if same { vec![] } else { shown.clone() };
+        assert_eq!(shown_kinds(&mut c, alex, 900020).await?, left, "{in_file} {on_event}");
+        let id = out["withdrawal_id"].as_str().unwrap_or_default().parse()?;
+        ownhealth_genome::withdrawal::restore(&mut c, alex, &lct, id, None).await?;
+        assert_eq!(shown_kinds(&mut c, alex, 900020).await?, shown, "{in_file} {on_event}");
+    }
+    Ok(())
+}
+
+/// The SQL that names a chromosome gives the name `norm_chrom` gives, and keeps a name it does not know.
+#[tokio::test]
+async fn the_sql_names_a_chromosome_as_the_importer_does() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut names: Vec<String> = (1..=26).flat_map(|n| [n.to_string(), format!("chr{n:03}")]).collect();
+    for (n, version) in [
+        11, 12, 12, 12, 10, 12, 14, 11, 12, 11, 10, 12, 11, 9, 10, 10, 11, 10, 10, 11, 9, 11, 11, 10,
+    ]
+    .iter()
+    .enumerate()
+    {
+        names.push(format!("NC_{:06}.{version}", n + 1));
+        names.push(format!("cm{:06}.2", n + 663));
+    }
+    names.extend(["x", "chrY", "M", "chrMT", " chr7 ", "NC_012920.1"].map(String::from));
+    let sql = format!("select {}", ownhealth_genome::sensitive::norm_chrom_sql("$1::text"));
+    for name in names {
+        let want = ownhealth_genome::sensitive::norm_chrom(&name);
+        assert!(want.is_some(), "{name}");
+        let got: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(&name)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(Some(format!("chr{got}")), want, "{name}");
+    }
+    for unknown in ["NC_000002.11", "KI270442V1", "27"] {
+        assert_eq!(ownhealth_genome::sensitive::norm_chrom(unknown), None);
+        let got: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(unknown)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(got, unknown);
+    }
+    Ok(())
+}
+
 /// Another variant Alex's calls VCF holds in LCT, which no finding names. Synthetic, like its record 900021.
 const LCT_OTHER: (&str, i64, &str, &str) = ("2", LCT.1 + 100, "C", "T");
 

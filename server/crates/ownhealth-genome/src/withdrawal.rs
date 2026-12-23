@@ -14,6 +14,7 @@ use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::findings::{FindingRow, dedupe, finding_out, rows_withdrawn, visible_rows};
+use crate::sensitive::norm_chrom_sql;
 
 /// The longest reason kept, in characters (the cap of every free-text field of the facts file).
 pub const REASON_MAX: usize = 2000;
@@ -119,12 +120,6 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
          where dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
          and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null)"
     );
-    let norm_chrom = |expr: &str| {
-        format!(
-            "case when regexp_replace(upper(btrim({expr})), '^CHR', '') = 'MT' then 'M' \
-             else regexp_replace(regexp_replace(upper(btrim({expr})), '^CHR', ''), '^0+([0-9]+)$', '\\1') end"
-        )
-    };
     let site_match = format!(
         "exists (select 1 from {known_sites} ks \
          cross join lateral (select \
@@ -141,8 +136,8 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
          and coalesce(v ->> 'pos', '') ~ '^[0-9]+$' and (v ->> 'pos')::bigint = ks.pos \
          and left(raw_a.vr, length(raw_a.vr) - trim_k.vk) = left(raw_a.kr, length(raw_a.kr) - trim_k.kk) \
          and left(raw_a.va, length(raw_a.va) - trim_k.vk) = left(raw_a.ka, length(raw_a.ka) - trim_k.kk))",
-        v_chrom = norm_chrom("coalesce(v ->> 'chrom', '')"),
-        ks_chrom = norm_chrom("ks.chrom"),
+        v_chrom = norm_chrom_sql("coalesce(v ->> 'chrom', '')"),
+        ks_chrom = norm_chrom_sql("ks.chrom"),
     );
     let cites = |f: &str| {
         // When a site for the event is known (its own, or its variation_id's in this dataset's
