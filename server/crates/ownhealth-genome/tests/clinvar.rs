@@ -2054,7 +2054,10 @@ async fn a_minor_sees_no_clinvar_now_for_a_sensitive_or_carrier_record() -> R {
     let lucia = e.profile("lucia");
     // SYNTH3's record is filed under BRCA2 by ClinVar.
     sqlx::query(
-        "insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars)          select id, '2026-10-12', v, g, 'Likely_benign', 1 from genome_dataset,          (values (900070::bigint, 'SYNTH7'), (900071, 'BRCA2')) x(v, g) where profile_id = $1",
+        "insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars, chrom, pos, \
+         ref_allele, alt_allele) select id, '2026-10-12', v, g, 'Likely_benign', 1, chrom, pos, 'C', 'T' \
+         from genome_dataset, (values (900070::bigint, 'SYNTH7', '7', 117559000::bigint), \
+         (900071, 'BRCA2', '3', 1000700)) x(v, g, chrom, pos) where profile_id = $1",
     )
     .bind(lucia)
     .execute(&mut *c)
@@ -3070,6 +3073,113 @@ async fn a_record_at_the_variant_of_a_finding_kept_back_leaves_the_other_baselin
         assert_eq!(last, Some(("2026-10-26", "downgraded_from_plp", true)), "{alone:?}");
         let seen = story(Some(made_up("carrier", DPYD_OTHER, None))).changes().await?;
         assert_eq!(seen, alone, "the other record, early {early}");
+    }
+    Ok(())
+}
+
+/// `clinvar_now` of the one finding of Lucia that shows, for a reader under the minor rule and for one without it.
+async fn now_of_shown(e: &Env, c: &mut PgConnection) -> anyhow::Result<[Value; 2]> {
+    let lucia = e.profile("lucia");
+    let shown = made_up("monogenic_pathogenic", DPYD_OTHER, Some(900040));
+    let mut now = [Value::Null, Value::Null];
+    for (value, minor) in now.iter_mut().zip([true, false]) {
+        let gate = Gate::new(false, minor);
+        let mut found = list_findings(&mut *c, lucia, &gate, &FindingsQuery::default()).await?;
+        clinvar::attach_now(&mut *c, lucia, date("2026-12-01"), &gate, &mut found).await?;
+        let findings = found["findings"].as_array().into_iter().flatten();
+        let own: Vec<&Value> = findings.filter(|f| f["id"] == shown["id"]).collect();
+        assert_eq!(own.len(), 1, "{found}");
+        *value = own[0]["clinvar_now"].clone();
+    }
+    Ok(now)
+}
+
+/// Without a calls VCF the findings alone bring a record in. The current classification of a finding that shows comes
+/// from its own variant: a finding kept back changes nothing, wherever the release has the record.
+#[tokio::test]
+async fn the_current_class_of_a_finding_that_shows_never_comes_from_one_kept_back() -> R {
+    let shown = made_up("monogenic_pathogenic", DPYD_OTHER, Some(900040));
+    let own = || cv(DPYD_OTHER, 900040, "Likely_pathogenic", MULTI, "DPYD");
+    let elsewhere = || cv(DPYD_REF, 900040, "Benign", SINGLE, "DPYD");
+    let class = |now: &Value| now["class"].as_str().map(str::to_string);
+    let mut plp = None;
+    for (what, rows, own_value) in [
+        ("own site", vec![own()], true),
+        ("other site", vec![elsewhere()], false),
+        ("both sites", vec![elsewhere(), own()], true),
+    ] {
+        let mut seen = Vec::new();
+        for kept_back in [None, Some(made_up("carrier", DPYD_REF, None))] {
+            let e = env().await?;
+            let mut c = e.conn().await?;
+            let mut doc = synthetic::lucia_facts();
+            doc["facts"] = json!([shown]);
+            if let Some(other) = &kept_back {
+                doc["facts"] = json!([shown, other]);
+            }
+            e.seed(&mut c, "lucia", &doc, &[]).await?;
+            let release = write_release(e.dir.path(), "one.vcf", "20261005", &rows, false)?;
+            clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+            let [minor, adult] = now_of_shown(&e, &mut c).await?;
+            // without the rule the record counts wherever it stands
+            assert_eq!(
+                adult.is_null(),
+                !own_value && kept_back.is_none(),
+                "{what}, adult: {adult}"
+            );
+            seen.push(minor);
+        }
+        assert_eq!(seen[0], seen[1], "now, {what}");
+        assert_eq!(!seen[0].is_null(), own_value, "now, {what}: {}", seen[0]);
+        if what == "own site" {
+            plp = class(&seen[0]);
+        }
+        if own_value {
+            assert_eq!(class(&seen[1]), plp, "now, {what}");
+        }
+    }
+    assert!(plp.is_some());
+    Ok(())
+}
+
+/// With two files, a minor's finding takes the newest record among those of findings that show, not the newest of all.
+#[tokio::test]
+async fn the_current_class_comes_from_the_newest_file_whose_finding_shows() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"] = json!([made_up("monogenic_pathogenic", DPYD_OTHER, Some(900040))]);
+    e.seed(&mut c, "lucia", &doc, &[]).await?;
+    // the second file has only findings kept back: one at the same variant and one at another
+    doc["subject"]["sample_id"] = json!("SECOND");
+    doc["facts"] = json!([made_up("carrier", DPYD_OTHER, None), made_up("carrier", DPYD_REF, None)]);
+    e.seed(&mut c, "lucia", &doc, &[]).await?;
+    for (category, day, site) in [
+        ("monogenic_pathogenic", "2026-10-05", DPYD_OTHER),
+        ("carrier", "2026-10-12", DPYD_OTHER),
+        ("carrier", "2026-10-12", DPYD_REF),
+    ] {
+        let stored = sqlx::query(
+            "insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars, chrom, \
+             pos, ref_allele, alt_allele) select distinct f.dataset_id, $3::date, 900040::bigint, 'DPYD', \
+             'Likely_pathogenic', 1::smallint, $4, $5::bigint, $6, $7 from genome_finding f \
+             where f.profile_id = $1 and f.category = $2 on conflict (dataset_id, variation_id) do update \
+             set chrom = excluded.chrom, pos = excluded.pos, ref_allele = excluded.ref_allele, \
+             alt_allele = excluded.alt_allele",
+        )
+        .bind(e.profile("lucia"))
+        .bind(category)
+        .bind(day)
+        .bind(site.0)
+        .bind(site.1)
+        .bind(site.2)
+        .bind(site.3)
+        .execute(&mut *c)
+        .await?;
+        assert_eq!(stored.rows_affected(), 1);
+        let [minor, adult] = now_of_shown(&e, &mut c).await?;
+        assert_eq!(minor["release"], "2026-10-05", "second file at {site:?}: {minor}");
+        assert_eq!(adult["release"], day, "{adult}");
     }
     Ok(())
 }

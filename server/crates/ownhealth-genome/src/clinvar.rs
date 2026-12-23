@@ -971,7 +971,7 @@ async fn diff_dataset(
         }
     })
     .await?;
-    let carried = match read {
+    let mut carried = match read {
         Ok(carried) => carried,
         // Retain any earlier successful clinvar_compared release and carried snapshot, but record
         // that this dataset failed against this release so the status is visible and backfill does
@@ -996,6 +996,9 @@ async fn diff_dataset(
         }
     };
     report.carried = carried.len();
+    // One record can stand at two variants of a release, and only the first counts. The one of a finding that shows
+    // comes before one that only a finding kept back from a minor brings in.
+    carried.sort_by_key(|c| !own_alleles(c.key, &trim_alleles(&c.reference, &c.alt)));
 
     type CarriedRow = (
         i64,
@@ -1675,18 +1678,46 @@ pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Res
     Ok(moved)
 }
 
-/// `clinvar_now` for the findings of one profile: per ClinVar VariationID, the classification in the
-/// newest release compared, from the snapshots of current datasets whose file is not retracted. Only
-/// a snapshot whose release is on or before `as_of` counts: the store did not know a later one on
-/// that date. Only our own class vocabulary is given, never the release's free text; the record's gene
-/// rides beside it for the reader's gate and is never shown.
-pub async fn now_by_variation(
-    conn: &mut PgConnection,
-    profile_id: Uuid,
-    as_of: NaiveDate,
-) -> Result<HashMap<i64, (Value, Option<String>)>> {
-    let rows: Vec<(i64, String, i16, NaiveDate, Option<String>)> = sqlx::query_as(
-        "select c.variation_id, c.significance, c.stars, c.release_date, c.gene from clinvar_carried c \
+/// A variant as two files can be compared: its place and its trimmed alleles.
+type Site = (Key, (String, String));
+
+/// A record of a snapshot, with what decides who may have it.
+#[derive(sqlx::FromRow)]
+struct KnownRecord {
+    dataset_id: Uuid,
+    /// The genome has no calls VCF: its findings alone brought the record in.
+    facts_only: bool,
+    variation_id: i64,
+    significance: String,
+    stars: i16,
+    release_date: NaiveDate,
+    /// The record's gene, for the reader's gate. It is never shown.
+    gene: Option<String>,
+    chrom: Option<String>,
+    pos: Option<i64>,
+    ref_allele: Option<String>,
+    alt_allele: Option<String>,
+}
+
+impl KnownRecord {
+    /// Only our own class vocabulary is given, never the release's free text.
+    fn now(&self) -> Value {
+        json!({"class": class_of(&self.significance), "stars": self.stars, "release": self.release_date.to_string()})
+    }
+
+    fn site(&self) -> Option<Site> {
+        let rank = contig_rank(self.chrom.as_deref()?)?;
+        let alleles = trim_alleles(self.ref_allele.as_deref()?, self.alt_allele.as_deref()?);
+        Some(((rank, self.pos?), alleles))
+    }
+}
+
+/// The records in the snapshots of current datasets whose file is not retracted, the oldest release first. Only a
+/// snapshot whose release is on or before `as_of` counts: the store did not know a later one on that date.
+async fn known_records(conn: &mut PgConnection, profile_id: Uuid, as_of: NaiveDate) -> Result<Vec<KnownRecord>> {
+    Ok(sqlx::query_as(
+        "select c.dataset_id, d.vcf_blob is null as facts_only, c.variation_id, c.significance, c.stars, \
+         c.release_date, c.gene, c.chrom, c.pos, c.ref_allele, c.alt_allele from clinvar_carried c \
          join genome_dataset d on d.id = c.dataset_id where d.profile_id = $1 and d.status = 'current' \
          and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
          and c.release_date <= $2 and c.significance <> $3 order by c.release_date, c.variation_id",
@@ -1695,20 +1726,43 @@ pub async fn now_by_variation(
     .bind(as_of)
     .bind(FACTS_BASELINE)
     .fetch_all(conn)
-    .await?;
-    Ok(rows
+    .await?)
+}
+
+/// `clinvar_now` for the findings of one profile: per ClinVar VariationID, the classification in the
+/// newest release compared ([`known_records`]), and the record's gene beside it.
+pub async fn now_by_variation(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+) -> Result<HashMap<i64, (Value, Option<String>)>> {
+    let records = known_records(conn, profile_id, as_of).await?;
+    Ok(records
         .into_iter()
-        .map(|(v, sig, stars, date, gene)| {
-            let now = json!({"class": class_of(&sig), "stars": stars, "release": date.to_string()});
-            (v, (now, gene))
-        })
+        .map(|r| (r.variation_id, (r.now(), r.gene)))
         .collect())
+}
+
+/// The variants that a finding on the reader's list cites.
+fn cited_sites(finding: &Value) -> Vec<Site> {
+    let text = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+    let variants = finding["variants"].as_array().into_iter().flatten();
+    variants
+        .filter_map(|v| {
+            let key = (contig_rank(v["chrom"].as_str()?)?, v["pos"].as_i64()?);
+            Some((key, trim_alleles(&text(v, "ref"), &text(v, "alt"))))
+        })
+        .collect()
 }
 
 /// Add `clinvar_now` to every finding in a `Findings` JSON whose `clinvar.variation_id` is in a
 /// snapshot known at `as_of`. Findings with nothing compared yet stay as they are. The record passes
 /// the reader's gate as its event does: a sensitive gene (ClinVar's or at the cited position) needs
 /// the sensitive switch, and a minor sees no sensitive or carrier-panel record.
+///
+/// While the minor rule applies, only a record at a variant that the finding itself cites counts, and without a calls
+/// VCF a finding that shows must have that variant in the same file. So the value never comes from a finding kept
+/// back, and of several files the newest one that passes gives it.
 pub async fn attach_now(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1716,9 +1770,33 @@ pub async fn attach_now(
     gate: &crate::Gate,
     findings: &mut Value,
 ) -> Result<()> {
-    let now = now_by_variation(conn, profile_id, as_of).await?;
-    if now.is_empty() {
+    let records = known_records(&mut *conn, profile_id, as_of).await?;
+    if records.is_empty() {
         return Ok(());
+    }
+    let mut shown_sites: HashMap<Uuid, HashSet<Site>> = HashMap::new();
+    if gate.minor {
+        for r in records.iter().filter(|r| r.facts_only) {
+            if shown_sites.contains_key(&r.dataset_id) {
+                continue;
+            }
+            let sites = fact_sites(&mut *conn, r.dataset_id).await?;
+            let shown = sites.into_iter().filter(|s| s.alt_called && !s.kept_back());
+            shown_sites.insert(r.dataset_id, shown.map(|s| (s.key, s.alleles)).collect());
+        }
+    }
+    let of_a_shown_finding = |r: &KnownRecord, cited: &[Site]| {
+        r.site().is_some_and(|site| {
+            cited.contains(&site)
+                && (!r.facts_only
+                    || shown_sites
+                        .get(&r.dataset_id)
+                        .is_some_and(|sites| sites.contains(&site)))
+        })
+    };
+    let mut by_variation: HashMap<i64, Vec<&KnownRecord>> = HashMap::new();
+    for r in &records {
+        by_variation.entry(r.variation_id).or_default().push(r);
     }
     for f in findings
         .get_mut("findings")
@@ -1729,7 +1807,10 @@ pub async fn attach_now(
         let Some(vid) = f.pointer("/clinvar/variation_id").and_then(Value::as_i64) else {
             continue;
         };
-        let Some((value, gene)) = now.get(&vid) else {
+        let cited = cited_sites(f);
+        let newest_first = by_variation.get(&vid).into_iter().flatten().rev();
+        let mut passing = newest_first.filter(|r| !gate.minor || of_a_shown_finding(r, &cited));
+        let Some(record) = passing.next() else {
             continue;
         };
         let site = f["variants"]
@@ -1739,13 +1820,13 @@ pub async fn attach_now(
             .find(|v| v["clinvar_variation_id"].as_i64() == Some(vid));
         let chrom = site.and_then(|v| v["chrom"].as_str()).unwrap_or_default();
         let pos = site.and_then(|v| v["pos"].as_i64()).unwrap_or_default();
-        let sensitive = is_sensitive_gene(gene.as_deref()) || sensitive_gene_at(chrom, pos).is_some();
+        let sensitive = is_sensitive_gene(record.gene.as_deref()) || sensitive_gene_at(chrom, pos).is_some();
         let carrier = !carrier_spans_overlapping(chrom, pos, pos).is_empty();
         if (sensitive && !gate.sensitive) || (gate.minor && (sensitive || carrier)) {
             continue;
         }
         if let Some(o) = f.as_object_mut() {
-            o.insert("clinvar_now".into(), value.clone());
+            o.insert("clinvar_now".into(), record.now());
         }
     }
     Ok(())

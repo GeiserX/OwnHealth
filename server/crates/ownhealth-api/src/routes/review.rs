@@ -607,6 +607,40 @@ async fn document_reader<'p>(
     )
 }
 
+/// The alerts of `query` that tell of another change than the one they were raised for, each with the day of that
+/// change and in the order of those days. Only a minor has such alerts ([`alert_shown`]).
+async fn moved_alerts(
+    conn: &mut PgConnection,
+    query: &ItemQuery,
+    by_profile: &HashMap<Uuid, &Permission>,
+) -> R<Vec<ReviewItem>> {
+    let alerts = ItemQuery {
+        kind: Some(ALERT_KIND.into()),
+        ..query.clone()
+    };
+    let mut scan = Scan::new(alerts, &[]);
+    let mut moved = Vec::new();
+    loop {
+        let batch = scan.next(&mut *conn).await?;
+        if batch.is_empty() {
+            break;
+        }
+        for mut item in batch {
+            let Some(perm) = item.profile_id.and_then(|pid| by_profile.get(&pid)) else {
+                continue;
+            };
+            if let Some(alert) = alert_shown(&mut *conn, &item, &perm.profile).await?
+                && alert.created_at != item.created_at
+            {
+                item.created_at = alert.created_at;
+                moved.push(item);
+            }
+        }
+    }
+    moved.sort_by_key(|i| (i.created_at, i.id));
+    Ok(moved)
+}
+
 /// The items of a batch that name this file as they show ([`shown_document`]).
 async fn naming_document(
     conn: &mut PgConnection,
@@ -857,21 +891,30 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         (ownhealth_imaging::import::REVIEW_KIND, imaging_profiles.as_slice()),
         (SOURCE_GAP, gap_profiles.as_slice()),
     ];
-    let mut scan = Scan::new(
-        ItemQuery {
-            household_id: principal.household_id,
-            profile_ids: Some(pids.clone()),
-            status: Some(status.to_string()).filter(|s| !s.is_empty()),
-            kind: kind.map(str::to_string),
-            ..ItemQuery::default()
-        },
-        &kinds,
-    );
+    let query = ItemQuery {
+        household_id: principal.household_id,
+        profile_ids: Some(pids.clone()),
+        status: Some(status.to_string()).filter(|s| !s.is_empty()),
+        kind: kind.map(str::to_string),
+        ..ItemQuery::default()
+    };
+    // An alert that tells of another change than its own stands at the day of that change, before the pages are cut.
+    let mut moved = match kind {
+        Some(other) if !other.is_empty() && other != ALERT_KIND => Vec::new(),
+        _ => moved_alerts(&mut tx, &query, &by_profile).await?,
+    };
+    let moved_ids: HashSet<Uuid> = moved.iter().map(|i| i.id).collect();
+    let mut scan = Scan::new(query, &kinds);
     while filter_readable && (page.len() as i64) < limit {
-        let batch = scan.next(&mut tx).await?;
-        if batch.is_empty() {
-            break;
-        }
+        let mut batch = scan.next(&mut tx).await?;
+        let due = match batch.last() {
+            Some(last) => moved.partition_point(|i| (i.created_at, i.id) <= (last.created_at, last.id)),
+            None if moved.is_empty() => break,
+            None => moved.len(),
+        };
+        batch.retain(|i| !moved_ids.contains(&i.id));
+        batch.extend(moved.drain(..due));
+        batch.sort_by_key(|i| (i.created_at, i.id));
         let batch = match document_id {
             Some(wanted) => naming_document(&mut tx, batch, wanted, &by_profile).await?,
             None => batch,
@@ -929,11 +972,6 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         shown_ids.push(i.id.to_string());
         out.push(v);
     }
-    // an alert that tells of another change has the day of that change: it takes its place in the page
-    out.sort_by_key(|v| {
-        let at = v["created_at"].as_str().unwrap_or_default();
-        DateTime::parse_from_rfc3339(at).ok()
-    });
     let household = principal.household_id.unwrap_or_default();
     // per kind for the Import & review cards, which would otherwise count only this page
     let open_by_kind = count_shown_by_kind(&mut tx, household, &counted).await?;

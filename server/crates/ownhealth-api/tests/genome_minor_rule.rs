@@ -1158,8 +1158,9 @@ async fn the_log_of_a_child_names_no_genome_id_in_the_arguments() -> R {
     let found = e.tool("get_genome_findings", query).await?;
     let mut ids = Vec::new();
     values_of(&found, "src", &mut ids);
-    let id = ids.iter().find_map(Value::as_str).unwrap_or_default();
-    assert!(id.starts_with("src_g_"), "{found}");
+    let mut named = ids.iter().filter_map(Value::as_str);
+    let id = named.find(|id| id.starts_with("src_g_")).unwrap_or_default();
+    assert!(!id.is_empty(), "{found}");
     e.tool("get_source", json!({"src_id": id})).await?;
     let (_, page) = e.app("alex", None, "/api/audit?limit=500&profile=lucia").await?;
     assert_eq!(page["items"][0]["args_summary"], "src_id=…", "{page}");
@@ -1285,6 +1286,51 @@ async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows
             "{item}"
         );
     }
+    // every page size gives the same order, with each item once
+    let ids_of = |list: &Value| -> Vec<Value> {
+        let items = list["items"].as_array().into_iter().flatten();
+        items.map(|i| i["id"].clone()).collect()
+    };
+    let one_by_one = async |uri: &str| -> anyhow::Result<Vec<Value>> {
+        let mut ids = Vec::new();
+        for offset in 0..50 {
+            let (status, page) = e.app("alex", None, &format!("{uri}&limit=1&offset={offset}")).await?;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let next = ids_of(&page);
+            if next.is_empty() {
+                break;
+            }
+            ids.extend(next);
+        }
+        Ok(ids)
+    };
+    let queue = "/api/review?status=open&profile=lucia";
+    let whole = ids_of(&list);
+    let once: std::collections::HashSet<String> = whole.iter().map(Value::to_string).collect();
+    assert_eq!(once.len(), whole.len(), "pages: {whole:?}");
+    assert_eq!(whole.last(), Some(&json!(alert)), "pages: {whole:?}");
+    assert_eq!(one_by_one(queue).await?, whole, "pages: one by one");
+    let of_second = format!("{queue}&document_id={second}");
+    assert_eq!(one_by_one(&of_second).await?, [json!(alert)], "pages: of the file");
+    // for an adult the alert keeps its own day and place
+    let birth = "update profile p set birth_date = $2::date from profile o where p.id = $1 and o.id = p.id \
+                 returning o.birth_date::text";
+    let was: String = sqlx::query_scalar(birth)
+        .bind(lucia)
+        .bind("1980-01-01")
+        .fetch_one(&e.db.pool)
+        .await?;
+    let (_, adult) = e.app("alex", None, queue).await?;
+    let grown = ids_of(&adult);
+    assert_eq!(grown.first(), Some(&json!(alert)), "adult: {adult}");
+    assert_eq!(adult["items"][0]["payload"]["event_id"], json!(own), "adult: {adult}");
+    assert_eq!(one_by_one(queue).await?, grown, "adult: one by one");
+    sqlx::query_scalar::<_, String>(birth)
+        .bind(lucia)
+        .bind(&was)
+        .fetch_one(&e.db.pool)
+        .await?;
+
     for (document, open) in [(first, 0), (second, 1)] {
         let uri = format!("/api/review?status=open&profile=lucia&document_id={document}");
         let (status, named) = e.app("alex", None, &uri).await?;
@@ -1302,8 +1348,9 @@ async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows
     assert_eq!(stored().await?, before);
 
     // the first file is retracted: the alert moves to the other change with its releases
-    let mut c = e.db.pool.acquire().await?;
-    let moved = ownhealth_genome::clinvar::hand_over_alerts(&mut c, first).await?;
+    let mut tx = e.db.pool.begin().await?;
+    let moved = ownhealth_genome::clinvar::hand_over_alerts(&mut tx, first).await?;
+    tx.commit().await?;
     assert_eq!(moved, [alert]);
     let after = stored().await?;
     assert_eq!(after["payload"]["event_id"], json!(other));
