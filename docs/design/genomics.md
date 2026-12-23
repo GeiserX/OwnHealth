@@ -389,7 +389,7 @@ Genome answers use the common response envelope of [mcp.md section 3](mcp.md#3-r
               "diplotype": "*1/*5", "phenotype": "Decreased Function",
               "evidence": "E1", "evidence_native": { "trust": "untrusted_text", "origin": "genome_facts", "text": "CPIC A" }, "confidence": "high",
               "confidence_basis": { "trust": "untrusted_text", "origin": "genome_facts", "text": "single SNV, GQ 58" },
-              "call_state": "alt", "status": "current", "verification": "provisional", "src": "src_g_2b3c4d5e" } ] },
+              "call_state": "alt", "status": "current", "verification": "provisional", "src": "src_g_2b3c4d5e6f_k7m2p9qx" } ] },
   "evidence": ["E1-E3 shown; E4 hidden"],
   "limitations": ["Assay WGS 30x; CRAM not on file, SV re-calls not possible"],
   "not_assessed": [ { "gene": "FMR1", "reason": "not_run" } ],
