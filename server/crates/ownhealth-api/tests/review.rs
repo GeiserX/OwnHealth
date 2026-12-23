@@ -6219,6 +6219,22 @@ async fn a_proposed_row_names_a_match_only_to_who_may_read_it() -> R {
             json!({"observation": observation, "checks": [ungrounded, found("duplicate", ordinary)]}),
             vec!["duplicate", "not_grounded"],
         ),
+        // two matches: the agent was told of the sensitive one, or only of the other
+        (
+            json!({"observation": observation, "checks": [found("duplicate", sensitive), ungrounded],
+                   "hidden_checks": [found("duplicate", sensitive), found("conflict", ordinary)]}),
+            vec!["duplicate", "not_grounded"],
+        ),
+        (
+            json!({"observation": observation, "checks": [found("conflict", ordinary), ungrounded],
+                   "hidden_checks": [found("duplicate", sensitive), found("conflict", ordinary)]}),
+            vec!["conflict", "not_grounded"],
+        ),
+        // the same row when no sensitive result is on file
+        (
+            json!({"observation": observation, "checks": [found("conflict", ordinary), ungrounded]}),
+            vec!["conflict", "not_grounded"],
+        ),
     ] {
         let item = ReviewItemIn {
             household_id: Some(a.family.household_id),
@@ -6268,6 +6284,26 @@ async fn a_proposed_row_names_a_match_only_to_who_may_read_it() -> R {
     }
     assert_eq!(shown(&full, items[2]).await?, card(Some("duplicate")));
     assert_eq!(shown(&lab, items[2]).await?, card(Some("duplicate")));
+
+    // the whole row and the reasons, in the order they are sent
+    let whole = async |scopes: &[&str], id: Uuid| -> anyhow::Result<(String, String)> {
+        alex_on_carmen(&a, scopes).await?;
+        let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        Ok((v["payload"]["rows"].to_string(), v["reasons"].to_string()))
+    };
+    let ordinary_only = whole(&lab, items[5]).await?;
+    assert!(ordinary_only.0.contains(&ordinary.to_string()), "{ordinary_only:?}");
+    let with_both = whole(&full, items[3]).await?;
+    assert!(with_both.0.contains(&sensitive.to_string()), "{with_both:?}");
+    for id in [items[3], items[4]] {
+        assert_eq!(
+            whole(&lab, id).await?,
+            ordinary_only,
+            "the card tells of a sensitive result"
+        );
+        assert_eq!(whole(&full, id).await?, with_both);
+    }
     Ok(())
 }
 

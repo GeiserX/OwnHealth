@@ -1081,6 +1081,10 @@ async fn a_repeated_medication_proposal_never_tells_of_a_sensitive_one() -> R {
     let it = item(&w, handle.as_str().unwrap_or_default()).await?;
     review::accept(&mut conn, item_id(&it)?, w.user("alex"), None).await?;
     assert_eq!(proposed(&c, &stop(name), *id).await?, *first);
+    // ... also from a receipt that does not say which results it told of (issue 550)
+    let older = "update mcp_receipt set response = (response::jsonb #- '{basis,results}')::json where request_id = $1";
+    sqlx::query(older).bind(id).execute(&w.db.pool).await?;
+    assert_eq!(proposed(&c, &stop(name), *id).await?, *first);
     Ok(())
 }
 
@@ -1276,16 +1280,22 @@ fn ferritin(w: &World, value: &str, rows: usize) -> Value {
 }
 
 async fn sensitive_ferritin(w: &World) -> anyhow::Result<Uuid> {
+    accepted_ferritin(w, "120", true).await
+}
+
+async fn accepted_ferritin(w: &World, value: &str, sensitive: bool) -> anyhow::Result<Uuid> {
     let mut conn = w.conn().await?;
-    let o = obs(
+    let mut o = obs(
         "Ferritina",
-        "120",
+        value,
         Some("ng/mL"),
         "ferritin",
         Some("2276-4"),
         "2026-05-05",
-    )
-    .sensitive("mental_health");
+    );
+    if sensitive {
+        o = o.sensitive("mental_health");
+    }
     let src = add_obs(&mut conn, w.pid("alex"), o, None).await?;
     Ok(sqlx::query_scalar("select id from observation where src_id = $1")
         .bind(src)
@@ -1343,6 +1353,71 @@ async fn a_proposed_result_never_tells_of_one_the_agent_may_not_read() -> R {
         assert!(!strs(&new["rows"][0]["failed"]).contains(&name.to_string()), "{new}");
         assert_eq!(proposed(&c, &args, id).await?.to_string(), new.to_string(), "{name}");
         grant(&w, "read:sensitive", true).await?;
+    }
+    Ok(())
+}
+
+/// Issue 550: a match the agent may not read changes only the stored rows of an open proposal. What the agent
+/// read since then does not join the item, which would tell a reviewer without access that something changed.
+#[tokio::test]
+async fn a_hidden_match_changes_nothing_else_of_an_open_proposal() -> R {
+    let w = world().await?;
+    let c = w
+        .connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?)
+        .await?;
+    let args = ferritin(&w, "120", 1);
+    let first = c.call_tool("propose", args.clone()).await?.ok();
+    let handle = first["data"]["proposal_id"].as_str().unwrap_or_default().to_string();
+    let before = item(&w, &handle).await?;
+    let read = c.call_tool("get_source", json!({"src_id": w.s("vitd")}));
+    read.await?.ok();
+    c.call_tool("propose", args.clone()).await?.ok();
+    assert_eq!(item(&w, &handle).await?, before);
+
+    sensitive_ferritin(&w).await?;
+    c.call_tool("propose", args.clone()).await?.ok();
+    let mut after = item(&w, &handle).await?;
+    let row = after["payload"]["rows"][0].as_object_mut();
+    let hidden = row.and_then(|row| row.shift_remove("hidden_checks"));
+    assert_eq!(hidden.map(|h| h[0]["name"].clone()), Some(json!("duplicate")));
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// Issue 550: a row that matches two results is stored with both, the one that counts first, so that the
+/// card can tell each reviewer of the first one they may read. The agent is told of its own first one.
+#[tokio::test]
+async fn a_proposed_result_keeps_every_match_for_the_reviewer() -> R {
+    let w = world().await?;
+    let ordinary = accepted_ferritin(&w, "150", false).await?;
+    let sensitive = sensitive_ferritin(&w).await?;
+    let args = ferritin(&w, "120", 1);
+    for (token, name) in [
+        (w.tok().await?, "duplicate"),
+        (w.tok_scopes(without(&["read:sensitive"])).await?, "conflict"),
+    ] {
+        let answer = w
+            .connect_real(&token)
+            .await?
+            .call_tool("propose", args.clone())
+            .await?
+            .ok();
+        let failed = strs(&answer["data"]["rows"][0]["failed"]);
+        let told: Vec<&String> = failed
+            .iter()
+            .filter(|f| ["duplicate", "conflict"].contains(&f.as_str()))
+            .collect();
+        assert_eq!(told, [name], "{answer}");
+        let it = item(&w, answer["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+        let kept = it["payload"]["rows"][0]["hidden_checks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(kept.len(), 2, "{it}");
+        for (check, (name, id)) in kept.iter().zip([("duplicate", sensitive), ("conflict", ordinary)]) {
+            assert_eq!(check["name"], name, "{it}");
+            assert!(check["detail"].to_string().contains(&id.to_string()), "{it}");
+        }
     }
     Ok(())
 }

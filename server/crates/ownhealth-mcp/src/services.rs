@@ -119,7 +119,8 @@ pub trait Services: Send + Sync {
         name: &'a str,
         lang: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>>>;
-    /// The normalized row, and the checks for results `row.reader` may not read, for the reviewer.
+    /// The normalized row, and the checks for the accepted results it matches, for the reviewer
+    /// ([`ownhealth_normalize::normalize_proposed_row`]).
     fn normalize_row<'a>(
         &'a self,
         conn: &'a mut PgConnection,
