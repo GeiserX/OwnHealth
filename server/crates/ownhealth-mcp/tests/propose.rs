@@ -1358,8 +1358,8 @@ async fn a_proposed_result_never_tells_of_one_the_agent_may_not_read() -> R {
     Ok(())
 }
 
-/// Issue 553: a source the agent opened with `get_source` is shown to the reviewer with the document it
-/// cites, as one from a search is. A source it was refused is not.
+/// Issue 553: a source the agent opened by its id, with `get_source` or as a resource, is shown to the reviewer
+/// with the document it cites, as one from a search is. A source it was refused is not.
 #[tokio::test]
 async fn a_source_the_agent_opened_joins_the_item() -> R {
     let w = world().await?;
@@ -1392,6 +1392,18 @@ async fn a_source_the_agent_opened_joins_the_item() -> R {
     }
     assert_eq!(items[2]["context_src_ids"], json!([opened]), "{}", items[2]);
     assert_eq!(items[2]["context_documents"], json!([w.doc_id]), "{}", items[2]);
+    let named: bool =
+        sqlx::query_scalar("select exists (select 1 from audit_event where tool = 'get_source' and $1 = any(src_ids))")
+            .bind(&refused)
+            .fetch_one(&w.db.pool)
+            .await?;
+    assert!(!named, "the audit names a source the agent was refused");
+
+    let resource = w.s("ldl_latest");
+    c.read_text(&format!("ownhealth://source/{resource}")).await?;
+    let env = c.call_tool("propose", note("Synthetic note four.")).await?.ok();
+    let it = item(&w, env["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+    assert_eq!(it["context_src_ids"], json!([opened, resource]), "{it}");
     Ok(())
 }
 

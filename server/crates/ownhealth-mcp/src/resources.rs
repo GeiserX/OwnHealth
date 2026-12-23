@@ -572,6 +572,9 @@ async fn read_in(
     if let Some(src_id) = profile_source_uri(uri) {
         e.client = None;
         e.src_ids = Some(vec![src_id.into()]);
+    } else if let Some(m) = SOURCE_RE.captures(uri) {
+        // the source a read opened, as `get_source` records it (issue 553)
+        e.src_ids = Some(vec![m[1].to_string()]);
     } else {
         let srcs: Vec<String> = collect_src_ids(&content).into_iter().take(500).collect();
         e.src_ids = (!srcs.is_empty()).then_some(srcs);
