@@ -206,7 +206,7 @@ What the genome says at one position: an rsID, an HGVS name or a region up to 1 
 
 An rsID is looked up among the variants in the person's imported facts file, then in a curated rsID index, which ships empty in v0.1. An rsID outside it returns the error `rsid_unknown` instead of a `call_state`. Ask by position then: `region` as `chrN:pos-pos` on GRCh38 always returns a `call_state`.
 
-While the profile withholds sensitive results from agents, a lookup names no finding: `cited_by_findings` is empty, the ClinVar annotation carries only the record id, and `variant.gene` and `coverage` are filled only when the curated index names the gene. Every answer says so in `limitations`. A finding can cite several sites, so naming some findings and not others would show which ones also cite a withheld site. `get_genome_findings` lists the findings the token may read. The example below has the switch on.
+While the profile withholds sensitive results from agents, or the minor rule applies, a lookup names no finding: `cited_by_findings` is empty, the ClinVar annotation carries only the record id, and `variant.gene` and `coverage` are filled only when the curated index or a fixed list names the gene. Every answer says so in `limitations`. A finding can cite several sites, so naming some findings and not others would show which ones also cite a withheld site. `get_genome_findings` lists the findings the token may read. The example below has the switch on.
 
 Input: one of `rsid`, `hgvs`, `region`; `cursor`. Scope: `read:genome_raw` and `read:genome`.
 

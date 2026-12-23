@@ -2294,7 +2294,14 @@ async fn a_contig_written_with_a_leading_zero_is_read() -> R {
             answers.push(out);
         }
     }
-    assert_eq!(answers[1], answers[0], "open and closed differed for chr7");
+    // a closed answer is the open one and the note that findings are not named
+    let mut shut = answers[1].clone();
+    if let Ok(Some(notes)) = shut.as_mut().map(|v| v["limitations"].as_array_mut()) {
+        let before = notes.len();
+        notes.retain(|n| !n.to_string().contains(NOT_NAMED));
+        assert_eq!(notes.len() + 1, before, "the note is said once: {notes:?}");
+    }
+    assert_eq!(shut, answers[0], "open and closed differed for chr7");
     assert_eq!(answers[2..], answers[..2], "the call under 07 was not read");
     Ok(())
 }
