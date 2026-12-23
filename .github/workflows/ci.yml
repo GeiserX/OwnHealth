@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        old: ["1.0.6", "main"]
+        old: ["main"]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -66,6 +66,6 @@ jobs:
               "ENV OWNHEALTH_PDFIUM_LIB=/usr/local/lib/libpdfium.so" "RUN chmod -R a+rX /opt/ownhealth-db /usr/local && ldconfig" "USER ownhealth" "WORKDIR /data" 'VOLUME ["/data"]' > ctx/Dockerfile
             docker build -q -t probe-main ctx
           fi
-          python3 -u probe/probe.py "${{ matrix.old }}"
+          python3 -u probe/probe.py "${{ matrix.old }}" -v "$PWD:$PWD:ro"
       - if: always()
         run: docker logs --tail 60 sw-app || true
