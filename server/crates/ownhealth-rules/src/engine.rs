@@ -326,6 +326,11 @@ fn str_or<'a>(d: &'a Map<String, Value>, a: &str, b: &str) -> Option<&'a str> {
 }
 
 impl Finding {
+    /// Its site was not read: unknown, so no rule, badge or count rests on it.
+    pub fn unread(&self) -> bool {
+        ownhealth_genome::is_unread(self.call_state.as_deref())
+    }
+
     pub fn from_value(v: &Value) -> Finding {
         let empty = Map::new();
         let d = v.as_object().unwrap_or(&empty);
@@ -1377,7 +1382,7 @@ pub async fn evaluate_through(
         let wanted: BTreeSet<String> = str_list(rule.get("phenotypes")).iter().map(|p| phen(Some(p))).collect();
         let gene = rule.get("gene").map(|g| gene_key(&text(g)));
         for f in &ev.findings {
-            if f.gene != gene || !wanted.contains(&phen(f.phenotype.as_deref())) {
+            if f.unread() || f.gene != gene || !wanted.contains(&phen(f.phenotype.as_deref())) {
                 continue;
             }
             for drug in str_list(rule.get("drugs")) {
@@ -1412,6 +1417,7 @@ pub async fn evaluate_through(
         let hit = ev.findings.iter().any(|f| {
             f.gene.as_ref().is_some_and(|g| genes.contains(g))
                 && (cats.is_empty() || f.category.as_ref().is_some_and(|c| cats.contains(c)))
+                && !f.unread()
                 && (calls.is_empty() || f.call_state.as_ref().is_some_and(|c| calls.contains(c)))
                 && (phens.is_empty() || phens.contains(&phen(f.phenotype.as_deref())))
         });

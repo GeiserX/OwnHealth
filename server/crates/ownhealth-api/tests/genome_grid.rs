@@ -345,6 +345,51 @@ async fn an_e4_call_stays_hidden_in_the_grid_until_the_reader_asks_for_e4() -> R
     Ok(())
 }
 
+/// A finding whose site was not read is no result: the table lists it with its call state, no tile counts it.
+#[tokio::test]
+async fn a_tile_counts_no_finding_that_was_not_read() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    let person = Principal::session(fam.user("alex"), fam.household_id);
+    let alex = fam.profile("alex");
+    let mut tiles = Vec::new();
+    for state in ["alt", "no_call"] {
+        let mut facts = synthetic::alex_facts();
+        for f in facts["facts"].as_array_mut().into_iter().flatten() {
+            if f["gene"] == "CYP2C19" {
+                f["variants"] = json!([]);
+                f["value"]["call_state"] = json!(state);
+            }
+        }
+        let name = format!("{state}.json");
+        // the second file is a re-run of the first, so it replaces it
+        facts["provenance"]["generated_utc"] = json!(if state == "alt" {
+            "2026-10-02T09:15:00Z"
+        } else {
+            "2026-10-03T09:15:00Z"
+        });
+        synthetic::seed_genome(&mut c, &rt.blobs, fam.household_id, alex, &facts, &[], &name, None).await?;
+        let body = genome::overview(&rt, &person, "alex", None)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let listed = body["findings"].to_string().contains("CYP2C19");
+        assert!(listed, "{state}: the table lists the finding");
+        let tile = body["tiles"]
+            .as_array()
+            .and_then(|t| t.iter().find(|t| t["key"] == "pgx"))
+            .cloned()
+            .unwrap_or_default();
+        let count: usize = tile["value"].as_str().unwrap_or_default().parse()?;
+        tiles.push((count, tile["genes"].to_string().contains("CYP2C19")));
+    }
+    let read = tiles[0].0;
+    assert_eq!(tiles, [(read, true), (read - 1, false)]);
+    Ok(())
+}
+
 /// A gene box shows every HLA marker it read, so the box is Stale when any of them is: here the WGS
 /// call was made with the newest PharmCAT and CPIC, and a second HLA-B marker from a chip with an
 /// older PharmCAT.

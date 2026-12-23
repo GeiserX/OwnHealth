@@ -311,6 +311,7 @@ fn listed(r: &FindingRow, id: Uuid, reason: &str, at: &DateTime<Utc>) -> Value {
         "diplotype": r.diplotype,
         "phenotype": r.phenotype,
         "zygosity": r.zygosity,
+        "call_state": r.call_state,
         "condition": fact.get("condition").cloned().unwrap_or(Value::Null),
         "value": value,
         "evidence": r.evidence,

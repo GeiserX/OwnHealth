@@ -7,11 +7,18 @@ export interface GridRow {
 	diplotype: string | null;
 	phenotype: string | null;
 	markers: { marker: string; present: boolean | null }[];
+	/** Why a row the file holds for the gene is no call: its site was not read. */
+	call_state?: string | null;
 	coverage: { state: string; reason: string | null } | null;
 	sv_coverage?: { state: string; reason: string | null } | null;
 }
 
 type T = (key: string) => string;
+
+/** A finding whose site was not read is unknown, whatever result it carries (`is_unread` on the server). */
+export function isUnread(callState: string | null | undefined): boolean {
+	return callState === 'no_call' || callState === 'not_on_array' || callState === 'not_covered';
+}
 
 /**
  * A genome fact's phenotype term in the reader's language ("Rapid Metabolizer" -> "Metabolizador rápido"),
@@ -72,7 +79,7 @@ export function gridCall(r: GridRow, t: T): string {
 	if (r.status === 'not_assessed') {
 		// the gene was read, in whole or in part, and the file holds no call: the coverage says how far
 		const why = r.coverage?.reason;
-		if (r.coverage?.state === 'assessed') return t('gen_grid_no_finding');
+		if (r.coverage?.state === 'assessed') return isUnread(r.call_state) ? coverageText('not_assessed', r.call_state, t) : t('gen_grid_no_finding');
 		if (r.coverage?.state === 'partial') return coverageText('partial', why, t);
 		return why === 'not_in_coverage_map' ? t('gen_grid_not_in_map') : coverageText('not_assessed', why, t);
 	}
@@ -94,6 +101,7 @@ export interface ResultRow {
 	category: string;
 	diplotype?: string | null;
 	phenotype?: string | null;
+	call_state?: string | null;
 	zygosity?: string | null;
 	condition?: { name?: string | null } | null;
 	value?: Record<string, unknown> | null;
@@ -115,10 +123,11 @@ export function datasetsWithFiles<T extends { files: unknown[]; inputs: unknown[
 	return (datasets ?? []).filter((d) => d.files.length > 0 || d.inputs.length > 0);
 }
 
-/** The result cell of one finding. A refused PRS says so before anything its fact carries. */
+/** The result cell of one finding. A refused PRS, and a finding whose site was not read, say so before anything the fact carries. */
 export function resultCell(f: ResultRow, t: T, tf: TF): string {
 	const v = (k: string) => f.value?.[k] as string | number | boolean | string[] | undefined;
 	if (f.category === 'prs' && f.prs?.status === 'not_interpretable') return t('gen_prs_ni');
+	if (isUnread(f.call_state)) return [f.category === 'hla' ? v('marker') : null, t('gen_grid_not_assessed')].filter(Boolean).join(' · ');
 	if (f.diplotype || f.phenotype) return [f.diplotype, phenotypeText(f.phenotype, t)].filter(Boolean).join(' · ');
 	if (f.category === 'prs') return tf('i2_prs_pct', { p: String(v('percentile') ?? '—'), pop: String(v('most_similar_pop') ?? '') });
 	if (f.category === 'hla') return `${(v('alleles') as string[] | undefined)?.join(' · ') ?? ''} · ${v('marker')} ${markerWord(v('present'), t)}`;
@@ -199,7 +208,8 @@ const CONFIDENCE_RANK: Record<string, number> = { unconfirmed: 0, low: 1, medium
  * The table shows one row per HLA gene: the typing once, then every tested allele. The row keeps the lowest
  * confidence of its markers, reads `alt` when any marker is present, keeps `confirm_clinically` when any
  * finding requires it, unions `drugs`, and collects every distinct `evidence` level. Each marker keeps its own
- * source and typing; the row's own `value` is its first finding's. Every other finding passes unchanged, in its place.
+ * source and typing; the row's own `value` is its first finding's. A marker whose site was not read is neither
+ * present nor absent and brings no typing, drug or call state while another marker was read. Every other finding passes unchanged, in its place.
  */
 export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?: HlaMarker[]; hla_evidences?: string[] })[] {
 	const out: (F & { hla_markers?: HlaMarker[]; hla_evidences?: string[] })[] = [];
@@ -210,19 +220,21 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 			continue;
 		}
 		const v = f.value ?? {};
+		const unread = isUnread(f.call_state);
 		const marker: HlaMarker = {
 			id: f.id,
 			marker: String(v.marker ?? f.gene),
-			present: typeof v.present === 'boolean' ? v.present : null,
+			present: typeof v.present === 'boolean' && !unread ? v.present : null,
 			src: f.src,
-			alleles: Array.isArray(v.alleles) ? v.alleles.map(String) : []
+			alleles: Array.isArray(v.alleles) && !unread ? v.alleles.map(String) : []
 		};
 		const key = `${f.gene}|${f.sensitive ? 1 : 0}`;
 		const row = rows.get(key);
 		if (!row) {
 			const first = {
 				...f,
-				...(f.drugs ? { drugs: [...f.drugs] } : {}),
+				...(f.drugs ? { drugs: unread ? [] : [...f.drugs] } : {}),
+				...(unread ? { value: { ...v, alleles: [] } } : {}),
 				hla_markers: [marker],
 				hla_evidences: f.evidence ? [f.evidence] : []
 			};
@@ -238,9 +250,10 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 		const r: HlaLike = row;
 		if ((CONFIDENCE_RANK[f.confidence ?? ''] ?? 9) < (CONFIDENCE_RANK[r.confidence ?? ''] ?? 9)) r.confidence = f.confidence;
 		if (marker.present === true) r.call_state = 'alt';
+		else if (isUnread(r.call_state) && !unread) r.call_state = f.call_state;
 		if (f.confirm_clinically) r.confirm_clinically = true;
 		if (f.stale && !r.stale) r.stale = f.stale;
-		if (f.drugs?.length) {
+		if (f.drugs?.length && !unread) {
 			const drugs = [...(r.drugs ?? [])];
 			for (const d of f.drugs) if (!drugs.includes(d)) drugs.push(d);
 			r.drugs = drugs;

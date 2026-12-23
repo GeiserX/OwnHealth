@@ -765,6 +765,7 @@ async fn couple_carrier() -> anyhow::Result<Vec<Value>> {
         carried: genes.into_iter().map(|(g, c)| (g.to_string(), c)).collect(),
         other: Default::default(),
         unread: Default::default(),
+        not_called: Default::default(),
         unreadable: false,
         coverage: coverage
             .into_iter()

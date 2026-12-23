@@ -394,7 +394,8 @@ fn decision(m: &Map<String, Value>, l: &Map<String, Value>, as_of: NaiveDate) ->
     }
 }
 
-/// Genome rows: actionable PGx, and sensitive findings when the gate let them through. The title
+/// Genome rows: actionable PGx, and sensitive findings when the gate let them through; none whose site was
+/// not read. The title
 /// names the phenotype in the reader's language (`phenotype::words`); the finding keeps the term.
 fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Value> {
     findings
@@ -403,6 +404,7 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Valu
         .into_iter()
         .flatten()
         .filter_map(Value::as_object)
+        .filter(|f| !ownhealth_genome::is_unread(str_of(f, "call_state")))
         .filter(|f| {
             let pgx =
                 matches!(str_of(f, "category"), Some("pgx" | "hla")) && actionable_phenotype(str_of(f, "phenotype"));
