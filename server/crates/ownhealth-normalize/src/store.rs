@@ -540,13 +540,13 @@ pub fn matches_result(name: &str) -> bool {
     compares(name) || name == "edition"
 }
 
-/// The stored result a check of a held row names ([`matches_result`]). Its id is the last one in the detail,
-/// after any value the detail quotes.
+/// The stored result a check of a held row names ([`matches_result`]): the detail ends with its id. An id
+/// anywhere else is part of a value the detail quotes.
 pub fn matched_result(name: &str, detail: Option<&str>) -> Option<Uuid> {
-    detail
-        .filter(|_| matches_result(name))?
-        .rsplit(|c: char| !c.is_ascii_hexdigit() && c != '-')
-        .find_map(|word| Uuid::parse_str(word).ok())
+    let detail = detail.filter(|_| matches_result(name))?;
+    let detail = detail.strip_suffix(')').unwrap_or(detail);
+    let id = detail.len().checked_sub(uuid::fmt::Hyphenated::LENGTH)?;
+    Uuid::parse_str(detail.get(id..)?).ok()
 }
 
 /// [`matched_result`] of a check as it is stored.

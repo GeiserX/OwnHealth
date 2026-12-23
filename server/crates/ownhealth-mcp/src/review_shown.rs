@@ -264,7 +264,7 @@ async fn opens_documents_of(
         }
         // a relative a file import held on the local path: the same live file check (round 2,
         // finding 2)
-        ("fhir_unmapped", Some(_)) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
+        ("fhir_unmapped", _) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
         _ => match replaced_result(item) {
             Some(old) => ownhealth_normalize::observations_readable(conn, perm, &[old]).await,

@@ -739,7 +739,11 @@ async fn import_locked(
                     && let Some(old) = target
                     && (exact.is_none() || old.status == "provisional")
                 {
-                    amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
+                    let item = amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
+                    // compared here only by the normalizer, like an archive row
+                    let others = normalizer_matches(&mut *conn, &input).await?;
+                    let matches = stored_matches(Vec::new(), &[], &cand.observation, others, Vec::new(), &cand.checks);
+                    keep_matches(&mut *conn, Some(item), &matches).await?;
                     summary.queued += 1;
                     bump(&mut summary, "amended_value");
                     continue;
@@ -1334,7 +1338,7 @@ pub(crate) async fn same_fact_checks(
     Ok(checks)
 }
 
-/// One check for each stored result a held row matches (`STORED_MATCHES`): the facts that may be its own (`same`),
+/// One check of each kind for each stored result a held row matches (`STORED_MATCHES`): the facts that may be its own (`same`),
 /// the other values of its `day`, the results the normalizer compared it with (`others`), any other its `own`
 /// checks name, and what an earlier edition holds. Each is worded from the row and that result alone, and
 /// the order never depends on which others there are, so the ones a reviewer may read are what the card
@@ -1352,7 +1356,8 @@ pub(crate) fn stored_matches(
     let once = |checks: Vec<Check>| {
         let mut told = BTreeSet::new();
         checks.into_iter().filter(move |check| {
-            ownhealth_normalize::matched_result(&check.name, check.detail.as_deref()).is_some_and(|id| told.insert(id))
+            ownhealth_normalize::matched_result(&check.name, check.detail.as_deref())
+                .is_some_and(|id| told.insert((id, check.name.clone())))
         })
     };
     let results = same.into_iter().chain(day).chain(others).chain(own).collect();

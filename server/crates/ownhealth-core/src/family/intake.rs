@@ -2127,14 +2127,17 @@ pub async fn held_relative_opens(
     if item.kind != "fhir_unmapped" || item.payload.get("projection").and_then(Value::as_str) != Some("family_member") {
         return Ok(true);
     }
-    let Some(doc) = item.document_id else {
-        return Ok(true);
-    };
     let own = perm.own_only();
     if item.profile_id.is_some_and(|p| p != own.profile.id) {
         return Ok(false);
     }
-    Ok(file_shows(&mut *conn, &own, doc).await? && replaced_relative_shows(conn, &own, item).await?)
+    // an item that lost its file (moved, then deleted with the other profile) still names the relative
+    if let Some(doc) = item.document_id
+        && !file_shows(&mut *conn, &own, doc).await?
+    {
+        return Ok(false);
+    }
+    replaced_relative_shows(conn, &own, item).await
 }
 
 /// Whether the relative a held one would replace shows to `own`, in its later versions too (issue 551): the
