@@ -333,3 +333,72 @@ async fn brief_search_only_reads_citations_near_the_latest_wearable_day() -> R {
         .err();
     Ok(())
 }
+
+/// The source ids the newest audit row of `tool` holds.
+async fn audited(w: &World, tool: &str) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar::<_, Option<Vec<String>>>(
+        "select src_ids from audit_event where tool = $1 and result_kind = 'ok' order by ts desc, id desc limit 1",
+    )
+    .bind(tool)
+    .fetch_one(&w.db.pool)
+    .await?
+    .unwrap_or_default())
+}
+
+/// A day two exports share cites the newer one in `src` and the earlier one in `based_on`. The audit log
+/// and the card of a later proposal name both, whichever form the call names the profile in (issue 557).
+#[tokio::test]
+async fn both_exports_of_a_shared_day_are_audited_and_reach_a_later_proposal() -> R {
+    let w = world().await?;
+    let _ = seed(&w).await?;
+    let both = ["src_cite_export_a".to_string(), "src_cite_export_b".to_string()];
+    let shared = day(4).to_string();
+    for by_handle in [false, true] {
+        // its own token, so a proposal's context holds only what this form of call read
+        let token = w.tok().await?;
+        let profile = if by_handle {
+            w.handle(&token, "alex").await?
+        } else {
+            "alex".to_string()
+        };
+        let c = w.connect_real(&token).await?;
+        for (tool, args) in [
+            (
+                "search_observations",
+                json!({"profile": profile, "query": "steps", "category": "wearable", "detail": "full",
+                       "from": shared, "to": shared}),
+            ),
+            (
+                "get_wearables",
+                json!({"profile": profile, "view": "series", "metric": "steps", "from": shared, "to": shared}),
+            ),
+        ] {
+            let answer = c.call(tool, args).await?;
+            assert!(!answer.is_error, "{}", answer.raw);
+            assert!(
+                dumps(&answer.sc).contains("\"based_on\""),
+                "the day must cite both exports: {}",
+                answer.sc
+            );
+            let mut srcs = audited(&w, tool).await?;
+            srcs.sort();
+            assert_eq!(srcs, both, "{tool}, by handle: {by_handle}");
+        }
+        let r = c
+            .call(
+                "propose",
+                json!({"profile": profile, "kind": "note", "payload": {"text": "Revisar los pasos de ese día."}}),
+            )
+            .await?;
+        assert!(!r.is_error, "{}", r.raw);
+        let mut context: Vec<String> = sqlx::query_scalar::<_, Option<Vec<String>>>(
+            "select context_src_ids from review_item where kind = 'agent_proposal' order by created_at desc limit 1",
+        )
+        .fetch_one(&w.db.pool)
+        .await?
+        .unwrap_or_default();
+        context.sort();
+        assert_eq!(context, both, "by handle: {by_handle}");
+    }
+    Ok(())
+}
