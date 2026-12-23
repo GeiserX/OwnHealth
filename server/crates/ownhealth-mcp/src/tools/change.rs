@@ -65,6 +65,8 @@ pub(super) fn change_date(
     fields: Option<&Map<String, Value>>,
     previous: Option<&Map<String, Value>>,
 ) -> Option<chrono::NaiveDate> {
+    use crate::v2_contract as v2;
+
     let timing = [fields, previous].into_iter().flatten().find_map(|f| f.get("timing"))?;
     match timing["effective_at"].as_str() {
         Some(at) => v2::instant(at).map(|at| at.date_naive()),

@@ -974,8 +974,10 @@ async fn observation_input(
         obs.interpretation = None;
     }
     // a range with a band for pregnancy judges no result of a date a pregnancy covers, for any sex but
-    // male; the sex is read with the pregnancy, so the stored checks depend on neither
+    // male; the sex is read with the pregnancy, so the stored checks depend on neither. A range kept
+    // as evidence only judges nothing on any date
     let banded = old.is_some()
+        && !obs.ref_basis.as_ref().is_some_and(|basis| basis.inactive)
         && ownhealth_normalize::pregnancy_band_could_judge(
             obs.printed_ref_range.as_deref(),
             obs.ref_basis.as_ref(),

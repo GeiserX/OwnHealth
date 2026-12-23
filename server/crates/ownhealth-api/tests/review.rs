@@ -6740,42 +6740,41 @@ async fn a_change_card_shows_the_unassessed_checks_to_a_reviewer_without_read_se
 
 /// One correction of a result on Carmen's profile that an agent of Alex's, with every scope the
 /// checks need, sends through `propose_change`: the id of its review item and the checks the agent
-/// was answered with. The result, of `source_kind`, is new for each call: 18 on 2026-04-10 with a range
-/// for women beside one for pregnancy.
-async fn propose_on_carmen(a: &App, source_kind: &str, fields: Value) -> anyhow::Result<(Uuid, Value)> {
+/// was answered with. The result is new for each call: 18 on 2026-04-10 with a range for women beside
+/// one for pregnancy, and what `row` says of it.
+async fn propose_on_carmen(a: &App, row: Value, fields: Value) -> anyhow::Result<(Uuid, Value)> {
     use axum::body::Body;
     use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use tower::ServiceExt as _;
 
+    let scopes = [&CARD_FULL[..], &["write:propose"]].concat();
+    alex_on_carmen(a, &scopes).await?;
     let (alex, carmen) = (a.family.user("alex"), a.family.profile("carmen"));
     let mut c = a.conn().await?;
     let group = format!("synthetic_banded_{}", Uuid::new_v4().simple());
-    let row = ObservationIn::from_json(json!({
-        "profile_id": carmen, "category": "laboratory", "source_kind": source_kind,
+    let mut seeded = json!({
+        "profile_id": carmen, "category": "laboratory", "source_kind": "clinical",
         "printed_name": group, "printed_value": "18", "printed_unit": "mg/dL",
         "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
         "alias_group": group, "derivation_version": "test",
         "effective_at": "2026-04-10T12:00:00Z"
-    }))?;
+    });
+    if let (Value::Object(seeded), Value::Object(row)) = (&mut seeded, row) {
+        seeded.extend(row);
+    }
+    let row = ObservationIn::from_json(seeded)?;
     let src = SrcRef::New(SrcIn::manual(Some(alex)));
     let stored = commit_observation(&mut c, &row, &src, CommitOptions::new("person"))
         .await?
         .id;
-    let scopes = [
-        "read:summary",
-        "read:labs",
-        "read:vitals",
-        "read:sensitive",
-        "write:propose",
-    ];
     let token = ownhealth_auth::tokens::create_token(
         &mut c,
         &ownhealth_auth::tokens::TokenIn {
             user_id: alex,
             label: "synthetic-proposer",
             profile_ids: vec![carmen],
-            scopes: scopes.map(String::from).to_vec(),
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
             default_profile: None,
             days: 30,
             identity_mode: "full",
@@ -6852,12 +6851,10 @@ const CARD_FULL: [&str; 4] = ["read:summary", "read:labs", "read:vitals", "read:
 #[tokio::test]
 async fn a_change_card_warns_of_a_pregnancy_recorded_after_the_proposal() -> R {
     let a = app().await?;
-    alex_on_carmen(&a, &CARD_FULL).await?;
     let warning = json!([{"code": "range_parse", "severity": "warning"}]);
-    let (covered, told) = propose_on_carmen(&a, "clinical", json!({"value": "22"})).await?;
+    let (covered, told) = propose_on_carmen(&a, json!({}), json!({"value": "22"})).await?;
     assert_eq!(told, json!([]), "no pregnancy is recorded yet");
-    let (moved, _) =
-        propose_on_carmen(&a, "clinical", json!({"value": "22", "timing": {"date": "2025-06-20"}})).await?;
+    let (moved, _) = propose_on_carmen(&a, json!({}), json!({"value": "22", "timing": {"date": "2025-06-20"}})).await?;
     assert_eq!(card_checks(&a, covered, &CARD_FULL).await?, json!([]));
     assert_eq!(card_checks(&a, covered, &CARD_LAB).await?, json!([]));
 
@@ -6885,10 +6882,9 @@ async fn a_change_card_drops_the_warning_of_a_retracted_pregnancy() -> R {
     use ownhealth_core::health_log::{self as log, kinds};
     let a = app().await?;
     let carmen = a.family.profile("carmen");
-    alex_on_carmen(&a, &CARD_FULL).await?;
     carmen_pregnancy(&a).await?;
     let warning = json!([{"code": "range_parse", "severity": "warning"}]);
-    let (item, told) = propose_on_carmen(&a, "clinical", json!({"value": "22"})).await?;
+    let (item, told) = propose_on_carmen(&a, json!({}), json!({"value": "22"})).await?;
     assert_eq!(told, warning);
     assert_eq!(card_checks(&a, item, &CARD_FULL).await?, warning);
     assert_eq!(card_checks(&a, item, &CARD_LAB).await?, json!([]));
@@ -6912,13 +6908,25 @@ async fn a_change_card_drops_the_warning_of_a_retracted_pregnancy() -> R {
 #[tokio::test]
 async fn a_change_card_without_a_date_does_not_warn_of_a_pregnancy_nobody_recorded() -> R {
     let a = app().await?;
-    alex_on_carmen(&a, &CARD_FULL).await?;
     let (item, told) = propose_on_carmen(
         &a,
-        "self_reported",
+        json!({"source_kind": "self_reported"}),
         json!({"value": "22", "category": "vital", "range": "Women: 15 - 26; Pregnancy: 12 - 20"}),
     )
     .await?;
+    assert_eq!(told, json!([]));
+    assert_eq!(card_checks(&a, item, &CARD_FULL).await?, json!([]));
+    Ok(())
+}
+
+/// A range kept as evidence only (its bounds and its text are on different scales) judges nothing, so
+/// a recorded pregnancy adds no warning to the card of a correction that keeps it.
+#[tokio::test]
+async fn a_change_card_does_not_warn_about_a_range_that_judges_nothing() -> R {
+    let a = app().await?;
+    carmen_pregnancy(&a).await?;
+    let inactive = json!({"ref_basis": {"source": "printed", "unit": "mg/dL", "lang": "en", "inactive": true}});
+    let (item, told) = propose_on_carmen(&a, inactive, json!({"value": "22"})).await?;
     assert_eq!(told, json!([]));
     assert_eq!(card_checks(&a, item, &CARD_FULL).await?, json!([]));
     Ok(())
