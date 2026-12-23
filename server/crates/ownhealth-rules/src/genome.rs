@@ -53,7 +53,14 @@ fn installed() -> Option<Arc<dyn GenomeSource>> {
 }
 
 /// `genome.list_findings(gate=Gate(include_sensitive=False, minor=minor), min_evidence="E2", as_of=...)`.
-pub async fn list_findings(conn: &mut PgConnection, profile_id: Uuid, minor: bool, as_of: NaiveDate) -> Result<Value> {
+/// `for_backup`: see [`FindingsQuery::for_backup`].
+pub async fn list_findings(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    minor: bool,
+    as_of: NaiveDate,
+    for_backup: bool,
+) -> Result<Value> {
     #[cfg(feature = "testing")]
     if let Some(s) = installed() {
         return s.list_findings(conn, profile_id, minor, as_of).await;
@@ -62,6 +69,7 @@ pub async fn list_findings(conn: &mut PgConnection, profile_id: Uuid, minor: boo
     let q = FindingsQuery {
         min_evidence: Some("E2"),
         as_of: Some(as_of),
+        for_backup,
         ..FindingsQuery::default()
     };
     ownhealth_genome::list_findings(conn, profile_id, &gate, &q).await

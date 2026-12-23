@@ -126,6 +126,10 @@ pub struct FindingsQuery<'a> {
     /// The instant the store is read as of: a dataset imported after it is not yet on file. None reads
     /// it as of the end of the `as_of` day.
     pub known_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Read as every release before #561 did: `withheld_minor` counts what the minor rule keeps back, and a
+    /// hidden copy of a finding can win over one that shows. Only for the hash in a backup's manifest
+    /// (`ownhealth_rules::backup_hash`), never for an answer, a page or a stored state.
+    pub for_backup: bool,
 }
 
 /// Gated findings with evidence, confidence, call_state and src; coverage first for a gene query.

@@ -243,17 +243,15 @@ pub async fn build_state(
     Ok(build_with_evaluation(conn, profile_id, as_of, known_at).await?.0)
 }
 
-/// The hash of a profile's state for a backup's manifest. It is the `state_hash`, except for a minor: there it
-/// covers how many findings the minor rule keeps back, as every release wrote it before #561, so a backup from
-/// an older release still verifies. The number stays out of `state_hash`, which a guardian and an agent see.
-/// Only the backup, and the check of one, may call this.
+/// The hash of a profile's state for a backup's manifest. It is taken from the state as every release before
+/// #561 built it, so a backup from an older release still verifies. For a minor that state counts the findings
+/// the minor rule keeps back, so its hash differs from the `state_hash` that a guardian and an agent see. Only
+/// the backup, and the check of one, may call this. The state it stores is the one that shows.
 pub async fn backup_hash(conn: &mut PgConnection, profile_id: Uuid, as_of: NaiveDate) -> Result<String> {
-    let (_, mut ev) = build_with_evaluation(&mut *conn, profile_id, as_of, None).await?;
-    if ev.genome_withheld_minor != 0 {
-        ev.genome_withheld_minor =
-            ownhealth_genome::findings::hidden_by_minor_rule(&mut *conn, profile_id, as_of).await?;
-    }
-    state_hash(&body_from(&ev, &*load_pack()?))
+    build_state(&mut *conn, profile_id, as_of, None).await?;
+    let pack = load_pack()?;
+    let ev = engine::evaluate_for_backup(&mut *conn, profile_id, as_of, &pack).await?;
+    Ok(state_hash(&body_from(&ev, &pack))?)
 }
 
 /// Localized text, unit preference and redaction, applied after hashing (never changes the hash).

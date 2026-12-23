@@ -226,20 +226,6 @@ async fn rows_of(
     Ok(dedupe(rows))
 }
 
-/// How many findings the minor rule keeps back on `as_of`. Only the hash in a backup's manifest reads this
-/// (`ownhealth_rules::backup_hash`): the number must not reach an answer, a page or a stored state.
-pub async fn hidden_by_minor_rule(conn: &mut PgConnection, profile_id: Uuid, as_of: NaiveDate) -> Result<i64> {
-    let known_at = as_of_bound(Some(as_of));
-    let datasets = current_datasets(&mut *conn, profile_id, known_at).await?;
-    let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    let gate = Gate::new(false, true);
-    let rows = dedupe(visible_rows(&mut *conn, profile_id, known_at).await?);
-    let hidden = rows
-        .iter()
-        .filter(|r| ids.contains(&r.dataset_id) && withheld_reason(r, &gate) == Some("minor"));
-    Ok(hidden.count() as i64)
-}
-
 /// The current rows of the profile's finding `fact_id`, withdrawn or not, ungated: what a withdrawal or a
 /// restore acts on. A superseded row, or one of a retracted dataset, is not among them.
 pub async fn current_rows_of(conn: &mut PgConnection, profile_id: Uuid, fact_id: &str) -> Result<Vec<FindingRow>> {
@@ -1025,7 +1011,7 @@ pub async fn collect_findings(
     let datasets = current_datasets(&mut *conn, profile_id, known_at).await?;
     let mut result = Findings {
         db_versions: json!({}),
-        withheld_minor: i64::from(gate.minor),
+        withheld_minor: i64::from(gate.minor && !q.for_backup),
         ..Default::default()
     };
     let Some(newest) = datasets.first() else {
@@ -1050,14 +1036,22 @@ pub async fn collect_findings(
 
     let mut shown = Vec::new();
     let mut has_call = false;
-    for r in rows_of(&mut *conn, profile_id, known_at, &ids, gate).await? {
+    let rows = if q.for_backup {
+        // the order before #561: a hidden or retracted copy can win here, and then the finding does not show
+        let mut rows = dedupe(visible_rows(&mut *conn, profile_id, known_at).await?);
+        rows.retain(|r| ids.contains(&r.dataset_id));
+        rows
+    } else {
+        rows_of(&mut *conn, profile_id, known_at, &ids, gate).await?
+    };
+    for r in rows {
         if let Some(g) = &want_gene
             && r.gene.as_deref().unwrap_or_default().to_uppercase() != *g
         {
             continue;
         }
-        // a row the minor rule keeps back is not among them: the answer is the one of a child whose file does
-        // not hold this result
+        // a row the minor rule keeps back is not among them, except for a backup: the answer is the one of a
+        // child whose file does not hold this result
         let why = withheld_reason(&r, gate);
         // read before every filter: a call the filters or the gate hide is still a call. A row that was not
         // read is none, but a hidden one is not told apart: that would say something of a hidden result
@@ -1073,6 +1067,10 @@ pub async fn collect_findings(
             && !result.withheld_genes.contains(&g)
         {
             result.withheld_genes.push(g);
+        }
+        if why == Some("minor") {
+            result.withheld_minor += 1;
+            continue;
         }
         if why.is_some() {
             result.withheld_sensitive += 1;
