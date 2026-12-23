@@ -1436,6 +1436,21 @@ pub(crate) async fn withhold_alerts(conn: &mut PgConnection, events: &[Uuid], mi
     Ok(())
 }
 
+/// Whether the minor rule applies to the person today.
+pub async fn is_minor_now(conn: &mut PgConnection, profile: &Profile) -> Result<bool> {
+    Ok(profile.is_minor(today(), majority(&mut *conn, profile.household_id).await?))
+}
+
+/// The ids among `findings` that the minor rule does not keep back, in their order.
+pub async fn shown_to_a_minor(conn: &mut PgConnection, findings: &[Uuid]) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "select id from genome_finding where id = any($1) and not (sensitive or adult_onset or carrier) order by id",
+    )
+    .bind(findings)
+    .fetch_all(conn)
+    .await?)
+}
+
 /// The payload of a ClinVar alert as a reader of `profile` may have it, or None when the alert does not
 /// show. For a minor, an alert about a change the minor rule keeps back would say that a result is hidden
 /// (#561), so it does not show: not in a list, a count or a decision. This is decided on each read and
@@ -1445,7 +1460,7 @@ pub(crate) async fn withhold_alerts(conn: &mut PgConnection, events: &[Uuid], mi
 pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &Profile) -> Result<Option<Value>> {
     let aom = majority(&mut *conn, profile.household_id).await?;
     let minor = profile.is_minor(today(), aom);
-    if !minor && !profile.is_minor(item.created_at.date_naive(), aom) {
+    if !minor && item.payload["withheld"] != true {
         return Ok(Some(item.payload.clone()));
     }
     let event: Option<(Uuid, bool, bool)> = sqlx::query_as(
@@ -1466,8 +1481,11 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
     let Some((id, sensitive, unconfirmed)) = event else {
         return Ok((!minor).then_some(payload));
     };
-    // raised while the rule kept it back, so worded as withheld: from now on only the switch withholds it
-    if payload["withheld"] == true && !(sensitive && !profile.genome_sensitive_ui) {
+    // Worded as withheld because the rule kept it back: from now on only the switch withholds it. The age of
+    // majority is a setting, so the day the alert was raised cannot say whether the rule applied then. An
+    // adult's alert about a sensitive change keeps the words it was raised with.
+    let raised_for_a_minor = profile.is_minor(item.created_at.date_naive(), aom);
+    if payload["withheld"] == true && (!sensitive || (profile.genome_sensitive_ui && raised_for_a_minor)) {
         payload["event_id"] = json!(id);
         payload["withheld"] = json!(false);
         payload["unconfirmed"] = json!(unconfirmed);

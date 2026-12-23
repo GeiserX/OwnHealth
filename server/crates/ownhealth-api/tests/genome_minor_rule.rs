@@ -108,7 +108,17 @@ impl Env {
         // Sam only reads here: an id that does not exist and a hidden alert get one answer from a reader too
         set_grant(&mut c, self.fam.user("sam"), lucia, "viewer", None, None, None).await?;
         let (house, name) = (self.fam.household_id, "genome-facts.json");
-        synthetic::seed_genome(&mut c, &self.rt.blobs, house, lucia, &doc, &[], name, None).await?;
+        let (_, summary) = synthetic::seed_genome(&mut c, &self.rt.blobs, house, lucia, &doc, &[], name, None).await?;
+        // the import that read the file, with its count of every fact
+        sqlx::query(
+            "insert into job (kind, payload, state, result) values ('import.genome_facts', \
+             jsonb_build_object('profile_id', $1::text, 'filename', $2::text), 'done', $3)",
+        )
+        .bind(lucia.to_string())
+        .bind(name)
+        .bind(summary.to_value())
+        .execute(&mut *c)
+        .await?;
         if !hidden {
             return Ok(());
         }
@@ -197,6 +207,15 @@ impl Env {
         .bind(i32::try_from(years_ago)?)
         .execute(&self.db.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn majority(&self, age: i32) -> R {
+        sqlx::query("insert into household_setting (household_id, key, value) values ($1, 'age_of_majority', $2)")
+            .bind(self.fam.household_id)
+            .bind(json!(age))
+            .execute(&self.db.pool)
+            .await?;
         Ok(())
     }
 
@@ -358,6 +377,44 @@ impl Env {
             let r = genome::restore_finding(rt, &who, "lucia", &id, Uuid::nil()).await;
             out.push((format!("restore {what}"), json!(format!("{r:?}"))));
         }
+        // the import of the file, and what its retraction names: last, because the file is gone after it
+        let doc: String =
+            sqlx::query_scalar("select result->>'document_id' from job where kind = 'import.genome_facts'")
+                .fetch_one(&self.db.pool)
+                .await?;
+        let (status, jobs) = self.app("alex", None, "/api/jobs").await?;
+        assert_eq!(status, StatusCode::OK, "{jobs}");
+        let imports = jobs["jobs"].as_array().into_iter().flatten();
+        let import = imports.into_iter().find(|j| j["kind"] == "import.genome_facts");
+        let import = import.cloned().unwrap_or_default();
+        assert_eq!(import["result"]["document_id"], json!(doc), "{jobs}");
+        let shown = json!([
+            import["state"],
+            import["filename"],
+            import["last_error"],
+            import["result"]
+        ]);
+        out.push((
+            "import of the file".into(),
+            json!(shown.to_string().replace(&doc, "doc")),
+        ));
+        let why = json!({"reason": "a made-up reason"});
+        let (status, said) = self
+            .app("alex", Some(why), &format!("/api/documents/{doc}/retract"))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let named = said["retracted_records"].as_object().cloned().unwrap_or_default();
+        let named: Vec<(String, usize)> = named
+            .into_iter()
+            .map(|(k, ids)| (k, ids.as_array().map_or(0, Vec::len)))
+            .collect();
+        assert!(!named.is_empty(), "{said}");
+        out.push(("records the retraction names".into(), json!(named)));
+        let kept: i64 =
+            sqlx::query_scalar("select count(*) from genome_finding where status in ('current', 'provisional')")
+                .fetch_one(&self.db.pool)
+                .await?;
+        assert_eq!(kept, 0, "the retraction takes the hidden findings too");
         Ok(out.into_iter().map(|(k, v)| (k, same_words(v))).collect())
     }
 }
@@ -487,6 +544,20 @@ async fn a_hidden_alert_of_a_child_shows_once_the_child_is_of_age() -> R {
         e.switch("lucia", true).await?;
         assert_eq!(e.alerts("lucia").await?, [CHANGED], "{flag}");
     }
+    Ok(())
+}
+
+/// The household lowers its age of majority: the alert was raised while the rule kept it back, and the day it was
+/// raised no longer says so. Its words follow the normal rules all the same.
+#[tokio::test]
+async fn a_lower_age_of_majority_ends_the_withheld_words() -> R {
+    let e = env().await?;
+    e.child(false).await?;
+    e.born("lucia", 17).await?;
+    e.alert(e.event("lucia", "carrier").await?, true).await?;
+    assert_eq!(e.alerts("lucia").await?, Vec::<String>::new());
+    e.majority(16).await?;
+    assert_eq!(e.alerts("lucia").await?, [CHANGED]);
     Ok(())
 }
 
