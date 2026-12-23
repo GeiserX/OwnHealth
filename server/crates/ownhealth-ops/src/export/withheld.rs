@@ -408,8 +408,10 @@ impl Withheld {
         }
         for (start, _) in text.match_indices("doc_") {
             if let Some((day, _)) = text[start + 4..].split_once('_')
+                && day.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 && let from = start + 4 + day.len() + 1
                 && let Some(hex) = text.get(from..from + 8)
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
                 && let Ok(first) = u32::from_str_radix(hex, 16)
                 && self.documents.iter().any(|id| id.as_fields().0 == first)
             {
@@ -444,10 +446,12 @@ impl Withheld {
         match v {
             Value::Object(columns) if !whole => {
                 for column in columns.values_mut() {
-                    if self.forget_inside(column, keyed) {
-                        *column = match column.as_str() {
-                            Some(text) if text.parse::<Uuid>().is_err() => json!(""),
-                            _ => Value::Null,
+                    if self.forget_inside(column, keyed)
+                        && let Some(text) = column.as_str()
+                    {
+                        *column = match text.parse::<Uuid>() {
+                            Ok(_) => Value::Null,
+                            Err(_) => json!(""),
                         };
                     }
                 }
@@ -458,7 +462,7 @@ impl Withheld {
         }
     }
 
-    /// True when `v` itself is only the name of a closed file.
+    /// True when `v` itself is only the name of a closed file, or held nothing else.
     fn forget_inside(&self, v: &mut Value, keyed: bool) -> bool {
         match v {
             Value::String(text) => {
@@ -476,9 +480,15 @@ impl Withheld {
                 kept.push_str(&text[end..]);
                 *text = kept;
             }
-            Value::Array(items) => items.retain_mut(|item| !self.forget_inside(item, keyed)),
+            Value::Array(items) => {
+                let before = items.len();
+                items.retain_mut(|item| !self.forget_inside(item, keyed));
+                return before > 0 && items.is_empty();
+            }
             Value::Object(fields) => {
-                fields.retain(|key, field| self.mentions(key, keyed).is_empty() && !self.forget_inside(field, keyed))
+                let before = fields.len();
+                fields.retain(|key, field| self.mentions(key, keyed).is_empty() && !self.forget_inside(field, keyed));
+                return before > 0 && fields.is_empty();
             }
             _ => {}
         }
@@ -586,10 +596,19 @@ impl Withheld {
         }
         let change = row["kind"] == MCP_CHANGE_KIND;
         let nothing_read = row["context_documents"].as_array().is_none_or(Vec::is_empty);
+        // The ids a change read, or requires, say which files its handles mean. An older one with a
+        // label and without those ids does not show in the app either.
+        if change
+            && nothing_read
+            && row
+                .pointer("/payload/draft/fields/label_document_id")
+                .and_then(Value::as_str)
+                .is_some_and(|label| self.names_document(label))
+        {
+            return None;
+        }
         let stored = row.clone();
-        // the ids a change read say which files its handles mean; an older one without them does not
-        // show in the app either
-        self.forget_documents(&mut row, false, !change || nothing_read);
+        self.forget_documents(&mut row, false, !change);
         if change && row != stored {
             return None;
         }
@@ -695,6 +714,8 @@ mod tests {
             open.to_string(),
             "doc_2026-05-01_00000008".into(),
             "2026-05-01T10:00:00.000000+00:00".into(),
+            "See doc_info for ref_00000007".into(),
+            "doc_undated_+0000007".into(),
             "Synthetic é-é-é-é-é words with - hyphens".into(),
         ] {
             assert!(!withheld.names_document(&other), "{other}");
@@ -703,6 +724,7 @@ mod tests {
             "document_id": closed, "body": format!("https://example.invalid/{closed}"),
             "text": format!("Read {closed}, then {open}."),
             "flags": {"parent_document": closed, "read": [closed, open], "pages": 2},
+            "note": [{"text": format!("export-{closed}")}],
         });
         let mut resource = row.clone();
         withheld.forget_documents(&mut row, false, true);
@@ -710,7 +732,7 @@ mod tests {
         let flags = json!({"read": [open], "pages": 2});
         assert_eq!(
             row,
-            json!({"document_id": null, "body": "", "text": text, "flags": flags})
+            json!({"document_id": null, "body": "", "text": text, "flags": flags, "note": []})
         );
         withheld.forget_documents(&mut resource, true, true);
         assert_eq!(resource, json!({"text": text, "flags": flags}));

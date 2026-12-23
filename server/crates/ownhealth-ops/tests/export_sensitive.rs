@@ -812,6 +812,12 @@ async fn no_part_of_a_row_names_a_closed_file() -> R {
         "based_on": based_on,
         "text": format!("Read {closed}, record_document_synthetic and more"),
     });
+    // a relative's change says in `required_documents` which file its handle means
+    let attached = json!({
+        "text": "Synthetic attachment",
+        "required_documents": [open],
+        "draft": {"fields": {"attach_document_ids": ["record_document_synthetic"]}},
+    });
     let keyed =
         json!({"text": "Synthetic keyed", "draft": {"fields": {"label_document_id": "record_document_synthetic"}}});
     for (kind, payload, read) in [
@@ -819,6 +825,7 @@ async fn no_part_of_a_row_names_a_closed_file() -> R {
         ("mcp_change", label(open), None),
         ("mcp_change", label(closed), None),
         ("mcp_change", keyed, None),
+        ("mcp_change", attached.clone(), None),
     ] {
         sqlx::query(
             "insert into review_item (household_id, profile_id, kind, payload, context_documents) \
@@ -865,11 +872,16 @@ async fn no_part_of_a_row_names_a_closed_file() -> R {
     }
     let mut items = rows(&archive, "review_item")?;
     items.sort_by_key(|item| item["kind"].to_string());
-    assert_eq!(items.len(), 2, "one proposal and one change stay: {items:?}");
+    assert_eq!(items.len(), 3, "one proposal and two changes stay: {items:?}");
     assert_eq!(items[0]["payload"]["based_on"], json!([open, handle(open), line]));
     assert_eq!(items[0]["payload"]["text"], "Read ,  and more");
     assert_eq!(items[0]["context_documents"], Value::Null);
-    assert_eq!(items[1]["payload"], label(open));
+    for change in [label(open), attached] {
+        assert!(
+            items[1..].iter().any(|item| item["payload"] == change),
+            "gone: {change}"
+        );
+    }
     assert_eq!(rows(&archive, "state_snapshot")?[0]["body"], json!({"read": [open]}));
     let files = rows(&archive, "document")?;
     let flags = files
@@ -890,7 +902,7 @@ async fn no_part_of_a_row_names_a_closed_file() -> R {
         assert_eq!(source.get(place), None, "a place in the closed file shows: {place}");
     }
     let full = e.archive(ExportReach::FULL).await?;
-    assert_eq!(rows(&full, "review_item")?.len(), 4);
+    assert_eq!(rows(&full, "review_item")?.len(), 5);
     assert!(text(&full).contains(&format!("export.xml#{closed}")));
     Ok(())
 }
@@ -964,7 +976,8 @@ async fn the_mark_of_a_cycle_file_covers_only_its_cycle_records() -> R {
     // a file derived from sensitive readings carries the same mark, and another file names it
     let derived = docs[3];
     sqlx::query(
-        "with source as (insert into wearable_source (profile_id, provider) values ($1, 'derived_csv') returning id) \
+        "with source as (insert into wearable_source (profile_id, provider, external_id) \
+         values ($1, 'derived_csv', 'synthetic') returning id) \
          insert into wearable_derivation (profile_id, source_id, document_id, method_key, method_version, timezone, \
          boundary, providers, sensitive) \
          select $1, id, $2, 'synthetic', '1', 'UTC', 'day', '{oura}', true from source",
