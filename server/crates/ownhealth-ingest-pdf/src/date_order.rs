@@ -12,14 +12,16 @@ use ownhealth_core::acceptance::{Check, auto_accept, failed_reasons};
 use ownhealth_core::dedup::{ObservationMatch, match_observation};
 use ownhealth_core::observations::ObservationIn;
 use ownhealth_core::provenance::region_label;
-use ownhealth_core::review::{PRECISION_KEY, ReviewItem, put_precision};
+use ownhealth_core::review::{HIDDEN_CHECKS, PRECISION_KEY, ReviewItem, put_precision};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
 use crate::classify::{Classification, DateOrder, PrintedDates, order_matters};
-use crate::import::{date_check, duplicate, printed_timing, same_value};
+use crate::import::{
+    MAYBE_SAME, OldObs, date_check, day_results, latest_conflict, match_check, matches_for_card, printed_timing,
+};
 
 /// The key under `document.flags`.
 pub const FLAG: &str = "date_order";
@@ -242,8 +244,12 @@ pub async fn set_date_order(
             .or(item.row_conf.map(f64::from))
             .unwrap_or(0.0);
         // the import's dedup at the new date: a result already stored for it waits for a person
-        if let Some(check) = stored_for_date(&mut *conn, &obs, provider.as_deref(), time_known, document_id).await? {
-            checks.push(check);
+        let day = day_results(&mut *conn, &obs, document_id).await?;
+        checks.extend(stored_for_date(&mut *conn, &obs, provider.as_deref(), time_known, &day).await?);
+        payload.shift_remove(HIDDEN_CHECKS);
+        let matches = matches_for_card(&checks, &day, &obs);
+        if !matches.is_empty() {
+            payload.insert(HIDDEN_CHECKS.into(), serde_json::to_value(&matches)?);
         }
         let decision = auto_accept(row_conf, &checks, &allowance, &identity, threshold);
         let visible = may_see(&item);
@@ -290,39 +296,20 @@ async fn stored_for_date(
     obs: &ObservationIn,
     provider: Option<&str>,
     time_known: bool,
-    document_id: Uuid,
+    day: &[OldObs],
 ) -> Result<Option<Check>> {
-    match match_observation(&mut *conn, obs, provider, time_known).await? {
-        ObservationMatch::Same { .. } => {
-            return Ok(Some(Check {
-                name: "duplicate".into(),
-                ok: false,
-                detail: Some("the same result is already stored".into()),
-                reason: Some("duplicate".into()),
-            }));
+    Ok(match match_observation(&mut *conn, obs, provider, time_known).await? {
+        ObservationMatch::Same { observation_id } => Some(match_check(
+            "duplicate",
+            "duplicate",
+            "the same result is already stored",
+            observation_id,
+        )),
+        ObservationMatch::Review { observation_id, reason } => {
+            Some(match_check("duplicate", &reason, MAYBE_SAME, observation_id))
         }
-        ObservationMatch::Review { reason, .. } => {
-            return Ok(Some(Check {
-                name: "duplicate".into(),
-                ok: false,
-                detail: Some("maybe the same result as one already stored".into()),
-                reason: Some(reason),
-            }));
-        }
-        ObservationMatch::New => {}
-    }
-    Ok(duplicate(&mut *conn, obs, document_id)
-        .await?
-        .filter(|d| !same_value(d, obs))
-        .map(|d| Check {
-            name: "conflict".into(),
-            ok: false,
-            reason: Some("conflict".into()),
-            detail: Some(format!(
-                "another document holds {} for this date",
-                d.printed_value.as_deref().unwrap_or("None")
-            )),
-        }))
+        ObservationMatch::New => latest_conflict(day, obs),
+    })
 }
 
 #[cfg(test)]

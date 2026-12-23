@@ -35,7 +35,8 @@ use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
-    opens_document_in, opens_review_documents, rederive_row_withheld, shows_household_items, visible,
+    opens_document_in, opens_review_documents, record_replaced_read, rederive_row_withheld, shows_household_items,
+    visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -214,6 +215,12 @@ async fn item_out(
         }
     } else {
         show_held_judgement(conn, perms, item, &mut out).await?;
+        if let Some(perm) = item
+            .profile_id
+            .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
+        {
+            record_replaced_read(conn, item, perm).await?;
+        }
     }
     if let Some(src) = out
         .get_mut("payload")
@@ -312,7 +319,7 @@ async fn shown_payload_issuer(
 /// judged result, only checks ([`ownhealth_mcp::tools::change::settle_checks`]).
 ///
 /// A check that a held result repeats or contradicts an accepted one names that one, so it is shown only to
-/// a reviewer who may read it ([`show_held_match`], issue 550). A caller with no permission on the item's
+/// a reviewer who may read it ([`show_held_match`], issues 550 and 551). A caller with no permission on the item's
 /// profile is shown none.
 async fn show_held_judgement(
     conn: &mut PgConnection,
@@ -454,45 +461,60 @@ async fn show_held_row(
     Ok(())
 }
 
-/// Which accepted result a held row is said to repeat or contradict: one this reviewer may read. A row an
-/// agent proposed holds all its matches, the one that counts first, when the agent was not told of all
-/// ([`ownhealth_mcp::tools::propose::HIDDEN_CHECKS`]). Then the first readable one is shown in place of the
-/// one the agent was told of, so the row reads as if no other were on file. A match always comes after the
-/// other checks: its place must not tell what the agent was told. The field itself never shows.
+/// Which stored result a held row is said to repeat or contradict: one this reviewer may read. A row whose own
+/// checks do not tell of all its matches holds them all, the one that counts first
+/// ([`ownhealth_core::review::HIDDEN_CHECKS`]). When the reviewer may not read all its own checks tell of, or
+/// the first match is not among them (an agent was not told of it), the first readable one is shown in place of
+/// them, so the row reads as if no other were on file. A match always comes after the other checks: its place
+/// must not tell what the agent was told. The field itself never shows.
 async fn show_held_match(
     conn: &mut PgConnection,
     perm: Option<&Permission>,
     row: &mut Map<String, Value>,
     withheld: &mut WithheldReasons,
 ) -> R<()> {
-    let all = row.shift_remove(ownhealth_mcp::tools::propose::HIDDEN_CHECKS);
+    let all = row.shift_remove(review::HIDDEN_CHECKS);
     let all = all.as_ref().and_then(Value::as_array);
-    let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) else {
+    let Some(checks) = row.get("checks").and_then(Value::as_array) else {
         return Ok(());
     };
-    let matches = |check: &Value| ownhealth_normalize::matched_observation(check).is_some();
+    let matches =
+        |check: &Value| check["ok"] != true && check["name"].as_str().is_some_and(ownhealth_normalize::matches_result);
     let told: Vec<Value> = checks.iter().filter(|check| matches(check)).cloned().collect();
+    let observation = row.get("observation").unwrap_or(&Value::Null);
     let mut shown = Vec::new();
-    for check in all.unwrap_or(&told) {
-        let (Some(perm), Some(id)) = (perm, ownhealth_normalize::matched_observation(check)) else {
-            continue;
-        };
-        if !ownhealth_normalize::observations_readable(&mut *conn, perm, &[id]).await? {
-            continue;
+    if let Some(perm) = perm {
+        for check in &told {
+            if match_readable(&mut *conn, perm, observation, check).await? {
+                shown.push(check.clone());
+            }
+        }
+        if let Some(all) = all
+            && (shown.len() < told.len() || all.first() != told.first())
+        {
+            shown.clear();
+            for check in all {
+                if match_readable(&mut *conn, perm, observation, check).await? {
+                    shown.push(check.clone());
+                    break;
+                }
+            }
         }
         // shown only because of emergency access: that is a use of it, also when the row itself is not
-        if perm.emergency.is_some()
-            && !ownhealth_normalize::observations_readable(&mut *conn, &perm.own_only(), &[id]).await?
-        {
-            perm.read_scopes();
-        }
-        shown.push(check.clone());
-        if all.is_some() {
-            break;
+        if perm.emergency.is_some() {
+            let own = perm.own_only();
+            for check in &shown {
+                if !match_readable(&mut *conn, &own, observation, check).await? {
+                    perm.read_scopes();
+                    break;
+                }
+            }
         }
     }
-    checks.retain(|check| !matches(check));
-    checks.extend(shown.iter().cloned());
+    if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
+        checks.retain(|check| !matches(check));
+        checks.extend(shown.iter().cloned());
+    }
     if shown == told {
         return Ok(());
     }
@@ -504,6 +526,15 @@ async fn show_held_match(
     withheld.dropped.extend(reasons(&told));
     withheld.added.extend(reasons(&shown));
     Ok(())
+}
+
+/// Whether `perm` may be shown a check of a held row that tells of a stored result: the one it names, or, from
+/// an import that did not name it yet, every one it can be about.
+async fn match_readable(conn: &mut PgConnection, perm: &Permission, observation: &Value, check: &Value) -> R<bool> {
+    Ok(match ownhealth_normalize::matched_observation(check) {
+        Some(id) => ownhealth_normalize::observations_readable(conn, perm, &[id]).await?,
+        None => ownhealth_normalize::unnamed_match_readable(conn, perm, observation, check).await?,
+    })
 }
 
 #[derive(sqlx::FromRow)]

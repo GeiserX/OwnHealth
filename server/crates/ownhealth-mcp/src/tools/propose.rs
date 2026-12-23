@@ -37,9 +37,7 @@ use crate::services::ProposedRow;
 
 pub const PROPOSAL_SOURCE_MISMATCH: &str = "the proposal row cites a different document";
 
-/// The field of a stored row with the checks for all the accepted results it matches, the one that counts first,
-/// when the agent was not told of all of them (issue 550). Only the review card reads it.
-pub const HIDDEN_CHECKS: &str = "hidden_checks";
+pub use ownhealth_core::review::HIDDEN_CHECKS;
 
 pub(super) const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
 

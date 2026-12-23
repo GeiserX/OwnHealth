@@ -260,8 +260,36 @@ async fn opens_documents_of(
         // finding 2)
         ("fhir_unmapped", Some(_)) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
-        _ => Ok(true),
+        _ => match replaced_result(item) {
+            Some(old) => replaced_result_shows(conn, item, perm, old).await,
+            None => Ok(true),
+        },
     }
+}
+
+/// The stored result an item would replace: the one of the earlier report (`amended_report`, which also
+/// holds its printed value), or the earlier version of a FHIR result.
+pub fn replaced_result(item: &ReviewItem) -> Option<Uuid> {
+    let field = match item.kind.as_str() {
+        "amended_report" => "old_observation_id",
+        "candidate_row" => "supersedes",
+        _ => return None,
+    };
+    item.payload[field].as_str().and_then(|id| Uuid::parse_str(id).ok())
+}
+
+/// Whether an item that would replace the result `old` shows to `perm`: only to a reader of that result,
+/// as the item tells of it and accepting it changes it (issue 551). The held result itself may carry no
+/// label when the stored one does. A reader of every result of the category needs no lookup.
+async fn replaced_result_shows(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    perm: &Permission,
+    old: Uuid,
+) -> Result<bool> {
+    let category = item.payload["observation"]["category"].as_str();
+    Ok(perm.may_read_sensitive(obs_scope(category))
+        || ownhealth_normalize::observations_readable(conn, perm, &[old]).await?)
 }
 
 /// Whether a re-derivation's item shows to `perm` (issue 432). A reader without read:sensitive for
@@ -396,6 +424,7 @@ async fn opens_document_once(
         || item.kind == "fhir_unmapped"
         || item.kind == REDERIVE_DIFF
         || item.payload["projection"] == "health_log"
+        || replaced_result(item).is_some()
         || ownhealth_core::family::intake::is_family_kind(&item.kind)
     {
         return opens_documents_of(conn, item, perm, true).await;
@@ -423,8 +452,21 @@ async fn shown_on(conn: &mut PgConnection, i: &ReviewItem, perm: &Permission, de
         if !visible(i, &perm.own_only()) {
             perm.read_scopes();
         }
+        record_replaced_read(conn, i, perm).await?;
     }
     Ok(show)
+}
+
+/// Records the use of emergency access when only that shows the reader an item for the result it would
+/// replace ([`replaced_result`]).
+pub async fn record_replaced_read(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<()> {
+    if perm.emergency.is_some()
+        && let Some(old) = replaced_result(item)
+        && !replaced_result_shows(conn, item, &perm.own_only(), old).await?
+    {
+        perm.read_scopes();
+    }
+    Ok(())
 }
 
 /// `review_open` on the dashboard and in MCP get_health_status: what the list for this one profile

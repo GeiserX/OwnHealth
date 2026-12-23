@@ -534,15 +534,60 @@ fn compares(name: &str) -> bool {
     matches!(name, "duplicate" | "conflict")
 }
 
-/// The accepted result a stored `duplicate` or `conflict` check names, in the detail [`accepted_matches`] gives it.
-pub fn matched_observation(check: &Value) -> Option<Uuid> {
-    if !check["name"].as_str().is_some_and(compares) {
-        return None;
-    }
-    check["detail"]
-        .as_str()?
-        .split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+/// Whether a check of this name can tell of a stored result: one that compares the row with the accepted
+/// results, or the PDF import's `edition` check, which compares it with an earlier report of the sample.
+pub fn matches_result(name: &str) -> bool {
+    compares(name) || name == "edition"
+}
+
+/// The stored result a check of a held row names ([`matches_result`]). Its id is the last one in the detail,
+/// after any value the detail quotes.
+pub fn matched_result(name: &str, detail: Option<&str>) -> Option<Uuid> {
+    detail
+        .filter(|_| matches_result(name))?
+        .rsplit(|c: char| !c.is_ascii_hexdigit() && c != '-')
         .find_map(|word| Uuid::parse_str(word).ok())
+}
+
+/// [`matched_result`] of a check as it is stored.
+pub fn matched_observation(check: &Value) -> Option<Uuid> {
+    matched_result(check["name"].as_str()?, check["detail"].as_str())
+}
+
+/// Whether `reader` may be shown a check that tells of a stored result without naming it, as the PDF import
+/// wrote them before issue 551. It may be about any result of the analyte within a day of the held
+/// `observation`, so the reader must be allowed to read them all.
+pub async fn unnamed_match_readable(
+    conn: &mut PgConnection,
+    reader: &Permission,
+    observation: &Value,
+    check: &Value,
+) -> Result<bool> {
+    let category = observation["category"].as_str().unwrap_or("laboratory");
+    if reader.may_read_sensitive(ownhealth_core::observations::category_scope(category)) {
+        return Ok(true);
+    }
+    let at = observation["effective_at"].as_str();
+    let (Some(group), Some(at)) = (
+        observation["alias_group"].as_str(),
+        at.and_then(|at| ownhealth_core::pyjson::parse_datetime(at).ok()),
+    ) else {
+        return Ok(false);
+    };
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select id from observation where profile_id = $1 and alias_group = $2 \
+         and abs((effective_at at time zone 'UTC')::date - ($3 at time zone 'UTC')::date) <= 1",
+    )
+    .bind(reader.profile.id)
+    .bind(group)
+    .bind(at)
+    .fetch_all(&mut *conn)
+    .await?;
+    if ids.is_empty() {
+        // an `edition` check also says that the earlier report has no such result
+        return Ok(check["name"] == "edition");
+    }
+    observations_readable(conn, reader, &ids).await
 }
 
 /// Whether `reader` may read all of these results of the profile, each in its later versions too: one marked
