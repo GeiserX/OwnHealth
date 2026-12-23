@@ -8,6 +8,7 @@
 //! read keeps its place with the link to a hidden row emptied: a hidden link reads as no link.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use futures::TryStreamExt;
 use ownhealth_core::cycle_reach::ProfileIds;
@@ -21,7 +22,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use super::{ExportReach, quote};
+use super::{ExportReach, proposal_evidence, quote};
 
 /// The clinical tables whose own labels say a row is sensitive, beside the health log kinds, the
 /// relatives, the notes and the results, which have a rule of their own.
@@ -41,15 +42,6 @@ const LABELLED: &str = "cardinality(t.sensitivity) > 0";
 
 /// The columns that link one record to another. A hidden target reads as no link.
 const LINKS: [&str; 4] = ["supersedes", "visit_id", "appointment_id", "course_id"];
-
-/// The columns that name a document. A closed one reads as no link too.
-const DOCUMENT_LINKS: [&str; 5] = [
-    "document_id",
-    "report_document_id",
-    "supersedes_document",
-    "derived_from",
-    "near_duplicate_of",
-];
 
 /// Tables that repeat a source another record owns, so they never keep one in the archive.
 const REPEATS_SOURCE: [&str; 4] = [
@@ -339,16 +331,26 @@ impl Withheld {
              or exists (select 1 from review_item r
                         where r.document_id = d.id and oh_held_is_sensitive(r.payload->'observation'))
              or coalesce(d.flags ? 'unprojected', false)
-             or (coalesce(d.flags ? 'sensitive', false) and not exists (
-                 select 1 from src s where s.document_id = d.id and (
+             or (not $2 and exists (
+                 select 1 from note n join src s on s.id = n.src_id
+                 where s.document_id = d.id and cardinality(n.sensitivity) > 0 and n.kind = any($3)))
+             or exists (select 1 from wearable_derivation w where w.document_id = d.id and w.sensitive)
+             or (coalesce(d.flags ? 'sensitive', false) and not (
+                 d.flags->'sensitive' = 'true'::jsonb
+                 and exists (select 1 from src s where s.document_id = d.id and (
                      exists (select 1 from cycle_entry e where e.src_id = s.id)
                      or exists (select 1 from cycle_interval i where i.src_id = s.id)
-                     or exists (select 1 from cycle_source_link l where l.src_id = s.id))))
+                     or exists (select 1 from cycle_source_link l where l.src_id = s.id)))
+                 and not exists (select 1 from src s where s.document_id = d.id and (
+                     exists (select 1 from archive_record_source a where a.src_id = s.id)
+                     or exists (select 1 from observation_link l where l.src_id = s.id)))))
              from document d where d.profile_id = $1",
             documents::scope_sql(),
             documents::sensitive_document_sql("d.id")
         )))
         .bind(profile)
+        .bind(reach.sensitive_summary)
+        .bind(&LEGACY_NOTE_KINDS[..])
         .fetch_all(conn)
         .await?;
         Ok(rows
@@ -358,9 +360,11 @@ impl Withheld {
                     // a genome file is sensitive whatever was read from it
                     "read:genome" => !reach.sensitive_genome,
                     // A device file goes to every manager of the profile (`opens`). One that is sensitive
-                    // only through the records it holds follows their scope. A sensitive result in it,
-                    // or a part nobody read, needs the scope of the file. The cycle import marks its own file
-                    // as sensitive, so there the mark says no more than its records do.
+                    // only through the records it holds follows their scope. A sensitive result in it, a
+                    // part nobody read, or a note the caller may not read needs the scope of the file. The
+                    // cycle import marks its own file with a plain `true`, so there the mark says no more
+                    // than its records do. A count comes from another import, and an archive citation
+                    // sets `true` for a record of another file: both need the scope of the file.
                     "read:wearables" => {
                         *sensitive && !reach.wearables.1 && (*beyond_records || !reach.sensitive_records)
                     }
@@ -384,6 +388,112 @@ impl Withheld {
         id.as_str()
             .and_then(|id| id.parse().ok())
             .is_some_and(|id| self.document(id))
+    }
+
+    /// Where `text` names a closed file: by its id or by its `doc_<day>_<8 hex>` handle. A
+    /// `record_document_<digest>` handle does not say which file it means, so with `keyed` it counts.
+    fn mentions(&self, text: &str, keyed: bool) -> Vec<Range<usize>> {
+        let mut found = Vec::new();
+        // no id and no handle is shorter
+        if self.documents.is_empty() || text.len() < 20 {
+            return found;
+        }
+        for (hyphen, _) in text.match_indices('-') {
+            if let Some(start) = hyphen.checked_sub(8)
+                && text.as_bytes().get(start + 13) == Some(&b'-')
+                && let Some(id) = text.get(start..start + 36)
+                && id.parse().is_ok_and(|id| self.document(id))
+            {
+                found.push(start..start + 36);
+            }
+        }
+        for (start, _) in text.match_indices("doc_") {
+            if let Some((day, _)) = text[start + 4..].split_once('_')
+                && day.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && let from = start + 4 + day.len() + 1
+                && let Some(hex) = text.get(from..from + 8)
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(first) = u32::from_str_radix(hex, 16)
+                && self.documents.iter().any(|id| id.as_fields().0 == first)
+            {
+                found.push(start..from + 8);
+            }
+        }
+        if keyed {
+            const HANDLE: &str = "record_document_";
+            for (start, _) in text.match_indices(HANDLE) {
+                let digest = text[start + HANDLE.len()..]
+                    .bytes()
+                    .take_while(u8::is_ascii_alphanumeric)
+                    .count();
+                found.push(start..start + HANDLE.len() + digest);
+            }
+        }
+        found.sort_by_key(|place| place.start);
+        found
+    }
+
+    pub(super) fn names_document(&self, text: &str) -> bool {
+        !self.mentions(text, true).is_empty()
+    }
+
+    /// Take the closed files out of a stored row or a resource, wherever it names one. A column keeps
+    /// its place: an id alone reads as null, any other word as empty. Inside a column, and with
+    /// `whole` in the object itself, the key or the element goes, because an empty one would tell.
+    pub(super) fn forget_documents(&self, v: &mut Value, whole: bool, keyed: bool) {
+        if self.documents.is_empty() {
+            return;
+        }
+        match v {
+            Value::Object(columns) if !whole => {
+                for column in columns.values_mut() {
+                    if self.forget_inside(column, keyed)
+                        && let Some(text) = column.as_str()
+                    {
+                        *column = match text.parse::<Uuid>() {
+                            Ok(_) => Value::Null,
+                            Err(_) => json!(""),
+                        };
+                    }
+                }
+            }
+            _ => {
+                self.forget_inside(v, keyed);
+            }
+        }
+    }
+
+    /// True when `v` itself is only the name of a closed file, or held nothing else.
+    fn forget_inside(&self, v: &mut Value, keyed: bool) -> bool {
+        match v {
+            Value::String(text) => {
+                let places = self.mentions(text, keyed);
+                if places.is_empty() || !text.contains(char::is_whitespace) {
+                    return !places.is_empty();
+                }
+                // prose keeps its other words
+                let mut kept = String::with_capacity(text.len());
+                let mut end = 0;
+                for place in places {
+                    kept.push_str(text.get(end..place.start).unwrap_or_default());
+                    end = end.max(place.end);
+                }
+                kept.push_str(&text[end..]);
+                *text = kept;
+            }
+            Value::Array(items) => {
+                let before = items.len();
+                items.retain_mut(|item| !self.forget_inside(item, keyed));
+                return before > 0 && items.is_empty();
+            }
+            Value::Object(fields) => {
+                let before = fields.len();
+                fields.retain(|key, field| self.mentions(key, keyed).is_empty() && !self.forget_inside(field, keyed));
+                return before > 0 && fields.is_empty();
+            }
+            _ => {}
+        }
+        false
     }
 
     /// Whether the archive does not even name `table`: every row of it is sensitive.
@@ -426,7 +536,7 @@ impl Withheld {
         let mut parts = reference.rsplit(['/', ':']);
         let id = parts.next().unwrap_or_default();
         let resource = parts.next().unwrap_or_default();
-        self.rows.contains(id) || self.references.contains(&format!("{resource}/{id}"))
+        self.rows.contains(id) || self.names_document(id) || self.references.contains(&format!("{resource}/{id}"))
     }
 
     /// A stored row as the caller may have it, or None when it traces a hidden record.
@@ -459,24 +569,53 @@ impl Withheld {
                     }
                 }
             }
-            // An agent's proposal shows in the app whatever its session read, so it stays without the
-            // closed files. A proposed change does not (`review_shown`), and the writer leaves it out.
-            "review_item" if row["kind"] != MCP_CHANGE_KIND => {
-                if let Some(read) = row.get_mut("context_documents")
-                    && let Some(ids) = read.as_array_mut()
-                {
-                    ids.retain(|id| !self.closed(id));
-                    if ids.is_empty() {
-                        *read = Value::Null;
-                    }
-                }
+            "review_item" => return self.review_row(row),
+            "src" => {
+                // the writer empties the place in a file it left out together with the link to it
+                let document = row["document_id"].take();
+                self.forget_documents(&mut row, false, true);
+                row["document_id"] = document;
+                return Some(row);
             }
-            "state_snapshot" | "audit_event" | "review_item" | "src" => {}
+            "state_snapshot" | "audit_event" => {}
             _ => {
                 if let Some(fields) = row.as_object_mut() {
                     self.clear_links(fields);
                 }
             }
+        }
+        if table != "audit_event" {
+            self.forget_documents(&mut row, false, true);
+        }
+        Some(row)
+    }
+
+    /// A review item without the closed files, or None when it is about one. An agent's proposal shows
+    /// in the app whatever its session read, so it stays. A proposed change does not (`review_shown`).
+    fn review_row(&self, mut row: Value) -> Option<Value> {
+        if self.closed(&row["document_id"]) || proposal_evidence(row.get("payload")).any(|id| self.document(id)) {
+            return None;
+        }
+        let change = row["kind"] == MCP_CHANGE_KIND;
+        let nothing_read = row["context_documents"].as_array().is_none_or(Vec::is_empty);
+        // The ids a change read, or requires, say which files its handles mean. An older one with a
+        // label and without those ids does not show in the app either.
+        if change
+            && nothing_read
+            && row
+                .pointer("/payload/draft/fields/label_document_id")
+                .and_then(Value::as_str)
+                .is_some_and(|label| self.names_document(label))
+        {
+            return None;
+        }
+        let stored = row.clone();
+        self.forget_documents(&mut row, false, !change);
+        if change && row != stored {
+            return None;
+        }
+        if !nothing_read && row["context_documents"].as_array().is_some_and(Vec::is_empty) {
+            row["context_documents"] = Value::Null;
         }
         Some(row)
     }
@@ -500,11 +639,6 @@ impl Withheld {
         for key in LINKS {
             if let Some(link) = fields.get_mut(key).filter(|v| hidden(v)) {
                 *link = Value::Null;
-            }
-        }
-        for key in DOCUMENT_LINKS {
-            if let Some(document) = fields.get_mut(key).filter(|v| self.closed(v)) {
-                *document = Value::Null;
             }
         }
         if let Some(Value::Array(relatives)) = fields.get_mut("relative_ids") {
@@ -560,9 +694,58 @@ mod tests {
     }
 
     #[test]
+    fn the_name_of_a_closed_file_goes_wherever_it_stands() {
+        let (closed, open) = (Uuid::from_u128(7 << 96), Uuid::from_u128(8 << 96));
+        let withheld = Withheld {
+            documents: HashSet::from([closed]),
+            reach: Some(NO_RECORDS),
+            ..Withheld::default()
+        };
+        for named in [
+            closed.to_string(),
+            closed.to_string().to_uppercase(),
+            format!("export-{closed}-p1"),
+            format!("https://example.invalid/{closed}_1?x=1"),
+            "doc_2026-05-01_00000007".into(),
+            "doc_undated_00000007_p1".into(),
+            "record_document_synthetic".into(),
+        ] {
+            assert!(withheld.names_document(&named), "{named}");
+        }
+        for other in [
+            open.to_string(),
+            "doc_2026-05-01_00000008".into(),
+            "2026-05-01T10:00:00.000000+00:00".into(),
+            "See doc_info for ref_00000007".into(),
+            "doc_undated_+0000007".into(),
+            "Synthetic é-é-é-é-é words with - hyphens".into(),
+        ] {
+            assert!(!withheld.names_document(&other), "{other}");
+        }
+        let mut row = json!({
+            "document_id": closed, "body": format!("https://example.invalid/{closed}"),
+            "text": format!("Read {closed}, then {open}."),
+            "flags": {"parent_document": closed, "read": [closed, open], "pages": 2},
+            "note": [{"text": format!("export-{closed}")}],
+        });
+        let mut resource = row.clone();
+        withheld.forget_documents(&mut row, false, true);
+        let text = format!("Read , then {open}.");
+        let flags = json!({"read": [open], "pages": 2});
+        assert_eq!(
+            row,
+            json!({"document_id": null, "body": "", "text": text, "flags": flags, "note": []})
+        );
+        withheld.forget_documents(&mut resource, true, true);
+        assert_eq!(resource, json!({"text": text, "flags": flags}));
+    }
+
+    #[test]
     fn a_reference_to_a_hidden_record_leaves_its_resource() {
+        let closed = Uuid::from_u128(7);
         let withheld = Withheld {
             references: HashSet::from(["Condition/c-7".to_string()]),
+            documents: HashSet::from([closed]),
             reach: Some(NO_RECORDS),
             ..Withheld::default()
         };
@@ -571,6 +754,7 @@ mod tests {
             "diagnosis": [{"condition": {"reference": "https://fhir.example/r4/Condition/c-7/_history/2"}}],
             "reasonReference": [{"reference": "Condition/c-7"}, {"reference": "Condition/c-8"}],
             "location": [],
+            "contained": [{"reference": format!("DocumentReference/{closed}")}],
         });
         assert!(!withheld.unreference(&mut visit));
         assert_eq!(

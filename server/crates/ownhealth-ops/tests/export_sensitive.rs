@@ -117,6 +117,34 @@ impl Env {
         Ok(create_src(c, &src).await?)
     }
 
+    async fn device_file(&self, c: &mut PgConnection, name: &str) -> anyhow::Result<Uuid> {
+        let body = format!("Synthetic device bytes {name}.");
+        let sha = self.blobs.put_bytes(BlobOwner::Reference, body.as_bytes())?;
+        let new = NewDocument {
+            filename: Some(name),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(
+                self.family.household_id,
+                Some(self.pid),
+                &sha,
+                "text/plain",
+                body.len() as i64,
+            )
+        };
+        Ok(create_document(c, &new).await?.id)
+    }
+
+    /// A source that cites `document`.
+    async fn src_of(&self, c: &mut PgConnection, document: Uuid) -> anyhow::Result<String> {
+        let src = SrcIn {
+            profile_id: Some(self.pid),
+            document_id: Some(document),
+            import_ref: Some(format!("line/{}", Uuid::new_v4())),
+            ..SrcIn::new("fhir_import")
+        };
+        Ok(create_src(c, &src).await?)
+    }
+
     /// One row of a clinical table, by its own insert.
     async fn row(&self, c: &mut PgConnection, table: &str, fields: Value) -> anyhow::Result<Uuid> {
         let mut row = fields;
@@ -646,20 +674,7 @@ async fn every_sensitive_device_file_and_each_link_to_it_stays_out_without_its_s
     let mut c = e.db.pool.acquire().await?;
     let mut docs = Vec::new();
     for name in ["open", "vital", "held", "unread", "flagged"] {
-        let body = format!("Synthetic device bytes {name}.");
-        let sha = e.blobs.put_bytes(BlobOwner::Reference, body.as_bytes())?;
-        let new = NewDocument {
-            filename: Some(name),
-            doc_type: Some("wearables"),
-            ..NewDocument::upload(
-                e.family.household_id,
-                Some(e.pid),
-                &sha,
-                "text/plain",
-                body.len() as i64,
-            )
-        };
-        docs.push(create_document(&mut c, &new).await?.id);
+        docs.push(e.device_file(&mut c, name).await?);
     }
     let &[open, vital, held, unread, flagged] = docs.as_slice() else {
         anyhow::bail!("five files");
@@ -753,6 +768,235 @@ async fn every_sensitive_device_file_and_each_link_to_it_stays_out_without_its_s
         );
     }
     assert!(full.contains("Synthetic change"));
+    Ok(())
+}
+
+/// A closed file's id leaves every place of a row that stays, not only the columns that link files:
+/// what a proposal was based on, the export an ECG came with, the source line of a value. A proposed
+/// change that names one goes, also an older one that kept the label only in its draft.
+#[tokio::test]
+async fn no_part_of_a_row_names_a_closed_file() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let open = e.device_file(&mut c, "open").await?;
+    let closed = e.device_file(&mut c, "closed").await?;
+    sqlx::query("update document set flags = flags || '{\"unprojected\": {\"Basic\": 1}}' where id = $1")
+        .bind(closed)
+        .execute(&mut *c)
+        .await?;
+    sqlx::query("update document set flags = flags || jsonb_build_object('parent_document', $2::text) where id = $1")
+        .bind(open)
+        .bind(closed)
+        .execute(&mut *c)
+        .await?;
+    let line = SrcIn {
+        profile_id: Some(e.pid),
+        document_id: Some(closed),
+        page_no: Some(7),
+        label: Some("Synthetic place".into()),
+        import_ref: Some(format!("export.xml#{closed}")),
+        ..SrcIn::new("fhir_import")
+    };
+    let line = create_src(&mut c, &line).await?;
+    let handle = |id: Uuid| format!("doc_2026-05-01_{}", &id.simple().to_string()[..8]);
+    let label = |id: Uuid| json!({"text": "Synthetic change", "draft": {"fields": {"label_document_id": id}}});
+    let based_on = json!([
+        open,
+        closed,
+        handle(open),
+        handle(closed),
+        "record_document_synthetic",
+        line
+    ]);
+    let proposal = json!({
+        "based_on": based_on,
+        "text": format!("Read {closed}, record_document_synthetic and more"),
+    });
+    // a relative's change says in `required_documents` which file its handle means
+    let attached = json!({
+        "text": "Synthetic attachment",
+        "required_documents": [open],
+        "draft": {"fields": {"attach_document_ids": ["record_document_synthetic"]}},
+    });
+    let keyed =
+        json!({"text": "Synthetic keyed", "draft": {"fields": {"label_document_id": "record_document_synthetic"}}});
+    for (kind, payload, read) in [
+        ("agent_proposal", proposal, Some(vec![closed])),
+        ("mcp_change", label(open), None),
+        ("mcp_change", label(closed), None),
+        ("mcp_change", keyed, None),
+        ("mcp_change", attached.clone(), None),
+    ] {
+        sqlx::query(
+            "insert into review_item (household_id, profile_id, kind, payload, context_documents) \
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(e.family.household_id)
+        .bind(e.pid)
+        .bind(kind)
+        .bind(payload)
+        .bind(read)
+        .execute(&mut *c)
+        .await?;
+    }
+    let resource = json!({"resourceType": "Condition", "note": [{"text": format!("See {closed}.")}]});
+    let condition = json!({"text": "Synthetic condition", "fhir": resource});
+    e.row(&mut c, "condition", condition).await?;
+    sqlx::query(
+        "insert into state_snapshot (profile_id, as_of, rules_version, rules_sha256, derivation_version, state_hash, body) \
+         values ($1, '2026-05-01', 'test', decode('00', 'hex'), 'test', decode('00', 'hex'), $2)",
+    )
+    .bind(e.pid)
+    .bind(json!({"read": [closed, open]}))
+    .execute(&mut *c)
+    .await?;
+    let named = e.device_file(&mut c, "copy").await?;
+    sqlx::query("update document set filename = $2 where id = $1")
+        .bind(named)
+        .bind(format!("copy-{closed}.txt"))
+        .execute(&mut *c)
+        .await?;
+    drop(c);
+    let rows = |archive: &Archive, table: &str| -> anyhow::Result<Vec<Value>> {
+        Ok(archive[&format!("ownhealth/{table}.ndjson")]
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect::<Result<_, _>>()?)
+    };
+    let no_wearables = e.guardian(&["read:summary", "read:records", "read:sensitive"]).await?;
+    let archive = e.archive(no_wearables).await?;
+    let all = text(&archive);
+    for name in [closed.to_string(), handle(closed)] {
+        let named: Vec<&str> = all.lines().filter(|line| line.contains(&name)).collect();
+        assert_eq!(named, Vec::<&str>::new(), "a line names the closed file");
+    }
+    let mut items = rows(&archive, "review_item")?;
+    items.sort_by_key(|item| item["kind"].to_string());
+    assert_eq!(items.len(), 3, "one proposal and two changes stay: {items:?}");
+    assert_eq!(items[0]["payload"]["based_on"], json!([open, handle(open), line]));
+    assert_eq!(items[0]["payload"]["text"], "Read ,  and more");
+    assert_eq!(items[0]["context_documents"], Value::Null);
+    for change in [label(open), attached] {
+        assert!(
+            items[1..].iter().any(|item| item["payload"] == change),
+            "gone: {change}"
+        );
+    }
+    assert_eq!(rows(&archive, "state_snapshot")?[0]["body"], json!({"read": [open]}));
+    let files = rows(&archive, "document")?;
+    let flags = files
+        .iter()
+        .find(|row| row["id"] == json!(open))
+        .map(|row| &row["flags"]);
+    let flags = flags.ok_or_else(|| anyhow::anyhow!("the open file is gone"))?;
+    assert_eq!(flags.get("parent_document"), None, "an empty key tells of the export");
+    assert!(
+        files.iter().any(|row| row["id"] == json!(named)),
+        "a readable file is gone"
+    );
+    let source = rows(&archive, "src")?
+        .into_iter()
+        .find(|row| row["id"] == line.as_str());
+    let source = source.ok_or_else(|| anyhow::anyhow!("the source is gone"))?;
+    for place in ["document_id", "page_no", "label"] {
+        assert_eq!(source.get(place), None, "a place in the closed file shows: {place}");
+    }
+    let full = e.archive(ExportReach::FULL).await?;
+    assert_eq!(rows(&full, "review_item")?.len(), 5);
+    assert!(text(&full).contains(&format!("export.xml#{closed}")));
+    Ok(())
+}
+
+/// A sensitive journal note read from a device file needs read:summary. Without it the file goes only
+/// to a caller who reads the wearables.
+#[tokio::test]
+async fn a_device_file_with_a_note_the_caller_may_not_read_stays_out() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let doc = e.device_file(&mut c, "noted").await?;
+    let src = e.src_of(&mut c, doc).await?;
+    let note = json!({"id": Uuid::new_v4(), "kind": "journal", "author_kind": "import", "src_id": src,
+        "body": "Synthetic secret note", "sensitivity": ["mental_health"], "status": "current",
+        "recorded_at": "2026-05-02T10:00:00Z"});
+    e.row(&mut c, "note", note).await?;
+    drop(c);
+    let bytes = "Synthetic device bytes noted.";
+    let no_summary = e.guardian(&["read:records", "read:sensitive"]).await?;
+    let all = text(&e.archive(no_summary).await?);
+    assert!(!all.contains("Synthetic secret note"));
+    assert!(!all.contains(bytes), "the file shows the note");
+    for scopes in [
+        &["read:summary", "read:records", "read:sensitive"][..],
+        &["read:records", "read:wearables", "read:sensitive"][..],
+    ] {
+        let reach = e.guardian(scopes).await?;
+        assert!(text(&e.archive(reach).await?).contains(bytes), "missing for {scopes:?}");
+    }
+    Ok(())
+}
+
+/// The cycle import marks its own file as sensitive, and that mark follows the cycle records. A mark
+/// from another import, or from a citation of another sensitive record, keeps the file closed.
+#[tokio::test]
+async fn the_mark_of_a_cycle_file_covers_only_its_cycle_records() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let mut docs = Vec::new();
+    for (day, name, mark) in [
+        (1, "own", json!(true)),
+        (2, "count", json!(2)),
+        (3, "cited", json!(true)),
+        (4, "derived", json!(true)),
+    ] {
+        let doc = e.device_file(&mut c, name).await?;
+        docs.push(doc);
+        let src = e.src_of(&mut c, doc).await?;
+        let entry = json!({"id": Uuid::new_v4(), "entry_date": format!("2026-05-0{day}"), "flow": "light", "symptoms": [],
+            "src_id": src, "accepted_by": "import", "status": "current", "recorded_at": "2026-05-02T10:00:00Z",
+            "sensitivity": ["reproductive"]});
+        e.row(&mut c, "cycle_entry", entry).await?;
+        sqlx::query("update document set flags = flags || jsonb_build_object('sensitive', $2::jsonb) where id = $1")
+            .bind(doc)
+            .bind(mark)
+            .execute(&mut *c)
+            .await?;
+        if name == "cited" {
+            let citation = e.src_of(&mut c, doc).await?;
+            sqlx::query(
+                "insert into archive_record_source (src_id, profile_id, record_kind, record_id) \
+                 values ($1, $2, 'condition', $3)",
+            )
+            .bind(&citation)
+            .bind(e.pid)
+            .bind(Uuid::new_v4())
+            .execute(&mut *c)
+            .await?;
+        }
+    }
+    // a file derived from sensitive readings carries the same mark, and another file names it
+    let derived = docs[3];
+    sqlx::query(
+        "with source as (insert into wearable_source (profile_id, provider, external_id) \
+         values ($1, 'derived_csv', 'synthetic') returning id) \
+         insert into wearable_derivation (profile_id, source_id, document_id, method_key, method_version, timezone, \
+         boundary, providers, sensitive) \
+         select $1, id, $2, 'synthetic', '1', 'UTC', 'day', '{oura}', true from source",
+    )
+    .bind(e.pid)
+    .bind(derived)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query("update document set flags = flags || jsonb_build_object('parent_document', $2::text) where id = $1")
+        .bind(docs[0])
+        .bind(derived)
+        .execute(&mut *c)
+        .await?;
+    drop(c);
+    let no_wearables = e.guardian(&["read:summary", "read:records", "read:sensitive"]).await?;
+    let all = text(&e.archive(no_wearables).await?);
+    let shown = ["own", "count", "cited"].map(|name| all.contains(&format!("Synthetic device bytes {name}.")));
+    assert_eq!(shown, [true, false, false], "own, count, cited");
+    assert!(!all.contains(&derived.to_string()), "a file names the derived one");
     Ok(())
 }
 

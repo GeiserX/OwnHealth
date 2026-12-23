@@ -1035,6 +1035,7 @@ pub async fn export_profile_for<W: Write + Seek>(
             }
             if let Some(resource) = fhir.as_mut() {
                 withheld.unreference(resource);
+                withheld.forget_documents(resource, true, true);
             }
             let mut res = match fhir {
                 Some(Value::Object(m)) => m,
@@ -1275,7 +1276,8 @@ pub async fn export_profile_for<W: Write + Seek>(
     let mut written_docs: HashSet<Uuid> = HashSet::new();
     for (id, sha, filename, mime, size, doc_type, status, collected, created) in &docs {
         let sha = hex::encode(sha);
-        let path = format!("files/{sha}/{}", safe_name(filename.as_deref()));
+        let filename = filename.as_ref().filter(|name| !withheld.names_document(name));
+        let path = format!("files/{sha}/{}", safe_name(filename.map(String::as_str)));
         let doc = json!({
             "resourceType": "DocumentReference",
             "id": id.to_string(),
@@ -1449,7 +1451,7 @@ pub async fn export_profile_for<W: Write + Seek>(
                     json!({"url": "urn:ownhealth:location", "valueString": location(doc, page_no, bbox.as_deref())}),
                 );
             }
-            if let Some(r) = import_ref.filter(|r| !r.is_empty()) {
+            if let Some(r) = import_ref.filter(|r| !r.is_empty() && !withheld.names_document(r)) {
                 ext.push(json!({"url": "urn:ownhealth:import-ref", "valueString": r}));
             }
             // Python's key order: "extension" is in the literal, "entity" is added after it
