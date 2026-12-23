@@ -3779,6 +3779,44 @@ async fn past_job(
     .await?)
 }
 
+/// Issue 532: a start re-derives the results an older build stored before it knew whom a range is for,
+/// also when that build finished its own pass: release 1.0.6 (0.1.4), and a build of main between
+/// releases (0.1.9) with the same tables as this one. A result this version stored is left alone.
+#[tokio::test]
+async fn results_an_older_build_already_passed_are_queued_again_at_start() -> R {
+    let now = derivation_version();
+    let (_, tables) = now.split_once("+t").ok_or_else(|| anyhow::anyhow!("{now}"))?;
+    let main = format!("norm-0.1.9+t{tables}");
+    for (stored, done, expected) in [
+        ("norm-0.1.4+t00000000", false, 1),
+        ("norm-0.1.4+t00000000", true, 1),
+        (main.as_str(), false, 1),
+        (main.as_str(), true, 1),
+        (now.as_str(), false, 0),
+    ] {
+        let db = TestDb::new().await?;
+        let mut tx = db.pool.begin().await?;
+        let f = family(&mut tx).await?;
+        let mut n = row(&mut tx, &f, "Glucosa", "95", "mg/dL", Some("70 - 100")).await?;
+        n.observation.derivation_version = stored.into();
+        commit(&mut tx, &n, None).await?;
+        if done {
+            let alex = f.profile("alex");
+            let key = format!("normalize.rederive:{stored}:{alex}");
+            let job = past_job(&mut tx, alex, Some(&key), "done", 30, Some(20)).await?;
+            sqlx::query("update job set result = jsonb_build_object('derivation_version', $2::text) where id = $1")
+                .bind(job)
+                .bind(stored)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let queued = enqueue_outdated(&mut tx).await?;
+        assert_eq!(queued, expected, "stored by {stored}, its own pass done: {done}");
+        assert_eq!(enqueue_outdated(&mut tx).await?, 0, "queued twice for {stored}");
+    }
+    Ok(())
+}
+
 /// Issue 531: the re-derivation of a corrected sex at birth ran out of retries. The result keeps the
 /// flag of the old sex, under the current version, until a start queues the profile again. A repair
 /// that is lost too is queued again by the next start, and one that ran is not.
