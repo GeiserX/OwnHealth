@@ -1682,7 +1682,7 @@ async fn finish_envelope(
             d.insert(k.to_string(), Value::Array(items[..n.min(items.len())].to_vec()));
             more = n < items.len();
             if answer.keyset.is_none() && more {
-                let mut cursor = json!({"off": call.offset + n});
+                let mut cursor = json!({"off": call.offset + n + 1});
                 if call.tool == propose::SPEC.name {
                     cursor["inner"] = json!(propose::page_seal(
                         d["proposal_id"].as_str().unwrap_or_default(),
