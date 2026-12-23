@@ -14,6 +14,7 @@ use ownhealth_core::cycle_reach::ProfileIds;
 use ownhealth_core::health_log::kinds::KINDS;
 use ownhealth_core::notes::LEGACY_NOTE_KINDS;
 use ownhealth_core::observations::{CATEGORIES, category_scope};
+use ownhealth_core::review::MCP_CHANGE_KIND;
 use ownhealth_core::{Result, documents, family, health_log};
 use ownhealth_ingest_structured::fhir::mapping;
 use serde_json::{Map, Value, json};
@@ -40,6 +41,15 @@ const LABELLED: &str = "cardinality(t.sensitivity) > 0";
 
 /// The columns that link one record to another. A hidden target reads as no link.
 const LINKS: [&str; 4] = ["supersedes", "visit_id", "appointment_id", "course_id"];
+
+/// The columns that name a document. A closed one reads as no link too.
+const DOCUMENT_LINKS: [&str; 5] = [
+    "document_id",
+    "report_document_id",
+    "supersedes_document",
+    "derived_from",
+    "near_duplicate_of",
+];
 
 /// Tables that repeat a source another record owns, so they never keep one in the archive.
 const REPEATS_SOURCE: [&str; 4] = [
@@ -321,12 +331,8 @@ impl Withheld {
 
     /// The documents whose file the caller may not open because of what it holds.
     async fn closed_documents(conn: &mut PgConnection, profile: Uuid, reach: ExportReach) -> Result<HashSet<Uuid>> {
-        let rows: Vec<(Uuid, String, bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
-            "select d.id, {}, {}, coalesce(d.flags ? 'archive_private', false),
-             exists (select 1 from observation o left join src s on s.id = o.src_id
-                     where (o.document_id = d.id or s.document_id = d.id)
-                     and o.category = 'activity' and cardinality(o.sensitivity) > 0)
-             from document d where d.profile_id = $1",
+        let rows: Vec<(Uuid, String, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+            "select d.id, {}, {}, coalesce(d.flags ? 'archive_private', false) from document d where d.profile_id = $1",
             documents::scope_sql(),
             documents::sensitive_document_sql("d.id")
         )))
@@ -335,12 +341,10 @@ impl Withheld {
         .await?;
         Ok(rows
             .into_iter()
-            .filter(|(_, scope, sensitive, private, activity)| {
+            .filter(|(_, scope, sensitive, private)| {
                 let closed = match scope.as_str() {
                     // a genome file is sensitive whatever was read from it
                     "read:genome" => !reach.sensitive_genome,
-                    // a device file can also hold sensitive records, which their own scope opens
-                    "read:wearables" => *sensitive && !reach.wearables.1 && (*activity || !reach.sensitive_records),
                     scope => *sensitive && !reach.reads_sensitive(scope),
                 };
                 closed || (*private && !reach.sensitive_records)
@@ -355,6 +359,12 @@ impl Withheld {
 
     pub(super) fn document(&self, id: Uuid) -> bool {
         self.documents.contains(&id)
+    }
+
+    fn closed(&self, id: &Value) -> bool {
+        id.as_str()
+            .and_then(|id| id.parse().ok())
+            .is_some_and(|id| self.document(id))
     }
 
     /// Whether the archive does not even name `table`: every row of it is sensitive.
@@ -430,6 +440,18 @@ impl Withheld {
                     }
                 }
             }
+            // An agent's proposal shows in the app whatever its session read, so it stays without the
+            // closed files. A proposed change does not (`review_shown`), and the writer leaves it out.
+            "review_item" if row["kind"] != MCP_CHANGE_KIND => {
+                if let Some(read) = row.get_mut("context_documents")
+                    && let Some(ids) = read.as_array_mut()
+                {
+                    ids.retain(|id| !self.closed(id));
+                    if ids.is_empty() {
+                        *read = Value::Null;
+                    }
+                }
+            }
             "review_item" | "src" => {}
             _ => {
                 if let Some(fields) = row.as_object_mut() {
@@ -461,13 +483,10 @@ impl Withheld {
                 *link = Value::Null;
             }
         }
-        let closed = |v: &Value| {
-            v.as_str()
-                .and_then(|id| id.parse().ok())
-                .is_some_and(|id| self.document(id))
-        };
-        if let Some(document) = fields.get_mut("document_id").filter(|v| closed(v)) {
-            *document = Value::Null;
+        for key in DOCUMENT_LINKS {
+            if let Some(document) = fields.get_mut(key).filter(|v| self.closed(v)) {
+                *document = Value::Null;
+            }
         }
         if let Some(Value::Array(relatives)) = fields.get_mut("relative_ids") {
             relatives.retain(|id| !hidden(id));
