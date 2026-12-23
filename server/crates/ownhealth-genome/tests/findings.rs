@@ -842,3 +842,75 @@ async fn phenotype_with_the_cpic_spelling_keeps_its_markers_guidance() -> R {
     );
     Ok(())
 }
+
+/// An HLA-B row that names no marker, as a facts file gives it.
+fn hla_b(value: &Value, confidence: &str, text: Option<&str>) -> Value {
+    let guidance = text.map(|t| json!({"drug":"allopurinol","source":"DPWG","level":"A","recommendation":t}));
+    json!({
+        "id": ownhealth_genome::fact_id("pgx", "HLA-B", "HLA-B"), "category":"pgx", "gene":"HLA-B", "value":value,
+        "evidence":{"level":"E1","native":"synthetic"}, "confidence":{"level":confidence,"basis":"synthetic"},
+        "sensitivity":{"level":"normal"}, "summary":"Synthetic.",
+        "drug_guidance": guidance.into_iter().collect::<Vec<_>>(),
+    })
+}
+
+/// A phenotype that names one marker is enough for a positive row to keep its own text. A row that names no marker,
+/// contradicts itself or was not read has no result that the text could be for.
+#[tokio::test]
+async fn a_phenotype_that_names_one_marker_keeps_its_own_guidance() -> R {
+    for (value, kept) in [
+        (json!({"phenotype":"*58:01 positive","call_state":"alt"}), true),
+        (json!({"phenotype":"HLA-B*58:01 positive","call_state":"alt"}), true),
+        (json!({"phenotype":"Positive","call_state":"alt"}), false),
+        (json!({"phenotype":"*58:01 positive","present":false}), false),
+        (json!({"phenotype":"*58:01 positive","call_state":"no_call"}), false),
+    ] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let mut doc = synthetic::sam_facts();
+        doc["facts"] = json!([hla_b(&value, "high", Some("Own text"))]);
+        e.seed(&mut c, "sam", &doc, &[]).await?;
+        let found = find(&mut c, e.profile("sam"), &closed(), gene("HLA-B")).await?;
+        assert_eq!(found.findings.len(), 1, "{value}");
+        let quoted = found.findings[0]["drug_guidance"].to_string().contains("Own text");
+        assert_eq!(quoted, kept, "{value}: {}", found.findings[0]["drug_guidance"]);
+    }
+    Ok(())
+}
+
+/// A row that names its marker only in the phenotype neither borrows text from another row nor lends its own.
+#[tokio::test]
+async fn a_marker_named_only_by_the_phenotype_borrows_and_lends_nothing() -> R {
+    let named = json!({"phenotype":"*58:01 positive","call_state":"alt"});
+    let marker = json!({"marker":"HLA-B*57:01","present":true,"call_state":"alt"});
+    let same = json!({"marker":"HLA-B*58:01","present":true,"call_state":"alt"});
+    for (slug, first, second, want) in [
+        (
+            "sam",
+            hla_b(&named, "high", Some("Own text")),
+            hla_b(&marker, "medium", Some("Other text")),
+            "Own text",
+        ),
+        (
+            "alex",
+            hla_b(&same, "high", None),
+            hla_b(&named, "medium", Some("Other text")),
+            "[]",
+        ),
+    ] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        for (n, (fact, version)) in [(first, "2026-09"), (second, "2026-12")].into_iter().enumerate() {
+            let mut doc = synthetic::sam_facts();
+            doc["subject"]["sample_id"] = json!(format!("NAMED-{n}"));
+            doc["provenance"]["db_versions"]["cpic"] = json!(version);
+            doc["facts"] = json!([fact]);
+            e.seed(&mut c, slug, &doc, &[]).await?;
+        }
+        let found = find(&mut c, e.profile(slug), &closed(), gene("HLA-B")).await?;
+        assert_eq!(found.findings.len(), 1);
+        let quoted = found.findings[0]["drug_guidance"].to_string();
+        assert!(quoted.contains(want) && !quoted.contains("Other text"), "{quoted}");
+    }
+    Ok(())
+}

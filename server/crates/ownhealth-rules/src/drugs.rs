@@ -60,10 +60,20 @@ fn dpwg_row(gene: &str, phenotype: Option<&str>, d: &Value) -> Option<Value> {
     if text.trim().is_empty() {
         return None;
     }
-    if let Some(p) = d["phenotype"].as_str()
-        && norm_value(gene, Some(p)) != norm_value(gene, phenotype)
-    {
-        return None;
+    if let Some(p) = d["phenotype"].as_str() {
+        // an HLA finding reads "<marker> positive" or "<marker> negative" here
+        let call = phenotype.filter(|_| gene.starts_with("HLA-")).and_then(|f| {
+            f.strip_suffix(" positive")
+                .map(|marker| (marker, true))
+                .or_else(|| f.strip_suffix(" negative").map(|marker| (marker, false)))
+        });
+        let fits = match call {
+            Some((marker, positive)) => ownhealth_genome::hla_label_fits(marker, positive, Some(p)),
+            None => norm_value(gene, Some(p)) == norm_value(gene, phenotype),
+        };
+        if !fits {
+            return None;
+        }
     }
     let url = d["url"]
         .as_str()
