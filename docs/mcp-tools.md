@@ -191,7 +191,7 @@ Input: `category`, `gene`, `min_evidence`, `detail`, `cursor`, `as_of`. Scope: `
     {"id": "f_ea014b238101d928", "category": "pgx", "gene": "CYP2C19", "diplotype": "*1/*2",
      "phenotype": "Intermediate Metabolizer", "rsid": "rs4244285", "zygosity": "het",
      "evidence": "E1", "confidence": "high", "call_state": "alt", "verification": "provisional",
-     "drugs": ["clopidogrel", "omeprazole"], "src": "src_g_ea014b2381"},
+     "drugs": ["clopidogrel", "omeprazole"], "src": "src_g_ea014b2381_k7m2p9qx"},
     "…"
   ]
 },
@@ -234,7 +234,7 @@ Input: `drug`, `as_of`, `cursor` (the `next_cursor` of the previous answer, for 
   "drug": {"name": "Clopidogrel", "query": "clopidogrel", "cpic_drug_id": "RxNorm:32968",
            "currently_taking": false, "genes": ["CYP2C19"]},
   "pgx": [{"gene": "CYP2C19", "diplotype": "*1/*2", "phenotype": "Intermediate Metabolizer",
-           "evidence": "E1", "confidence": "high", "call_state": "alt", "cpic_level": "A", "src": "src_g_ea014b2381"}],
+           "evidence": "E1", "confidence": "high", "call_state": "alt", "cpic_level": "A", "src": "src_g_ea014b2381_k7m2p9qx"}],
   "phenoconversion": [
     {"gene": "CYP2C19", "by": {"trust": "untrusted_text", "origin": "fhir_note", "text": "Cenobamate 50 mg"},
      "inhibitor_strength": "moderate", "computed": false, "src": "src_m05",
@@ -254,7 +254,7 @@ Input: `drug`, `as_of`, `cursor` (the `next_cursor` of the previous answer, for 
      "applies_to": "CYP2C19 Intermediate Metabolizer (genotype)", "population": "NVI",
      "quote": "Consider an alternative P2Y12 inhibitor at standard dose if clinically indicated and no contraindication.",
      "url": "https://www.clinpgx.org/guideline/PA166251443", "recommendation_id": 8609185,
-     "origin": "cpic_snapshot", "license": "CC0-1.0", "based_on": ["src_g_ea014b2381"]},
+     "origin": "cpic_snapshot", "license": "CC0-1.0", "based_on": ["src_g_ea014b2381_k7m2p9qx"]},
     "…one entry per population the guideline covers…"
   ]
 },
