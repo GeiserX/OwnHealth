@@ -841,7 +841,6 @@ pub async fn accept_queued(
     }
     let locked_documents = super::records::label_documents_for_approval(conn, &proposer_context, &change.draft).await?;
     lock_mcp_change_documents(conn, profile_id, &locked_documents).await?;
-    super::records::lock_corrected_result(conn, &proposer_context, &change.draft).await?;
     let item = lock_mcp_change_after_dependencies(conn, &item).await?;
     // Re-verify cited `based_on` sources under the held locks so a concurrent import or document
     // change cannot make a cited source hidden between the pre-lock check and apply.

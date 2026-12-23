@@ -1039,22 +1039,6 @@ pub(in crate::tools) async fn label_documents_for_approval(
     Ok(documents)
 }
 
-/// The documents of the result a queued correction replaces, locked before the proposal and the result
-/// (`review_locks::lock_correction_documents`).
-pub(in crate::tools) async fn lock_corrected_result(
-    conn: &mut PgConnection,
-    ctx: &ChangeContext<'_>,
-    draft: &ChangeDraft,
-) -> ToolResult<()> {
-    if draft.record_kind == "observation"
-        && draft.fields.is_some()
-        && let Some(old) = target(conn, ctx, draft).await?
-    {
-        ownhealth_core::review_locks::lock_correction_documents(conn, old.id()).await?;
-    }
-    Ok(())
-}
-
 async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpChange) -> ToolResult<AppliedChange> {
     let draft = &proposal.draft;
     let proposer = &ctx.proposer;

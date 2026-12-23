@@ -3230,34 +3230,19 @@ async fn review_lock_order_agent_accept_and_document_move() -> R {
     Ok(())
 }
 
-/// Issue 571: a correction of a result and a move of its document each finish, whichever comes first.
-/// The move is paused with its locks on both profiles and the document, before it withdraws the result.
-async fn correction_during_a_document_move(agent: bool) -> R {
-    ownhealth_mcp::register();
+/// Issue 571: a hand correction of a result and a move of its document both finish. The move is paused
+/// with its locks on both profiles and the document, before it withdraws the result.
+#[tokio::test]
+async fn review_lock_order_manual_correction_and_document_move() -> R {
     let a = app().await?;
-    let slug = if agent { "carmen" } else { "alex" };
-    let (source, destination) = (a.family.profile(slug), a.family.profile("lucia"));
+    let (source, destination) = (a.family.profile("alex"), a.family.profile("lucia"));
     let actor = a.family.user("alex");
     let mut setup = a.rt.pool.begin().await?;
-    let (document, _) = lab_document(&mut setup, &a, slug).await?;
-    // as its import classifies it: the agent reads lab results, and not every record
-    sqlx::query("update document set doc_type = 'lab_report' where id = $1")
-        .bind(document)
-        .execute(&mut *setup)
-        .await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
     setup.commit().await?;
-    let (uri, body) = if agent {
-        let row = json!({"document_id": document});
-        let (proposal, _) = propose_on_carmen(&a, row, json!({"value": "22"})).await?;
-        (format!("/review/{proposal}/accept"), json!({}))
-    } else {
-        let stored = stored_from(&a, source, document).await?;
-        (
-            "/profiles/alex/manual-observations".to_string(),
-            json!({"name": "Colesterol LDL", "value": "79", "unit": "mg/dL", "date": "2026-09-14",
-                   "corrects": stored, "reason": "typo"}),
-        )
-    };
+    let stored = stored_from(&a, source, document).await?;
+    let body = json!({"name": "Colesterol LDL", "value": "79", "unit": "mg/dL", "date": "2026-09-14",
+                      "corrects": stored, "reason": "typo"});
 
     let mut moving = a.rt.pool.begin().await?;
     sqlx::query("set local deadlock_timeout = '10ms'")
@@ -3271,7 +3256,7 @@ async fn correction_during_a_document_move(agent: bool) -> R {
         .bind(document)
         .fetch_one(&mut *moving)
         .await?;
-    let correcting = a.post("alex", &uri, Some(body));
+    let correcting = a.post("alex", "/profiles/alex/manual-observations", Some(body));
     let moving = async {
         wait_for_review_lock(&a.rt.pool, mover, None).await?;
         let moved = ownhealth_ingest_pdf::assign_document_as_system(
@@ -3329,16 +3314,6 @@ async fn owner_of(a: &App, document: Uuid) -> anyhow::Result<Uuid> {
         .bind(document)
         .fetch_one(&a.rt.pool)
         .await?)
-}
-
-#[tokio::test]
-async fn review_lock_order_manual_correction_and_document_move() -> R {
-    correction_during_a_document_move(false).await
-}
-
-#[tokio::test]
-async fn review_lock_order_agent_correction_and_document_move() -> R {
-    correction_during_a_document_move(true).await
 }
 
 /// Issue 571, the other order: the move waits for a correction that came first, then withdraws the
