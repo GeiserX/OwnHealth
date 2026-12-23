@@ -4,8 +4,8 @@
 //! Gating happens here, in the server, never in a prompt:
 //! - sensitive findings (APOE e4, SF cancer and cardiac genes, producer-tagged sensitive or adult-onset)
 //!   need `gate.sensitive`; otherwise they are counted in `withheld_sensitive` and not described;
-//! - for a minor, sensitive, adult-onset, carrier and PRS findings are left out, whatever the switches say.
-//!   `withheld_minor` is 1 for every minor, and the answer is the same with a hidden finding and without one.
+//! - for a minor, sensitive, adult-onset, carrier and PRS findings are counted in `withheld_minor`,
+//!   whatever the switches say.
 //!
 //! Three readings protect the person from a number that no longer holds (v0.3): a PGx call made
 //! against an older CPIC change log or PharmCAT minor carries `stale` with the OwnGenome steps to
@@ -950,8 +950,6 @@ pub struct Findings {
     pub findings: Vec<Value>,
     pub not_assessed: Vec<Value>,
     pub withheld_sensitive: i64,
-    /// Whether the minor rule applies to this person: 1 or 0, never a count. A number, or one that moves with a
-    /// filter, would tell a guardian that something is hidden.
     pub withheld_minor: i64,
     pub db_versions: Value,
     pub assay: Option<Value>,
@@ -996,7 +994,6 @@ pub async fn collect_findings(
     let datasets = current_datasets(&mut *conn, profile_id, known_at).await?;
     let mut result = Findings {
         db_versions: json!({}),
-        withheld_minor: i64::from(gate.minor),
         ..Default::default()
     };
     let Some(newest) = datasets.first() else {
@@ -1031,10 +1028,6 @@ pub async fn collect_findings(
             continue;
         }
         let why = withheld_reason(&r, gate);
-        // the minor rule: the answer is the one of a child whose file does not hold this result
-        if why == Some("minor") {
-            continue;
-        }
         // read before every filter: a call the filters or the gate hide is still a call. A row that was not
         // read is none, but a hidden one is not told apart: that would say something of a hidden result
         has_call |=
@@ -1050,9 +1043,16 @@ pub async fn collect_findings(
         {
             result.withheld_genes.push(g);
         }
-        if why.is_some() {
-            result.withheld_sensitive += 1;
-            continue;
+        match why {
+            Some("minor") => {
+                result.withheld_minor += 1;
+                continue;
+            }
+            Some(_) => {
+                result.withheld_sensitive += 1;
+                continue;
+            }
+            None => {}
         }
         let below = r.evidence.as_str() > min_evidence
             || (r.fact.0.get("hidden_by_default").is_some_and(truthy) && min_evidence != "E4");
@@ -1120,8 +1120,6 @@ pub async fn collect_findings(
             let reason = match covering {
                 None => json!("not_in_coverage_map"),
                 Some(c) if c.state == "not_assessed" => not_assessed(c)["reason"].clone(),
-                // for a minor the file may hold one that the minor rule keeps back
-                Some(_) if gate.minor => json!("none_or_withheld"),
                 Some(_) => json!("no_call"),
             };
             result
@@ -1131,6 +1129,7 @@ pub async fn collect_findings(
         if result.not_assessed.is_empty()
             && result.coverage.is_empty()
             && result.findings.is_empty()
+            && result.withheld_minor == 0
             && result.withheld_sensitive == 0
         {
             result.not_assessed.push(json!({
