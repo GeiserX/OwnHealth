@@ -166,9 +166,8 @@ pub async fn lookup_variant(
 }
 
 /// PGx findings relevant to one drug, each with gene, diplotype, phenotype, activity_score,
-/// call_state and src; genes CPIC ties to the drug with no finding come back as not_assessed or
-/// no_finding. Used by the drug check (lane E). `findings::pgx_for_drug_with` takes a gene list and a
-/// drug name too.
+/// call_state and src; genes CPIC ties to the drug with no call come back as not_assessed. Used
+/// by the drug check (lane E). `findings::pgx_for_drug_with` takes a gene list and a drug name too.
 pub async fn pgx_for_drug(
     conn: &mut PgConnection,
     profile_id: Uuid,

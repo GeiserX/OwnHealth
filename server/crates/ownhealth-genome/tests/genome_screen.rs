@@ -308,10 +308,10 @@ async fn the_grid_answers_every_cpic_gene_with_its_call_or_why_not() -> R {
         row("HLA-B")["markers"],
         json!([{"marker": "HLA-B*58:01", "present": false}])
     );
-    // assessed with no finding, not assessed with its reason, absent from the coverage map
+    // covered but with no call, not assessed with its reason, absent from the coverage map: all unknown
     assert_eq!(
         (&row("CYP3A5")["status"], &row("CYP3A5")["coverage"]["state"]),
-        (&json!("no_finding"), &json!("assessed"))
+        (&json!("not_assessed"), &json!("assessed"))
     );
     assert_eq!(
         (&row("UGT1A1")["status"], &row("UGT1A1")["coverage"]["reason"]),
@@ -321,10 +321,13 @@ async fn the_grid_answers_every_cpic_gene_with_its_call_or_why_not() -> R {
         (&row("NUDT15")["status"], &row("NUDT15")["coverage"]["reason"]),
         (&json!("not_assessed"), &json!("not_in_coverage_map"))
     );
-    // an absence on partial coverage is not an assessed negative
+    // no call on partial coverage is unknown too
     assert_eq!(
-        (&row("CYP4F2")["status"], &row("CYP4F2")["coverage"]["reason"]),
-        (&json!("partial"), &json!("paralog"))
+        (&row("CYP4F2")["status"], &row("CYP4F2")["coverage"]),
+        (
+            &json!("not_assessed"),
+            &json!({"state": "partial", "reason": "paralog"})
+        )
     );
     // CYP2D6-SV is a coverage target of CYP2D6 (its structural variants), not a gene of its own
     assert!(!genes.contains(&"CYP2D6-SV"), "{genes:?}");
@@ -358,7 +361,7 @@ async fn the_grid_names_a_withheld_gene_only_for_a_hidden_pgx_call() -> R {
     );
     let grid = pgx_grid(&found, None);
     let cftr = grid.iter().find(|r| r["gene"] == "CFTR").cloned().unwrap_or_default();
-    assert_eq!(cftr["status"], "no_finding", "{cftr}");
+    assert_eq!(cftr["status"], "not_assessed", "{cftr}");
 
     // the control: a hidden PGx call still reads withheld, never "no call"
     let e = env().await?;

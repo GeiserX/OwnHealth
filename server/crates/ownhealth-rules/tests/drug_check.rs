@@ -326,6 +326,128 @@ async fn a_gene_without_a_call_is_no_result_never_a_finding() -> R {
     Ok(())
 }
 
+fn genes_of(out: &Value) -> Vec<&str> {
+    out["pgx"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["gene"].as_str())
+        .collect()
+}
+
+fn unknown_gene(out: &Value, gene: &str) -> bool {
+    out["not_assessed"]
+        .as_array()
+        .is_some_and(|n| n.contains(&json!(format!("{gene}: no genome finding on record"))))
+}
+
+#[tokio::test]
+async fn a_row_that_was_not_read_is_no_result_whatever_phenotype_it_carries() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let nudt15 = |state: &str, phenotype: &str, src: &str| {
+        json!({"category": "pgx", "gene": "NUDT15", "status": "found", "phenotype": phenotype, "call_state": state,
+               "evidence": "E1", "src": src, "guidance": []})
+    };
+    for state in ["no_call", "not_on_array", "not_covered"] {
+        s.set_findings("carmen", vec![tpmt(), nudt15(state, "Normal Metabolizer", "src_g62")]);
+        let out = check_drug(&mut tx, pid, "azathioprine", &all_scopes(), "en", Some(as_of())).await?;
+        assert_eq!(genes_of(&out), ["TPMT"], "{state}: {}", out["pgx"]);
+        assert!(unknown_gene(&out, "NUDT15"), "{state}: {}", out["not_assessed"]);
+        // the text for "NUDT15 No Result", never the one for two known genes
+        let g = out["guidance"].as_array().cloned().unwrap_or_default();
+        assert_eq!(g.len(), 1, "{state}: {g:?}");
+        assert!(
+            g[0]["quote"]
+                .as_str()
+                .is_some_and(|q| q.starts_with("Based on TPMT, initiate therapy with reduced starting doses")),
+            "{state}: {g:?}"
+        );
+        assert_eq!(g[0]["based_on"], json!(["src_g61"]), "{state}");
+        // a called row of the same gene from another file still answers
+        s.set_findings(
+            "carmen",
+            vec![
+                tpmt(),
+                nudt15(state, "Normal Metabolizer", "src_g62"),
+                nudt15("alt", "Intermediate Metabolizer", "src_g64"),
+            ],
+        );
+        let out = check_drug(&mut tx, pid, "azathioprine", &all_scopes(), "en", Some(as_of())).await?;
+        assert_eq!(genes_of(&out).len(), 2, "{state}: {}", out["pgx"]);
+        assert!(!unknown_gene(&out, "NUDT15"), "{state}: {}", out["not_assessed"]);
+        let src = out["pgx"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["gene"] == "NUDT15");
+        assert_eq!(src.map(|p| &p["src"]), Some(&json!("src_g64")), "{state}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_hla_marker_that_was_not_read_is_not_answered_by_another_marker() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let hla = |state: &str, src: &str, guidance: Value| {
+        json!({"category": "hla", "gene": "HLA-B", "status": "found", "phenotype": null, "call_state": state,
+               "evidence": "E1", "src": src, "guidance": guidance})
+    };
+    let about = json!([{"source": "CPIC", "phenotype": "made up"}]);
+    // (the marker for this drug, another marker of the gene, the row that answers)
+    for (own, other, answer) in [
+        (
+            hla("no_call", "src_g71", json!([])),
+            hla("ref", "src_g72", json!([])),
+            None,
+        ),
+        (
+            hla("no_call", "src_g71", json!([])),
+            hla("alt", "src_g72", json!([])),
+            Some("src_g72"),
+        ),
+        (
+            hla("ref", "src_g71", about.clone()),
+            hla("no_call", "src_g72", json!([])),
+            Some("src_g71"),
+        ),
+        (
+            hla("alt", "src_g71", about.clone()),
+            hla("no_call", "src_g72", json!([])),
+            Some("src_g71"),
+        ),
+        (
+            hla("ref", "src_g71", json!([])),
+            hla("ref", "src_g72", json!([])),
+            Some("src_g71"),
+        ),
+    ] {
+        for rows in [vec![own.clone(), other.clone()], vec![other.clone(), own.clone()]] {
+            if answer == Some("src_g71") && rows[0]["src"] == "src_g72" && rows[0]["call_state"] == "ref" {
+                continue; // two read markers: the first row answers, as before
+            }
+            s.set_findings("carmen", rows.clone());
+            let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), "en", Some(as_of())).await?;
+            let src = out["pgx"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| p["gene"] == "HLA-B");
+            assert_eq!(src.and_then(|p| p["src"].as_str()), answer, "{rows:?}");
+            assert_eq!(
+                unknown_gene(&out, "HLA-B"),
+                answer.is_none(),
+                "{rows:?}: {}",
+                out["not_assessed"]
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn warfarin_is_named_not_quoted() -> R {
     let s = seeded().await?;

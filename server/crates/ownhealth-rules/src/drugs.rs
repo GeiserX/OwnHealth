@@ -330,6 +330,14 @@ fn med_label(m: &Map<String, Value>) -> String {
         .join(" ")
 }
 
+/// A row whose site was not read: unknown, so no result, whatever phenotype it carries.
+fn unread(row: &Value) -> bool {
+    matches!(
+        row["call_state"].as_str(),
+        Some("no_call" | "not_on_array" | "not_covered")
+    )
+}
+
 /// mcp.md 5.6 `data`: drug, pgx[], phenoconversion[], current_medications_relevant[],
 /// relevant_labs[], guidance[] (quoted, cited), not_assessed[], withheld.by_scope. An unknown drug is
 /// `Error::NotFound` (never "no interaction").
@@ -421,14 +429,29 @@ pub async fn check_drug(
         |findings: &[(String, Finding)], gene: &str| findings.iter().find(|(g, _)| g == gene).map(|(_, f)| f.clone());
     if has_genome && !pairs.is_empty() {
         if let Some(id) = &drug_id {
-            for raw in genome::pgx_for_drug(&mut *conn, profile_id, id, as_of).await? {
-                // a gene the genome holds no call for comes back as a placeholder ("not_assessed" or
-                // "no_finding", no phenotype): it is no result, never a finding, so it reads "no genome
+            let raws = genome::pgx_for_drug(&mut *conn, profile_id, id, as_of).await?;
+            let unread_hla: BTreeSet<&str> = raws
+                .iter()
+                .filter(|r| r["category"] == "hla" && unread(r))
+                .filter_map(|r| r["gene"].as_str())
+                .collect();
+            for raw in &raws {
+                // a gene the genome holds no call for comes back as a placeholder ("not_assessed",
+                // no phenotype): it is no result, never a finding, so it reads "no genome
                 // finding on record" and a recommendation over it matches "No Result"
-                if raw.get("status").is_some_and(|s| s != "found") {
+                if raw.get("status").is_some_and(|s| s != "found") || unread(raw) {
                     continue;
                 }
-                let f = Finding::from_value(&raw);
+                // an HLA gene has a row per marker: a normal one that is not about this drug says nothing
+                // of the marker that was not read
+                if raw["category"] == "hla"
+                    && raw["call_state"] == "ref"
+                    && raw["guidance"].as_array().is_none_or(Vec::is_empty)
+                    && raw["gene"].as_str().is_some_and(|g| unread_hla.contains(g))
+                {
+                    continue;
+                }
+                let f = Finding::from_value(raw);
                 if let Some(g) = f.gene.clone()
                     && genes.contains(&g)
                     && finding(&findings, &g).is_none()

@@ -69,8 +69,12 @@ async fn the_grid_names_each_gene_and_the_current_medicines_it_touches() -> R {
     // paracetamol has no CPIC gene; SLCO1B1 guides no current medicine here
     assert_eq!(row(&body, "SLCO1B1")["meds"], json!([]));
     assert!(!body["pgx_grid"].to_string().contains("Paracetamol"));
-    // a CPIC gene with no finding and an assessed coverage entry
-    assert_eq!(row(&body, "CYP3A5")["status"], "no_finding");
+    // a CPIC gene with an assessed coverage entry and no call is unknown
+    let cyp3a5 = row(&body, "CYP3A5");
+    assert_eq!(
+        (&cyp3a5["status"], &cyp3a5["coverage"]["state"]),
+        (&json!("not_assessed"), &json!("assessed"))
+    );
     // the demo was called with PharmCAT 3.1.0: an older minor than the shipped release
     let steps: Vec<&Value> = cyp["stale"]["rerun_steps"]
         .as_array()

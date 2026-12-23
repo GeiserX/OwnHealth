@@ -2,7 +2,7 @@
 
 /** The parts of a pgx_grid row these helpers read. */
 export interface GridRow {
-	status: 'found' | 'no_finding' | 'partial' | 'not_assessed' | 'withheld';
+	status: 'found' | 'not_assessed' | 'withheld';
 	diplotype: string | null;
 	phenotype: string | null;
 	markers: { marker: string; present: boolean | null }[];
@@ -68,10 +68,11 @@ function markerWord(p: unknown, t: T): string {
 /** The call of one gene box, or why there is none. */
 export function gridCall(r: GridRow, t: T): string {
 	if (r.status === 'withheld') return t('gen_grid_withheld');
-	if (r.status === 'no_finding') return t('gen_grid_no_finding');
-	if (r.status === 'partial') return coverageText('partial', r.coverage?.reason, t);
 	if (r.status === 'not_assessed') {
+		// the gene was read, in whole or in part, and the file holds no call: the coverage says how far
 		const why = r.coverage?.reason;
+		if (r.coverage?.state === 'assessed') return t('gen_grid_no_finding');
+		if (r.coverage?.state === 'partial') return coverageText('partial', why, t);
 		return why === 'not_in_coverage_map' ? t('gen_grid_not_in_map') : coverageText('not_assessed', why, t);
 	}
 	if (r.markers.length && !r.phenotype) {
