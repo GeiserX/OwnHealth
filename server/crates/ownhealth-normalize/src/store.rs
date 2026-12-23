@@ -1452,12 +1452,13 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange, basis: &RefBasis) -> Ma
     }
     // a stored basis rederive reads another way, its method's origin included. A legacy row has none
     // to compare: it gets one only when it says its range depends on a pregnancy, which a reader's
-    // copy is judged by (`show_judgements`)
+    // copy is judged by (`show_judgements`), or that its range judges nothing, which every reader must
+    // be told even when the flag its lab sent stays the same (issue 532)
     match o.basis() {
         Some(stored) if stored != basis => {
             out.insert("ref_basis".into(), json!([stored, basis]));
         }
-        None if basis.pregnancy_range_sent || basis.assumed_not_pregnant => {
+        None if basis.pregnancy_range_sent || basis.assumed_not_pregnant || basis.unfit || basis.inactive => {
             out.insert("ref_basis".into(), json!([null, basis]));
         }
         _ => {}

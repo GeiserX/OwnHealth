@@ -4111,26 +4111,30 @@ async fn a_printed_range_for_another_sex_or_age_stays_and_judges_nothing() -> R 
     let f = family(&mut tx).await?;
     let pid = f.profile("alex");
     let mut ids = Vec::new();
-    for (name, range, applies) in [
-        ("syntheticmenonly", "Men: <170", json!({"sex": "male"})),
+    for (name, range, applies, sent_flag) in [
+        ("syntheticmenonly", "Men: <170", json!({"sex": "male"}), None),
         (
             "syntheticadultsonly",
             "18-99 años: <170",
             json!({"age_min": 18, "age_max": 99}),
+            None,
         ),
+        // the report prints its own flag, which stands whether or not the range judges
+        ("syntheticflagged", "Men: <170", json!({"sex": "male"}), Some("H")),
     ] {
         let obs = ownhealth_core::observations::ObservationIn::from_json(json!({
             "profile_id": pid, "printed_name": name, "printed_value": "185", "printed_unit": "mg/dL",
             "printed_ref_range": range, "value_num": "185", "ref_high": "170", "ref_applies": applies,
             "alias_group": name, "unit_ucum": "mg/dL", "interpretation": "H", "derivation_version": "v",
-            "effective_at": "2025-05-10T12:00:00Z",
+            "effective_at": "2025-05-10T12:00:00Z", "printed_flag": sent_flag,
         }))?;
         let options = CommitOptions {
             effective_precision: EffectivePrecision::Date,
             ..CommitOptions::new("person")
         };
         let src = SrcRef::New(SrcIn::manual(Some(f.user("alex"))));
-        ids.push((name, commit_observation(&mut tx, &obs, &src, options).await?.id));
+        commit_observation(&mut tx, &obs, &src, options).await?;
+        ids.push((name, sent_flag));
     }
     for (sex, born, expected) in [
         ("female", "2015-05-14", (None, true)),
@@ -4145,7 +4149,7 @@ async fn a_printed_range_for_another_sex_or_age_stays_and_judges_nothing() -> R 
             .await?;
         for pass in ["first", "second"] {
             ownhealth_normalize::rederive(&mut tx, Some(pid), None).await?;
-            for (name, _) in &ids {
+            for (name, sent_flag) in &ids {
                 let (flag, high, unfit): (Option<String>, Option<f64>, bool) = sqlx::query_as(
                     "select interpretation, ref_high::float8, coalesce(ref_basis->'unfit' = 'true', false) \
                      from observation where profile_id = $1 and printed_name = $2 and status = 'current'",
@@ -4155,6 +4159,7 @@ async fn a_printed_range_for_another_sex_or_age_stays_and_judges_nothing() -> R 
                 .fetch_one(&mut *tx)
                 .await?;
                 assert_eq!(high, Some(170.0), "{name} as {sex}, {pass} pass: the limit is stored");
+                let expected = (expected.0.or(*sent_flag), expected.1);
                 assert_eq!((flag.as_deref(), unfit), expected, "{name} as {sex}, {pass} pass");
             }
         }
