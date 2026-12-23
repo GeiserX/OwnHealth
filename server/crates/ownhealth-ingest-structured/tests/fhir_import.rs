@@ -6176,7 +6176,8 @@ async fn a_limit_picked_now_for_an_older_waiting_result_is_kept_in_its_own_unit(
         card(&mut tx, item).await?.0,
         (Some("H".to_string()), None, Some(40.0), false)
     );
-    let row = review::accept(&mut tx, item, reviewer, Some(&json!({"ref_low": "5"}))).await?[0];
+    let edit = json!({"ref_low": "5", "shown_range": shown_range(&mut tx, item).await?});
+    let row = review::accept(&mut tx, item, reviewer, Some(&edit)).await?[0];
     let (flag, low, high, basis) = bounds(&mut tx, row).await?;
     assert_eq!((flag.as_deref(), low, high), (Some("H"), Some(5.0), Some(40.0)));
     assert_eq!(
@@ -6253,7 +6254,7 @@ async fn a_reviewers_limits_stand_and_unfit_ones_judge_nothing_when_a_waiting_re
         (
             "synthetic-sent-back",
             &both,
-            json!({"ref_low": null, "ref_high": "40", "shown_range": null}),
+            json!({"ref_low": null, "ref_high": "40"}),
             typed("H", 40.0),
             typed("N", 80.0),
         ),
@@ -6278,9 +6279,7 @@ async fn a_reviewers_limits_stand_and_unfit_ones_judge_nothing_when_a_waiting_re
         let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].id;
         set_sex(&mut tx, alex, "female").await?;
         let mut edit = edit;
-        if edit.get("shown_range").is_some() {
-            edit["shown_range"] = shown_range(&mut tx, item).await?;
-        }
+        edit["shown_range"] = shown_range(&mut tx, item).await?;
         let row = review::accept(&mut tx, item, reviewer, Some(&edit)).await?[0];
         let (flag, low, high, basis) = bounds(&mut tx, row).await?;
         assert_eq!((flag, low, high, basis["unfit"] == true), expected, "{id}: {basis}");
@@ -6305,126 +6304,115 @@ async fn a_reviewers_limits_stand_and_unfit_ones_judge_nothing_when_a_waiting_re
     Ok(())
 }
 
-/// Issue 573: a limit typed on a card whose range another request changes before the accept is never taken for
-/// the new range. The accept is refused, with or without word of what the card showed, and the item stays
-/// open. An unchanged echo is no edit, and a limit typed on a card that still stands is kept.
+/// Issue 573: an edit of the range made on a card whose range moved before the accept is refused, whatever it
+/// types, leaves out or sends back, and the item stays open. With word of the range now shown, an unchanged
+/// echo is no edit and a limit typed stands; so does one typed on a card that still stands.
 #[tokio::test]
 async fn a_limit_typed_on_a_card_that_went_stale_is_never_dropped() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
     let (alex, reviewer) = (fam.profile("alex"), fam.user("alex"));
-    let ranges = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 40.0)]);
     let limits = |flag: &str, high: f64| (Some(flag.to_string()), None, Some(high), false);
-    set_sex(&mut tx, alex, "male").await?;
-    let mut items = Vec::new();
-    for id in ["synthetic-stale", "synthetic-echo", "synthetic-standing"] {
+    let plain = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 40.0)]);
+    let mut texted = plain.clone();
+    texted[0]["text"] = json!("<= 80");
+    texted[1]["text"] = json!("<= 40");
+    // the range for a woman has a low limit too, which the card for a man does not show
+    let mut two_ended = plain.clone();
+    two_ended[1]["low"] = ucum(10.0, "mg/dL", "mg/dL");
+    let shown_to_a_man = json!({"ref_low": null, "ref_high": "80", "printed_ref_range": null});
+    let cleared = json!({"ref_low": null, "ref_high": null, "printed_ref_range": null});
+
+    // queued and shown for a man, then the profile is corrected
+    let mut taken = Vec::new();
+    for (id, ranges, edit) in [
+        ("synthetic-stale-typed", &plain, json!({"ref_high": "40"})),
+        (
+            "synthetic-stale-both",
+            &plain,
+            json!({"ref_low": null, "ref_high": "40"}),
+        ),
+        ("synthetic-stale-echo", &plain, json!({"ref_high": "80"})),
+        (
+            "synthetic-stale-told",
+            &plain,
+            json!({"ref_high": "40", "shown_range": shown_to_a_man}),
+        ),
+        (
+            "synthetic-stale-told-echo",
+            &plain,
+            json!({"ref_high": "80", "shown_range": shown_to_a_man}),
+        ),
+        (
+            "synthetic-stale-old-text",
+            &texted,
+            json!({"ref_high": "40", "printed_ref_range": "<= 80"}),
+        ),
+        (
+            "synthetic-stale-old-limit",
+            &texted,
+            json!({"ref_high": "80", "printed_ref_range": "<= 40"}),
+        ),
+        ("synthetic-stale-unseen-low", &two_ended, json!({"ref_high": "50"})),
+        (
+            "synthetic-stale-cleared-high",
+            &two_ended,
+            json!({"ref_high": null, "printed_ref_range": null}),
+        ),
+        ("synthetic-stale-cleared", &two_ended, cleared.clone()),
+    ] {
+        set_sex(&mut tx, alex, "male").await?;
         let sent = glucose(id, 60.0, ranges.clone());
         let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].id;
-        assert_eq!(
-            card(&mut tx, item).await?.0,
-            limits("N", 80.0),
-            "{id}: the card for a man"
-        );
-        items.push(item);
+        assert_eq!(card(&mut tx, item).await?.0, limits("N", 80.0), "{id}: for a man");
+        set_sex(&mut tx, alex, "female").await?;
+        let answer = review::accept(&mut tx, item, reviewer, Some(&edit)).await;
+        let refused = matches!(&answer, Err(Error::Review(why)) if why.contains("shown_range"));
+        let status = review::get_item(&mut tx, item).await?.expect("the item").status;
+        if !refused || status != "open" {
+            taken.push(id);
+        }
     }
-    let man = shown_range(&mut tx, items[0]).await?;
+    assert!(taken.is_empty(), "not refused as stale: {taken:?}");
 
-    // typed 40 over the 80 shown, then the profile is corrected and the source's limit is 40 too
-    set_sex(&mut tx, alex, "female").await?;
-    for edit in [
-        json!({"ref_high": "40"}),
-        json!({"ref_low": null, "ref_high": "40"}),
-        json!({"ref_high": "40", "shown_range": man}),
-        // sent back as the old card showed it
-        json!({"ref_high": "80", "shown_range": man}),
-    ] {
-        let refused = review::accept(&mut tx, items[0], reviewer, Some(&edit)).await;
-        assert!(
-            matches!(&refused, Err(Error::Review(why)) if why.contains("shown_range")),
-            "{edit}: {refused:?}"
-        );
-        let open = review::get_item(&mut tx, items[0]).await?.expect("the item");
-        assert_eq!(open.status, "open", "{edit}");
-    }
-
-    // a client that sends the whole range of its card back: neither the typed limit nor the typed text gives way
-    // to the other part, which is the old card's
-    set_sex(&mut tx, alex, "male").await?;
-    let (mut for_men, mut for_women) = (sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 40.0));
-    for_men["text"] = json!("<= 80");
-    for_women["text"] = json!("<= 40");
-    let sent = glucose("synthetic-stale-text", 60.0, json!([for_men, for_women]));
-    let held = hold_reviewed_rows(&mut tx, &env, &fam, "synthetic-stale-text", "urn:labnorte", &sent).await?;
-    let texted = held[0].id;
-    assert_eq!(shown_range(&mut tx, texted).await?["printed_ref_range"], "<= 80");
-    set_sex(&mut tx, alex, "female").await?;
-    assert_eq!(shown_range(&mut tx, texted).await?["printed_ref_range"], "<= 40");
-    for edit in [
-        json!({"ref_high": "40", "printed_ref_range": "<= 80"}),
-        json!({"ref_high": "80", "printed_ref_range": "<= 40"}),
-    ] {
-        let refused = review::accept(&mut tx, texted, reviewer, Some(&edit)).await;
-        assert!(
-            matches!(&refused, Err(Error::Review(why)) if why.contains("shown_range")),
-            "beside the old card's other part, {edit}: {refused:?}"
-        );
-    }
-
-    // the range of the old card cleared, which had no low limit: the low one of the range for a woman is not
-    // kept as a limit the reviewer typed. Cleared whole, it is removed for good
-    set_sex(&mut tx, alex, "male").await?;
-    let (for_men, mut for_women) = (sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 40.0));
-    for_women["low"] = ucum(10.0, "mg/dL", "mg/dL");
-    let sent = glucose("synthetic-stale-clear", 60.0, json!([for_men, for_women]));
-    let held = hold_reviewed_rows(&mut tx, &env, &fam, "synthetic-stale-clear", "urn:labnorte", &sent).await?;
-    let cleared = held[0].id;
-    set_sex(&mut tx, alex, "female").await?;
-    let edit = json!({"ref_high": null, "printed_ref_range": null});
-    let refused = review::accept(&mut tx, cleared, reviewer, Some(&edit)).await;
-    assert!(
-        matches!(&refused, Err(Error::Review(why)) if why.contains("shown_range")),
-        "a limit the old card did not show, {edit}: {refused:?}"
-    );
-    let edit = json!({"ref_low": null, "ref_high": null, "printed_ref_range": null});
-    let row = review::accept(&mut tx, cleared, reviewer, Some(&edit)).await?[0];
-    for sex in ["male", "female"] {
-        assert_eq!(
-            judged_as(&mut tx, alex, row, Some(sex)).await?,
-            (None, None, None, false),
-            "cleared, as {sex}"
-        );
-    }
-
-    // on the card as it is now, a limit of the reviewer's own stands for good
-    let woman = shown_range(&mut tx, items[0]).await?;
-    let edit = json!({"ref_high": "50", "shown_range": woman});
-    let row = review::accept(&mut tx, items[0], reviewer, Some(&edit)).await?[0];
-    for sex in ["male", "female"] {
-        assert_eq!(
-            judged_as(&mut tx, alex, row, Some(sex)).await?,
+    // the card as it is now, for a woman: a limit typed stands, a range cleared is gone, an echo is no edit
+    let gone = (None, None, None, false);
+    for (id, ranges, edit, as_man) in [
+        (
+            "synthetic-fresh-typed",
+            &plain,
+            json!({"ref_high": "50"}),
             limits("H", 50.0),
-            "as {sex}"
-        );
+        ),
+        ("synthetic-fresh-cleared", &two_ended, cleared, gone),
+        (
+            "synthetic-fresh-echo",
+            &plain,
+            json!({"ref_high": "40"}),
+            limits("N", 80.0),
+        ),
+    ] {
+        set_sex(&mut tx, alex, "male").await?;
+        let sent = glucose(id, 60.0, ranges.clone());
+        let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].id;
+        set_sex(&mut tx, alex, "female").await?;
+        let mut edit = edit;
+        edit["shown_range"] = shown_range(&mut tx, item).await?;
+        let row = review::accept(&mut tx, item, reviewer, Some(&edit)).await?[0];
+        assert_eq!(judged_as(&mut tx, alex, row, Some("male")).await?, as_man, "{id}");
     }
 
-    // control: the limit the card shows, sent back, is no edit
-    let edit = json!({"ref_high": "40", "shown_range": woman});
-    let row = review::accept(&mut tx, items[1], reviewer, Some(&edit)).await?[0];
-    assert_eq!(
-        judged_as(&mut tx, alex, row, Some("male")).await?,
-        limits("N", 80.0),
-        "the echo"
-    );
-
-    // the profile is a man's again, so the first card stands: the typed 40 survives a later change
-    let edit = json!({"ref_high": "40", "shown_range": man});
-    let row = review::accept(&mut tx, items[2], reviewer, Some(&edit)).await?[0];
+    // a card that still stands needs no word of it: the limit typed survives a later change
+    set_sex(&mut tx, alex, "male").await?;
+    let sent = glucose("synthetic-standing", 60.0, plain);
+    let item = hold_reviewed_rows(&mut tx, &env, &fam, "synthetic-standing", "urn:labnorte", &sent).await?[0].id;
+    let row = review::accept(&mut tx, item, reviewer, Some(&json!({"ref_high": "40"}))).await?[0];
     for sex in ["female", "male"] {
         assert_eq!(
             judged_as(&mut tx, alex, row, Some(sex)).await?,
             limits("H", 40.0),
-            "typed, as {sex}"
+            "standing, as {sex}"
         );
     }
     Ok(())
@@ -6538,18 +6526,8 @@ async fn clearing_a_card_that_shows_no_range_never_brings_the_queued_one_back() 
             json!({"printed_ref_range": null}),
             &none,
         ),
-        (
-            "synthetic-clear-high",
-            "male",
-            json!({"ref_high": null, "shown_range": null}),
-            &picked,
-        ),
-        (
-            "synthetic-clear-low",
-            "male",
-            json!({"ref_low": null, "shown_range": null}),
-            &picked,
-        ),
+        ("synthetic-clear-high", "male", json!({"ref_high": null}), &picked),
+        ("synthetic-clear-low", "male", json!({"ref_low": null}), &picked),
     ] {
         set_sex(&mut tx, alex, queued_for).await?;
         let sent = glucose(id, 60.0, json!([men]));
@@ -6557,9 +6535,7 @@ async fn clearing_a_card_that_shows_no_range_never_brings_the_queued_one_back() 
         set_sex(&mut tx, alex, "female").await?;
         assert_eq!(card(&mut tx, item).await?.0, none, "{id}, the card");
         let mut edit = edit;
-        if edit.get("shown_range").is_some() {
-            edit["shown_range"] = shown_range(&mut tx, item).await?;
-        }
+        edit["shown_range"] = shown_range(&mut tx, item).await?;
         let row = review::accept(&mut tx, item, reviewer, Some(&edit)).await?[0];
         let (flag, low, high, basis) = bounds(&mut tx, row).await?;
         assert_eq!((flag, low, high, basis["unfit"] == true), none, "{id}: {basis}");

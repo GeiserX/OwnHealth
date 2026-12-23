@@ -745,14 +745,6 @@ struct ShownRange {
     printed_ref_range: Option<String>,
 }
 
-/// What an edit changes of a range: a limit, or its text (which, cleared, removes the range).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RangeEdit {
-    Nothing,
-    Limits,
-    Text,
-}
-
 /// The answer to an edit of a range that is no longer the one its reviewer was shown.
 const RANGE_MOVED: &str = "The reference range of this result changed while it waited for review. Load the item \
     again. Then leave the limits out to keep the range it shows, or send your limits with that range as shown_range.";
@@ -826,18 +818,17 @@ impl ObservationEdit {
     ///
     /// The profile can also be corrected after the card was shown, so `now` is not what the reviewer saw.
     /// An edit that says what it saw (`shown_range`) is refused when that is no longer the range. One that
-    /// does not say it is refused when it changed one thing of the range first queued and would change
-    /// another, or nothing, of this one ([`RangeEdit`]): what was typed or cleared would not be stored.
+    /// does not say it is refused when the range moved since the item was queued: what it typed, left out or
+    /// sent back could be read against a range its reviewer never saw. A range that moved and came back is
+    /// not told apart without it.
     pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> Result<ObservationIn> {
-        let range = (now.ref_low, now.ref_high, &now.printed_ref_range);
-        let stale = self
-            .shown_range
-            .as_ref()
-            .is_some_and(|shown| (shown.ref_low, shown.ref_high, &shown.printed_ref_range) != range);
-        if stale {
+        let shown = match &self.shown_range {
+            Some(shown) => (shown.ref_low, shown.ref_high, &shown.printed_ref_range),
+            None => (obs.ref_low, obs.ref_high, &obs.printed_ref_range),
+        };
+        if shown != (now.ref_low, now.ref_high, &now.printed_ref_range) {
             return Err(Error::Review(RANGE_MOVED.into()));
         }
-        let typed = self.range_edit(&obs);
         if !self.touches_range() {
             return Ok(obs);
         }
@@ -863,29 +854,7 @@ impl ObservationEdit {
         if obs.ref_basis.is_some() || unit_stated {
             obs.ref_basis = now.ref_basis;
         }
-        if self.shown_range.is_none() && typed != RangeEdit::Nothing && typed != self.range_edit(&obs) {
-            return Err(Error::Review(RANGE_MOVED.into()));
-        }
         Ok(obs)
-    }
-
-    /// What the edits change of the range of `obs`. [`ObservationEdit::apply`] reads typed limits before a
-    /// typed text, so a text beside a changed limit decides nothing. A text cleared with every limit is a
-    /// range removed, as a text cleared alone is; with a limit left, that limit stands as typed.
-    fn range_edit(&self, obs: &ObservationIn) -> RangeEdit {
-        let limits = (
-            self.ref_low.unwrap_or(obs.ref_low),
-            self.ref_high.unwrap_or(obs.ref_high),
-        );
-        let limits_change = limits != (obs.ref_low, obs.ref_high);
-        let removes = self.printed_ref_range == Some(None) && limits == (None, None);
-        if limits_change && !removes {
-            RangeEdit::Limits
-        } else if limits_change || changed(&self.printed_ref_range, &obs.printed_ref_range).is_some() {
-            RangeEdit::Text
-        } else {
-            RangeEdit::Nothing
-        }
     }
 
     /// Whether the edits name a reference limit or the range text.
