@@ -185,45 +185,58 @@ async fn review_full_findings_never_copy_unread_or_withheld_guidance() -> R {
     Ok(())
 }
 
+/// One result of a gene, as a file gives it.
+fn pgx(gene: &str, diplotype: &str, phenotype: &str, score: Option<f64>, confidence: &str) -> Value {
+    let mut fact = json!({
+        "id": fact_id("pgx", gene, gene),
+        "category": "pgx",
+        "gene": gene,
+        "value": {"diplotype": diplotype, "phenotype": phenotype, "call_state": "alt"},
+        "summary": "Made up.",
+        "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": confidence, "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    });
+    if let Some(score) = score {
+        fact["value"]["activity_score"] = json!(score);
+    }
+    fact
+}
+
+/// The results differ and so do the CPIC texts.
 #[tokio::test]
 async fn an_agent_and_the_page_agree_when_pgx_files_disagree() -> R {
     // one result that changes the dose, and one that leads to the usual-dose text for one population
     for (diplotype, phenotype) in [("*2/*2", "Poor Metabolizer"), ("*1/*17", "Rapid Metabolizer")] {
-        page_and_agent_agree(diplotype, phenotype).await?;
+        let normal = pgx("CYP2C19", "*1/*1", "Normal Metabolizer", None, "high");
+        let other = pgx("CYP2C19", diplotype, phenotype, None, "medium");
+        for files in [[&normal, &other], [&other, &normal]] {
+            page_and_agent_agree("clopidogrel", files, "the CPIC text is not the same for every result").await?;
+        }
     }
     Ok(())
 }
 
-async fn page_and_agent_agree(diplotype: &str, phenotype: &str) -> R {
+/// The results differ, but the CPIC text is the same.
+#[tokio::test]
+async fn an_agent_and_the_page_agree_when_two_results_lead_to_one_text() -> R {
+    let two = pgx("CYP2D6", "*1/*1", "Normal Metabolizer", Some(2.0), "high");
+    let less = pgx("CYP2D6", "*1/*9", "Normal Metabolizer", Some(1.5), "medium");
+    for files in [[&two, &less], [&less, &two]] {
+        page_and_agent_agree("codeine", files, "lead to the same CPIC text").await?;
+    }
+    Ok(())
+}
+
+/// Both answers show the two results with their sources, name the disagreement and say `note`.
+async fn page_and_agent_agree(drug: &str, files: [&Value; 2], note: &str) -> R {
     let w = world().await?;
     let mut c = w.conn().await?;
     let pid = w.pid("alex");
-    let files = [
-        json!({
-            "id": fact_id("pgx", "CYP2C19", "CYP2C19"),
-            "category": "pgx",
-            "gene": "CYP2C19",
-            "value": {"diplotype": "*1/*1", "phenotype": "Normal Metabolizer", "call_state": "alt"},
-            "summary": "Made up.",
-            "evidence": {"level": "E1", "native": "synthetic"},
-            "confidence": {"level": "high", "basis": "synthetic"},
-            "sensitivity": {"level": "normal"},
-        }),
-        json!({
-            "id": fact_id("pgx", "CYP2C19", "CYP2C19"),
-            "category": "pgx",
-            "gene": "CYP2C19",
-            "value": {"diplotype": diplotype, "phenotype": phenotype, "call_state": "alt"},
-            "summary": "Made up.",
-            "evidence": {"level": "E1", "native": "synthetic"},
-            "confidence": {"level": "medium", "basis": "synthetic"},
-            "sensitivity": {"level": "normal"},
-        }),
-    ];
     for (n, fact) in files.iter().enumerate() {
         let mut doc = synthetic::sam_facts();
         doc["subject"]["sample_id"] = json!(format!("HM-PGX-{n}"));
-        doc["facts"] = json!([fact]);
+        doc["facts"] = json!([*fact]);
         synthetic::seed_genome(
             &mut c,
             &w.rt.blobs,
@@ -239,13 +252,14 @@ async fn page_and_agent_agree(diplotype: &str, phenotype: &str) -> R {
     drop(c);
     let agent = w.connect_real(&w.tok().await?).await?;
     let mut c = w.conn().await?;
-    let page = ownhealth_rules::check_drug(&mut c, pid, "clopidogrel", &all_scopes(), "en", None).await?;
+    let page = ownhealth_rules::check_drug(&mut c, pid, drug, &all_scopes(), "en", None).await?;
     drop(c);
     let env = agent
-        .call_tool("check_drug", json!({"profile": "alex", "drug": "clopidogrel"}))
+        .call_tool("check_drug", json!({"profile": "alex", "drug": drug}))
         .await?
         .ok();
     assert_eq!(page["pgx"].as_array().map(Vec::len), Some(2), "{page}");
+    assert_ne!(page["pgx"][0]["src"], page["pgx"][1]["src"], "{page}");
     assert_eq!(env["data"]["pgx"], page["pgx"]);
     assert_eq!(env["data"]["guidance"], page["guidance"]);
     for part in ["not_assessed", "limitations"] {
@@ -254,6 +268,9 @@ async fn page_and_agent_agree(diplotype: &str, phenotype: &str) -> R {
             assert!(told.contains(line), "{part}: {line} is not in {told:?}");
         }
     }
-    assert!(env["limitations"].to_string().contains("disagree on CYP2C19"));
+    let gene = files[0]["gene"].as_str().unwrap_or_default();
+    for text in [format!("disagree on {gene}").as_str(), note] {
+        assert!(env["limitations"].to_string().contains(text), "{text}: {env}");
+    }
     Ok(())
 }
