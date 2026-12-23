@@ -4,8 +4,8 @@
 #
 # The release does all of it: `ownhealth serve` with the synthetic Rivera family, two FHIR files sent
 # through POST /api/imports (Alex's own, stored by the import; one that names nobody, held for review),
-# the held results accepted through POST /api/review/{id}/accept, one with its range cleared, then
-# `ownhealth backup`. Only db.dump and manifest.json are kept. Every value is made up.
+# the held results accepted through POST /api/review/{id}/accept, one with its range cleared and one
+# left waiting, then `ownhealth backup`. Only db.dump and manifest.json are kept. Every value is made up.
 # server/crates/ownhealth-ops/tests/upgrade_ranges.rs migrates it with HEAD and re-derives it.
 #
 # A fixture is written once per release; never rebuild one to make a failing upgrade test pass.
@@ -101,7 +101,9 @@ alex = {"resourceType": "Patient", "id": "p", "name": [{"family": "Rivera", "giv
 other = {"resourceType": "Patient", "id": "p", "name": [{"family": "Nadie", "given": ["Persona"]}],
          "birthDate": "1950-01-01", "gender": "male"}
 upload("imported", alex, results("imported", 1)[:4])
-upload("reviewed", other, results("reviewed", 11))
+# one more stays open: an install is upgraded with results still waiting for review
+waiting = glucose("reviewed-waiting", 16, 65, [for_sex(WOMEN, 40), for_sex(MEN, 80)])
+upload("reviewed", other, [*results("reviewed", 11), waiting])
 
 want = {f"reviewed-{k}" for k in ("two-scales", "only-women", "first-of-two", "everyone", "range-removed")}
 held = {}

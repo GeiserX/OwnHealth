@@ -50,6 +50,13 @@ async fn limits_release_1_0_6_stored_judge_only_the_person_they_fit() -> anyhow:
         .output()?;
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
+    for table in ["profile_key", "secret", "user_session", "api_token"] {
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(n, 0, "the fixture holds rows in {table}");
+    }
+
     // what 1.0.6 left: Alex is a man, and the women's limits came first
     let before = results(&mut *db.pool.acquire().await?).await?;
     let mut expected = BTreeMap::new();
