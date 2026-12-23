@@ -1541,7 +1541,7 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
     // majority is a setting, so the day the alert was raised cannot say whether the rule applied then. An
     // adult's alert about a sensitive change keeps the words it was raised with.
     let raised_for_a_minor = profile.is_minor(item.created_at.date_naive(), aom);
-    if payload["withheld"] == true && (!sensitive || (profile.genome_sensitive_ui && raised_for_a_minor)) {
+    if payload["withheld"] == true && profile.genome_sensitive_ui && raised_for_a_minor && !sensitive {
         payload["event_id"] = json!(id);
         payload["withheld"] = json!(false);
         payload["unconfirmed"] = json!(unconfirmed);

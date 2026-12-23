@@ -137,7 +137,8 @@ static CHROM_NAMES: LazyLock<String> = LazyLock::new(|| {
 /// is, in capitals.
 pub fn norm_chrom_sql(expr: &str) -> String {
     let bare = format!("regexp_replace(regexp_replace(upper(btrim({expr})), '^CHR', ''), '^0+([0-9]+)$', '\\1')");
-    format!("coalesce('{}'::jsonb ->> {bare}, {bare})", *CHROM_NAMES)
+    let _ = &*CHROM_NAMES;
+    format!("case when {bare} = 'MT' then 'M' else {bare} end")
 }
 
 fn overlapping(spans: &'static [GeneSpan], chrom: &str, start: i64, end: i64) -> Vec<&'static GeneSpan> {
