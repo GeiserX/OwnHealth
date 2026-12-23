@@ -4091,8 +4091,9 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
 /// the next start from queueing that profile again. A profile with open Clinical Archive PDF rows is
 /// queued too, until a worker that derives those rows again has run it for this version: an older
 /// worker moved the saved readings on and left the queued rows on the old tables, so no saved
-/// reading is outdated and only such a job brings the rows back to matching them (#424). Returns
-/// how many jobs it queued.
+/// reading is outdated and only such a job brings the rows back to matching them (#424). A profile
+/// whose re-derivation for a corrected sex at birth or birth date ran out of retries is queued again
+/// too (issue 531). Returns how many jobs it queued.
 pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     let version = derivation_version();
     // Two starts at once: the lock holds the check and the inserts in one transaction, so the second
@@ -4131,6 +4132,44 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
         let payload = json!({"profile_id": pid.to_string()});
         // a plain enqueue, not `enqueue_after_commit`: this transaction writes no row the job reads,
         // and a running job of this version is enough, so no follow-up goes behind it
+        if jobs::enqueue(
+            &mut tx,
+            "normalize.rederive",
+            &payload,
+            jobs::EnqueueOptions::dedupe(&key),
+        )
+        .await?
+        .is_some()
+        {
+            queued += 1;
+        }
+    }
+    // A corrected sex at birth or birth date queues its profile's re-derivation. One that ran out of
+    // retries left results judged on the old values although their version is current, so the check
+    // above never finds them: the profile is queued again, unless a re-derivation that reads the
+    // corrected values replaces the lost one (issue 531). One still queued does. One running or done
+    // does only when it was created after the lost job ended, or is the repair of that job: an earlier
+    // one may have read the profile before the correction was committed. `enqueue_after_commit` gives the job no key when two are
+    // already running, and nothing else queues a re-derivation without one. The profile is compared as
+    // text: a lost job that names none, or one deleted since, is left out and never fails the start.
+    let lost: Vec<(Uuid, i64)> = sqlx::query_as(
+        "select p.id, max(d.id) from job d join profile p on p.id::text = d.payload->>'profile_id' \
+         where d.kind = 'normalize.rederive' and d.state = 'dead' \
+         and (d.dedupe_key is null or d.dedupe_key like 'normalize.rederive:identity:%') \
+         and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
+           and (j.state = 'queued' or (j.state in ('running', 'done') \
+             and (j.created_at >= d.finished_at \
+               or j.dedupe_key = 'normalize.rederive:identity:' || p.id::text || ':repair:' || d.id::text))) \
+           and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = d.payload->>'profile_id')) \
+         group by 1",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (pid, job) in lost {
+        // the lost job's id: a repair of an earlier one that is still running holds another key. The
+        // prefix stays, so a repair that is lost too is found by the next start
+        let key = format!("normalize.rederive:identity:{pid}:repair:{job}");
+        let payload = json!({"profile_id": pid.to_string()});
         if jobs::enqueue(
             &mut tx,
             "normalize.rederive",
