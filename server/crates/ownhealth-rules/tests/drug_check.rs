@@ -405,9 +405,14 @@ async fn every_marker_of_a_drug_is_shown_or_named_as_not_known() -> R {
                 assert!(applies.contains(phenotype), "{applies}: {rows:?}");
             }
         }
+        // a negative marker beside a missing one quotes no standard-dosing text; a positive one or
+        // both markers present keeps its quote
+        let has_positive = shown.iter().any(|(p, _)| p.ends_with(" positive"));
         assert_eq!(
             out["guidance"].as_array().is_some_and(|g| !g.is_empty()),
-            !shown.is_empty()
+            has_positive || (shown.len() == 2 && missing.is_empty()),
+            "{rows:?}: {}",
+            out["guidance"]
         );
     }
     Ok(())
@@ -463,18 +468,19 @@ async fn each_hla_drug_quotes_the_cpic_rows_of_its_own_results() -> R {
             cases.push((drug, id, vec![(marker, b)], None, want));
         }
         for a in [pos, neg, none] {
-            let want = a
-                .or(b)
-                .map(|_| json!({"HLA-A": key(a, "*31:01"), "HLA-B": key(b, "*15:02")}));
+            // a No Result row shows only when the other marker is positive (not when it is negative)
+            let want = ((a.is_some() && b.is_some()) || a == pos || b == pos)
+                .then(|| json!({"HLA-A": key(a, "*31:01"), "HLA-B": key(b, "*15:02")}));
             let markers = vec![("HLA-A*31:01", a), ("HLA-B*15:02", b)];
             cases.push(("carbamazepine", "RxNorm:2002", markers, None, want));
         }
         let hla_b = key(b, "*15:02");
         for (row, want) in [
             (None, b.map(|_| json!({"CYP2C9": "No Result", "HLA-B": hla_b}))),
+            // with normal CYP2C9 and missing HLA-B, do not quote standard-dosing text
             (
                 Some(cyp2c9("Normal Metabolizer", "2.0")),
-                Some(json!({"CYP2C9": "2.0", "HLA-B": hla_b})),
+                b.map(|_| json!({"CYP2C9": "2.0", "HLA-B": hla_b})),
             ),
             (
                 Some(cyp2c9("Poor Metabolizer", "0.5")),
@@ -608,6 +614,18 @@ async fn hla_low_confidence_negative_quotes_no_cpic_text() -> R {
             &json!({"HLA-A": "No Result", "HLA-B": "*15:02 positive"})
         )?
     );
+    // carbamazepine: negative HLA-A*31:01 beside low-confidence negative HLA-B*15:02 quotes no standard-dosing text
+    s.set_findings(
+        "carmen",
+        vec![
+            hla("HLA-A*31:01", "ref", "src_g71"),
+            hla_with_confidence("HLA-B*15:02", "ref", Some("low"), "src_g72"),
+        ],
+    );
+    let cbz_neg = check_drug(&mut tx, pid, "carbamazepine", &all_scopes(), "en", Some(as_of())).await?;
+    assert_eq!(cbz_neg["guidance"], json!([]), "{}", cbz_neg["guidance"]);
+    assert!(cbz_neg["not_assessed"].to_string().contains("HLA-B*15:02: this result"));
+    // phenytoin: normal CYP2C9 beside low-confidence negative HLA-B*15:02 quotes no standard-dosing text
     s.set_findings(
         "carmen",
         vec![
@@ -617,8 +635,20 @@ async fn hla_low_confidence_negative_quotes_no_cpic_text() -> R {
     );
     let pht = check_drug(&mut tx, pid, "phenytoin", &all_scopes(), "en", Some(as_of())).await?;
     assert!(hla_of(&pht).is_empty(), "{}", pht["pgx"]);
+    assert_eq!(pht["guidance"], json!([]), "{}", pht["guidance"]);
     assert!(pht["not_assessed"].to_string().contains("HLA-B*15:02: this result"));
-    let mut got: Vec<String> = pht["guidance"]
+    // phenytoin: actionable CYP2C9 beside low-confidence negative HLA-B*15:02 still quotes CYP2C9's warning
+    s.set_findings(
+        "carmen",
+        vec![
+            hla_with_confidence("HLA-B*15:02", "ref", Some("low"), "src_g71"),
+            cyp2c9("Poor Metabolizer", "0.5"),
+        ],
+    );
+    let pht_pm = check_drug(&mut tx, pid, "phenytoin", &all_scopes(), "en", Some(as_of())).await?;
+    assert!(hla_of(&pht_pm).is_empty(), "{}", pht_pm["pgx"]);
+    assert!(pht_pm["not_assessed"].to_string().contains("HLA-B*15:02: this result"));
+    let mut got: Vec<String> = pht_pm["guidance"]
         .as_array()
         .into_iter()
         .flatten()
@@ -627,7 +657,7 @@ async fn hla_low_confidence_negative_quotes_no_cpic_text() -> R {
     got.sort();
     assert_eq!(
         got,
-        cpic_rows("RxNorm:8183", &json!({"CYP2C9": "2.0", "HLA-B": "No Result"}))?
+        cpic_rows("RxNorm:8183", &json!({"CYP2C9": "0.5", "HLA-B": "No Result"}))?
     );
     Ok(())
 }

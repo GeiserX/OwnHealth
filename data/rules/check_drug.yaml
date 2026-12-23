@@ -27,7 +27,7 @@ templates:
   drug.lim.conflict:
     en: "The genome files disagree on {markers}: one found it and another did not. The answer uses the positive result; confirm it with a clinical test."
     es: "Los archivos genómicos no coinciden en {markers}: uno lo encontró y otro no. La respuesta usa el resultado positivo; confírmalo con una prueba clínica."
-    de: "Die Genomdateien stimmen bei {markers} nicht überein: eine hat es gefunden, eine andere nicht. Die Antwort nutzt den positiven Befund; er sollte mit einem klinischen Test bestätigt werden."
+    de: "Die Genomdateien stimmen bei {markers} nicht überein: eine hat es gefunden, eine andere nicht. Die Antwort nutzt den positiven Befund; ein klinischer Test kann ihn bestätigen."
     fr: "Les fichiers génomiques ne concordent pas pour {markers} : l'un l'a trouvé et un autre non. La réponse utilise le résultat positif ; à confirmer par un test clinique."
     ca: "Els fitxers genòmics no coincideixen en {markers}: un l'ha trobat i un altre no. La resposta fa servir el resultat positiu; confirma'l amb una prova clínica."
     it: "I file genomici non concordano su {markers}: uno lo ha trovato e un altro no. La risposta usa il risultato positivo; va confermato con un test clinico."

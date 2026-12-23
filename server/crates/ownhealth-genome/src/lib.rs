@@ -43,27 +43,89 @@ where
 pub const FACTS_SCHEMA: &str = "ownhealth.genome-facts/v1";
 /// Exactly five values, everywhere (mcp.md 5.5). A contract test rejects any other.
 pub const CALL_STATES: [&str; 5] = ["ref", "alt", "no_call", "not_on_array", "not_covered"];
-/// Whether a finding's call state says its site was not read. Such a finding is unknown, whatever phenotype
-/// it carries: every reader that acts on a result (a flag, a badge, a count, guidance) must leave it out.
-/// A finding with no call state is not one of them: the file states a result without naming its state.
+/// Whether a finding's call state says its site was not read (or carries an unrecognized state).
+/// Such a finding is unknown, whatever phenotype it carries: every reader that acts on a result
+/// (a flag, a badge, a count, guidance) must leave it out.
+/// A finding with no call state (`None`) is not one of them: the file states a result without naming its state.
 pub fn is_unread(call_state: Option<&str>) -> bool {
-    matches!(call_state, Some("no_call" | "not_on_array" | "not_covered"))
+    !matches!(call_state, None | Some("ref" | "alt"))
 }
-/// Whether an HLA finding found its marker (`value.marker`): None when it was not read or does not say. The file
-/// says it in `value.present`, in the call state or in both. A positive in either one counts. The
-/// import stores no call state for a finding without a site, so the one in the file (`value.call_state`) stands in:
-/// without it a marker that was not read would look absent.
+
+/// Parsed two-field HLA marker (e.g. `HLA-B*58:01` from `HLA-B*58:01`, `B*58:01`, `hla-b*58:01`,
+/// or `HLA-B*58:01:01`). `exact` is true when given at two-field resolution (can answer both
+/// positive and negative); false at higher resolution (3+ fields: a positive counts for the
+/// two-field group, a negative does not exclude it). One-field (`B*58`) or unparseable returns None.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlaMarker {
+    pub canonical: String,
+    pub exact: bool,
+}
+
+pub fn normalize_hla_marker(gene: &str, raw: &str) -> Option<HlaMarker> {
+    let gene_upper = gene.trim().to_uppercase();
+    let gene_locus = gene_upper.strip_prefix("HLA-")?;
+    if gene_locus.is_empty() {
+        return None;
+    }
+    let s = raw.trim().to_uppercase();
+    let rest = s.strip_prefix("HLA-").unwrap_or(&s);
+    let (locus, allele) = rest.split_once('*')?;
+    if locus != gene_locus {
+        return None;
+    }
+    let fields: Vec<&str> = allele.split(':').collect();
+    if fields.len() < 2 {
+        return None;
+    }
+    let (f1, f2) = (fields[0], fields[1]);
+    if f1.is_empty()
+        || f2.is_empty()
+        || !f1.chars().all(|c| c.is_ascii_digit())
+        || !f2.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    if fields[2..]
+        .iter()
+        .any(|f| f.is_empty() || !f.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        return None;
+    }
+    Some(HlaMarker {
+        canonical: format!("HLA-{gene_locus}*{f1}:{f2}"),
+        exact: fields.len() == 2,
+    })
+}
+
+/// Whether an HLA finding found its marker (`value.marker`): None when it was not read, carries an
+/// unrecognized call state, or does not say. The file says it in `value.present`, in the call state
+/// or in both. A positive in either one counts.
 pub fn marker_present(value: &Value, call_state: Option<&str>) -> Option<bool> {
-    let call_state = call_state.or_else(|| value.get("call_state").and_then(Value::as_str));
-    if is_unread(call_state) {
+    let value_state = value.get("call_state").and_then(Value::as_str);
+    let effective = call_state.or(value_state);
+    if is_unread(effective) || is_unread(value_state) {
         return None;
     }
     let present = value.get("present").and_then(Value::as_bool);
-    match (present, call_state) {
+    match (present, effective) {
         (Some(true), _) | (_, Some("alt")) => Some(true),
         (Some(false), _) | (_, Some("ref")) => Some(false),
         _ => None,
     }
+}
+
+/// Canonical two-field HLA marker and whether it was found:
+/// - higher-resolution positive (`HLA-B*58:01:01` present) -> `Some(("HLA-B*58:01", true))`
+/// - higher-resolution negative (`HLA-B*58:01:01` absent) -> `None` (does not exclude the group)
+/// - one-field (`B*58`) or unparseable marker, or unread/unrecognized call state -> `None`
+pub fn hla_marker_result(gene: &str, value: &Value, call_state: Option<&str>) -> Option<(String, bool)> {
+    let raw_marker = value.get("marker").and_then(Value::as_str)?;
+    let parsed = normalize_hla_marker(gene, raw_marker)?;
+    let present = marker_present(value, call_state)?;
+    if !present && !parsed.exact {
+        return None;
+    }
+    Some((parsed.canonical, present))
 }
 pub const CATEGORIES: [&str; 9] = [
     "pgx",
@@ -317,7 +379,7 @@ pub fn register() {
 
 #[cfg(test)]
 mod marker_tests {
-    use super::marker_present;
+    use super::{hla_marker_result, marker_present, normalize_hla_marker};
     use serde_json::json;
 
     #[test]
@@ -334,8 +396,43 @@ mod marker_tests {
             // the import stores no call state for these: only the file's own value says that it was not read
             (json!({"present": false, "call_state": "no_call"}), None, None),
             (json!({"present": false, "call_state": "ref"}), None, Some(false)),
+            (json!({"present": false, "call_state": "unknown"}), None, None),
+            (json!({"present": false}), Some("unknown"), None),
         ] {
             assert_eq!(marker_present(&value, call_state), want, "{value} {call_state:?}");
         }
+    }
+
+    #[test]
+    fn hla_marker_spelling_and_resolution_follow_two_field_rules() {
+        for (raw, want_canon, want_exact) in [
+            ("HLA-B*58:01", "HLA-B*58:01", true),
+            ("B*58:01", "HLA-B*58:01", true),
+            ("hla-b*58:01", "HLA-B*58:01", true),
+            ("HLA-B*58:01:01", "HLA-B*58:01", false),
+            ("b*58:01:01:01", "HLA-B*58:01", false),
+        ] {
+            let parsed = normalize_hla_marker("HLA-B", raw);
+            assert_eq!(
+                parsed.as_ref().map(|p| (p.canonical.as_str(), p.exact)),
+                Some((want_canon, want_exact)),
+                "{raw}"
+            );
+        }
+        for bad in ["B*58", "HLA-B*58", "HLA-B*58:", "HLA-A*31:01", ""] {
+            assert_eq!(normalize_hla_marker("HLA-B", bad), None, "{bad}");
+        }
+        assert_eq!(
+            hla_marker_result("HLA-B", &json!({"marker": "HLA-B*58:01:01", "present": true}), None),
+            Some(("HLA-B*58:01".into(), true))
+        );
+        assert_eq!(
+            hla_marker_result("HLA-B", &json!({"marker": "HLA-B*58:01:01", "present": false}), None),
+            None
+        );
+        assert_eq!(
+            hla_marker_result("HLA-B", &json!({"marker": "B*58", "present": false}), None),
+            None
+        );
     }
 }
