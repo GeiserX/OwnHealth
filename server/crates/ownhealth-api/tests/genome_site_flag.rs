@@ -220,17 +220,27 @@ async fn the_withdrawal_routes_hide_a_finding_that_cites_a_withheld_site() -> R 
     Ok(())
 }
 
-/// The drug check never quotes a sensitive call: it answers for the gene as it does for a call its file
-/// calls sensitive.
+/// The drug check never quotes a sensitive call: its gene reads as not assessed, as in a genome that holds no
+/// call for it, and never as a gene that was checked.
 #[tokio::test]
-async fn the_drug_check_leaves_out_a_call_that_cites_a_withheld_site() -> R {
+async fn the_drug_check_has_no_result_for_a_call_that_cites_a_withheld_site() -> R {
+    const CLOPIDOGREL: &str = "RxNorm:32968";
     let e = env().await?;
     e.seed("alex", &genome_doc("SF-01", '1', true)).await?;
-    e.seed("sam", &genome_doc("SF-02", '2', false)).await?;
+    let mut without = genome_doc("SF-02", '2', true);
+    if let Some(all) = without["facts"].as_array_mut() {
+        all.retain(|f| f["gene"] != "CYP2C19");
+    }
+    e.seed("sam", &without).await?;
     let mut c = e.db.pool.acquire().await?;
-    let mixed = pgx_for_drug(&mut c, e.fam.profile("alex"), "clopidogrel", None).await?;
-    let labelled = pgx_for_drug(&mut c, e.fam.profile("sam"), "clopidogrel", None).await?;
-    assert_eq!(mixed, labelled);
+    let mixed = pgx_for_drug(&mut c, e.fam.profile("alex"), CLOPIDOGREL, None).await?;
+    let none = pgx_for_drug(&mut c, e.fam.profile("sam"), CLOPIDOGREL, None).await?;
+    assert_eq!(mixed, none);
+    assert_eq!(mixed.len(), 1, "{mixed:?}");
+    assert_eq!(
+        (&mixed[0]["gene"], &mixed[0]["status"]),
+        (&json!("CYP2C19"), &json!("not_assessed"))
+    );
     names_neither(&json!(mixed));
     Ok(())
 }

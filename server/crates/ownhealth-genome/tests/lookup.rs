@@ -3616,3 +3616,19 @@ async fn every_closed_answer_says_that_findings_are_not_named() -> R {
     }
     Ok(())
 }
+
+/// A closed lookup of a site that was read gives no coverage, and says nowhere that the site was not covered.
+#[tokio::test]
+async fn a_closed_lookup_without_coverage_does_not_call_the_site_uncovered() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    let out = look(&e, &mut c, e.profile("alex"), &closed(), rsid("rs4244285")).await?;
+    assert_eq!(state(&out), "alt", "{out}");
+    assert!(out["coverage"].is_null() && out["variant"]["gene"].is_null(), "{out}");
+    let text = out.to_string();
+    for word in ["not_covered", "not covered", "not_assessed", "not_on_array"] {
+        assert!(!text.contains(word), "{word} in {text}");
+    }
+    Ok(())
+}

@@ -168,6 +168,66 @@ async fn a_family_hint_does_not_name_the_gene_of_a_finding_that_cites_a_withheld
     Ok(())
 }
 
+/// A CYP2C19 drug-response finding over `sites`.
+fn drug_response(sites: &[Value]) -> Value {
+    let mut fact = finding("CYP2C19", sites);
+    fact["id"] = json!(fact_id("pgx", "CYP2C19", "CYP2C19"));
+    fact["category"] = json!("pgx");
+    fact["value"] = json!({"diplotype": "*1/*2", "phenotype": "Intermediate Metabolizer"});
+    fact
+}
+
+/// The drug check leaves out a call that cites a withheld site, with the switch on and off. Its gene then has
+/// no result, in the words a genome without a call for it gets: unknown, never checked and clear.
+#[tokio::test]
+async fn the_drug_check_says_the_gene_is_unknown_whatever_the_switch_says() -> R {
+    let (open, withheld) = (
+        site("chr10", 94_781_859, "G", "A", "rs4244285"),
+        site("chr19", 44_908_684, "T", "C", "rs429358"),
+    );
+    let mut seen = Vec::new();
+    for fact in [
+        drug_response(&[open.clone(), withheld]),
+        // a genome with no CYP2C19 call at all
+        finding("MCM6", &[site("chr2", 135_851_076, "G", "A", "rs4988235")]),
+        // the control: the same call over its open site alone
+        drug_response(&[open]),
+    ] {
+        let w = world().await?;
+        seed(&w, "alex", fact).await?;
+        let c = w.connect_real(&w.tok().await?).await?;
+        let mut answers = Vec::new();
+        for on in [false, true] {
+            w.set_switch("alex", on).await?;
+            let r = c
+                .call_tool("check_drug", json!({"profile": "alex", "drug": "clopidogrel"}))
+                .await?
+                .ok();
+            let part = |k: &str| r["data"][k].clone();
+            answers.push(json!({
+                "pgx": part("pgx"), "guidance": part("guidance"), "phenoconversion": part("phenoconversion"),
+                "not_assessed": r["not_assessed"], "in_data": part("not_assessed"),
+                "withheld": r["withheld"], "limitations": r["limitations"],
+            }));
+        }
+        seen.push(answers);
+    }
+    let unknown = "CYP2C19: no genome finding on record";
+    for (state, answer) in ["off", "on"].iter().zip(&seen[0]) {
+        assert!(answer.to_string().contains(unknown), "switch {state}: {answer}");
+        assert!(!answer.to_string().contains("Intermediate"), "switch {state}: {answer}");
+    }
+    assert_eq!(
+        seen[0], seen[1],
+        "the answer differs from the one of a genome without a call"
+    );
+    for answer in &seen[2] {
+        assert!(!answer.to_string().contains(unknown), "{answer}");
+        assert!(answer["pgx"].to_string().contains("CYP2C19"), "{answer}");
+    }
+    Ok(())
+}
+
 /// Two genomes with the same open drug-response site: in one the finding cites a withheld site too. With the
 /// switch off the lookup answers the same, and so does everything the answer names when the agent follows it.
 #[tokio::test]
@@ -179,11 +239,7 @@ async fn following_what_a_closed_lookup_names_tells_two_genomes_apart_nowhere() 
         if mixed {
             sites.push(site("chr19", 44_908_684, "T", "C", "rs429358"));
         }
-        let mut fact = finding("CYP2C19", &sites);
-        fact["id"] = json!(fact_id("pgx", "CYP2C19", "CYP2C19"));
-        fact["category"] = json!("pgx");
-        fact["value"] = json!({"diplotype": "*1/*2", "phenotype": "Intermediate Metabolizer"});
-        let finding_src = seed(&w, "alex", fact).await?;
+        let finding_src = seed(&w, "alex", drug_response(&sites)).await?;
         w.set_switch("alex", false).await?;
         let c = w.connect_real(&w.tok().await?).await?;
         let answer = c
