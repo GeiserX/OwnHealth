@@ -138,27 +138,6 @@ fn holds_sensitive(v: &Value, scope: &str, reach: ExportReach) -> bool {
     }
 }
 
-/// A stored log entry or daily state of a minor without what tells of a result the minor rule hides (#561). Every
-/// minor's row reads the same, with a hidden result or without one. An older version stored the numbers and the
-/// ids. The hash of a daily state covers its number, so it stays out too. The log follows the rule of the app.
-pub(super) fn shown_for_a_minor(table: &str, mut row: Value) -> Value {
-    match table {
-        "audit_event" => {
-            let about = row["resource_type"].as_str().map(str::to_string);
-            ownhealth_core::audit::show_for_a_minor(&mut row, about.as_deref());
-        }
-        "state_snapshot" => {
-            row["state_hash"] = Value::Null;
-            if let Some(body) = row["body"].as_object_mut() {
-                body.insert("state_hash".into(), Value::Null);
-                body.insert("withheld".into(), json!({"sensitive": 0, "minor_rule": 1}));
-            }
-        }
-        _ => {}
-    }
-    row
-}
-
 /// Whether a health log kind whose records are always sensitive has this name.
 fn always_sensitive(kind: &str) -> bool {
     health_log::kind(kind).is_some_and(|spec| !spec.forced_labels.is_empty())
