@@ -1532,3 +1532,238 @@ async fn a_finding_outside_the_gene_boxes_names_the_source_of_its_guidance() -> 
     }
     Ok(())
 }
+
+/// A file as [`text_file`] makes it, whose text is written for `label`.
+fn labelled_file(fact: &Value, drug: &str, confidence: &str, text: &str, version: &str, label: Option<&str>) -> Value {
+    let mut doc = text_file(fact, drug, confidence, text, version);
+    if let Some(label) = label {
+        doc["facts"][0]["drug_guidance"][0]["phenotype"] = json!(label);
+    }
+    doc
+}
+
+/// Two files with the same result, imported in both orders: the sources come back in the order of `docs`.
+async fn seed_two(e: &Asked, docs: [&Value; 2], in_order: bool) -> anyhow::Result<[String; 2]> {
+    if in_order {
+        let first = e.seed(docs[0]).await?;
+        return Ok([first, e.seed(docs[1]).await?]);
+    }
+    let second = e.seed(docs[1]).await?;
+    Ok([e.seed(docs[0]).await?, second])
+}
+
+/// (drug, finding, a label for another result, the label of the result, another spelling of it)
+fn labels() -> [(&'static str, Value, &'static str, [&'static str; 2]); 2] {
+    let marker = ["HLA-B*58:01 positive", "*58:01 positive"];
+    let cyp = ["Poor Metabolizer", "CYP2D6 poor metabolizer"];
+    [
+        ("allopurinol", hla(OWN, true), "HLA-B*58:01 negative", marker),
+        ("codeine", cyp2d6(), "Normal Metabolizer", cyp),
+    ]
+}
+
+/// A newer text written for another result does not hide an older one that fits. A newer text that fits, or that
+/// names no result, still wins. The drug check, the findings list and the summary name the same file, and so do
+/// their audit entries, whichever file came first and whichever gives the result.
+#[tokio::test]
+async fn a_newer_text_for_another_result_hides_no_older_text() -> R {
+    for (drug, fact, wrong, [own, spelled]) in labels() {
+        for label in [Some(wrong), Some(own), Some(spelled), None] {
+            for newer_answers in [false, true] {
+                let (old_level, new_level) = if newer_answers {
+                    ("medium", "high")
+                } else {
+                    ("high", "medium")
+                };
+                let old = labelled_file(&fact, drug, old_level, "Older text", "2026-09", Some(own));
+                let new = labelled_file(&fact, drug, new_level, "Newer text", "2026-12", label);
+                for in_order in [true, false] {
+                    let e = Asked::new().await?;
+                    let srcs = seed_two(&e, [&old, &new], in_order).await?;
+                    let answers = &srcs[usize::from(newer_answers)];
+                    let newer_wins = label != Some(wrong);
+                    let (text, version) = if newer_wins {
+                        ("Newer text", "2026-12")
+                    } else {
+                        ("Older text", "2026-09")
+                    };
+                    let from = &srcs[usize::from(newer_wins)];
+                    let named = if from == answers {
+                        vec![answers]
+                    } else {
+                        vec![answers, from]
+                    };
+
+                    let (out, audits) = e.ask(drug).await?;
+                    let what = format!("{drug} {label:?}, newer answers {newer_answers}, in order {in_order}: {out}");
+                    assert_eq!(file_quotes(&out), [(text, json!(named))], "{what}");
+                    let (found, told) = e.listed().await?;
+                    assert_eq!(found["src"], json!(answers), "{what} {found}");
+                    assert_eq!(found["guidance_src"], json!(from), "{what} {found}");
+                    assert_eq!(found["guidance_cpic_version"], version, "{what} {found}");
+                    let quoted = &found["drug_guidance"][0]["recommendation"]["text"];
+                    assert_eq!(quoted, text, "{what} {found}");
+                    for audit in audits.iter().chain(told.iter().map(|(_, srcs)| srcs)) {
+                        for src in &srcs {
+                            assert_eq!(audit.contains(src), named.contains(&src), "{audit:?} {what}");
+                        }
+                    }
+                    if drug == "codeine" {
+                        let opts = ownhealth_rules::summary::Options {
+                            lang: "en".into(),
+                            specialty: "gp".into(),
+                            sensitive_open: false,
+                            as_of: chrono::Utc::now().date_naive(),
+                        };
+                        let mut c = e.db.pool.acquire().await?;
+                        let pid = e.fam.profile("alex");
+                        let sheet = ownhealth_rules::summary::build(&mut c, pid, &all_scopes(), &opts).await?;
+                        assert_eq!(sheet["genome"][0]["src"], json!(named), "{what}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// When no visible file has a text for the result, the text is missing: none for another result is quoted, and a
+/// hidden file that has one is not named.
+#[tokio::test]
+async fn no_text_for_the_result_is_said_to_be_missing() -> R {
+    for (drug, fact, wrong, [own, _]) in labels() {
+        for hidden in [false, true] {
+            for other_version in ["2026-06", "2026-12"] {
+                let shown = labelled_file(&fact, drug, "high", "Shown text", "2026-09", Some(wrong));
+                let label = if hidden { own } else { wrong };
+                let mut other = labelled_file(&fact, drug, "medium", "Other text", other_version, Some(label));
+                if hidden {
+                    other["facts"][0]["sensitivity"]["level"] = json!("sensitive");
+                }
+                for in_order in [true, false] {
+                    let e = Asked::new().await?;
+                    let [a, b] = seed_two(&e, [&shown, &other], in_order).await?;
+                    let (out, audits) = e.ask(drug).await?;
+                    let what = format!("{drug}, hidden {hidden}, {other_version}, in order {in_order}: {out}");
+                    assert!(file_quotes(&out).is_empty(), "{what}");
+                    assert!(out["not_assessed"].to_string().contains("DPWG"), "{what}");
+                    for audit in &audits {
+                        assert!(audit.contains(&a) && !audit.contains(&b), "{audit:?} {what}");
+                    }
+                    // the list shows each text with its label, so without a fitting one it keeps the newest visible
+                    let (found, told) = e.listed().await?;
+                    let newest = if hidden || other_version == "2026-06" { &a } else { &b };
+                    assert_eq!(found["guidance_src"], json!(newest), "{what} {found}");
+                    for (answer, audit) in &told {
+                        assert_eq!(answer.contains(&b), newest == &b, "{what} {answer}");
+                        assert_eq!(audit.contains(&b), newest == &b, "{audit:?} {what}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// For phenytoin the CYP2C9 score decides, so the text written for the score is the one that fits, also when the file
+/// gives another phenotype beside it.
+#[tokio::test]
+async fn a_phenytoin_text_fits_the_score() -> R {
+    let mut fact = cyp("alt");
+    fact["value"]["phenotype"] = json!("Normal Metabolizer");
+    for (old_label, new_label, want) in [
+        ("Poor Metabolizer", "Normal Metabolizer", "Older text"),
+        ("Normal Metabolizer", "Poor Metabolizer", "Newer text"),
+    ] {
+        let old = labelled_file(&fact, "phenytoin", "high", "Older text", "2026-09", Some(old_label));
+        let new = labelled_file(&fact, "phenytoin", "medium", "Newer text", "2026-12", Some(new_label));
+        for in_order in [true, false] {
+            let e = Asked::new().await?;
+            let [a, b] = seed_two(&e, [&old, &new], in_order).await?;
+            let (out, _) = e.ask("phenytoin").await?;
+            let based_on = if want == "Older text" {
+                json!([a])
+            } else {
+                json!([a, b])
+            };
+            assert_eq!(file_quotes(&out), [(want, based_on)], "{in_order}: {out}");
+        }
+    }
+    Ok(())
+}
+
+/// Two files can give the same phenotype with another score, and so another dose. The text of one is never quoted for
+/// the result of the other, also when the other has no text that fits.
+#[tokio::test]
+async fn a_text_stays_with_the_result_of_its_own_file() -> R {
+    for (drug, fact, scores) in [("codeine", cyp2d6(), [1.0, 0.5]), ("phenytoin", cyp("alt"), [1.0, 1.5])] {
+        let scored = |score: f64| {
+            let mut fact = fact.clone();
+            fact["value"]["phenotype"] = json!("Intermediate Metabolizer");
+            fact["value"]["activity_score"] = json!(score);
+            fact
+        };
+        for (version, label) in [
+            ("2026-12", "Normal Metabolizer"),
+            ("2026-06", "Normal Metabolizer"),
+            ("2026-06", "Intermediate Metabolizer"),
+        ] {
+            let one = labelled_file(&scored(scores[0]), drug, "high", "Text one", version, Some(label));
+            let other_label = Some("Intermediate Metabolizer");
+            let two = labelled_file(&scored(scores[1]), drug, "medium", "Text two", "2026-09", other_label);
+            for in_order in [true, false] {
+                let e = Asked::new().await?;
+                // phenytoin also reads this marker
+                e.seed(&text_file(
+                    &hla("HLA-B*15:02", false),
+                    "another-drug",
+                    "high",
+                    "Other text",
+                    "2026-03",
+                ))
+                .await?;
+                let [a, b] = seed_two(&e, [&one, &two], in_order).await?;
+                let (out, _) = e.ask(drug).await?;
+                let what = format!("{drug} {version} {label}, in order {in_order}: {out}");
+                let results = out["pgx"].as_array().into_iter().flatten();
+                let results: Vec<_> = results.filter(|r| r["src"] == *a || r["src"] == *b).collect();
+                assert_eq!(results.len(), 2, "{what}");
+                for (text, based_on) in file_quotes(&out) {
+                    let own = if text == "Text one" { &a } else { &b };
+                    assert_eq!(based_on, json!([own]), "{text}: {what}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two files spell one phenotype in two ways. It is one result, so the older text that fits is still found.
+#[tokio::test]
+async fn another_spelling_of_the_result_hides_no_older_text() -> R {
+    let mut spelled = cyp2d6();
+    spelled["value"]["phenotype"] = json!("CYP2D6 Poor Metabolizer");
+    let old = labelled_file(
+        &spelled,
+        "codeine",
+        "medium",
+        "Older text",
+        "2026-09",
+        Some("Poor Metabolizer"),
+    );
+    let wrong = Some("Normal Metabolizer");
+    let new = labelled_file(&cyp2d6(), "codeine", "high", "Newer text", "2026-12", wrong);
+    for in_order in [true, false] {
+        let e = Asked::new().await?;
+        let [a, b] = seed_two(&e, [&old, &new], in_order).await?;
+        let (out, _) = e.ask("codeine").await?;
+        assert_eq!(file_quotes(&out), [("Older text", json!([b, a]))], "{in_order}: {out}");
+        let (found, _) = e.listed().await?;
+        assert_eq!(
+            (&found["src"], &found["guidance_src"]),
+            (&json!(b), &json!(a)),
+            "{in_order}: {found}"
+        );
+    }
+    Ok(())
+}
