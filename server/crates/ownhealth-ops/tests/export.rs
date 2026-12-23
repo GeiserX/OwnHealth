@@ -2268,6 +2268,60 @@ async fn profile_export_leaves_a_result_a_pregnancy_covers_unjudged() -> R {
     Ok(())
 }
 
+/// Issues 550, 551 and 559: a held row keeps every stored result it matches in lists that never go out under their
+/// own name. The archive judges each match by who asks, as the review card does.
+#[tokio::test]
+async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
+    use ownhealth_core::review::{HIDDEN_CHECKS, ReviewItemIn, STORED_MATCHES, create_item};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (held rows)").await?;
+    let pid = family.profile("alex");
+    let other = json!([{"name": "conflict", "ok": false, "reason": "conflict",
+                        "detail": "another document holds 123.45 for this date"}]);
+    for (kind, payload) in [
+        (
+            "candidate_row",
+            json!({"observation": {}, "checks": [], "stored_matches": other}),
+        ),
+        (
+            "agent_proposal",
+            json!({"rows": [{"printed_name": "Synthetic", "checks": [], "hidden_checks": other}]}),
+        ),
+    ] {
+        let item = ReviewItemIn {
+            household_id: Some(family.household_id),
+            profile_id: Some(pid),
+            kind: kind.into(),
+            payload,
+            ..ReviewItemIn::default()
+        };
+        create_item(&mut c, &item).await?;
+    }
+    let no_labs = ExportReach {
+        sensitive_labs: false,
+        ..ExportReach::FULL
+    };
+    for (reach, told) in [(ExportReach::FULL, true), (no_labs, false)] {
+        let mut out = Cursor::new(Vec::new());
+        export_profile_for(&mut c, &blobs, pid, &mut out, "zip", reach).await?;
+        let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+        let items = ndjson(&read(&mut zip, "ownhealth/review_item.ndjson")?)?;
+        assert_eq!(items.len(), 2, "{items:?}");
+        let items = json!(items).to_string();
+        assert!(
+            !items.contains(HIDDEN_CHECKS) && !items.contains(STORED_MATCHES),
+            "{items}"
+        );
+        assert_eq!(items.contains("123.45"), told, "{items}");
+        assert!(items.contains("Synthetic"), "{items}");
+    }
+    Ok(())
+}
+
 /// A guardian without read:sensitive exports a result a pregnancy could change unassessed, whether or
 /// not one is recorded: its FHIR form does not tell the two apart.
 #[tokio::test]
@@ -3263,5 +3317,176 @@ async fn cr_zip_export_redacts_hidden_cycle_id_in_profile_display_name() -> R {
         json!("[redacted]"),
         "manifest must use the same redacted display_name: {manifest}"
     );
+    Ok(())
+}
+
+/// Issue 517: an archive read back into another profile judges no result a pregnancy covered. One whose
+/// source sent a range for pregnancy beside the general one comes back with no range and no flag. One
+/// whose range text names a band for pregnancy keeps that text, so the band is read again.
+#[tokio::test]
+async fn an_unjudged_result_read_back_from_an_export_stays_unjudged_or_reads_its_pregnancy_band() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::observations::EffectiveTiming;
+
+    const GLUCOSE: &str = "2345-7";
+    /// Import `lines` as one NDJSON file for Carmen and accept what it holds for review.
+    async fn read_in(c: &mut PgConnection, blobs: &BlobStore, f: &Family, lines: &[Value]) -> R {
+        let data = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+        let pid = f.profile("carmen");
+        ownhealth_core::family::shared::lock_history(c, f.household_id).await?;
+        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(pid), data.as_bytes())?;
+        let doc = create_document(
+            c,
+            &NewDocument {
+                filename: Some("synthetic.ndjson"),
+                ..NewDocument::upload(
+                    f.household_id,
+                    Some(pid),
+                    &sha,
+                    "application/fhir+ndjson",
+                    data.len() as i64,
+                )
+            },
+        )
+        .await?;
+        let summary = ownhealth_ingest_structured::fhir::import_fhir(c, blobs, doc.id).await?;
+        let held: Vec<Uuid> =
+            sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
+                .bind(doc.id)
+                .fetch_all(&mut *c)
+                .await?;
+        println!("import: {summary:?}, held: {}", held.len());
+        for item in held {
+            review::accept(c, item, f.user("alex"), None).await?;
+        }
+        Ok(())
+    }
+    #[derive(Debug, sqlx::FromRow)]
+    struct Stored {
+        interpretation: Option<String>,
+        ref_low: Option<f64>,
+        ref_high: Option<f64>,
+        printed_ref_range: Option<String>,
+        ref_basis: Option<Value>,
+    }
+    async fn stored(c: &mut PgConnection, pid: Uuid, glucose: bool) -> anyhow::Result<Stored> {
+        Ok(sqlx::query_as(
+            "select interpretation, ref_low::float8, ref_high::float8, printed_ref_range, ref_basis \
+             from observation where profile_id = $1 and status = 'current' \
+             and (loinc is not distinct from $2) = $3",
+        )
+        .bind(pid)
+        .bind(GLUCOSE)
+        .bind(glucose)
+        .fetch_one(c)
+        .await?)
+    }
+
+    ownhealth_ingest_structured::register();
+    let (db, dir) = (TestDb::new().await?, tempfile::tempdir()?);
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (read back, source)").await?;
+    let pid = family.profile("carmen");
+    let mgdl = |v: f64| json!({"value": v, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"});
+    let applies = |code: &str| json!([{"coding": [{"system": "http://snomed.info/sct", "code": code}]}]);
+    let patient = json!({"resourceType": "Patient", "id": "synthetic-carmen", "name": [{"text": "Carmen Ortega"}],
+        "birthDate": "1955-01-30"});
+    let glucose = json!({"resourceType": "Observation", "id": "synthetic-read-back", "status": "final",
+    "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+        "code": "laboratory"}]}],
+    "code": {"coding": [{"system": "http://loinc.org", "code": GLUCOSE}]},
+    "subject": {"reference": "Patient/synthetic-carmen"},
+    "effectiveDateTime": "2026-05-12T09:00:00+02:00", "valueQuantity": mgdl(105.0),
+    "referenceRange": [
+        {"low": mgdl(70.0), "high": mgdl(100.0), "appliesTo": applies("248152002")},
+        {"high": mgdl(92.0), "appliesTo": applies("77386006")},
+    ]});
+    read_in(&mut tx, &blobs, &family, &[patient, glucose]).await?;
+    let first = stored(&mut tx, pid, true).await?;
+    assert_eq!(first.interpretation.as_deref(), Some("H"), "{first:?}");
+    let basis = first.ref_basis.as_ref().expect("a lab row has a basis");
+    assert_eq!(basis["pregnancy_range_sent"], true, "{first:?}");
+
+    let range = "Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0";
+    let printed = ownhealth_normalize::normalize_row(
+        &mut tx,
+        &ownhealth_normalize::RowIn {
+            profile_id: pid,
+            printed_name: "Hemoglobina",
+            printed_value: "11,5",
+            printed_unit: Some("g/dL"),
+            printed_range: Some(range),
+            printed_flag: None,
+            timing: EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00")?),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?;
+    assert_eq!(printed.observation.interpretation.as_deref(), Some("L"));
+    commit_observation(
+        &mut tx,
+        &printed.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    log::add(
+        &mut tx,
+        kinds::PREGNANCY_EPISODE,
+        pid,
+        json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+            .as_object()
+            .expect("object"),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    // what a queued re-derivation of the profile would store before the export
+    let changed = ownhealth_normalize::rederive(&mut tx, Some(pid), None).await?;
+    println!("rows the pregnancy changed before the export: {changed}");
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let mut lines = ndjson(&read(&mut zip, "fhir/Patient.ndjson")?)?;
+    let results = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    lines.extend(results);
+    for line in &lines {
+        println!("exported: {line}");
+    }
+
+    // read back where no pregnancy is recorded, so nothing but the archive can leave a result unjudged
+    let (db, dir) = (TestDb::new().await?, tempfile::tempdir()?);
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (read back, target)").await?;
+    let pid = family.profile("carmen");
+    read_in(&mut tx, &blobs, &family, &lines).await?;
+    let (sent, banded) = (stored(&mut tx, pid, true).await?, stored(&mut tx, pid, false).await?);
+    println!("read back: {sent:?}\nread back: {banded:?}");
+    let could_judge = |row: &Stored| -> anyhow::Result<bool> {
+        let basis = row.ref_basis.clone().map(serde_json::from_value).transpose()?;
+        Ok(ownhealth_normalize::pregnancy_band_could_judge(
+            row.printed_ref_range.as_deref(),
+            basis.as_ref(),
+            Some("female"),
+        ))
+    };
+    assert_eq!(banded.printed_ref_range.as_deref(), Some(range), "{banded:?}");
+    assert!(
+        could_judge(&banded)?,
+        "the pregnancy band is not read again: {banded:?}"
+    );
+    assert_eq!(sent.interpretation, None, "the general range judged it: {sent:?}");
+    assert_eq!((sent.ref_low, sent.ref_high), (None, None), "{sent:?}");
     Ok(())
 }

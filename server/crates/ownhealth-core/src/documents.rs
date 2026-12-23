@@ -1769,16 +1769,12 @@ pub async fn http_genome_document_refusal(
     conn: &mut PgConnection,
     perm: &crate::access::Permission,
 ) -> Result<Option<GenomeDocumentRefusal>> {
-    use crate::access::{PrincipalKind, majority, today};
+    use crate::access::{majority, today};
 
-    let consent = match perm.principal_kind {
-        PrincipalKind::Token => perm.profile.genome_sensitive_agents,
-        _ => perm.profile.genome_sensitive_ui,
-    };
     let age_of_majority = majority(conn, perm.profile.household_id).await?;
     Ok(genome_document_refusal(
         perm,
-        consent,
+        perm.genome_switch(),
         perm.profile.is_minor(today(), age_of_majority),
     ))
 }

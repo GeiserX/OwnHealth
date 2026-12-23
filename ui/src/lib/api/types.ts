@@ -776,6 +776,8 @@ export interface GenomeFindingFull extends Omit<GenomeFinding, 'call_state'> {
 	prs?: { status: 'interpretable' | 'not_interpretable'; reason_code: 'low_variant_match' | 'ancestry_outside_evaluation' | null } | null;
 	/** A rare P/LP typed on a chip: unconfirmed, with the PPV figure and its source. */
 	chip_note?: { code: 'chip_rare_unconfirmed'; ppv_pct: number; cite: string } | null;
+	/** It rests on two variants of one gene, and nobody knows whether both sit on the same copy. */
+	phase_note?: { code: 'phase_unknown'; text: string };
 }
 
 /** Since when a PGx call is stale, the releases that superseded it, and the OwnGenome steps that make it again. */

@@ -1161,8 +1161,8 @@ async fn diff_dataset(
         let new_json = json!({"class": new_class, "significance": c.significance, "stars": c.stars});
         let event_id: Uuid = sqlx::query_scalar(
             "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
-             carrier, old, new, release_from, release_to, alerted, fact_id) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) returning id",
+             carrier, old, new, release_from, release_to, alerted, fact_id, chrom, pos, ref_allele, alt_allele) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) returning id",
         )
         .bind(ds.profile_id)
         .bind(ds.id)
@@ -1178,6 +1178,10 @@ async fn diff_dataset(
         .bind(&release_to)
         .bind(alerted)
         .bind(fact.map(|f| f.fact_id.as_str()))
+        .bind(&site.0)
+        .bind(site.1)
+        .bind(&site.2)
+        .bind(&site.3)
         .fetch_one(&mut *tx)
         .await?;
         report.events += 1;
@@ -1332,6 +1336,16 @@ async fn diff_dataset(
     .bind(&alts)
     .execute(&mut *tx)
     .await?;
+    // An event from before migration 1902 gets its site while a release still has its record: the next
+    // release may drop the record, and the snapshot with it.
+    sqlx::query(
+        "update genome_event e set chrom = c.chrom, pos = c.pos, ref_allele = c.ref_allele, \
+         alt_allele = c.alt_allele from clinvar_carried c \
+         where e.dataset_id = $1 and c.dataset_id = $1 and c.variation_id = e.variation_id and e.pos is null",
+    )
+    .bind(ds.id)
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query("delete from clinvar_withdrawn_baseline where dataset_id = $1")
         .bind(ds.id)
@@ -1396,6 +1410,41 @@ async fn diff_dataset(
     .await?;
     tx.commit().await?;
     Ok(report)
+}
+
+/// The open alerts of events that became sensitive after they were raised say what a new one would: a withheld
+/// result changed, unless the person shows sensitive results. `minors_only`: the events tell a carrier state,
+/// which is withheld from a child's guardians alone.
+pub(crate) async fn withhold_alerts(conn: &mut PgConnection, events: &[Uuid], minors_only: bool) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let items: Vec<(Uuid, Uuid, Uuid, bool)> = sqlx::query_as(
+        "select id, profile_id, ref_id, coalesce((payload ->> 'unconfirmed')::boolean, false) from review_item \
+         where kind = 'genome_reinterpretation' and status = 'open' and ref_table = 'genome_event' and ref_id = any($1) and profile_id is not null order by id",
+    )
+    .bind(events)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (item, profile_id, event, unconfirmed) in items {
+        let Some(profile) = get_profile(&mut *conn, profile_id).await? else {
+            continue;
+        };
+        let aom = majority(&mut *conn, profile.household_id).await?;
+        if (minors_only || profile.genome_sensitive_ui) && !profile.is_minor(today(), aom) {
+            continue;
+        }
+        // only the words change, and only while the item is still about this event
+        let mut words = json!({"withheld": true});
+        with_summaries(&mut words, true, unconfirmed);
+        sqlx::query("update review_item set payload = payload || $3 where id = $1 and ref_id = $2 and status = 'open'")
+            .bind(item)
+            .bind(event)
+            .bind(&words)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Before a genome file is retracted: each open ClinVar alert raised through that file moves to the

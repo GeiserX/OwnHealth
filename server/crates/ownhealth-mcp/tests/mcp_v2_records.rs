@@ -3497,6 +3497,93 @@ fn field_values(v: &Value, key: &str, prefix: &str, out: &mut std::collections::
     }
 }
 
+/// Issue 548: the same call sent again is answered with the checks its caller may be shown now. An agent
+/// that lost `read:sensitive` since its first call no longer reads the warning a recorded pregnancy
+/// gave, and everything else in the answer stays. Once the proposal is gone, the answer has no checks.
+#[tokio::test]
+async fn a_repeated_correction_is_answered_with_the_checks_the_agent_may_read_now() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    sqlx::query("update profile set sex_at_birth = 'female' where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    let row = ObservationIn::from_json(json!({
+        "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+        "printed_name": "Synthetic banded marker", "printed_value": "18", "printed_unit": "mg/dL",
+        "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+        "alias_group": "synthetic_banded_marker", "derivation_version": "test",
+        "effective_at": "2026-04-10T12:00:00Z"
+    }))?;
+    let src = SrcRef::New(SrcIn::manual(Some(w.user("alex"))));
+    let stored = commit_observation(&mut conn, &row, &src, CommitOptions::new("person"))
+        .await?
+        .id;
+    log::add(
+        &mut conn,
+        kinds::PREGNANCY_EPISODE,
+        pid,
+        json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06"})
+            .as_object()
+            .unwrap_or_else(|| panic!("object")),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    let mcp = w
+        .connect(
+            &w.tok_scopes(scopes(&["read:labs", "read:sensitive", "write:propose"]))
+                .await?,
+        )
+        .await?;
+    let listed = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "observation", "id": stored}),
+        )
+        .await?
+        .ok();
+    let call = json!({
+        "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
+        "target": {"id": stored, "version": listed["data"]["records"][0]["version"]},
+        "reason": "Synthetic correction", "fields": {"value": "22"},
+    });
+    let first = mcp.call("propose_change", call.clone()).await?.ok()["data"].clone();
+    assert_eq!(
+        first["checks"],
+        json!([{"code": "range_parse", "severity": "warning"}]),
+        "{first}"
+    );
+    // the control: while the agent may read it, the repeated call is answered as the first one
+    let again = mcp.call("propose_change", call.clone()).await?.ok()["data"].clone();
+    assert_eq!(again, first);
+
+    sqlx::query(
+        "update profile_grant set categories = array_remove(categories, 'read:sensitive') \
+         where user_id = $1 and profile_id = $2",
+    )
+    .bind(w.user("alex"))
+    .bind(pid)
+    .execute(&mut *conn)
+    .await?;
+    let mut withheld = first.clone();
+    withheld["checks"] = json!([]);
+    let lost = mcp.call("propose_change", call.clone()).await?.ok()["data"].clone();
+    assert_eq!(lost, withheld, "the repeated answer tells of the pregnancy");
+
+    let proposal: Uuid = serde_json::from_value(first["proposal_id"].clone())?;
+    sqlx::query("delete from review_item where id = $1")
+        .bind(proposal)
+        .execute(&mut *conn)
+        .await?;
+    let gone = mcp.call("propose_change", call).await?.ok()["data"].clone();
+    assert_eq!(gone, withheld);
+    Ok(())
+}
+
 /// What one pregnancy scenario of [`an_approved_correction_stores_the_same_row_whatever_the_pregnancy`]
 /// gave: the agent's answer, its observation search after approval (as sent, with only ids and
 /// instants normalized), the stored proposal, the row its approval stored, and the flag a token

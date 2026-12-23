@@ -21,13 +21,9 @@
       }
     },
     "cited_by_findings": {
-      "[]": "string"
+      "[]": "empty"
     },
-    "coverage": {
-      "fraction_callable": "float",
-      "reason": "null",
-      "state": "string"
-    },
+    "coverage": "null",
     "query": "string",
     "quota": {
       "daily_cap": "int",
@@ -36,7 +32,7 @@
     "variant": {
       "alt": "string",
       "chrom": "string",
-      "gene": "string",
+      "gene": "null",
       "hgvs_c": "null",
       "hgvs_p": "null",
       "pos": "int",

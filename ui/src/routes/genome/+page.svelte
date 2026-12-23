@@ -392,6 +392,7 @@
 							{#if f.prs?.reason_code}<div class="dim" style="font-size:11px">{t('gen_prs_' + f.prs.reason_code)}</div>{/if}
 							{#if f.confirm_clinically || f.chip_note}<div class="dim" style="font-size:11px">{t('i2_confirm_clin')}</div>{/if}
 							{#if f.chip_note}<div class="dim" style="font-size:11px">{tf('gen_chip_note', { pct: f.chip_note.ppv_pct })} <a href={f.chip_note.cite} target="_blank" rel="noopener">PubMed</a></div>{/if}
+							{#if f.phase_note}<div class="dim" style="font-size:11px">{t('gen_phase_note')}</div>{/if}
 						</td>
 						<td>{#each f.hla_evidences?.length ? f.hla_evidences : [f.evidence] as ev, i (ev)}{i ? ' ' : ''}<span class="pgx ev-{ev}" title={t('i2_ev_' + ev)}>{ev}</span>{/each}</td>
 						<td>{#if f.confidence}<span class="pill {conf(f.confidence)}"><i aria-hidden="true"></i>{t('i2_conf_' + f.confidence)}</span>{:else}<span class="dim">—</span>{/if}</td>

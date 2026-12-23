@@ -75,9 +75,6 @@ async fn the_demo_export_of_alex() -> anyhow::Result<()> {
         "fhir/Immunization.ndjson",
         "fhir/DocumentReference.ndjson",
         "fhir/Provenance.ndjson",
-        "genome/<dataset>/genome-facts.json",
-        "genome/<dataset>/genome.vcf.gz",
-        "genome/<dataset>/genome.vcf.gz.tbi",
         "ownhealth/audit_event.ndjson",
         "ownhealth/document.ndjson",
         "ownhealth/genome_finding.ndjson",
@@ -106,6 +103,13 @@ async fn the_demo_export_of_alex() -> anyhow::Result<()> {
     assert_eq!(manifest["fhir_version"], "4.0.1");
     assert_eq!(manifest["profile"]["slug"], "alex");
     assert_eq!(manifest["missing_blobs"], json!([]));
+    // the switch that shows sensitive genome data is off in the demo, for the owner too
+    assert!(!names.iter().any(|n| n.starts_with("genome/")), "{names:?}");
+    assert!(
+        manifest["left_out"][0]
+            .as_str()
+            .is_some_and(|line| line.contains("switch"))
+    );
     let files = manifest["files"].as_array().context("files")?;
     assert_eq!(files.len(), entries.len() - 1);
     for f in files {

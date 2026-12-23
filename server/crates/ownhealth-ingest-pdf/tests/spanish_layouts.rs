@@ -1432,6 +1432,11 @@ async fn an_exact_result_from_a_different_sample_below_edition_overlap_is_review
     let review = items(&mut c, doc, Some("candidate_row")).await?;
     assert_eq!(review.len(), 1, "{summary:?}");
     assert_eq!(review[0]["payload"]["observation"]["printed_value"], "86");
+    let stored: uuid::Uuid =
+        sqlx::query_scalar("select id from observation where document_id = $1 and printed_name = 'Glucosa'")
+            .bind(original)
+            .fetch_one(&mut *c)
+            .await?;
     assert!(
         review[0]["payload"]["checks"]
             .as_array()
@@ -1439,7 +1444,7 @@ async fn an_exact_result_from_a_different_sample_below_edition_overlap_is_review
             .contains(&json!({
                 "name": "duplicate",
                 "ok": false,
-                "detail": "the same reading is stored for a different printed sample ID",
+                "detail": format!("the same reading is stored for a different printed sample ID ({stored})"),
                 "reason": "duplicate"
             }))
     );

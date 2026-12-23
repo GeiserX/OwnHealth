@@ -214,6 +214,12 @@ async fn opens_documents_of(
         .await?
         .is_some());
     }
+    if item.payload["projection"] == "record"
+        && let Some(old) = item.payload["supersedes"].as_str()
+        && !replaced_record_shows(&mut *conn, item, perm, old).await?
+    {
+        return Ok(false);
+    }
     match (item.kind.as_str(), item.document_id) {
         (ownhealth_core::review::MCP_CHANGE_KIND, _) => {
             let perm = perm.own_only();
@@ -258,10 +264,57 @@ async fn opens_documents_of(
         }
         // a relative a file import held on the local path: the same live file check (round 2,
         // finding 2)
-        ("fhir_unmapped", Some(_)) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
+        ("fhir_unmapped", _) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
-        _ => Ok(true),
+        _ => match replaced_result(item) {
+            Some(old) => ownhealth_normalize::observations_readable(conn, perm, &[old]).await,
+            None => Ok(true),
+        },
     }
+}
+
+/// The stored result an item would replace: the one of the earlier report (`amended_report`, which also
+/// holds its printed value), or the earlier version of a FHIR result. The item shows only to a reader of that
+/// result, as it tells of it and accepting it changes it (issue 551): the held result itself may carry no label when
+/// the stored one does, and may be of another category.
+pub fn replaced_result(item: &ReviewItem) -> Option<Uuid> {
+    let field = match item.kind.as_str() {
+        "amended_report" => "old_observation_id",
+        "candidate_row" => "supersedes",
+        _ => return None,
+    };
+    item.payload[field].as_str().and_then(|id| Uuid::parse_str(id).ok())
+}
+
+/// Whether a held record that would replace the record `old` shows to `perm`: only to a reader of that record in
+/// its later versions too, by the rule results follow (issue 551). The update may carry no label when the stored
+/// record does, and it tells what that record is about.
+async fn replaced_record_shows(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    perm: &Permission,
+    old: &str,
+) -> Result<bool> {
+    if perm.may_read_sensitive("read:records") {
+        return Ok(true);
+    }
+    let table = item.payload["record_kind"]
+        .as_str()
+        .and_then(|kind| ownhealth_core::records::table_of(kind).ok());
+    let (Some(table), Ok(old)) = (table, Uuid::parse_str(old)) else {
+        return Ok(false);
+    };
+    let labels: Vec<Vec<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "with recursive version as ( \
+           select id, sensitivity from {table} where id = $1 and profile_id = $2 \
+           union select t.id, t.sensitivity from {table} t join version v on t.supersedes = v.id) \
+         select sensitivity from version"
+    )))
+    .bind(old)
+    .bind(perm.profile.id)
+    .fetch_all(conn)
+    .await?;
+    Ok(!labels.is_empty() && labels.iter().all(Vec::is_empty))
 }
 
 /// Whether a re-derivation's item shows to `perm` (issue 432). A reader without read:sensitive for
@@ -303,7 +356,7 @@ async fn rederive_shows(conn: &mut PgConnection, item: &ReviewItem, perm: &Permi
     let unread: HashSet<Uuid> = rows
         .into_iter()
         .filter(|row| {
-            rederive_row_withheld(
+            ownhealth_normalize::rederive_row_withheld(
                 perm,
                 row.is_sensitive,
                 row.printed_ref_range.as_deref(),
@@ -313,25 +366,6 @@ async fn rederive_shows(conn: &mut PgConnection, item: &ReviewItem, perm: &Permi
         .map(|row| row.id)
         .collect();
     Ok(!entries.iter().all(|named| named.iter().any(|id| unread.contains(id))))
-}
-
-/// Whether a result a re-derivation names is withheld from `perm` (issue 432): for a reader without
-/// read:sensitive for lab results, a sensitive one, or one a band for pregnancy could judge, which
-/// that reader reads unassessed. The one rule behind the entries the item shows (REST `GET
-/// /api/review`) and whether the item shows at all ([`rederive_shows`]).
-pub fn rederive_row_withheld(
-    perm: &Permission,
-    is_sensitive: bool,
-    printed_ref_range: Option<&str>,
-    ref_basis: Option<&ownhealth_normalize::RefBasis>,
-) -> bool {
-    !perm.may_read_sensitive("read:labs")
-        && (is_sensitive
-            || ownhealth_normalize::pregnancy_band_could_judge(
-                printed_ref_range,
-                ref_basis,
-                perm.profile.sex_at_birth.as_deref(),
-            ))
 }
 
 /// What [`rederive_shows`] reads of a result an entry names.
@@ -396,6 +430,7 @@ async fn opens_document_once(
         || item.kind == "fhir_unmapped"
         || item.kind == REDERIVE_DIFF
         || item.payload["projection"] == "health_log"
+        || replaced_result(item).is_some()
         || ownhealth_core::family::intake::is_family_kind(&item.kind)
     {
         return opens_documents_of(conn, item, perm, true).await;
@@ -423,8 +458,21 @@ async fn shown_on(conn: &mut PgConnection, i: &ReviewItem, perm: &Permission, de
         if !visible(i, &perm.own_only()) {
             perm.read_scopes();
         }
+        record_replaced_read(conn, i, perm).await?;
     }
     Ok(show)
+}
+
+/// Records the use of emergency access when only that shows the reader an item for the result it would
+/// replace ([`replaced_result`]).
+pub async fn record_replaced_read(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<()> {
+    if perm.emergency.is_some()
+        && let Some(old) = replaced_result(item)
+        && !ownhealth_normalize::observations_readable(conn, &perm.own_only(), &[old]).await?
+    {
+        perm.read_scopes();
+    }
+    Ok(())
 }
 
 /// `review_open` on the dashboard and in MCP get_health_status: what the list for this one profile
