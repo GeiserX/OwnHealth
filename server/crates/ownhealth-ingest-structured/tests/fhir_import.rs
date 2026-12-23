@@ -5835,6 +5835,40 @@ async fn a_waiting_printed_result_is_shown_as_it_would_be_accepted() -> R {
     Ok(())
 }
 
+/// A waiting result whose range still stands takes only the flag it is accepted with: the range check that
+/// failed when it was queued is why it waits, so the card keeps it and its reason.
+#[tokio::test]
+async fn a_waiting_result_with_the_same_range_keeps_the_check_it_waits_for() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let failed =
+        json!([{"name": "range", "ok": false, "reason": "range_parse", "detail": "unit inside the range cell"}]);
+    let mut card = Map::new();
+    card.insert("reasons".into(), json!(["range_parse"]));
+    card.insert(
+        "payload".into(),
+        json!({
+            "observation": {
+                "profile_id": fam.profile("alex"), "printed_name": "syntheticwaiting", "printed_value": "185",
+                "printed_unit": "mg/dL", "printed_ref_range": "< 170 mg/dl", "value_num": "185",
+                "alias_group": "syntheticwaiting", "unit_ucum": "mg/dL",
+                "derivation_version": "v", "effective_at": "2025-05-10T12:00:00Z",
+            },
+            "src": {"kind": "manual", "profile_id": fam.profile("alex")},
+            "checks": failed.clone(),
+        }),
+    );
+    let reader: Option<&ownhealth_core::access::Permission> = None;
+    ownhealth_normalize::show_held_judgement(&mut tx, reader, &mut card).await?;
+    let payload = &card["payload"];
+    assert_eq!(payload["observation"]["interpretation"], "H");
+    assert_eq!(payload["checks"], failed);
+    assert_eq!(card["reasons"], json!(["range_parse"]));
+    Ok(())
+}
+
 /// Issue 573: a limit of the range picked now for an item an older release queued is kept beside a typed one
 /// in the unit that range was sent in, also when a range for someone else has the same number in another unit.
 #[tokio::test]

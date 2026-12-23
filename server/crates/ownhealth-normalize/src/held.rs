@@ -139,7 +139,8 @@ struct WithheldReasons {
 }
 
 /// Give a waiting result the range, flag and range checks accepting it now would store, when its range is no
-/// longer the one it was queued with. One whose range still stands keeps its payload as it is.
+/// longer the one it was queued with. One whose range still stands takes only the flag: a range check that
+/// failed when it was queued is why it waits, so it stays.
 async fn show_current_range(
     conn: &mut PgConnection,
     row: &mut Map<String, Value>,
@@ -159,11 +160,15 @@ async fn show_current_range(
             (basis.unfit, basis.inactive, basis.pregnancy_range_sent)
         })
     };
-    if (was.ref_low, was.ref_high, &was.printed_ref_range, &was.interpretation)
-        == (now.ref_low, now.ref_high, &now.printed_ref_range, &now.interpretation)
-        && was.ref_applies == now.ref_applies
+    if (was.ref_low, was.ref_high, &was.printed_ref_range, &was.ref_applies)
+        == (now.ref_low, now.ref_high, &now.printed_ref_range, &now.ref_applies)
         && says(&was) == says(&now)
     {
+        if was.interpretation != now.interpretation
+            && let Some(observation) = row.get_mut("observation").and_then(Value::as_object_mut)
+        {
+            observation.insert("interpretation".into(), json!(now.interpretation));
+        }
         return Ok(());
     }
     let checks = crate::store::held_range_checks(&mut *conn, &now, timing, part).await?;
