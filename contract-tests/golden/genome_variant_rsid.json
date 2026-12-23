@@ -15,13 +15,9 @@
     }
   },
   "cited_by_findings": {
-    "[]": "string"
+    "[]": "empty"
   },
-  "coverage": {
-    "fraction_callable": "float",
-    "reason": "null",
-    "state": "string"
-  },
+  "coverage": "null",
   "limitation_codes": {
     "[]": "string"
   },
@@ -33,7 +29,7 @@
   "variant": {
     "alt": "string",
     "chrom": "string",
-    "gene": "string",
+    "gene": "null",
     "hgvs_c": "null",
     "hgvs_p": "null",
     "pos": "int",
