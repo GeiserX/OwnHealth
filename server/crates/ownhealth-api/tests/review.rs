@@ -6202,6 +6202,12 @@ async fn a_proposed_row_names_a_match_only_to_who_may_read_it() -> R {
     };
     let sensitive = store(&mut c, true).await?;
     let ordinary = store(&mut c, false).await?;
+    // the same analyte stored as a vital sign: read:labs does not show it
+    let mut vital = n.observation.clone();
+    vital.category = "vital-signs".into();
+    let vital = commit_observation(&mut c, &vital, &src, CommitOptions::new("person"))
+        .await?
+        .id;
     let observation = serde_json::to_value(&n.observation)?;
     let ungrounded = json!({"name": "grounding", "ok": false, "reason": "not_grounded"});
     let found = |name: &str, id: Uuid| json!({"name": name, "ok": false, "reason": name, "detail": format!("accepted as observation {id}")});
@@ -6243,6 +6249,10 @@ async fn a_proposed_row_names_a_match_only_to_who_may_read_it() -> R {
         ),
         (
             json!({"observation": observation, "checks": [ungrounded], "hidden_checks": [found("conflict", ordinary)]}),
+            vec!["not_grounded"],
+        ),
+        (
+            json!({"observation": observation, "checks": [ungrounded], "hidden_checks": [found("conflict", vital)]}),
             vec!["not_grounded"],
         ),
     ] {
@@ -6319,12 +6329,12 @@ async fn a_proposed_row_names_a_match_only_to_who_may_read_it() -> R {
         assert_eq!(whole(&lab, id).await?, ordinary_only);
     }
 
-    // a match that only emergency access shows is a use of it; the same card without one is not
-    alex_on_carmen(&a, &lab).await?;
+    // a match that only emergency access shows is a use of it; a card that needs none is not
+    assert_eq!(shown(&lab, items[8]).await?, card(None));
     let request: Uuid = sqlx::query_scalar(
         "insert into break_glass_request (profile_id, contact_user_id, categories, reason, requested_at, \
            activates_at, owner_feed_at, activated_at, expires_at, status) \
-         values ($1, $2, array['read:labs', 'read:sensitive'], 'Synthetic', now() - interval '2 minutes', \
+         values ($1, $2, array['read:vitals'], 'Synthetic', now() - interval '2 minutes', \
            now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', \
            now() + interval '1 day', 'active') returning id",
     )
@@ -6332,7 +6342,7 @@ async fn a_proposed_row_names_a_match_only_to_who_may_read_it() -> R {
     .bind(a.family.user("alex"))
     .fetch_one(&a.rt.pool)
     .await?;
-    for (id, name, uses) in [(items[2], "duplicate", 0), (items[0], "conflict", 1)] {
+    for (id, name, uses) in [(items[2], "duplicate", 0), (items[8], "conflict", 1)] {
         let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert!(v["reasons"].to_string().contains(name), "{v}");
