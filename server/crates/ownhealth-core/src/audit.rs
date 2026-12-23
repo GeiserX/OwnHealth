@@ -16,10 +16,11 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 
 /// The agent tools and pages whose answer holds genome results, alone or among other data. A tool or route with
-/// `genome` in its name is one too, as is every resource an agent reads.
-const ANSWERS_WITH_GENOME: [&str; 7] = [
+/// `genome` in its name is one too, as is every resource an agent reads and every source opened by its id.
+const ANSWERS_WITH_GENOME: [&str; 8] = [
     "check_drug",
     "get_health_status",
+    "get_source",
     "lookup_variant",
     "GET /api/profiles/{p}/dashboard",
     "GET /api/profiles/{p}/drug-check",
@@ -29,10 +30,10 @@ const ANSWERS_WITH_GENOME: [&str; 7] = [
 
 /// A log entry of a minor as it shows (#561). The entries are from every version of the app, and an old one can
 /// hold the number or the id of a result that the minor rule hides. So an entry about genome results shows no
-/// count, id or source, whether a result is hidden or not, and no other entry says what the rule kept back. The
-/// stored log keeps everything. `resource_type` is passed because not every view shows it.
+/// count, id or source, whether a result is hidden or not, and no other entry names a genome source or says what
+/// the rule kept back. The stored log keeps everything. `resource_type` is passed because not every view shows it.
 pub fn show_for_a_minor(entry: &mut Value, resource_type: Option<&str>) {
-    let genome = resource_type.is_some_and(|t| t.starts_with("genome"))
+    let genome = resource_type.is_some_and(|t| t.starts_with("genome") || t == "src")
         || entry["action"] == "resources/read"
         || entry["tool"]
             .as_str()
@@ -49,9 +50,17 @@ pub fn show_for_a_minor(entry: &mut Value, resource_type: Option<&str>) {
                 *shown = nothing;
             }
         }
-    } else if let Some(withheld) = entry.get_mut("withheld").and_then(Value::as_object_mut) {
-        withheld.remove("minor_rule");
-        withheld.remove("sensitive");
+        return;
+    }
+    if let Some(sources) = entry.get_mut("src_ids").and_then(Value::as_array_mut) {
+        sources.retain(|id| {
+            !id.as_str()
+                .is_some_and(|id| id.starts_with("src_g_") || id.starts_with("src_gd_"))
+        });
+    }
+    if let Some(withheld) = entry.get_mut("withheld").and_then(Value::as_object_mut) {
+        withheld.shift_remove("minor_rule");
+        withheld.shift_remove("sensitive");
     }
 }
 

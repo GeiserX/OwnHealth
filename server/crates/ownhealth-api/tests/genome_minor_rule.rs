@@ -249,7 +249,7 @@ impl Env {
     }
 
     /// Log entries as a version before this rule wrote them: a page of genome results and an agent's read of
-    /// something else, each with the number of hidden results, and the first with their ids.
+    /// something else, each with the number of hidden results and their ids, and two sources opened by their id.
     async fn old_entries(&self, slug: &str, hidden: bool) -> R {
         let mut c = self.db.pool.acquire().await?;
         let mut ids = vec![fact_id("pgx", "TPMT", "TPMT")];
@@ -278,12 +278,28 @@ impl Env {
             )
         };
         write_audit(&mut c, &page).await?;
-        let other = entry(
-            "mcp",
-            "get_labs",
-            json!({"sensitive": n, "by_scope": ["notes"], "minor_rule": n}),
-        );
+        let mut cited = vec!["src_madeup".to_string()];
+        if hidden {
+            cited.push("src_g_madeup".into());
+        }
+        let other = AuditEvent {
+            src_ids: Some(cited),
+            ..entry(
+                "mcp",
+                "get_labs",
+                json!({"sensitive": n, "by_scope": ["notes"], "minor_rule": n}),
+            )
+        };
         write_audit(&mut c, &other).await?;
+        // a source opened by its id, by an agent and in the app
+        for (via, tool, about) in [("mcp", "get_source", None), ("ui", "GET /api/sources", Some("src"))] {
+            let opened = AuditEvent {
+                resource_type: about.map(str::to_string),
+                src_ids: Some(vec!["src_g_madeup".into()]),
+                ..entry(via, tool, json!({}))
+            };
+            write_audit(&mut c, &opened).await?;
+        }
         Ok(())
     }
 
@@ -310,7 +326,7 @@ impl Env {
             for entry in list.filter_map(Value::as_object_mut) {
                 n += 1;
                 for time in ["ts", "first_ts", "last_ts"] {
-                    entry.remove(time);
+                    entry.shift_remove(time);
                 }
                 for ids in ["resource_ids", "src_ids"] {
                     if let Some(ids) = entry.get_mut(ids) {
@@ -827,6 +843,22 @@ async fn the_log_of_a_child_shows_no_count_of_genome_results() -> R {
             assert_eq!(labs["rows_out"], 4, "{who}: {labs}");
             assert_eq!(labs["withheld"]["by_scope"], json!(["notes"]), "{who}: {labs}");
             assert_eq!(labs["withheld"].get("minor_rule").is_some(), counts, "{who}: {labs}");
+            assert_eq!(labs["withheld"].get("sensitive").is_some(), counts, "{who}: {labs}");
+        }
+        assert_eq!(
+            entry(&log, 0, "get_labs")["src_ids"],
+            if counts { 2 } else { 1 },
+            "{who}"
+        );
+        // a source opened by its id can be the source of a hidden result
+        for tool in ["get_source", "GET /api/sources"] {
+            let opened = entry(&log, 0, tool);
+            let told = json!([opened["src_ids"], opened["rows_out"]]);
+            assert_eq!(
+                told,
+                if counts { json!([1, 4]) } else { json!([0, null]) },
+                "{who}: {opened}"
+            );
         }
     }
     let stored: Vec<(Option<i32>, i32)> = sqlx::query_as(
@@ -835,6 +867,32 @@ async fn the_log_of_a_child_shows_no_count_of_genome_results() -> R {
     .fetch_all(&e.db.pool)
     .await?;
     assert_eq!(stored, [(Some(3), 3), (Some(3), 3)]);
+    Ok(())
+}
+
+/// Nothing says whether a deleted person was a minor, so an entry about them shows as a minor's does.
+#[tokio::test]
+async fn the_log_of_a_deleted_person_shows_no_count_of_genome_results() -> R {
+    let e = env().await?;
+    let entry = AuditEvent {
+        actor_id: Some(e.fam.user("alex")),
+        tool: Some("GET /api/profiles/{p}/genome".into()),
+        profile_id: Some(Uuid::new_v4()),
+        resource_type: Some("genome_finding".into()),
+        resource_ids: Some(vec![hidden_id("APOE")]),
+        rows_out: Some(1),
+        ..AuditEvent::new("user", "ui", "read")
+    };
+    let mut c = e.db.pool.acquire().await?;
+    write_audit(&mut c, &entry).await?;
+    let (_, page) = e.app("alex", None, "/api/audit?limit=500").await?;
+    let items = page["items"].as_array().into_iter().flatten();
+    let about: Vec<&Value> = items.filter(|x| x["resource_type"] == "genome_finding").collect();
+    assert_eq!(about.len(), 1, "{page}");
+    assert_eq!(
+        json!([about[0]["resource_ids"], about[0]["rows_out"]]),
+        json!([[], null])
+    );
     Ok(())
 }
 
