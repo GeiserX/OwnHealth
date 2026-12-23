@@ -1123,6 +1123,36 @@ async fn the_log_of_a_child_names_no_genome_id_in_the_arguments() -> R {
         assert_eq!(stored, whole, "{who}");
     }
 
+    // the archive keeps an entry that names a hidden result, as it keeps one that names a result that shows
+    let child = env().await?;
+    child.child(true).await?;
+    let named: Vec<(String, String, bool)> = sqlx::query_as(
+        "select fact_id, src_id, sensitive or adult_onset or carrier from genome_finding where profile_id = $1",
+    )
+    .bind(child.fam.profile("lucia"))
+    .fetch_all(&child.db.pool)
+    .await?;
+    assert!(named.iter().any(|n| n.2) && named.iter().any(|n| !n.2), "{named:?}");
+    let mut c = child.db.pool.acquire().await?;
+    for args in named
+        .iter()
+        .flat_map(|(fact, src, _)| [format!("id={fact}"), format!("id={src}")])
+    {
+        let entry = AuditEvent {
+            tool: Some("get_labs".into()),
+            profile_id: Some(child.fam.profile("lucia")),
+            args_summary: Some(args),
+            ..AuditEvent::new("token", "mcp", "read")
+        };
+        write_audit(&mut c, &entry).await?;
+    }
+    drop(c);
+    let archive = child.archive("lucia").await?;
+    let log = archive.iter().find(|(file, _)| file == "ownhealth/audit_event.ndjson");
+    let rows = log.map(|(_, rows)| rows.as_slice()).unwrap_or_default();
+    let kept = rows.iter().filter(|r| r["args_summary"] == "id=…").count();
+    assert_eq!(kept, 2 * named.len(), "archive: {log:?}");
+
     // a call of today, for a result that shows
     let query = json!({"profile": "lucia", "gene": "TPMT"});
     let found = e.tool("get_genome_findings", query).await?;
@@ -1164,7 +1194,8 @@ async fn the_source_of_a_profile_says_whether_the_rule_applies() -> R {
 }
 
 /// An alert was stored with open words, and its change was hidden later. Older versions can have left it so. Without
-/// another reading of the change nothing shows. With one, the alert tells of that one alone.
+/// another reading of the change nothing shows. With one, the alert tells of that one alone: its id, releases, words,
+/// file and day, also in the filter and the counts per file.
 #[tokio::test]
 async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows() -> R {
     let e = env().await?;
@@ -1176,11 +1207,12 @@ async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows
         .bind(own)
         .execute(&e.db.pool)
         .await?;
-    // the alert names another file than the change that will show
-    sqlx::query("update review_item set document_id = null where id = $1")
-        .bind(alert)
-        .execute(&e.db.pool)
-        .await?;
+    let first: Uuid = sqlx::query_scalar(
+        "update review_item set created_at = created_at - interval '3 days' where id = $1 returning document_id",
+    )
+    .bind(alert)
+    .fetch_one(&e.db.pool)
+    .await?;
     let stored = async || -> anyhow::Result<Value> {
         let row = sqlx::query_scalar("select to_jsonb(r) from review_item r where id = $1");
         Ok(row.bind(alert).fetch_one(&e.db.pool).await?)
@@ -1191,26 +1223,61 @@ async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows
     assert_eq!(e.alerts("lucia").await?, Vec::<String>::new());
     assert_eq!(e.app("alex", None, &uri).await?.0, StatusCode::NOT_FOUND);
 
-    let other = e.event("lucia", "").await?;
-    let document: Uuid = sqlx::query_scalar(
-        "update genome_event e set release_from = '2026-09-07' from genome_dataset d \
-         where e.id = $1 and d.id = e.dataset_id returning d.document_id",
+    // a second file of the person has the same change, and that one shows
+    let mut doc = synthetic::lucia_facts();
+    doc["subject"]["sample_id"] = json!("SECOND");
+    let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+    let mut c = e.db.pool.acquire().await?;
+    let (second, _) = synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], "second.json", None).await?;
+    drop(c);
+    let other: Uuid = sqlx::query_scalar(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+         carrier, old, new, release_from, release_to, alerted) select e.profile_id, d.id, e.variation_id, e.kind, \
+         e.gene, false, false, false, e.old, e.new, '2026-09-07', e.release_to, true from genome_event e \
+         join genome_dataset d on d.profile_id = e.profile_id and d.document_id = $2 where e.id = $1 returning id",
     )
-    .bind(other)
+    .bind(own)
+    .bind(second)
     .fetch_one(&e.db.pool)
     .await?;
+    // an item from between the two days keeps its place before the alert
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, payload, created_at) \
+         values ($1, $2, 'job_failed', '{\"kind\": \"made-up\"}', now() - interval '1 day')",
+    )
+    .bind(house)
+    .bind(lucia)
+    .execute(&e.db.pool)
+    .await?;
+    let day: Value = sqlx::query_scalar("select to_jsonb(created_at) from genome_event where id = $1")
+        .bind(other)
+        .fetch_one(&e.db.pool)
+        .await?;
+    let day = day
+        .as_str()
+        .unwrap_or_default()
+        .get(..19)
+        .unwrap_or_default()
+        .to_string();
+
     assert_eq!(e.alerts("lucia").await?, [CHANGED]);
     let (_, one) = e.app("alex", None, &uri).await?;
-    let (_, list) = e
-        .app(
-            "alex",
-            None,
-            "/api/review?status=open&profile=lucia&kind=genome_reinterpretation",
-        )
-        .await?;
-    for item in [&one, &list["items"][0]] {
+    let (_, list) = e.app("alex", None, "/api/review?status=open&profile=lucia").await?;
+    let items = list["items"].as_array().cloned().unwrap_or_default();
+    let days: Vec<&str> = items.iter().filter_map(|i| i["created_at"].as_str()).collect();
+    assert!(days.len() > 1 && days.is_sorted(), "days: {days:?}");
+    let listed = items
+        .iter()
+        .find(|i| i["id"] == json!(alert))
+        .cloned()
+        .unwrap_or_default();
+    for item in [&one, &listed] {
         assert!(!item.to_string().contains(&own.to_string()), "{item}");
-        assert_eq!(item["document_id"], json!(document), "{item}");
+        assert_eq!(item["document_id"], json!(second), "{item}");
+        assert!(
+            item["created_at"].as_str().is_some_and(|at| at.starts_with(&day)),
+            "day {day}: {item}"
+        );
         let told = ["event_id", "withheld", "unconfirmed", "release_from", "release_to"].map(|k| &item["payload"][k]);
         assert_eq!(
             json!(told),
@@ -1218,7 +1285,28 @@ async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows
             "{item}"
         );
     }
+    for (document, open) in [(first, 0), (second, 1)] {
+        let uri = format!("/api/review?status=open&profile=lucia&document_id={document}");
+        let (status, named) = e.app("alex", None, &uri).await?;
+        assert_eq!(status, StatusCode::OK, "{named}");
+        assert_eq!(named["items"].as_array().map(Vec::len), Some(open), "filter: {named}");
+        let (_, files) = e.app("alex", None, "/api/profiles/lucia/documents").await?;
+        let file = files["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|f| f["id"] == json!(document));
+        assert_eq!(file.map(|f| &f["open_review"]), Some(&json!(open)), "count: {files}");
+    }
     assert!(!format!("{:?}", e.archive("lucia").await?).contains(&own.to_string()));
     assert_eq!(stored().await?, before);
+
+    // the first file is retracted: the alert moves to the other change with its releases
+    let mut c = e.db.pool.acquire().await?;
+    let moved = ownhealth_genome::clinvar::hand_over_alerts(&mut c, first).await?;
+    assert_eq!(moved, [alert]);
+    let after = stored().await?;
+    assert_eq!(after["payload"]["event_id"], json!(other));
+    assert_eq!(after["payload"]["release_from"], "2026-09-07");
     Ok(())
 }

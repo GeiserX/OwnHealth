@@ -490,6 +490,22 @@ pub async fn count_shown_on_profile(conn: &mut PgConnection, perm: &Permission) 
     count_shown(conn, perm.profile.household_id, &[perm]).await
 }
 
+/// The file an item names to a reader of its profile. An alert of a minor can tell of a change in another file
+/// than the one it was raised for ([`alert_shown`]), or not show, and then it names none.
+pub async fn shown_document(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    perm: Option<&Permission>,
+) -> Result<Option<Uuid>> {
+    Ok(match perm {
+        Some(perm) if item.kind == ALERT_KIND => {
+            let alert = alert_shown(conn, item, &perm.profile).await?;
+            alert.and_then(|alert| alert.document_id)
+        }
+        _ => item.document_id,
+    })
+}
+
 /// `open_review` of documents on the profile of `perm`, per document: the open items of the document
 /// that the review list shows the caller, the household's own included. A reader who cannot review
 /// there is shown none, so the count never holds an item the list hides (a sensitive held value
@@ -505,12 +521,14 @@ pub async fn shown_per_document(
         return Ok(shown);
     }
     let items: Vec<ReviewItem> = sqlx::query_as(
-        "select * from review_item where status = 'open' and document_id = any($1) and household_id = $2 \
-         and (profile_id = $3 or profile_id is null)",
+        "select * from review_item where status = 'open' and household_id = $2 \
+         and ((document_id = any($1) and (profile_id = $3 or profile_id is null)) \
+           or (profile_id = $3 and kind = $4))",
     )
     .bind(documents)
     .bind(perm.profile.household_id)
     .bind(perm.profile.id)
+    .bind(ALERT_KIND)
     .fetch_all(&mut *conn)
     .await?;
     decided.batch = ReviewBatch::read(&mut *conn, &items).await?;
@@ -524,7 +542,10 @@ pub async fn shown_per_document(
             }
             Some(_) => shown_on(&mut *conn, i, perm, &mut decided).await?,
         };
-        if let (true, Some(doc)) = (show, i.document_id) {
+        if show
+            && let Some(doc) = shown_document(&mut *conn, i, Some(perm)).await?
+            && documents.contains(&doc)
+        {
             *shown.entry(doc).or_insert(0) += 1;
         }
     }

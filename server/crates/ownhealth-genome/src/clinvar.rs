@@ -18,7 +18,7 @@
 //! time. An alert about a change the minor rule keeps back stays stored and does not show while the
 //! person is a minor ([`alert_shown`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::path::Path;
@@ -1082,11 +1082,14 @@ async fn diff_dataset(
     let release_to = date.to_string();
     let unconfirmed = matches!(ds.assay.as_str(), "chip" | "chip_imputed");
 
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     // Each carried record in this release: the dataset's current ClinVar classification.
     let mut snapshot: Vec<SnapshotRow> = Vec::new();
     // Frozen comparison baselines for records named only by withdrawn findings.
     let mut next_frozen: HashMap<i64, BaselineRow> = HashMap::new();
+    // Records that only a finding kept back from a minor brings in: for the findings that show, this release omits
+    // them. A baseline of theirs is kept as for an omitted record, and takes the place of the other one.
+    let mut omitted: HashSet<i64> = HashSet::new();
     for c in &carried {
         if !seen.insert(c.variation_id) {
             continue;
@@ -1109,6 +1112,9 @@ async fn diff_dataset(
             .filter(|s| s.variation_id == Some(c.variation_id) || (s.key == c.key && s.alleles == alleles))
             .collect();
         let own = own_alleles(c.key, &alleles);
+        if !own {
+            omitted.insert(c.variation_id);
+        }
         let named = deciding(named, minor, own);
         // The comparison baseline before this release: a frozen pre-withdrawal baseline takes
         // precedence over the previous release's carried classification. One that only a finding kept
@@ -1295,8 +1301,12 @@ async fn diff_dataset(
     // is still withdrawn or has since been restored: the baseline is consumed only when the record
     // returns in `carried` and is compared.
     for (vid, baseline) in &prev_frozen {
-        if !seen.contains(vid) {
+        if !seen.contains(vid) || (omitted.contains(vid) && own_baseline(&baseline)) {
             next_frozen.insert(*vid, baseline.clone());
+            omitted.remove(vid);
+        } else if minor && baseline.kept_back {
+            // no finding that shows was compared with it, so it waits until the person is of age
+            next_frozen.entry(*vid).or_insert_with(|| baseline.clone());
         }
     }
     // Retain carried baselines for exclusively-withdrawn records even when this release omits them,
@@ -1309,7 +1319,8 @@ async fn diff_dataset(
     let any_withdrawn_allele_only = by_allele_only.iter().any(|s| s.withdrawn);
     let has_withdrawn_allele_only = deciding(by_allele_only, minor, true).iter().any(|s| s.withdrawn);
     for (vid, baseline) in &prev_carried {
-        if seen.contains(vid) || next_frozen.contains_key(vid) {
+        let takes_place = omitted.contains(vid) && own_baseline(&baseline);
+        if !takes_place && (seen.contains(vid) || next_frozen.get(vid).is_some_and(|b| !b.kept_back)) {
             continue;
         }
         let site_key = baseline
@@ -1332,7 +1343,7 @@ async fn diff_dataset(
             || (baseline.site.is_none() && named.is_empty() && has_withdrawn_allele_only)
         {
             next_frozen.insert(*vid, baseline.clone());
-        } else if shown_by_allele_only && baseline.site.is_none() {
+        } else if shown_by_allele_only && baseline.site.is_none() && !next_frozen.contains_key(vid) {
             // What an adult's comparison keeps. It is marked, so nothing that shows to the minor's guardians uses it,
             // and a change is told after the person comes of age.
             let mut named = sites.iter().filter(|s| s.variation_id == Some(*vid)).peekable();
@@ -1358,7 +1369,7 @@ async fn diff_dataset(
             let Some(vid) = s.variation_id else {
                 continue;
             };
-            if seen.contains(&vid) || next_frozen.contains_key(&vid) {
+            if !omitted.contains(&vid) && (seen.contains(&vid) || next_frozen.contains_key(&vid)) {
                 continue;
             }
             let named = sites
@@ -1536,26 +1547,47 @@ pub async fn shown_to_a_minor(conn: &mut PgConnection, findings: &[Uuid]) -> Res
     .await?)
 }
 
-/// The payload of a ClinVar alert as a reader of `profile` may have it, or None when the alert does not
+/// A ClinVar alert as a reader may have it: what it says, the file it names and its day.
+#[derive(Debug, Clone)]
+pub struct ShownAlert {
+    pub payload: Value,
+    pub document_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The change an alert tells of.
+#[derive(sqlx::FromRow)]
+struct AlertEvent {
+    id: Uuid,
+    sensitive: bool,
+    unconfirmed: bool,
+    release_from: Option<String>,
+    release_to: String,
+    document_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+}
+
+/// A ClinVar alert as a reader of `profile` may have it, or None when the alert does not
 /// show. For a minor, an alert about a change the minor rule keeps back would say that a result is hidden
 /// (#561), so it does not show: not in a list, a count or a decision. This is decided on each read and
 /// nothing stored changes, so the alert shows once the person is of age. It also shows when another
 /// current file of the person has the same change and the rule lets that one show, as the list of changes
-/// does; no second alert is raised for it. It then tells of that change alone: its id, release, words and file,
-/// whatever the stored alert says. An alert of an adult always shows. The second value is the file to name.
-pub async fn alert_shown(
-    conn: &mut PgConnection,
-    item: &ReviewItem,
-    profile: &Profile,
-) -> Result<Option<(Value, Option<Uuid>)>> {
+/// does; no second alert is raised for it. It then tells of that change alone: its id, releases, words, file and
+/// day, whatever the stored alert says. An alert of an adult always shows.
+pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &Profile) -> Result<Option<ShownAlert>> {
+    let as_raised = |payload: Value| ShownAlert {
+        payload,
+        document_id: item.document_id,
+        created_at: item.created_at,
+    };
     let aom = majority(&mut *conn, profile.household_id).await?;
     let minor = profile.is_minor(today(), aom);
     if !minor && item.payload["withheld"] != true {
-        return Ok(Some((item.payload.clone(), item.document_id)));
+        return Ok(Some(as_raised(item.payload.clone())));
     }
-    let event: Option<(Uuid, bool, bool, Option<String>, String, Option<Uuid>)> = sqlx::query_as(
-        "select o.id, o.sensitive, d.assay in ('chip', 'chip_imputed'), o.release_from, o.release_to, d.document_id \
-         from genome_event e \
+    let event: Option<AlertEvent> = sqlx::query_as(
+        "select o.id, o.sensitive, d.assay in ('chip', 'chip_imputed') as unconfirmed, o.release_from, o.release_to, \
+         d.document_id, o.created_at from genome_event e \
          join genome_event o on o.profile_id = e.profile_id and o.variation_id = e.variation_id \
          and o.release_to = e.release_to join genome_dataset d on d.id = o.dataset_id \
          where e.id = $1 and e.profile_id = $2 and (o.id = e.id or (o.alerted and d.status = 'current' \
@@ -1569,32 +1601,36 @@ pub async fn alert_shown(
     .fetch_optional(&mut *conn)
     .await?;
     let mut payload = item.payload.clone();
-    let Some((id, sensitive, unconfirmed, release_from, release_to, document)) = event else {
-        return Ok((!minor).then_some((payload, item.document_id)));
+    let Some(event) = event else {
+        return Ok((!minor).then(|| as_raised(payload)));
     };
     // Only a minor's alert can show another event than its own: its own is kept back, so nothing of it is told.
-    if item.ref_id != Some(id) {
+    if item.ref_id != Some(event.id) {
         let mut payload = json!({
-            "event_id": id,
+            "event_id": event.id,
             "withheld": false,
-            "unconfirmed": unconfirmed,
-            "release_from": release_from,
-            "release_to": release_to,
+            "unconfirmed": event.unconfirmed,
+            "release_from": event.release_from,
+            "release_to": event.release_to,
         });
-        with_summaries(&mut payload, false, unconfirmed);
-        return Ok(Some((payload, document)));
+        with_summaries(&mut payload, false, event.unconfirmed);
+        return Ok(Some(ShownAlert {
+            payload,
+            document_id: event.document_id,
+            created_at: event.created_at,
+        }));
     }
     // Worded as withheld because the rule kept it back: from now on only the switch withholds it. The age of
     // majority is a setting, so the day the alert was raised cannot say whether the rule applied then. An
     // adult's alert about a sensitive change keeps the words it was raised with.
     let raised_for_a_minor = profile.is_minor(item.created_at.date_naive(), aom);
-    if payload["withheld"] == true && (!sensitive || (profile.genome_sensitive_ui && raised_for_a_minor)) {
-        payload["event_id"] = json!(id);
+    if payload["withheld"] == true && (!event.sensitive || (profile.genome_sensitive_ui && raised_for_a_minor)) {
+        payload["event_id"] = json!(event.id);
         payload["withheld"] = json!(false);
-        payload["unconfirmed"] = json!(unconfirmed);
-        with_summaries(&mut payload, false, unconfirmed);
+        payload["unconfirmed"] = json!(event.unconfirmed);
+        with_summaries(&mut payload, false, event.unconfirmed);
     }
-    Ok(Some((payload, item.document_id)))
+    Ok(Some(as_raised(payload)))
 }
 
 /// Before a genome file is retracted: each open ClinVar alert raised through that file moves to the
@@ -1605,8 +1641,8 @@ pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Res
     let open = ownhealth_core::review_locks::lock_clinvar_handover_items(conn, document_id).await?;
     let mut moved = Vec::new();
     for (item, mut payload) in open {
-        let other: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
-            "select g2.id, d2.assay, d2.document_id from review_item r join genome_event g on g.id = r.ref_id \
+        let other: Option<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(
+            "select g2.id, d2.assay, d2.document_id, g2.release_from from review_item r join genome_event g on g.id = r.ref_id \
              join genome_event g2 on g2.profile_id = g.profile_id and g2.variation_id = g.variation_id \
              and g2.release_to = g.release_to and g2.alerted and g2.id <> g.id \
              join genome_dataset d2 on d2.id = g2.dataset_id \
@@ -1618,13 +1654,14 @@ pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Res
         .bind(document_id)
         .fetch_optional(&mut *conn)
         .await?;
-        let Some((event_id, assay, doc)) = other else {
+        let Some((event_id, assay, doc, release_from)) = other else {
             continue;
         };
         let unconfirmed = matches!(assay.as_str(), "chip" | "chip_imputed");
         let withheld = payload["withheld"].as_bool().unwrap_or(true);
         payload["event_id"] = json!(event_id);
         payload["unconfirmed"] = json!(unconfirmed);
+        payload["release_from"] = json!(release_from);
         with_summaries(&mut payload, withheld, unconfirmed);
         sqlx::query("update review_item set ref_id = $2, document_id = $3, payload = $4 where id = $1")
             .bind(item)

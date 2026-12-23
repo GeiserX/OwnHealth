@@ -3002,7 +3002,6 @@ async fn a_change_during_the_withdrawal_of_a_finding_kept_back_is_told_once_the_
             without_dpyd(),
             without_dpyd(),
             dpyd("Uncertain_significance", MULTI),
-            dpyd("Pathogenic", MULTI),
         ]
         .into_iter()
         .take(last)
@@ -3013,7 +3012,7 @@ async fn a_change_during_the_withdrawal_of_a_finding_kept_back_is_told_once_the_
         made_up("carrier", DPYD_OTHER, None),
         made_up("carrier", DPYD_REF, Some(900040)),
     ] {
-        for last in 1..=5 {
+        for last in 1..=4 {
             let alone = story(None, 99, last).changes().await?;
             for back in [3, 99] {
                 let seen = story(Some(other.clone()), back, last).changes().await?;
@@ -3023,6 +3022,54 @@ async fn a_change_during_the_withdrawal_of_a_finding_kept_back_is_told_once_the_
         let grown = story(Some(other.clone()), 3, 4).changes_of(Some(3)).await?;
         let later = told(&grown).last().copied();
         assert_eq!(later, Some(("2026-10-26", "downgraded_from_plp", true)), "{grown:?}");
+
+        // the record returned with its new class while the rule still applied
+        let returned = |kept_back: Option<Value>| Story {
+            releases: vec![
+                dpyd("Pathogenic", MULTI),
+                without_dpyd(),
+                dpyd("Uncertain_significance", MULTI),
+                dpyd("Uncertain_significance", MULTI),
+            ],
+            ..story(kept_back, 3, 0)
+        };
+        let alone = returned(None).changes().await?;
+        assert_eq!(returned(Some(other.clone())).changes().await?, alone);
+        let grown = returned(Some(other.clone())).changes_of(Some(3)).await?;
+        let later = told(&grown).last().copied();
+        assert_eq!(
+            later,
+            Some(("2026-10-26", "downgraded_from_plp", true)),
+            "returned: {grown:?}"
+        );
+    }
+    Ok(())
+}
+
+/// While a finding that shows is withdrawn, a release has its record only at the variant of a finding kept back. For
+/// the guardians the release omits the record, so what was known before stays, and the later change raises its alert.
+#[tokio::test]
+async fn a_record_at_the_variant_of_a_finding_kept_back_leaves_the_other_baseline() -> R {
+    let shown = made_up("pgx", DPYD_REF, None);
+    let elsewhere = || vec![cv(DPYD_OTHER, 900040, "Benign", MULTI, "DPYD")];
+    for early in [true, false] {
+        let story = |kept_back: Option<Value>| Story {
+            shown: shown.clone(),
+            away: Some((shown.clone(), 1, 3)),
+            kept_back,
+            releases: vec![
+                dpyd("Pathogenic", MULTI),
+                if early { elsewhere() } else { dpyd("Pathogenic", MULTI) },
+                elsewhere(),
+                dpyd("Uncertain_significance", MULTI),
+            ],
+            no_place: false,
+        };
+        let alone = story(None).changes().await?;
+        let last = told(&alone).last().copied();
+        assert_eq!(last, Some(("2026-10-26", "downgraded_from_plp", true)), "{alone:?}");
+        let seen = story(Some(made_up("carrier", DPYD_OTHER, None))).changes().await?;
+        assert_eq!(seen, alone, "the other record, early {early}");
     }
     Ok(())
 }

@@ -433,6 +433,11 @@ impl Withheld {
                 ids.retain(|id| !id.as_str().is_some_and(|id| self.genome.contains(id)));
             }
         }
+        if let Some(args) = entry.get_mut("args_summary")
+            && let Some(text) = args.as_str()
+        {
+            *args = json!(ownhealth_core::audit::without_genome_ids(text));
+        }
         hidden.names(&entry)
     }
 

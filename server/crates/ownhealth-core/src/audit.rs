@@ -37,8 +37,17 @@ const ANSWERS_WITH_GENOME: [&str; 9] = [
 #[allow(clippy::unwrap_used)]
 // The pattern is a source literal.
 static GENOME_IDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:src_gd?(?:_\w*)?|f_[0-9a-f]+)\b(?:,(?:src_gd?(?:_\w*)?|f_[0-9a-f]+)\b)*").unwrap()
+    Regex::new(r"\b(?:src_gd?(?:_\w*)?|f_[0-9a-f]+)\b(?:,(?:src_gd?(?:_\w*)?|f_[0-9a-f]+)\b)*").unwrap()
 });
+#[allow(clippy::unwrap_used)]
+// The pattern is a source literal.
+static UUIDS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b").unwrap());
+
+/// The arguments of a call without the ids of genome results, sources and files: each reads as `…`.
+pub fn without_genome_ids(args: &str) -> String {
+    GENOME_IDS.replace_all(args, "…").into_owned()
+}
 
 /// A log entry of a minor as it shows (#561). The entries are from every version of the app, and an old one can
 /// hold the number or the id of a result that the minor rule hides. So an entry about genome results shows no
@@ -54,7 +63,12 @@ pub fn show_for_a_minor(entry: &mut Value, resource_type: Option<&str>) {
     if let Some(args) = entry.get_mut("args_summary")
         && let Some(text) = args.as_str()
     {
-        *args = json!(GENOME_IDS.replace_all(text, "…"));
+        let mut text = without_genome_ids(text);
+        if genome {
+            // a genome file or a change can be named by its plain id
+            text = UUIDS.replace_all(&text, "…").into_owned();
+        }
+        *args = json!(text);
     }
     if genome {
         for (key, nothing) in [
@@ -472,12 +486,20 @@ mod tests {
             ("src_id=src_gabcdefg", "src_id=src_gabcdefg"),
             ("src_id=src_gdabcdef ref=pdf_12", "src_id=src_gdabcdef ref=pdf_12"),
             ("gene=TPMT detail=full", "gene=TPMT detail=full"),
+            ("alias=F_12 limit=5", "alias=F_12 limit=5"),
         ] {
             for tool in ["get_source", "get_labs"] {
                 let mut entry = json!({"tool": tool, "action": "read", "args_summary": stored});
                 show_for_a_minor(&mut entry, None);
                 assert_eq!(entry["args_summary"], shown, "{tool}");
             }
+        }
+        // a plain id is one of a genome file only in an entry about genome results
+        let plain = "dataset_id=0190f0a0-0000-7000-8000-00000000000a limit=5";
+        for (tool, shown) in [("list_genome_comparisons", "dataset_id=… limit=5"), ("get_labs", plain)] {
+            let mut entry = json!({"tool": tool, "action": "read", "args_summary": plain});
+            show_for_a_minor(&mut entry, None);
+            assert_eq!(entry["args_summary"], shown, "{tool}");
         }
     }
 

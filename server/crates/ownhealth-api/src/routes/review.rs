@@ -38,6 +38,7 @@ use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown, is_minor_now};
 use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
+use ownhealth_mcp::review_shown::shown_document;
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
     opens_document_in, opens_review_documents, record_replaced_read, shows_household_items, visible,
@@ -191,6 +192,24 @@ async fn item_out(
     let Some(context) = batch.review_item(conn, reads, item).await? else {
         return Ok(None);
     };
+    // an alert of a minor can tell of another change than the one it was raised for, and then only of that one
+    let mut told = None;
+    if item.kind == ALERT_KIND
+        && let Some(perm) = item
+            .profile_id
+            .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
+    {
+        let Some(alert) = alert_shown(conn, item, &perm.profile).await? else {
+            return Ok(None);
+        };
+        told = Some(ReviewItem {
+            payload: alert.payload,
+            document_id: alert.document_id,
+            created_at: alert.created_at,
+            ..item.clone()
+        });
+    }
+    let item = told.as_ref().unwrap_or(item);
     let mut full = serde_json::to_value(item).map_err(Error::from)?;
     if let Some(obj) = full.as_object_mut() {
         obj.insert("context_src_ids".into(), json!(context.src_ids));
@@ -199,17 +218,6 @@ async fn item_out(
     let mut out = Map::new();
     for k in OUT_KEYS {
         out.insert(k.into(), full.get(k).cloned().unwrap_or(Value::Null));
-    }
-    if item.kind == ALERT_KIND
-        && let Some(perm) = item
-            .profile_id
-            .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
-    {
-        let Some((payload, document)) = alert_shown(conn, item, &perm.profile).await? else {
-            return Ok(None);
-        };
-        out.insert("payload".into(), payload);
-        out.insert("document_id".into(), json!(document));
     }
     // the error of a minor's failed genome import names no single fact, as in GET /api/jobs (#561)
     if item.kind == "job_failed"
@@ -599,6 +607,23 @@ async fn document_reader<'p>(
     )
 }
 
+/// The items of a batch that name this file as they show ([`shown_document`]).
+async fn naming_document(
+    conn: &mut PgConnection,
+    batch: Vec<ReviewItem>,
+    wanted: Uuid,
+    by_profile: &HashMap<Uuid, &Permission>,
+) -> R<Vec<ReviewItem>> {
+    let mut kept = Vec::new();
+    for item in batch {
+        let perm = item.profile_id.and_then(|pid| by_profile.get(&pid).copied());
+        if shown_document(&mut *conn, &item, perm).await? == Some(wanted) {
+            kept.push(item);
+        }
+    }
+    Ok(kept)
+}
+
 /// A household item (no profile) or a failed job can name a document the caller cannot read: one of
 /// another profile, one that moved, or one whose scope the caller lacks (a lab report without
 /// read:labs). Its `document_id`, and what its job wrote about that document (the error, the document
@@ -838,7 +863,6 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
             profile_ids: Some(pids.clone()),
             status: Some(status.to_string()).filter(|s| !s.is_empty()),
             kind: kind.map(str::to_string),
-            document_id,
             ..ItemQuery::default()
         },
         &kinds,
@@ -848,6 +872,10 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         if batch.is_empty() {
             break;
         }
+        let batch = match document_id {
+            Some(wanted) => naming_document(&mut tx, batch, wanted, &by_profile).await?,
+            None => batch,
+        };
         let cycle = ReviewBatch::read(&mut tx, &batch).await?;
         let batch_idx = review_batches.len();
         let mut kept_any = false;
@@ -901,6 +929,11 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         shown_ids.push(i.id.to_string());
         out.push(v);
     }
+    // an alert that tells of another change has the day of that change: it takes its place in the page
+    out.sort_by_key(|v| {
+        let at = v["created_at"].as_str().unwrap_or_default();
+        DateTime::parse_from_rfc3339(at).ok()
+    });
     let household = principal.household_id.unwrap_or_default();
     // per kind for the Import & review cards, which would otherwise count only this page
     let open_by_kind = count_shown_by_kind(&mut tx, household, &counted).await?;

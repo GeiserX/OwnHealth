@@ -40,7 +40,7 @@ fn star(allele: &str) -> Option<String> {
 }
 
 /// The one spelling of a phenotype in lower case, for every comparison: files write "metabolizer" or "metaboliser".
-pub fn one_spelling(phenotype: &str) -> String {
+pub fn phenotype_word(phenotype: &str) -> String {
     phenotype.replace("metaboliser", "metabolizer")
 }
 
@@ -48,7 +48,7 @@ pub fn one_spelling(phenotype: &str) -> String {
 fn bare(gene: &str, v: Option<&str>) -> Option<String> {
     let v = v?.trim().to_lowercase();
     let v = v.strip_prefix(&gene.to_lowercase()).unwrap_or(&v).trim();
-    (!v.is_empty()).then(|| one_spelling(v))
+    (!v.is_empty()).then(|| phenotype_word(v))
 }
 
 /// The phenotype that CPIC gives an activity score, for the genes it looks up by score.

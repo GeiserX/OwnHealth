@@ -998,7 +998,7 @@ pub fn casefold(s: &str) -> String {
 
 /// A phenotype as every rule and lookup compares it.
 pub(crate) fn phen(s: Option<&str>) -> String {
-    ownhealth_genome::pgx_result::one_spelling(&casefold(s.unwrap_or_default().trim()))
+    ownhealth_genome::pgx_result::phenotype_word(&casefold(s.unwrap_or_default().trim()))
 }
 
 /// `unicodedata.normalize("NFKD", s)` without the characters `unicodedata.combining` flags.
