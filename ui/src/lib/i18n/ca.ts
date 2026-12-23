@@ -1192,6 +1192,7 @@ export const ca: Table = {
 	i2_pgx: "Farmacogenòmica",
 	i2_recs: "{n} recomanacions CPIC",
 	i2_no_recs: "Sense recomanació CPIC",
+	i2_usual_not_quoted: "Text de dosi habitual no citat",
 	i2_cpic_level: "Nivell CPIC",
 	i2_diplotype: "Diplotip",
 	i2_phenotype: "Fenotip",

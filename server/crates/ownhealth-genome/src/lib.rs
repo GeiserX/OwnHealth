@@ -12,6 +12,7 @@ mod extents;
 pub mod findings;
 pub mod ingest;
 pub mod lookup;
+pub mod pgx_result;
 pub mod schema;
 pub mod sensitive;
 pub mod synthetic;

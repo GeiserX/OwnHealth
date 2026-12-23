@@ -1,0 +1,153 @@
+//! What one genome file says about a drug gene, and whether two files say different things (#567).
+
+/// One file's result for a non-HLA drug gene, without the spelling that differs between files.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PgxResult {
+    phenotype: Option<String>,
+    score: Option<String>,
+    genotype: Option<Genotype>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Genotype {
+    /// `*4` for `*4`, `*4A` and `*4.001`, with a copy number (`*2x2`), in one order.
+    Star(Vec<String>),
+    /// Any other notation, such as `Reference/c.1905+1G>A`.
+    Other(Vec<String>),
+}
+
+fn star(allele: &str) -> Option<String> {
+    let rest = allele.strip_prefix('*')?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let copies: String = rest
+        .rsplit_once('x')
+        .map(|(_, n)| n.chars().take_while(char::is_ascii_digit).collect())
+        .unwrap_or_default();
+    (!digits.is_empty()).then(|| {
+        if copies.is_empty() {
+            format!("*{digits}")
+        } else {
+            format!("*{digits}x{copies}")
+        }
+    })
+}
+
+/// `v` in lower case, without the gene's name in front.
+fn bare(gene: &str, v: Option<&str>) -> Option<String> {
+    let v = v?.trim().to_lowercase();
+    let v = v.strip_prefix(&gene.to_lowercase()).unwrap_or(&v).trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+fn differ<T: PartialEq>(a: Option<&T>, b: Option<&T>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a != b)
+}
+
+impl PgxResult {
+    pub fn new(gene: &str, phenotype: Option<&str>, score: Option<f64>, diplotype: Option<&str>) -> PgxResult {
+        let genotype = bare(gene, diplotype).map(|d| {
+            let alleles: Vec<&str> = d.split(['/', '|']).map(str::trim).collect();
+            let (stars, mut alleles) = match alleles.iter().map(|a| star(a)).collect::<Option<Vec<_>>>() {
+                Some(stars) => (true, stars),
+                None => (false, alleles.into_iter().map(str::to_string).collect()),
+            };
+            alleles.sort();
+            if stars {
+                Genotype::Star(alleles)
+            } else {
+                Genotype::Other(alleles)
+            }
+        });
+        PgxResult {
+            phenotype: bare(gene, phenotype),
+            score: score.map(|s| s.to_string()),
+            genotype,
+        }
+    }
+
+    /// Whether the two are different results. A field that only one file gives is no difference in itself. It is
+    /// no agreement either: two results that share neither a phenotype nor a score are not known to agree, and
+    /// neither hides the other. Two notations of a genotype are not compared.
+    pub fn differs(&self, other: &PgxResult) -> bool {
+        if self == other {
+            return false;
+        }
+        let genotype = match (&self.genotype, &other.genotype) {
+            (Some(Genotype::Star(a)), Some(Genotype::Star(b)))
+            | (Some(Genotype::Other(a)), Some(Genotype::Other(b))) => a != b,
+            _ => false,
+        };
+        let shared =
+            (self.phenotype.is_some() && other.phenotype.is_some()) || (self.score.is_some() && other.score.is_some());
+        genotype
+            || !shared
+            || differ(self.phenotype.as_ref(), other.phenotype.as_ref())
+            || differ(self.score.as_ref(), other.score.as_ref())
+    }
+}
+
+/// Whether any two of the results differ. A result that gives less than the others does not join two that differ.
+pub fn any_differ(results: &[PgxResult]) -> bool {
+    results
+        .iter()
+        .enumerate()
+        .any(|(i, a)| results[i + 1..].iter().any(|b| a.differs(b)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PgxResult, any_differ};
+
+    fn r(phenotype: &str, score: Option<f64>, diplotype: &str) -> PgxResult {
+        let some = |v| Some(v).filter(|v: &&str| !v.is_empty());
+        PgxResult::new("CYP2D6", some(phenotype), score, some(diplotype))
+    }
+
+    #[test]
+    fn spelling_is_no_difference() {
+        let a = r("Normal Metabolizer", Some(2.0), "*1/*2");
+        for b in [
+            r("CYP2D6 normal metabolizer", Some(2.0), "*2|*1"),
+            r("Normal Metabolizer", Some(2.0), "CYP2D6 *2A/*1.001"),
+            r("Normal Metabolizer", Some(2.0), "Reference/Reference"),
+            r("Normal Metabolizer", None, "*1/*2"),
+            r("Normal Metabolizer", None, ""),
+            r("", Some(2.0), ""),
+        ] {
+            assert!(!a.differs(&b) && !b.differs(&a), "{b:?}");
+        }
+    }
+
+    #[test]
+    fn a_different_phenotype_score_or_genotype_is_a_difference() {
+        let a = r("Normal Metabolizer", Some(2.0), "*1/*2");
+        for b in [
+            r("Poor Metabolizer", None, ""),
+            r("Normal Metabolizer", Some(1.5), "*1/*2"),
+            r("Normal Metabolizer", Some(2.0), "*1/*1"),
+            r("Normal Metabolizer", None, "*1x2/*2"),
+        ] {
+            assert!(a.differs(&b) && b.differs(&a), "{b:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_value_hides_no_difference_and_shows_no_agreement() {
+        let plain = r("Normal Metabolizer", None, "");
+        let (two, less) = (
+            r("Normal Metabolizer", Some(2.0), ""),
+            r("Normal Metabolizer", Some(1.5), ""),
+        );
+        assert!(!plain.differs(&two) && !plain.differs(&less));
+        assert!(any_differ(&[plain.clone(), two.clone(), less]));
+        assert!(!any_differ(&[plain.clone(), two]));
+        assert!(plain.differs(&r("", Some(0.0), "")), "nothing in common to compare");
+        assert!(
+            plain.differs(&r("", None, "*4/*4")),
+            "a genotype alone says no phenotype"
+        );
+        let blank = r("", None, "A/G");
+        assert!(!blank.differs(&r("", None, "G/A")));
+        assert!(blank.differs(&r("", None, "A/A")));
+    }
+}

@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { appliesToGene, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, uncalledGenes, type MedRecord } from '../src/lib/logic/meds.ts';
+import { appliesToGene, speaksOf, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, uncalledGenes, type MedRecord } from '../src/lib/logic/meds.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
@@ -257,6 +257,26 @@ test('a CPIC recommendation over two genes belongs on the card of each gene it n
 	// a gene whose name starts another gene's name is not that gene
 	assert.equal(appliesToGene('CYP2C19 Intermediate Metabolizer (genotype)', 'CYP2C1'), false);
 	assert.equal(appliesToGene(two, 'TPMT'), false);
+});
+
+test('when genome files disagree, a quoted text is on the card of the result it rests on', () => {
+	const poor = { applies_to: 'CYP2C9 Poor Metabolizer; HLA-B HLA-B*15:02 negative (genotype)', results: { CYP2C9: 'src_2' } };
+	assert.equal(speaksOf(poor, { gene: 'CYP2C9', src: 'src_2' }), true);
+	assert.equal(speaksOf(poor, { gene: 'CYP2C9', src: 'src_1' }), false);
+	// the files agree on the marker, so its card keeps the text whichever file it came from
+	assert.equal(speaksOf(poor, { gene: 'HLA-B', src: 'src_1' }), true);
+	assert.equal(speaksOf({ applies_to: poor.applies_to }, { gene: 'CYP2C9', src: 'src_1' }), true);
+	assert.equal(speaksOf(poor, { gene: 'CYP2D6', src: 'src_2' }), false);
+});
+
+test('two results of one gene do not share a key on the medicines page or in the drug check', () => {
+	const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
+	const page = read('../src/routes/drug-check/+page.svelte');
+	const card = read('../src/lib/components/DrugCheckCard.svelte');
+	assert.match(page, /\{#each badges\(r\) as x, i \(`\$\{x\.gene\}:\$\{i\}`\)\}/);
+	assert.match(card, /\{#each c\.pgx as x, i \(`\$\{x\.gene\}:\$\{i\}`\)\}/);
+	assert.match(card, /x\.usual_dose_not_quoted \? 'i2_usual_not_quoted' : 'i2_no_recs'/);
+	assert.equal(card.match(/speaksOf\(gd, x\)/g)?.length, 2);
 });
 
 test('a drug with a result for only some of its CPIC genes names the others as not assessed', () => {

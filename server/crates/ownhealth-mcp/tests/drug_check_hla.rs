@@ -187,6 +187,14 @@ async fn review_full_findings_never_copy_unread_or_withheld_guidance() -> R {
 
 #[tokio::test]
 async fn an_agent_and_the_page_agree_when_pgx_files_disagree() -> R {
+    // one result that changes the dose, and one that leads to the usual-dose text for one population
+    for (diplotype, phenotype) in [("*2/*2", "Poor Metabolizer"), ("*1/*17", "Rapid Metabolizer")] {
+        page_and_agent_agree(diplotype, phenotype).await?;
+    }
+    Ok(())
+}
+
+async fn page_and_agent_agree(diplotype: &str, phenotype: &str) -> R {
     let w = world().await?;
     let mut c = w.conn().await?;
     let pid = w.pid("alex");
@@ -205,7 +213,7 @@ async fn an_agent_and_the_page_agree_when_pgx_files_disagree() -> R {
             "id": fact_id("pgx", "CYP2C19", "CYP2C19"),
             "category": "pgx",
             "gene": "CYP2C19",
-            "value": {"diplotype": "*2/*2", "phenotype": "Poor Metabolizer", "call_state": "alt"},
+            "value": {"diplotype": diplotype, "phenotype": phenotype, "call_state": "alt"},
             "summary": "Made up.",
             "evidence": {"level": "E1", "native": "synthetic"},
             "confidence": {"level": "medium", "basis": "synthetic"},

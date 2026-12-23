@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::carrier::{FileFacts, has_unknown_phase};
 use crate::clinvar::PLP_CATEGORIES;
 use crate::is_unread;
+use crate::pgx_result::{PgxResult, any_differ};
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
@@ -1316,46 +1317,34 @@ pub fn actionable_call(f: &Value) -> bool {
     actionable(f, f["drug_guidance"].as_array().map_or(&[], Vec::as_slice))
 }
 
-/// CPIC looks these genes up by activity score, as `ownhealth_rules::drugs` does.
-const AS_GENES: [&str; 3] = ["CYP2D6", "CYP2C9", "DPYD"];
-
-/// What a called row says to CPIC: the activity score for `AS_GENES`, else the phenotype without its gene
-/// prefix. Rows with one key agree, however each file writes the diplotype.
-fn pgx_result_key(r: &FindingRow) -> Option<String> {
-    if is_unread(r.call_state.as_deref()) || is_unread(r.fact.0["value"]["call_state"].as_str()) {
-        return None;
-    }
-    let gene = r.gene.as_deref().unwrap_or_default().to_uppercase();
-    if AS_GENES.contains(&gene.as_str())
-        && let Some(score) = r.activity_score
-    {
-        return Some(format!("as:{score}"));
-    }
-    let phenotype = r.phenotype.as_deref()?.trim().to_lowercase();
-    let phenotype = phenotype
-        .strip_prefix(&gene.to_lowercase())
-        .unwrap_or(&phenotype)
-        .trim();
-    (!phenotype.is_empty()).then(|| format!("ph:{phenotype}"))
-}
-
-/// The usual winner of each finding, then one row for each other result that a visible file gives it (#567).
-/// A withheld winner still withholds the finding.
+/// The usual winner of each finding. When visible files give different results for it, one row for each of the
+/// other results follows (#567). A withheld winner still withholds the finding.
 fn every_result(rows: Vec<FindingRow>, visible: impl Fn(&FindingRow) -> bool + Copy) -> Vec<FindingRow> {
+    let result = |r: &FindingRow| {
+        PgxResult::new(
+            r.gene.as_deref().unwrap_or_default(),
+            r.phenotype.as_deref(),
+            r.activity_score,
+            r.diplotype.as_deref(),
+        )
+    };
+    let called =
+        |r: &FindingRow| !is_unread(r.call_state.as_deref()) && !is_unread(r.fact.0["value"]["call_state"].as_str());
     let mut out = Vec::new();
     for winner in dedupe_with(rows.clone(), visible).into_iter().filter(visible) {
-        let mut others: BTreeMap<String, Vec<FindingRow>> = BTreeMap::new();
-        if let Some(own) = pgx_result_key(&winner) {
-            for r in rows.iter().filter(|r| r.fact_id == winner.fact_id && visible(r)) {
-                if let Some(key) = pgx_result_key(r).filter(|k| *k != own) {
-                    others.entry(key).or_default().push(r.clone());
-                }
-            }
+        let mut by_result: BTreeMap<PgxResult, Vec<FindingRow>> = BTreeMap::new();
+        for r in rows
+            .iter()
+            .filter(|r| r.fact_id == winner.fact_id && visible(r) && called(r))
+        {
+            by_result.entry(result(r)).or_default().push(r.clone());
         }
+        let different = any_differ(&by_result.keys().cloned().collect::<Vec<_>>());
+        by_result.remove(&result(&winner));
         out.push(winner);
-        let mut others: Vec<FindingRow> = others.into_values().flat_map(|g| dedupe_with(g, visible)).collect();
-        others.sort_by_key(|r| rank(&CONFIDENCE, &r.confidence));
-        out.extend(others);
+        if different {
+            out.extend(by_result.into_values().flat_map(|g| dedupe_with(g, visible)));
+        }
     }
     out
 }
