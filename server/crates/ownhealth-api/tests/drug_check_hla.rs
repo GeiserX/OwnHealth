@@ -1034,13 +1034,14 @@ impl Asked {
         })
     }
 
-    /// Import a file and give the source it became.
+    /// Import a file and give the source of its only finding, which is the one that an answer names.
     async fn seed(&self, doc: &Value) -> anyhow::Result<String> {
         let mut c = self.db.pool.acquire().await?;
         let (home, pid) = (self.fam.household_id, self.fam.profile("alex"));
         let name = "genome-facts.json";
         let (id, _) = synthetic::seed_genome(&mut c, &self.rt.blobs, home, pid, doc, &[], name, None).await?;
-        let src = "select src_id from genome_dataset where document_id = $1";
+        let src = "select f.src_id from genome_finding f join genome_dataset d on d.id = f.dataset_id \
+                   where d.document_id = $1";
         Ok(sqlx::query_scalar(src).bind(id).fetch_one(&mut *c).await?)
     }
 
