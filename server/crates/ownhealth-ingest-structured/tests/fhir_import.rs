@@ -3671,7 +3671,7 @@ async fn a_placeholder_code_is_no_code_from_import_to_rederive() -> R {
                 "resourceType": "Observation", "id": id, "status": "final",
                 "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
                 "code": lab_coded("6301-6"),
-                "effectiveDateTime": format!("2026-05-1{n}T09:00:00+02:00"),
+                "effectiveDateTime": format!("2026-05-{}T09:00:00+02:00", 10 + 2 * n + usize::from(edit.is_some())),
                 "valueQuantity": ucum(1.1, "INR", code),
             });
             let held = hold_reviewed_rows(&mut tx, &env, &fam, &id, "urn:labnorte", &sent).await?;
