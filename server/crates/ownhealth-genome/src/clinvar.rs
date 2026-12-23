@@ -1398,6 +1398,36 @@ async fn diff_dataset(
     Ok(report)
 }
 
+/// The open alerts of events that became sensitive after they were raised say what a new one would: a withheld
+/// result changed, unless the person shows sensitive results.
+pub(crate) async fn withhold_alerts(conn: &mut PgConnection, events: &[Uuid]) -> Result<()> {
+    let items: Vec<(Uuid, Uuid, Value)> = sqlx::query_as(
+        "select id, profile_id, payload from review_item where kind = 'genome_reinterpretation' and status = 'open' \
+         and ref_table = 'genome_event' and ref_id = any($1) and profile_id is not null order by id",
+    )
+    .bind(events)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (item, profile_id, mut payload) in items {
+        let Some(profile) = get_profile(&mut *conn, profile_id).await? else {
+            continue;
+        };
+        let aom = majority(&mut *conn, profile.household_id).await?;
+        if profile.genome_sensitive_ui && !profile.is_minor(today(), aom) {
+            continue;
+        }
+        let unconfirmed = payload["unconfirmed"].as_bool().unwrap_or(false);
+        payload["withheld"] = json!(true);
+        with_summaries(&mut payload, true, unconfirmed);
+        sqlx::query("update review_item set payload = $2 where id = $1")
+            .bind(item)
+            .bind(&payload)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Before a genome file is retracted: each open ClinVar alert raised through that file moves to the
 /// alerted event of the same change (same profile, VariationID and release) in another current
 /// dataset of the person whose file stands, a genome file before a chip. The alert keeps standing

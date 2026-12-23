@@ -334,6 +334,30 @@ pub async fn check_profile_keys(rt: &Runtime) -> Result<(), Error> {
     Ok(())
 }
 
+/// Withhold the genome findings stored under an earlier rule, before anything is served or a job reads them
+/// (`ingest::recheck_stored_flags`). A failure stops the start: such a finding must not be shown once.
+pub async fn recheck_genome_flags(rt: &Runtime) -> Result<(), Error> {
+    match ownhealth_genome::ingest::recheck_stored_flags(&rt.pool).await {
+        Ok(0) => Ok(()),
+        Ok(n) => {
+            tracing::info!(
+                findings = n,
+                "updated the sharing flag of genome findings stored earlier"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            let mut conn = rt.pool.acquire().await?;
+            if migrate::pending(&mut conn, &migrate::embedded()?).await?.is_empty() {
+                return Err(e);
+            }
+            Err(Error::Invalid(format!(
+                "the database is not migrated: run `ownhealth migrate` first ({e})"
+            )))
+        }
+    }
+}
+
 /// Whether this process can keep profile keys (`keyfile::check_ready`); Ok without a secrets key,
 /// where no key is kept. The error names the folder, the user and what to change: for the server
 /// log only. It blocks on the disk.
@@ -475,14 +499,7 @@ pub async fn start(rt: &Runtime) -> Result<Background, Error> {
     } else {
         migrate::check_schema_known(&rt.pool).await?;
     }
-    // Before anything is served: a finding stored under an earlier rule must not be shown once.
-    let raised = ownhealth_genome::ingest::recheck_stored_flags(&rt.pool).await?;
-    if raised > 0 {
-        tracing::info!(
-            findings = raised,
-            "updated the sharing flag of genome findings stored earlier"
-        );
-    }
+    recheck_genome_flags(rt).await?;
     check_profile_keys(rt).await?;
     // Reading still works with a keyring the app cannot write, so the start goes on; /readyz fails
     // until the folder is fixed.

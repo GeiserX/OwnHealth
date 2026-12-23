@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 type R = anyhow::Result<()>;
 
+const NAMED_ALERT: &str = "A result you carry changed in ClinVar.";
+
 /// Set the sensitive flag as an earlier version stored it.
 async fn stored_as(pool: &PgPool, sensitive: bool) -> R {
     let mut tx = pool.begin().await?;
@@ -39,13 +41,18 @@ async fn flagged(pool: &PgPool) -> anyhow::Result<Vec<String>> {
     )
 }
 
-/// Sam's made-up genome, whose CYP2C19 finding also cites an APOE site.
+/// Sam's made-up genome, whose CYP2C19 finding cites its own site and an APOE one.
 fn genome() -> Value {
     let mut doc = synthetic::sam_facts();
     for f in doc["facts"].as_array_mut().into_iter().flatten() {
         if f["gene"] == "CYP2C19"
             && let Some(sites) = f["variants"].as_array_mut()
         {
+            sites.push(json!({
+                "chrom": "chr10", "pos": 94_781_859, "ref": "G", "alt": "A", "rsid": "rs4244285",
+                "vrs_id": synthetic::vrs_id("chr10", 94_781_859, "G", "A"), "clinvar_variation_id": 999_005,
+                "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"},
+            }));
             sites.push(json!({
                 "chrom": "chr19", "pos": 44_908_684, "ref": "T", "alt": "C", "rsid": "rs429358",
                 "vrs_id": synthetic::vrs_id("chr19", 44_908_684, "T", "C"),
@@ -72,7 +79,8 @@ async fn the_first_start_withholds_findings_and_events_stored_before_the_rule() 
         sam
     };
     stored_as(&db.pool, false).await?;
-    // an event names its finding in `fact_id`, or in `old` alone when an earlier version stored it
+    // an event names its finding in `fact_id`, or in `old` alone when an earlier version stored it; the first
+    // events of all name none, and are matched by the ClinVar record
     let dataset: Uuid = sqlx::query_scalar("select id from genome_dataset where profile_id = $1")
         .bind(profile)
         .fetch_one(&db.pool)
@@ -83,18 +91,29 @@ async fn the_first_start_withholds_findings_and_events_stored_before_the_rule() 
         (999_002, None, Some(&mixed)),
         (999_003, Some(&other), None),
         (999_004, None, None),
+        (999_005, None, None),
     ] {
-        sqlx::query(
+        let event: Uuid = sqlx::query_scalar(
             "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
              carrier, old, new, release_from, release_to, alerted, fact_id) values ($1, $2, $3, \
              'significance_changed', 'CYP2C19', false, false, false, $4, '{\"class\": \"plp\", \"stars\": 2}', \
-             '2026-10-05', '2026-10-12', false, $5)",
+             '2026-10-05', '2026-10-12', true, $5) returning id",
         )
         .bind(profile)
         .bind(dataset)
         .bind(variation)
         .bind(json!({"class": "vus", "stars": 1, "fact_id": in_old}))
         .bind(in_column)
+        .fetch_one(&db.pool)
+        .await?;
+        // its open alert, worded for a result that is not withheld
+        sqlx::query(
+            "insert into review_item (household_id, profile_id, kind, ref_table, ref_id, payload) \
+             select household_id, id, 'genome_reinterpretation', 'genome_event', $2, $3 from profile where id = $1",
+        )
+        .bind(profile)
+        .bind(event)
+        .bind(json!({"event_id": event, "withheld": false, "unconfirmed": false, "summary": NAMED_ALERT}))
         .execute(&db.pool)
         .await?;
     }
@@ -107,7 +126,18 @@ async fn the_first_start_withholds_findings_and_events_stored_before_the_rule() 
             sqlx::query_scalar("select variation_id from genome_event where sensitive order by variation_id")
                 .fetch_all(&db.pool)
                 .await?;
-        assert_eq!(events, [999_001, 999_002]);
+        assert_eq!(events, [999_001, 999_002, 999_005]);
+        let alerts: Vec<(i64, bool, String)> = sqlx::query_as(
+            "select e.variation_id, (r.payload ->> 'withheld')::boolean, r.payload ->> 'summary' from review_item r \
+             join genome_event e on e.id = r.ref_id order by e.variation_id",
+        )
+        .fetch_all(&db.pool)
+        .await?;
+        for (variation, withheld, summary) in alerts {
+            let hidden = events.contains(&variation);
+            assert_eq!(withheld, hidden, "{variation}: {summary}");
+            assert_eq!(summary == NAMED_ALERT, !hidden, "{variation}: {summary}");
+        }
     }
     Ok(())
 }
@@ -138,9 +168,10 @@ async fn a_stored_finding_can_only_be_raised_to_sensitive() -> R {
             "{refused}: {e:?}"
         );
     }
-    sqlx::query("update genome_finding set sensitive = true")
+    let raise = sqlx::query("update genome_finding set sensitive = true")
         .execute(&db.pool)
-        .await?;
+        .await;
+    assert!(raise.is_ok(), "{raise:?}");
     let e = sqlx::query("update genome_finding set sensitive = false")
         .execute(&db.pool)
         .await;

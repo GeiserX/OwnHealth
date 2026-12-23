@@ -102,25 +102,33 @@ pub fn sensitivity_flags(fact: &Value) -> (bool, bool, bool) {
 }
 
 /// True when a cited variant overlaps a sensitive gene span, or joins one as a breakend. A variant that cannot
-/// be placed counts as inside: the importer refuses one today, but an earlier version may have stored it.
+/// be placed counts as inside: the importer refuses most of these today, but an earlier version may have stored
+/// one. That is an unknown chromosome or position, a symbolic allele without its end, and a breakend whose mate
+/// is missing or unreadable.
 fn in_sensitive_gene(v: &Value) -> bool {
-    let inside =
-        |chrom: Option<String>, pos: i64, end: i64| chrom.is_none_or(|c| !spans_overlapping(&c, pos, end).is_empty());
+    let inside = |chrom: Option<String>, pos: i64, end: i64| {
+        pos < 1 || chrom.is_none_or(|c| !spans_overlapping(&c, pos, end).is_empty())
+    };
+    let alt = s(v, "alt").unwrap_or_default();
     let (pos, end) = variant_extent(v);
-    if inside(s(v, "chrom").and_then(norm_chrom), pos, end) {
+    if inside(s(v, "chrom").and_then(norm_chrom), pos, end) || (alt.starts_with('<') && v.get("end").is_none()) {
         return true;
     }
-    s(v, "alt")
-        .filter(|alt| is_breakend_alt(alt))
-        .is_some_and(|alt| match breakend_mate(alt) {
-            Some((chrom, pos)) => inside(norm_chrom(chrom), pos, pos),
-            None => true,
-        })
+    // `G.` and `.G` are breakends that name no mate
+    let single = alt.len() > 1 && (alt.starts_with('.') || alt.ends_with('.'));
+    (single || is_breakend_alt(alt))
+        && breakend_mate(alt).is_none_or(|(chrom, pos)| inside(norm_chrom(chrom), pos, pos))
 }
 
-/// The mate a breakend ALT names between its brackets: `G]chr17:43000000]` gives chr17 and 43000000.
+/// The mate a breakend ALT names between its two brackets: `G]chr17:43000000]` gives chr17 and 43000000. None
+/// for any other shape.
 fn breakend_mate(alt: &str) -> Option<(&str, i64)> {
-    let (chrom, pos) = alt.split(['[', ']']).nth(1)?.rsplit_once(':')?;
+    let mut parts = alt.split(['[', ']']);
+    let (before, mate, after) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || before.is_empty() == after.is_empty() {
+        return None;
+    }
+    let (chrom, pos) = mate.rsplit_once(':')?;
     Some((chrom, pos.parse().ok()?))
 }
 
@@ -134,9 +142,9 @@ pub(crate) fn label_flags(fact: &Value) -> (bool, bool, bool) {
     (sensitive, adult_onset, category == "carrier")
 }
 
-/// Applies [`sensitivity_flags`] to the findings already stored, and to the ClinVar events of each finding it
-/// raises: a finding stored under an earlier rule or gene list is withheld from the first start on, without a
-/// new import. It only ever raises the flag. Returns how many findings it raised.
+/// Applies [`sensitivity_flags`] to the findings already stored, and to the ClinVar events and open alerts of
+/// each finding it raises: a finding stored under an earlier rule or gene list is withheld from the first start
+/// on, without a new import. It only ever raises the flag. Returns how many findings it raised.
 pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
     let mut tx = pool.begin().await?;
     // before the first migration there is nothing to check
@@ -146,8 +154,12 @@ pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
     if !on_file {
         return Ok(0);
     }
+    // one process at a time: the app and a worker may start together
+    sqlx::query("select pg_advisory_xact_lock(555, 0)")
+        .execute(&mut *tx)
+        .await?;
     let rows: Vec<(Uuid, Json<Value>)> =
-        sqlx::query_as("select id, fact from genome_finding where not sensitive order by id for update")
+        sqlx::query_as("select id, fact from genome_finding where not sensitive order by id")
             .fetch_all(&mut *tx)
             .await?;
     let raised: Vec<Uuid> = rows
@@ -162,13 +174,20 @@ pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
         .bind(&raised)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
+    // An event names its finding in `fact_id`, one from before that column in `old`. One that names none is
+    // matched by the ClinVar record the finding cites.
+    let events: Vec<Uuid> = sqlx::query_scalar(
         "update genome_event e set sensitive = true from genome_finding f where f.id = any($1) \
-         and e.dataset_id = f.dataset_id and coalesce(e.fact_id, e.old ->> 'fact_id') = f.fact_id and not e.sensitive",
+         and e.dataset_id = f.dataset_id and not e.sensitive \
+         and case when coalesce(e.fact_id, e.old ->> 'fact_id') is null \
+         then jsonb_path_exists(f.fact, '$.variants[*] ? (@.clinvar_variation_id == $v)', \
+         jsonb_build_object('v', e.variation_id)) \
+         else coalesce(e.fact_id, e.old ->> 'fact_id') = f.fact_id end returning e.id",
     )
     .bind(&raised)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    crate::clinvar::withhold_alerts(&mut tx, &events).await?;
     tx.commit().await?;
     Ok(raised.len())
 }
@@ -1068,7 +1087,37 @@ mod tests {
                 false,
                 json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]chr2:2000000]"}),
             ),
-            // neither can be placed, so neither can be shown to be outside
+            (
+                false,
+                json!({"chrom": "chr2", "pos": 1_000_000, "end": 1_000_500, "ref": "G", "alt": "<DEL>"}),
+            ),
+            // none of these can be placed, so none can be shown to be outside
+            (true, json!({"chrom": "chr19", "pos": 0, "ref": "G", "alt": "A"})),
+            (true, json!({"chrom": "chr19", "ref": "G", "alt": "A"})),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "<DEL>"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G."}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": ".G"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]chr2:0]"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]chr2:2000000"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]chr2:2000000],G]chr19:44908684]"}),
+            ),
             (
                 true,
                 json!({"chrom": "chr2", "pos": 1_000_000, "ref": "G", "alt": "G]somewhere]"}),
