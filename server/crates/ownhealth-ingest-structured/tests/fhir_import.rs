@@ -6253,8 +6253,7 @@ async fn a_reviewers_limits_stand_and_unfit_ones_judge_nothing_when_a_waiting_re
         (
             "synthetic-sent-back",
             &both,
-            json!({"ref_low": null, "ref_high": "40",
-                "shown_range": {"ref_low": null, "ref_high": "40", "printed_ref_range": "< 40"}}),
+            json!({"ref_low": null, "ref_high": "40", "shown_range": null}),
             typed("H", 40.0),
             typed("N", 80.0),
         ),
@@ -6278,6 +6277,10 @@ async fn a_reviewers_limits_stand_and_unfit_ones_judge_nothing_when_a_waiting_re
         let sent = glucose(id, 60.0, ranges.clone());
         let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].id;
         set_sex(&mut tx, alex, "female").await?;
+        let mut edit = edit;
+        if edit.get("shown_range").is_some() {
+            edit["shown_range"] = shown_range(&mut tx, item).await?;
+        }
         let row = review::accept(&mut tx, item, reviewer, Some(&edit)).await?[0];
         let (flag, low, high, basis) = bounds(&mut tx, row).await?;
         assert_eq!((flag, low, high, basis["unfit"] == true), expected, "{id}: {basis}");

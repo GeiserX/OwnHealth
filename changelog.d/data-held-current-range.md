@@ -1,3 +1,0 @@
-### Fixed
-
-- **A result that waited for review now gets the range for the profile as it is when you accept it (#573).** When a sex or birth date was corrected while a FHIR result waited, accepting the result stored the range for the old sex or age. The result could then show High, Low or normal by mistake until the next re-check. The review card now shows the range that will be stored, for FHIR results, PDF reports and results an agent proposed. Limits a reviewer types or removes stay as they left them. The re-check after this upgrade also corrects results that were already accepted with the old range.
