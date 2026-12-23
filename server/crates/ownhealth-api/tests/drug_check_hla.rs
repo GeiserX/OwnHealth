@@ -1495,3 +1495,47 @@ async fn the_gene_boxes_name_the_source_of_the_guidance() -> R {
     }
     Ok(())
 }
+
+/// A finding outside the gene boxes can carry guidance too. The list alone brings its source to the audit entry, and
+/// never a hidden one.
+#[tokio::test]
+async fn a_finding_outside_the_gene_boxes_names_the_source_of_its_guidance() -> R {
+    let facts = synthetic::alex_facts();
+    let marker = facts["facts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["gene"] == "LPA");
+    let Some(marker) = marker else {
+        anyhow::bail!("the synthetic file has an LPA marker");
+    };
+    assert_eq!(marker["category"], "risk_marker", "not a pgx or hla finding");
+    let result = text_file(marker, "codeine", "high", "Text of the result", "2026-09");
+    for hidden in [false, true] {
+        let mut other = text_file(marker, "codeine", "medium", "Text of the other", "2026-12");
+        if hidden {
+            other["facts"][0]["sensitivity"]["level"] = json!("sensitive");
+        }
+        for result_first in [true, false] {
+            let e = Asked::new().await?;
+            let (a, b) = if result_first {
+                let a = e.seed(&result).await?;
+                (a, e.seed(&other).await?)
+            } else {
+                let b = e.seed(&other).await?;
+                (e.seed(&result).await?, b)
+            };
+            let (found, told) = e.listed().await?;
+            let what = format!("hidden {hidden}, result first {result_first}: {found}");
+            assert_eq!(found["src"], json!(a), "{what}");
+            assert_eq!(found["guidance_src"], json!(if hidden { &a } else { &b }), "{what}");
+            for (answer, srcs) in &told {
+                assert_eq!(answer.contains(&b), !hidden, "{answer}");
+                for (src, named) in [(&a, 1), (&b, usize::from(!hidden))] {
+                    assert_eq!(srcs.iter().filter(|s| *s == src).count(), named, "{srcs:?} {what}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
