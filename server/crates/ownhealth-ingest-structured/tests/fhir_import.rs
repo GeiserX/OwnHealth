@@ -5943,3 +5943,49 @@ async fn an_older_waiting_result_with_a_pregnancy_range_is_shown_unassessed_with
     assert_eq!(broken["payload"]["observation"], payload["observation"]);
     Ok(())
 }
+
+/// Issue 573: on a card that shows no range, since the only one sent is for men, clearing the text removes the
+/// range for good, whoever the item was queued for; clearing one limit is no edit, and never brings back the
+/// other limit of the range that was queued.
+#[tokio::test]
+async fn clearing_a_card_that_shows_no_range_never_brings_the_queued_one_back() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, reviewer) = (fam.profile("alex"), fam.user("alex"));
+    let mut men = sex_range(FOR_MEN, 80.0);
+    men["low"] = ucum(10.0, "mg/dL", "mg/dL");
+    let none = (None, None, None, false);
+    let picked = (Some("N".to_string()), Some(10.0), Some(80.0), false);
+    for (id, queued_for, edit, later) in [
+        (
+            "synthetic-clear-text-man",
+            "male",
+            json!({"printed_ref_range": null}),
+            &none,
+        ),
+        (
+            "synthetic-clear-text-woman",
+            "female",
+            json!({"printed_ref_range": null}),
+            &none,
+        ),
+        ("synthetic-clear-high", "male", json!({"ref_high": null}), &picked),
+        ("synthetic-clear-low", "male", json!({"ref_low": null}), &picked),
+    ] {
+        set_sex(&mut tx, alex, queued_for).await?;
+        let sent = glucose(id, 60.0, json!([men]));
+        let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].id;
+        set_sex(&mut tx, alex, "female").await?;
+        assert_eq!(card(&mut tx, item).await?.0, none, "{id}, the card");
+        let row = review::accept(&mut tx, item, reviewer, Some(&edit)).await?[0];
+        let (flag, low, high, basis) = bounds(&mut tx, row).await?;
+        assert_eq!((flag, low, high, basis["unfit"] == true), none, "{id}: {basis}");
+        assert_eq!(
+            &judged_as(&mut tx, alex, row, Some("male")).await?,
+            later,
+            "{id}, later"
+        );
+    }
+    Ok(())
+}

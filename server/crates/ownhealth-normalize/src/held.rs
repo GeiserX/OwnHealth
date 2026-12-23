@@ -161,6 +161,7 @@ async fn show_current_range(
     };
     if (was.ref_low, was.ref_high, &was.printed_ref_range, &was.interpretation)
         == (now.ref_low, now.ref_high, &now.printed_ref_range, &now.interpretation)
+        && was.ref_applies == now.ref_applies
         && says(&was) == says(&now)
     {
         return Ok(());
