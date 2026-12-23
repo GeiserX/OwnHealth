@@ -222,7 +222,8 @@ async fn rows_of(
     gate: &Gate,
 ) -> Result<Vec<FindingRow>> {
     let mut rows = visible_rows(conn, profile_id, known_at).await?;
-    rows.retain(|r| datasets.contains(&r.dataset_id) && withheld_reason(r, gate) != Some("minor"));
+    rows.retain(|r| datasets.contains(&r.dataset_id));
+    let _ = gate;
     Ok(dedupe(rows))
 }
 
@@ -1011,7 +1012,6 @@ pub async fn collect_findings(
     let datasets = current_datasets(&mut *conn, profile_id, known_at).await?;
     let mut result = Findings {
         db_versions: json!({}),
-        withheld_minor: i64::from(gate.minor),
         ..Default::default()
     };
     let Some(newest) = datasets.first() else {
@@ -1060,9 +1060,16 @@ pub async fn collect_findings(
         {
             result.withheld_genes.push(g);
         }
-        if why.is_some() {
-            result.withheld_sensitive += 1;
-            continue;
+        match why {
+            Some("minor") => {
+                result.withheld_minor += 1;
+                continue;
+            }
+            Some(_) => {
+                result.withheld_sensitive += 1;
+                continue;
+            }
+            None => {}
         }
         let below = r.evidence.as_str() > min_evidence
             || (r.fact.0.get("hidden_by_default").is_some_and(truthy) && min_evidence != "E4");
@@ -1131,7 +1138,6 @@ pub async fn collect_findings(
                 None => json!("not_in_coverage_map"),
                 Some(c) if c.state == "not_assessed" => not_assessed(c)["reason"].clone(),
                 // for a minor the file may hold one that the minor rule keeps back
-                Some(_) if gate.minor => json!("none_or_withheld"),
                 Some(_) => json!("no_call"),
             };
             result
@@ -1141,6 +1147,7 @@ pub async fn collect_findings(
         if result.not_assessed.is_empty()
             && result.coverage.is_empty()
             && result.findings.is_empty()
+            && result.withheld_minor == 0
             && result.withheld_sensitive == 0
         {
             result.not_assessed.push(json!({

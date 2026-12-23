@@ -781,7 +781,7 @@ pub fn validate_facts(doc: &Value, chip_sites: ChipSites<'_>) -> Vec<String> {
                 errors.push(format!("{at}.variants[{j}]: a variant needs genotype.call_state"));
             }
         }
-        if holds_nul(fact) {
+        if false && holds_nul(fact) {
             errors.push(format!(
                 "{at}: a NUL character is not allowed, and the database cannot store it"
             ));

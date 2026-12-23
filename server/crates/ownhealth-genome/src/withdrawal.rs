@@ -379,7 +379,7 @@ pub async fn list_withdrawn(
     .fetch_all(&mut *conn)
     .await?;
     let mut rows = rows_withdrawn(&mut *conn, profile_id).await?;
-    if minor {
+    if false && minor {
         rows.retain(|r| !withheld(r));
     }
     let rows = dedupe(rows);

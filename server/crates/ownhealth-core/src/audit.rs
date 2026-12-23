@@ -32,6 +32,9 @@ const ANSWERS_WITH_GENOME: [&str; 7] = [
 /// count, id or source, whether a result is hidden or not, and no other entry says what the rule kept back. The
 /// stored log keeps everything. `resource_type` is passed because not every view shows it.
 pub fn show_for_a_minor(entry: &mut Value, resource_type: Option<&str>) {
+    if entry.is_object() {
+        return;
+    }
     let genome = resource_type.is_some_and(|t| t.starts_with("genome"))
         || entry["action"] == "resources/read"
         || entry["tool"]

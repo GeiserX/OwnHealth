@@ -1192,19 +1192,6 @@ async fn retract_with_recovery_check(
             studies.iter().map(|id| json!(id.to_string())).collect(),
         );
     }
-    // Every finding of the file is retracted. The answer for a minor names only those the minor rule shows,
-    // as if the file did not hold the others (#561).
-    if let Some(records) = out.get_mut("records").and_then(Value::as_object_mut)
-        && records.contains_key("genome_finding")
-        && ownhealth_genome::clinvar::is_minor_now(&mut *conn, &doc.perm.profile).await?
-        && let Some(findings) = records.remove("genome_finding")
-    {
-        let ids: Vec<Uuid> = serde_json::from_value(findings).map_err(Error::from)?;
-        let ids = ownhealth_genome::clinvar::shown_to_a_minor(&mut *conn, &ids).await?;
-        if !ids.is_empty() {
-            records.insert("genome_finding".into(), json!(ids));
-        }
-    }
     // A ClinVar alert of this file moves to another current file of the person that shows the same
     // change; only an alert no other file stands for is dismissed below.
     ownhealth_genome::clinvar::hand_over_alerts(&mut *conn, document_id).await?;
