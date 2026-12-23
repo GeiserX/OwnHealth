@@ -1301,7 +1301,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             fingerprint,
         };
         match lock.receipt(&mut *call.conn, &key).await? {
-            Receipt::Replay(stored) => return replay(call, stored).await,
+            Receipt::Replay(stored) => return replay(call, &payload, stored).await,
             Receipt::Conflict => return Err(crate::v2_contract::idempotency_conflict().into()),
             Receipt::New => {}
         }
@@ -1524,7 +1524,10 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             request_id: *request_id,
             fingerprint,
         };
-        let stored = json!({"item": item_id, "data": data, "limitations": limitations});
+        // the document the rows were compared with, so a repeat knows what they tell of
+        let stored = json!({
+            "item": item_id, "document": out.document_id, "data": data, "limitations": limitations,
+        });
         lock.record(&mut *call.conn, &key, &stored).await?;
     }
     let mut a = Answer::new(data);
@@ -1549,31 +1552,73 @@ pub(super) fn page_seal(proposal: &str, rows: Option<&Value>) -> String {
 }
 
 /// The first answer to a request id, with where its review stands now. Nothing is queued or charged.
-async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
+/// What that answer said about the profile's records and documents is shown again only while the
+/// caller may still read them: a part that tells of one it may not read now is computed again, as a
+/// new call's would be (issue 549). The proposal in the review queue keeps what it was queued with.
+async fn replay(call: &mut Call<'_>, payload: &Payload, stored: Value) -> ToolResult<Answer> {
     let item = stored["item"].as_str().and_then(|id| Uuid::parse_str(id).ok());
     let Some(Value::Object(mut data)) = stored.get("data").cloned() else {
         return Err(Error::Invalid("Invalid stored proposal receipt".into()).into());
     };
-    let status: Option<String> = match item {
+    let reviewed: Option<(String, Option<Uuid>)> = match item {
         Some(id) => {
-            sqlx::query_scalar("select status from review_item where id = $1")
+            sqlx::query_as("select status, document_id from review_item where id = $1")
                 .bind(id)
                 .fetch_optional(&mut *call.conn)
                 .await?
         }
         None => None,
     };
-    // What the first answer said about the profile's records follows the current grant, as a new
-    // call's would; the receipt and the review status replay whatever the grant.
-    if data.get("kind").and_then(Value::as_str) == Some("medication") && !call.has("read:records") {
-        data.shift_remove("matched");
-        if let Some(Value::Array(checks)) = data.get_mut("checks") {
-            for c in checks.iter_mut().filter(|c| c["name"] == "medication_found") {
-                *c = medication_unchecked();
+    let (status, item_document) = reviewed.unwrap_or_else(|| ("gone".into(), None));
+    match payload {
+        Payload::Note(p) => {
+            let found = data
+                .get("checks")
+                .and_then(Value::as_array)
+                .is_some_and(|checks| checks.iter().any(|c| c["ok"] == Value::Bool(true)));
+            if found {
+                data.extend(note(call, p).await?.shown);
+            }
+        }
+        Payload::Medication(p) => {
+            if !call.has("read:records") {
+                data.shift_remove("matched");
+                if let Some(Value::Array(checks)) = data.get_mut("checks") {
+                    for c in checks.iter_mut().filter(|c| c["name"] == "medication_found") {
+                        *c = medication_unchecked();
+                    }
+                }
+            } else if !call.perm()?.may_read_sensitive("read:records") && !match_readable(call, &data).await? {
+                data.shift_remove("matched");
+                data.extend(medication(call, p).await?.shown);
+            }
+        }
+        Payload::Observations(p) => {
+            // a receipt from before the document was kept in it: the queued item names the document
+            let document = match stored.get("document") {
+                Some(Value::Null) => None,
+                Some(id) => Some(id.as_str().and_then(|id| Uuid::parse_str(id).ok())),
+                None => Some(item_document),
+            };
+            if let Some(document) = document
+                && data.contains_key("rows")
+                && !rows_readable(call, p, document).await?
+            {
+                data.extend(observations(call, p).await?.shown);
+                // the first page may have shown the rows as they were before
+                let seal = page_seal(str_of(&data, "proposal_id").unwrap_or_default(), data.get("rows"));
+                if call.offset > 0 && call.inner_cursor.as_ref().and_then(Value::as_str) != Some(seal.as_str()) {
+                    return Err(ToolError::fix(
+                        "bad_input",
+                        "The checks of this proposal changed since the first page.",
+                        "Repeat the call with the same request_id and no cursor.",
+                    )
+                    .into());
+                }
             }
         }
     }
-    data.insert("review_status".into(), json!(status.unwrap_or_else(|| "gone".into())));
+    data.insert("review_status".into(), json!(status));
     data.insert("replayed".into(), Value::Bool(true));
     let rows = data.contains_key("rows");
     let mut a = Answer::new(data);
@@ -1582,6 +1627,63 @@ async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
     a.prune = false;
     a.pageable = rows.then_some("rows");
     Ok(a)
+}
+
+/// Whether a caller that may not read sensitive records may see the medication match of a stored
+/// answer. An answer that found none tells of no record. One that found several may count a sensitive
+/// one. The one it names is compared by its handle, and a record marked sensitive in a later version is
+/// sensitive in its earlier ones too.
+async fn match_readable(call: &mut Call<'_>, data: &Map<String, Value>) -> ToolResult<bool> {
+    let told = data.get("checks").and_then(Value::as_array).is_some_and(|checks| {
+        checks
+            .iter()
+            .any(|c| c["name"] == "medication_found" && c["reason"] != "unmapped")
+    });
+    if !told {
+        return Ok(true);
+    }
+    let Some(version) = data.get("matched").and_then(|m| m["version"].as_str()) else {
+        return Ok(false);
+    };
+    let readable: Vec<Uuid> = sqlx::query_scalar(
+        "with recursive hidden as ( \
+           select id, supersedes from medication_statement \
+           where profile_id = $1 and sensitivity is distinct from '{}' \
+           union select m.id, m.supersedes from medication_statement m join hidden h on m.id = h.supersedes) \
+         select id from medication_statement where profile_id = $1 and id not in (select id from hidden)",
+    )
+    .bind(call.profile_id()?)
+    .fetch_all(&mut *call.conn)
+    .await?;
+    let secret = &call.rt.settings.secret_key;
+    Ok(readable
+        .into_iter()
+        .any(|id| crate::v2_contract::record_version(secret, call.principal, "medication", id) == version))
+}
+
+/// Whether the caller may still read every page the rows cite of the document they were compared with.
+async fn rows_readable(call: &mut Call<'_>, p: &ObservationsPayload, document: Option<Uuid>) -> ToolResult<bool> {
+    let perm = call.perm()?.clone();
+    let g = call.gate()?;
+    let Some(id) = document.filter(|_| perm.has("read:documents_text")) else {
+        return Ok(false);
+    };
+    if load_document(call, id).await?.is_none()
+        || (!perm.may_read_sensitive("read:documents_text") && document_is_sensitive(&mut *call.conn, id).await?)
+    {
+        return Ok(false);
+    }
+    let pages: BTreeSet<i32> = p
+        .rows
+        .iter()
+        .map(|row| i32::try_from(row.page).unwrap_or(i32::MAX))
+        .collect();
+    for page in pages {
+        if gate::page_refusal(&mut *call.conn, &perm, g, id, page).await?.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------- accept handler ----
