@@ -33,7 +33,7 @@ use crate::schema::{int_of, py_repr, variant_extent};
 use crate::sensitive::{
     GeneSpan, carrier_spans_overlapping, norm_chrom, pgx_site_at, pgx_site_by_rsid, spans_overlapping,
 };
-use crate::vcf::{Record, UNKNOWN_REACH, VcfFile, is_breakend_alt};
+use crate::vcf::{Query, Record, UNKNOWN_REACH, VcfFile, is_breakend_alt};
 use crate::{CALL_STATES, Gate, VariantQuery, blocking};
 
 pub const MAX_REGION_BP: i64 = 1_000_000;
@@ -176,11 +176,6 @@ fn open(blobs: &BlobStore, owner: BlobOwner, data: &str, index: &str) -> Result<
     Ok(Opened { vf })
 }
 
-/// The records under every name the file's index has for `chrom` (`chr7`, `7`, `07`, ...).
-fn fetch(vf: &mut VcfFile, chrom: &str, start: i64, end: i64) -> Result<Vec<Record>> {
-    Ok(vf.fetch_chrom(chrom, start, end)?)
-}
-
 fn is_block(rec: &Record) -> bool {
     rec.is_block()
 }
@@ -256,14 +251,64 @@ fn from_record(rec: &Record, basis: &str) -> Map<String, Value> {
     out
 }
 
-fn pick<'a>(records: &'a [Record], pos: i64, alt: Option<&str>) -> Option<&'a Record> {
-    let at: Vec<&Record> = records.iter().filter(|r| r.pos == pos && !is_block(r)).collect();
-    if let Some(alt) = alt.filter(|a| !a.is_empty())
-        && let Some(exact) = at.iter().find(|r| r.alts.iter().any(|a| a == alt))
-    {
-        return Some(exact);
+/// What one file says about a site, reduced while the file is read: only the records that can decide the
+/// answer are kept, however many the file has there.
+#[derive(Debug, Default)]
+struct AtSite {
+    /// A record the gate withholds covers the site.
+    covered: bool,
+    /// A line too long to read covers the site, and the gate does not withhold it.
+    unread: bool,
+    /// A record that is not withheld starts at the site.
+    here: bool,
+    /// The first record at the site with the ALT allele asked about, and the first with another one.
+    exact: Option<Record>,
+    other: Option<Record>,
+    /// The first reference block, by position, that covers the site.
+    block: Option<Record>,
+}
+
+impl AtSite {
+    /// Reads the records of one file over `from` to the site.
+    fn read(file: &mut VcfFile, gate: &Gate, site: &Site, from: i64) -> Result<AtSite> {
+        let mut found = AtSite::default();
+        file.for_each(&site.chrom, from, site.pos, |rec| found.add(gate, site, rec))?;
+        Ok(found)
     }
-    at.first().copied()
+
+    fn add(&mut self, gate: &Gate, site: &Site, rec: Record) {
+        let pos = site.pos;
+        let covers = rec.pos <= pos && pos <= rec.reach;
+        if withheld_record(gate, &site.chrom, &rec) {
+            self.covered |= covers;
+            return;
+        }
+        // A line too long to read keeps the site unknown, unless the gate withholds its record: then
+        // `covered` decides, as for the same record on a short line, and the answer does not tell the two apart.
+        if rec.unreadable {
+            self.unread |= covers;
+            return;
+        }
+        self.here |= rec.pos == pos;
+        if is_block(&rec) {
+            let first = self.block.as_ref().is_none_or(|b| rec.pos < b.pos);
+            if first && rec.pos <= pos && pos <= rec.end {
+                self.block = Some(rec);
+            }
+        } else if rec.pos == pos {
+            let alt = site.alt_str().filter(|alt| !alt.is_empty());
+            let asked = alt.is_some_and(|alt| rec.alts.iter().any(|a| a == alt));
+            let slot = if asked { &mut self.exact } else { &mut self.other };
+            if slot.is_none() {
+                *slot = Some(rec);
+            }
+        }
+    }
+
+    /// The record that answers for the site: the one with the allele asked about, else the first there.
+    fn pick(&self) -> Option<&Record> {
+        self.exact.as_ref().or(self.other.as_ref())
+    }
 }
 
 /// A resolved site.
@@ -326,21 +371,14 @@ fn call_at(
     gate: &Gate,
     stored: Stored,
 ) -> Result<Map<String, Value>> {
-    let (chrom, pos, alt) = (site.chrom.as_str(), site.pos, site.alt_str());
+    let (chrom, pos) = (site.chrom.as_str(), site.pos);
     // A record that reaches into a withheld gene is dropped before any record is picked, as in a
     // region answer: a call, a structural variant that starts outside the gene, and a gVCF reference
     // block alike. When a withheld record covers the site, whether it starts here or earlier and in
     // either file, the site reads as unknown: no other record at the position (a call, even 0/0)
     // stands in for it, and no reference block speaks for it, or it would read ref where the person
     // carries the variant. `covered`: such a record is known (the stored extents or either file).
-    let withheld = |r: &Record| withheld_record(gate, chrom, r);
-    let covers = |records: &[Record]| records.iter().any(|r| withheld(r) && r.pos <= pos && pos <= r.reach);
-    let open_to_gate = |records: Vec<Record>, covered: bool| -> Vec<Record> {
-        records
-            .into_iter()
-            .filter(|r| !withheld(r) && !(covered && r.pos == pos && !is_block(r)))
-            .collect()
-    };
+    //
     // A withheld record that starts before the site may cover it. The stored extents say so for a scanned
     // dataset; one imported before them looks back near a withheld span or its flank.
     let from = if stored.scanned
@@ -356,14 +394,12 @@ fn call_at(
     } else {
         (pos - LOOKBACK_BP).max(1)
     };
-    let load_gvcf = || -> Result<Option<Vec<Record>>> {
+    let read = |data: &str, index: &str, from: i64| -> Result<AtSite> {
+        AtSite::read(&mut open(blobs, owner, data, index)?.vf, gate, site, from)
+    };
+    let load_gvcf = || -> Result<Option<AtSite>> {
         match (ds.gvcf.as_deref(), ds.gvcf_tbi.as_deref()) {
-            (Some(gvcf), Some(gvcf_tbi)) => Ok(Some(fetch(
-                &mut open(blobs, owner, gvcf, gvcf_tbi)?.vf,
-                chrom,
-                from,
-                pos,
-            )?)),
+            (Some(gvcf), Some(gvcf_tbi)) => Ok(Some(read(gvcf, gvcf_tbi, from)?)),
             _ => Ok(None),
         }
     };
@@ -377,21 +413,16 @@ fn call_at(
         None
     };
     let calls = match (ds.vcf.as_deref(), ds.tbi.as_deref()) {
-        (Some(vcf), Some(tbi)) => Some(fetch(&mut open(blobs, owner, vcf, tbi)?.vf, chrom, from, pos)?),
+        (Some(vcf), Some(tbi)) => Some(read(vcf, tbi, from)?),
         _ => None,
     };
-    // A line too long to read keeps the site unknown, unless the gate withholds its record: then `covered`
-    // and the gate's filter decide, as for the same record on a short line, and the answer does not tell
-    // the two apart.
-    let unread = |r: &Record| r.unreadable && !withheld(r);
-    let unreadable = |records: &[Record]| records.iter().any(|r| unread(r) && r.pos <= pos && pos <= r.reach);
-    if calls.as_deref().is_some_and(unreadable) || gvcf.as_deref().is_some_and(unreadable) {
+    if calls.as_ref().is_some_and(|f| f.unread) || gvcf.as_ref().is_some_and(|f| f.unread) {
         return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
     }
     let covered = stored.in_calls
         || stored.in_gvcf
-        || calls.as_deref().is_some_and(covers)
-        || gvcf.as_deref().is_some_and(covers);
+        || calls.as_ref().is_some_and(|f| f.covered)
+        || gvcf.as_ref().is_some_and(|f| f.covered);
     let Some(calls) = calls else {
         // A withheld record covers the site: the site is unknown, and a cited fact does not read in its
         // place, as no call does.
@@ -416,20 +447,19 @@ fn call_at(
         }
         return Ok(status("not_covered", "absent", "raw_genome_not_on_file"));
     };
-    let calls = open_to_gate(calls, covered);
-    if let Some(rec) = pick(&calls, pos, alt) {
+    if let Some(rec) = calls.pick().filter(|_| !covered) {
         return Ok(from_record(rec, "vcf"));
     }
     if CHIP.contains(&ds.assay.as_str()) {
         let (Some(sites), Some(sites_tbi)) = (ds.sites.as_deref(), ds.sites_tbi.as_deref()) else {
             return Ok(status("not_on_array", "absent", "not_in_array_calls_no_site_list"));
         };
-        let probed = fetch(&mut open(blobs, owner, sites, sites_tbi)?.vf, chrom, pos, pos)?;
-        if unreadable(&probed) {
+        let probed = read(sites, sites_tbi, pos)?;
+        if probed.unread {
             return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
         }
         // A probed site that reaches into a withheld gene is no site here, like a call.
-        if probed.iter().any(|r| r.pos == pos && !withheld(r)) {
+        if probed.here {
             return Ok(status("no_call", "chip_sites", "probed_not_called"));
         }
         return Ok(status("not_on_array", "chip_sites", "not_probed"));
@@ -441,19 +471,18 @@ fn call_at(
         return Ok(status("not_covered", "coverage_map", reason));
     }
     let gvcf = match gvcf {
-        Some(records) => Some(records),
+        Some(found) => Some(found),
         None if span_reason(gate).is_none() => load_gvcf()?,
         None => None,
     };
     // The same check as above, for a gVCF that an open gate reads only here.
-    if gvcf.as_deref().is_some_and(unreadable) {
+    if gvcf.as_ref().is_some_and(|f| f.unread) {
         return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
     }
     let Some(gvcf) = gvcf else {
         return Ok(status("no_call", "absent", "variant_only_vcf_absence_unknown"));
     };
-    let records = open_to_gate(gvcf, covered);
-    if let Some(rec) = pick(&records, pos, alt) {
+    if let Some(rec) = gvcf.pick().filter(|_| !covered) {
         return Ok(from_record(rec, "gvcf"));
     }
     // A withheld record covers the site (in the calls VCF or here): no reference block speaks for the
@@ -461,7 +490,7 @@ fn call_at(
     if covered {
         return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
     }
-    let Some(block) = records.iter().find(|r| is_block(r) && r.pos <= pos && pos <= r.end) else {
+    let Some(block) = &gvcf.block else {
         return Ok(status("not_covered", "gvcf_block", "no_reference_block"));
     };
     let mut out = from_record(block, "gvcf_block");
@@ -1045,15 +1074,155 @@ fn py_int(text: &str) -> Option<i64> {
     clean.parse::<i64>().ok().map(|v| sign * v)
 }
 
-/// Python's `records[offset : offset + PAGE]`.
-fn py_page<T: Clone>(items: &[T], offset: i64) -> Vec<T> {
-    let n = items.len() as i64;
+/// The bounds of Python's `records[offset : offset + PAGE]` over `n` records.
+fn py_range(n: i64, offset: i64) -> std::ops::Range<i64> {
     let norm = |i: i64| if i < 0 { (n + i).max(0) } else { i.min(n) };
-    let (a, b) = (norm(offset), norm(offset.saturating_add(PAGE as i64)));
-    if a >= b {
-        return Vec::new();
+    norm(offset)..norm(offset.saturating_add(PAGE as i64))
+}
+
+/// Hands the items of `sources` to `each` in the order of `pos`, a tie in the order of the sources. Each
+/// source gives its own items in that order, one at a time through `next`, so one item per source is held.
+fn merge<S, T>(
+    sources: &mut [S],
+    mut next: impl FnMut(&mut S) -> Result<Option<T>>,
+    pos: impl Fn(&T) -> i64,
+    mut each: impl FnMut(&S, T),
+) -> Result<()> {
+    let mut heads = Vec::with_capacity(sources.len());
+    for source in sources.iter_mut() {
+        heads.push(next(source)?);
     }
-    items[a as usize..b as usize].to_vec()
+    loop {
+        let first = heads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, head)| head.as_ref().map(|item| (pos(item), i)))
+            .min();
+        let Some((_, i)) = first else {
+            return Ok(());
+        };
+        if let Some(item) = heads[i].take() {
+            each(&sources[i], item);
+        }
+        heads[i] = next(&mut sources[i])?;
+    }
+}
+
+/// The calls of one file in the open parts of a region, under one of the names it has for the chromosome.
+struct RegionCalls<'a> {
+    ds: &'a DatasetRow,
+    label: String,
+    file: VcfFile,
+    name: String,
+    parts: std::slice::Iter<'a, (i64, i64)>,
+    /// The part being read.
+    now: Option<((i64, i64), Query)>,
+}
+
+impl RegionCalls<'_> {
+    /// The next record that starts in an open part and that the gate does not withhold.
+    fn next(&mut self, gate: &Gate, chrom: &str) -> Result<Option<Record>> {
+        loop {
+            let Some(((s, e), query)) = &mut self.now else {
+                let Some(&(s, e)) = self.parts.next() else {
+                    return Ok(None);
+                };
+                self.now = self.file.query(&self.name, s, e)?.map(|q| ((s, e), q));
+                continue;
+            };
+            let Some(rec) = query.next(&mut self.file)? else {
+                self.now = None;
+                continue;
+            };
+            let block = !rec.unreadable && is_block(&rec);
+            if block || !(*s <= rec.pos && rec.pos <= *e) {
+                continue;
+            }
+            // A structural variant or a long deletion can start outside every withheld span and
+            // still reach into one, and a breakend can name a mate inside one: the whole record is
+            // withheld, and nothing says it was there.
+            if !withheld_record(gate, chrom, &rec) {
+                return Ok(Some(rec));
+            }
+        }
+    }
+}
+
+/// The records of a region answer, read from every file in one merge.
+#[derive(Default)]
+struct RegionPage {
+    records: Vec<Value>,
+    /// How many records the region has, on this page or not.
+    total: i64,
+    /// A line too long to read starts in the region, and the gate does not withhold it.
+    unreadable: bool,
+}
+
+/// Reads the region once and keeps the records of `page` alone. It reads on to the end of the region: the
+/// next cursor needs the count, and the note about an unreadable line is about the whole region.
+fn region_page(
+    blobs: &BlobStore,
+    owner: BlobOwner,
+    datasets: &[DatasetRow],
+    gate: &Gate,
+    chrom: &str,
+    parts: &[(i64, i64)],
+    page: &std::ops::Range<i64>,
+) -> Result<RegionPage> {
+    let mut sources = Vec::new();
+    for ds in datasets {
+        let (Some(vcf), Some(tbi)) = (ds.vcf.as_deref(), ds.tbi.as_deref()) else {
+            continue;
+        };
+        let file = open(blobs, owner, vcf, tbi)?.vf;
+        let names = file.names_for(chrom);
+        let mut file = Some(file);
+        // Only an older import has two names for one chromosome; each is read through its own reader.
+        for name in names {
+            let file = match file.take() {
+                Some(file) => file,
+                None => open(blobs, owner, vcf, tbi)?.vf,
+            };
+            sources.push(RegionCalls {
+                ds,
+                label: source_label(ds),
+                file,
+                name,
+                parts: parts.iter(),
+                now: None,
+            });
+        }
+    }
+    // records at one position come by source label, then in the order of the files
+    sources.sort_by(|a, b| a.label.cmp(&b.label));
+    let mut out = RegionPage::default();
+    merge(
+        &mut sources,
+        |source| source.next(gate, chrom),
+        |rec| rec.pos,
+        |source, rec| {
+            // Checked after the gate, so the note never tells of a withheld record.
+            if rec.unreadable {
+                out.unreadable = true;
+                return;
+            }
+            if page.contains(&out.total) {
+                let mut entry = Map::new();
+                insert(&mut entry, "chrom", json!(chrom));
+                insert(&mut entry, "pos", json!(rec.pos));
+                insert(&mut entry, "id", json!(rec.id));
+                insert(&mut entry, "ref", json!(rec.reference));
+                insert(&mut entry, "alts", json!(rec.alts));
+                insert(&mut entry, "source", json!(source.label));
+                insert(&mut entry, "assay", json!(source.ds.assay));
+                entry.extend(from_record(&rec, "vcf"));
+                insert(&mut entry, "src", json!(source.ds.src_id));
+                out.records.push(Value::Object(entry));
+            }
+            out.total += 1;
+        },
+    )?;
+    Ok(out)
 }
 
 fn region_answer(
@@ -1106,49 +1275,14 @@ fn region_answer(
         }
     }
     let parts = subtract(start, end, &cuts);
-    let mut records: Vec<(i64, String, Value)> = Vec::new();
-    let mut unreadable = false;
-    for ds in datasets {
-        let (Some(vcf), Some(tbi)) = (ds.vcf.as_deref(), ds.tbi.as_deref()) else {
-            continue;
-        };
-        let mut opened = open(blobs, owner, vcf, tbi)?;
-        let label = source_label(ds);
-        for (s, e) in &parts {
-            for rec in fetch(&mut opened.vf, &chrom, *s, *e)? {
-                let block = !rec.unreadable && is_block(&rec);
-                if block || !(*s <= rec.pos && rec.pos <= *e) {
-                    continue;
-                }
-                // A structural variant or a long deletion can start outside every withheld span and
-                // still reach into one, and a breakend can name a mate inside one: the whole record is
-                // withheld, and nothing says it was there.
-                if withheld_record(gate, &chrom, &rec) {
-                    continue;
-                }
-                // Checked after the gate, so the note never tells of a withheld record.
-                if rec.unreadable {
-                    unreadable = true;
-                    continue;
-                }
-                let mut entry = Map::new();
-                insert(&mut entry, "chrom", json!(chrom));
-                insert(&mut entry, "pos", json!(rec.pos));
-                insert(&mut entry, "id", json!(rec.id));
-                insert(&mut entry, "ref", json!(rec.reference));
-                insert(&mut entry, "alts", json!(rec.alts));
-                insert(&mut entry, "source", json!(label));
-                insert(&mut entry, "assay", json!(ds.assay));
-                entry.extend(from_record(&rec, "vcf"));
-                insert(&mut entry, "src", json!(ds.src_id));
-                records.push((rec.pos, label.clone(), Value::Object(entry)));
-            }
-        }
-    }
-    records.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let all: Vec<Value> = records.into_iter().map(|(_, _, v)| v).collect();
-    let page = py_page(&all, offset);
+    let read = |page: std::ops::Range<i64>| region_page(blobs, owner, datasets, gate, &chrom, &parts, &page);
     let next = offset.saturating_add(PAGE as i64);
+    // a negative cursor counts from the end, as in Python, so the count comes first
+    let page = if offset < 0 {
+        read(py_range(read(0..0)?.total, offset))?
+    } else {
+        read(offset..next)?
+    };
     let mut limitations = vec![REGION_RECORDS_NOTE.to_string()];
     if datasets.iter().any(|d| d.vcf.is_none()) {
         limitations.push(REGION_NO_VCF_NOTE.into());
@@ -1158,15 +1292,15 @@ fn region_answer(
         limitations.push(REGION_SPANNING_NOTE.into());
         limitations.push(FINDINGS_NOT_NAMED_NOTE.into());
     }
-    if unreadable {
+    if page.unreadable {
         limitations.push(REGION_UNREADABLE_NOTE.into());
     }
     Ok(Ok(json!({
         "query": region,
         "region": {"chrom": chrom, "start": start, "end": end},
-        "records": page,
+        "records": page.records,
         "clipped": clipped,
-        "next_cursor": if next < all.len() as i64 { json!(next.to_string()) } else { Value::Null },
+        "next_cursor": if next < page.total { json!(next.to_string()) } else { Value::Null },
         "limitations": limitations,
     })))
 }
@@ -1291,9 +1425,44 @@ mod tests {
     #[test]
     fn subtraction_and_paging() {
         assert_eq!(subtract(1, 100, &[(10, 20), (50, 200)]), vec![(1, 9), (21, 49)]);
-        let items: Vec<i32> = (0..120).collect();
-        assert_eq!(py_page(&items, 100).len(), 20);
+        assert_eq!(py_range(120, 100), 100..120);
+        assert_eq!(py_range(120, 0), 0..50);
+        assert_eq!(py_range(120, 200), 120..120);
+        assert!(py_range(120, -30).is_empty());
+        assert_eq!(py_range(120, -70), 50..100);
         assert_eq!(py_int(" 50 "), Some(50));
         assert_eq!(py_int("x"), None);
+    }
+
+    /// Items of a merge that count how many of them are in memory.
+    struct Held {
+        pos: i64,
+        _alive: std::rc::Rc<()>,
+    }
+
+    #[test]
+    fn a_merge_holds_one_item_of_each_source_and_keeps_the_order() -> Result<()> {
+        let alive = std::rc::Rc::new(());
+        // three files with one name each; two of them have records at the same positions
+        let mut sources: Vec<(&str, std::ops::Range<i64>)> = vec![("a", 0..400), ("b", 0..400), ("c", 390..800)];
+        let (mut got, mut most) = (Vec::new(), 0);
+        merge(
+            &mut sources,
+            |source| {
+                let _alive = std::rc::Rc::clone(&alive);
+                Ok(source.1.next().map(|pos| Held { pos, _alive }))
+            },
+            |item| item.pos,
+            |source, item| {
+                most = most.max(std::rc::Rc::strong_count(&alive) - 1);
+                got.push((item.pos, source.0));
+            },
+        )?;
+        assert!(most <= 3, "{most} records in memory for 3 files");
+        let mut want: Vec<(i64, &str)> = (0..400).flat_map(|pos| [(pos, "a"), (pos, "b")]).collect();
+        want.extend((390..800).map(|pos| (pos, "c")));
+        want.sort_unstable();
+        assert_eq!(got, want);
+        Ok(())
     }
 }
