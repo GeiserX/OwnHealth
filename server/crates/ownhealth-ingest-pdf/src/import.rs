@@ -12,7 +12,7 @@ use ownhealth_core::arrive::{enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::dedup::{
     NearDuplicate, ObservationMatch, find_near_duplicate, flag_near_duplicate, link_observation, lock_live_observation,
-    match_observation, simhash64, store_page_fingerprint,
+    match_observation, match_observations, simhash64, store_page_fingerprint,
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{
@@ -20,7 +20,7 @@ use ownhealth_core::observations::{
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
-    CandidateIn, HIDDEN_CHECKS, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss,
+    CandidateIn, ReviewItem, ReviewItemIn, STORED_MATCHES, create_extraction_run, create_item, dismiss,
     finish_extraction_run, payload_precision, put_precision, submit_archive_candidate, submit_candidate,
 };
 use ownhealth_core::review_locks::DocumentState;
@@ -67,6 +67,15 @@ pub fn use_normalizer(n: Option<Normalizer>) {
     if let Ok(mut g) = NORMALIZER.write() {
         *g = n;
     }
+}
+
+/// Every accepted result a row matches, as the normalizer in use compares it: a stand-in compares with none.
+async fn normalizer_matches(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Vec<Check>> {
+    let stand_in = NORMALIZER.read().is_ok_and(|g| g.is_some());
+    if stand_in {
+        return Ok(Vec::new());
+    }
+    ownhealth_normalize::pdf_row_matches(conn, row).await
 }
 
 fn normalizer() -> Normalizer {
@@ -494,6 +503,7 @@ async fn import_locked(
         trusted_for_edition: bool,
         row_conf: f64,
         row: &'a Row,
+        input: RowIn<'a>,
         observation: ObservationIn,
         checks: Vec<Check>,
     }
@@ -558,6 +568,7 @@ async fn import_locked(
             trusted_for_edition,
             row_conf,
             row,
+            input: row_in,
             observation: obs,
             checks,
         });
@@ -626,6 +637,7 @@ async fn import_locked(
         trusted_for_edition,
         row_conf,
         row,
+        input,
         observation,
         checks,
     } in normalized
@@ -645,12 +657,20 @@ async fn import_locked(
             } else {
                 submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
             };
+            if !doc.reviewed_ingest {
+                // an archive row is compared here only by the normalizer
+                let others = normalizer_matches(&mut *conn, &input).await?;
+                let matches = stored_matches(Vec::new(), &[], &cand.observation, others, Vec::new(), &cand.checks);
+                keep_matches(&mut *conn, result.review_item_id, &matches).await?;
+            }
             summary.queued += 1;
             for reason in &result.reasons {
                 bump(&mut summary, reason);
             }
             continue;
         }
+        // what the earlier edition holds for this row, each result on its own ([`stored_matches`])
+        let mut editions = Vec::new();
         // a stored copy was read under earlier date rules: link to it only when today's dates check
         // passes too, else the row waits for a person like any other
         let dates_ok = date_check.ok;
@@ -719,19 +739,18 @@ async fn import_locked(
                     && let Some(old) = target
                     && (exact.is_none() || old.status == "provisional")
                 {
-                    amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
+                    let item = amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
+                    // compared here only by the normalizer, like an archive row
+                    let others = normalizer_matches(&mut *conn, &input).await?;
+                    let matches = stored_matches(Vec::new(), &[], &cand.observation, others, Vec::new(), &cand.checks);
+                    keep_matches(&mut *conn, Some(item), &matches).await?;
                     summary.queued += 1;
                     bump(&mut summary, "amended_value");
                     continue;
                 }
-                if let Some(old) = exact.or(prior.first()) {
-                    let (reason, detail) = if exact.is_some() {
-                        ("duplicate", "the earlier edition holds the same result")
-                    } else {
-                        ("conflict", "the earlier edition holds another result")
-                    };
-                    cand.checks.push(match_check("edition", reason, detail, old.id));
-                }
+                cand.checks
+                    .extend(exact.or(prior.first()).map(|old| edition_check(old, &cand.observation)));
+                editions.extend(prior.iter().map(|old| edition_check(old, &cand.observation)));
             }
         }
         // dedup level 3: the same fact (analyte, specimen time, value, lab) already stored is linked,
@@ -742,22 +761,16 @@ async fn import_locked(
             && cand.row_conf >= threshold
             && cand.checks.iter().filter(|c| c.name != "duplicate").all(|c| c.ok);
         match match_observation(&mut *conn, &cand.observation, provider.as_deref(), time_known).await? {
-            ObservationMatch::Same { observation_id } if !clean => cand.checks.push(match_check(
-                "duplicate",
-                "duplicate",
-                "the same result is already stored",
-                observation_id,
-            )),
+            ObservationMatch::Same { observation_id } if !clean => {
+                cand.checks
+                    .push(match_check("duplicate", "duplicate", ALREADY_STORED, observation_id))
+            }
             ObservationMatch::Same { observation_id } => {
                 if let Some(sample_hash) = sample_hash.as_deref()
                     && has_different_sample(&mut *conn, observation_id, sample_hash).await?
                 {
-                    cand.checks.push(match_check(
-                        "duplicate",
-                        "duplicate",
-                        "the same reading is stored for a different printed sample ID",
-                        observation_id,
-                    ));
+                    cand.checks
+                        .push(match_check("duplicate", "duplicate", OTHER_SAMPLE, observation_id));
                 } else if link_confirmed_row(&mut *conn, run_id, document_id, &cand, observation_id).await? {
                     summary.skipped += 1;
                     bump(&mut summary, "duplicate");
@@ -786,17 +799,11 @@ async fn import_locked(
         if result.state == "auto_accepted" {
             summary.accepted += 1;
         } else {
-            let matches = matches_for_card(&cand.checks, &day, &cand.observation);
-            if !matches.is_empty() {
-                sqlx::query(
-                    "update review_item set payload = payload || jsonb_build_object($2::text, $3::jsonb) where id = $1",
-                )
-                .bind(result.review_item_id)
-                .bind(HIDDEN_CHECKS)
-                .bind(serde_json::to_value(&matches)?)
-                .execute(&mut *conn)
-                .await?;
-            }
+            let facts = match_observations(&mut *conn, &cand.observation, provider.as_deref(), time_known).await?;
+            let same = same_fact_checks(&mut *conn, facts, sample_hash.as_deref()).await?;
+            let others = normalizer_matches(&mut *conn, &input).await?;
+            let matches = stored_matches(same, &day, &cand.observation, others, editions, &cand.checks);
+            keep_matches(&mut *conn, result.review_item_id, &matches).await?;
             summary.queued += 1;
             for r in &result.reasons {
                 bump(&mut summary, r);
@@ -1253,6 +1260,8 @@ fn edition_row_changed(observation_id: Uuid) -> Check {
 }
 
 pub(crate) const MAYBE_SAME: &str = "maybe the same result as one already stored";
+pub(crate) const ALREADY_STORED: &str = "the same result is already stored";
+const OTHER_SAMPLE: &str = "the same reading is stored for a different printed sample ID";
 
 /// A failed check that tells of a stored result. It names the result, so the review card can leave it out for
 /// a reviewer who may not read that one ([`ownhealth_normalize::matched_observation`], issue 551).
@@ -1280,26 +1289,80 @@ pub(crate) fn latest_conflict(day: &[OldObs], obs: &ObservationIn) -> Option<Che
     day.first().filter(|old| !same_value(old, obs)).map(conflict_check)
 }
 
-/// The checks for every stored result a held row matches: the ones its own `checks` name, then the other
-/// results of its day. The review card tells a reviewer who may not read all of the first ones of the first
-/// it may read (`HIDDEN_CHECKS`). Empty when the row's own checks tell of them all.
-pub(crate) fn matches_for_card(checks: &[Check], day: &[OldObs], obs: &ObservationIn) -> Vec<Check> {
-    let named = |check: &Check| ownhealth_normalize::matched_result(&check.name, check.detail.as_deref());
-    let mut all: Vec<Check> = checks.iter().filter(|check| named(check).is_some()).cloned().collect();
-    let told: BTreeSet<Uuid> = all.iter().filter_map(named).collect();
-    let (same, other): (Vec<&OldObs>, Vec<&OldObs>) = day
-        .iter()
-        .filter(|old| !told.contains(&old.id))
-        .partition(|old| same_value(old, obs));
-    if told.is_empty() || (same.is_empty() && other.is_empty()) {
-        return Vec::new();
+/// Keeps the checks of [`stored_matches`] on the review item of a held row.
+async fn keep_matches(conn: &mut PgConnection, item: Option<Uuid>, matches: &[Check]) -> Result<()> {
+    if matches.is_empty() {
+        return Ok(());
     }
-    all.extend(
-        same.into_iter()
-            .map(|old| match_check("duplicate", "duplicate", MAYBE_SAME, old.id)),
-    );
-    all.extend(other.into_iter().map(conflict_check));
-    all
+    sqlx::query("update review_item set payload = payload || jsonb_build_object($2::text, $3::jsonb) where id = $1")
+        .bind(item)
+        .bind(STORED_MATCHES)
+        .bind(serde_json::to_value(matches)?)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// What an earlier edition's result says of a row of the same analyte.
+fn edition_check(old: &OldObs, obs: &ObservationIn) -> Check {
+    let (reason, detail) = if same_edition_result(old, obs) {
+        ("duplicate", "the earlier edition holds the same result")
+    } else {
+        ("conflict", "the earlier edition holds another result")
+    };
+    match_check("edition", reason, detail, old.id)
+}
+
+/// The checks for every stored fact that is, or may be, the row's own.
+pub(crate) async fn same_fact_checks(
+    conn: &mut PgConnection,
+    facts: Vec<ObservationMatch>,
+    sample_hash: Option<&str>,
+) -> Result<Vec<Check>> {
+    let mut checks = Vec::with_capacity(facts.len());
+    for fact in facts {
+        let (id, reason, detail) = match fact {
+            ObservationMatch::New => continue,
+            ObservationMatch::Review { observation_id, reason } => (observation_id, reason, MAYBE_SAME),
+            ObservationMatch::Same { observation_id } => {
+                let other_sample = match sample_hash {
+                    Some(hash) => has_different_sample(&mut *conn, observation_id, hash).await?,
+                    None => false,
+                };
+                let detail = if other_sample { OTHER_SAMPLE } else { ALREADY_STORED };
+                (observation_id, "duplicate".to_string(), detail)
+            }
+        };
+        checks.push(match_check("duplicate", &reason, detail, id));
+    }
+    Ok(checks)
+}
+
+/// One check of each kind for each stored result a held row matches (`STORED_MATCHES`): the facts that may be its own (`same`),
+/// the other values of its `day`, the results the normalizer compared it with (`others`), any other its `own`
+/// checks name, and what an earlier edition holds. Each is worded from the row and that result alone, and
+/// the order never depends on which others there are, so the ones a reviewer may read are what the card
+/// would show with no other result on file.
+pub(crate) fn stored_matches(
+    same: Vec<Check>,
+    day: &[OldObs],
+    obs: &ObservationIn,
+    others: Vec<Check>,
+    editions: Vec<Check>,
+    own: &[Check],
+) -> Vec<Check> {
+    let (own_editions, own): (Vec<Check>, Vec<Check>) = own.iter().cloned().partition(|check| check.name == "edition");
+    let day = day.iter().filter(|old| !same_value(old, obs)).map(conflict_check);
+    let once = |checks: Vec<Check>| {
+        let mut told = BTreeSet::new();
+        checks.into_iter().filter(move |check| {
+            ownhealth_normalize::matched_result(&check.name, check.detail.as_deref())
+                .is_some_and(|id| told.insert((id, check.name.clone())))
+        })
+    };
+    let results = same.into_iter().chain(day).chain(others).chain(own).collect();
+    let editions = editions.into_iter().chain(own_editions).collect();
+    once(results).chain(once(editions)).collect()
 }
 
 /// Cites this document's row as one more source of a stored observation, when that observation is

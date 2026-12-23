@@ -214,6 +214,12 @@ async fn opens_documents_of(
         .await?
         .is_some());
     }
+    if item.payload["projection"] == "record"
+        && let Some(old) = item.payload["supersedes"].as_str()
+        && !replaced_record_shows(&mut *conn, item, perm, old).await?
+    {
+        return Ok(false);
+    }
     match (item.kind.as_str(), item.document_id) {
         (ownhealth_core::review::MCP_CHANGE_KIND, _) => {
             let perm = perm.own_only();
@@ -258,17 +264,19 @@ async fn opens_documents_of(
         }
         // a relative a file import held on the local path: the same live file check (round 2,
         // finding 2)
-        ("fhir_unmapped", Some(_)) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
+        ("fhir_unmapped", _) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
         _ => match replaced_result(item) {
-            Some(old) => replaced_result_shows(conn, item, perm, old).await,
+            Some(old) => ownhealth_normalize::observations_readable(conn, perm, &[old]).await,
             None => Ok(true),
         },
     }
 }
 
 /// The stored result an item would replace: the one of the earlier report (`amended_report`, which also
-/// holds its printed value), or the earlier version of a FHIR result.
+/// holds its printed value), or the earlier version of a FHIR result. The item shows only to a reader of that
+/// result, as it tells of it and accepting it changes it (issue 551): the held result itself may carry no label when
+/// the stored one does, and may be of another category.
 pub fn replaced_result(item: &ReviewItem) -> Option<Uuid> {
     let field = match item.kind.as_str() {
         "amended_report" => "old_observation_id",
@@ -278,18 +286,35 @@ pub fn replaced_result(item: &ReviewItem) -> Option<Uuid> {
     item.payload[field].as_str().and_then(|id| Uuid::parse_str(id).ok())
 }
 
-/// Whether an item that would replace the result `old` shows to `perm`: only to a reader of that result,
-/// as the item tells of it and accepting it changes it (issue 551). The held result itself may carry no
-/// label when the stored one does. A reader of every result of the category needs no lookup.
-async fn replaced_result_shows(
+/// Whether a held record that would replace the record `old` shows to `perm`: only to a reader of that record in
+/// its later versions too, by the rule results follow (issue 551). The update may carry no label when the stored
+/// record does, and it tells what that record is about.
+async fn replaced_record_shows(
     conn: &mut PgConnection,
     item: &ReviewItem,
     perm: &Permission,
-    old: Uuid,
+    old: &str,
 ) -> Result<bool> {
-    let category = item.payload["observation"]["category"].as_str();
-    Ok(perm.may_read_sensitive(obs_scope(category))
-        || ownhealth_normalize::observations_readable(conn, perm, &[old]).await?)
+    if perm.may_read_sensitive("read:records") {
+        return Ok(true);
+    }
+    let table = item.payload["record_kind"]
+        .as_str()
+        .and_then(|kind| ownhealth_core::records::table_of(kind).ok());
+    let (Some(table), Ok(old)) = (table, Uuid::parse_str(old)) else {
+        return Ok(false);
+    };
+    let labels: Vec<Vec<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "with recursive version as ( \
+           select id, sensitivity from {table} where id = $1 and profile_id = $2 \
+           union select t.id, t.sensitivity from {table} t join version v on t.supersedes = v.id) \
+         select sensitivity from version"
+    )))
+    .bind(old)
+    .bind(perm.profile.id)
+    .fetch_all(conn)
+    .await?;
+    Ok(!labels.is_empty() && labels.iter().all(Vec::is_empty))
 }
 
 /// Whether a re-derivation's item shows to `perm` (issue 432). A reader without read:sensitive for
@@ -462,7 +487,7 @@ async fn shown_on(conn: &mut PgConnection, i: &ReviewItem, perm: &Permission, de
 pub async fn record_replaced_read(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<()> {
     if perm.emergency.is_some()
         && let Some(old) = replaced_result(item)
-        && !replaced_result_shows(conn, item, &perm.own_only(), old).await?
+        && !ownhealth_normalize::observations_readable(conn, &perm.own_only(), &[old]).await?
     {
         perm.read_scopes();
     }

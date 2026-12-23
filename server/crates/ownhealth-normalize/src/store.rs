@@ -540,13 +540,13 @@ pub fn matches_result(name: &str) -> bool {
     compares(name) || name == "edition"
 }
 
-/// The stored result a check of a held row names ([`matches_result`]). Its id is the last one in the detail,
-/// after any value the detail quotes.
+/// The stored result a check of a held row names ([`matches_result`]): the detail ends with its id. An id
+/// anywhere else is part of a value the detail quotes.
 pub fn matched_result(name: &str, detail: Option<&str>) -> Option<Uuid> {
-    detail
-        .filter(|_| matches_result(name))?
-        .rsplit(|c: char| !c.is_ascii_hexdigit() && c != '-')
-        .find_map(|word| Uuid::parse_str(word).ok())
+    let detail = detail.filter(|_| matches_result(name))?;
+    let detail = detail.strip_suffix(')').unwrap_or(detail);
+    let id = detail.len().checked_sub(uuid::fmt::Hyphenated::LENGTH)?;
+    Uuid::parse_str(detail.get(id..)?).ok()
 }
 
 /// [`matched_result`] of a check as it is stored.
@@ -554,9 +554,12 @@ pub fn matched_observation(check: &Value) -> Option<Uuid> {
     matched_result(check["name"].as_str()?, check["detail"].as_str())
 }
 
-/// Whether `reader` may be shown a check that tells of a stored result without naming it, as the PDF import
-/// wrote them before issue 551. It may be about any result of the analyte within a day of the held
-/// `observation`, so the reader must be allowed to read them all.
+/// Whether `reader` may be shown a check that speaks of a stored result without naming it. The PDF import wrote
+/// them so before issue 551: a `duplicate` or a `conflict` may be about any result of the analyte within a day
+/// of the held `observation`, so the reader must be allowed to read them all. Where none is left there, and
+/// for an `edition` check, nothing says which result was meant: only a reader of every result of the category
+/// is shown it. That holds for "the original report has no stored result" too, which would otherwise tell by
+/// its absence that there is one.
 pub async fn unnamed_match_readable(
     conn: &mut PgConnection,
     reader: &Permission,
@@ -564,15 +567,16 @@ pub async fn unnamed_match_readable(
     check: &Value,
 ) -> Result<bool> {
     let category = observation["category"].as_str().unwrap_or("laboratory");
-    if reader.may_read_sensitive(ownhealth_core::observations::category_scope(category)) {
-        return Ok(true);
+    let reads_all = reader.may_read_sensitive(ownhealth_core::observations::category_scope(category));
+    if check["name"] == "edition" {
+        return Ok(reads_all);
     }
     let at = observation["effective_at"].as_str();
     let (Some(group), Some(at)) = (
         observation["alias_group"].as_str(),
         at.and_then(|at| ownhealth_core::pyjson::parse_datetime(at).ok()),
     ) else {
-        return Ok(false);
+        return Ok(reads_all);
     };
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "select id from observation where profile_id = $1 and alias_group = $2 \
@@ -584,8 +588,7 @@ pub async fn unnamed_match_readable(
     .fetch_all(&mut *conn)
     .await?;
     if ids.is_empty() {
-        // an `edition` check also says that the earlier report has no such result
-        return Ok(check["name"] == "edition");
+        return Ok(reads_all);
     }
     observations_readable(conn, reader, &ids).await
 }
@@ -621,6 +624,13 @@ fn may_compare(reader: &Permission, category: &str, sensitivity: &[String]) -> b
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
     let (normalized, _) = normalize_with_previous(conn, row, None, None, None, true, false, None, None, false).await?;
     Ok(normalized)
+}
+
+/// The checks for every accepted result a lab PDF row repeats or contradicts, of which [`normalize_pdf_row`] gives
+/// the first one only.
+pub async fn pdf_row_matches(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Vec<Check>> {
+    let (_, matches) = normalize_with_previous(conn, row, None, None, None, true, false, None, None, false).await?;
+    Ok(matches.into_iter().map(|found| found.check).collect())
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped

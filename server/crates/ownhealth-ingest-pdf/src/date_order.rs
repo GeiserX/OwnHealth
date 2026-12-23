@@ -9,10 +9,10 @@
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use ownhealth_core::acceptance::{Check, auto_accept, failed_reasons};
-use ownhealth_core::dedup::{ObservationMatch, match_observation};
+use ownhealth_core::dedup::{ObservationMatch, match_observation, match_observations};
 use ownhealth_core::observations::ObservationIn;
 use ownhealth_core::provenance::region_label;
-use ownhealth_core::review::{HIDDEN_CHECKS, PRECISION_KEY, ReviewItem, put_precision};
+use ownhealth_core::review::{PRECISION_KEY, ReviewItem, STORED_MATCHES, put_precision};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Row as _};
@@ -20,7 +20,8 @@ use uuid::Uuid;
 
 use crate::classify::{Classification, DateOrder, PrintedDates, order_matters};
 use crate::import::{
-    MAYBE_SAME, OldObs, date_check, day_results, latest_conflict, match_check, matches_for_card, printed_timing,
+    ALREADY_STORED, MAYBE_SAME, OldObs, date_check, day_results, latest_conflict, match_check, printed_timing,
+    same_fact_checks, stored_matches,
 };
 
 /// The key under `document.flags`.
@@ -246,10 +247,19 @@ pub async fn set_date_order(
         // the import's dedup at the new date: a result already stored for it waits for a person
         let day = day_results(&mut *conn, &obs, document_id).await?;
         checks.extend(stored_for_date(&mut *conn, &obs, provider.as_deref(), time_known, &day).await?);
-        payload.shift_remove(HIDDEN_CHECKS);
-        let matches = matches_for_card(&checks, &day, &obs);
+        // what an earlier edition holds does not change with the date
+        let editions: Vec<Check> = payload
+            .shift_remove(STORED_MATCHES)
+            .and_then(|matches| serde_json::from_value::<Vec<Check>>(matches).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|check| check.name == "edition")
+            .collect();
+        let facts = match_observations(&mut *conn, &obs, provider.as_deref(), time_known).await?;
+        let same = same_fact_checks(&mut *conn, facts, None).await?;
+        let matches = stored_matches(same, &day, &obs, Vec::new(), editions, &checks);
         if !matches.is_empty() {
-            payload.insert(HIDDEN_CHECKS.into(), serde_json::to_value(&matches)?);
+            payload.insert(STORED_MATCHES.into(), serde_json::to_value(&matches)?);
         }
         let decision = auto_accept(row_conf, &checks, &allowance, &identity, threshold);
         let visible = may_see(&item);
@@ -299,12 +309,9 @@ async fn stored_for_date(
     day: &[OldObs],
 ) -> Result<Option<Check>> {
     Ok(match match_observation(&mut *conn, obs, provider, time_known).await? {
-        ObservationMatch::Same { observation_id } => Some(match_check(
-            "duplicate",
-            "duplicate",
-            "the same result is already stored",
-            observation_id,
-        )),
+        ObservationMatch::Same { observation_id } => {
+            Some(match_check("duplicate", "duplicate", ALREADY_STORED, observation_id))
+        }
         ObservationMatch::Review { observation_id, reason } => {
             Some(match_check("duplicate", &reason, MAYBE_SAME, observation_id))
         }
