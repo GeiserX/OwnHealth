@@ -3649,38 +3649,49 @@ async fn a_reviewed_unit_over_an_unreadable_code_survives_rederive() -> R {
 }
 
 /// Issue 431: a placeholder a source sends as its unit code (`-`, `--`, `.`) is no code from the import
-/// through the review to re-derivation, so an INR keeps the unit its display gives, also when the
-/// reviewer corrects its value.
+/// through the review to re-derivation. The result waits for a person, as one sent with no code does,
+/// and its unit is the one its display gives. A row stored with the placeholder as its unit is repaired.
 #[tokio::test]
 async fn a_placeholder_code_is_no_code_from_import_to_rederive() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
     let (reviewer, alex) = (fam.user("alex"), fam.profile("alex"));
-    let inr = |value: &str| {
-        (
-            Some("{INR}".to_string()),
-            value.parse::<Decimal>().ok(),
-            Some("{INR}".to_string()),
-        )
-    };
-    for (n, code) in ["-", "--", "."].into_iter().enumerate() {
-        for (edit, value) in [(None, "1.1"), (Some(json!({"value_num": "1.2"})), "1.2")] {
-            let id = format!("synthetic-inr-{n}-{}", edit.is_some());
-            let sent = json!({
-                "resourceType": "Observation", "id": id, "status": "final",
-                "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
-                "code": lab_coded("6301-6"),
-                "effectiveDateTime": format!("2026-05-{}T09:00:00+02:00", 10 + 2 * n + usize::from(edit.is_some())),
-                "valueQuantity": ucum(1.1, "INR", code),
-            });
-            let held = hold_reviewed_rows(&mut tx, &env, &fam, &id, "urn:labnorte", &sent).await?;
+    let mut day = 10;
+    for code in ["-", "--", "."] {
+        for (loinc, sent, unit, stored_unit, edit, value) in [
+            ("6301-6", 1.1, "INR", "{INR}", None, "1.1"),
+            ("2345-7", 92.0, "mg/dL", "mg/dL", Some(json!({"value_num": "95"})), "95"),
+        ] {
+            let case = format!("{unit} sent with the code {code}");
+            let id = format!("synthetic-placeholder-{day}");
+            let at = format!("2026-05-{day}T09:00:00+02:00");
+            let mut bundle = lab_bundle(&id, &[(id.as_str(), loinc, 1, unit, at.as_str())])?;
+            day += 1;
+            bundle["entry"][1]["resource"]["valueQuantity"] = ucum(sent, unit, code);
+            let bytes = serde_json::to_vec(&bundle)?;
+            let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &bytes, "synthetic.json", JSON).await?;
+            let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+            assert_eq!((s.accepted, s.queued), (0, 1), "{case}: {:?}", s.reasons);
+            assert_eq!(s.reasons, reasons(&[("unit_unconvertible", 1)]), "{case}");
+            let held = items(&mut tx, doc, None).await?;
+            assert_eq!(
+                held[0].payload["observation"]["unit_ucum"],
+                json!(stored_unit),
+                "{case}: held"
+            );
+            let expected = (
+                Some(stored_unit.to_string()),
+                value.parse::<Decimal>().ok(),
+                Some(stored_unit.to_string()),
+            );
             let row = review::accept(&mut tx, held[0].id, reviewer, edit.as_ref()).await?[0];
-            assert_eq!(canonical(&mut tx, row).await?, inr(value), "{code} accepted");
-            stale_flag(&mut tx, row).await?;
+            assert_eq!(canonical(&mut tx, row).await?, expected, "{case}: accepted");
+            // the row as an import before this rule stored it
+            as_stored_before(&mut tx, "update observation set unit_ucum = '-' where id = $1", row).await?;
             assert!(ownhealth_normalize::rederive(&mut tx, Some(alex), None).await? >= 1);
             let successor = current_successor(&mut tx, row).await?;
-            assert_eq!(canonical(&mut tx, successor).await?, inr(value), "{code} derived again");
+            assert_eq!(canonical(&mut tx, successor).await?, expected, "{case}: derived again");
         }
     }
     Ok(())

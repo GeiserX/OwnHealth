@@ -1,0 +1,2 @@
+### Fixed
+- **A FHIR result whose unit code is only a placeholder (`-`, `--`, `.`) no longer stores that placeholder as its unit.** The import read the placeholder as a unit code, so an INR sent with the code `-` was saved with the unit `-` until the next re-derivation. The placeholder now counts as no code. The result waits for review, as a result sent with no unit code already does, and its unit comes from the display text. Re-derivation repairs a result already saved this way (#431).
