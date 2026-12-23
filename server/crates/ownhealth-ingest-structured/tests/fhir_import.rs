@@ -3880,8 +3880,8 @@ async fn a_bound_sent_unchanged_beside_a_new_one_is_typed() -> R {
 }
 
 /// An item queued before its range's basis was stored keeps a bound beside a typed one only in the
-/// unit its source sent that bound with: a bound sent in another unit is refused, as for an item queued
-/// now. A queued bound no sent range has is not kept: the card shows the sent one instead (issue 573).
+/// unit its source sent that bound with: a bound sent in another unit, or one no sent range has, is
+/// refused, as for an item queued now.
 #[tokio::test]
 async fn a_kept_bound_of_an_item_queued_without_a_basis_is_read_in_its_sent_unit() -> R {
     let env = Env::new().await?;
@@ -3907,8 +3907,8 @@ async fn a_kept_bound_of_an_item_queued_without_a_basis_is_read_in_its_sent_unit
     let (_, low, high, _) = bounds(&mut tx, kept[0]).await?;
     assert_eq!((low, high), (Some(60.0), Some(100.0)));
 
-    let unsent = glucose("synthetic-legacy-unknown-bound", 100.0, mgdl_range());
-    let held = hold_reviewed_rows(&mut tx, &env, &fam, "legacy-unknown", "urn:labnorte", &unsent).await?;
+    let unknown = glucose("synthetic-legacy-unknown-bound", 100.0, mgdl_range());
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "legacy-unknown", "urn:labnorte", &unknown).await?;
     queued_before(held[0].id).execute(&mut *tx).await?;
     sqlx::query(
         "update review_item set payload = jsonb_set(payload, '{observation,ref_high}', '\"90\"') where id = $1",
@@ -3916,12 +3916,11 @@ async fn a_kept_bound_of_an_item_queued_without_a_basis_is_read_in_its_sent_unit
     .bind(held[0].id)
     .execute(&mut *tx)
     .await?;
-    // the card shows the limit the source sent, not one it never sent, and that one is kept
-    let (_, _, shown, _) = card(&mut tx, held[0].id).await?.0;
-    assert_eq!(shown, Some(100.0));
-    let kept = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await?;
-    let (_, low, high, _) = bounds(&mut tx, kept[0]).await?;
-    assert_eq!((low, high), (Some(60.0), Some(100.0)));
+    let refused = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await;
+    assert!(
+        matches!(&refused, Err(Error::Invalid(m)) if m.contains("cannot be told")),
+        "{refused:?}"
+    );
     Ok(())
 }
 
@@ -5761,6 +5760,36 @@ async fn a_waiting_result_is_shown_and_accepted_with_the_range_for_the_corrected
         let first = if old { &woman } else { &man };
         assert_eq!(&card(&mut tx, item).await?.0, first, "the decided card, old: {old}");
     }
+    Ok(())
+}
+
+/// Issue 573: a limit of the range picked now for an item an older release queued is kept beside a typed one
+/// in the unit that range was sent in, also when a range for someone else has the same number in another unit.
+#[tokio::test]
+async fn a_limit_picked_now_for_an_older_waiting_result_is_kept_in_its_own_unit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, reviewer) = (fam.profile("alex"), fam.user("alex"));
+    let mut other_unit = sex_range(FOR_MEN, 40.0);
+    other_unit["high"] = ucum(40.0, "mmol/L", "mmol/L");
+    let ranges = json!([sex_range(FOR_MEN, 80.0), other_unit, sex_range(FOR_WOMEN, 40.0)]);
+    set_sex(&mut tx, alex, "female").await?;
+    let id = "synthetic-waiting-two-units";
+    let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &glucose(id, 60.0, ranges)).await?[0].id;
+    queued_by_1_0_6(&mut tx, item, 80.0, "N").await?;
+    assert_eq!(
+        card(&mut tx, item).await?.0,
+        (Some("H".to_string()), None, Some(40.0), false)
+    );
+    let row = review::accept(&mut tx, item, reviewer, Some(&json!({"ref_low": "5"}))).await?[0];
+    let (flag, low, high, basis) = bounds(&mut tx, row).await?;
+    assert_eq!((flag.as_deref(), low, high), (Some("H"), Some(5.0), Some(40.0)));
+    assert_eq!(
+        (&basis["source"], &basis["unit"]),
+        (&json!("typed"), &json!("mg/dL")),
+        "{basis}"
+    );
     Ok(())
 }
 

@@ -801,6 +801,8 @@ impl ObservationEdit {
             .ref_basis
             .as_ref()
             .is_some_and(|basis| basis.source == BoundsSource::Received);
+        let picked_again =
+            (now.ref_low, now.ref_high, &now.ref_applies) != (obs.ref_low, obs.ref_high, &obs.ref_applies);
         obs.printed_ref_range = now.printed_ref_range;
         if received && self.printed_ref_range == Some(None) && obs.printed_ref_range.is_none() {
             // an empty text, so that clearing it differs from what is there
@@ -809,9 +811,10 @@ impl ObservationEdit {
         obs.ref_low = now.ref_low;
         obs.ref_high = now.ref_high;
         obs.ref_applies = now.ref_applies;
-        // an item queued with no basis gets none here: whether the unit of a limit its reviewer keeps can be
-        // told is read from the resource, and a basis judged now would claim it is known
-        if obs.ref_basis.is_some() {
+        // the limits of an item queued with no basis do not say their unit, and a basis judged now would
+        // claim it is known: only limits picked again now bring theirs, when their source stated one
+        let unit_stated = picked_again && now.ref_basis.as_ref().is_some_and(|basis| basis.unit.is_some());
+        if obs.ref_basis.is_some() || unit_stated {
             obs.ref_basis = now.ref_basis;
         }
         obs
