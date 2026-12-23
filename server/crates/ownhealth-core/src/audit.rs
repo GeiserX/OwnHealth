@@ -8,12 +8,52 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
+
+/// The agent tools and pages whose answer holds genome results, alone or among other data. A tool or route with
+/// `genome` in its name is one too, as is every resource an agent reads.
+const ANSWERS_WITH_GENOME: [&str; 7] = [
+    "check_drug",
+    "get_health_status",
+    "lookup_variant",
+    "GET /api/profiles/{p}/dashboard",
+    "GET /api/profiles/{p}/drug-check",
+    "GET /api/profiles/{p}/status",
+    "POST /api/profiles/{p}/summary.pdf",
+];
+
+/// A log entry of a minor as it shows (#561). The entries are from every version of the app, and an old one can
+/// hold the number or the id of a result that the minor rule hides. So an entry about genome results shows no
+/// count, id or source, whether a result is hidden or not, and no other entry says what the rule kept back. The
+/// stored log keeps everything. `resource_type` is passed because not every view shows it.
+pub fn show_for_a_minor(entry: &mut Value, resource_type: Option<&str>) {
+    let genome = resource_type.is_some_and(|t| t.starts_with("genome"))
+        || entry["action"] == "resources/read"
+        || entry["tool"]
+            .as_str()
+            .is_some_and(|t| t.contains("genome") || ANSWERS_WITH_GENOME.contains(&t));
+    if genome {
+        for (key, nothing) in [
+            ("resource_ids", json!([])),
+            ("src_ids", json!([])),
+            ("rows_out", Value::Null),
+            ("bytes_out", Value::Null),
+            ("withheld", Value::Null),
+        ] {
+            if let Some(shown) = entry.get_mut(key) {
+                *shown = nothing;
+            }
+        }
+    } else if let Some(withheld) = entry.get_mut("withheld").and_then(Value::as_object_mut) {
+        withheld.remove("minor_rule");
+        withheld.remove("sensitive");
+    }
+}
 
 /// One audit row. `actor_kind`: user | token | share | system; `via`: ui | api | mcp | job | share |
 /// export; `action`: read | search | propose | export | grant_change | login | purge | review | import ...

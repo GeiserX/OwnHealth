@@ -765,6 +765,7 @@ async fn a_hidden_copy_of_a_child_s_finding_changes_nothing() -> R {
     for day in [as_of(), NaiveDate::from_ymd_opt(2060, 1, 1).unwrap_or_default()] {
         let drug = pgx_for_drug(&mut c, lucia, "mercaptopurine", Some(day)).await?;
         assert_eq!(entry(&drug, "TPMT")["status"], "found", "{day}");
+        assert_eq!(entry(&drug, "TPMT")["src"], found.findings[0]["src"], "{day}");
     }
     Ok(())
 }

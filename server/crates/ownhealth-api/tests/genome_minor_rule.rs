@@ -9,6 +9,7 @@ use ownhealth_auth::sessions;
 use ownhealth_auth::tokens::{TokenIn, create_token};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Principal, all_scopes, set_grant};
+use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::{fact_id, synthetic, withdrawal};
@@ -128,6 +129,7 @@ impl Env {
         .bind(summary.to_value())
         .execute(&mut *c)
         .await?;
+        self.old_entries("lucia", hidden).await?;
         if !hidden {
             return Ok(());
         }
@@ -246,6 +248,81 @@ impl Env {
         Ok(error)
     }
 
+    /// Log entries as a version before this rule wrote them: a page of genome results and an agent's read of
+    /// something else, each with the number of hidden results, and the first with their ids.
+    async fn old_entries(&self, slug: &str, hidden: bool) -> R {
+        let mut c = self.db.pool.acquire().await?;
+        let mut ids = vec![fact_id("pgx", "TPMT", "TPMT")];
+        if hidden {
+            ids.extend([hidden_id("APOE"), hidden_id("CFTR")]);
+        }
+        let (rows, n) = (i32::try_from(ids.len())?, 2 * i32::from(hidden));
+        let entry = |via: &str, tool: &str, withheld: Value| AuditEvent {
+            actor_id: Some(self.fam.user("alex")),
+            tool: Some(tool.into()),
+            profile_id: Some(self.fam.profile(slug)),
+            rows_out: Some(4),
+            withheld: Some(withheld),
+            ..AuditEvent::new("user", via, "read")
+        };
+        let page = AuditEvent {
+            resource_type: Some("genome_finding".into()),
+            resource_ids: Some(ids),
+            src_ids: Some((0..rows).map(|i| format!("src_madeup{i}")).collect()),
+            rows_out: Some(rows),
+            bytes_out: Some(100 * rows),
+            ..entry(
+                "ui",
+                "GET /api/profiles/{p}/genome",
+                json!({"sensitive": n, "minor_rule": n}),
+            )
+        };
+        write_audit(&mut c, &page).await?;
+        let other = entry(
+            "mcp",
+            "get_labs",
+            json!({"sensitive": n, "by_scope": ["notes"], "minor_rule": n}),
+        );
+        write_audit(&mut c, &other).await?;
+        Ok(())
+    }
+
+    /// The log about the person: the page, who read the data, and what an agent reads of it. Ids become their
+    /// number, because they differ between two databases.
+    async fn log(&self, slug: &str) -> anyhow::Result<Vec<(String, Value)>> {
+        let mut out = Vec::new();
+        for uri in [
+            format!("/api/audit?limit=500&profile={slug}"),
+            format!("/api/audit/who?profile={slug}"),
+        ] {
+            let (status, page) = self.app("alex", None, &uri).await?;
+            assert_eq!(status, StatusCode::OK, "{uri}: {page}");
+            out.push((uri, page["items"].clone()));
+        }
+        let uri = format!("ownhealth://profile/{slug}/access-log");
+        let said = self.agent("resources/read", &uri, json!({"uri": uri})).await?;
+        let text = said["result"]["contents"][0]["text"].as_str().unwrap_or_default();
+        let entries = serde_json::from_str::<Value>(text)?["entries"].clone();
+        out.push((uri, entries));
+        for (uri, entries) in &mut out {
+            let list = entries.as_array_mut().into_iter().flatten();
+            let mut n = 0;
+            for entry in list.filter_map(Value::as_object_mut) {
+                n += 1;
+                for time in ["ts", "first_ts", "last_ts"] {
+                    entry.remove(time);
+                }
+                for ids in ["resource_ids", "src_ids"] {
+                    if let Some(ids) = entry.get_mut(ids) {
+                        *ids = json!(ids.as_array().map(Vec::len));
+                    }
+                }
+            }
+            assert!(n > 0, "{uri} shows no entry");
+        }
+        Ok(out)
+    }
+
     /// What the app tells the guardian about the person's failed import: the job, the inbox and the item.
     async fn import_errors(&self, slug: &str) -> anyhow::Result<Vec<String>> {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
@@ -297,27 +374,34 @@ impl Env {
     }
 
     async fn tool(&self, name: &str, args: Value) -> anyhow::Result<Value> {
-        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": name, "arguments": args,
-                       "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                                 "io.modelcontextprotocol/clientCapabilities": {}}}});
+        let body = self
+            .agent("tools/call", name, json!({"name": name, "arguments": args}))
+            .await?;
+        // two answers that are the same error compare nothing. Raw genotypes are the one thing not granted here
+        assert!(body["result"].is_object(), "{name}: {body}");
+        if name != "lookup_variant" {
+            assert_ne!(body["result"]["isError"], true, "{name}: {body}");
+            assert!(body["result"]["structuredContent"].is_object(), "{name}: {body}");
+        }
+        Ok(body["result"]["structuredContent"].clone())
+    }
+
+    async fn agent(&self, method: &str, name: &str, mut params: Value) -> anyhow::Result<Value> {
+        params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                 "io.modelcontextprotocol/clientCapabilities": {}});
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         let req = Request::post("/mcp")
             .header("host", "127.0.0.1:8080")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json, text/event-stream")
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .header("mcp-protocol-version", "2026-07-28")
-            .header("mcp-method", "tools/call")
+            .header("mcp-method", method)
             .header("mcp-name", name)
             .body(Body::from(call.to_string()))?;
         let res = ownhealth_mcp::router(self.rt.clone()).oneshot(req).await?;
         assert_eq!(res.status(), StatusCode::OK, "{name}");
-        let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await?)?;
-        // two answers that are the same error compare nothing. Raw genotypes are the one thing not granted here
-        if name != "lookup_variant" {
-            assert_ne!(body["result"]["isError"], true, "{name}: {body}");
-        }
-        Ok(body["result"]["structuredContent"].clone())
+        Ok(serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await?)?)
     }
 
     /// Every answer about the child's genome, by name.
@@ -394,7 +478,7 @@ impl Env {
             out.push((
                 format!("agent health status {args}"),
                 json!({"withheld": status["withheld"], "limitations": status["limitations"],
-                    "review_open": status["data"]["review_open"]}),
+                    "data": status["data"]}),
             ));
         }
 
@@ -500,6 +584,8 @@ impl Env {
         out.push(("withdraw after the retraction".into(), json!(format!("{r:?}"))));
         let r = genome::restore_finding(rt, &who, "lucia", &id, Uuid::nil()).await;
         out.push(("restore after the retraction".into(), json!(format!("{r:?}"))));
+        // last: the log of every read above, after the two entries of an older version
+        out.extend(self.log("lucia").await?);
         Ok(out.into_iter().map(|(k, v)| (k, same_words(v))).collect())
     }
 }
@@ -528,8 +614,10 @@ fn hidden_id(gene: &str) -> String {
 
 /// The answer without what differs between any two databases: row ids, source ids and times.
 fn same_words(v: Value) -> Value {
-    const OWN: [&str; 6] = [
+    // the hash of a status covers the ids of its rows, which differ between two databases
+    const OWN: [&str; 7] = [
         "src",
+        "state_hash",
         "imported_at",
         "generated_at",
         "created_at",
@@ -704,5 +792,71 @@ async fn an_adult_s_withheld_alert_still_shows() -> R {
     assert_eq!(e.alerts("alex").await?, [WITHHELD]);
     e.switch("alex", true).await?;
     assert_eq!(e.alerts("alex").await?, [WITHHELD]);
+    Ok(())
+}
+
+/// The log of a minor shows no count and no id for a genome entry, and the log itself keeps them. An adult's
+/// entries show everything.
+#[tokio::test]
+async fn the_log_of_a_child_shows_no_count_of_genome_results() -> R {
+    let e = env().await?;
+    let entry = |log: &[(String, Value)], at: usize, tool: &str| -> Value {
+        let entries = log[at].1.as_array().into_iter().flatten();
+        entries
+            .filter(|x| x["tool"] == tool)
+            .next_back()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let page = "GET /api/profiles/{p}/genome";
+    for (who, counts) in [("lucia", false), ("alex", true)] {
+        e.old_entries(who, true).await?;
+        let log = e.log(who).await?;
+        let on_the_page = entry(&log, 0, page);
+        let told = ["resource_ids", "src_ids", "rows_out", "bytes_out", "withheld"].map(|k| on_the_page[k].clone());
+        let all = json!([3, 3, 3, 300, {"sensitive": 2, "minor_rule": 2}]);
+        let none = json!([0, 0, null, null, null]);
+        assert_eq!(json!(told), if counts { all } else { none }, "{who}: {on_the_page}");
+        assert_eq!(on_the_page["resource_type"], "genome_finding");
+        let to_an_agent = entry(&log, 2, page);
+        let rows = if counts { json!(3) } else { Value::Null };
+        assert_eq!(to_an_agent["rows_out"], rows, "{who}: {to_an_agent}");
+        // an entry about other data keeps its count, without what the rule kept back
+        for at in [0, 2] {
+            let labs = entry(&log, at, "get_labs");
+            assert_eq!(labs["rows_out"], 4, "{who}: {labs}");
+            assert_eq!(labs["withheld"]["by_scope"], json!(["notes"]), "{who}: {labs}");
+            assert_eq!(labs["withheld"].get("minor_rule").is_some(), counts, "{who}: {labs}");
+        }
+    }
+    let stored: Vec<(Option<i32>, i32)> = sqlx::query_as(
+        "select rows_out, cardinality(resource_ids) from audit_event where resource_type = 'genome_finding'",
+    )
+    .fetch_all(&e.db.pool)
+    .await?;
+    assert_eq!(stored, [(Some(3), 3), (Some(3), 3)]);
+    Ok(())
+}
+
+/// An agent opens a source by its id alone. Whether the minor rule applies follows the household's own age of
+/// majority there too.
+#[tokio::test]
+async fn a_source_opened_by_its_id_follows_the_household_s_age_of_majority() -> R {
+    let e = env().await?;
+    e.child(false).await?;
+    e.born("lucia", 17).await?;
+    let found = e
+        .tool("get_genome_findings", json!({"profile": "lucia", "gene": "TPMT"}))
+        .await?;
+    let mut ids = Vec::new();
+    values_of(&found, "src", &mut ids);
+    let id = ids.iter().find(|id| id.is_string()).cloned().unwrap_or_default();
+    let rule = async || -> anyhow::Result<Value> {
+        let source = e.tool("get_source", json!({"src_id": id})).await?;
+        Ok(source["withheld"]["minor_rule"].clone())
+    };
+    assert_eq!(rule().await?, 1, "{found}");
+    e.majority(16).await?;
+    assert_eq!(rule().await?, 0, "{found}");
     Ok(())
 }
