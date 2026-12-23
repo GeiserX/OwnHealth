@@ -390,6 +390,51 @@ async fn a_tile_counts_no_finding_that_was_not_read() -> R {
     Ok(())
 }
 
+/// A sensitive finding that two sources hold is one locked row and one hidden result, as the findings list
+/// counts it.
+#[tokio::test]
+async fn a_locked_finding_counts_once_however_many_sources_hold_it() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    let alex = fam.profile("alex");
+    let person = Principal::session(fam.user("alex"), fam.household_id);
+    let wgs = synthetic::alex_facts();
+    let mut chip = wgs.clone();
+    chip["subject"]["sample_id"] = json!("alex-chip-synthetic");
+    chip["assay"] = json!({"type": "chip", "build": "GRCh38", "platform": "consumer array (synthetic)"});
+    let hidden = |body: &Value| -> i64 {
+        let tiles = body["tiles"].as_array().into_iter().flatten();
+        tiles.filter_map(|t| t["hidden"].as_i64()).sum()
+    };
+    for (facts, name) in [(&wgs, "genome-facts.json"), (&chip, "chip-facts.json")] {
+        synthetic::seed_genome(&mut c, &rt.blobs, fam.household_id, alex, facts, &[], name, None).await?;
+        let body = genome::overview(&rt, &person, "alex", None)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(
+            body["locked"],
+            json!([{"category": "risk_marker", "gene": "APOE"}]),
+            "{name}"
+        );
+        assert_eq!(hidden(&body), 1, "{name}: {}", body["tiles"]);
+        assert_eq!(body["withheld"]["sensitive"], 1, "{name}");
+    }
+    // Both sources do hold it.
+    set_genome_switches(&mut c, alex, Some(true), None).await?;
+    let body = genome::overview(&rt, &person, "alex", None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let apoe = body["findings"]
+        .as_array()
+        .and_then(|f| f.iter().find(|f| f["gene"] == "APOE"));
+    assert_eq!(apoe.map(|f| f["n_sources"].clone()), Some(json!(2)));
+    assert_eq!((&body["locked"], hidden(&body)), (&json!([]), 0));
+    Ok(())
+}
+
 /// A gene box shows every HLA marker it read, so the box is Stale when any of them is: here the WGS
 /// call was made with the newest PharmCAT and CPIC, and a second HLA-B marker from a chip with an
 /// older PharmCAT.

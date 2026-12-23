@@ -919,6 +919,10 @@ pub struct Findings {
     /// the gene grid never reads them as "no finding".
     #[serde(skip)]
     pub withheld_genes: Vec<String>,
+    /// Category and gene of each finding counted in `withheld_sensitive`, for the locked rows of the
+    /// Genome page. Never in an answer to an agent.
+    #[serde(skip)]
+    pub locked: Vec<(String, Option<String>)>,
 }
 
 /// Gated findings, strongest evidence first. `min_evidence` is the weakest level included (E2 shows
@@ -1007,6 +1011,7 @@ pub async fn collect_findings(
             }
             Some(_) => {
                 result.withheld_sensitive += 1;
+                result.locked.push((r.category, r.gene));
                 continue;
             }
             None => {}
