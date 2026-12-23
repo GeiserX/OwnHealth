@@ -30,7 +30,6 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::findings::{FindingRow, coverage_rows, current_datasets, visible_rows};
-use crate::ingest::sensitivity_flags;
 use crate::sensitive::is_sensitive_gene;
 use crate::{Gate, is_unread};
 
@@ -342,7 +341,7 @@ async fn unread_structural(
             if read.contains(f["id"].as_str().unwrap_or_default()) {
                 continue;
             }
-            let (sensitive, ..) = sensitivity_flags(f);
+            let (sensitive, ..) = crate::ingest::sensitivity_flags(f);
             *out.entry(gene).or_default() |= sensitive;
         }
     }
