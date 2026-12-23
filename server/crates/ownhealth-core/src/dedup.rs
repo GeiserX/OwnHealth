@@ -518,6 +518,23 @@ pub async fn match_observation(
     lab: Option<&str>,
     time_known: bool,
 ) -> Result<ObservationMatch> {
+    let all = match_observations(conn, obs, lab, time_known).await?;
+    // a later exact match wins over an earlier difference
+    let same = all.iter().position(|m| matches!(m, ObservationMatch::Same { .. }));
+    Ok(all
+        .into_iter()
+        .nth(same.unwrap_or_default())
+        .unwrap_or(ObservationMatch::New))
+}
+
+/// Every stored fact that is, or may be, this one, the first recorded first: what [`match_observation`]
+/// picks from. What it says of one never depends on the others.
+pub async fn match_observations(
+    conn: &mut PgConnection,
+    obs: &ObservationIn,
+    lab: Option<&str>,
+    time_known: bool,
+) -> Result<Vec<ObservationMatch>> {
     let rows = sqlx::query(
         "select o.id, o.value_num, o.value_canonical, o.unit_ucum, o.unit_canonical, o.printed_value, o.value_cmp, \
          o.method, o.effective_at, o.effective_precision, o.effective_date, o.printed_ref_range, o.interpretation, \
@@ -538,7 +555,7 @@ pub async fn match_observation(
         DrawTime::Date(obs.effective_at.with_timezone(&Utc).date_naive())
     };
     let my_titre = crate::titre::parse_titre(&obs.printed_value);
-    let mut titre_review = None;
+    let mut found = Vec::new();
     for r in &rows {
         let their_lab: Option<String> = r.try_get("provider_name")?;
         let at: DateTime<Utc> = r.try_get("effective_at")?;
@@ -597,20 +614,20 @@ pub async fn match_observation(
                     .is_some_and(|(a, b)| a == b);
             let their_interpretation: Option<&str> = r.try_get("interpretation")?;
             if same_range && their_interpretation == obs.interpretation.as_deref() {
-                return Ok(ObservationMatch::Same { observation_id: id });
+                found.push(ObservationMatch::Same { observation_id: id });
+                continue;
             }
             "range_or_interpretation_differs"
         } else {
-            return Ok(ObservationMatch::Same { observation_id: id });
+            found.push(ObservationMatch::Same { observation_id: id });
+            continue;
         };
-        let review = ObservationMatch::Review {
+        found.push(ObservationMatch::Review {
             observation_id: id,
             reason: reason.into(),
-        };
-        // a later exact match wins over an earlier difference, so keep looking
-        titre_review.get_or_insert(review);
+        });
     }
-    Ok(titre_review.unwrap_or(ObservationMatch::New))
+    Ok(found)
 }
 
 /// Whether an observation is still live (current or provisional), holding a share lock on it for the

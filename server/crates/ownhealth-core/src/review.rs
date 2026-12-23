@@ -485,6 +485,15 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
     })
 }
 
+/// The field of a stored row with the checks for all the accepted results it matches, the one that counts first,
+/// when the agent was not told of all of them (issue 550). Only the review card reads it.
+pub const HIDDEN_CHECKS: &str = "hidden_checks";
+
+/// The field of a row a PDF import holds with one check for each stored result it matches (issue 551). What a check
+/// says never depends on the other results, so the review card shows a reviewer exactly those of the results
+/// they may read, in place of the row's own checks. Only the review card reads it.
+pub const STORED_MATCHES: &str = "stored_matches";
+
 /// Archive rows keep the same candidate and page evidence as other PDF review.
 pub fn archive_pdf(item: &ReviewItem) -> bool {
     item.kind == "candidate_row" && item.payload["archive_pdf"] == true
@@ -1362,9 +1371,10 @@ pub struct McpChange {
     /// which note it replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces_note: Option<ReplacedNote>,
-    /// The checks a reviewer without `read:sensitive` for `category` is shown instead of `checks`,
-    /// when they differ: an observation's checks judged without a recorded pregnancy, the same
-    /// inside and outside one (issue 432). The review card never shows this field itself.
+    /// The checks of an observation on a date no recorded pregnancy covers, when they differ from
+    /// `checks`, which are then those for a covered date. The review card picks one of the two when
+    /// it is read (issue 522), always this one for a reviewer without `read:sensitive` for `category`
+    /// (issue 432), and never shows this field itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unassessed_checks: Option<Vec<ChangeCheck>>,
 }

@@ -45,6 +45,66 @@ pub struct PreparedChange {
     pub shown_checks: Option<Vec<ChangeCheck>>,
 }
 
+/// Whether a pregnancy recorded now covers `date`, so that a range for pregnancy leaves a result of
+/// that day unjudged. Never for a male profile, whose results every reader is shown as judged.
+pub(super) async fn pregnancy_covers(
+    conn: &mut PgConnection,
+    permission: &Permission,
+    date: chrono::NaiveDate,
+) -> ownhealth_core::Result<bool> {
+    Ok(
+        ownhealth_normalize::known_sex(permission.profile.sex_at_birth.as_deref()) != Some("male")
+            && ownhealth_normalize::pregnant_on(conn, permission.profile.id, date).await?,
+    )
+}
+
+/// The date a proposed correction of a result is stored on: the one it asks for, else the corrected
+/// result's own. None when the proposal keeps neither (it moves the result to a category of another
+/// scope, so it does not quote the previous fields).
+pub(super) fn change_date(
+    fields: Option<&Map<String, Value>>,
+    previous: Option<&Map<String, Value>>,
+) -> Option<chrono::NaiveDate> {
+    use crate::v2_contract as v2;
+
+    let timing = [fields, previous].into_iter().flatten().find_map(|f| f.get("timing"))?;
+    match timing["effective_at"].as_str() {
+        Some(at) => v2::instant(at).map(|at| at.date_naive()),
+        None => timing["date"].as_str().and_then(v2::date),
+    }
+}
+
+/// Settle the checks of a proposal's `payload` for this reviewer. A proposal whose result a range for
+/// pregnancy could judge holds two lists: `checks`, for a date a pregnancy covers, and
+/// `unassessed_checks`, for any other. The first is shown only to a reviewer with `read:sensitive`
+/// while a pregnancy recorded now covers the date (issue 522); the field itself never shows
+/// (issue 432). A proposal that does not say its date keeps the checks it was made with.
+pub async fn settle_checks(
+    conn: &mut PgConnection,
+    permission: Option<&Permission>,
+    payload: &mut Map<String, Value>,
+) -> ownhealth_core::Result<()> {
+    let Some(unassessed) = payload.shift_remove("unassessed_checks") else {
+        return Ok(());
+    };
+    let category = payload.get("category").and_then(Value::as_str).unwrap_or_default();
+    let applies = match permission.filter(|p| p.may_read_sensitive(category)) {
+        Some(permission) => {
+            let fields = payload.get("draft").and_then(|draft| draft["fields"].as_object());
+            let previous = payload.get("previous_fields").and_then(Value::as_object);
+            match change_date(fields, previous) {
+                Some(date) => pregnancy_covers(conn, permission, date).await?,
+                None => true,
+            }
+        }
+        None => false,
+    };
+    if !applies {
+        payload.insert("checks".into(), unassessed);
+    }
+    Ok(())
+}
+
 /// Internal authorization metadata removed from the serialized review item.
 pub const RECORD_SOURCE_ACCESS_FIELD: &str = "record_source_access";
 
@@ -329,9 +389,12 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
         fingerprint: &fingerprint,
     };
     match lock.receipt(&mut *call.conn, &key).await? {
-        Receipt::Replay(data) => {
+        Receipt::Replay(mut data) => {
             if draft.record_kind == ownhealth_core::family::TABLE {
                 authorize_family_receipt(&mut *call.conn, &context, &data).await?;
+            }
+            if draft.record_kind == "observation" {
+                data["checks"] = receipt_checks(&mut *call.conn, &context, &data).await?;
             }
             return answer(data, false);
         }
@@ -428,6 +491,24 @@ async fn authorize_family_receipt(conn: &mut PgConnection, ctx: &ChangeContext<'
         return Err(unknown().into());
     }
     Ok(())
+}
+
+/// The checks a repeated proposal of a result is answered with: those its review card would show this
+/// caller now, not those of the first answer, which may tell of a pregnancy the caller may no longer
+/// read (issue 548). None for a proposal that is gone, since nothing tells which of them it may read.
+async fn receipt_checks(conn: &mut PgConnection, ctx: &ChangeContext<'_>, receipt: &Value) -> ToolResult<Value> {
+    let item = match receipt["proposal_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
+        Some(id) => ownhealth_core::review::get_item(&mut *conn, id).await?,
+        None => None,
+    };
+    let Some(Value::Object(mut payload)) = item
+        .filter(|item| item.proposed_by_token == ctx.principal.token_id)
+        .map(|item| item.payload)
+    else {
+        return Ok(json!([]));
+    };
+    settle_checks(conn, Some(ctx.permission), &mut payload).await?;
+    Ok(payload.shift_remove("checks").unwrap_or_else(|| json!([])))
 }
 
 fn answer(data: Value, queued: bool) -> ToolResult<super::Answer> {

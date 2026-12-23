@@ -633,6 +633,87 @@ async fn test_duplicate_and_conflict() -> R {
     Ok(())
 }
 
+/// A row an agent proposes gets the checks of any other row when the agent may read what it matches: the
+/// same duplicate or conflict, also when only the units say whether two values compare (issue 550).
+#[tokio::test]
+async fn a_proposed_row_has_the_checks_of_any_other_row() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let principal = Principal::session(f.user("alex"), f.household_id);
+    let reader = effective_permission(&mut tx, &principal, f.profile("alex")).await?;
+    for (name, value, unit) in [("Colesterol LDL", "97", "mg/dL"), ("Lp(a)", "45", "nmol/L")] {
+        let stored = row(&mut tx, &f, name, value, unit, None).await?;
+        commit(&mut tx, &stored, None).await?;
+    }
+    for (name, value, unit, expected) in [
+        (
+            "Colesterol LDL",
+            "97",
+            "mg/dL",
+            Some("the same value is already accepted"),
+        ),
+        (
+            "Colesterol LDL",
+            "120",
+            "mg/dL",
+            Some("another value for this analyte and day is accepted ("),
+        ),
+        // 97.05 mg/dL
+        (
+            "Colesterol LDL",
+            "2,51",
+            "mmol/L",
+            Some("another value for this analyte and day is accepted ("),
+        ),
+        ("Lp(a)", "45", "nmol/L", Some("the same value is already accepted")),
+        (
+            "Lp(a)",
+            "45",
+            "mg/dL",
+            Some("in a unit this one cannot be compared with"),
+        ),
+        ("Sodio", "141", "mmol/L", None),
+    ] {
+        let any = row(&mut tx, &f, name, value, unit, None).await?;
+        let input = RowIn {
+            profile_id: f.profile("alex"),
+            printed_name: name,
+            printed_value: value,
+            printed_unit: Some(unit),
+            printed_range: None,
+            printed_flag: None,
+            timing: ownhealth_core::observations::EffectiveTiming::exact(when()),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        };
+        let (proposed, for_reviewer) = ownhealth_normalize::normalize_proposed_row(&mut tx, &input, &reader).await?;
+        assert_eq!(proposed.checks, any.checks, "{name} {value} {unit}");
+        assert!(for_reviewer.is_empty(), "{name} {value} {unit}: {for_reviewer:?}");
+        let found: Vec<&str> = proposed
+            .checks
+            .iter()
+            .filter(|check| ["duplicate", "conflict"].contains(&check.name.as_str()))
+            .filter_map(|check| check.detail.as_deref())
+            .collect();
+        assert_eq!(
+            found.len(),
+            usize::from(expected.is_some()),
+            "{name} {value} {unit}: {found:?}"
+        );
+        assert!(
+            found.iter().all(|detail| detail.contains(expected.unwrap_or_default())),
+            "{found:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_clean_row_auto_accepts_through_route_fact() -> R {
     let db = TestDb::new().await?;

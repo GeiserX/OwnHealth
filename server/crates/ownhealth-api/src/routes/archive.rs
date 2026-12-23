@@ -339,6 +339,8 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
             continue;
         }
         let observation = ObservationIn::from_json(item.payload["observation"].clone())?;
+        // a reason a result gave that this reviewer may not read is no reason here either (issue 551)
+        let reasons = super::review::shown_reasons(&mut *conn, perm, &item).await?;
         let lab = Lab::from_pdf(&observation, PrintedTiming::of_payload(&item.payload));
         let mut entry = Entry::skipped(item.id.to_string(), None);
         entry.kind = Some(RecordKind::Observation);
@@ -347,7 +349,7 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
         entry.unit = observation.printed_unit;
         entry.detail = lab.range.clone();
         entry.date = Some(lab.at.map_or_else(|| lab.date.to_string(), |time| time.to_rfc3339()));
-        entry.reasons.clone_from(&item.reasons);
+        entry.reasons.clone_from(&reasons);
         if lab.timing == PrintedTiming::ClockDropped {
             entry.reasons.push("clock_not_kept".into());
         }
@@ -357,17 +359,13 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
         entry.document_id = Some(id);
         if identity == Some("mismatch") {
             entry.outcome = Outcome::SourceUnavailable;
-        } else if item
-            .reasons
+        } else if reasons
             .iter()
             .all(|reason| reason == "identity_missing" || HELD_FOR_UNIT.contains(&reason.as_str()))
         {
             // A row held for its unit is still compared, so it can cite a saved reading it matches
             // exactly. It is never saved as a new reading from here, and a match needs its own approval.
-            let held = item
-                .reasons
-                .iter()
-                .any(|reason| HELD_FOR_UNIT.contains(&reason.as_str()));
+            let held = reasons.iter().any(|reason| HELD_FOR_UNIT.contains(&reason.as_str()));
             entry.identity_confirmed =
                 !held && identity == Some("matched") && item.row_conf.is_some_and(|confidence| confidence >= 0.95);
             entry.lab = Some(lab.clone());

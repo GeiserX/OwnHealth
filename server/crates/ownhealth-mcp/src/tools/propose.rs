@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::future::BoxFuture;
-use ownhealth_core::access::{live_mcp_principal, lock_own_permission};
+use ownhealth_core::access::{self, ProfileRef, live_mcp_principal, lock_own_permission};
 use ownhealth_core::documents::document_is_sensitive;
 use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src, resolve_src};
@@ -23,6 +23,7 @@ use ownhealth_core::review_locks::{lock_document_for_profile, lock_open_agent_pr
 use ownhealth_core::text::untrusted;
 use ownhealth_core::{Error, Result};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
@@ -35,6 +36,8 @@ use crate::limits::MAX_PROPOSAL_ROWS;
 use crate::services::ProposedRow;
 
 pub const PROPOSAL_SOURCE_MISMATCH: &str = "the proposal row cites a different document";
+
+pub use ownhealth_core::review::HIDDEN_CHECKS;
 
 pub(super) const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
 
@@ -744,7 +747,19 @@ fn wrap(s: Option<&str>) -> Value {
     untrusted(s, "agent_note").unwrap_or(Value::Null)
 }
 
+/// What an outcome tells of: the medications its match found, the accepted results its rows match (none in
+/// a receipt from before they were kept), and the document the rows were compared with, with the pages
+/// the caller could read. A receipt keeps it, so a repeat of the call knows whether the caller may still
+/// read all of it.
+#[derive(Default, Serialize, Deserialize)]
+struct Basis {
+    medications: Vec<Uuid>,
+    results: Option<Vec<Uuid>>,
+    document: Option<(Uuid, Vec<i32>)>,
+}
+
 struct Outcome {
+    basis: Basis,
     shown: Map<String, Value>,
     stored: Map<String, Value>,
     reasons: Vec<String>,
@@ -762,6 +777,7 @@ impl Outcome {
         stored.insert("checks".into(), json!(checks));
         stored.extend(stored_extra);
         Outcome {
+            basis: Basis::default(),
             shown,
             stored,
             reasons,
@@ -814,6 +830,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     let mut stored = Vec::new();
     let mut reasons = Vec::new();
     let mut any_ungrounded = false;
+    let mut results = Vec::new();
     let language = ownhealth_normalize::printed_language(doc.as_ref().and_then(|d| d.language.as_deref()), &call.lang);
     for row in &p.rows {
         let page = i32::try_from(row.page).unwrap_or(i32::MAX);
@@ -847,13 +864,16 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             // the report's numbers are read in the report's language, never the reader's
             lang: language.locale.to_string(),
             provider,
+            reader: perm.clone(),
         };
         // a savepoint, so a row the normalizer cannot read does not abort the call's transaction
         let mut observation: Option<ObservationIn> = None;
+        let mut hidden = Vec::new();
         let mut sp = Connection::begin(&mut *call.conn).await?;
         match call.svc.normalize_row(&mut sp, &input).await {
-            Ok(norm) => {
+            Ok((norm, for_reviewer)) => {
                 sp.commit().await?;
+                hidden = for_reviewer;
                 let mut obs = norm.observation;
                 obs.document_id = row_doc.map(|d| d.id);
                 for c in norm.checks {
@@ -993,6 +1013,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
                 ));
             }
         }
+        results.extend(checks.iter().filter_map(ownhealth_normalize::matched_observation));
         let failed: Vec<&Value> = checks
             .iter()
             .filter(|c| c.get("ok") != Some(&Value::Bool(true)))
@@ -1019,14 +1040,20 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             Some(o) => serde_json::to_value(o).map_err(Error::Json)?,
             None => Value::Null,
         };
-        stored.push(json!({
+        let mut kept = json!({
             "input": row.dump(),
             "observation": obs_json,
             "checks": checks,
             "grounded": grounded,
             "grounding": grounding,
             "bbox": bbox.map(|b| b.to_vec()),
-        }));
+        });
+        // the matches the agent is not told of: only the review card reads them, for the reviewer it
+        // shows. Neither the answer nor the item's reasons change with them
+        if !hidden.is_empty() {
+            kept[HIDDEN_CHECKS] = json!(hidden);
+        }
+        stored.push(kept);
     }
     let mut shown = Map::new();
     // counts first: they stay whole when the rows are paged
@@ -1040,7 +1067,18 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     let mut st = Map::new();
     st.insert("rows".into(), json!(stored));
     st.insert("document_id".into(), json!(document_id));
+    let mut pages: Vec<i32> = page_access
+        .iter()
+        .filter(|(_, ok)| **ok)
+        .map(|(page, _)| *page)
+        .collect();
+    pages.sort_unstable();
     Ok(Outcome {
+        basis: Basis {
+            results: Some(results),
+            document: doc.map(|d| (d.id, pages)),
+            ..Basis::default()
+        },
         shown,
         stored: st,
         reasons,
@@ -1086,6 +1124,7 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
         limitations.push("The drug name did not resolve; it is kept as free text.".to_string());
     }
     let mut match_id: Option<String> = None;
+    let mut told: Vec<Uuid> = Vec::new();
     let mut matched = Value::Null;
     let mut clears_schedule = false;
     if p.action == "stop" || p.action == "change" {
@@ -1102,6 +1141,12 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
             )
             .await?;
             let found = match_medication(&current, &p.name);
+            told.extend(
+                found
+                    .iter()
+                    .filter_map(|m| str_of(m, "id"))
+                    .filter_map(|id| Uuid::parse_str(id).ok()),
+            );
             let (ok, reason, detail) = match found.as_slice() {
                 [_] => (true, "", None),
                 [] => (
@@ -1150,6 +1195,7 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
         extra.insert("clears_schedule".into(), json!(true));
     }
     let mut out = Outcome::checks(checks, extra);
+    out.basis.medications = told;
     out.shown.insert("drug".into(), drug);
     if !matched.is_null() {
         out.shown.insert("matched".into(), matched);
@@ -1292,6 +1338,19 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     if !permission.has("write:propose") {
         return Err(crate::v2_contract::scope_missing_on(&permission, &["write:propose"]).into());
     }
+    // What the answer tells follows the access as it is now, not as it was before the wait. The locked
+    // permission leaves emergency access out, so a call that reads through it asks for it again.
+    let by_emergency = call.perm()?.emergency.is_some();
+    call.perm = Some(if by_emergency {
+        access::require(&mut *call.conn, &principal, ProfileRef::Id(pid), None, None)
+            .await
+            .map_err(super::access_error)?
+    } else {
+        permission
+    });
+    if !READ_SCOPES.iter().any(|s| call.has(s)) {
+        return Err(crate::v2_contract::scope_missing_for(&READ_SCOPES, &READ_SCOPES, true).into());
+    }
     if let Some((lock, request_id, fingerprint)) = &receipt {
         use ownhealth_core::mcp_receipts::{Receipt, ReceiptKey};
         let key = ReceiptKey {
@@ -1301,7 +1360,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             fingerprint,
         };
         match lock.receipt(&mut *call.conn, &key).await? {
-            Receipt::Replay(stored) => return replay(call, stored).await,
+            Receipt::Replay(stored) => return replay(call, &payload, stored).await,
             Receipt::Conflict => return Err(crate::v2_contract::idempotency_conflict().into()),
             Receipt::New => {}
         }
@@ -1369,8 +1428,19 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     // A cursor is a read, even for an older client that omitted request_id. A changed
     // grounding or a decision between pages must never refresh or requeue the proposal, and the
     // cursor is sealed to the rows of the first page's answer.
+    // What the review card alone reads may differ: the agent is not told that it did.
+    let same = |part: fn(&Value) -> Value| {
+        existing.as_ref().filter(|(_, document, stored)| {
+            *document == out.document_id
+                && out
+                    .stored
+                    .iter()
+                    .all(|(key, value)| stored.get(key).map(part) == Some(part(value)))
+        })
+    };
+    let (same_for_agent, same_but_matches) = (same(for_agent), same(without_matches));
     if call.offset > 0 {
-        let same = unchanged.is_some_and(|(id, _, _)| {
+        let same = same_for_agent.is_some_and(|(id, _, _)| {
             call.inner_cursor.as_ref().and_then(Value::as_str)
                 == Some(page_seal(&proposal_handle(*id), out.shown.get("rows")).as_str())
         });
@@ -1383,7 +1453,19 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             .into());
         }
     }
-    let item_id = match unchanged.map(|(id, _, _)| *id).or(settled) {
+    // When only the matches with accepted results differ, only the rows and their reasons are brought up
+    // to date. The refresh below also adds what the agent read since, which would tell a reviewer that
+    // something they may not read changed.
+    if let Some((id, _, _)) = same_but_matches.filter(|_| unchanged.is_none() && call.offset == 0) {
+        let reasons: BTreeSet<String> = out.reasons.iter().cloned().collect();
+        sqlx::query("update review_item set payload = payload || $1, reasons = $2 where id = $3")
+            .bind(Value::Object(out.stored.clone()))
+            .bind(reasons.into_iter().collect::<Vec<_>>())
+            .bind(id)
+            .execute(&mut *call.conn)
+            .await?;
+    }
+    let item_id = match same_but_matches.map(|(id, _, _)| *id).or(settled) {
         Some(id) => id,
         None => {
             // only ids of this profile are kept: a token on two profiles never names the other one's
@@ -1524,7 +1606,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             request_id: *request_id,
             fingerprint,
         };
-        let stored = json!({"item": item_id, "data": data, "limitations": limitations});
+        let stored = json!({"item": item_id, "basis": out.basis, "data": data, "limitations": limitations});
         lock.record(&mut *call.conn, &key, &stored).await?;
     }
     let mut a = Answer::new(data);
@@ -1535,6 +1617,28 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     // a batch of rows pages like a read; the cursor repeats the call, which finds this proposal
     a.pageable = (kind == "observations" && reviewed.is_none()).then_some("rows");
     Ok(a)
+}
+
+/// A stored part of a proposal without the checks only the review card reads.
+fn for_agent(value: &Value) -> Value {
+    let mut value = value.clone();
+    for row in value.as_array_mut().into_iter().flatten() {
+        if let Some(row) = row.as_object_mut() {
+            row.shift_remove(HIDDEN_CHECKS);
+        }
+    }
+    value
+}
+
+/// A stored part of a proposal without any check that names an accepted result.
+fn without_matches(value: &Value) -> Value {
+    let mut value = for_agent(value);
+    for row in value.as_array_mut().into_iter().flatten() {
+        if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
+            checks.retain(|check| ownhealth_normalize::matched_observation(check).is_none());
+        }
+    }
+    value
 }
 
 fn proposal_handle(id: Uuid) -> String {
@@ -1549,11 +1653,15 @@ pub(super) fn page_seal(proposal: &str, rows: Option<&Value>) -> String {
 }
 
 /// The first answer to a request id, with where its review stands now. Nothing is queued or charged.
-async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
+/// What that answer said about the profile's records and documents is shown again only while the
+/// caller may still read all it tells of: else that part is computed again, as a new call's would be
+/// (issue 549). The proposal in the review queue keeps what it was queued with.
+async fn replay(call: &mut Call<'_>, payload: &Payload, stored: Value) -> ToolResult<Answer> {
     let item = stored["item"].as_str().and_then(|id| Uuid::parse_str(id).ok());
     let Some(Value::Object(mut data)) = stored.get("data").cloned() else {
         return Err(Error::Invalid("Invalid stored proposal receipt".into()).into());
     };
+    let mut limitations = stored["limitations"].as_array().cloned().unwrap_or_default();
     let status: Option<String> = match item {
         Some(id) => {
             sqlx::query_scalar("select status from review_item where id = $1")
@@ -1563,14 +1671,72 @@ async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
         }
         None => None,
     };
-    // What the first answer said about the profile's records follows the current grant, as a new
-    // call's would; the receipt and the review status replay whatever the grant.
-    if data.get("kind").and_then(Value::as_str) == Some("medication") && !call.has("read:records") {
-        data.shift_remove("matched");
-        if let Some(Value::Array(checks)) = data.get_mut("checks") {
-            for c in checks.iter_mut().filter(|c| c["name"] == "medication_found") {
-                *c = medication_unchecked();
+    // None for a receipt from before it was kept: nothing says for sure what that answer tells of
+    let basis: Option<Basis> = stored
+        .get("basis")
+        .and_then(|basis| serde_json::from_value(basis.clone()).ok());
+    let again = match payload {
+        Payload::Note(p) => {
+            let found = data
+                .get("checks")
+                .and_then(Value::as_array)
+                .is_some_and(|checks| checks.iter().any(|c| c["ok"] == Value::Bool(true)));
+            if found { Some(note(call, p).await?) } else { None }
+        }
+        Payload::Medication(p) => {
+            let keep = call.has("read:records")
+                && match &basis {
+                    Some(basis) => medications_readable(call, &basis.medications).await?,
+                    None => call.perm()?.may_read_sensitive("read:records"),
+                };
+            if keep { None } else { Some(medication(call, p).await?) }
+        }
+        Payload::Observations(p) => {
+            let keep = match basis {
+                Some(Basis {
+                    results: Some(results),
+                    document,
+                    ..
+                }) => {
+                    let perm = call.perm()?.clone();
+                    ownhealth_normalize::observations_readable(&mut *call.conn, &perm, &results).await?
+                        && match document {
+                            Some((id, pages)) => pages_readable(call, id, &pages).await?,
+                            None => true,
+                        }
+                }
+                _ => false,
+            };
+            if keep { None } else { Some(observations(call, p).await?) }
+        }
+    };
+    if let Some(out) = again {
+        // in the order of a new answer, which would tell the two apart as well
+        let mut fresh = Map::new();
+        for (key, value) in data {
+            if key == "matched" || out.shown.contains_key(&key) {
+                continue;
             }
+            let kind = key == "kind";
+            fresh.insert(key, value);
+            if kind {
+                fresh.extend(out.shown.clone());
+            }
+        }
+        data = fresh;
+        limitations = vec![json!(LIMITATION)];
+        limitations.extend(out.limitations.iter().map(|l| json!(l)));
+    }
+    // a page never continues rows other than those the cursor was made for
+    if call.offset > 0 {
+        let seal = page_seal(str_of(&data, "proposal_id").unwrap_or_default(), data.get("rows"));
+        if call.inner_cursor.as_ref().and_then(Value::as_str) != Some(seal.as_str()) {
+            return Err(ToolError::fix(
+                "bad_input",
+                "The checks of this proposal changed since the first page.",
+                "Repeat the call with the same request_id and no cursor.",
+            )
+            .into());
         }
     }
     data.insert("review_status".into(), json!(status.unwrap_or_else(|| "gone".into())));
@@ -1578,10 +1744,54 @@ async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
     let rows = data.contains_key("rows");
     let mut a = Answer::new(data);
     a.budget = 1000;
-    a.limitations = stored["limitations"].as_array().cloned().unwrap_or_default();
+    a.limitations = limitations;
     a.prune = false;
     a.pageable = rows.then_some("rows");
     Ok(a)
+}
+
+/// Whether the caller, who reads records, may read all of these medications. One marked sensitive in a
+/// later version is sensitive in its earlier ones too.
+async fn medications_readable(call: &mut Call<'_>, ids: &[Uuid]) -> ToolResult<bool> {
+    if ids.is_empty() {
+        return Ok(true);
+    }
+    let sensitive = call.perm()?.may_read_sensitive("read:records");
+    Ok(sqlx::query_scalar(
+        "with recursive hidden as ( \
+           select id, supersedes from medication_statement \
+           where profile_id = $1 and sensitivity <> '{}' and not $3 \
+           union select m.id, m.supersedes from medication_statement m join hidden h on m.id = h.supersedes) \
+         select not exists (select 1 from unnest($2::uuid[]) as told (id) where not exists ( \
+           select 1 from medication_statement m where m.id = told.id and m.profile_id = $1 \
+           and m.id not in (select id from hidden)))",
+    )
+    .bind(call.profile_id()?)
+    .bind(ids)
+    .bind(sensitive)
+    .fetch_one(&mut *call.conn)
+    .await?)
+}
+
+/// Whether the caller may read this document and each of these pages of it.
+async fn pages_readable(call: &mut Call<'_>, document: Uuid, pages: &[i32]) -> ToolResult<bool> {
+    let perm = call.perm()?.clone();
+    let g = call.gate()?;
+    if !perm.has("read:documents_text")
+        || load_document(call, document).await?.is_none()
+        || (!perm.may_read_sensitive("read:documents_text") && document_is_sensitive(&mut *call.conn, document).await?)
+    {
+        return Ok(false);
+    }
+    for page in pages {
+        if gate::page_refusal(&mut *call.conn, &perm, g, document, *page)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------- accept handler ----

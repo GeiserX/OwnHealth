@@ -4,7 +4,8 @@
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use futures::future::BoxFuture;
-use ownhealth_core::access::Scopes;
+use ownhealth_core::acceptance::Check;
+use ownhealth_core::access::{Permission, Scopes};
 use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::issuer::GroupsShown;
 use ownhealth_core::{Error, Result};
@@ -65,6 +66,8 @@ pub struct ProposedRow {
     /// The lab of the report the row is grounded in: an unmapped name resolves with it, as the PDF
     /// import, corrections and rederive resolve it (issue 313).
     pub provider: Option<String>,
+    /// The agent's access: the row's checks compare it only with the results this may read.
+    pub reader: Permission,
 }
 
 pub trait Services: Send + Sync {
@@ -116,11 +119,13 @@ pub trait Services: Send + Sync {
         name: &'a str,
         lang: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>>>;
+    /// The normalized row, and the checks for the accepted results it matches, for the reviewer
+    /// ([`ownhealth_normalize::normalize_proposed_row`]).
     fn normalize_row<'a>(
         &'a self,
         conn: &'a mut PgConnection,
         row: &'a ProposedRow,
-    ) -> BoxFuture<'a, Result<Normalized>>;
+    ) -> BoxFuture<'a, Result<(Normalized, Vec<Check>)>>;
     #[allow(clippy::too_many_arguments)]
     fn ground_value<'a>(
         &'a self,
@@ -284,7 +289,7 @@ impl Services for Lanes {
         &'a self,
         conn: &'a mut PgConnection,
         row: &'a ProposedRow,
-    ) -> BoxFuture<'a, Result<Normalized>> {
+    ) -> BoxFuture<'a, Result<(Normalized, Vec<Check>)>> {
         Box::pin(async move {
             let r = RowIn {
                 profile_id: row.profile_id,
@@ -305,7 +310,7 @@ impl Services for Lanes {
                 method: None,
                 document_id: None,
             };
-            ownhealth_normalize::normalize_row(conn, &r).await
+            ownhealth_normalize::normalize_proposed_row(conn, &r, &row.reader).await
         })
     }
 
