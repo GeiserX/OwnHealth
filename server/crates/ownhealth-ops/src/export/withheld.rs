@@ -152,7 +152,7 @@ impl Withheld {
         hidden: &mut ProfileIds,
     ) -> Result<Withheld> {
         let mut out = Withheld::default();
-        if reach.reads_all_sensitive() {
+        if reach.reads_all_sensitive() && reach.genome_files {
             return Ok(out);
         }
         out.reach = Some(reach);
@@ -358,7 +358,7 @@ impl Withheld {
             .filter(|(_, scope, sensitive, private, beyond_records)| {
                 let closed = match scope.as_str() {
                     // a genome file is sensitive whatever was read from it
-                    "read:genome" => !reach.sensitive_genome,
+                    "read:genome" => !reach.genome_files,
                     // A device file goes to every manager of the profile (`opens`). One that is sensitive
                     // only through the records it holds follows their scope. A sensitive result in it, a
                     // part nobody read, or a note the caller may not read needs the scope of the file. The

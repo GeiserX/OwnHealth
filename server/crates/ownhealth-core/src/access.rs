@@ -293,6 +293,21 @@ impl Permission {
             })
     }
 
+    /// The profile's switch for sensitive genome data where this caller reads: the agents' switch for a
+    /// token, the app's switch for a person.
+    pub fn genome_switch(&self) -> bool {
+        match self.principal_kind {
+            PrincipalKind::Token => self.profile.genome_sensitive_agents,
+            _ => self.profile.genome_sensitive_ui,
+        }
+    }
+
+    /// Whether an adult's sensitive genome findings open for this caller, with the profile's `switch`
+    /// for the surface that asks.
+    pub fn opens_sensitive_genome(&self, switch: bool) -> bool {
+        switch && self.may_read_sensitive("read:genome")
+    }
+
     /// Sharing needs an ordinary grant and follows the profile's locks, including for the owner.
     pub fn may_share_sensitive(&self, category_scope: &str) -> bool {
         !self.break_glass

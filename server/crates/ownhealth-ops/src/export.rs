@@ -87,6 +87,11 @@ const PATIENT_FIELD: [&str; 4] = [
     "Immunization",
 ];
 
+/// What the manifest says for an adult with genome data while the app's switch is off, whatever the
+/// genome holds.
+const GENOME_SWITCH_OFF: &str = "Sensitive genome results and original genome files are not part of this archive, \
+    because the switch that shows them in the app is off. The line is the same whether or not there are any. The \
+    owner of the profile can turn the switch on and export again.";
 /// What the manifest of every minor's archive says, with or without genome data.
 const MINOR_GENOME: &str = "Until the age of majority, an archive holds no original genome file, and no sensitive, \
     adult-onset or carrier genome finding.";
@@ -499,9 +504,16 @@ pub struct ExportReach {
     pub sensitive_records: bool,
     /// The same for the notes `read:summary` opens (`notes::LEGACY_NOTE_KINDS`).
     pub sensitive_summary: bool,
-    /// The same for the genome (`read:genome`): sensitive findings and changes, and the genome files,
-    /// which hold them all.
+    /// The same for the genome (`read:genome`): sensitive findings and changes. They open as on the
+    /// genome page, so the app's switch must be on too, for the owner as well.
     pub sensitive_genome: bool,
+    /// The original genome files, which hold every finding: by the file route's own rule
+    /// (`documents::genome_document_refusal`).
+    pub genome_files: bool,
+    /// Whether the switch that shows sensitive genome data to this caller is on.
+    pub genome_switch: bool,
+    /// What `sensitive_genome` would be with the switch on.
+    pub genome_granted: bool,
     /// Whether the person is a minor. The exporter sets it from the profile (`for_person`), whatever
     /// the caller asks for: nobody reads a minor's sensitive, adult-onset and carrier findings, nor the
     /// genome files, which hold them.
@@ -519,12 +531,17 @@ impl ExportReach {
         sensitive_records: true,
         sensitive_summary: true,
         sensitive_genome: true,
+        genome_files: true,
+        genome_switch: true,
+        genome_granted: true,
         minor: false,
     };
 
-    /// What the caller's own grant reads (`Permission::own_has`, as a change needs it).
+    /// What the caller's own grant reads (`Permission::own_has`, as a change needs it), and for the
+    /// genome what the app shows.
     pub fn of(perm: &ownhealth_core::access::Permission) -> ExportReach {
         let own = perm.own_only();
+        let genome_switch = own.genome_switch();
         ExportReach {
             cycle: own.has(ownhealth_core::access::CYCLE_DATA),
             cycle_cgm: own.has(ownhealth_core::access::CYCLE_DATA) && own.has("read:wearables"),
@@ -533,15 +550,26 @@ impl ExportReach {
             sensitive_vitals: own.may_read_sensitive("read:vitals"),
             sensitive_records: own.may_read_sensitive("read:records"),
             sensitive_summary: own.may_read_sensitive("read:summary"),
-            sensitive_genome: own.may_read_sensitive("read:genome"),
+            sensitive_genome: own.opens_sensitive_genome(genome_switch),
+            // the exporter applies the minor rule (`for_person`)
+            genome_files: ownhealth_core::documents::genome_document_refusal(&own, genome_switch, false).is_none(),
+            genome_switch,
+            genome_granted: own.opens_sensitive_genome(true),
             minor: false,
         }
     }
 
     /// The same reach on this person's data: a minor's genome opens as if no one read the sensitive part.
-    fn for_person(self, minor: bool) -> ExportReach {
+    /// The switch is off until someone turns it on, so without genome data it decides nothing.
+    fn for_person(self, minor: bool, has_genome: bool) -> ExportReach {
+        let sensitive_genome = if has_genome {
+            self.sensitive_genome
+        } else {
+            self.genome_granted
+        };
         ExportReach {
-            sensitive_genome: self.sensitive_genome && !minor,
+            sensitive_genome: sensitive_genome && !minor,
+            genome_files: (self.genome_files || !has_genome) && !minor,
             minor,
             ..self
         }
@@ -753,7 +781,18 @@ pub async fn export_profile_for<W: Write + Seek>(
         return Err(Error::NotFound("profile not found".into()));
     };
     let majority = access::majority(&mut *conn, household).await?;
-    let reach = reach.for_person(access::is_minor(birth, access::today(), majority));
+    let (genome_dataset, genome_document): (bool, bool) = sqlx::query_as(AssertSqlSafe(format!(
+        "select exists (select 1 from genome_dataset where profile_id = $1),
+                exists (select 1 from document d where d.profile_id = $1 and {} = 'read:genome')",
+        ownhealth_core::documents::scope_sql()
+    )))
+    .bind(profile_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let reach = reach.for_person(
+        access::is_minor(birth, access::today(), majority),
+        genome_dataset || genome_document,
+    );
     let mut hidden = ProfileIds::hidden(&mut *conn, profile_id, reach.cycle).await?;
     // A document the reach does not open, by the file route's own rule: the file and every line
     // naming it stay out.
@@ -1473,7 +1512,7 @@ pub async fn export_profile_for<W: Write + Seek>(
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
-    for (gid, shas) in genome.into_iter().filter(|_| reach.sensitive_genome) {
+    for (gid, shas) in genome.into_iter().filter(|_| reach.genome_files) {
         for ((_, name), sha) in GENOME_FILES.iter().zip(shas) {
             if let Some(sha) = sha {
                 let path = format!("genome/{gid}/{name}");
@@ -1694,6 +1733,10 @@ pub async fn export_profile_for<W: Write + Seek>(
     if reach.minor {
         // the same line for every minor, so it says nothing about what this one carries
         manifest["left_out"] = json!([MINOR_GENOME]);
+    } else if !reach.genome_switch && (genome_dataset || (genome_document && reach.genome_granted)) {
+        // the switch decides this line, never a finding. A caller whose grant does not open a genome
+        // file is not told that there is one.
+        manifest["left_out"] = json!([GENOME_SWITCH_OFF]);
     }
     blocking(|| w.finish(&manifest))?;
     Ok(manifest)

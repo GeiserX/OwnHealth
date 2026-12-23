@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 
-use ownhealth_core::access::{Principal, effective_permission};
+use ownhealth_core::access::{Principal, all_scopes, effective_permission, set_genome_switches};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::demo::{Family, create_rivera_family};
@@ -70,8 +70,32 @@ impl Env {
         .bind(categories)
         .execute(&mut *c)
         .await?;
-        let perm = effective_permission(&mut c, &Principal::session(alex, self.family.household_id), self.pid).await?;
+        drop(c);
+        self.reach().await
+    }
+
+    /// What the export route gives alex on this profile with the grant and the switches as they are.
+    async fn reach(&self) -> anyhow::Result<ExportReach> {
+        let mut c = self.db.pool.acquire().await?;
+        let alex = Principal::session(self.family.user("alex"), self.family.household_id);
+        let perm = effective_permission(&mut c, &alex, self.pid).await?;
+        assert!(perm.can_manage(), "the route exports for a manager only");
         Ok(ExportReach::of(&perm))
+    }
+
+    /// Set the switches that show sensitive genome data in the app and to agents.
+    async fn genome_switches(&self, ui: bool, agents: bool) -> R {
+        let mut c = self.db.pool.acquire().await?;
+        set_genome_switches(&mut c, self.pid, Some(ui), Some(agents)).await?;
+        Ok(())
+    }
+
+    /// What the manifest says was left out.
+    async fn left_out(&self, reach: ExportReach) -> anyhow::Result<Value> {
+        let mut c = self.db.pool.acquire().await?;
+        let mut out = Cursor::new(Vec::new());
+        let manifest = export_profile_for(&mut c, &self.blobs, self.pid, &mut out, "zip", reach).await?;
+        Ok(manifest["left_out"].clone())
     }
 
     async fn archive(&self, reach: ExportReach) -> anyhow::Result<Archive> {
@@ -1177,8 +1201,11 @@ async fn a_daily_state_does_not_count_the_sensitive_facts_in_an_export_without_t
     Ok(())
 }
 
-/// Made-up findings, one per flag: (fact, gene, category, sensitive, adult_onset, carrier).
-const FINDINGS: [(&str, &str, &str, bool, bool, bool); 4] = [
+/// A made-up finding: (fact, gene, category, sensitive, adult_onset, carrier).
+type Finding = (&'static str, &'static str, &'static str, bool, bool, bool);
+
+/// One finding per flag.
+const FINDINGS: [Finding; 4] = [
     ("f_00000000000000a1", "GENEOPEN", "pgx", false, false, false),
     ("f_00000000000000a2", "GENESENSITIVE", "acmg_sf", true, false, false),
     (
@@ -1195,6 +1222,10 @@ const FINDINGS: [(&str, &str, &str, bool, bool, bool); 4] = [
 /// One genome of `e.pid`: its file, the document it came in and, per finding, the ClinVar change, the
 /// withdrawal, a note, a review item and an activity log line.
 async fn genome(e: &Env) -> R {
+    genome_with(e, &FINDINGS).await
+}
+
+async fn genome_with(e: &Env, findings: &[Finding]) -> R {
     let mut c = e.db.pool.acquire().await?;
     let sha = e
         .blobs
@@ -1221,7 +1252,7 @@ async fn genome(e: &Env) -> R {
     .bind(document)
     .fetch_one(&mut *c)
     .await?;
-    for (n, (fact, gene, category, sensitive, adult_onset, carrier)) in (1_i64..).zip(FINDINGS) {
+    for (n, (fact, gene, category, sensitive, adult_onset, carrier)) in (1_i64..).zip(findings.iter().copied()) {
         let src = e.src(&mut c, &format!("minor-facts.json#{gene}")).await?;
         let finding: Uuid = sqlx::query_scalar(
             "insert into genome_finding (dataset_id, profile_id, fact_id, category, gene, evidence, confidence, \
@@ -1412,6 +1443,141 @@ async fn an_export_of_a_minor_says_the_rule_and_keeps_the_counts_the_caller_may_
     assert_eq!(
         logged(e.guardian(&PLAIN).await?).await?,
         json!({"sensitive": 0, "by_scope": [], "minor_rule": 3})
+    );
+    Ok(())
+}
+
+/// Issue 554: with the app's switch off, the genome page and the file route show nobody an adult's
+/// sensitive findings or genome files, the owner included, and neither does an archive.
+#[tokio::test]
+async fn an_export_of_an_adult_follows_the_genome_switch_of_the_app_for_every_caller() -> R {
+    let all = ["GENEOPEN", "GENESENSITIVE", "GENEADULT", "GENECARRIER"];
+    let shown = ["GENEOPEN", "GENEADULT", "GENECARRIER"];
+    let scopes = all_scopes();
+    let every: Vec<&str> = scopes.iter().map(|scope| &**scope).collect();
+    for (who, slug) in [("the owner", "alex"), ("a guardian of an adult", "carmen")] {
+        let mut e = Env::new().await?;
+        e.pid = e.family.profile(slug);
+        genome(&e).await?;
+        if slug == "carmen" {
+            e.guardian(&every).await?;
+        }
+        // the agents' switch is another consent: it opens nothing here
+        for agents in [false, true] {
+            e.genome_switches(false, agents).await?;
+            let reach = e.reach().await?;
+            assert_genome(&text(&e.archive(reach).await?), &shown, false, who);
+            let line = e.left_out(reach).await?;
+            assert!(
+                line[0].as_str().is_some_and(|line| line.contains("switch")),
+                "{who}: the manifest names the switch: {line}"
+            );
+        }
+        e.genome_switches(true, false).await?;
+        let reach = e.reach().await?;
+        assert_genome(&text(&e.archive(reach).await?), &all, true, who);
+        assert_eq!(e.left_out(reach).await?, Value::Null, "{who}: nothing is left out");
+    }
+    Ok(())
+}
+
+/// The file route opens a genome file with read:genome_raw only, and so does the archive.
+#[tokio::test]
+async fn an_export_holds_a_genome_file_only_for_a_grant_that_opens_it_in_the_app() -> R {
+    let e = Env::new().await?;
+    genome(&e).await?;
+    e.genome_switches(true, true).await?;
+    let sensitive = e.guardian(&[&PLAIN[..], &["read:sensitive"]].concat()).await?;
+    let all = ["GENEOPEN", "GENESENSITIVE", "GENEADULT", "GENECARRIER"];
+    assert_genome(
+        &text(&e.archive(sensitive).await?),
+        &all,
+        false,
+        "without read:genome_raw",
+    );
+    let raw = e
+        .guardian(&[&PLAIN[..], &["read:sensitive", "read:genome_raw"]].concat())
+        .await?;
+    assert_genome(&text(&e.archive(raw).await?), &all, true, "with read:genome_raw");
+    Ok(())
+}
+
+/// The line about the switch comes from the switch and the genome data, never from a finding. Without
+/// genome data the archive is as before, with the switch in its first state, which is off.
+#[tokio::test]
+async fn an_export_says_the_genome_switch_is_off_without_saying_what_the_genome_holds() -> R {
+    let logged = async |e: &Env, reach: ExportReach| -> anyhow::Result<Value> {
+        let archive = e.archive(reach).await?;
+        let rows: Vec<Value> = archive["ownhealth/audit_event.ndjson"]
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect::<Result<_, _>>()?;
+        let row = rows.into_iter().find(|row| row["action"] == "search");
+        Ok(row.map_or(Value::Null, |row| row["withheld"].clone()))
+    };
+    let withheld = json!({"sensitive": 2, "by_scope": ["sensitive"]});
+    let mut lines = Vec::new();
+    for findings in [&FINDINGS[..1], &FINDINGS[..]] {
+        let mut e = Env::new().await?;
+        e.pid = e.family.profile("alex");
+        let mut c = e.db.pool.acquire().await?;
+        write_audit(
+            &mut c,
+            &AuditEvent {
+                profile_id: Some(e.pid),
+                withheld: Some(withheld.clone()),
+                ..AuditEvent::new("user", "ui", "search")
+            },
+        )
+        .await?;
+        drop(c);
+        let owner = e.reach().await?;
+        assert_eq!(e.left_out(owner).await?, Value::Null, "no genome data, no line");
+        assert_eq!(
+            logged(&e, owner).await?,
+            withheld,
+            "no genome data, the counts are as before"
+        );
+        genome_with(&e, findings).await?;
+        assert_eq!(
+            logged(&e, owner).await?,
+            json!({"sensitive": 0, "by_scope": []}),
+            "a count would tell that there is a sensitive result"
+        );
+        lines.push(e.left_out(owner).await?);
+    }
+    assert!(lines[0][0].is_string(), "the line is there without a sensitive finding");
+    assert_eq!(lines[0], lines[1], "the line is the same with one");
+
+    // a genome file nothing was read from: only a grant that could open it is told
+    let e = Env::new().await?;
+    let sha = e
+        .blobs
+        .put_bytes(BlobOwner::Profile(e.pid), b"{\"synthetic\": \"unread genome\"}")?;
+    sqlx::query(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, status) \
+         values ($1, $2, decode($3, 'hex'), 'Synthetic unread.json', 'application/json', 30, 'genomics', 'active')",
+    )
+    .bind(e.family.household_id)
+    .bind(e.pid)
+    .bind(&sha)
+    .execute(&e.db.pool)
+    .await?;
+    let plain = e.guardian(&PLAIN).await?;
+    assert_eq!(e.left_out(plain).await?, Value::Null, "a plain grant is not told");
+    let reads = e
+        .guardian(&[&PLAIN[..], &["read:sensitive", "read:genome_raw"]].concat())
+        .await?;
+    assert_eq!(e.left_out(reads).await?, lines[0], "a grant that could open it");
+    assert!(
+        !text(&e.archive(reads).await?).contains("unread"),
+        "the file stays out with the switch off"
+    );
+    e.genome_switches(true, false).await?;
+    let reads = e.reach().await?;
+    assert!(
+        text(&e.archive(reads).await?).contains("unread genome"),
+        "the switch opens it"
     );
     Ok(())
 }
