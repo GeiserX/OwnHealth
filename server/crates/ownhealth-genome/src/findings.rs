@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::carrier::{FileFacts, has_unknown_phase};
 use crate::clinvar::PLP_CATEGORIES;
 use crate::is_unread;
-use crate::pgx_result::{PgxResult, any_differ};
+use crate::pgx_result::{PgxResult, any_differ, one_spelling};
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
@@ -834,8 +834,8 @@ fn guidance_matches_call(source: &FindingRow, winner: &FindingRow, own: bool) ->
 }
 
 fn same_phenotype(a: &FindingRow, b: &FindingRow) -> bool {
-    a.phenotype.as_deref().unwrap_or_default().to_lowercase()
-        == b.phenotype.as_deref().unwrap_or_default().to_lowercase()
+    let word = |r: &FindingRow| one_spelling(&r.phenotype.as_deref().unwrap_or_default().to_lowercase());
+    word(a) == word(b)
 }
 
 /// 1 for a guidance entry with a text that can be quoted, else 0: a missing, empty or blank text says nothing.

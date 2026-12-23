@@ -783,3 +783,38 @@ async fn a_phenotype_without_a_score_agrees_with_the_same_phenotype() -> R {
     }
     Ok(())
 }
+
+/// "Metaboliser" and "metabolizer" are one word. Two files that differ only there give one result with its usual
+/// text, whichever file came first and whichever answers, and either spelling finds the CPIC text. A result that
+/// really differs is still a disagreement.
+#[tokio::test]
+async fn another_spelling_of_the_phenotype_is_no_disagreement() -> R {
+    let of = |phenotype: &str, confidence: &str| [result("CYP2C19", "*1/*1", phenotype, None, confidence)];
+    let texts = |out: &Value| guidance(out).iter().map(|g| g["quote"].clone()).collect::<Vec<_>>();
+    let usual = texts(&check_of("alex", "clopidogrel", "en", &[&of("Normal Metabolizer", "high")]).await?);
+    assert!(!usual.is_empty());
+    let alone = check_of("alex", "clopidogrel", "en", &[&of("Normal Metaboliser", "high")]).await?;
+    assert_eq!(texts(&alone), usual, "{alone}");
+    for (high, medium) in [
+        ("Normal Metabolizer", "Normal Metaboliser"),
+        ("Normal Metaboliser", "Normal Metabolizer"),
+    ] {
+        let (a, b) = (of(high, "high"), of(medium, "medium"));
+        for files in [[&a[..], &b[..]], [&b[..], &a[..]]] {
+            let out = check_of("alex", "clopidogrel", "en", &files).await?;
+            let rows = pgx_rows(&out, "CYP2C19");
+            assert_eq!(rows.len(), 1, "{out}");
+            assert_eq!(rows[0]["phenotype"], high, "{out}");
+            assert!(!notes(&out).contains("disagree"), "{out}");
+            assert_eq!(texts(&out), usual, "{out}");
+        }
+        let poor = [result("CYP2C19", "*2/*2", "Poor Metaboliser", None, "medium")];
+        for files in [[&a[..], &poor[..]], [&poor[..], &a[..]]] {
+            let out = check_of("alex", "clopidogrel", "en", &files).await?;
+            assert_eq!(pgx_rows(&out, "CYP2C19").len(), 2, "{out}");
+            assert!(notes(&out).contains("disagree"), "{out}");
+            assert_ne!(texts(&out), usual, "{out}");
+        }
+    }
+    Ok(())
+}

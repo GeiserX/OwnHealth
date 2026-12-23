@@ -6,6 +6,7 @@ use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
 
 use super::{Answer, Call, ToolResult, ToolSpec, source};
+use crate::gate::genome_gate;
 use crate::redact;
 use crate::v2_contract;
 
@@ -214,6 +215,11 @@ pub async fn resolve_source(call: &mut Call<'_>, id: &str) -> ToolResult<Answer>
         .find(|p| v2_contract::profile_source(secret, call.principal, p.profile.id) == id)
         .ok_or_else(source::unknown)?;
 
+    // whether the minor rule applies to this person, as in every other answer about them. The call itself gets no
+    // profile, because the answer names the person by an opaque handle.
+    let majority = access::majority(&mut *call.conn, perm.profile.household_id).await?;
+    let minor = genome_gate(&perm, access::today(), majority).minor && perm.has("read:genome");
+
     let printed = identity(call, &perm)?;
     let data = Map::from_iter([
         ("src_id".into(), json!(id)),
@@ -225,6 +231,7 @@ pub async fn resolve_source(call: &mut Call<'_>, id: &str) -> ToolResult<Answer>
     answer.profile_slug = Some(v2_contract::profile_handle(secret, call.principal, &perm));
     answer.audit_profile_id = Some(perm.profile.id);
     answer.audit_resources = Some(("profile", vec![perm.profile.id.to_string()]));
+    answer.withheld = Some(json!({"minor_rule": i64::from(minor)}));
     answer.prune = false;
     Ok(answer)
 }

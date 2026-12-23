@@ -52,6 +52,9 @@ const FACTS_BASELINE: &str = "ownhealth:facts_file";
 /// when only withdrawn findings named it: after a restore it is still compared as absent before
 /// rather than against the intervening release's classification in `clinvar_carried`.
 const ABSENT_BASELINE: &str = "ownhealth:absent";
+/// Stands for the chromosome of a frozen baseline row without a place that only findings kept back from a minor hold.
+/// The findings that show are compared as if the row were gone. Once the person is of age it counts for everyone.
+const KEPT_BACK_PLACE: &str = "ownhealth:kept_back";
 
 #[derive(Clone)]
 struct BaselineRow {
@@ -59,6 +62,8 @@ struct BaselineRow {
     stars: i16,
     release_date: Option<NaiveDate>,
     site: Option<(String, i64, String, String)>,
+    /// See [`KEPT_BACK_PLACE`].
+    kept_back: bool,
 }
 
 struct SnapshotRow {
@@ -917,9 +922,10 @@ async fn diff_dataset(
         !minor || ds.vcf.is_some() || here.peek().is_none() || here.any(|s| !s.kept_back())
     };
     let own_baseline = |b: &&BaselineRow| {
-        b.site.as_ref().is_none_or(|(chrom, pos, r, a)| {
-            contig_rank(chrom).is_none_or(|rank| own_alleles((rank, *pos), &trim_alleles(r, a)))
-        })
+        !(minor && b.kept_back)
+            && b.site.as_ref().is_none_or(|(chrom, pos, r, a)| {
+                contig_rank(chrom).is_none_or(|rank| own_alleles((rank, *pos), &trim_alleles(r, a)))
+            })
     };
     let label = format!("the calls VCF of dataset {}", ds.id);
     let (store, vcf, owner) = (blobs.clone(), ds.vcf.clone(), BlobOwner::Profile(ds.profile_id));
@@ -1022,6 +1028,7 @@ async fn diff_dataset(
                     stars,
                     release_date: Some(release_date),
                     site,
+                    kept_back: false,
                 },
             )
         },
@@ -1048,6 +1055,7 @@ async fn diff_dataset(
     .into_iter()
     .map(
         |(v, significance, stars, release_date, chrom, pos, ref_allele, alt_allele)| {
+            let kept_back = chrom.as_deref() == Some(KEPT_BACK_PLACE);
             let site = match (chrom, pos, ref_allele, alt_allele) {
                 (Some(c), Some(p), Some(r), Some(a)) => Some((c, p, r, a)),
                 _ => None,
@@ -1059,6 +1067,7 @@ async fn diff_dataset(
                     stars,
                     release_date,
                     site,
+                    kept_back,
                 },
             )
         },
@@ -1115,6 +1124,7 @@ async fn diff_dataset(
             let frozen_row = match baseline {
                 Some(b) => BaselineRow {
                     site: b.site.clone().or(Some(site)),
+                    kept_back: false,
                     ..b.clone()
                 },
                 None if first_run => BaselineRow {
@@ -1122,12 +1132,14 @@ async fn diff_dataset(
                     stars: 0,
                     release_date: None,
                     site: Some(site),
+                    kept_back: false,
                 },
                 None => BaselineRow {
                     significance: ABSENT_BASELINE.into(),
                     stars: 0,
                     release_date: prev_date,
                     site: Some(site),
+                    kept_back: false,
                 },
             };
             next_frozen.insert(c.variation_id, frozen_row);
@@ -1294,6 +1306,7 @@ async fn diff_dataset(
     // behaves as if the release had not happened. Active findings keep normal removal otherwise.
     let by_allele_only: Vec<&FactSite> = sites.iter().filter(|s| s.variation_id.is_none()).collect();
     let shown_by_allele_only = minor && by_allele_only.iter().any(|s| !s.kept_back());
+    let any_withdrawn_allele_only = by_allele_only.iter().any(|s| s.withdrawn);
     let has_withdrawn_allele_only = deciding(by_allele_only, minor, true).iter().any(|s| s.withdrawn);
     for (vid, baseline) in &prev_carried {
         if seen.contains(vid) || next_frozen.contains_key(vid) {
@@ -1319,6 +1332,21 @@ async fn diff_dataset(
             || (baseline.site.is_none() && named.is_empty() && has_withdrawn_allele_only)
         {
             next_frozen.insert(*vid, baseline.clone());
+        } else if shown_by_allele_only && baseline.site.is_none() {
+            // What an adult's comparison keeps. It is marked, so nothing that shows to the minor's guardians uses it,
+            // and a change is told after the person comes of age.
+            let mut named = sites.iter().filter(|s| s.variation_id == Some(*vid)).peekable();
+            if (named.peek().is_none() && any_withdrawn_allele_only)
+                || (named.peek().is_some() && named.all(|s| s.withdrawn))
+            {
+                next_frozen.insert(
+                    *vid,
+                    BaselineRow {
+                        kept_back: true,
+                        ..baseline.clone()
+                    },
+                );
+            }
         }
     }
     // On a dataset's first comparison, an exclusively-withdrawn finding whose VariationID is
@@ -1346,6 +1374,7 @@ async fn diff_dataset(
                         stars: 0,
                         release_date: None,
                         site: Some((s.chrom.clone(), s.key.1, s.alleles.0.clone(), s.alleles.1.clone())),
+                        kept_back: false,
                     },
                 );
             }
@@ -1418,7 +1447,7 @@ async fn diff_dataset(
                     f_alts.push(Some(a));
                 }
                 None => {
-                    f_chroms.push(None);
+                    f_chroms.push(row.kept_back.then(|| KEPT_BACK_PLACE.to_string()));
                     f_positions.push(None);
                     f_refs.push(None);
                     f_alts.push(None);
@@ -1512,15 +1541,21 @@ pub async fn shown_to_a_minor(conn: &mut PgConnection, findings: &[Uuid]) -> Res
 /// (#561), so it does not show: not in a list, a count or a decision. This is decided on each read and
 /// nothing stored changes, so the alert shows once the person is of age. It also shows when another
 /// current file of the person has the same change and the rule lets that one show, as the list of changes
-/// does; no second alert is raised for it. An alert of an adult always shows.
-pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &Profile) -> Result<Option<Value>> {
+/// does; no second alert is raised for it. It then tells of that change alone: its id, release, words and file,
+/// whatever the stored alert says. An alert of an adult always shows. The second value is the file to name.
+pub async fn alert_shown(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    profile: &Profile,
+) -> Result<Option<(Value, Option<Uuid>)>> {
     let aom = majority(&mut *conn, profile.household_id).await?;
     let minor = profile.is_minor(today(), aom);
     if !minor && item.payload["withheld"] != true {
-        return Ok(Some(item.payload.clone()));
+        return Ok(Some((item.payload.clone(), item.document_id)));
     }
-    let event: Option<(Uuid, bool, bool)> = sqlx::query_as(
-        "select o.id, o.sensitive, d.assay in ('chip', 'chip_imputed') from genome_event e \
+    let event: Option<(Uuid, bool, bool, Option<String>, String, Option<Uuid>)> = sqlx::query_as(
+        "select o.id, o.sensitive, d.assay in ('chip', 'chip_imputed'), o.release_from, o.release_to, d.document_id \
+         from genome_event e \
          join genome_event o on o.profile_id = e.profile_id and o.variation_id = e.variation_id \
          and o.release_to = e.release_to join genome_dataset d on d.id = o.dataset_id \
          where e.id = $1 and e.profile_id = $2 and (o.id = e.id or (o.alerted and d.status = 'current' \
@@ -1534,9 +1569,21 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
     .fetch_optional(&mut *conn)
     .await?;
     let mut payload = item.payload.clone();
-    let Some((id, sensitive, unconfirmed)) = event else {
-        return Ok((!minor).then_some(payload));
+    let Some((id, sensitive, unconfirmed, release_from, release_to, document)) = event else {
+        return Ok((!minor).then_some((payload, item.document_id)));
     };
+    // Only a minor's alert can show another event than its own: its own is kept back, so nothing of it is told.
+    if item.ref_id != Some(id) {
+        let mut payload = json!({
+            "event_id": id,
+            "withheld": false,
+            "unconfirmed": unconfirmed,
+            "release_from": release_from,
+            "release_to": release_to,
+        });
+        with_summaries(&mut payload, false, unconfirmed);
+        return Ok(Some((payload, document)));
+    }
     // Worded as withheld because the rule kept it back: from now on only the switch withholds it. The age of
     // majority is a setting, so the day the alert was raised cannot say whether the rule applied then. An
     // adult's alert about a sensitive change keeps the words it was raised with.
@@ -1547,7 +1594,7 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
         payload["unconfirmed"] = json!(unconfirmed);
         with_summaries(&mut payload, false, unconfirmed);
     }
-    Ok(Some(payload))
+    Ok(Some((payload, item.document_id)))
 }
 
 /// Before a genome file is retracted: each open ClinVar alert raised through that file moves to the

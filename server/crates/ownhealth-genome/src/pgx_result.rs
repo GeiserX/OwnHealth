@@ -39,11 +39,16 @@ fn star(allele: &str) -> Option<String> {
     })
 }
 
-/// `v` in lower case, without the gene's name in front.
+/// The one spelling of a phenotype in lower case, for every comparison: files write "metabolizer" or "metaboliser".
+pub fn one_spelling(phenotype: &str) -> String {
+    phenotype.replace("metaboliser", "metabolizer")
+}
+
+/// `v` in lower case and one spelling, without the gene's name in front.
 fn bare(gene: &str, v: Option<&str>) -> Option<String> {
     let v = v?.trim().to_lowercase();
     let v = v.strip_prefix(&gene.to_lowercase()).unwrap_or(&v).trim();
-    (!v.is_empty()).then(|| v.to_string())
+    (!v.is_empty()).then(|| one_spelling(v))
 }
 
 /// The phenotype that CPIC gives an activity score, for the genes it looks up by score.
@@ -142,6 +147,7 @@ mod tests {
         let a = r("Normal Metabolizer", Some(2.0), "*1/*2");
         for b in [
             r("CYP2D6 normal metabolizer", Some(2.0), "*2|*1"),
+            r("Normal Metaboliser", Some(2.0), "*1/*2"),
             r("Normal Metabolizer", Some(2.0), "CYP2D6 *2A/*1.001"),
             r("Normal Metabolizer", Some(2.0), "Reference/Reference"),
             r("Normal Metabolizer", None, "*1/*2"),
@@ -157,6 +163,7 @@ mod tests {
         let a = r("Normal Metabolizer", Some(2.0), "*1/*2");
         for b in [
             r("Poor Metabolizer", None, ""),
+            r("Poor Metaboliser", None, ""),
             r("Normal Metabolizer", Some(1.5), "*1/*2"),
             r("Normal Metabolizer", Some(2.0), "*1/*1"),
             r("Normal Metabolizer", None, "*1x2/*2"),

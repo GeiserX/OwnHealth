@@ -1051,3 +1051,174 @@ async fn a_source_opened_by_its_id_follows_the_household_s_age_of_majority() -> 
     assert_eq!(rule().await?, 0, "{found}");
     Ok(())
 }
+
+/// The arguments of a call can name the source or the id of a genome result. For a minor the page, the agent and the
+/// archive name none, hidden or not. Other arguments stay, an adult's entries stay whole, and so does the stored log.
+#[tokio::test]
+async fn the_log_of_a_child_names_no_genome_id_in_the_arguments() -> R {
+    let e = env().await?;
+    e.child(false).await?;
+    let entries = [
+        ("get_source", "src_id=src_g_0123456789_abcdefgh", "src_id=…"),
+        ("get_source", "src_id=src_gd_abcdefgh", "src_id=…"),
+        (
+            "propose_change",
+            "based_on=src_abcdefgh,src_g_0123456789_abcdefgh,src_gd_abcdefgh kind=note",
+            "based_on=src_abcdefgh,… kind=note",
+        ),
+        ("get_labs", "ids=f_0123456789abcdef limit=5", "ids=… limit=5"),
+        ("get_labs", "alias=hdl limit=5", "alias=hdl limit=5"),
+    ];
+    let whole: Vec<&str> = entries.iter().map(|(_, args, _)| *args).collect();
+    let cut: Vec<&str> = entries.iter().map(|(_, _, args)| *args).collect();
+    for (who, shown) in [("lucia", &cut), ("alex", &whole)] {
+        let mut c = e.db.pool.acquire().await?;
+        for (tool, args, _) in entries {
+            let entry = AuditEvent {
+                actor_id: Some(e.fam.user("alex")),
+                tool: Some(tool.into()),
+                profile_id: Some(e.fam.profile(who)),
+                args_summary: Some(args.into()),
+                client: Some("made-up".into()),
+                ..AuditEvent::new("token", "mcp", "read")
+            };
+            write_audit(&mut c, &entry).await?;
+        }
+        drop(c);
+        let args = |rows: &[Value]| -> Vec<String> {
+            let own = |x: &&Value| x["actor_kind"] == "token" && x["args_summary"].is_string();
+            let args = rows.iter().filter(own).filter_map(|x| x["args_summary"].as_str());
+            args.map(str::to_string).collect()
+        };
+        let (status, page) = e
+            .app("alex", None, &format!("/api/audit?limit=500&profile={who}"))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let mut on_the_page = args(page["items"].as_array().map(Vec::as_slice).unwrap_or_default());
+        on_the_page.reverse();
+        assert_eq!(on_the_page, *shown, "{who}");
+
+        let uri = format!("ownhealth://profile/{who}/access-log");
+        let said = e.agent("resources/read", &uri, json!({"uri": uri})).await?.to_string();
+        assert!(said.contains("get_source"), "{who}: {said}");
+        for id in ["src_g_", "src_gd_", "f_0123456789abcdef"] {
+            assert!(!said.contains(id), "{who}: {said}");
+        }
+
+        let archive = e.archive(who).await?;
+        let log = archive.iter().find(|(file, _)| file == "ownhealth/audit_event.ndjson");
+        let mut in_the_archive = args(log.map(|(_, rows)| rows.as_slice()).unwrap_or_default());
+        in_the_archive.retain(|args| shown.contains(&args.as_str()));
+        assert_eq!(in_the_archive.len(), shown.len(), "{who}: {log:?}");
+        if who == "lucia" {
+            let text = json!(log).to_string();
+            assert!(!text.contains("src_g_") && !text.contains("src_gd_"), "{text}");
+        }
+        let stored: Vec<String> = sqlx::query_scalar(
+            "select args_summary from audit_event where profile_id = $1 and client = 'made-up' order by id",
+        )
+        .bind(e.fam.profile(who))
+        .fetch_all(&e.db.pool)
+        .await?;
+        assert_eq!(stored, whole, "{who}");
+    }
+
+    // a call of today, for a result that shows
+    let query = json!({"profile": "lucia", "gene": "TPMT"});
+    let found = e.tool("get_genome_findings", query).await?;
+    let mut ids = Vec::new();
+    values_of(&found, "src", &mut ids);
+    let id = ids.iter().find_map(Value::as_str).unwrap_or_default();
+    assert!(id.starts_with("src_g_"), "{found}");
+    e.tool("get_source", json!({"src_id": id})).await?;
+    let (_, page) = e.app("alex", None, "/api/audit?limit=500&profile=lucia").await?;
+    assert_eq!(page["items"][0]["args_summary"], "src_id=…", "{page}");
+    assert!(!page.to_string().contains(id), "{page}");
+    Ok(())
+}
+
+/// The source of a person's own entry in the list of profiles says too whether the minor rule applies. The answer
+/// still names the person by the handle of that list.
+#[tokio::test]
+async fn the_source_of_a_profile_says_whether_the_rule_applies() -> R {
+    let e = env().await?;
+    let listed = e.tool("list_profiles", json!({})).await?;
+    let rows = listed["data"]["profiles"].as_array().cloned().unwrap_or_default();
+    for (who, applies) in [("lucia", 1), ("alex", 0)] {
+        let name: String = sqlx::query_scalar("select display_name from profile where id = $1")
+            .bind(e.fam.profile(who))
+            .fetch_one(&e.db.pool)
+            .await?;
+        let row = rows
+            .iter()
+            .find(|r| r["label"]["text"] == name)
+            .cloned()
+            .unwrap_or_default();
+        assert!(row["src"].is_string(), "{who}: {listed}");
+        let source = e.tool("get_source", json!({"src_id": row["src"]})).await?;
+        assert_eq!(source["data"]["kind"], "profile_identity", "{source}");
+        assert_eq!(source["withheld"]["minor_rule"], applies, "{who}: {source}");
+        assert_eq!(source["profile"], row["profile"], "{who}: {source}");
+    }
+    Ok(())
+}
+
+/// An alert was stored with open words, and its change was hidden later. Older versions can have left it so. Without
+/// another reading of the change nothing shows. With one, the alert tells of that one alone.
+#[tokio::test]
+async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows() -> R {
+    let e = env().await?;
+    e.child(false).await?;
+    let own = e.event("lucia", "").await?;
+    let alert = e.alert(own, false).await?;
+    assert_eq!(e.alerts("lucia").await?, [CHANGED]);
+    sqlx::query("update genome_event set sensitive = true where id = $1")
+        .bind(own)
+        .execute(&e.db.pool)
+        .await?;
+    // the alert names another file than the change that will show
+    sqlx::query("update review_item set document_id = null where id = $1")
+        .bind(alert)
+        .execute(&e.db.pool)
+        .await?;
+    let stored = async || -> anyhow::Result<Value> {
+        let row = sqlx::query_scalar("select to_jsonb(r) from review_item r where id = $1");
+        Ok(row.bind(alert).fetch_one(&e.db.pool).await?)
+    };
+    let before = stored().await?;
+    assert_eq!(before["payload"]["withheld"], false);
+    let uri = format!("/api/review/{alert}");
+    assert_eq!(e.alerts("lucia").await?, Vec::<String>::new());
+    assert_eq!(e.app("alex", None, &uri).await?.0, StatusCode::NOT_FOUND);
+
+    let other = e.event("lucia", "").await?;
+    let document: Uuid = sqlx::query_scalar(
+        "update genome_event e set release_from = '2026-09-07' from genome_dataset d \
+         where e.id = $1 and d.id = e.dataset_id returning d.document_id",
+    )
+    .bind(other)
+    .fetch_one(&e.db.pool)
+    .await?;
+    assert_eq!(e.alerts("lucia").await?, [CHANGED]);
+    let (_, one) = e.app("alex", None, &uri).await?;
+    let (_, list) = e
+        .app(
+            "alex",
+            None,
+            "/api/review?status=open&profile=lucia&kind=genome_reinterpretation",
+        )
+        .await?;
+    for item in [&one, &list["items"][0]] {
+        assert!(!item.to_string().contains(&own.to_string()), "{item}");
+        assert_eq!(item["document_id"], json!(document), "{item}");
+        let told = ["event_id", "withheld", "unconfirmed", "release_from", "release_to"].map(|k| &item["payload"][k]);
+        assert_eq!(
+            json!(told),
+            json!([other, false, false, "2026-09-07", "2026-10-12"]),
+            "{item}"
+        );
+    }
+    assert!(!format!("{:?}", e.archive("lucia").await?).contains(&own.to_string()));
+    assert_eq!(stored().await?, before);
+    Ok(())
+}

@@ -6067,7 +6067,7 @@ export const dict = {
 		gen_grid_d: "Un recuadro por cada gen que CPIC relaciona con un medicamento: el resultado, o por qué no lo hay.",
 		gen_q_none: "Ningún hallazgo ni ficha de gen de esta página menciona {gene}.",
 		gen_grid_no_finding: "analizado · sin resultado en el archivo",
-		gen_grid_not_shown: "sin resultado que mostrar",
+		gen_grid_not_shown: "ningún resultado mostrado",
 		gen_grid_not_assessed: "no evaluado",
 		gen_grid_not_in_map: "no hay información de cobertura para este gen",
 		gen_grid_withheld: "oculto",

@@ -205,10 +205,11 @@ async fn item_out(
             .profile_id
             .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
     {
-        let Some(payload) = alert_shown(conn, item, &perm.profile).await? else {
+        let Some((payload, document)) = alert_shown(conn, item, &perm.profile).await? else {
             return Ok(None);
         };
         out.insert("payload".into(), payload);
+        out.insert("document_id".into(), json!(document));
     }
     // the error of a minor's failed genome import names no single fact, as in GET /api/jobs (#561)
     if item.kind == "job_failed"

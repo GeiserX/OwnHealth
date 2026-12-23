@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::engine::{Finding, casefold, drug_key, evaluate, iso, med_drug, str_of};
+use crate::engine::{Finding, casefold, drug_key, evaluate, iso, med_drug, phen, str_of};
 use crate::genome;
 use crate::num::{self, dec, num};
 use crate::pack::{P, Pack, cpic_snapshot, load_pack, text};
@@ -197,7 +197,7 @@ fn norm_value(gene: &str, v: Option<&str>) -> String {
     if v.to_uppercase().starts_with(&gene.to_uppercase()) {
         v = v.get(gene.len()..).unwrap_or_default();
     }
-    casefold(v).trim().to_string()
+    phen(Some(v))
 }
 
 #[derive(Debug, Clone)]

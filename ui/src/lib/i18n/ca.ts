@@ -2558,7 +2558,7 @@ export const ca: Table = {
 	gen_grid_d: "Un requadre per cada gen que CPIC relaciona amb un medicament: el resultat, o per què no n'hi ha.",
 	gen_q_none: "Cap troballa ni fitxa de gen d'aquesta pàgina esmenta {gene}.",
 	gen_grid_no_finding: "analitzat · sense resultat al fitxer",
-	gen_grid_not_shown: "sense resultat per mostrar",
+	gen_grid_not_shown: "cap resultat mostrat",
 	gen_grid_not_assessed: "no avaluat",
 	gen_grid_not_in_map: "no hi ha informació de cobertura per a aquest gen",
 	gen_grid_withheld: "ocult",

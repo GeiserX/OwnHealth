@@ -2782,6 +2782,11 @@ struct Story<'a> {
 impl Story<'_> {
     /// What the child's guardian can see: each change with whether it raised an alert.
     async fn changes(&self) -> anyhow::Result<Vec<Value>> {
+        self.changes_of(None).await
+    }
+
+    /// The same for a person who comes of age before release `grown`: then every change shows.
+    async fn changes_of(&self, grown: Option<usize>) -> anyhow::Result<Vec<Value>> {
         let e = env().await?;
         let mut c = e.conn().await?;
         let lucia = e.profile("lucia");
@@ -2799,6 +2804,12 @@ impl Story<'_> {
         .await?;
         assert_eq!(json!(shows), json!([self.shown["id"]]));
         for (n, rows) in self.releases.iter().enumerate() {
+            if grown == Some(n) {
+                sqlx::query("update profile set birth_date = (now() - interval '30 years')::date where id = $1")
+                    .bind(lucia)
+                    .execute(&mut *c)
+                    .await?;
+            }
             if let Some((fact, from, to)) = &self.away {
                 let id = fact["id"].as_str().unwrap_or_default();
                 if n == *from {
@@ -2827,9 +2838,10 @@ impl Story<'_> {
         Ok(sqlx::query_scalar(
             "select jsonb_build_object('to', e.release_to, 'kind', e.kind, 'old', e.old, 'alerted', e.alerted, \
              'item', exists (select 1 from review_item r where r.ref_id = e.id)) from genome_event e \
-             where e.profile_id = $1 and not (e.sensitive or e.adult_onset or e.carrier) order by e.release_to",
+             where e.profile_id = $1 and ($2 or not (e.sensitive or e.adult_onset or e.carrier)) order by e.release_to",
         )
         .bind(lucia)
+        .bind(grown.is_some())
         .fetch_all(&mut *c)
         .await?)
     }
@@ -2972,6 +2984,45 @@ async fn a_withdrawn_finding_kept_back_holds_no_record_without_a_place() -> R {
         story.kept_back = Some(other.clone());
         story.away = Some((other, 1, 99));
         assert_eq!(story.changes().await?, alone);
+    }
+    Ok(())
+}
+
+/// The same record, and the finding that is kept back is withdrawn while two releases omit it. What the comparison
+/// knew before stays on file without showing: the guardians see what they would see without that finding, after every
+/// release. When the person is of age and the finding is restored, the change since then is told.
+#[tokio::test]
+async fn a_change_during_the_withdrawal_of_a_finding_kept_back_is_told_once_the_person_is_of_age() -> R {
+    let story = |kept_back: Option<Value>, back: usize, last: usize| Story {
+        shown: made_up("pgx", DPYD_REF, None),
+        away: kept_back.clone().map(|f| (f, 1, back)),
+        kept_back,
+        releases: vec![
+            dpyd("Pathogenic", MULTI),
+            without_dpyd(),
+            without_dpyd(),
+            dpyd("Uncertain_significance", MULTI),
+            dpyd("Pathogenic", MULTI),
+        ]
+        .into_iter()
+        .take(last)
+        .collect(),
+        no_place: true,
+    };
+    for other in [
+        made_up("carrier", DPYD_OTHER, None),
+        made_up("carrier", DPYD_REF, Some(900040)),
+    ] {
+        for last in 1..=5 {
+            let alone = story(None, 99, last).changes().await?;
+            for back in [3, 99] {
+                let seen = story(Some(other.clone()), back, last).changes().await?;
+                assert_eq!(seen, alone, "after release {last}, restored before {back}");
+            }
+        }
+        let grown = story(Some(other.clone()), 3, 4).changes_of(Some(3)).await?;
+        let later = told(&grown).last().copied();
+        assert_eq!(later, Some(("2026-10-26", "downgraded_from_plp", true)), "{grown:?}");
     }
     Ok(())
 }

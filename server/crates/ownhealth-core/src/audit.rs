@@ -5,9 +5,11 @@
 //! `hash_arg` so the log never says what was searched.
 
 use std::net::IpAddr;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
+use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -30,16 +32,30 @@ const ANSWERS_WITH_GENOME: [&str; 9] = [
     "POST /api/profiles/export",
 ];
 
+/// The ids of genome results, sources and files in the arguments of a call, one or a list of them. The arguments are
+/// cut to a length, so the last id can be short.
+#[allow(clippy::unwrap_used)]
+// The pattern is a source literal.
+static GENOME_IDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:src_gd?(?:_\w*)?|f_[0-9a-f]+)\b(?:,(?:src_gd?(?:_\w*)?|f_[0-9a-f]+)\b)*").unwrap()
+});
+
 /// A log entry of a minor as it shows (#561). The entries are from every version of the app, and an old one can
 /// hold the number or the id of a result that the minor rule hides. So an entry about genome results shows no
 /// count, id or source, whether a result is hidden or not, and no other entry names a genome source or says what
-/// the rule kept back. The stored log keeps everything. `resource_type` is passed because not every view shows it.
+/// the rule kept back. In the arguments, every id of a genome result or source reads as `…`, hidden or not. The
+/// stored log keeps everything. `resource_type` is passed because not every view shows it.
 pub fn show_for_a_minor(entry: &mut Value, resource_type: Option<&str>) {
     let genome = resource_type.is_some_and(|t| t.starts_with("genome") || t == "src")
         || entry["action"] == "resources/read"
         || entry["tool"]
             .as_str()
             .is_some_and(|t| t.contains("genome") || ANSWERS_WITH_GENOME.contains(&t));
+    if let Some(args) = entry.get_mut("args_summary")
+        && let Some(text) = args.as_str()
+    {
+        *args = json!(GENOME_IDS.replace_all(text, "…"));
+    }
     if genome {
         for (key, nothing) in [
             ("resource_ids", json!([])),
@@ -439,6 +455,31 @@ async fn read_chain(conn: &mut PgConnection) -> Result<ChainCheck> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_arguments_of_a_minor_s_entry_name_no_genome_id() {
+        for (stored, shown) in [
+            ("src_id=src_g_0123456789_abcdefgh", "src_id=…"),
+            ("src_id=src_gd_abcdefgh", "src_id=…"),
+            ("ids=f_0123456789abcdef,src_gd_abcdefgh limit=5", "ids=… limit=5"),
+            (
+                "based_on=src_abcdefgh,src_g_a_b,doc_1,f_01",
+                "based_on=src_abcdefgh,…,doc_1,…",
+            ),
+            // a list that was cut in the middle of an id
+            ("based_on=src_abcdefgh,src_g", "based_on=src_abcdefgh,…"),
+            // other ids that only look alike
+            ("src_id=src_gabcdefg", "src_id=src_gabcdefg"),
+            ("src_id=src_gdabcdef ref=pdf_12", "src_id=src_gdabcdef ref=pdf_12"),
+            ("gene=TPMT detail=full", "gene=TPMT detail=full"),
+        ] {
+            for tool in ["get_source", "get_labs"] {
+                let mut entry = json!({"tool": tool, "action": "read", "args_summary": stored});
+                show_for_a_minor(&mut entry, None);
+                assert_eq!(entry["args_summary"], shown, "{tool}");
+            }
+        }
+    }
 
     #[test]
     fn hash_arg_hides_search_terms() {

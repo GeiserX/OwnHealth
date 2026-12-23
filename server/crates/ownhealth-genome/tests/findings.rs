@@ -1018,3 +1018,36 @@ async fn a_marker_named_only_by_the_phenotype_borrows_and_lends_nothing() -> R {
     }
     Ok(())
 }
+
+/// Two files spell one phenotype in two ways. It is one result, so the newer text is quoted for it.
+#[tokio::test]
+async fn another_spelling_of_the_phenotype_brings_the_newer_text() -> R {
+    let spelled = ["Normal Metabolizer", "Normal Metaboliser"];
+    for (older, newer) in [(spelled[0], spelled[1]), (spelled[1], spelled[0])] {
+        for older_first in [true, false] {
+            let e = env().await?;
+            let mut c = e.conn().await?;
+            let mut old = synthetic::sam_facts();
+            fact_mut(&mut old, "CYP2D6")["confidence"]["level"] = json!("high");
+            fact_mut(&mut old, "CYP2D6")["value"]["phenotype"] = json!(older);
+            let mut new = synthetic::sam_facts();
+            new["subject"]["sample_id"] = json!("RECENT");
+            new["provenance"]["db_versions"]["cpic"] = json!("2026-12");
+            fact_mut(&mut new, "CYP2D6")["confidence"]["level"] = json!("medium");
+            fact_mut(&mut new, "CYP2D6")["value"]["phenotype"] = json!(newer);
+            fact_mut(&mut new, "CYP2D6")["drug_guidance"][0]["recommendation"] = json!("Newer text");
+            let docs = if older_first { [&old, &new] } else { [&new, &old] };
+            for doc in docs {
+                e.seed(&mut c, "sam", doc, &[]).await?;
+            }
+            let found = find(&mut c, e.profile("sam"), &closed(), gene("CYP2D6")).await?;
+            let f = &found.findings[0];
+            assert_eq!(f["phenotype"], older, "{f}");
+            assert!(
+                f["drug_guidance"].to_string().contains("Newer text"),
+                "{older_first} {f}"
+            );
+        }
+    }
+    Ok(())
+}
