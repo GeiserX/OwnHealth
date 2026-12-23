@@ -6347,6 +6347,30 @@ async fn a_limit_typed_on_a_card_that_went_stale_is_never_dropped() -> R {
         let open = review::get_item(&mut tx, items[0]).await?.expect("the item");
         assert_eq!(open.status, "open", "{edit}");
     }
+
+    // a client that sends the whole range of its card back: neither the typed limit nor the typed text gives way
+    // to the other part, which is the old card's
+    set_sex(&mut tx, alex, "male").await?;
+    let (mut for_men, mut for_women) = (sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 40.0));
+    for_men["text"] = json!("<= 80");
+    for_women["text"] = json!("<= 40");
+    let sent = glucose("synthetic-stale-text", 60.0, json!([for_men, for_women]));
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "synthetic-stale-text", "urn:labnorte", &sent).await?;
+    let texted = held[0].id;
+    assert_eq!(shown_range(&mut tx, texted).await?["printed_ref_range"], "<= 80");
+    set_sex(&mut tx, alex, "female").await?;
+    assert_eq!(shown_range(&mut tx, texted).await?["printed_ref_range"], "<= 40");
+    for edit in [
+        json!({"ref_high": "40", "printed_ref_range": "<= 80"}),
+        json!({"ref_high": "80", "printed_ref_range": "<= 40"}),
+    ] {
+        let refused = review::accept(&mut tx, texted, reviewer, Some(&edit)).await;
+        assert!(
+            matches!(&refused, Err(Error::Review(why)) if why.contains("shown_range")),
+            "beside the old card's other part, {edit}: {refused:?}"
+        );
+    }
+
     // on the card as it is now, a limit of the reviewer's own stands for good
     let woman = shown_range(&mut tx, items[0]).await?;
     let edit = json!({"ref_high": "50", "shown_range": woman});

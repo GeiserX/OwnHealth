@@ -745,6 +745,14 @@ struct ShownRange {
     printed_ref_range: Option<String>,
 }
 
+/// The part of a range an edit changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeEdit {
+    Nothing,
+    Limits,
+    Text,
+}
+
 /// The answer to an edit of a range that is no longer the one its reviewer was shown.
 const RANGE_MOVED: &str = "The reference range of this result changed while it waited for review. Load the item \
     again. Then leave the limits out to keep the range it shows, or send your limits with that range as shown_range.";
@@ -818,8 +826,8 @@ impl ObservationEdit {
     ///
     /// The profile can also be corrected after the card was shown, so `now` is not what the reviewer saw.
     /// An edit that says what it saw (`shown_range`) is refused when that is no longer the range. One that
-    /// does not say it is refused when it would pass for no edit only because the range moved since the
-    /// item was queued: a limit a person typed is never dropped without a word.
+    /// does not say it is refused when what it typed against the range first queued, limits or a range
+    /// text, would not be what is stored now ([`ObservationEdit::keeps_what_was_typed`]).
     pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> Result<ObservationIn> {
         let range = (now.ref_low, now.ref_high, &now.printed_ref_range);
         let stale = self
@@ -829,7 +837,7 @@ impl ObservationEdit {
         if stale {
             return Err(Error::Review(RANGE_MOVED.into()));
         }
-        let edits_queued = self.changes_range(&obs);
+        let typed = self.range_edit(&obs);
         if !self.touches_range() {
             return Ok(obs);
         }
@@ -855,17 +863,31 @@ impl ObservationEdit {
         if obs.ref_basis.is_some() || unit_stated {
             obs.ref_basis = now.ref_basis;
         }
-        if self.shown_range.is_none() && edits_queued && !self.changes_range(&obs) {
+        if self.shown_range.is_none() && !self.keeps_what_was_typed(typed, self.range_edit(&obs)) {
             return Err(Error::Review(RANGE_MOVED.into()));
         }
         Ok(obs)
     }
 
-    /// Whether the edits give another reference limit or range text than `obs` has.
-    fn changes_range(&self, obs: &ObservationIn) -> bool {
-        changed(&self.printed_ref_range, &obs.printed_ref_range).is_some()
-            || changed(&self.ref_low, &obs.ref_low).is_some()
-            || changed(&self.ref_high, &obs.ref_high).is_some()
+    /// What the edits change of the range of `obs`. [`ObservationEdit::apply`] reads typed limits before a
+    /// typed text, so a text beside a changed limit decides nothing.
+    fn range_edit(&self, obs: &ObservationIn) -> RangeEdit {
+        if changed(&self.ref_low, &obs.ref_low).is_some() || changed(&self.ref_high, &obs.ref_high).is_some() {
+            RangeEdit::Limits
+        } else if changed(&self.printed_ref_range, &obs.printed_ref_range).is_some() {
+            RangeEdit::Text
+        } else {
+            RangeEdit::Nothing
+        }
+    }
+
+    /// Whether an edit that was `queued` against the range first queued still stores what it typed when it
+    /// is `now` against the range judged now. Limits typed that are the source's now would leave a text
+    /// sent beside them to decide, and the other way round. A cleared text takes the limits with it, so it
+    /// means the same as either.
+    fn keeps_what_was_typed(&self, queued: RangeEdit, now: RangeEdit) -> bool {
+        let clears = self.printed_ref_range == Some(None) && now != RangeEdit::Nothing;
+        queued == RangeEdit::Nothing || queued == now || clears
     }
 
     /// Whether the edits name a reference limit or the range text.
