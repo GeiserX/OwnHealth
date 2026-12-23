@@ -283,3 +283,54 @@ async fn the_couple_view_hides_a_carrier_finding_that_cites_a_withheld_site() ->
     );
     Ok(())
 }
+
+/// A child's finding with a normal label, outside the carrier category, over one copy of a variant in a gene
+/// of the carrier panel says what a carrier finding would: it is withheld until the child is an adult, and
+/// counted like any other finding the minor rule withholds. A drug-response finding in such a gene stays.
+#[tokio::test]
+async fn a_guardian_does_not_see_a_childs_carrier_state_under_another_category() -> R {
+    let e = env().await?;
+    let open = site("chr6", 26_092_913, "G", "A", "rs999000559");
+    let id = fact_id(
+        "monogenic_pathogenic",
+        "HFE",
+        open["vrs_id"].as_str().unwrap_or_default(),
+    );
+    let mut doc = genome_doc("SF-01", '1', true);
+    doc["facts"] = json!([
+        {
+            "id": id,
+            "category": "monogenic_pathogenic",
+            "gene": "HFE",
+            "variants": [open],
+            "condition": {"name": "Made-up condition", "inheritance": "AR"},
+            "summary": "SYNTHETIC-TEXT about one copy.",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        },
+        {
+            "id": fact_id("pgx", "DPYD", "DPYD"),
+            "category": "pgx",
+            "gene": "DPYD",
+            "variants": [site("chr1", 97_450_058, "C", "T", "rs3918290")],
+            "value": {"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"},
+            "summary": "A made-up drug-response call.",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        },
+    ]);
+    e.seed("lucia", &doc).await?;
+    let page = genome::overview(&e.rt, &e.person("alex"), "lucia", Some("E4"))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert!(!page.to_string().contains("SYNTHETIC-TEXT"), "{page}");
+    assert_eq!(page["withheld"], json!({"sensitive": 0, "minor_rule": 1}));
+    assert_eq!(ids(&page), [fact_id("pgx", "DPYD", "DPYD")]);
+
+    // the same file of an adult shows both
+    e.seed("alex", &doc).await?;
+    assert!(ids(&e.page("alex").await?).contains(&id.as_str()));
+    Ok(())
+}
