@@ -418,6 +418,26 @@ async fn a_missing_score_does_not_hide_two_results_that_differ() -> R {
     Ok(())
 }
 
+/// A score that contradicts its own file's phenotype is a result of its own beside a file without a score.
+#[tokio::test]
+async fn a_score_that_stands_for_another_phenotype_is_a_different_result() -> R {
+    let plain = [result("CYP2D6", "*1/*1", "Normal Metabolizer", None, "high")];
+    let odd = [result("CYP2D6", "*1/*1", "Normal Metabolizer", Some(0.0), "medium")];
+    for files in [[&plain[..], &odd[..]], [&odd[..], &plain[..]]] {
+        let out = check_of("alex", "codeine", "en", &files).await?;
+        assert_eq!(pgx_rows(&out, "CYP2D6").len(), 2, "{}", out["pgx"]);
+        assert!(notes(&out).contains("disagree on CYP2D6"), "{}", notes(&out));
+        assert_eq!(
+            quotes(&out, "Use codeine label recommended").len(),
+            0,
+            "{}",
+            out["guidance"]
+        );
+        assert_eq!(quotes(&out, "diminished analgesia").len(), 1, "{}", out["guidance"]);
+    }
+    Ok(())
+}
+
 /// Two results that both change the dose, with one confidence: both are quoted, in one order.
 #[tokio::test]
 async fn two_results_that_change_the_dose_are_both_quoted_in_one_order() -> R {
@@ -619,6 +639,24 @@ async fn the_files_own_text_for_a_normal_result_is_held_back() -> R {
         assert_eq!(shown.len(), 1, "{}", out["guidance"]);
         assert_eq!(shown[0]["results"]["CYP2D6"], pgx_rows(&out, "CYP2D6")[0]["src"]);
     }
+    Ok(())
+}
+
+/// CPIC has no text for warfarin: the results still show as different, a held-back text of the file is marked,
+/// and no note speaks of CPIC texts that lead somewhere.
+#[tokio::test]
+async fn no_note_compares_cpic_texts_where_there_are_none() -> R {
+    let mut normal = result("CYP2C9", "*1/*1", "Normal Metabolizer", Some(2.0), "high");
+    normal["drug_guidance"] =
+        json!([{"drug": "warfarin", "source": "DPWG", "level": "A", "recommendation": "Made-up text one"}]);
+    let poor = [result("CYP2C9", "*3/*3", "Poor Metabolizer", Some(0.0), "medium")];
+    let out = check_of("alex", "warfarin", "en", &[&[normal], &poor[..]]).await?;
+    let rows = pgx_rows(&out, "CYP2C9");
+    assert_eq!(rows.len(), 2, "{}", out["pgx"]);
+    assert_eq!(rows[1]["usual_dose_not_quoted"], true, "{}", out["pgx"]);
+    assert!(guidance(&out).is_empty(), "{}", out["guidance"]);
+    assert!(notes(&out).contains("disagree on CYP2C9"), "{}", notes(&out));
+    assert!(!notes(&out).contains("same CPIC text"), "{}", notes(&out));
     Ok(())
 }
 
