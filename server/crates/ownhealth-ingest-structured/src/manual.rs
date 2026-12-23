@@ -218,10 +218,16 @@ pub struct ManualCommit {
     pub warnings: Vec<ownhealth_core::acceptance::Check>,
 }
 
+/// Judge one typed value as it will be stored. Call it inside the transaction that stores the result: it
+/// first locks the profile `FOR KEY SHARE`, so a correction of sex at birth or birth date, which locks
+/// it `FOR UPDATE`, waits for that commit and its re-derivation finds the result; a correction already
+/// under way is waited for, and its values judge the result (issue 523). Imports, which hold the
+/// profile `FOR NO KEY UPDATE`, block no entry. Outside a transaction the lock ends at once.
 pub async fn prepare_manual_observation(
     conn: &mut PgConnection,
     input: &ManualBuildIn<'_>,
 ) -> Result<PreparedManualObservation> {
+    ownhealth_core::access::lock_profile_for_key_share(&mut *conn, input.profile_id).await?;
     // what is stored never depends on a recorded pregnancy (issue 517)
     let mut prepared = prepare_judged(&mut *conn, input, false).await?;
     if input.reproductive_facts {

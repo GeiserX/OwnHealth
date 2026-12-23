@@ -120,7 +120,11 @@ async fn flag_of(env: &Env, profile: Uuid, name: &str) -> anyhow::Result<Option<
 
 /// Run the queued re-derivations as a worker does, and answer the profiles they were queued for.
 async fn run_rederivations(env: &Env) -> anyhow::Result<Vec<Value>> {
-    let mut tx = env.pool().begin().await?;
+    rederive_queued(env.pool()).await
+}
+
+async fn rederive_queued(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Value>> {
+    let mut tx = pool.begin().await?;
     let queued: Vec<Value> = sqlx::query_scalar(
         "update job set state = 'done', finished_at = now(), result = '{\"pregnancy\": \"judged\"}' \
          where kind = 'normalize.rederive' and state = 'queued' returning payload->'profile_id'",
@@ -213,6 +217,250 @@ async fn correcting_the_birth_date_judges_the_stored_results_again() -> R {
     tx.commit().await?;
     assert_eq!(run_rederivations(&env).await?, vec![json!(alex)]);
     assert_eq!(flag_of(&env, alex, "Ferritin").await?.as_deref(), Some("H"));
+    Ok(())
+}
+
+const HEMOGLOBIN_RANGE: &str = "Women: 12.0 - 16.0; Men: 13.5 - 17.5";
+
+async fn backend(conn: &mut sqlx::PgConnection) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar("select pg_backend_pid()").fetch_one(conn).await?)
+}
+
+/// Wait until a backend waits for a lock that backend `holder` holds, or `task` ended without waiting.
+/// Answers the backend that waits.
+async fn waits_for<T>(
+    pool: &sqlx::PgPool,
+    holder: i32,
+    task: &tokio::task::JoinHandle<T>,
+) -> anyhow::Result<Option<i32>> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let waiting: Option<i32> = sqlx::query_scalar(
+                "select pid from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)) limit 1",
+            )
+            .bind(holder)
+            .fetch_optional(pool)
+            .await?;
+            if waiting.is_some() || task.is_finished() {
+                return Ok(waiting);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("nothing waited for backend {holder} within 30 s"))?
+}
+
+/// Correct the sex at birth of `profile` to female in `conn`, as the identity route does.
+async fn correct_to_female(conn: &mut sqlx::PgConnection, profile: Uuid) -> R {
+    let (display_name, birth_date, country) =
+        sqlx::query_as("select display_name, birth_date, country from profile where id = $1")
+            .bind(profile)
+            .fetch_one(&mut *conn)
+            .await?;
+    household::set_identity(
+        conn,
+        profile,
+        &household::Identity {
+            display_name,
+            birth_date,
+            sex_at_birth: Some("female".into()),
+            country,
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    Ok(())
+}
+
+/// The whole correction in the background: its commit, then the re-derivation it queued.
+fn correction(pool: sqlx::PgPool, profile: Uuid) -> tokio::task::JoinHandle<R> {
+    tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        correct_to_female(&mut tx, profile).await?;
+        tx.commit().await?;
+        rederive_queued(&pool).await?;
+        Ok(())
+    })
+}
+
+fn typed_hemoglobin() -> Value {
+    json!({"name": "Hemoglobin", "value": "13.0", "unit": "g/dL", "ref_text": HEMOGLOBIN_RANGE,
+           "effective_at": "2026-05-12T09:00:00+02:00"})
+}
+
+/// Issue 523: a result typed in while the sex at birth is corrected. The entry judged it on the old
+/// value and is not stored yet: the correction waits for it, so its re-derivation finds the result.
+#[tokio::test]
+async fn a_correction_waits_for_an_entry_that_is_being_judged() -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
+    use ownhealth_ingest_structured::manual::{ManualBuildIn, prepare_manual_observation};
+    let env = Env::new(true).await?;
+    let alex = env.profile("alex");
+    run_rederivations(&env).await?;
+    let timing = EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00")?);
+    let mut entry = env.pool().begin().await?;
+    let holder = backend(&mut entry).await?;
+    let prepared = prepare_manual_observation(
+        &mut entry,
+        &ManualBuildIn {
+            profile_id: alex,
+            user_id: env.user("alex"),
+            name: "Hemoglobin",
+            value: "13.0",
+            value_cmp: None,
+            unit: Some("g/dL"),
+            ref_low: None,
+            ref_high: None,
+            ref_text: Some(HEMOGLOBIN_RANGE),
+            timing,
+            category: None,
+            loinc: None,
+            value_code: None,
+            previous: None,
+            reproductive_facts: true,
+            clear_range: false,
+        },
+    )
+    .await?;
+    assert_eq!(
+        prepared.observation.interpretation.as_deref(),
+        Some("L"),
+        "judged as a man's result"
+    );
+    let correcting = correction(env.pool().clone(), alex);
+    waits_for(env.pool(), holder, &correcting).await?;
+    commit_observation(
+        &mut entry,
+        &prepared.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person").with_timing(&timing),
+    )
+    .await?;
+    entry.commit().await?;
+    correcting.await??;
+    assert_eq!(
+        flag_of(&env, alex, "Hemoglobin").await?.as_deref(),
+        Some("N"),
+        "the result keeps the range of the old sex at birth"
+    );
+    Ok(())
+}
+
+/// Issue 523, the other order: an entry typed while a correction is under way waits for it, is judged
+/// on the corrected value, answers as usual and is stored once.
+#[tokio::test]
+async fn an_entry_typed_during_a_correction_is_judged_on_the_corrected_sex() -> R {
+    let env = Env::new(true).await?;
+    let alex = env.profile("alex");
+    let mut c = env.as_user(env.user("alex")).await?;
+    let mut correcting = env.pool().begin().await?;
+    let holder = backend(&mut correcting).await?;
+    correct_to_female(&mut correcting, alex).await?;
+    let typing = tokio::spawn(async move {
+        c.post("/api/profiles/alex/manual-observations", &typed_hemoglobin())
+            .await
+    });
+    let waited = waits_for(env.pool(), holder, &typing).await?;
+    correcting.commit().await?;
+    let r = typing.await??;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert!(waited.is_some(), "the entry did not wait for the correction");
+    // before any re-derivation; the query also fails unless exactly one result is stored
+    assert_eq!(
+        flag_of(&env, alex, "Hemoglobin").await?.as_deref(),
+        Some("N"),
+        "judged on the sex at birth the correction replaced"
+    );
+    let stored: i64 =
+        sqlx::query_scalar("select count(*) from observation where profile_id = $1 and printed_name = 'Hemoglobin'")
+            .bind(alex)
+            .fetch_one(env.pool())
+            .await?;
+    assert_eq!(stored, 1, "one entry stores one result");
+    Ok(())
+}
+
+/// An import holds the profile `FOR NO KEY UPDATE` for its whole run; typing a result must not wait
+/// for it (issue 523: the entry's lock is `FOR KEY SHARE` for this reason).
+#[tokio::test]
+async fn an_entry_does_not_wait_for_a_running_import() -> R {
+    let env = Env::new(true).await?;
+    let mut c = env.as_user(env.user("alex")).await?;
+    let mut import = env.pool().begin().await?;
+    assert!(ownhealth_core::access::lock_profile_for_update(&mut import, env.profile("alex")).await?);
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        c.post("/api/profiles/alex/manual-observations", &typed_hemoglobin()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the entry waited for the import"))??;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    import.rollback().await?;
+    Ok(())
+}
+
+/// Accepting a held result already locks the profile before it judges the result again, so a correction
+/// waits for it too (issue 523). The accept is stopped at the item's own lock, before the judging.
+#[tokio::test]
+async fn a_correction_waits_for_an_accept_that_has_not_judged_yet() -> R {
+    use ownhealth_core::observations::EffectiveTiming;
+    let env = Env::new(true).await?;
+    let alex = env.profile("alex");
+    run_rederivations(&env).await?;
+    let mut conn = env.pool().acquire().await?;
+    let row = ownhealth_normalize::normalize_row(
+        &mut conn,
+        &ownhealth_normalize::RowIn {
+            profile_id: alex,
+            printed_name: "Hemoglobin",
+            printed_value: "13.0",
+            printed_unit: Some("g/dL"),
+            printed_range: Some(HEMOGLOBIN_RANGE),
+            printed_flag: None,
+            timing: EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00")?),
+            lang: "en",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?;
+    let item: Uuid = sqlx::query_scalar(
+        "insert into review_item (household_id, profile_id, kind, payload) values ($1, $2, 'candidate_row', $3) \
+         returning id",
+    )
+    .bind(env.fam().household_id)
+    .bind(alex)
+    .bind(json!({"observation": row.observation, "src": {"kind": "manual", "profile_id": alex}}))
+    .fetch_one(&mut *conn)
+    .await?;
+    drop(conn);
+    let mut c = env.as_user(env.user("alex")).await?;
+    let mut gate = env.pool().begin().await?;
+    let gate_pid = backend(&mut gate).await?;
+    sqlx::query("select 1 from review_item where id = $1 for update")
+        .bind(item)
+        .execute(&mut *gate)
+        .await?;
+    let accepting = tokio::spawn(async move { c.post(&format!("/api/review/{item}/accept"), &json!({})).await });
+    let accept_pid = waits_for(env.pool(), gate_pid, &accepting)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the accept did not reach the item's lock"))?;
+    let correcting = correction(env.pool().clone(), alex);
+    let waited = waits_for(env.pool(), accept_pid, &correcting).await?;
+    gate.commit().await?;
+    let r = accepting.await??;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    correcting.await??;
+    assert!(
+        waited.is_some(),
+        "the accept judges without holding the profile against a correction"
+    );
+    assert_eq!(flag_of(&env, alex, "Hemoglobin").await?.as_deref(), Some("N"));
     Ok(())
 }
 
