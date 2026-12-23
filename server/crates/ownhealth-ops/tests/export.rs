@@ -2284,7 +2284,7 @@ async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
     for (kind, payload) in [
         ("candidate_row", json!({"checks": [], "stored_matches": other})),
         (
-            "mcp_proposal",
+            "agent_proposal",
             json!({"rows": [{"printed_name": "Synthetic", "hidden_checks": other}]}),
         ),
     ] {
