@@ -3,7 +3,7 @@ usage: probe.py <label> <docker args that choose the version ...>"""
 import concurrent.futures as cf, json, os, re, subprocess as sp, sys, tempfile, time, traceback, urllib.error, urllib.request
 
 LABEL, VERSION = sys.argv[1], sys.argv[2:]
-IMG = "drumsergio/ownhealth:1.0.6"
+IMG = os.environ["IMG"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT, BASE = 18099, "http://127.0.0.1:18099"
 KEYS = [f"-eOWNHEALTH_SECRETS_KEY={sp.check_output(['openssl','rand','-base64','32'],text=True).strip()}",
@@ -249,7 +249,7 @@ print("profiles", call("/api/profiles")[1][:400])
 docs = json.loads(call("/api/profiles/alex/documents")[1])
 print("documents", json.dumps(docs)[:1500])
 FACTS = None
-gen = sql("select d.id from document d join profile p on p.id = d.profile_id where d.kind='genome_facts' and p.slug='alex' limit 1", "ownhealth")
+gen = sql("select d.id from document d join profile p on p.id = d.profile_id where p.slug='alex' and d.id in (select document_id from genome_dataset) limit 1", "ownhealth")
 if gen:
     st, body = call(f"/api/documents/{gen}/file"); print("genome file", gen, st, body[:80].replace("\n", " "))
     if st == 200: FACTS = body.encode() + b"\n"

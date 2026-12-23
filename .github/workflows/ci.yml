@@ -56,9 +56,16 @@ jobs:
         run: |
           docker pull -q drumsergio/ownhealth:1.0.6; docker pull -q postgres:17.11
           export REL=$PWD/probe; chmod -R a+rX probe
+          export IMG=drumsergio/ownhealth:1.0.6
           if [ "${{ matrix.old }}" = main ]; then
-            v="-v $PWD/server/target/debug/ownhealth:/usr/local/bin/ownhealth:ro -v $PWD/deploy/db:/opt/ownhealth-db:ro"
+            export IMG=probe-main; . /etc/os-release
+            mkdir ctx; cp server/target/debug/ownhealth server/vendor/pdfium/linux-x64/lib/libpdfium.so ctx/; cp -r deploy/db ctx/db
+            printf '%s\n' "FROM ubuntu:$VERSION_ID" \
+              "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates postgresql-client && useradd -u 10001 -d /data ownhealth && mkdir -p /data && chown ownhealth /data" \
+              "COPY libpdfium.so /usr/local/lib/libpdfium.so" "COPY ownhealth /usr/local/bin/ownhealth" "COPY db/ /opt/ownhealth-db/" \
+              "ENV OWNHEALTH_PDFIUM_LIB=/usr/local/lib/libpdfium.so" "RUN chmod -R a+rX /opt/ownhealth-db /usr/local && ldconfig" "USER ownhealth" "WORKDIR /data" 'VOLUME ["/data"]' > ctx/Dockerfile
+            docker build -q -t probe-main ctx
           fi
-          python3 -u probe/probe.py "${{ matrix.old }}" $v
+          python3 -u probe/probe.py "${{ matrix.old }}"
       - if: always()
         run: docker logs --tail 60 sw-app || true
