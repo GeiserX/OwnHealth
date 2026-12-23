@@ -294,8 +294,10 @@ const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
     // Note: `judge` is NOT allowlisted by receiver name (`d`); only `obs.unit_ucum = d.unit_ucum`
     // is permitted so `let d = &obs; d.unit_ucum` is caught.
     ("ownhealth-normalize/src/store.rs", "normalize_with_previous", "derived"),
-    ("ownhealth-normalize/src/store.rs", "duplicates", "derived"),
-    ("ownhealth-normalize/src/store.rs", "duplicates", "r"),
+    // `accepted_matches` holds the comparison `duplicates` made, unchanged (#550): whether two values
+    // are on one scale, which decides a duplicate or conflict check and never a stored value.
+    ("ownhealth-normalize/src/store.rs", "accepted_matches", "derived"),
+    ("ownhealth-normalize/src/store.rs", "accepted_matches", "r"),
     ("ownhealth-normalize/src/store.rs", "diff", "o"),
     ("ownhealth-normalize/src/store.rs", "diff", "d"),
     ("ownhealth-normalize/src/store.rs", "derived_layer", "derived"),

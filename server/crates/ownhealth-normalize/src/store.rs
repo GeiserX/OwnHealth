@@ -499,7 +499,8 @@ impl JudgingContext {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, false, false, None, None, false).await
+    let (normalized, _) = normalize_with_previous(conn, row, None, None, None, false, false, None, None, false).await?;
+    Ok(normalized)
 }
 
 /// [`normalize_row`] for a row an agent proposes. The checks compare it only with the results `reader`
@@ -511,29 +512,11 @@ pub async fn normalize_proposed_row(
     row: &RowIn<'_>,
     reader: &Permission,
 ) -> Result<(Normalized, Vec<Check>)> {
-    let mut normalized = normalize_row(&mut *conn, row).await?;
+    let (mut normalized, matches) =
+        normalize_with_previous(conn, row, None, None, None, false, false, None, None, false).await?;
     let Some(at) = normalized.checks.iter().position(|check| compares(&check.name)) else {
         return Ok((normalized, Vec::new()));
     };
-    let observation = &normalized.observation;
-    let derived = Derived {
-        loinc: observation.loinc.clone(),
-        alias_group: observation.alias_group.clone(),
-        method: observation.method.clone(),
-        unit_ucum: observation.unit_ucum.clone(),
-        value_canonical: observation.value_canonical,
-        unit_canonical: observation.unit_canonical.clone(),
-        interpretation: None,
-        specimen: observation.specimen.clone(),
-    };
-    let value = ParsedValue {
-        printed: observation.printed_value.clone(),
-        value: observation.value_num,
-        comparator: observation.value_cmp.clone(),
-        text_code: observation.value_code.clone(),
-        reason: None,
-    };
-    let matches = accepted_matches(conn, row, &derived, &value, false).await?;
     let shown = first_readable(&matches, Some(reader));
     normalized.checks.retain(|check| !compares(&check.name));
     let known = shown.iter().len();
@@ -591,7 +574,8 @@ fn may_compare(reader: &Permission, category: &str, sensitivity: &[String]) -> b
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, true, false, None, None, false).await
+    let (normalized, _) = normalize_with_previous(conn, row, None, None, None, true, false, None, None, false).await?;
+    Ok(normalized)
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -709,7 +693,7 @@ pub async fn normalize_correction_edited(
     corrected_value: Option<ParsedValue>,
     loinc_edited: bool,
 ) -> Result<Normalized> {
-    normalize_with_previous(
+    let (normalized, _) = normalize_with_previous(
         conn,
         row,
         Some(previous),
@@ -721,7 +705,8 @@ pub async fn normalize_correction_edited(
         None,
         false,
     )
-    .await
+    .await?;
+    Ok(normalized)
 }
 
 /// Normalize a row a structured source sent (FHIR): its value and its numeric reference bounds are
@@ -753,7 +738,7 @@ pub async fn normalize_received_row_with_facts(
         text_code: received.value_code.clone(),
         reason: printed.reason,
     };
-    normalize_with_previous(
+    let (normalized, _) = normalize_with_previous(
         conn,
         row,
         None,
@@ -765,9 +750,11 @@ pub async fn normalize_received_row_with_facts(
         reviewer,
         reproductive_facts,
     )
-    .await
+    .await?;
+    Ok(normalized)
 }
 
+/// The normalized row, and every accepted result it matches ([`accepted_matches`]).
 #[allow(clippy::too_many_arguments)]
 async fn normalize_with_previous(
     conn: &mut PgConnection,
@@ -780,7 +767,7 @@ async fn normalize_with_previous(
     unit_ucum: Option<&str>,
     reviewer: Option<&Permission>,
     reproductive_facts: bool,
-) -> Result<Normalized> {
+) -> Result<(Normalized, Vec<AcceptedMatch>)> {
     // a regional tag (`es-ES`, `es-419`) reads as its language, as the judge and rederive read it
     let row = &RowIn {
         lang: known_lang(Some(row.lang)),
@@ -1091,7 +1078,7 @@ async fn normalize_with_previous(
         let value_unit = crate::units::unit_of(prev_source_ucum.as_deref(), row.printed_unit);
         derive_canonical_fields(&mut observation, value_unit)?;
     }
-    Ok(Normalized { observation, checks })
+    Ok((Normalized { observation, checks }, matches))
 }
 
 #[derive(sqlx::FromRow)]
