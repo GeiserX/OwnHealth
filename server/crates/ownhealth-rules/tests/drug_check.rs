@@ -1633,31 +1633,31 @@ async fn scope_negative_always_explains_the_visibility_limit() -> R {
     let texts = [
         (
             "en",
-            "This check leaves out results marked as sensitive, even when they are shown elsewhere, and results that are hidden.",
+            "This check leaves out results marked as sensitive, even when they are shown elsewhere.",
         ),
         (
             "es",
-            "Esta consulta excluye los resultados marcados como sensibles, aunque se muestren en otros lugares, y los resultados ocultos.",
+            "Esta consulta excluye los resultados marcados como sensibles, aunque se muestren en otros lugares.",
         ),
         (
             "de",
-            "Diese Prüfung lässt als sensibel gekennzeichnete Ergebnisse auch dann außer Betracht, wenn sie an anderer Stelle angezeigt werden, ebenso wie ausgeblendete Ergebnisse.",
+            "Diese Prüfung lässt als sensibel gekennzeichnete Ergebnisse auch dann außer Betracht, wenn sie an anderer Stelle angezeigt werden.",
         ),
         (
             "fr",
-            "Cette vérification exclut les résultats signalés comme sensibles, même s’ils sont affichés ailleurs, ainsi que les résultats masqués.",
+            "Cette vérification exclut les résultats signalés comme sensibles, même s’ils sont affichés ailleurs.",
         ),
         (
             "ca",
-            "Aquesta consulta exclou els resultats marcats com a sensibles, encara que es mostren en altres llocs, i els resultats ocults.",
+            "Aquesta consulta exclou els resultats marcats com a sensibles, encara que es mostren en altres llocs.",
         ),
         (
             "it",
-            "Questa verifica esclude i risultati contrassegnati come sensibili, anche se sono visibili altrove, e i risultati nascosti.",
+            "Questa verifica esclude i risultati contrassegnati come sensibili, anche se sono visibili altrove.",
         ),
         (
             "pt",
-            "Esta verificação exclui os resultados assinalados como sensíveis, mesmo quando são apresentados noutros locais, e os resultados ocultos.",
+            "Esta verificação exclui os resultados assinalados como sensíveis, mesmo quando são apresentados noutros locais.",
         ),
     ];
     assert_eq!(texts.len(), ownhealth_core::langs::LANGS.len());
@@ -1856,7 +1856,6 @@ async fn delta_typings_and_marker_claims_in_either_order() -> R {
         (json!(["B*58:01:01", "B*07:02"]), None),
         (json!(["B*58:01N"]), None),
         (json!(42), None),
-        (Value::Null, None),
         (json!(["B*07:02", 42]), None),
         (json!(["B*07:02:01,B*07:02:05", "B*44:03"]), neg),
         (json!(["B*07:02", "B*44:03"]), neg),
@@ -1894,7 +1893,6 @@ async fn delta_typings_and_marker_claims_in_either_order() -> R {
     }
     for value in [
         json!({"marker":marker,"present":"true"}),
-        json!({"marker":marker,"present":null}),
         json!({"marker":marker,"present":false,"diplotype":"B*58:01/B*07:02"}),
         json!({"marker":marker,"present":false,"alleles":["B*07:02","B*58:01"]}),
     ] {
@@ -1926,6 +1924,79 @@ async fn delta_typings_and_marker_claims_in_either_order() -> R {
         row["value"]["call_state"] = state;
         cases.push((vec![row, negative.clone()], None));
     }
+    let with_phenotype = |mut row: Value, text: &str| {
+        row["phenotype"] = json!(text);
+        row["value"]["phenotype"] = json!(text);
+        row
+    };
+    for text in [
+        "*58:01 positive",
+        "HLA-B *58:01 positive",
+        "HLA-B*58:01 Positive",
+        "HLA-B*58:01 POSITIVE",
+        "HLA-B*58:01 positive ",
+        "  hLa-b   *58:01\tPoSiTiVe ",
+        "58:01 positive",
+        "B*58:01 positive",
+        "POSITIVE",
+        "HLA-B*5801 positive",
+        "B*58 positive",
+        "positive *58:01",
+    ] {
+        let pos_row = with_phenotype(positive.clone(), text);
+        let neg_row = with_phenotype(negative.clone(), text);
+        cases.push((vec![pos_row.clone()], pos));
+        cases.push((vec![pos_row, negative.clone()], pos));
+        cases.push((vec![neg_row.clone()], None));
+        cases.push((vec![neg_row, negative.clone()], None));
+        cases.push((vec![with_phenotype(other.clone(), text), negative.clone()], None));
+    }
+    for text in [
+        "*58:01 positive",
+        "HLA-B*58:01 Positive",
+        "  B*58:01   POSITIVE ",
+        "58:01 positive",
+    ] {
+        let row = with_phenotype(
+            json!({"category":"pgx","gene":"HLA-B","status":"found","src":"src_g15",
+            "value":{},"call_state":null,"confidence":"medium","guidance":[]}),
+            text,
+        );
+        cases.push((vec![row.clone()], pos));
+        cases.push((vec![row, negative.clone()], pos));
+    }
+    for text in ["negative", "NEGATIVE", "  HLA-B *58:01 Negative  "] {
+        cases.push((vec![with_phenotype(positive.clone(), text), negative.clone()], None));
+        cases.push((vec![with_phenotype(negative.clone(), text), other.clone()], neg));
+    }
+    for text in ["", "No Result", "  NO   result ", "negative", "*58:01 negative"] {
+        let row = with_phenotype(hla(marker, "no_call", "src_g14"), text);
+        cases.push((vec![row, negative.clone()], neg));
+    }
+    for field in ["present", "phenotype", "alleles", "diplotype", "haplotype"] {
+        for mut row in [negative.clone(), hla(marker, "no_call", "src_g14")] {
+            row["value"][field] = Value::Null;
+            cases.push((vec![row, negative.clone()], neg));
+        }
+    }
+    for text in ["07:02", "*07:02/*44:03", "HLA-B *07:02/B *44:03"] {
+        for field in ["diplotype", "alleles", "haplotype"] {
+            let mut row = negative.clone();
+            row["value"][field] = json!(text);
+            cases.push((vec![row, other.clone()], neg));
+        }
+    }
+    let mut both = negative.clone();
+    both["value"]["diplotype"] = json!("*07:02/*44:03");
+    both["value"]["haplotype"] = json!("58:01");
+    cases.push((vec![both, negative.clone()], None));
+    cases.push((
+        vec![
+            with_phenotype(hla("HLA-B*57:01", "alt", "src_g16"), "*57:01 positive"),
+            negative.clone(),
+        ],
+        neg,
+    ));
     let mut stated = positive.clone();
     stated["category"] = json!("pgx");
     stated["call_state"] = Value::Null;
@@ -1949,5 +2020,57 @@ async fn delta_typings_and_marker_claims_in_either_order() -> R {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// v1.0.6 compared the lookup key or allele status after stripping the gene
+/// prefix and ignoring case. All HLA terms in this snapshot use ASCII.
+#[tokio::test]
+async fn phenotype_warnings_from_the_release_survive_every_snapshot_spelling() -> R {
+    fn release_term(gene: &str, text: &str) -> String {
+        let text = text.trim().to_ascii_lowercase();
+        text.strip_prefix(&gene.to_ascii_lowercase())
+            .unwrap_or(&text)
+            .trim()
+            .to_owned()
+    }
+    let snap = cpic_snapshot()?;
+    let mut terms = BTreeSet::new();
+    for rec in snap["recommendations"].as_array().into_iter().flatten() {
+        for (gene, key) in rec["lookupkey"].as_object().into_iter().flatten() {
+            if gene.starts_with("HLA-")
+                && let (Some(drug), Some(key)) = (rec["drugid"].as_str(), key.as_str())
+                && key.starts_with('*')
+            {
+                terms.insert((drug, gene.as_str(), key));
+            }
+        }
+    }
+    assert!(!terms.is_empty());
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let mut failures = Vec::new();
+    for (drug, gene, key) in terms {
+        for prefix in [String::new(), gene.to_string(), format!("{gene} ")] {
+            let name = format!("{prefix}{key}");
+            let mixed = name.replace("positive", "PoSiTiVe").replace("negative", "NeGaTiVe");
+            for label in [name.to_ascii_lowercase(), name.to_ascii_uppercase(), mixed] {
+                let term = release_term(gene, &label);
+                let expected = term == release_term(gene, key) && term.ends_with(" positive");
+                let row = json!({"gene":gene,"category":"pgx","status":"found","src":"src_g15",
+                    "phenotype":label,"value":{"phenotype":label},"call_state":null,"confidence":"medium","guidance":[]});
+                s.set_findings("carmen", vec![row]);
+                let out = check_drug(&mut tx, s.pid("carmen"), drug, &all_scopes(), "en", Some(as_of())).await?;
+                let warning = hla_of(&out).iter().any(|(p, _)| p.ends_with(" positive"))
+                    && out["guidance"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|r| r["source"] == "CPIC"));
+                if warning != expected {
+                    failures.push(format!("{drug} {gene} {label}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
     Ok(())
 }
