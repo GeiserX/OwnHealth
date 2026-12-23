@@ -728,6 +728,25 @@ pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
     out
 }
 
+fn marker_of(r: &FindingRow) -> Option<bool> {
+    let value = r.fact.0.get("value").unwrap_or(&Value::Null);
+    crate::marker_present(value, r.call_state.as_deref())
+}
+
+/// The fact ids of the HLA markers that one file found and another did not. A drug check must not pick one of the
+/// two by confidence or date: it answers with the positive one and says that the files disagree.
+fn split_markers<'a>(rows: impl Iterator<Item = &'a FindingRow>) -> HashSet<String> {
+    let (mut found, mut absent) = (HashSet::new(), HashSet::new());
+    for r in rows.filter(|r| r.category == "hla") {
+        match marker_of(r) {
+            Some(true) => found.insert(r.fact_id.clone()),
+            Some(false) => absent.insert(r.fact_id.clone()),
+            None => false,
+        };
+    }
+    found.intersection(&absent).cloned().collect()
+}
+
 fn sort_key(r: &FindingRow) -> (String, usize, String, String) {
     (
         r.evidence.clone(),
@@ -1082,7 +1101,10 @@ pub async fn pgx_for_drug_with(
         .collect();
     let datasets = current_datasets(&mut *conn, profile_id, as_of_bound(as_of)).await?;
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    let rows: Vec<FindingRow> = dedupe(visible_rows(&mut *conn, profile_id, as_of_bound(as_of)).await?)
+    let mut stored = visible_rows(&mut *conn, profile_id, as_of_bound(as_of)).await?;
+    let split = split_markers(stored.iter().filter(|r| ids.contains(&r.dataset_id) && !r.sensitive));
+    stored.retain(|r| !split.contains(&r.fact_id) || marker_of(r) == Some(true));
+    let rows: Vec<FindingRow> = dedupe(stored)
         .into_iter()
         .filter(|r| ids.contains(&r.dataset_id) && (r.category == "pgx" || r.category == "hla") && !r.sensitive)
         .collect();
@@ -1131,7 +1153,7 @@ pub async fn pgx_for_drug_with(
                 .filter(|g| guidance_matches(g, cpic_drug_id, name.as_deref()))
                 .cloned()
                 .collect();
-            out.push(json!({
+            let mut row = json!({
                 "gene": r.gene,
                 "status": "found",
                 "fact_id": f["id"],
@@ -1151,7 +1173,11 @@ pub async fn pgx_for_drug_with(
                 "coverage": coverage,
                 "stale": stale_of(r, day_of(as_of)),
                 "src": f["src"],
-            }));
+            });
+            if split.contains(&r.fact_id) {
+                row["conflict"] = json!(true);
+            }
+            out.push(row);
         }
     }
     Ok(out)

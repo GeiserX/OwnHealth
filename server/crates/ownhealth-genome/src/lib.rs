@@ -43,6 +43,28 @@ where
 pub const FACTS_SCHEMA: &str = "ownhealth.genome-facts/v1";
 /// Exactly five values, everywhere (mcp.md 5.5). A contract test rejects any other.
 pub const CALL_STATES: [&str; 5] = ["ref", "alt", "no_call", "not_on_array", "not_covered"];
+/// Whether a finding's call state says its site was not read. Such a finding is unknown, whatever phenotype
+/// it carries: every reader that acts on a result (a flag, a badge, a count, guidance) must leave it out.
+/// A finding with no call state is not one of them: the file states a result without naming its state.
+pub fn is_unread(call_state: Option<&str>) -> bool {
+    matches!(call_state, Some("no_call" | "not_on_array" | "not_covered"))
+}
+/// Whether an HLA finding found its marker (`value.marker`): None when it was not read or does not say. The file
+/// says it in `value.present`, in the call state or in both. A positive in either one counts. The
+/// import stores no call state for a finding without a site, so the one in the file (`value.call_state`) stands in:
+/// without it a marker that was not read would look absent.
+pub fn marker_present(value: &Value, call_state: Option<&str>) -> Option<bool> {
+    let call_state = call_state.or_else(|| value.get("call_state").and_then(Value::as_str));
+    if is_unread(call_state) {
+        return None;
+    }
+    let present = value.get("present").and_then(Value::as_bool);
+    match (present, call_state) {
+        (Some(true), _) | (_, Some("alt")) => Some(true),
+        (Some(false), _) | (_, Some("ref")) => Some(false),
+        _ => None,
+    }
+}
 pub const CATEGORIES: [&str; 9] = [
     "pgx",
     "monogenic_pathogenic",

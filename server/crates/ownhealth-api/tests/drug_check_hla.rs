@@ -40,17 +40,25 @@ fn hla(marker: &str, present: bool) -> Value {
 
 /// The answer for allopurinol of an adult whose file holds `facts`, and the source of the row of `OWN`.
 async fn allopurinol(facts: &[Value]) -> anyhow::Result<(Value, Option<String>)> {
+    allopurinol_of(&[facts]).await
+}
+
+/// The same with one file for each list, imported in that order. The source is the one of a positive row.
+async fn allopurinol_of(files: &[&[Value]]) -> anyhow::Result<(Value, Option<String>)> {
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
     let blobs = BlobStore::new(dir.path())?;
     let mut c = db.pool.acquire().await?;
     let fam = create_rivera_family(&mut c, "Rivera").await?;
     let alex = fam.profile("alex");
-    let mut doc = synthetic::sam_facts();
-    doc["facts"] = json!(facts);
-    let name = "genome-facts.json";
-    synthetic::seed_genome(&mut c, &blobs, fam.household_id, alex, &doc, &[], name, None).await?;
-    let own = sqlx::query_scalar("select src_id from genome_finding where fact_id = $1")
+    for (n, facts) in files.iter().enumerate() {
+        let mut doc = synthetic::sam_facts();
+        doc["subject"]["sample_id"] = json!(format!("HL-{n}"));
+        doc["facts"] = json!(facts);
+        let name = "genome-facts.json";
+        synthetic::seed_genome(&mut c, &blobs, fam.household_id, alex, &doc, &[], name, None).await?;
+    }
+    let own = sqlx::query_scalar("select src_id from genome_finding where fact_id = $1 and call_state = 'alt'")
         .bind(id(OWN))
         .fetch_optional(&mut *c)
         .await?;
@@ -110,4 +118,42 @@ async fn a_positive_marker_brings_the_recommendation_for_it() -> R {
     assert_eq!(positive.len(), 1, "CPIC has one text for a positive marker");
     assert_eq!(quotes, positive, "{out}");
     Ok(())
+}
+
+/// Two files read the same marker and disagree. The positive one answers, whatever its confidence and whichever
+/// file came first, and the answer says that the files disagree.
+#[tokio::test]
+async fn two_files_that_disagree_on_a_marker_show_the_positive_and_say_so() -> R {
+    let mut positive = hla(OWN, true);
+    positive["confidence"]["level"] = json!("low");
+    let mut normal = hla(OWN, false);
+    normal["confidence"]["level"] = json!("high");
+    let (positive, normal) = ([positive], [normal]);
+    for files in [[&positive[..], &normal[..]], [&normal[..], &positive[..]]] {
+        let (out, own) = allopurinol_of(&files).await?;
+        assert!(own.is_some());
+        assert_eq!(answer(&out), (Some("alt"), own.as_deref()), "{}", out["pgx"]);
+        assert!(says_disagree(&out), "{}", out["limitations"]);
+    }
+    let (out, _) = allopurinol_of(&[&positive, &positive]).await?;
+    assert!(!says_disagree(&out), "two files that agree: {}", out["limitations"]);
+    let mut unread = hla(OWN, false);
+    unread["value"]["call_state"] = json!("no_call");
+    let (out, _) = allopurinol_of(&[&positive, &[unread]]).await?;
+    assert_eq!(answer(&out).0, Some("alt"));
+    assert!(
+        !says_disagree(&out),
+        "a marker that was not read: {}",
+        out["limitations"]
+    );
+    Ok(())
+}
+
+fn says_disagree(out: &Value) -> bool {
+    out["limitations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|l| l.contains("disagree on HLA-B*58:01"))
 }

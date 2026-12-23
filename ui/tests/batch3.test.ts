@@ -48,6 +48,8 @@ test('a normal metabolizer is not painted as a warning', () => {
 	assert.equal(isActionable('Normal Function'), false);
 	assert.equal(isActionable('Intermediate Metabolizer'), true);
 	assert.equal(isActionable('Poor Metabolizer'), true);
+	assert.equal(isActionable('HLA-B*58:01 negative'), false);
+	assert.equal(isActionable('HLA-B*58:01 positive'), true);
 	assert.equal(isActionable(null), false);
 });
 

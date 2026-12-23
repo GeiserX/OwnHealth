@@ -282,6 +282,123 @@ async fn multi_gene_thiopurine_lookup() -> R {
     Ok(())
 }
 
+fn unknown_gene(out: &Value, gene: &str) -> bool {
+    out["not_assessed"]
+        .as_array()
+        .is_some_and(|n| n.contains(&json!(format!("{gene}: no genome finding on record"))))
+}
+
+/// One HLA row as the genome crate hands it out.
+fn hla(marker: &str, state: &str, src: &str) -> Value {
+    let gene = marker.split('*').next();
+    json!({"category": "hla", "gene": gene, "status": "found", "phenotype": null, "call_state": state,
+           "value": {"marker": marker, "present": state == "alt"}, "evidence": "E1", "src": src, "guidance": []})
+}
+
+/// The phenotype and source of each HLA gene in the answer.
+fn hla_of(out: &Value) -> Vec<(&str, &str)> {
+    out["pgx"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["gene"].as_str().is_some_and(|g| g.starts_with("HLA-")))
+        .filter_map(|p| Some((p["phenotype"].as_str()?, p["src"].as_str()?)))
+        .collect()
+}
+
+#[tokio::test]
+async fn only_the_marker_of_the_drug_answers_for_an_hla_gene() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let (own, other) = ("HLA-B*58:01", "HLA-B*57:01");
+    // (the marker of this drug, a marker of another drug, the answer)
+    for (own_state, other_state, answer) in [
+        (Some("alt"), "ref", Some("HLA-B*58:01 positive")),
+        (Some("alt"), "alt", Some("HLA-B*58:01 positive")),
+        (Some("alt"), "no_call", Some("HLA-B*58:01 positive")),
+        (Some("ref"), "ref", Some("HLA-B*58:01 negative")),
+        (Some("ref"), "alt", Some("HLA-B*58:01 negative")),
+        (Some("ref"), "no_call", Some("HLA-B*58:01 negative")),
+        (Some("no_call"), "ref", None),
+        (Some("no_call"), "alt", None),
+        (None, "ref", None),
+        (None, "alt", None),
+    ] {
+        let mut rows = vec![hla(other, other_state, "src_g72")];
+        rows.extend(own_state.map(|state| hla(own, state, "src_g71")));
+        for turn in 0..2 {
+            s.set_findings("carmen", rows.clone());
+            let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), "en", Some(as_of())).await?;
+            let want: Vec<(&str, &str)> = answer.map(|a| (a, "src_g71")).into_iter().collect();
+            assert_eq!(hla_of(&out), want, "{own_state:?} {other_state} {turn}");
+            assert_eq!(
+                unknown_gene(&out, own),
+                answer.is_none(),
+                "{own_state:?} {other_state} {turn}: {}",
+                out["not_assessed"]
+            );
+            rows.reverse();
+        }
+    }
+    Ok(())
+}
+
+/// Carbamazepine has a marker in each of two genes: every one is shown or named as not known.
+#[tokio::test]
+async fn every_marker_of_a_drug_is_shown_or_named_as_not_known() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let (a, b, other) = ("HLA-A*31:01", "HLA-B*15:02", hla("HLA-B*57:01", "ref", "src_g73"));
+    for (rows, shown, missing) in [
+        (
+            vec![other.clone(), hla(a, "alt", "src_g71"), hla(b, "ref", "src_g72")],
+            vec![("HLA-A*31:01 positive", "src_g71"), ("HLA-B*15:02 negative", "src_g72")],
+            vec![],
+        ),
+        (
+            vec![other.clone(), hla(a, "ref", "src_g71"), hla(b, "alt", "src_g72")],
+            vec![("HLA-A*31:01 negative", "src_g71"), ("HLA-B*15:02 positive", "src_g72")],
+            vec![],
+        ),
+        (
+            vec![other.clone(), hla(a, "ref", "src_g71")],
+            vec![("HLA-A*31:01 negative", "src_g71")],
+            vec![b],
+        ),
+        (
+            vec![other.clone(), hla(a, "no_call", "src_g71"), hla(b, "alt", "src_g72")],
+            vec![("HLA-B*15:02 positive", "src_g72")],
+            vec![a],
+        ),
+        (vec![other], vec![], vec![a, b]),
+    ] {
+        s.set_findings("carmen", rows.clone());
+        let out = check_drug(&mut tx, pid, "carbamazepine", &all_scopes(), "en", Some(as_of())).await?;
+        assert_eq!(hla_of(&out), shown, "{rows:?}");
+        for marker in [a, b] {
+            assert_eq!(
+                unknown_gene(&out, marker),
+                missing.contains(&marker),
+                "{marker}: {rows:?}"
+            );
+        }
+        // the quotes are for the positive marker, not for a gene without a result
+        for quote in out["guidance"].as_array().into_iter().flatten() {
+            let applies = quote["applies_to"].as_str().unwrap_or_default();
+            for (phenotype, _) in &shown {
+                assert!(applies.contains(phenotype), "{applies}: {rows:?}");
+            }
+        }
+        assert_eq!(
+            out["guidance"].as_array().is_some_and(|g| !g.is_empty()),
+            !shown.is_empty()
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn warfarin_is_named_not_quoted() -> R {
     let s = seeded().await?;
