@@ -39,6 +39,11 @@ a='flat_map(|g| dedupe_with(g, visible))'; assert s.count(a)==1; s=s.replace(a,'
 Q
 red "withheld results" "withheld_pgx_result_does_not_show_or_trigger_disagreement" $A
 back
+one $P '|| score_says_other(self, other)' ''
+one $P '|| score_says_other(other, self)' ''
+one $D 'held_dpwg.insert(*at);' 'held.insert(*at); held_dpwg.insert(*at);'
+red "contradicting score, no CPIC text" "a_score_that_stands_for_another_phenotype_is_a_different_result no_note_compares_cpic_texts_where_there_are_none" $A
+back
 one $P '.any(|(i, a)| results[i + 1..].iter().any(|b| a.differs(b)))' '.any(|(i, a)| i == 0 && results[1..].iter().any(|b| a.differs(b)))'
 red "a missing value hides a difference" "pgx_result::tests::a_missing_value_hides_no_difference_and_shows_no_agreement" -p ownhealth-genome --lib
 back
