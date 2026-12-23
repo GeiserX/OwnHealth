@@ -1,8 +1,12 @@
--- 1904, genome: let the carrier flag of a stored finding be raised (docs/design/genomics.md section 7).
+-- 1904, genome: let the carrier flag of a stored finding follow its rule (docs/design/genomics.md section 7).
 --
 -- A finding that tells a child's carrier state is withheld from the child's guardians whatever category its
 -- file gives it. The app checks the findings stored before that rule when it starts, and again when a finding is
 -- withdrawn. The guard allows that change as it allows the one of 1903: false to true, on genome_finding alone.
+--
+-- A withdrawal can withhold another finding of the same file, so its restore must be able to undo that. The guard
+-- allows true to false only in the transaction that restores a finding of the same file and gene, and never for a
+-- finding the file itself calls `carrier`.
 create or replace function oh_clinical_lifecycle_guard() returns trigger language plpgsql as $$
 declare
   frozen text[] := array['status', 'status_reason', 'superseded_at', 'effective_dedup_key'];
@@ -22,6 +26,14 @@ begin
       frozen := frozen || 'sensitive'::text;
     end if;
     if new.carrier and not old.carrier then
+      frozen := frozen || 'carrier'::text;
+    end if;
+    if old.carrier and not new.carrier and old.category <> 'carrier' and exists (
+      select 1 from genome_finding_withdrawal w
+      join genome_finding f on f.profile_id = w.profile_id and f.fact_id = w.fact_id
+      where w.profile_id = old.profile_id and w.restored_at >= transaction_timestamp()
+        and f.dataset_id = old.dataset_id and upper(btrim(f.gene)) = upper(btrim(old.gene))
+    ) then
       frozen := frozen || 'carrier'::text;
     end if;
   end if;

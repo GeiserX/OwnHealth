@@ -158,7 +158,7 @@ pub(crate) fn label_flags(fact: &Value) -> (bool, bool, bool) {
 
 /// Applies [`sensitivity_flags`] to the findings already stored, and to the ClinVar events and open alerts of
 /// each finding it raises: a finding stored under an earlier rule or gene list is withheld from the first start
-/// on, without a new import. It only ever raises a flag. Returns how many findings it raised.
+/// on, without a new import. It only raises flags. Returns how many findings it raised.
 pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
     let mut tx = pool.begin().await?;
     // before the first migration there is nothing to check
@@ -168,32 +168,40 @@ pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
     if !on_file {
         return Ok(0);
     }
-    let raised = raise_stored_flags(&mut tx, None).await?;
+    let raised = apply_to_stored(&mut tx, None, None).await?;
     tx.commit().await?;
     Ok(raised)
 }
 
-/// One stored finding for [`raise_stored_flags`].
+/// One stored finding for [`apply_to_stored`].
 #[derive(sqlx::FromRow)]
 struct StoredFact {
     id: Uuid,
     dataset_id: Uuid,
+    fact_id: String,
     fact: Json<Value>,
     sensitive: bool,
     carrier: bool,
     withdrawn: bool,
 }
 
-/// [`recheck_stored_flags`] inside the caller's transaction, for one profile or all. A withdrawal runs it too:
-/// a finding that was shown because of a second variant is withheld once that variant is withdrawn.
-pub(crate) async fn raise_stored_flags(conn: &mut PgConnection, profile_id: Option<Uuid>) -> Result<usize> {
+/// [`recheck_stored_flags`] inside the caller's transaction, for one profile or all. A withdrawal runs it too: a
+/// finding that was shown because of a second variant is withheld once that variant is withdrawn. A restore passes
+/// the fact id it restored, and undoes that: the carrier flag of each finding of the same file and gene is lowered
+/// when the rule no longer holds for it. `carrier` holds the answer of that one rule and nothing else, so lowering
+/// it exposes nothing that is withheld for another reason. The sensitive and adult-onset flags are never lowered.
+pub(crate) async fn apply_to_stored(
+    conn: &mut PgConnection,
+    profile_id: Option<Uuid>,
+    restored: Option<&str>,
+) -> Result<usize> {
     // one process at a time: the app and a worker may start together
     sqlx::query("select pg_advisory_xact_lock(555, 0)")
         .execute(&mut *conn)
         .await?;
     let on_file = crate::withdrawal::on_file(&mut *conn).await?;
     let sql = format!(
-        "select f.id, f.dataset_id, f.fact, f.sensitive, f.carrier, {} as withdrawn from genome_finding f \
+        "select f.id, f.dataset_id, f.fact_id, f.fact, f.sensitive, f.carrier, {} as withdrawn from genome_finding f \
          where $1::uuid is null or f.profile_id = $1 order by f.dataset_id, f.id",
         crate::withdrawal::withdrawn_sql("f", "clock_timestamp()", on_file)
     );
@@ -208,14 +216,23 @@ pub(crate) async fn raise_stored_flags(conn: &mut PgConnection, profile_id: Opti
             .await?;
     let files: HashMap<Uuid, (&Value, &Value)> = datasets.iter().map(|(id, s, q)| (*id, (&s.0, &q.0))).collect();
     let (mut sensitive, mut carrier): (Vec<Uuid>, Vec<Uuid>) = (Vec::new(), Vec::new());
+    let mut lowered: Vec<Uuid> = Vec::new();
+    let gene_of = |r: &StoredFact| s(&r.fact.0, "gene").unwrap_or_default().trim().to_uppercase();
     for stored in rows.chunk_by(|a, b| a.dataset_id == b.dataset_id) {
         let Some((subject, qc)) = stored.first().and_then(|r| files.get(&r.dataset_id)) else {
             continue;
         };
         let kept = stored.iter().filter(|r| !r.withdrawn).map(|r| &r.fact.0).collect();
         let file = FileFacts::new(subject, qc, kept);
-        for r in stored.iter().filter(|r| !(r.sensitive && r.carrier)) {
+        let gene = stored
+            .iter()
+            .find(|r| Some(r.fact_id.as_str()) == restored)
+            .map(gene_of);
+        for r in stored {
             let flags = sensitivity_flags(&r.fact.0, &file);
+            if r.carrier && !flags.2 && gene.as_ref() == Some(&gene_of(r)) {
+                lowered.push(r.id);
+            }
             if flags.0 && !r.sensitive {
                 sensitive.push(r.id);
             }
@@ -243,6 +260,13 @@ pub(crate) async fn raise_stored_flags(conn: &mut PgConnection, profile_id: Opti
             "update genome_event set carrier = true where id = any($1) and not carrier",
             &carrier_events,
         ),
+        // only an event that names the finding took its flag from it
+        (
+            "update genome_event e set carrier = false from genome_finding f where f.id = any($1) \
+             and f.dataset_id = e.dataset_id and coalesce(e.fact_id, e.old ->> 'fact_id') = f.fact_id",
+            &lowered,
+        ),
+        ("update genome_finding set carrier = false where id = any($1)", &lowered),
     ] {
         if !ids.is_empty() {
             sqlx::query(sql).bind(ids).execute(&mut *conn).await?;

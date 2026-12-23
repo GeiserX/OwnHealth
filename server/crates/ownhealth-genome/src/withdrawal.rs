@@ -246,7 +246,7 @@ pub async fn withdraw(
         }
     })?;
     // a finding shown to a child's guardians because of this one no longer is
-    crate::ingest::raise_stored_flags(&mut tx, Some(profile_id)).await?;
+    crate::ingest::apply_to_stored(&mut tx, Some(profile_id), None).await?;
     tx.commit().await?;
     Ok(json!({"fact_id": fact_id, "withdrawal_id": id, "reason": reason, "withdrawn_at": at.to_rfc3339()}))
 }
@@ -277,6 +277,10 @@ pub async fn restore(
     .bind(actor)
     .fetch_optional(&mut *tx)
     .await?;
+    if at.is_some() {
+        // a finding its withdrawal withheld from a child's guardians shows again, if the rule allows it now
+        crate::ingest::apply_to_stored(&mut tx, Some(profile_id), Some(fact_id)).await?;
+    }
     tx.commit().await?;
     if let Some(at) = at {
         return Ok(json!({"fact_id": fact_id, "withdrawal_id": withdrawal_id, "restored_at": at.to_rfc3339()}));

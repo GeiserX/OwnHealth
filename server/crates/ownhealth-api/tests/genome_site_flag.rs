@@ -10,7 +10,7 @@ use ownhealth_core::access::{Principal, set_genome_switches};
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::couple::{join, load_person};
-use ownhealth_genome::{Gate, fact_id, pgx_for_drug, synthetic};
+use ownhealth_genome::{Gate, fact_id, pgx_for_drug, synthetic, withdrawal};
 use serde_json::{Value, json};
 
 type R = anyhow::Result<()>;
@@ -205,8 +205,7 @@ async fn the_withdrawal_routes_hide_a_finding_that_cites_a_withheld_site() -> R 
     assert_eq!(status, Some(StatusCode::NOT_FOUND));
     {
         let mut c = e.db.pool.acquire().await?;
-        ownhealth_genome::withdrawal::withdraw(&mut c, e.fam.profile("alex"), &trait_id(), "a made-up reason", None)
-            .await?;
+        withdrawal::withdraw(&mut c, e.fam.profile("alex"), &trait_id(), "a made-up reason", None).await?;
     }
     let listed = genome::withdrawn(&e.rt, &alex, "alex")
         .await
@@ -388,13 +387,117 @@ async fn a_guardian_sees_one_of_two_variants_with_a_note_that_names_no_other() -
         assert!(!page.to_string().contains(named), "{named}: {page}");
     }
 
+    // a mistaken withdrawal of the other one withholds this one at once, and its restore undoes that
     let lucia = e.fam.profile("lucia");
     let mut c = e.db.pool.acquire().await?;
-    let gone = ownhealth_genome::withdrawal::withdraw(&mut c, lucia, &other_id, "a made-up reason", None).await?;
+    let gone = withdrawal::withdraw(&mut c, lucia, &other_id, "a made-up reason", None).await?;
     assert_eq!(ids(&read().await?), Vec::<&str>::new());
-    // a restore does not open it again: the next import judges it
-    let withdrawal = gone["withdrawal_id"].as_str().unwrap_or_default().parse()?;
-    ownhealth_genome::withdrawal::restore(&mut c, lucia, &other_id, withdrawal, None).await?;
-    assert_eq!(ids(&read().await?), Vec::<&str>::new());
+    withdrawal::restore(&mut c, lucia, &other_id, withdrawal_id(&gone)?, None).await?;
+    let page = read().await?;
+    assert_eq!(ids(&page), [shown_id.as_str()], "{page}");
+    assert_eq!(page["findings"][0]["phase_note"]["code"], "phase_unknown", "{page}");
+    Ok(())
+}
+
+fn withdrawal_id(withdrawn: &Value) -> anyhow::Result<uuid::Uuid> {
+    Ok(withdrawn["withdrawal_id"].as_str().unwrap_or_default().parse()?)
+}
+
+/// A restore opens nothing that another reason withholds: the partner is still withdrawn, is sensitive, or the
+/// finding itself is sensitive or adult-onset.
+#[tokio::test]
+async fn a_restore_shows_no_finding_that_is_still_withheld() -> R {
+    let e = env().await?;
+    let lucia = e.fam.profile("lucia");
+    let mut c = e.db.pool.acquire().await?;
+    // two variants in each of four genes; the levels are those of the first and the second finding
+    let genes = [
+        ("HFE", "chr6", 26_092_913, 26_091_128, "normal", "normal"),
+        ("CFTR", "chr7", 117_559_590, 117_587_806, "normal", "sensitive"),
+        ("OCA2", "chr15", 27_985_172, 27_990_000, "sensitive", "normal"),
+        ("DPYD", "chr1", 97_450_058, 97_573_863, "adult_onset", "normal"),
+    ];
+    let one = |gene: &str, chrom: &str, pos: i64, level: &str| {
+        let v = site(chrom, pos, "G", "A", &format!("rs9990{pos}"));
+        json!({
+            "id": fact_id("monogenic_pathogenic", gene, v["vrs_id"].as_str().unwrap_or_default()),
+            "category": "monogenic_pathogenic",
+            "gene": gene,
+            "variants": [v],
+            "condition": {"name": "Made-up condition", "inheritance": "AR"},
+            "summary": "SYNTHETIC-TEXT",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": level},
+        })
+    };
+    let mut doc = genome_doc("SF-01", '1', true);
+    let facts: Vec<Value> = genes
+        .iter()
+        .flat_map(|(gene, chrom, a, b, first, second)| [one(gene, chrom, *a, first), one(gene, chrom, *b, second)])
+        .collect();
+    let id = |i: usize| facts[i]["id"].as_str().unwrap_or_default().to_string();
+    doc["facts"] = json!(facts);
+    // the importer refuses a sensitive label outside the sensitive genes, so the levels are set as stored rows
+    for f in doc["facts"].as_array_mut().into_iter().flatten() {
+        f["sensitivity"]["level"] = json!("normal");
+    }
+    e.seed("lucia", &doc).await?;
+    let mut tx = e.db.pool.begin().await?;
+    sqlx::query("alter table genome_finding disable trigger genome_finding_lifecycle")
+        .execute(&mut *tx)
+        .await?;
+    for f in &facts {
+        let level = f["sensitivity"]["level"].as_str().unwrap_or_default();
+        sqlx::query(
+            "update genome_finding set fact = $2, sensitive = $3, adult_onset = $4, carrier = true \
+             where fact_id = $1",
+        )
+        .bind(f["id"].as_str())
+        .bind(f)
+        .bind(level != "normal")
+        .bind(level == "adult_onset")
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("alter table genome_finding enable trigger genome_finding_lifecycle")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let read = || async {
+        genome::overview(&e.rt, &e.person("alex"), "lucia", Some("E4"))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))
+    };
+    for second in [3, 5, 7] {
+        let gone = withdrawal::withdraw(&mut c, lucia, &id(second), "a made-up reason", None).await?;
+        withdrawal::restore(&mut c, lucia, &id(second), withdrawal_id(&gone)?, None).await?;
+        let page = read().await?;
+        assert!(!ids(&page).contains(&id(second - 1).as_str()), "{second}: {page}");
+    }
+    // HFE: both withdrawn, then one restored, and at last the other
+    let first = withdrawal::withdraw(&mut c, lucia, &id(0), "a made-up reason", None).await?;
+    let second = withdrawal::withdraw(&mut c, lucia, &id(1), "a made-up reason", None).await?;
+    withdrawal::restore(&mut c, lucia, &id(0), withdrawal_id(&first)?, None).await?;
+    let page = read().await?;
+    assert!(!ids(&page).contains(&id(0).as_str()), "{page}");
+    withdrawal::restore(&mut c, lucia, &id(1), withdrawal_id(&second)?, None).await?;
+    let page = read().await?;
+    assert!(
+        ids(&page).contains(&id(0).as_str()) && ids(&page).contains(&id(1).as_str()),
+        "{page}"
+    );
+    // outside a restore the flag cannot be lowered
+    sqlx::query("update genome_finding set carrier = true")
+        .execute(&mut *c)
+        .await?;
+    let e = sqlx::query("update genome_finding set carrier = false")
+        .execute(&mut *c)
+        .await;
+    assert!(
+        e.as_ref()
+            .is_err_and(|e| e.to_string().contains("clinical rows are immutable")),
+        "{e:?}"
+    );
     Ok(())
 }
