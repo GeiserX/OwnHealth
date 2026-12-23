@@ -3907,20 +3907,28 @@ async fn a_kept_bound_of_an_item_queued_without_a_basis_is_read_in_its_sent_unit
     let (_, low, high, _) = bounds(&mut tx, kept[0]).await?;
     assert_eq!((low, high), (Some(60.0), Some(100.0)));
 
-    let unknown = glucose("synthetic-legacy-unknown-bound", 100.0, mgdl_range());
-    let held = hold_reviewed_rows(&mut tx, &env, &fam, "legacy-unknown", "urn:labnorte", &unknown).await?;
-    queued_before(held[0].id).execute(&mut *tx).await?;
-    sqlx::query(
-        "update review_item set payload = jsonb_set(payload, '{observation,ref_high}', '\"90\"') where id = $1",
-    )
-    .bind(held[0].id)
-    .execute(&mut *tx)
-    .await?;
-    let refused = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await;
-    assert!(
-        matches!(&refused, Err(Error::Invalid(m)) if m.contains("cannot be told")),
-        "{refused:?}"
-    );
+    // an empty scope says no more than none
+    for (id, applies) in [
+        ("synthetic-legacy-unknown-bound", Value::Null),
+        ("synthetic-legacy-empty-scope", json!({})),
+    ] {
+        let unknown = glucose(id, 100.0, mgdl_range());
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &unknown).await?;
+        queued_before(held[0].id).execute(&mut *tx).await?;
+        sqlx::query(
+            "update review_item set payload = jsonb_set(jsonb_set(payload, '{observation,ref_high}', '\"90\"'), \
+             '{observation,ref_applies}', $2) where id = $1",
+        )
+        .bind(held[0].id)
+        .bind(&applies)
+        .execute(&mut *tx)
+        .await?;
+        let refused = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await;
+        assert!(
+            matches!(&refused, Err(Error::Invalid(m)) if m.contains("cannot be told")),
+            "{id}: {refused:?}"
+        );
+    }
     Ok(())
 }
 

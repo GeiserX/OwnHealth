@@ -812,8 +812,10 @@ impl ObservationEdit {
         obs.ref_high = now.ref_high;
         obs.ref_applies = now.ref_applies;
         // the limits of an item queued with no basis do not say their unit, and a basis judged now would
-        // claim it is known: only limits picked again now bring theirs, when their source stated one
-        let unit_stated = picked_again && now.ref_basis.as_ref().is_some_and(|basis| basis.unit.is_some());
+        // claim it is known: only limits picked again now bring theirs, when their source stated one. An
+        // inactive basis is that of limits the source never sent, or sent on two scales
+        let states_unit = |basis: &RefBasis| !basis.inactive && basis.unit.is_some();
+        let unit_stated = picked_again && now.ref_basis.as_ref().is_some_and(states_unit);
         if obs.ref_basis.is_some() || unit_stated {
             obs.ref_basis = now.ref_basis;
         }
