@@ -1,0 +1,5 @@
+### Fixed
+
+- **Some results you already have can change or lose High or Low after this upgrade (#532).** OwnHealth 1.0.6 and earlier took the first reference range a FHIR source sent, even when it was for another sex or age, or when its two ends were in different units. It also did not store where a result's limits came from. The first re-check after the upgrade corrects this. A result with a range that fits the person is judged on that range. A result with only a range for another sex or age, or with mixed units, shows as not assessed instead of High, Low or normal. The same applies to ranges printed on PDF reports. The stored limits and the lab's own range text are kept, and a High or Low the lab itself sent still shows. Correcting the sex or birth date on the profile judges the result again.
+- **A range a reviewer removed stays removed.** A FHIR result accepted without its range in 1.0.6 or earlier could get the range back at a later re-check.
+- **Not covered:** a FHIR result is judged as before when neither the result nor its review item still holds what the source sent. [Upgrading](UPGRADING.md#some-old-results-change-or-lose-high-or-low) has the details.

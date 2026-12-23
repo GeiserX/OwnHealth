@@ -189,3 +189,190 @@ async fn pending_pages_match_the_page_gate() -> R {
     }
     Ok(())
 }
+
+/// One open row read from page `page` of `doc`, held for review with `observation`; `supersedes` names
+/// the stored result it would replace.
+async fn held_row(w: &World, doc: Uuid, page: i32, observation: Value, supersedes: Option<Uuid>) -> R {
+    let mut payload = json!({"observation": observation, "src": {"page_no": page}});
+    if let Some(old) = supersedes {
+        payload["supersedes"] = json!(old);
+    }
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, payload) \
+         values ($1, $2, 'candidate_row', $3, $4)",
+    )
+    .bind(w.family.household_id)
+    .bind(w.pid("alex"))
+    .bind(doc)
+    .bind(payload)
+    .execute(&w.db.pool)
+    .await?;
+    Ok(())
+}
+
+/// `n` documents of three pages with nothing waiting.
+async fn read_documents(w: &World, n: i64) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, pages) \
+         select $1, $2, sha256(convert_to(gen_random_uuid()::text, 'UTF8')), 'application/pdf', 10, 3 \
+         from generate_series(1, $3) returning id",
+    )
+    .bind(w.family.household_id)
+    .bind(w.pid("alex"))
+    .bind(n)
+    .fetch_all(&w.db.pool)
+    .await?)
+}
+
+/// (pages_pending, waiting) of `doc` in an answer, or None when it is not listed.
+fn waiting_on(page: &Value, doc: Uuid) -> Option<(Value, Value)> {
+    let prefix = doc.simple().to_string()[..8].to_string();
+    page["data"]["documents"]
+        .as_array()?
+        .iter()
+        .find(|d| d["doc_id"].as_str().is_some_and(|h| h.ends_with(&prefix)))
+        .map(|d| (d["pages_pending"].clone(), d["waiting"].clone()))
+}
+
+fn shown_result() -> Value {
+    json!({"category": "laboratory", "printed_name": "Glucosa"})
+}
+
+fn hidden_result() -> Value {
+    json!({"category": "laboratory", "printed_name": "Marcador", "sensitivity": ["sexual_health"]})
+}
+
+/// A row the review list hides from the caller changes nothing it is told: not which documents wait,
+/// not their pages, not why they wait (issue 556).
+#[tokio::test]
+async fn a_hidden_held_row_leaves_the_answer_as_if_nothing_waited() -> R {
+    let w = world().await?;
+    let quiet = read_documents(&w, 1).await?[0];
+    let mixed = read_documents(&w, 1).await?[0];
+    let unread = scans(&w, 1, 3, json!({"pages": [1]})).await?[0];
+    held_row(&w, mixed, 1, shown_result(), None).await?;
+    // a stored sensitive result, which one held row below would replace without a label of its own
+    let mut conn = w.conn().await?;
+    let src = add_obs(
+        &mut conn,
+        w.pid("alex"),
+        obs("Marcador", "1.2", Some("mg/dL"), "marcador", None, "2026-05-04").sensitive("sexual_health"),
+        None,
+    )
+    .await?;
+    drop(conn);
+    let stored: Uuid = sqlx::query_scalar("select id from observation where src_id = $1")
+        .bind(&src)
+        .fetch_one(&w.db.pool)
+        .await?;
+
+    let narrow = w.tok_scopes(without(&["read:sensitive", "read:vitals"])).await?;
+    let full = w.tok().await?;
+    roomy_token(&w).await?;
+    let narrow = w.connect(&narrow).await?;
+    let full = w.connect(&full).await?;
+    let args = |state: &str| json!({"profile": "alex", "state": state});
+    let mut before = Vec::new();
+    for state in ["unparsed", "needs_review", "any"] {
+        before.push(narrow.call("list_pending_documents", args(state)).await?.ok());
+    }
+
+    for doc in [quiet, mixed, unread] {
+        held_row(&w, doc, 2, hidden_result(), None).await?;
+        held_row(&w, doc, 3, shown_result(), Some(stored)).await?;
+        held_row(
+            &w,
+            doc,
+            3,
+            json!({"category": "vital-signs", "printed_name": "Peso"}),
+            None,
+        )
+        .await?;
+    }
+
+    for (state, was) in ["unparsed", "needs_review", "any"].into_iter().zip(&before) {
+        let now = narrow.call("list_pending_documents", args(state)).await?.ok();
+        assert_eq!(now["data"], was["data"], "{state}: a hidden row changed the answer");
+        assert_eq!(now["next_cursor"], was["next_cursor"], "{state}");
+        assert_eq!(now["withheld"], was["withheld"], "{state}");
+    }
+    assert_eq!(waiting_on(&before[2], quiet), None);
+    assert_eq!(
+        waiting_on(&before[2], mixed),
+        Some((json!([1]), json!(["needs_review"]))),
+        "a row this caller is shown still lists its document"
+    );
+    assert_eq!(waiting_on(&before[2], unread), Some((json!([1]), json!(["unparsed"]))));
+
+    // who may read every row is told of every page
+    let all = full.call("list_pending_documents", args("any")).await?.ok();
+    assert_eq!(waiting_on(&all, quiet), Some((json!([2, 3]), json!(["needs_review"]))));
+    assert_eq!(
+        waiting_on(&all, mixed),
+        Some((json!([1, 2, 3]), json!(["needs_review"])))
+    );
+    assert_eq!(
+        waiting_on(&all, unread),
+        Some((json!([1, 2, 3]), json!(["unparsed", "needs_review"])))
+    );
+    Ok(())
+}
+
+/// Hidden rows take no place on a page: with more documents of hidden rows than one page holds before
+/// it, the one document that waits for this caller is on the first page, and no cursor follows.
+#[tokio::test]
+async fn hidden_held_rows_take_no_place_on_a_page() -> R {
+    let w = world().await?;
+    let hidden = read_documents(&w, 230).await?;
+    let shown = read_documents(&w, 1).await?[0];
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, payload) \
+         select $1, $2, 'candidate_row', d, $4 from unnest($3::uuid[]) as d",
+    )
+    .bind(w.family.household_id)
+    .bind(w.pid("alex"))
+    .bind(&hidden)
+    .bind(json!({"page_no": 1, "observation": hidden_result()}))
+    .execute(&w.db.pool)
+    .await?;
+    held_row(&w, shown, 2, shown_result(), None).await?;
+    let narrow = w.tok_scopes(without(&["read:sensitive"])).await?;
+    let full = w.tok().await?;
+    roomy_token(&w).await?;
+    let c = w.connect(&narrow).await?;
+    let args = json!({"profile": "alex", "state": "needs_review"});
+    let page = c.call("list_pending_documents", args.clone()).await?.ok();
+    assert_eq!(page["data"]["documents"].as_array().map(Vec::len), Some(1), "{page}");
+    assert_eq!(waiting_on(&page, shown), Some((json!([2]), json!(["needs_review"]))));
+    assert_eq!(page["next_cursor"], Value::Null, "{page}");
+    // the reader of every row pages through them all
+    let c = w.connect(&full).await?;
+    let page = c.call("list_pending_documents", args).await?.ok();
+    assert!(page["next_cursor"].is_string(), "{page}");
+    Ok(())
+}
+
+/// A held row that names no page still lists its document, with no page to read.
+#[tokio::test]
+async fn a_held_row_with_no_page_lists_its_document() -> R {
+    let w = world().await?;
+    let doc = read_documents(&w, 1).await?[0];
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, payload) \
+         values ($1, $2, 'candidate_row', $3, $4)",
+    )
+    .bind(w.family.household_id)
+    .bind(w.pid("alex"))
+    .bind(doc)
+    .bind(json!({"observation": shown_result()}))
+    .execute(&w.db.pool)
+    .await?;
+    let c = w.connect(&roomy_token(&w).await?).await?;
+    let page = c.call("list_pending_documents", json!({"profile": "alex"})).await?.ok();
+    assert_eq!(
+        waiting_on(&page, doc),
+        Some((json!([]), json!(["needs_review"]))),
+        "{page}"
+    );
+    Ok(())
+}

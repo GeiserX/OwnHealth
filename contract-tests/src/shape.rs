@@ -93,6 +93,7 @@ pub const ENUM_KEYS: &[&str] = &[
     "locks",
     "method",
     "origin",
+    "own_scopes",
     "reason",
     "reasons",
     "relationship",

@@ -4732,7 +4732,7 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
 
     // Also commit an uncorrected raw FHIR row (effective_at >=18, stored <18 received bounds)
     // so rederive checks both raw fhir_import and superseded-from-fhir_import rows.
-    let c9_raw = commit_observation(
+    commit_observation(
         &mut conn,
         &ObservationIn {
             profile_id: pid,
@@ -4777,11 +4777,31 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
     .await?;
 
     let changed = rederive(&mut conn, Some(pid), None).await?;
-    assert_eq!(changed, 0, "rederive must agree with hand-entry and MCP on every case");
-    let c9_raw_after = get_observation(&mut conn, c9_raw.id).await?.expect("c9_raw");
-    assert_eq!(c9_raw_after.ref_high, Some(Decimal::from(50)));
-    assert_eq!(c9_raw_after.ref_applies, Some(json!({"age_max": 17})));
-    assert_eq!(c9_raw_after.interpretation.as_deref(), Some("H"));
+    // the two results a FHIR source sent before rows said where their limits came from: limits for a
+    // child stay as sent, never re-picked from the text, and no longer judge an adult (issue 532)
+    let sent: Vec<Uuid> = sqlx::query_scalar(
+        "select id from observation where profile_id = $1 and status = 'current' and printed_name like 'Synthetic c9%'",
+    )
+    .bind(pid)
+    .fetch_all(&mut *conn)
+    .await?;
+    assert_eq!(sent.len(), 2);
+    for id in sent {
+        let row = get_observation(&mut conn, id).await?.expect("c9");
+        assert_eq!(row.ref_high, Some(Decimal::from(50)), "{}", row.printed_name);
+        assert_eq!(row.ref_applies, Some(json!({"age_max": 17})), "{}", row.printed_name);
+        assert_eq!(row.interpretation, None, "{}", row.printed_name);
+        assert!(row.basis().is_some_and(|basis| basis.unfit), "{}", row.printed_name);
+    }
+    assert_eq!(
+        changed, 2,
+        "rederive must agree with hand-entry and MCP on every other case"
+    );
+    assert_eq!(
+        rederive(&mut conn, Some(pid), None).await?,
+        0,
+        "a second pass changes nothing"
+    );
     Ok(())
 }
 
@@ -11606,6 +11626,7 @@ async fn archive_reexpression_of_pdf_ca_125_to_ku_per_l_keeps_converted_bounds()
             unit: Some("U/mL".into()),
             lang: "en".into(),
             inactive: false,
+            unfit: false,
             assumed_not_pregnant: false,
             pregnancy_range_sent: false,
             keep_identity: false,
@@ -12165,6 +12186,7 @@ async fn archive_reexpression_range_text_correction_keeps_reexpressed_display_an
             unit: Some("mg/dL".into()),
             lang: "en".into(),
             inactive: false,
+            unfit: false,
             assumed_not_pregnant: false,
             pregnancy_range_sent: false,
             keep_identity: false,

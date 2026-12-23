@@ -44,7 +44,11 @@
 //! **The retry rule.** A plan's output is what it read under its locks, and the path acts only on that
 //! output, never on what it read before it waited. Each lock is taken in a mode that conflicts with
 //! every write to the fields the path read (a field it reads must stay as read until it commits: `FOR
-//! SHARE` or stronger, not `FOR KEY SHARE`, when the path reads more than the key). A row the read did
+//! SHARE` or stronger, not `FOR KEY SHARE`, when the path reads more than the key). One exception: a
+//! path that reads only a profile's sex at birth and birth date may hold it `FOR KEY SHARE`, because
+//! those two are written under `FOR UPDATE` alone (`set_identity` in `ownhealth-auth`). Hand entry does
+//! (`prepare_manual_observation`), so it never waits for an import (issue 523). A new writer of either
+//! field takes `FOR UPDATE` too, or this exception ends. A row the read did
 //! not find, or found already decided, is not the path's to change: it answers "gone" or "already
 //! decided" instead.
 //!

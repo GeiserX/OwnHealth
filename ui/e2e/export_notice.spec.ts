@@ -93,6 +93,34 @@ for (const c of CASES) {
 		await expect(note).toHaveCount(0);
 	});
 
+	test(`emergency access leaves the note, since the ZIP holds only what the own access reads (${c.lang})`, async ({ page, baseURL }) => {
+		const adult = await relative(page, baseURL!, { first: 'Alma', relationship: 'sibling', birth_date: '1984-03-02' });
+		const on = await page.request.put(`/api/profiles/${adult.slug}/sensitive`, { headers: { Origin: baseURL! }, data: { ui: true } });
+		expect(on.status(), await on.text()).toBe(200);
+		const note = page.locator(`#export-gap-${adult.slug}`);
+		await page.goto(`/settings?lang=${c.lang}`);
+		await expect(exportOf(page, adult.name)).toBeVisible();
+		await expect(note).toHaveCount(0);
+		sql(`update profile_grant g set categories = array_remove(categories, 'read:genome') from profile p where p.id = g.profile_id and p.slug = '${adult.slug}'`);
+		// what an open emergency request does to the answer: the scope is back, and the own grant still lacks it
+		let opened = 0;
+		await page.route(/\/api\/(me|household|profiles)(\?.*)?$/, async (route) => {
+			const r = await route.fetch();
+			const body = await r.json();
+			for (const p of Array.isArray(body) ? body : (body.profiles ?? [])) {
+				if (p.slug !== adult.slug) continue;
+				expect(p.scopes).not.toContain('read:genome');
+				p.scopes = [...p.scopes, 'read:genome'];
+				p.break_glass = true;
+				opened += 1;
+			}
+			await route.fulfill({ response: r, json: body });
+		});
+		await page.reload();
+		await expect(note).toHaveText(c.gap);
+		expect(opened).toBeGreaterThan(0);
+	});
+
 	test(`a minor's guardian reads what the export leaves out, not a switch they cannot turn on (${c.lang})`, async ({ page, baseURL }) => {
 		const child = await relative(page, baseURL!, { first: 'Nora', relationship: 'child', birth_date: '2018-04-09' });
 		await page.goto(`/settings?lang=${c.lang}`);

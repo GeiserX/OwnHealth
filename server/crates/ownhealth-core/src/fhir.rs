@@ -474,10 +474,10 @@ impl<'a> Judged<'a> {
                 (age, applies_to)
             },
         );
-        // When a range is evidence-only (`inactive`), emit no `low`, `high`, or `referenceRange.text`
+        // When a range is evidence-only (`inactive` or `unfit`), emit no `low`, `high`, or `referenceRange.text`
         // so an older importer that ignores our extensions has nothing to judge from. Carry the
         // inactive marker and evidence text solely in our extensions so our importer restores them.
-        if self.basis.is_some_and(|b| b.inactive) {
+        if self.basis.is_some_and(|b| b.inactive || b.unfit) {
             let mut extensions = Vec::new();
             if self.printed_ref_range.is_some() || self.ref_low.is_some() || self.ref_high.is_some() {
                 extensions.push(json!({"url": local::REF_BASIS_INACTIVE_EXTENSION, "valueBoolean": true}));
@@ -1569,6 +1569,7 @@ mod tests {
             unit: Some("mg/dL".into()),
             lang: "en".into(),
             inactive: true,
+            unfit: false,
             assumed_not_pregnant: false,
             pregnancy_range_sent: false,
             keep_identity: false,
@@ -1693,6 +1694,7 @@ mod tests {
             unit: Some("mmol/L".into()),
             lang: "en".into(),
             inactive: false,
+            unfit: false,
             assumed_not_pregnant: false,
             pregnancy_range_sent: false,
             keep_identity: false,
