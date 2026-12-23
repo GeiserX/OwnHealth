@@ -817,12 +817,8 @@ async fn an_adult_s_withheld_alert_still_shows() -> R {
 async fn the_log_of_a_child_shows_no_count_of_genome_results() -> R {
     let e = env().await?;
     let entry = |log: &[(String, Value)], at: usize, tool: &str| -> Value {
-        let entries = log[at].1.as_array().into_iter().flatten();
-        entries
-            .filter(|x| x["tool"] == tool)
-            .next_back()
-            .cloned()
-            .unwrap_or_default()
+        let mut entries = log[at].1.as_array().into_iter().flatten();
+        entries.rfind(|x| x["tool"] == tool).cloned().unwrap_or_default()
     };
     let page = "GET /api/profiles/{p}/genome";
     for (who, counts) in [("lucia", false), ("alex", true)] {
