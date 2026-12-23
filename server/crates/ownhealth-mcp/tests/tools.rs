@@ -2050,3 +2050,31 @@ async fn every_table_of_facts_with_a_source_and_a_status_counts_as_a_live_fact()
     );
     Ok(())
 }
+
+/// Issue 532: limits for another sex or age are not this person's range. An agent reads the result with
+/// no flag and no limits to judge it by, and the range as the lab wrote it.
+#[tokio::test]
+async fn limits_that_do_not_fit_the_person_are_never_given_as_the_range() -> R {
+    let w = world().await?;
+    let mut tx = w.db.pool.begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    let changed = sqlx::query(
+        "update observation set interpretation = null, printed_flag = null, printed_ref_range = 'Women: < 130', \
+         ref_basis = '{\"source\": \"printed\", \"unit\": \"mg/dL\", \"lang\": \"en\", \"unfit\": true}' where src_id = $1",
+    )
+    .bind(w.s("ldl_latest"))
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    tx.commit().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let query = json!({"profile": "alex", "query": "Colesterol LDL"});
+    let env = c.call("search_observations", query).await?.ok();
+    let row = &arr(&env["data"]["results"])[0];
+    assert_eq!(row["src"], json!(w.s("ldl_latest")));
+    assert!(row.get("range").is_none() && row.get("flag").is_none(), "{row}");
+    assert_eq!(row["printed_range"]["text"], "Women: < 130", "{row}");
+    Ok(())
+}

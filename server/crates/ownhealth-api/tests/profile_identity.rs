@@ -179,6 +179,49 @@ async fn correcting_sex_at_birth_judges_the_stored_results_again() -> R {
     Ok(())
 }
 
+/// Issue 532: a result whose only range is for the other sex reads as not assessed everywhere, with the
+/// range as the lab wrote it, never as normal: in the trend, and in the state alerts and summaries read.
+#[tokio::test]
+async fn a_result_with_a_range_for_the_other_sex_reads_as_not_assessed() -> R {
+    let env = Env::new(true).await?;
+    let alex = env.profile("alex");
+    store_result(&env, alex, "Syntheticmarker", "15.0", "g/dL", "Men: 13.5 - 17.5").await?;
+    let mut c = env.as_user(env.user("alex")).await?;
+    let mut seen = Vec::new();
+    for sex in ["male", "female", "male"] {
+        sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+            .bind(alex)
+            .bind(sex)
+            .execute(env.pool())
+            .await?;
+        let mut tx = env.pool().begin().await?;
+        ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
+        tx.commit().await?;
+        let group: String = sqlx::query_scalar(
+            "select alias_group from observation where profile_id = $1 and printed_name = 'Syntheticmarker' limit 1",
+        )
+        .bind(alex)
+        .fetch_one(env.pool())
+        .await?;
+        let r = c
+            .get(&format!("/api/profiles/alex/trend?code={group}&window=all"))
+            .await?;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        let point = r.json["points"][0].clone();
+        assert_eq!(point["range"], "Men: 13.5 - 17.5", "{sex}: {point}");
+        seen.push((point["flag"].clone(), point["status"].clone(), point["ref_low"].clone()));
+    }
+    assert_eq!(seen[1], (Value::Null, Value::Null, Value::Null), "as female: {seen:?}");
+    for as_male in [&seen[0], &seen[2]] {
+        assert_eq!(
+            (&as_male.0, &as_male.2),
+            (&json!("N"), &json!(13.5)),
+            "as male: {seen:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Issue 518: the age on the day of the sample picks the range too, so correcting the birth date
 /// judges the stored results again.
 #[tokio::test]
