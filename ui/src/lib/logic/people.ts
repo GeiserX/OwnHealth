@@ -80,11 +80,21 @@ export function deletedNoteKeys(
 	return [filesPending ? 'st_deleted_pending' : 'st_deleted'];
 }
 
-/** Whether the ZIP export leaves out the sensitive genome findings and the original genome files, as the
- *  server decides it: the profile's switch is off, or the person is a minor, whose archive never has them.
- *  It takes nothing else, so the note it opens never says whether there are any. */
-export function exportLeavesOutGenome(p: { genome_sensitive_ui: boolean; is_minor: boolean }): boolean {
-	return p.is_minor || !p.genome_sensitive_ui;
+export interface ExportGap {
+	note: 'st_export_gap' | 'st_export_gap_files';
+	/** The switch alone brings the data back, for a reader who can turn it on. */
+	fix: boolean;
+}
+
+/** The genome data the ZIP export leaves out for this reader, by the server's own rule (`ExportReach`), or
+ *  null. A minor's archive never has it. An adult's needs the profile's switch and the reader's access:
+ *  read:genome and read:sensitive for the findings, read:genome_raw too for the original files. It takes
+ *  nothing about the profile's data, so the note never says whether there is any. */
+export function exportGap(p: { genome_sensitive_ui: boolean; is_minor: boolean; scopes: readonly string[] }): ExportGap | null {
+	const findings = p.scopes.includes('read:genome') && p.scopes.includes('read:sensitive');
+	const files = findings && p.scopes.includes('read:genome_raw');
+	if (p.is_minor || !p.genome_sensitive_ui || !findings) return { note: 'st_export_gap', fix: !p.is_minor && files };
+	return files ? null : { note: 'st_export_gap_files', fix: false };
 }
 
 /** The origin of a link when it differs from the page's own (an OWNHEALTH_BASE_URL the person may not reach), else null. */

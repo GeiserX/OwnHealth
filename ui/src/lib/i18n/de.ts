@@ -1456,6 +1456,7 @@ export const de: Table = {
 	st_export_d: "Ein ZIP: FHIR R4 NDJSON und die Originaldateien.",
 	st_export_btn: "Exportieren (ZIP)",
 	st_export_gap: "Dieses ZIP enthält weder sensible Genombefunde noch die ursprünglichen Genomdateien und ist daher keine vollständige Sicherung. Dieser Hinweis ist immer gleich, ob das Profil solche Daten hat oder nicht.",
+	st_export_gap_files: "Dieses ZIP enthält die ursprünglichen Genomdateien nicht und ist daher keine vollständige Sicherung. Dieser Hinweis ist immer gleich, ob das Profil solche Dateien hat oder nicht.",
 	st_export_gap_fix: "Um sie einzuschließen, schalte zuerst „{switch}“ unter „{group}“ weiter oben auf dieser Karte ein.",
 	st_delete: "Dieses Profil löschen",
 	st_delete_d: "Entfernt seine Einträge und Dateien endgültig.",

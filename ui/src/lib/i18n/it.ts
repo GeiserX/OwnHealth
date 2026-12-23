@@ -1456,6 +1456,7 @@ export const it: Table = {
 	st_export_d: "Uno zip: FHIR R4 NDJSON e i file originali.",
 	st_export_btn: "Esporta (zip)",
 	st_export_gap: "Questo ZIP non include i risultati genomici sensibili né i file genomici originali, quindi non è un backup completo. Questa nota è la stessa, che il profilo ne abbia o no.",
+	st_export_gap_files: "Questo ZIP non include i file genomici originali, quindi non è un backup completo. Questa nota è la stessa, che il profilo ne abbia o no.",
 	st_export_gap_fix: "Per includerli, attiva prima «{switch}» in «{group}», più in alto in questa scheda.",
 	st_delete: "Elimina questo profilo",
 	st_delete_d: "Elimina per sempre i suoi dati e file.",

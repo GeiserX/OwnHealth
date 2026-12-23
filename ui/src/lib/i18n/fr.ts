@@ -1456,6 +1456,7 @@ export const fr: Table = {
 	st_export_d: "Un zip : FHIR R4 NDJSON et les fichiers d'origine.",
 	st_export_btn: "Exporter (zip)",
 	st_export_gap: "Ce ZIP ne contient ni les résultats génomiques sensibles ni les fichiers génomiques d'origine : ce n'est donc pas une sauvegarde complète. Cette note est la même, que le profil en ait ou non.",
+	st_export_gap_files: "Ce ZIP ne contient pas les fichiers génomiques d'origine : ce n'est donc pas une sauvegarde complète. Cette note est la même, que le profil en ait ou non.",
 	st_export_gap_fix: "Pour les inclure, activez d'abord « {switch} » sous « {group} », plus haut sur cette carte.",
 	st_delete: "Supprimer ce profil",
 	st_delete_d: "Supprime définitivement ses enregistrements et fichiers.",

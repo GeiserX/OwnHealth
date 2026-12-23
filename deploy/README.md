@@ -294,7 +294,7 @@ A push inbox has no schedule, so OwnHealth never marks it stale; the second rule
 
 ## Backups
 
-The ZIP from "Export everything" in Settings does not replace this backup. It holds one profile, and it leaves out sensitive genome findings and original genome files while "Show in the app" is off under "Sensitive genome findings". That switch is off by default. A minor's ZIP never holds them.
+The ZIP from "Export everything" in Settings does not replace this backup. It holds one profile, and it leaves out sensitive genome findings and original genome files while "Show in the app" is off under "Sensitive genome findings". That switch is off by default. A minor's ZIP never holds them, and a guardian's ZIP holds only what their access opens.
 
 `ownhealth backup` writes three parts into one directory.
 
