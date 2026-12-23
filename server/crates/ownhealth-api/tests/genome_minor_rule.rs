@@ -150,9 +150,9 @@ impl Env {
             "summary_en": words, "release_from": "2026-10-05", "release_to": "2026-10-12"});
         Ok(sqlx::query_scalar(
             "insert into review_item (household_id, profile_id, kind, ref_table, ref_id, document_id, reasons, payload) \
-             select d.household_id, e.profile_id, 'genome_reinterpretation', 'genome_event', e.id, d.document_id, \
+             select p.household_id, e.profile_id, 'genome_reinterpretation', 'genome_event', e.id, d.document_id, \
              '{clinvar_change}', $2 from genome_event e join genome_dataset d on d.id = e.dataset_id \
-             where e.id = $1 returning id",
+             join profile p on p.id = e.profile_id where e.id = $1 returning id",
         )
         .bind(event)
         .bind(payload)
