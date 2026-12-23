@@ -1401,14 +1401,17 @@ async fn diff_dataset(
 /// The open alerts of events that became sensitive after they were raised say what a new one would: a withheld
 /// result changed, unless the person shows sensitive results.
 pub(crate) async fn withhold_alerts(conn: &mut PgConnection, events: &[Uuid]) -> Result<()> {
-    let items: Vec<(Uuid, Uuid, Value)> = sqlx::query_as(
-        "select id, profile_id, payload from review_item where kind = 'genome_reinterpretation' and status = 'open' \
-         and ref_table = 'genome_event' and ref_id = any($1) and profile_id is not null order by id",
+    if events.is_empty() {
+        return Ok(());
+    }
+    let items: Vec<(Uuid, Uuid, Uuid, bool)> = sqlx::query_as(
+        "select id, profile_id, ref_id, coalesce((payload ->> 'unconfirmed')::boolean, false) from review_item \
+         where kind = 'genome_reinterpretation' and status = 'open' and ref_table = 'genome_event' and ref_id = any($1) and profile_id is not null order by id",
     )
     .bind(events)
     .fetch_all(&mut *conn)
     .await?;
-    for (item, profile_id, mut payload) in items {
+    for (item, profile_id, event, unconfirmed) in items {
         let Some(profile) = get_profile(&mut *conn, profile_id).await? else {
             continue;
         };
@@ -1416,12 +1419,13 @@ pub(crate) async fn withhold_alerts(conn: &mut PgConnection, events: &[Uuid]) ->
         if profile.genome_sensitive_ui && !profile.is_minor(today(), aom) {
             continue;
         }
-        let unconfirmed = payload["unconfirmed"].as_bool().unwrap_or(false);
-        payload["withheld"] = json!(true);
-        with_summaries(&mut payload, true, unconfirmed);
-        sqlx::query("update review_item set payload = $2 where id = $1")
+        // only the words change, and only while the item is still about this event
+        let mut words = json!({"withheld": true});
+        with_summaries(&mut words, true, unconfirmed);
+        sqlx::query("update review_item set payload = payload || $3 where id = $1 and ref_id = $2 and status = 'open'")
             .bind(item)
-            .bind(&payload)
+            .bind(event)
+            .bind(&words)
             .execute(&mut *conn)
             .await?;
     }

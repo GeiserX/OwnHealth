@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::blocking;
 pub use crate::extents::{Backfill, backfill_record_extents, backfill_record_extents_until};
-use crate::schema::{ChipSites, all_facts, chip_site_errors, validate_facts, variant_extent};
+use crate::schema::{ChipSites, all_facts, chip_site_errors, int_of, validate_facts, variant_extent};
 use crate::sensitive::{is_sensitive_gene, norm_chrom, spans_overlapping};
 use crate::vcf::{VcfFile, is_breakend_alt};
 
@@ -103,7 +103,7 @@ pub fn sensitivity_flags(fact: &Value) -> (bool, bool, bool) {
 
 /// True when a cited variant overlaps a sensitive gene span, or joins one as a breakend. A variant that cannot
 /// be placed counts as inside: the importer refuses most of these today, but an earlier version may have stored
-/// one. That is an unknown chromosome or position, a symbolic allele without its end, and a breakend whose mate
+/// one. That is an unknown chromosome or position, a symbolic allele without a usable end, and a breakend whose mate
 /// is missing or unreadable.
 fn in_sensitive_gene(v: &Value) -> bool {
     let inside = |chrom: Option<String>, pos: i64, end: i64| {
@@ -111,7 +111,7 @@ fn in_sensitive_gene(v: &Value) -> bool {
     };
     let alt = s(v, "alt").unwrap_or_default();
     let (pos, end) = variant_extent(v);
-    if inside(s(v, "chrom").and_then(norm_chrom), pos, end) || (alt.starts_with('<') && v.get("end").is_none()) {
+    if inside(s(v, "chrom").and_then(norm_chrom), pos, end) || (alt.starts_with('<') && int_of(v.get("end")) < pos) {
         return true;
     }
     // `G.` and `.G` are breakends that name no mate
@@ -170,24 +170,29 @@ pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
     if raised.is_empty() {
         return Ok(0);
     }
-    sqlx::query("update genome_finding set sensitive = true where id = any($1)")
-        .bind(&raised)
-        .execute(&mut *tx)
-        .await?;
     // An event names its finding in `fact_id`, one from before that column in `old`. One that names none is
     // matched by the ClinVar record the finding cites.
     let events: Vec<Uuid> = sqlx::query_scalar(
-        "update genome_event e set sensitive = true from genome_finding f where f.id = any($1) \
-         and e.dataset_id = f.dataset_id and not e.sensitive \
+        "select distinct e.id from genome_event e join genome_finding f on f.dataset_id = e.dataset_id \
+         where f.id = any($1) and not e.sensitive \
          and case when coalesce(e.fact_id, e.old ->> 'fact_id') is null \
          then jsonb_path_exists(f.fact, '$.variants[*] ? (@.clinvar_variation_id == $v)', \
          jsonb_build_object('v', e.variation_id)) \
-         else coalesce(e.fact_id, e.old ->> 'fact_id') = f.fact_id end returning e.id",
+         else coalesce(e.fact_id, e.old ->> 'fact_id') = f.fact_id end",
     )
     .bind(&raised)
     .fetch_all(&mut *tx)
     .await?;
+    // review items before findings, the order a retraction takes them in: another process may be serving
     crate::clinvar::withhold_alerts(&mut tx, &events).await?;
+    sqlx::query("update genome_finding set sensitive = true where id = any($1)")
+        .bind(&raised)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update genome_event set sensitive = true where id = any($1)")
+        .bind(&events)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(raised.len())
 }
@@ -1092,6 +1097,14 @@ mod tests {
                 json!({"chrom": "chr2", "pos": 1_000_000, "end": 1_000_500, "ref": "G", "alt": "<DEL>"}),
             ),
             // none of these can be placed, so none can be shown to be outside
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "end": null, "ref": "G", "alt": "<DEL>"}),
+            ),
+            (
+                true,
+                json!({"chrom": "chr2", "pos": 1_000_000, "end": 999_999, "ref": "G", "alt": "<DEL>"}),
+            ),
             (true, json!({"chrom": "chr19", "pos": 0, "ref": "G", "alt": "A"})),
             (true, json!({"chrom": "chr19", "ref": "G", "alt": "A"})),
             (
