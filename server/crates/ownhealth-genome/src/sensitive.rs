@@ -10,6 +10,7 @@ pub const SPAN_PAD_BP: i64 = 2_000;
 
 const SENSITIVE_TSV: &str = include_str!("../../../../data/genome/sensitive_genes.tsv");
 const CARRIER_TSV: &str = include_str!("../../../../data/genome/carrier_genes.tsv");
+const PGX_SITES_TSV: &str = include_str!("../../../../data/genome/pgx_sites.tsv");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneSpan {
@@ -135,6 +136,47 @@ pub fn carrier_spans_overlapping(chrom: &str, start: i64, end: i64) -> Vec<&'sta
     overlapping(&CARRIER_SPANS, chrom, start, end)
 }
 
+/// A catalogued drug-response site (`data/genome/pgx_sites.tsv`): one GRCh38 base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgxSite {
+    pub gene: String,
+    pub rsid: Option<String>,
+    pub chrom: String,
+    pub pos: i64,
+    pub reference: String,
+    pub alts: Vec<String>,
+}
+
+static PGX_SITES: LazyLock<Vec<PgxSite>> = LazyLock::new(|| {
+    PGX_SITES_TSV
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("gene\t"))
+        .filter_map(|l| {
+            let [gene, rsid, chrom, pos, reference, alts] = l.split('\t').collect::<Vec<_>>()[..] else {
+                return None;
+            };
+            Some(PgxSite {
+                gene: gene.to_string(),
+                rsid: (rsid != ".").then(|| rsid.to_string()),
+                chrom: chrom.to_string(),
+                pos: pos.parse().ok()?,
+                reference: reference.to_string(),
+                alts: alts.split(',').map(str::to_string).collect(),
+            })
+        })
+        .collect()
+});
+
+/// The catalogued site at a position. The list is fixed: it never depends on a person's files.
+pub fn pgx_site_at(chrom: &str, pos: i64) -> Option<&'static PgxSite> {
+    let c = norm_chrom(chrom)?;
+    PGX_SITES.iter().find(|s| s.pos == pos && s.chrom == c)
+}
+
+pub fn pgx_site_by_rsid(rsid: &str) -> Option<&'static PgxSite> {
+    PGX_SITES.iter().find(|s| s.rsid.as_deref() == Some(rsid))
+}
+
 pub fn sensitive_gene_at(chrom: &str, pos: i64) -> Option<&'static str> {
     spans_overlapping(chrom, pos, pos).first().map(|s| s.gene.as_str())
 }
@@ -150,6 +192,29 @@ mod tests {
         assert_eq!(sensitive_gene_at("19", 44908684), Some("APOE"));
         assert!(!carrier_spans_overlapping("chr7", 117559590, 117559590).is_empty());
         assert!(CARRIER_SPANS.len() > 3000);
+    }
+
+    /// Every row loads, and each site needs its place on the list and may have it: the 10 kb flank of a
+    /// carrier-panel gene covers it, no carrier-panel gene holds it and no sensitive gene is within 100 kb.
+    #[test]
+    fn pgx_sites_lie_only_in_a_carrier_flank() {
+        use crate::lookup::{FLANK_BP, MINOR_CARRIER_FLANK_BP as CARRIER};
+        assert_eq!(PGX_SITES.len(), 18);
+        for s in PGX_SITES.iter() {
+            assert_eq!(pgx_site_at(&s.chrom, s.pos), Some(s));
+            assert!(s.reference.len() == 1 && s.alts.iter().all(|a| a.len() == 1), "{s:?}");
+            assert!(carrier_spans_overlapping(&s.chrom, s.pos, s.pos).is_empty(), "{s:?}");
+            assert!(
+                !carrier_spans_overlapping(&s.chrom, s.pos - CARRIER, s.pos + CARRIER).is_empty(),
+                "{s:?}"
+            );
+            assert!(
+                spans_overlapping(&s.chrom, s.pos - FLANK_BP, s.pos + FLANK_BP).is_empty(),
+                "{s:?}"
+            );
+        }
+        assert_eq!(pgx_site_by_rsid("rs1142345"), pgx_site_at("6", 18_130_687));
+        assert!(pgx_site_at("chr6", 18_130_688).is_none());
     }
 
     #[test]

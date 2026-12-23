@@ -6,7 +6,7 @@
 //! `guardian`. A `caregiver` reads and imports but never manages; it may only invite the person to
 //! claim their own profile.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use ownhealth_core::access::{
@@ -21,6 +21,7 @@ use ownhealth_core::blobs::{
 use ownhealth_core::documents::{DROP_MOVED_JOB, Moved};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue, register_handler};
 use ownhealth_core::keys;
+use ownhealth_core::lock_set::{MAX_LOCK_ATTEMPTS, RowMode, lock_profile, lock_profiles};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -273,15 +274,23 @@ fn invite_invalid(message: &str) -> AuthError {
     AuthError::refused("invite_invalid", message)
 }
 
-/// Lock the invited user's `app_user` row `FOR UPDATE` before enrollment consumes any challenge of
-/// theirs. Removing an invitee locks that row first and then deletes their challenges, so enrollment
-/// takes the same order: whichever comes second waits for the other instead of deadlocking with it. An
-/// invite whose user was removed meanwhile answers `invite_invalid`. A code that names no live invite
-/// is left to the consumption that follows, which refuses it.
+/// Lock the profile the invite claims, then the invited user's `app_user` row `FOR UPDATE`, before
+/// enrollment consumes any challenge of theirs. The profile comes first, as in a grant change and a
+/// closure: enrollment that held the account and waited for the profile could close a cycle with both.
+/// Removing an invitee locks that row first and then deletes their challenges, so enrollment takes the
+/// same order: whichever comes second waits for the other instead of deadlocking with it. An invite
+/// whose user was removed meanwhile answers `invite_invalid`. A code that names no live invite is left
+/// to the consumption that follows, which refuses it.
 pub async fn lock_invitee(conn: &mut PgConnection, code: &str) -> AuthResult<()> {
-    let Some(user_id) = peek_invite(&mut *conn, code).await?.and_then(|ch| ch.user_id) else {
+    let Some(ch) = peek_invite(&mut *conn, code).await? else {
         return Ok(());
     };
+    let Some(user_id) = ch.user_id else {
+        return Ok(());
+    };
+    if let Some(claim) = ch.text("claim_profile_id").and_then(|id| Uuid::parse_str(id).ok()) {
+        lock_profile(&mut *conn, claim, RowMode::NoKeyUpdate).await?;
+    }
     let active: Option<bool> = sqlx::query_scalar("select disabled_at is null from app_user where id = $1 for update")
         .bind(user_id)
         .fetch_optional(&mut *conn)
@@ -343,13 +352,14 @@ pub async fn redeem_invite(conn: &mut PgConnection, code: &str) -> AuthResult<Uu
 
 /// A claim invite counts when its sender manages the profile (owner, or guardian of an unclaimed
 /// one), or when nobody does. A caregiver's own invite must not turn a login they hold into the owner
-/// of a profile its guardians manage.
+/// of a profile its guardians manage. By the clock: the claim may have waited for the profile while the
+/// sender's grant ended.
 pub async fn claim_invite_allowed(conn: &mut PgConnection, profile_id: Uuid, inviter: Uuid) -> Result<bool> {
     let ok: Option<bool> = sqlx::query_scalar(
         "select exists (select 1 from profile_grant where profile_id = $1 and user_id = $2 \
-         and role in ('owner', 'guardian') and (expires_at is null or expires_at > now())) \
+         and role in ('owner', 'guardian') and (expires_at is null or expires_at > clock_timestamp())) \
          or not exists (select 1 from profile_grant where profile_id = $1 \
-         and role in ('owner', 'guardian') and (expires_at is null or expires_at > now()))",
+         and role in ('owner', 'guardian') and (expires_at is null or expires_at > clock_timestamp()))",
     )
     .bind(profile_id)
     .bind(inviter)
@@ -638,6 +648,16 @@ pub async fn add_relative(conn: &mut PgConnection, r: &RelativeIn<'_>) -> AuthRe
     if display_name.is_empty() {
         return Err(AuthError::refused("bad_input", "A name is needed."));
     }
+    // The creator's open account, held until this commits: a closure of it either waits and finds this
+    // profile, or came first and this is refused. Else the profile would have a closed login as guardian.
+    let open: Option<i32> =
+        sqlx::query_scalar("select 1 from app_user where id = $1 and disabled_at is null for share")
+            .bind(r.created_by)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if open.is_none() {
+        return Err(Error::access_denied("login_closed", "This login is closed.").into());
+    }
     let wanted = r.slug.filter(|s| !s.is_empty()).unwrap_or(display_name);
     let s = unique_slug(&mut *conn, r.household_id, wanted).await?;
     let pid = create_profile(
@@ -745,6 +765,10 @@ pub async fn follow_own_name(
 /// Replace the name, birth date, sex at birth and country of a profile; the slug stays. Answers the
 /// values it had (read under a row lock, so two corrections at once both see what the other wrote) and
 /// the values it has now. Whoever calls it checks who may manage the profile.
+///
+/// Sex at birth and age pick the reference range that judges a lab result, so a change of either
+/// queues a re-derivation of the profile's stored results (issue 518). The job runs after the
+/// caller's transaction commits, and reads the corrected values.
 pub async fn set_identity(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -781,6 +805,15 @@ pub async fn set_identity(
         .bind(&after.country)
         .execute(&mut *conn)
         .await?;
+    if (before.birth_date, &before.sex_at_birth) != (after.birth_date, &after.sex_at_birth) {
+        ownhealth_core::jobs::enqueue_after_commit(
+            &mut *conn,
+            "normalize.rederive",
+            &serde_json::json!({"profile_id": profile_id.to_string()}),
+            &format!("normalize.rederive:identity:{profile_id}"),
+        )
+        .await?;
+    }
     Ok((before, after))
 }
 
@@ -940,6 +973,18 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     // writes advances the household's history head (#305 review round 6), so the head comes first,
     // before the profile and its links.
     ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
+    // Then the profile, and the consents and tokens that name it before its shared relatives: a token
+    // refresh takes the consent before the token, and the closure of a login takes both before the
+    // relatives it made. The updates near the end write these rows.
+    let own = BTreeMap::from([(profile_id, RowMode::Update)]);
+    lock_profiles(&mut *conn, &own, None).await?;
+    for sql in [
+        "select 1 from oauth_consent where $1 = any(profile_ids) or default_profile = $1 \
+         or cardinality(profile_ids) = 0 order by id for update",
+        "select 1 from api_token where $1 = any(profile_ids) or default_profile = $1 order by id for update",
+    ] {
+        sqlx::query(sql).bind(profile_id).execute(&mut *conn).await?;
+    }
     let ancestors = ownhealth_core::family::ancestors::lock_profile_links_for_delete(&mut *conn, profile_id).await?;
     // The profile's files feed shared relatives through publications that go with it. Those
     // relatives resolve again from what is left, so their conflicts are checked as a file move or a
@@ -1370,7 +1415,8 @@ pub fn register() {
 }
 
 /// Slugs of profiles nobody else could manage once this login closes (no other owner or guardian;
-/// the user's own profile becomes unclaimed, so a guardian could take over).
+/// the user's own profile becomes unclaimed, so a guardian could take over). By the clock, not the
+/// transaction's start: a closure may have waited for a profile while the other manager's grant ended.
 pub async fn orphaned_profiles(
     conn: &mut PgConnection,
     user_id: Uuid,
@@ -1380,7 +1426,7 @@ pub async fn orphaned_profiles(
         "select p.slug from profile_grant g join profile p on p.id = g.profile_id where g.user_id = $1 \
          and p.id is distinct from $2 and not exists \
          (select 1 from profile_grant o where o.profile_id = g.profile_id and o.user_id <> $1 \
-         and o.role in ('owner', 'guardian') and (o.expires_at is null or o.expires_at > now())) \
+         and o.role in ('owner', 'guardian') and (o.expires_at is null or o.expires_at > clock_timestamp())) \
          order by p.slug",
     )
     .bind(user_id)
@@ -1391,11 +1437,35 @@ pub async fn orphaned_profiles(
 
 /// Close a login. Reviewed facts keep pointing at the user id (clinical rows are immutable), so the
 /// user row stays, disabled and renamed; every way in (passkeys, sessions, tokens, codes, OIDC link,
-/// password, grants) is removed and their own profile becomes unclaimed. On a profile they were the
-/// last owner of, break-glass ends: open requests are cancelled or revoked and contacts removed.
+/// password, grants) is removed and their own profile becomes unclaimed. A token that sent a proposal
+/// stays too, revoked and renamed, because the proposal points at it. On a profile they were the last
+/// owner of, break-glass ends: open requests are cancelled or revoked and contacts removed.
 ///
 /// Refused while a profile would be left with nobody to manage it: delete it or grant someone first.
 pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Value> {
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        // a savepoint: its rollback lets go of the locks, so the next attempt takes them in order again
+        let mut attempt = conn.begin().await?;
+        if let Some(closed) = close_login(&mut attempt, user_id).await? {
+            attempt.commit().await?;
+            return Ok(closed);
+        }
+        attempt.rollback().await?;
+    }
+    Err(Error::Lifecycle("the profiles this login reaches changed repeatedly; try again".into()).into())
+}
+
+/// One attempt of [`delete_account`]; None when the login was given a profile this attempt did not lock.
+async fn close_login(conn: &mut PgConnection, user_id: Uuid) -> AuthResult<Option<Value>> {
+    // Every profile the login reaches, locked before asking who else manages it, as a grant change locks
+    // it: another manager's closure, or the removal of their grant, commits before this check or waits
+    // and sees this closure. First of all locks, in id order (step 1 of `lock_set`).
+    let reached: Vec<Uuid> = sqlx::query_scalar("select profile_id from profile_grant where user_id = $1")
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let reached: BTreeMap<Uuid, RowMode> = reached.into_iter().map(|id| (id, RowMode::NoKeyUpdate)).collect();
+    lock_profiles(&mut *conn, &reached, None).await?;
     let orphaned = orphaned_profiles(&mut *conn, user_id, None).await?;
     if !orphaned.is_empty() {
         return Err(last_manager(orphaned));
@@ -1407,17 +1477,28 @@ pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResul
         "select g.profile_id from profile_grant g where g.user_id = $1 and g.role = 'owner' \
          and not g.break_glass and not exists (select 1 from profile_grant o where o.profile_id = g.profile_id \
          and o.user_id <> $1 and o.role = 'owner' and not o.break_glass \
-         and (o.expires_at is null or o.expires_at > now())) order by g.profile_id",
+         and (o.expires_at is null or o.expires_at > clock_timestamp())) order by g.profile_id",
     )
     .bind(user_id)
     .fetch_all(&mut *conn)
     .await?;
     for sql in [
+        // The challenge before the passkey, as confirming with a passkey takes them.
+        "delete from auth_challenge where user_id = $1",
         "delete from passkey where user_id = $1",
         "delete from recovery_code where user_id = $1",
-        "delete from api_token where user_id = $1",
-        "delete from profile_grant where user_id = $1",
-        "delete from auth_challenge where user_id = $1",
+        // The consents before the tokens issued under them, as a token refresh takes them. Revoked, so a
+        // refresh that waited here issues nothing for a closed login.
+        "select 1 from oauth_consent where user_id = $1 order by id for update",
+        "update oauth_consent set revoked_at = now() where user_id = $1 and revoked_at is null",
+        // In id order, as the deletion of a profile they name takes them.
+        "select 1 from api_token where user_id = $1 order by id for update",
+        // A proposal keeps the token that sent it, so the review history stays whole: that token stays as
+        // the account does, revoked and without its label. The others go.
+        "update api_token set revoked_at = coalesce(revoked_at, now()), label = 'Deleted user' where user_id = $1 \
+         and id in (select proposed_by_token from review_item where proposed_by_token is not null)",
+        "delete from api_token where user_id = $1 \
+         and id not in (select proposed_by_token from review_item where proposed_by_token is not null)",
         "update user_session set revoked_at = now() where user_id = $1 and revoked_at is null",
         // The account, before the contacts: naming a contact holds the owner's open account FOR SHARE
         // until it commits, so a contact named now is either visible to the delete below or refused.
@@ -1425,6 +1506,20 @@ pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResul
     ] {
         sqlx::query(sql).bind(user_id).execute(&mut *conn).await?;
     }
+    // Giving someone a grant, or adding a relative, holds their open account FOR SHARE, so no grant
+    // arrives from here on. One that arrived since the first read is on a profile this attempt did not
+    // check under its lock: start over.
+    let now: Vec<Uuid> = sqlx::query_scalar("select profile_id from profile_grant where user_id = $1")
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    if now.iter().any(|id| !reached.contains_key(id)) {
+        return Ok(None);
+    }
+    sqlx::query("delete from profile_grant where user_id = $1")
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
     // Break-glass ends before the profile and the account change their keys (`profile.user_id`,
     // `app_user.oidc_subject`): a request holds its contact and then reads both keys (FOR KEY SHARE, as
     // its foreign keys and its owner notice do), and `settle` holds a request the same way, so locking
@@ -1469,7 +1564,7 @@ pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResul
     .bind(&ancestors)
     .execute(&mut *conn)
     .await?;
-    Ok(json!({"user_id": user_id, "disabled": true}))
+    Ok(Some(json!({"user_id": user_id, "disabled": true})))
 }
 
 /// 409 `last_manager` with the stranded profiles.

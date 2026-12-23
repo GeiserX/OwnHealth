@@ -12,7 +12,7 @@ use ownhealth_core::acceptance::{Check, auto_accept, failed_reasons};
 use ownhealth_core::dedup::{ObservationMatch, match_observation};
 use ownhealth_core::observations::ObservationIn;
 use ownhealth_core::provenance::region_label;
-use ownhealth_core::review::{PRECISION_KEY, ROUTING_CHECKS_KEY, ReviewItem, put_precision};
+use ownhealth_core::review::{PRECISION_KEY, ReviewItem, put_precision};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Row as _};
@@ -197,12 +197,10 @@ pub async fn set_date_order(
     let time_known = timing == ownhealth_core::archive::PrintedTiming::Exact;
     for item in open {
         let mut payload = item.payload.as_object().cloned().unwrap_or_default();
+        // an older item's checks may say a recorded pregnancy left it unjudged, which holds nothing now
+        ownhealth_core::review::settle_legacy_checks(&mut payload);
         let mut checks: Vec<Check> =
             serde_json::from_value(payload.get("checks").cloned().unwrap_or(Value::Null)).unwrap_or_default();
-        let mut routing_checks: Option<Vec<Check>> = payload
-            .get(ROUTING_CHECKS_KEY)
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok());
         // only rows the PDF import dated carry its `dates` check; any other row is not this choice's
         let Some(slot) = checks.iter_mut().find(|ch| ch.name == "dates") else {
             if may_see(&item) {
@@ -214,12 +212,6 @@ pub async fn set_date_order(
         // a stored result the import found on the old date says nothing about the new one: the
         // duplicate and conflict checks are made again below, on the new date
         checks.retain(|ch| !matches!(ch.name.as_str(), "duplicate" | "conflict"));
-        if let Some(rc) = routing_checks.as_mut() {
-            if let Some(rslot) = rc.iter_mut().find(|ch| ch.name == "dates") {
-                *rslot = dates.clone();
-            }
-            rc.retain(|ch| !matches!(ch.name.as_str(), "duplicate" | "conflict"));
-        }
         let mut obs = ObservationIn::from_json(payload.get("observation").cloned().unwrap_or(Value::Null))?;
         if let Some(w) = when {
             obs.effective_at = w.and_utc().fixed_offset();
@@ -251,20 +243,13 @@ pub async fn set_date_order(
             .unwrap_or(0.0);
         // the import's dedup at the new date: a result already stored for it waits for a person
         if let Some(check) = stored_for_date(&mut *conn, &obs, provider.as_deref(), time_known, document_id).await? {
-            if let Some(rc) = routing_checks.as_mut() {
-                rc.push(check.clone());
-            }
             checks.push(check);
         }
-        let routing = routing_checks.as_deref().unwrap_or(&checks);
-        let decision = auto_accept(row_conf, routing, &allowance, &identity, threshold);
+        let decision = auto_accept(row_conf, &checks, &allowance, &identity, threshold);
         let visible = may_see(&item);
         let release = decision.auto && visible && !ownhealth_core::review::archive_pdf(&item);
         payload.insert("observation".into(), serde_json::to_value(&obs)?);
         payload.insert("checks".into(), serde_json::to_value(&checks)?);
-        if let Some(rc) = &routing_checks {
-            payload.insert(ROUTING_CHECKS_KEY.into(), serde_json::to_value(rc)?);
-        }
         payload.insert("why_not".into(), json!(decision.why_not));
         sqlx::query("update review_item set payload = $2, reasons = $3 where id = $1")
             .bind(item.id)
@@ -275,7 +260,7 @@ pub async fn set_date_order(
         if let Some(row_id) = item.candidate_row_id {
             sqlx::query("update candidate_row set reasons = $2 where id = $1")
                 .bind(row_id)
-                .bind(failed_reasons(routing))
+                .bind(failed_reasons(&checks))
                 .execute(&mut *conn)
                 .await?;
         }

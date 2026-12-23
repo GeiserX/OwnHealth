@@ -222,12 +222,12 @@ pub async fn prepare_manual_observation(
     conn: &mut PgConnection,
     input: &ManualBuildIn<'_>,
 ) -> Result<PreparedManualObservation> {
-    // what is stored is judged with every fact of the profile, a recorded pregnancy included
-    let mut prepared = prepare_judged(&mut *conn, input, true).await?;
-    if !input.reproductive_facts {
-        // a writer who may not read those facts gets the warnings of a judgement without a recorded
-        // pregnancy: the same inside and outside one (issue 432). Nothing of it is stored.
-        prepared.warnings = prepare_judged(conn, input, false).await?.warnings;
+    // what is stored never depends on a recorded pregnancy (issue 517)
+    let mut prepared = prepare_judged(&mut *conn, input, false).await?;
+    if input.reproductive_facts {
+        // a writer who may read those facts is warned when a pregnancy leaves the result unjudged;
+        // any other writer gets the same warnings inside and outside one (issue 432)
+        prepared.warnings = prepare_judged(conn, input, true).await?.warnings;
     }
     Ok(prepared)
 }

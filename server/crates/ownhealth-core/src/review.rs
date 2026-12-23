@@ -294,10 +294,6 @@ async fn household_of_profile(conn: &mut PgConnection, profile_id: Uuid) -> Resu
         .await?)
 }
 
-/// The payload key that carries pregnancy-free routing checks for held candidates (issue 432).
-/// Internal to routing and date-order re-evaluation; stripped from public API responses.
-pub const ROUTING_CHECKS_KEY: &str = "routing_checks";
-
 /// What `route_fact` needs about one fact.
 pub struct RouteFact<'a> {
     pub observation: &'a ObservationIn,
@@ -306,10 +302,6 @@ pub struct RouteFact<'a> {
     pub effective_precision: EffectivePrecision,
     pub src: &'a SrcIn,
     pub checks: &'a [Check],
-    /// Checks computed without reproductive facts (issue 432), used for auto-accept,
-    /// `review_item.reasons`, and `why_not` so a recorded pregnancy never decides whether a row
-    /// is held or eligible for bulk accept. `None` uses `checks`.
-    pub routing_checks: Option<&'a [Check]>,
     pub row_conf: f64,
     /// A `SOURCE_ALLOWANCES` value.
     pub allowance: &'a str,
@@ -340,7 +332,6 @@ impl<'a> RouteFact<'a> {
             effective_precision,
             src,
             checks,
-            routing_checks: None,
             row_conf,
             allowance,
             identity,
@@ -372,20 +363,61 @@ pub fn payload_timing(
     precision: EffectivePrecision,
     instant_edited: bool,
 ) -> EffectiveTiming {
+    timing_at(payload, obs.effective_at, precision, instant_edited)
+}
+
+fn timing_at(
+    payload: &Value,
+    at: chrono::DateTime<chrono::FixedOffset>,
+    precision: EffectivePrecision,
+    instant_edited: bool,
+) -> EffectiveTiming {
     let date = payload
         .get(DATE_KEY)
         .and_then(Value::as_str)
         .and_then(|d| d.parse::<chrono::NaiveDate>().ok());
     match (precision, date) {
-        (EffectivePrecision::Date, Some(date)) if !instant_edited => EffectiveTiming::date_only(obs.effective_at, date),
-        (precision, _) => EffectiveTiming::new(obs.effective_at, precision),
+        (EffectivePrecision::Date, Some(date)) if !instant_edited => EffectiveTiming::date_only(at, date),
+        (precision, _) => EffectiveTiming::new(at, precision),
+    }
+}
+
+/// The calendar date a result a review payload holds is stored with when it is accepted as it stands
+/// ([`payload_timing`], or [`legacy_measured`] for an older one): the date its reference range is
+/// judged on. An agent's proposed row carries no precision, so it is dated as an unspecified one. None
+/// when the payload holds no readable instant.
+pub fn payload_date(payload: &Value) -> Option<chrono::NaiveDate> {
+    let at = crate::pyjson::parse_datetime(payload.get("observation")?.get("effective_at")?.as_str()?).ok()?;
+    let precision = payload_precision(payload).ok()?;
+    let timing = legacy_measured(payload, precision).unwrap_or_else(|| timing_at(payload, at, precision, false));
+    Some(timing.calendar_date())
+}
+
+/// The time a FHIR result queued before payloads carried a precision was measured, as its resource
+/// states it. None when the payload has a precision, or the resource states only when it was issued.
+fn legacy_measured(payload: &Value, precision: EffectivePrecision) -> Option<EffectiveTiming> {
+    if precision != EffectivePrecision::Unspecified || payload["src"]["kind"] != "fhir_import" {
+        return None;
+    }
+    let resource = payload["observation"]
+        .get("fhir")
+        .filter(|r| r["resourceType"] == "Observation")?;
+    crate::fhir::time::observation_timing(resource)
+        .filter(|measured| measured.precision() != EffectivePrecision::Unspecified)
+}
+
+/// An item queued before results were stored as judged with no pregnancy recorded (issue 517) holds
+/// two lists of checks: `checks`, with a recorded pregnancy applied, and `routing_checks`, without
+/// one. The second is what every item stores as `checks` now, so it takes its place.
+pub fn settle_legacy_checks(payload: &mut Map<String, Value>) {
+    if let Some(checks) = payload.shift_remove("routing_checks").filter(Value::is_array) {
+        payload.insert("checks".into(), checks);
     }
 }
 
 /// Apply the auto-accept rule to one fact: commit it, or queue it for a person.
 pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<RouteResult> {
-    let routing_checks = f.routing_checks.unwrap_or(f.checks);
-    let decision = auto_accept(f.row_conf, routing_checks, f.allowance, f.identity, f.threshold);
+    let decision = auto_accept(f.row_conf, f.checks, f.allowance, f.identity, f.threshold);
     if decision.auto {
         let status = if f.provisional { "provisional" } else { "current" };
         let committed = commit_observation(
@@ -411,9 +443,6 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
     payload.insert("observation".into(), serde_json::to_value(f.observation)?);
     payload.insert("src".into(), serde_json::to_value(f.src)?);
     payload.insert("checks".into(), serde_json::to_value(f.checks)?);
-    if let Some(rc) = f.routing_checks {
-        payload.insert(ROUTING_CHECKS_KEY.into(), serde_json::to_value(rc)?);
-    }
     payload.insert("allowance".into(), json!(f.allowance));
     payload.insert("identity".into(), json!(f.identity));
     payload.insert("row_conf".into(), json!(f.row_conf));
@@ -506,33 +535,6 @@ pub async fn submit_candidate(
         conn,
         run_id,
         cand,
-        None,
-        CandidateMode::Standard(allowance),
-        identity,
-        threshold,
-        provisional,
-    )
-    .await
-}
-
-/// Like [`submit_candidate`], routing on `routing_checks` (computed without reproductive facts,
-/// issue 432) while keeping `cand.checks` and `cand.observation` with the full judgement.
-#[allow(clippy::too_many_arguments)]
-pub async fn submit_candidate_routed(
-    conn: &mut PgConnection,
-    run_id: Uuid,
-    cand: &CandidateIn,
-    routing_checks: &[Check],
-    allowance: &str,
-    identity: &str,
-    threshold: f64,
-    provisional: bool,
-) -> Result<RouteResult> {
-    submit_candidate_with_mode(
-        conn,
-        run_id,
-        cand,
-        Some(routing_checks),
         CandidateMode::Standard(allowance),
         identity,
         threshold,
@@ -554,32 +556,6 @@ pub async fn submit_archive_candidate(
         conn,
         run_id,
         cand,
-        None,
-        CandidateMode::Archive { timing },
-        identity,
-        threshold,
-        provisional,
-    )
-    .await
-}
-
-/// Like [`submit_archive_candidate`], routing on `routing_checks` (issue 432).
-#[allow(clippy::too_many_arguments)]
-pub async fn submit_archive_candidate_routed(
-    conn: &mut PgConnection,
-    run_id: Uuid,
-    cand: &CandidateIn,
-    routing_checks: &[Check],
-    identity: &str,
-    threshold: f64,
-    provisional: bool,
-    timing: crate::archive::PrintedTiming,
-) -> Result<RouteResult> {
-    submit_candidate_with_mode(
-        conn,
-        run_id,
-        cand,
-        Some(routing_checks),
         CandidateMode::Archive { timing },
         identity,
         threshold,
@@ -593,12 +569,10 @@ enum CandidateMode<'a> {
     Archive { timing: crate::archive::PrintedTiming },
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn submit_candidate_with_mode(
     conn: &mut PgConnection,
     run_id: Uuid,
     cand: &CandidateIn,
-    routing_checks: Option<&[Check]>,
     mode: CandidateMode<'_>,
     identity: &str,
     threshold: f64,
@@ -611,7 +585,7 @@ async fn submit_candidate_with_mode(
     let Some(document_id) = document_id else {
         return Err(Error::Review(format!("unknown extraction run {run_id}")));
     };
-    let reasons = failed_reasons(routing_checks.unwrap_or(&cand.checks));
+    let reasons = failed_reasons(&cand.checks);
     let bbox: Vec<f32> = cand.bbox.iter().map(|v| *v as f32).collect();
     let row_id: Uuid = sqlx::query_scalar(
         "insert into candidate_row (extraction_run_id, page_no, bbox, cells, row_conf, reasons) \
@@ -656,7 +630,6 @@ async fn submit_candidate_with_mode(
     let result = route_fact(
         &mut *conn,
         RouteFact {
-            routing_checks,
             threshold,
             provisional,
             candidate_row_id: Some(row_id),
@@ -759,12 +732,8 @@ async fn accept_candidate(
     let (mut obs, edited, reread) = edit.apply_with_archive(obs, precision, archive_reexpression)?;
     let mut timing = payload_timing(payload, &obs, precision, edited.contains("effective_at"));
     // Recover a legacy measurement time without replacing a reviewer edit or promoting issued.
-    if payload["src"]["kind"] == "fhir_import"
-        && precision == EffectivePrecision::Unspecified
-        && !edited.contains("effective_at")
-        && let Some(resource) = received.get("fhir").filter(|r| r["resourceType"] == "Observation")
-        && let Some(measured) = crate::fhir::time::observation_timing(resource)
-        && measured.precision() != EffectivePrecision::Unspecified
+    if !edited.contains("effective_at")
+        && let Some(measured) = legacy_measured(payload, precision)
     {
         timing = measured;
         obs.effective_at = timing.at();
@@ -1441,4 +1410,49 @@ pub async fn mark_mcp_change_accepted(
         return Err(Error::Review("This proposal is no longer open.".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A held result is dated as its accept stores it: a date-only fact by the date it carries, an
+    /// exact one by the date at its own offset, any other by the UTC date.
+    #[test]
+    fn a_held_result_has_the_date_its_accept_stores() {
+        let dated = |at: &str, extra: Value| {
+            let mut payload = json!({"observation": {"effective_at": at}});
+            if let (Some(payload), Value::Object(extra)) = (payload.as_object_mut(), extra) {
+                payload.extend(extra);
+            }
+            payload_date(&payload).map(|date| date.to_string())
+        };
+        let is = |date: &str| Some(date.to_string());
+        let carried = json!({"effective_precision": "date", "effective_date": "2026-03-02"});
+        assert_eq!(dated("2026-03-01T23:00:00Z", carried), is("2026-03-02"));
+        let late = "2026-03-02T00:30:00+02:00";
+        assert_eq!(dated(late, json!({"effective_precision": "exact"})), is("2026-03-02"));
+        assert_eq!(dated(late, json!({})), is("2026-03-01"));
+        assert_eq!(payload_date(&json!({"observation": {}})), None);
+    }
+
+    /// A FHIR result queued before payloads carried a precision is dated by the time its resource
+    /// states, as its accept recovers it, and by the UTC date when the resource states none.
+    #[test]
+    fn a_held_fhir_result_without_a_precision_has_the_date_its_resource_states() {
+        let dated = |fhir: Value| {
+            payload_date(&json!({"src": {"kind": "fhir_import"},
+                "observation": {"effective_at": "2026-03-01T22:30:00Z", "fhir": fhir}}))
+            .map(|date| date.to_string())
+        };
+        let late = "2026-03-02T00:30:00+02:00";
+        assert_eq!(
+            dated(json!({"resourceType": "Observation", "effectiveDateTime": late})).as_deref(),
+            Some("2026-03-02")
+        );
+        assert_eq!(
+            dated(json!({"resourceType": "Observation", "issued": late})).as_deref(),
+            Some("2026-03-01")
+        );
+    }
 }

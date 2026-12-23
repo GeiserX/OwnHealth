@@ -266,6 +266,8 @@ pub struct TransferAccess {
 
 impl TransferAccess {
     pub async fn for_token(conn: &mut PgConnection, token_id: Uuid, profile_id: Uuid) -> Result<Self> {
+        // the profile before the token and the account, as a closure of the login takes them
+        lock_profile_for_share(conn, profile_id).await?;
         let principal = live_mcp_principal(conn, token_id).await?.ok_or_else(missing_scope)?;
         let permission = lock_own_permission(conn, &principal, profile_id).await?;
         if !permission.can("import") || !permission.has("write:propose") {

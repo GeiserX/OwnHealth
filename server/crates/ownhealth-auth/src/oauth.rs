@@ -1070,15 +1070,26 @@ pub async fn refresh(
     canonical: &str,
 ) -> Result<std::result::Result<TokenPair, OAuthError>> {
     let grant = |d: &str| Ok(Err(OAuthError::new("invalid_grant", d)));
-    type RefreshRow = (Uuid, Uuid, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+    let secret = sha256(refresh_token);
+    // The consent first, then its tokens: a revocation, the deletion of a profile and the closure of the
+    // login take them in that order. A refresh token never changes its consent.
+    let consent_id: Option<Uuid> =
+        sqlx::query_scalar("select consent_id from oauth_refresh_token where secret_sha256 = $1")
+            .bind(&secret)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(consent_id) = consent_id else {
+        return grant("Unknown refresh token.");
+    };
+    let consent = consent_row(&mut *conn, consent_id).await?;
+    type RefreshRow = (Uuid, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
     let row: Option<RefreshRow> = sqlx::query_as(
-        "select id, consent_id, expires_at, used_at, revoked_at from oauth_refresh_token where secret_sha256 = $1 \
-         for update",
+        "select id, expires_at, used_at, revoked_at from oauth_refresh_token where secret_sha256 = $1 for update",
     )
-    .bind(sha256(refresh_token))
+    .bind(&secret)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((id, consent_id, expires_at, used_at, revoked_at)) = row else {
+    let Some((id, expires_at, used_at, revoked_at)) = row else {
         return grant("Unknown refresh token.");
     };
     if used_at.is_some() {
@@ -1091,7 +1102,7 @@ pub async fn refresh(
     if let Err(e) = check_resource(resource, canonical) {
         return Ok(Err(e));
     }
-    let Some(c) = consent_row(&mut *conn, consent_id).await?.filter(live) else {
+    let Some(c) = consent.filter(live) else {
         return grant("The consent was revoked or expired.");
     };
     if c.client_id != client_id {

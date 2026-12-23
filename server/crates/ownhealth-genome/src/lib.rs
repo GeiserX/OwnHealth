@@ -72,6 +72,9 @@ pub struct Gate {
     pub raw: bool,
     pub sensitive: bool,
     pub minor: bool,
+    /// Set by a lookup alone, for one catalogued drug-response site: the minor flank of the carrier-panel
+    /// genes does not count there. Those genes and the sensitive genes with their flank still do.
+    pub(crate) at_pgx_site: bool,
 }
 
 impl Gate {

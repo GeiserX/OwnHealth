@@ -435,6 +435,70 @@ async fn delete_account() -> R {
     Ok(())
 }
 
+/// A proposal names the token that sent it. The login closes all the same, the proposals stay in the
+/// review history, and their token stays revoked and unnamed until the profile goes.
+#[tokio::test]
+async fn delete_account_keeps_the_proposals_its_tokens_sent() -> R {
+    let env = Env::new(true).await?;
+    let lucia = env.profile("lucia");
+    let marta = {
+        let mut c = env.pool().acquire().await?;
+        ownhealth_core::access::create_user(&mut c, env.fam().household_id, "Marta Rivera", "es", None).await?
+    };
+    for name in ["sender", "unused"] {
+        sqlx::query(
+            "insert into api_token (user_id, label, prefix, secret_sha256, scopes, profile_ids, expires_at) \
+             values ($1, $2, 'oh_pat_' || $2, sha256(convert_to($2, 'UTF8')), '{read:summary}', array[$3], \
+             now() + interval '1 day')",
+        )
+        .bind(marta)
+        .bind(name)
+        .bind(lucia)
+        .execute(env.pool())
+        .await?;
+    }
+    for status in ["open", "accepted", "rejected"] {
+        sqlx::query(
+            "insert into review_item (household_id, profile_id, kind, payload, status, proposed_by_token) \
+             select $1, $2, 'agent_proposal', '{}', $3, id from api_token where label = 'sender'",
+        )
+        .bind(env.fam().household_id)
+        .bind(lucia)
+        .bind(status)
+        .execute(env.pool())
+        .await?;
+    }
+    let r = env
+        .as_user(marta)
+        .await?
+        .delete("/api/account?confirm=Marta%20Rivera")
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    let tokens: Vec<(String, String, bool)> =
+        sqlx::query_as("select prefix, label, revoked_at is not null from api_token where user_id = $1")
+            .bind(marta)
+            .fetch_all(env.pool())
+            .await?;
+    assert_eq!(tokens, [("oh_pat_sender".into(), "Deleted user".into(), true)]);
+    let kept: Vec<String> = sqlx::query_scalar(
+        "select i.status from review_item i join api_token t on t.id = i.proposed_by_token \
+         where t.user_id = $1 order by i.status",
+    )
+    .bind(marta)
+    .fetch_all(env.pool())
+    .await?;
+    assert_eq!(kept, ["accepted", "open", "rejected"]);
+    let mut tx = env.pool().begin().await?;
+    ownhealth_auth::household::delete_profile(&mut tx, lucia).await?;
+    tx.commit().await?;
+    let left: i64 = sqlx::query_scalar("select count(*) from api_token where user_id = $1")
+        .bind(marta)
+        .fetch_one(env.pool())
+        .await?;
+    assert_eq!(left, 0, "the token goes with the last profile it names");
+    Ok(())
+}
+
 #[tokio::test]
 async fn delete_account_checks_before_deleting() -> R {
     let env = Env::new(true).await?;

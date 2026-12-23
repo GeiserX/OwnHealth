@@ -83,7 +83,7 @@ embeds the migrations:
 | `data/vendors/<country>/<provider>.yaml` | B |
 | `data/rules/pack/*.yaml`, `data/rules/cpic/snapshot.json` | E |
 | `data/genome/phenotypes.yaml` (phenotype terms in each language, `ownhealth_rules::phenotype`) | E |
-| `data/genome/` (`sensitive_genes.tsv`, `carrier_genes.tsv`), `data/genome-facts/genome-facts.v1.json` | D |
+| `data/genome/` (`sensitive_genes.tsv`, `carrier_genes.tsv`, `pgx_sites.tsv`), `data/genome-facts/genome-facts.v1.json` | D |
 | `fixtures/<lane>/` (synthetic only) | each lane's tests |
 
 ## 3. Rules every lane follows

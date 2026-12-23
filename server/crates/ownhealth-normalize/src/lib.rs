@@ -44,19 +44,19 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, BoundsSource, JudgingContext, Pregnancy, PregnancyEffect, RangeInput, RangeOutcome, RefBasis,
-    ResolvedRange, ReviewedUnit, ValueSource, add_alias, age_at, assumed_not_pregnant_check, carried_ucum_for,
-    derive_canonical_fields, enqueue_outdated, explicit_ucum, has_fhir_bounds, judge, known_sex, normalize_correction,
-    normalize_correction_edited, normalize_pdf_row, normalize_pdf_row_without_pregnancy, normalize_received_row,
+    AliasIn, BoundsSource, JudgingContext, Pregnancy, PregnancyEffect, PregnantDays, RangeInput, RangeOutcome,
+    RefBasis, ResolvedRange, ReviewedUnit, ValueSource, add_alias, age_at, assumed_not_pregnant_check,
+    carried_ucum_for, derive_canonical_fields, enqueue_outdated, explicit_ucum, has_fhir_bounds, judge, known_sex,
+    normalize_correction, normalize_correction_edited, normalize_pdf_row, normalize_received_row,
     normalize_received_row_with_facts, normalize_row, parse_typed_bounds_candidates, parse_typed_bounds_text,
-    pregnancy_assessment_withheld, pregnancy_band_could_judge, pregnancy_unjudged_check, range_language, read_basis,
-    received, rederive, register, register_sent_ranges, report_provider, resolve_stored_range, resource_language,
-    row_received, stored_basis, stored_value_ucum, value_ucum, withhold_assessment, withhold_fhir_assessment,
-    withhold_held_assessment, withhold_pregnancy_assessments,
+    pregnancy_assessment_withheld, pregnancy_band_could_judge, pregnancy_unjudged_check, pregnant_on, range_language,
+    read_basis, received, rederive, register, register_sent_ranges, report_provider, resolve_stored_range,
+    resource_language, row_received, show_judgements, stored_basis, stored_value_ucum, unjudge_fhir, unjudged_flag,
+    value_ucum, withhold_assessment, withhold_fhir_assessment, withhold_held_assessment,
 };
 pub use units::UnitInput;
 
-pub const NORMALIZER_VERSION: &str = "0.1.8";
+pub const NORMALIZER_VERSION: &str = "0.1.9";
 
 /// `norm-<NORMALIZER_VERSION>+t<hash of every table>`, the same string Python computes.
 pub fn derivation_version() -> String {
@@ -1086,7 +1086,7 @@ pub fn interpretation(x: &JudgeIn<'_>) -> (Option<String>, Vec<Check>) {
         checks.push(fail(
             "flag",
             "flag_mismatch",
-            format!("the printed pattern disagrees with the result in {}", py_repr(printed)),
+            format!("{PATTERN_DISAGREES} {}", py_repr(printed)),
         ));
         interp = None;
     }
@@ -1106,6 +1106,23 @@ pub fn interpretation(x: &JudgeIn<'_>) -> (Option<String>, Vec<Check>) {
         checks.push(ok("flag"));
     }
     (interp.map(String::from), checks)
+}
+
+/// How the one `flag` check that reads no range starts: a printed pattern against its own result.
+const PATTERN_DISAGREES: &str = "the printed pattern disagrees with the result in";
+
+/// Whether a stored check tells how the range judged the value: a `range` check, or a `flag` check
+/// that sets the printed flag beside the one the range gives, passed or failed. Read from the check as
+/// a review item holds it, so items queued by an earlier release are told apart too.
+pub fn check_tells_judgement(check: &Value) -> bool {
+    match check.get("name").and_then(Value::as_str) {
+        Some("range") => true,
+        Some("flag") => !check
+            .get("detail")
+            .and_then(Value::as_str)
+            .is_some_and(|detail| detail.starts_with(PATTERN_DISAGREES)),
+        _ => false,
+    }
 }
 
 /// True when `value`, in the canonical unit of `alias_group`, is outside that group's plausibility

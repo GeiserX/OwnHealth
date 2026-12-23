@@ -1160,6 +1160,18 @@ pub fn value_part<'r>(resource: &'r Value, part: ValuePart, loinc: Option<&str>)
     }
 }
 
+/// [`value_part`] to change: the part the row's judgment is written on. None when it cannot be told,
+/// and then no part holds that judgment ([`Judged::try_apply`]).
+pub fn value_part_mut<'r>(
+    resource: &'r mut Value,
+    part: ValuePart,
+    loinc: Option<&str>,
+) -> Option<&'r mut Map<String, Value>> {
+    let resource = resource.as_object_mut()?;
+    let at = locate(resource, part, loinc).ok()?;
+    part_mut(resource, at)
+}
+
 /// The UCUM code a received Observation sent with the value of the part a row's value came from:
 /// that part's `valueQuantity.code` when its `system` is UCUM. The part is the one the row's
 /// judgment is written on ([`locate`], from the part its importer named and the row's `loinc`), so

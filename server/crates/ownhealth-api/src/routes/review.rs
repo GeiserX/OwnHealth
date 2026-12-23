@@ -221,10 +221,7 @@ async fn item_out(
             out.insert("result_ids".into(), json!(visible_ids));
         }
     } else {
-        if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
-            payload.shift_remove(ownhealth_core::review::ROUTING_CHECKS_KEY);
-        }
-        withhold_held_pregnancy(perms, item, &mut out);
+        show_held_judgement(conn, perms, item, &mut out).await?;
     }
     if let Some(src) = out
         .get_mut("payload")
@@ -313,50 +310,121 @@ async fn shown_payload_issuer(
     Ok(())
 }
 
-/// A result a review item holds (a candidate row, an amended report) was judged with the profile's
-/// facts, a recorded pregnancy included (issue 432). A reviewer without read:sensitive for its
-/// category is shown it as a stored row is shown to them when a band for pregnancy could judge it
-/// ([`ownhealth_normalize::withhold_held_assessment`]): unassessed, with no range check, and
-/// without the reasons and the note that only a range check gave. The item then reads the same
-/// whether or not a pregnancy is recorded. An agent's change keeps its own `unassessed_checks`.
-fn withhold_held_pregnancy(perms: &[Permission], item: &ReviewItem, out: &mut Map<String, Value>) {
+/// A result a review item holds (a candidate row, an amended report, each row an agent proposes) was
+/// judged as if no pregnancy were recorded, as a stored row is (issue 517). When a band for pregnancy
+/// could judge it, it is shown as a stored row is ([`ownhealth_normalize::show_judgements`]). A
+/// reviewer without read:sensitive for its category is shown it unassessed, with no range check, and
+/// without the reasons and the note that only a range check gave: the item reads the same whether or
+/// not a pregnancy is recorded (issue 432). Any other reviewer is shown it unassessed when a recorded
+/// pregnancy covers its date, with the check that says why. An agent's change to one record holds no
+/// judged result, only checks, and keeps its own `unassessed_checks`.
+async fn show_held_judgement(
+    conn: &mut PgConnection,
+    perms: &[Permission],
+    item: &ReviewItem,
+    out: &mut Map<String, Value>,
+) -> R<()> {
     let Some(perm) = item
         .profile_id
         .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
     else {
-        return;
+        return Ok(());
     };
-    let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) else {
-        return;
+    let Some(payload) = out.get_mut("payload") else {
+        return Ok(());
     };
-    let Some(observation) = payload.get_mut("observation").and_then(Value::as_object_mut) else {
-        return;
-    };
-    let category = observation
-        .get("category")
-        .and_then(Value::as_str)
-        .unwrap_or("laboratory");
-    if perm.may_read_sensitive(ownhealth_core::observations::category_scope(category)) {
-        return;
+    let mut withheld = WithheldReasons::default();
+    let mut days = None;
+    if payload.get("observation").is_some_and(Value::is_object) {
+        show_held_row(conn, perm, payload, &mut days, &mut withheld).await?;
+    } else if let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut) {
+        for row in rows {
+            show_held_row(conn, perm, row, &mut days, &mut withheld).await?;
+        }
     }
-    let basis: Option<ownhealth_normalize::RefBasis> = observation
-        .get("ref_basis")
-        .and_then(|basis| serde_json::from_value(basis.clone()).ok());
-    if !ownhealth_normalize::pregnancy_band_could_judge(
-        observation.get("printed_ref_range").and_then(Value::as_str),
-        basis.as_ref(),
-        perm.profile.sex_at_birth.as_deref(),
-    ) {
-        return;
+    if !withheld.any {
+        return Ok(());
     }
-    ownhealth_normalize::withhold_held_assessment(observation);
-    // the range checks go, with the reasons only they gave and the note that a check failed
-    let mut dropped = BTreeSet::new();
-    let mut kept = BTreeSet::new();
-    let mut failed = false;
-    if let Some(checks) = payload.get_mut("checks").and_then(Value::as_array_mut) {
+    if !withheld.failed
+        && let Some(why_not) = payload.get_mut("why_not").and_then(Value::as_array_mut)
+    {
+        why_not.retain(|why| why.as_str() != Some("a check failed"));
+    }
+    if let Some(reasons) = out.get_mut("reasons").and_then(Value::as_array_mut) {
+        reasons.retain(|reason| {
+            reason
+                .as_str()
+                .is_none_or(|reason| !withheld.dropped.contains(reason) || withheld.kept.contains(reason))
+        });
+    }
+    Ok(())
+}
+
+/// What the results of one item leave of its reasons once range checks are withheld from a reviewer:
+/// the reasons only a withheld range check gave (`dropped`), those another failed check gives
+/// (`kept`), and whether one of those failed at all.
+#[derive(Default)]
+struct WithheldReasons {
+    any: bool,
+    dropped: BTreeSet<String>,
+    kept: BTreeSet<String>,
+    failed: bool,
+}
+
+/// [`show_held_judgement`] for one held result: `row` has its `observation` and its `checks`. `days`
+/// are the recorded pregnancies, read once for the item and only for a reviewer who may read them.
+async fn show_held_row(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    row: &mut Value,
+    days: &mut Option<ownhealth_normalize::PregnantDays>,
+    withheld: &mut WithheldReasons,
+) -> R<()> {
+    let date = ownhealth_core::review::payload_date(row);
+    let Some(row) = row.as_object_mut() else {
+        return Ok(());
+    };
+    ownhealth_core::review::settle_legacy_checks(row);
+    // whether the result is shown unassessed, and whether a recorded pregnancy is why
+    let (mut withhold, mut covered) = (false, false);
+    if let Some(observation) = row.get_mut("observation").and_then(Value::as_object_mut) {
+        let category = observation
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("laboratory");
+        let reads_sensitive = perm.may_read_sensitive(ownhealth_core::observations::category_scope(category));
+        let basis: Option<ownhealth_normalize::RefBasis> = observation
+            .get("ref_basis")
+            .and_then(|basis| serde_json::from_value(basis.clone()).ok());
+        let banded = ownhealth_normalize::pregnancy_band_could_judge(
+            observation.get("printed_ref_range").and_then(Value::as_str),
+            basis.as_ref(),
+            perm.profile.sex_at_birth.as_deref(),
+        );
+        if banded && reads_sensitive {
+            if days.is_none() {
+                *days = Some(ownhealth_normalize::PregnantDays::load(&mut *conn, perm.profile.id, None).await?);
+            }
+            if date.is_some_and(|date| days.as_ref().is_some_and(|days| days.covers(date))) {
+                let flag = ownhealth_normalize::unjudged_flag(
+                    basis.as_ref(),
+                    observation.get("printed_flag").and_then(Value::as_str),
+                );
+                ownhealth_normalize::withhold_held_assessment(observation);
+                observation.insert("interpretation".into(), json!(flag));
+                (withhold, covered) = (true, true);
+            }
+        } else if banded {
+            ownhealth_normalize::withhold_held_assessment(observation);
+            withhold = true;
+        }
+    }
+    withheld.any |= withhold;
+    // the checks that tell how the range judged an unassessed result go, with the reasons only they
+    // gave; every other failed check of the item keeps its reason
+    if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
         checks.retain(|check| {
-            let range = check.get("name").and_then(Value::as_str) == Some("range");
+            let range = withhold && ownhealth_normalize::check_tells_judgement(check);
             if check.get("ok").and_then(Value::as_bool) != Some(true) {
                 let reason = check
                     .get("reason")
@@ -364,25 +432,22 @@ fn withhold_held_pregnancy(perms: &[Permission], item: &ReviewItem, out: &mut Ma
                     .filter(|reason| !reason.is_empty())
                     .map(str::to_string);
                 if range {
-                    dropped.extend(reason);
+                    withheld.dropped.extend(reason);
                 } else {
-                    failed = true;
-                    kept.extend(reason);
+                    withheld.failed = true;
+                    withheld.kept.extend(reason);
                 }
             }
             !range
         });
+        if covered {
+            let why = ownhealth_normalize::pregnancy_unjudged_check();
+            withheld.failed = true;
+            withheld.kept.extend(why.reason.clone());
+            checks.push(serde_json::to_value(why).map_err(Error::from)?);
+        }
     }
-    if !failed && let Some(why_not) = payload.get_mut("why_not").and_then(Value::as_array_mut) {
-        why_not.retain(|why| why.as_str() != Some("a check failed"));
-    }
-    if let Some(reasons) = out.get_mut("reasons").and_then(Value::as_array_mut) {
-        reasons.retain(|reason| {
-            reason
-                .as_str()
-                .is_none_or(|reason| !dropped.contains(reason) || kept.contains(reason))
-        });
-    }
+    Ok(())
 }
 
 #[derive(sqlx::FromRow)]
@@ -471,9 +536,9 @@ async fn enrich_rederive_rows(
     .fetch_all(&mut *conn)
     .await?;
     // a row a band for pregnancy could judge is read unassessed by a reader without read:sensitive
-    // (issue 432): a re-derivation of it, which a pregnancy recorded or retracted can cause, is no
-    // more shown to that reader than its flag is, pregnant or not. The same rule hides an item
-    // with no entry left to show ([`rederive_row_withheld`])
+    // (issue 432): the flag and bounds a re-derivation of it changed are no more shown to that
+    // reader than the row's own are, pregnant or not. The same rule hides an item with no entry left
+    // to show ([`rederive_row_withheld`])
     let by_id: HashMap<Uuid, RederiveObsRow> = fetched
         .into_iter()
         .filter(|r| {

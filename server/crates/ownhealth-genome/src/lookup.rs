@@ -30,7 +30,9 @@ use crate::findings::{
     withheld_reason,
 };
 use crate::schema::{int_of, py_repr, variant_extent};
-use crate::sensitive::{GeneSpan, carrier_spans_overlapping, norm_chrom, spans_overlapping};
+use crate::sensitive::{
+    GeneSpan, carrier_spans_overlapping, norm_chrom, pgx_site_at, pgx_site_by_rsid, spans_overlapping,
+};
 use crate::vcf::{Record, UNKNOWN_REACH, VcfFile, is_breakend_alt};
 use crate::{CALL_STATES, Gate, VariantQuery, blocking};
 
@@ -516,7 +518,8 @@ fn matches_query(v: &Value, rsid: Option<&str>, hgvs: Option<&str>) -> bool {
 /// chrom, pos, ref, alts, gene of a `genome_ref_site` row.
 type RefRow = (String, i32, String, Vec<String>, Option<String>);
 
-/// A site: the person's own facts first, then the curated rsID index. Never a remote lookup.
+/// A site: the person's own facts first, then the curated rsID index, then the catalogued drug-response
+/// sites. Never a remote lookup.
 async fn resolve(
     conn: &mut PgConnection,
     rows: &[FindingRow],
@@ -548,7 +551,18 @@ async fn resolve(
         .bind(rsid)
         .fetch_optional(conn)
         .await?;
-        let Some((chrom, pos, reference, alts, gene)) = row else {
+        let listed = || {
+            let s = pgx_site_by_rsid(rsid)?;
+            let pos = i32::try_from(s.pos).ok()?;
+            Some((
+                s.chrom.clone(),
+                pos,
+                s.reference.clone(),
+                s.alts.clone(),
+                Some(s.gene.clone()),
+            ))
+        };
+        let Some((chrom, pos, reference, alts, gene)) = row.or_else(listed) else {
             return Ok(Err(GenomeQueryError::new(
                 "rsid_unknown",
                 format!("{rsid} is not in the curated rsID index, and remote lookups are off (they leak interest)."),
@@ -606,7 +620,16 @@ fn fact_open(gate: &Gate, v: &Value) -> bool {
         return false;
     };
     let (pos, end) = variant_extent(v);
-    flanked_spans(gate, &chrom, pos, end).is_empty()
+    flanked_spans(&gate_at(gate, &chrom, pos, end), &chrom, pos, end).is_empty()
+}
+
+/// The gate for one variant: at a catalogued drug-response site, which is one base, a minor's gate drops
+/// the flank of the carrier-panel genes. A record or a fact that reaches into a withheld gene stays withheld.
+fn gate_at(gate: &Gate, chrom: &str, pos: i64, end: i64) -> Gate {
+    Gate {
+        at_pgx_site: gate.minor && end <= pos && pgx_site_at(chrom, pos).is_some(),
+        ..gate.clone()
+    }
 }
 
 fn span_reason(gate: &Gate) -> Option<&'static str> {
@@ -643,13 +666,31 @@ fn unplaced(query: &str, gate: &Gate) -> Answer {
 
 /// Whether the gate withholds this record: it reaches into a withheld span or its flank, or it is a
 /// breakend, whose mate may sit in a withheld gene anywhere in the genome (breakends are not parsed
-/// further).
+/// further). The exception for a catalogued drug-response site holds for a record that is that one base
+/// alone, wherever the query is, as for a fact. A reference block (one REF base and no ALT allele in its
+/// genotype) spans many bases by design and tells of no variant, so it keeps the gate of the site asked about.
 fn withheld_record(gate: &Gate, chrom: &str, rec: &Record) -> bool {
-    span_reason(gate).is_some() && (rec.breakend || !flanked_spans(gate, chrom, rec.pos, rec.reach).is_empty())
+    if span_reason(gate).is_none() {
+        return false;
+    }
+    if rec.breakend {
+        return true;
+    }
+    let reference_block = !rec.unreadable
+        && is_block(rec)
+        && rec.reference.len() <= 1
+        && rec.genotype().0.iter().flatten().all(|a| *a == 0);
+    let spans = if reference_block {
+        flanked_spans(gate, chrom, rec.pos, rec.reach)
+    } else {
+        flanked_spans(&gate_at(gate, chrom, rec.pos, rec.reach), chrom, rec.pos, rec.reach)
+    };
+    !spans.is_empty()
 }
 
 /// The spans this gate withholds whose flank reaches [start, end], each with its flank: `FLANK_BP` for
-/// the sensitive genes, and under the minor gate `MINOR_CARRIER_FLANK_BP` for the carrier-panel genes.
+/// the sensitive genes, and under the minor gate `MINOR_CARRIER_FLANK_BP` for the carrier-panel genes (none
+/// at a catalogued drug-response site, see `gate_at`).
 fn flanked_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<(&'static GeneSpan, i64)> {
     if span_reason(gate).is_none() {
         return Vec::new();
@@ -661,11 +702,12 @@ fn flanked_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<(&'stati
         .map(|span| (span, FLANK_BP))
         .collect();
     if gate.minor {
-        let (s, e) = near(MINOR_CARRIER_FLANK_BP);
+        let carrier_flank = if gate.at_pgx_site { 0 } else { MINOR_CARRIER_FLANK_BP };
+        let (s, e) = near(carrier_flank);
         hits.extend(
             carrier_spans_overlapping(chrom, s, e)
                 .into_iter()
-                .map(|span| (span, MINOR_CARRIER_FLANK_BP)),
+                .map(|span| (span, carrier_flank)),
         );
     }
     hits
@@ -674,6 +716,8 @@ fn flanked_spans(gate: &Gate, chrom: &str, start: i64, end: i64) -> Vec<(&'stati
 /// Per dataset, what its stored record extents say at `pos` while the gate withholds spans: whether it
 /// was scanned, and whether a stored record that reaches a withheld span or its flank covers the site,
 /// in its calls VCF or its gVCF. Postgres reduces the extents to these flags; no extent row is fetched.
+/// `gate` is the profile's, not a site's: a stored extent is longer than one base and never a reference
+/// block, so the exception for a catalogued drug-response site holds for none of them.
 async fn stored_at(
     conn: &mut PgConnection,
     datasets: &[DatasetRow],
@@ -810,6 +854,7 @@ pub async fn lookup(
     if !(1..=GRCH38_MAX_POS).contains(&site.pos) {
         return Ok(Err(bad("The position is past the end of every GRCh38 chromosome.")));
     }
+    let site_gate = gate_at(gate, &site.chrom, site.pos, site.reach);
     let span_hits = spans_overlapping(&site.chrom, site.pos, site.pos);
     let gene = site
         .gene
@@ -820,7 +865,7 @@ pub async fn lookup(
     // The whole variant asked about, not its first base: a deletion in the curated index that starts
     // before a withheld gene may reach into it, and the person's own files must not decide that. Its
     // flank too: near a withheld gene the answer is the same for every genome, whatever records it hides.
-    let why = if flanked_spans(gate, &site.chrom, site.pos, site.reach.max(site.pos)).is_empty() {
+    let why = if flanked_spans(&site_gate, &site.chrom, site.pos, site.reach.max(site.pos)).is_empty() {
         None
     } else {
         span_reason(gate)
@@ -857,12 +902,21 @@ pub async fn lookup(
             (ds.clone(), cited, cov_by_ds.get(&ds.id).cloned(), at)
         })
         .collect();
-    let (store, at, gate) = (blobs.clone(), site.clone(), gate.clone());
+    let (store, at) = (blobs.clone(), site.clone());
     let answers = blocking(move || {
         per_source
             .iter()
             .map(|(ds, cited, cov, stored)| {
-                call_at(&store, owner, ds, &at, cited.as_ref(), cov.as_ref(), &gate, *stored)
+                call_at(
+                    &store,
+                    owner,
+                    ds,
+                    &at,
+                    cited.as_ref(),
+                    cov.as_ref(),
+                    &site_gate,
+                    *stored,
+                )
             })
             .collect::<Result<Vec<_>>>()
     })
@@ -1119,6 +1173,59 @@ mod tests {
         assert!(err.contains("outside the contract"), "{err}");
         call.insert("call_state".into(), json!("alt"));
         assert!(check_call_state(&call).is_ok());
+    }
+
+    /// At a catalogued site only the carrier flank goes: inside a carrier-panel gene, and within 100 kb of a
+    /// sensitive gene, a minor's gate withholds as everywhere else.
+    #[test]
+    fn a_pgx_site_drops_the_carrier_flank_alone() {
+        let minor = Gate::new(true, true);
+        let at = gate_at(&minor, "chr6", 18_130_687, 18_130_687);
+        assert!(at.at_pgx_site && flanked_spans(&at, "chr6", 18_130_687, 18_130_687).is_empty());
+        assert!(!flanked_spans(&minor, "chr6", 18_130_687, 18_130_687).is_empty());
+        assert!(!flanked_spans(&at, "chr6", 18_121_000, 18_130_687).is_empty());
+        assert!(!flanked_spans(&at, "chr7", 117_559_590, 117_559_590).is_empty());
+        let brca = spans_overlapping("chr17", 43_100_000, 43_100_000)
+            .first()
+            .map_or(0, |s| s.start);
+        assert!(!flanked_spans(&at, "chr17", brca - FLANK_BP, brca - FLANK_BP).is_empty());
+        for (gate, pos, end) in [
+            (&minor, 18_130_688, 18_130_688),
+            (&minor, 18_130_687, 18_130_688),
+            (&Gate::new(false, false), 18_130_687, 18_130_687),
+        ] {
+            assert!(!gate_at(gate, "chr6", pos, end).at_pgx_site, "{gate:?} {pos}-{end}");
+        }
+    }
+
+    /// At a catalogued site the record's own extent decides, not the site asked about; a reference block
+    /// keeps the site's gate.
+    #[test]
+    fn a_pgx_site_opens_one_base_records_and_blocks_alone() {
+        let minor = Gate::new(true, true);
+        let at = gate_at(&minor, "chr6", 18_130_687, 18_130_687);
+        let hidden = |gate: &Gate, line: &str| {
+            let rec = Record::parse(line).unwrap_or_else(|| unreachable!());
+            withheld_record(gate, "chr6", &rec)
+        };
+        let block = "chr6\t18130600\t.\tN\t<NON_REF>\t.\t.\tEND=18130800\tGT\t0/0";
+        assert!(!hidden(&at, block) && hidden(&minor, block));
+        for (line, want) in [
+            ("chr6\t18130600\t.\tN\t<NON_REF>\t.\t.\tEND=18130800\tGT\t./.", false),
+            ("chr6\t18130600\t.\tN\t<NON_REF>\t.\t.\tEND=18130800\tGT\t0/1", true),
+            ("chr6\t18130687\t.\tT\tC\t.\t.\t.\tGT\t0/1", false),
+            ("chr6\t18130687\t.\tT\t.\t.\t.\t.\tGT\t0/0", false),
+            ("chr6\t18130687\t.\tTA\t.\t.\t.\t.\tGT\t0/0", true),
+            ("chr6\t18130687\t.\tT\tC,<NON_REF>\t.\t.\t.\tGT\t0/1", false),
+            ("chr6\t18130687\t.\tTA\tT\t.\t.\t.\tGT\t0/1", true),
+            ("chr6\t18130686\t.\tGT\tG\t.\t.\t.\tGT\t0/1", true),
+            ("chr6\t18130687\t.\tT\t<DEL>\t.\t.\tSVLEN=-50\tGT\t0/1", true),
+            ("chr6\t18130687\t.\tT\tG]chr9:5]\t.\t.\t.\tGT\t0/1", true),
+        ] {
+            assert_eq!(hidden(&at, line), want, "{line}");
+        }
+        // The profile's own gate gives the same answer for a one-base record.
+        assert!(!hidden(&minor, "chr6\t18130687\t.\tT\tC\t.\t.\t.\tGT\t0/1"));
     }
 
     #[test]
