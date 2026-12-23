@@ -1,5 +1,5 @@
-//! A finding stored before the rule on cited sites (#555) is withheld from the first start on, with the
-//! ClinVar events that rest on it, and nothing else in a stored finding can change. All data is made up.
+//! A finding stored before the rules on cited sites (#555) and on carrier state (#558) is withheld from the
+//! first start on, with the ClinVar events that rest on it, and nothing else in a stored finding can change. All data is made up.
 
 use ownhealth::app::start;
 use ownhealth_core::Runtime;
@@ -144,7 +144,7 @@ async fn the_first_start_withholds_findings_and_events_stored_before_the_rule() 
 
 /// The lifecycle guard lets the flag of a stored finding go up, and refuses every other edit as before.
 #[tokio::test]
-async fn a_stored_finding_can_only_be_raised_to_sensitive() -> R {
+async fn the_flags_of_a_stored_finding_can_only_be_raised() -> R {
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
     let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
@@ -159,7 +159,7 @@ async fn a_stored_finding_can_only_be_raised_to_sensitive() -> R {
     for refused in [
         "update genome_finding set sensitive = true, gene = 'OTHER'",
         "update genome_finding set sensitive = true, adult_onset = true",
-        "update genome_finding set carrier = true",
+        "update genome_finding set carrier = true, gene = 'OTHER'",
     ] {
         let e = sqlx::query(refused).execute(&db.pool).await;
         assert!(
@@ -168,17 +168,147 @@ async fn a_stored_finding_can_only_be_raised_to_sensitive() -> R {
             "{refused}: {e:?}"
         );
     }
-    let raise = sqlx::query("update genome_finding set sensitive = true")
-        .execute(&db.pool)
-        .await;
-    assert!(raise.is_ok(), "{raise:?}");
-    let e = sqlx::query("update genome_finding set sensitive = false")
-        .execute(&db.pool)
-        .await;
-    assert!(
-        e.as_ref()
-            .is_err_and(|e| e.to_string().contains("clinical rows are immutable")),
-        "{e:?}"
-    );
+    for (raise, lower) in [
+        (
+            "update genome_finding set sensitive = true",
+            "update genome_finding set sensitive = false",
+        ),
+        (
+            "update genome_finding set carrier = true",
+            "update genome_finding set carrier = false",
+        ),
+    ] {
+        let raised = sqlx::query(raise).execute(&db.pool).await;
+        assert!(raised.is_ok(), "{raise}: {raised:?}");
+        let e = sqlx::query(lower).execute(&db.pool).await;
+        assert!(
+            e.as_ref()
+                .is_err_and(|e| e.to_string().contains("clinical rows are immutable")),
+            "{lower}: {e:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Findings that tell a carrier state, stored before that rule: the first start flags them, with their events, and
+/// the second changes nothing. A child's open alert then says only that a withheld result changed; an adult's
+/// stays as it was. A finding of two copies is not flagged.
+#[tokio::test]
+async fn the_first_start_withholds_a_childs_carrier_state_stored_before_the_rule() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let mut s = db.settings(dir.path())?;
+    s.run_migrations = true;
+    let rt = Runtime::with_pool(s, db.pool.clone())?;
+    let fact = |gene: &str, chrom: &str, pos: i64, zygosity: &str, gt: &str| {
+        let vrs = synthetic::vrs_id(chrom, pos, "G", "A");
+        json!({
+            "id": fact_id("monogenic_pathogenic", gene, &vrs), "category": "monogenic_pathogenic", "gene": gene,
+            "variants": [{"chrom": chrom, "pos": pos, "ref": "G", "alt": "A", "vrs_id": vrs,
+                          "genotype": {"call_state": "alt", "gt": gt, "zygosity": zygosity}}],
+            "condition": {"name": "Made-up condition", "inheritance": "AR"},
+            "summary": "Made up.",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        })
+    };
+    let facts = [
+        fact("HFE", "chr6", 26_092_913, "het", "0/1"),
+        fact("CFTR", "chr7", 117_559_590, "hom", "1/1"),
+    ];
+    let fam = {
+        let mut c = db.pool.acquire().await?;
+        let fam = create_rivera_family(&mut c, "Rivera").await?;
+        for (slug, print) in [("lucia", '1'), ("alex", '2')] {
+            let mut doc = synthetic::sam_facts();
+            doc["subject"]["sample_id"] = json!(format!("CS-{slug}"));
+            doc["subject"]["fingerprint"]["genotypes"] = json!(print.to_string().repeat(37));
+            doc["facts"] = json!(facts);
+            let name = "genome-facts.json";
+            synthetic::seed_genome(
+                &mut c,
+                &rt.blobs,
+                fam.household_id,
+                fam.profile(slug),
+                &doc,
+                &[],
+                name,
+                None,
+            )
+            .await?;
+        }
+        fam
+    };
+    let mut tx = db.pool.begin().await?;
+    for sql in [
+        "alter table genome_finding disable trigger genome_finding_lifecycle",
+        "update genome_finding set carrier = false",
+        "alter table genome_finding enable trigger genome_finding_lifecycle",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    for slug in ["lucia", "alex"] {
+        for (variation, fact) in [(999_101_i64, &facts[0]), (999_102, &facts[1])] {
+            let event: Uuid = sqlx::query_scalar(
+                "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+                 carrier, old, new, release_from, release_to, alerted, fact_id) select $1, id, $2, \
+                 'significance_changed', $3, false, false, false, '{}', '{\"class\": \"plp\", \"stars\": 2}', \
+                 '2026-10-05', '2026-10-12', true, $4 from genome_dataset where profile_id = $1 returning id",
+            )
+            .bind(fam.profile(slug))
+            .bind(variation)
+            .bind(fact["gene"].as_str())
+            .bind(fact["id"].as_str())
+            .fetch_one(&db.pool)
+            .await?;
+            sqlx::query(
+                "insert into review_item (household_id, profile_id, kind, ref_table, ref_id, payload) \
+                 select household_id, id, 'genome_reinterpretation', 'genome_event', $2, $3 from profile where id = $1",
+            )
+            .bind(fam.profile(slug))
+            .bind(event)
+            .bind(json!({"event_id": event, "withheld": false, "unconfirmed": false, "summary": NAMED_ALERT}))
+            .execute(&db.pool)
+            .await?;
+        }
+    }
+
+    for _ in 0..2 {
+        start(&rt).await?.stop().await;
+        let flags: Vec<(String, bool, bool)> = sqlx::query_as(
+            "select p.slug || ' ' || f.gene, f.carrier, f.sensitive from genome_finding f \
+             join profile p on p.id = f.profile_id order by 1",
+        )
+        .fetch_all(&db.pool)
+        .await?;
+        let alerts: Vec<(String, bool, bool)> = sqlx::query_as(
+            "select p.slug || ' ' || e.gene, e.carrier, r.payload ->> 'summary' = $1 from review_item r \
+             join genome_event e on e.id = r.ref_id join profile p on p.id = e.profile_id order by 1",
+        )
+        .bind(NAMED_ALERT)
+        .fetch_all(&db.pool)
+        .await?;
+        let row = |who: &str, a: bool, b: bool| (who.to_string(), a, b);
+        assert_eq!(
+            flags,
+            [
+                row("alex CFTR", false, false),
+                row("alex HFE", true, false),
+                row("lucia CFTR", false, false),
+                row("lucia HFE", true, false),
+            ]
+        );
+        assert_eq!(
+            alerts,
+            [
+                row("alex CFTR", false, true),
+                row("alex HFE", true, true),
+                row("lucia CFTR", false, true),
+                row("lucia HFE", true, false),
+            ]
+        );
+    }
     Ok(())
 }

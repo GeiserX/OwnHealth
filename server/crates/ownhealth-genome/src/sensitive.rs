@@ -54,6 +54,9 @@ static CARRIER_SPANS: LazyLock<Vec<GeneSpan>> = LazyLock::new(|| load(CARRIER_TS
 static SENSITIVE_GENES: LazyLock<BTreeSet<String>> =
     LazyLock::new(|| SPANS.iter().map(|s| s.gene.to_uppercase()).collect());
 
+static CARRIER_GENES: LazyLock<BTreeSet<String>> =
+    LazyLock::new(|| CARRIER_SPANS.iter().map(|s| s.gene.to_uppercase()).collect());
+
 pub fn sensitive_genes() -> &'static BTreeSet<String> {
     &SENSITIVE_GENES
 }
@@ -69,6 +72,10 @@ pub fn acmg_sf_genes() -> BTreeSet<String> {
 
 pub fn is_sensitive_gene(gene: Option<&str>) -> bool {
     gene.is_some_and(|g| !g.is_empty() && SENSITIVE_GENES.contains(&g.trim().to_uppercase()))
+}
+
+pub fn is_carrier_gene(gene: Option<&str>) -> bool {
+    gene.is_some_and(|g| CARRIER_GENES.contains(&g.trim().to_uppercase()))
 }
 
 /// The primary GRCh38 sequences, including the accession *versions* for this assembly.

@@ -2567,6 +2567,7 @@ export const de: Table = {
 	gen_prs_low_variant_match: "der Score fand weniger als 75 % seiner Varianten",
 	gen_prs_ancestry_outside_evaluation: "Abstammung außerhalb der Gruppen, in denen der Score validiert wurde",
 	gen_chip_note: "Unbestätigtes Chip-Ergebnis. Chip-Ergebnisse häufiger Varianten bestätigen sich meist, aber von sehr seltenen pathogenen Ergebnissen waren nur etwa {pct} % echt (UK Biobank, PMID 33589468).",
+	gen_phase_note: "Die Datei nennt eine weitere pathogene oder wahrscheinlich pathogene Variante in diesem Gen. Ob beide auf derselben Kopie des Gens liegen oder auf verschiedenen, ist nicht bekannt.",
 	gen_lim_chip: "Chip: Seltene pathogene Ergebnisse sind unbestätigt (nur etwa 16 % der sehr seltenen Chip-Ergebnisse waren in der UK Biobank echt, PMID 33589468), und ein negatives Ergebnis ist keine Entwarnung.",
 	gen_stale_steps: "OwnGenome bestimmt diese Ergebnisse erneut mit bin/og recheck --sample <name> --rerun, das diese Schritte erneut ausführt:",
 	gen_grid_legend: "Bernsteinfarbener Rahmen: Das Ergebnis ändert die CPIC-Empfehlung.",

@@ -245,6 +245,8 @@ pub async fn withdraw(
             e.into()
         }
     })?;
+    // a finding shown to a child's guardians because of this one no longer is
+    crate::ingest::raise_stored_flags(&mut tx, Some(profile_id)).await?;
     tx.commit().await?;
     Ok(json!({"fact_id": fact_id, "withdrawal_id": id, "reason": reason, "withdrawn_at": at.to_rfc3339()}))
 }

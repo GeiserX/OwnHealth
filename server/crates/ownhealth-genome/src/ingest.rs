@@ -23,6 +23,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::blocking;
+use crate::carrier::{FileFacts, tells_carrier_state};
 pub use crate::extents::{Backfill, backfill_record_extents, backfill_record_extents_until};
 use crate::schema::{ChipSites, all_facts, chip_site_errors, int_of, validate_facts, variant_extent};
 use crate::sensitive::{is_sensitive_gene, norm_chrom, spans_overlapping};
@@ -44,11 +45,11 @@ fn import_error(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
 
-fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
-fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+pub(crate) fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
@@ -91,33 +92,46 @@ pub fn finding_call_state(fact: &Value) -> Option<&'static str> {
 /// (sensitive, adult_onset, carrier), as `genome_finding` stores them: the one rule every reader of a finding
 /// follows. Sensitive covers the producer's `sensitive` and `adult_onset` tags and our own gene list, because
 /// the consent switch covers both, and any finding that cites a site in a gene of that list, because its text
-/// speaks of every site (genomics.md 7).
-pub fn sensitivity_flags(fact: &Value) -> (bool, bool, bool) {
-    let (sensitive, adult_onset, carrier) = label_flags(fact);
-    (
-        sensitive || arr(fact, "variants").iter().any(in_sensitive_gene),
-        adult_onset,
-        carrier,
-    )
+/// speaks of every site. Carrier covers every finding that tells a carrier state, whatever its category
+/// (`carrier.rs`); `file` is the facts file the finding came in (genomics.md 7).
+pub fn sensitivity_flags(fact: &Value, file: &FileFacts<'_>) -> (bool, bool, bool) {
+    let (_, adult_onset, _) = label_flags(fact);
+    (sensitive_fact(fact), adult_onset, tells_carrier_state(fact, file))
+}
+
+/// The first of [`sensitivity_flags`], which the finding alone settles.
+pub(crate) fn sensitive_fact(fact: &Value) -> bool {
+    label_flags(fact).0 || arr(fact, "variants").iter().any(in_sensitive_gene)
 }
 
 /// True when a cited variant overlaps a sensitive gene span, or joins one as a breakend. A variant that cannot
-/// be placed counts as inside: the importer refuses most of these today, but an earlier version may have stored
-/// one. That is an unknown chromosome or position, a symbolic allele without a usable end, and a breakend whose mate
-/// is missing or unreadable.
+/// be placed counts as inside.
 fn in_sensitive_gene(v: &Value) -> bool {
-    let inside = |chrom: Option<String>, pos: i64, end: i64| {
-        pos < 1 || chrom.is_none_or(|c| !spans_overlapping(&c, pos, end).is_empty())
-    };
+    places(v).is_none_or(|all| {
+        all.iter()
+            .any(|(c, start, end)| !spans_overlapping(c, *start, *end).is_empty())
+    })
+}
+
+/// Where a cited variant lies, as (chromosome, first base, last base): its own extent, and the mate of a
+/// breakend. None when it cannot be placed: the importer refuses most of these today, but an earlier version may
+/// have stored one. That is an unknown chromosome or position, a symbolic allele without a usable end, and a
+/// breakend whose mate is missing or unreadable.
+pub(crate) fn places(v: &Value) -> Option<Vec<(String, i64, i64)>> {
+    let place = |chrom: &str, pos: i64, end: i64| Some((norm_chrom(chrom).filter(|_| pos >= 1)?, pos, end));
     let alt = s(v, "alt").unwrap_or_default();
     let (pos, end) = variant_extent(v);
-    if inside(s(v, "chrom").and_then(norm_chrom), pos, end) || (alt.starts_with('<') && int_of(v.get("end")) < pos) {
-        return true;
+    if alt.starts_with('<') && int_of(v.get("end")) < pos {
+        return None;
     }
+    let mut out = vec![place(s(v, "chrom")?, pos, end)?];
     // `G.` and `.G` are breakends that name no mate
     let single = alt.len() > 1 && (alt.starts_with('.') || alt.ends_with('.'));
-    (single || is_breakend_alt(alt))
-        && breakend_mate(alt).is_none_or(|(chrom, pos)| inside(norm_chrom(chrom), pos, pos))
+    if single || is_breakend_alt(alt) {
+        let (chrom, pos) = breakend_mate(alt)?;
+        out.push(place(chrom, pos, pos)?);
+    }
+    Some(out)
 }
 
 /// The mate a breakend ALT names between its two brackets: `G]chr17:43000000]` gives chr17 and 43000000. None
@@ -144,7 +158,7 @@ pub(crate) fn label_flags(fact: &Value) -> (bool, bool, bool) {
 
 /// Applies [`sensitivity_flags`] to the findings already stored, and to the ClinVar events and open alerts of
 /// each finding it raises: a finding stored under an earlier rule or gene list is withheld from the first start
-/// on, without a new import. It only ever raises the flag. Returns how many findings it raised.
+/// on, without a new import. It only ever raises a flag. Returns how many findings it raised.
 pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
     let mut tx = pool.begin().await?;
     // before the first migration there is nothing to check
@@ -154,47 +168,117 @@ pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
     if !on_file {
         return Ok(0);
     }
+    let raised = raise_stored_flags(&mut tx, None).await?;
+    tx.commit().await?;
+    Ok(raised)
+}
+
+/// One stored finding for [`raise_stored_flags`].
+#[derive(sqlx::FromRow)]
+struct StoredFact {
+    id: Uuid,
+    dataset_id: Uuid,
+    fact: Json<Value>,
+    sensitive: bool,
+    carrier: bool,
+    withdrawn: bool,
+}
+
+/// [`recheck_stored_flags`] inside the caller's transaction, for one profile or all. A withdrawal runs it too:
+/// a finding that was shown because of a second variant is withheld once that variant is withdrawn.
+pub(crate) async fn raise_stored_flags(conn: &mut PgConnection, profile_id: Option<Uuid>) -> Result<usize> {
     // one process at a time: the app and a worker may start together
     sqlx::query("select pg_advisory_xact_lock(555, 0)")
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    let rows: Vec<(Uuid, Json<Value>)> =
-        sqlx::query_as("select id, fact from genome_finding where not sensitive order by id")
-            .fetch_all(&mut *tx)
+    let on_file = crate::withdrawal::on_file(&mut *conn).await?;
+    let sql = format!(
+        "select f.id, f.dataset_id, f.fact, f.sensitive, f.carrier, {} as withdrawn from genome_finding f \
+         where $1::uuid is null or f.profile_id = $1 order by f.dataset_id, f.id",
+        crate::withdrawal::withdrawn_sql("f", "clock_timestamp()", on_file)
+    );
+    let rows: Vec<StoredFact> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(profile_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let datasets: Vec<(Uuid, Json<Value>, Json<Value>)> =
+        sqlx::query_as("select id, subject, qc from genome_dataset where $1::uuid is null or profile_id = $1")
+            .bind(profile_id)
+            .fetch_all(&mut *conn)
             .await?;
-    let raised: Vec<Uuid> = rows
-        .iter()
-        .filter(|(_, fact)| sensitivity_flags(&fact.0).0)
-        .map(|(id, _)| *id)
-        .collect();
-    if raised.is_empty() {
-        return Ok(0);
+    let files: HashMap<Uuid, (&Value, &Value)> = datasets.iter().map(|(id, s, q)| (*id, (&s.0, &q.0))).collect();
+    let (mut sensitive, mut carrier): (Vec<Uuid>, Vec<Uuid>) = (Vec::new(), Vec::new());
+    for stored in rows.chunk_by(|a, b| a.dataset_id == b.dataset_id) {
+        let Some((subject, qc)) = stored.first().and_then(|r| files.get(&r.dataset_id)) else {
+            continue;
+        };
+        let kept = stored.iter().filter(|r| !r.withdrawn).map(|r| &r.fact.0).collect();
+        let file = FileFacts::new(subject, qc, kept);
+        for r in stored.iter().filter(|r| !(r.sensitive && r.carrier)) {
+            let flags = sensitivity_flags(&r.fact.0, &file);
+            if flags.0 && !r.sensitive {
+                sensitive.push(r.id);
+            }
+            if flags.2 && !r.carrier {
+                carrier.push(r.id);
+            }
+        }
     }
-    // An event names its finding in `fact_id`, one from before that column in `old`. One that names none is
-    // matched by the ClinVar record the finding cites.
-    let events: Vec<Uuid> = sqlx::query_scalar(
+    let sensitive_events = events_of(&mut *conn, &sensitive).await?;
+    let carrier_events = events_of(&mut *conn, &carrier).await?;
+    // review items before findings, the order a retraction takes them in: another process may be serving
+    crate::clinvar::withhold_alerts(&mut *conn, &sensitive_events, false).await?;
+    crate::clinvar::withhold_alerts(&mut *conn, &carrier_events, true).await?;
+    for (sql, ids) in [
+        (
+            "update genome_finding set sensitive = true where id = any($1)",
+            &sensitive,
+        ),
+        ("update genome_finding set carrier = true where id = any($1)", &carrier),
+        (
+            "update genome_event set sensitive = true where id = any($1) and not sensitive",
+            &sensitive_events,
+        ),
+        (
+            "update genome_event set carrier = true where id = any($1) and not carrier",
+            &carrier_events,
+        ),
+    ] {
+        if !ids.is_empty() {
+            sqlx::query(sql).bind(ids).execute(&mut *conn).await?;
+        }
+    }
+    Ok(sensitive.iter().chain(&carrier).collect::<HashSet<_>>().len())
+}
+
+/// The ClinVar events that rest on these findings. An event names its finding in `fact_id`, one from before that
+/// column in `old`. One that names none is matched by the ClinVar record the finding cites.
+async fn events_of(conn: &mut PgConnection, findings: &[Uuid]) -> Result<Vec<Uuid>> {
+    if findings.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
         "select distinct e.id from genome_event e join genome_finding f on f.dataset_id = e.dataset_id \
-         where f.id = any($1) and not e.sensitive \
+         where f.id = any($1) \
          and case when coalesce(e.fact_id, e.old ->> 'fact_id') is null \
          then jsonb_path_exists(f.fact, '$.variants[*] ? (@.clinvar_variation_id == $v)', \
          jsonb_build_object('v', e.variation_id)) \
          else coalesce(e.fact_id, e.old ->> 'fact_id') = f.fact_id end",
     )
-    .bind(&raised)
-    .fetch_all(&mut *tx)
+    .bind(findings)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// The profile's findings withdrawn now, by fact id.
+async fn withdrawn_ids(conn: &mut PgConnection, profile_id: Uuid) -> Result<HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "select fact_id from genome_finding_withdrawal where profile_id = $1 and restored_at is null",
+    )
+    .bind(profile_id)
+    .fetch_all(conn)
     .await?;
-    // review items before findings, the order a retraction takes them in: another process may be serving
-    crate::clinvar::withhold_alerts(&mut tx, &events).await?;
-    sqlx::query("update genome_finding set sensitive = true where id = any($1)")
-        .bind(&raised)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("update genome_event set sensitive = true where id = any($1)")
-        .bind(&events)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(raised.len())
+    Ok(ids.into_iter().collect())
 }
 
 fn rehash(blobs: &BlobStore, owner: BlobOwner, sha: &str) -> Result<String> {
@@ -586,12 +670,15 @@ pub async fn import(
             return Ok(summary);
         }
         let producer = doc.get("provenance").cloned().unwrap_or_else(|| json!({}));
+        let withdrawn = withdrawn_ids(&mut *conn, profile_id).await?;
+        let file = file_facts(&doc, &withdrawn);
         let to = FactTarget {
             dataset_id,
             profile_id,
             document_id: first_document.unwrap_or(document_id),
             filename: &filename,
             producer: &producer,
+            file: &file,
             actor_user,
             imported_at,
         };
@@ -814,12 +901,15 @@ pub async fn import(
         .await?;
     }
 
+    let withdrawn = withdrawn_ids(&mut *conn, profile_id).await?;
+    let file = file_facts(&doc, &withdrawn);
     let to = FactTarget {
         dataset_id,
         profile_id,
         document_id,
         filename: &filename,
         producer: &prov,
+        file: &file,
         actor_user,
         imported_at,
     };
@@ -831,6 +921,15 @@ pub async fn import(
     Ok(summary)
 }
 
+/// What the file says beside each of its findings, without those the person withdrew.
+fn file_facts<'a>(doc: &'a Value, withdrawn: &HashSet<String>) -> FileFacts<'a> {
+    let facts = all_facts(doc)
+        .map(|(_, fact, _)| fact)
+        .filter(|f| !withdrawn.contains(&crate::schema::stored_id(f)))
+        .collect();
+    FileFacts::new(&doc["subject"], &doc["qc"], facts)
+}
+
 /// Where [`insert_facts`] writes: the dataset, its profile and document, and the provenance its finding
 /// sources are labelled with.
 struct FactTarget<'a> {
@@ -839,6 +938,7 @@ struct FactTarget<'a> {
     document_id: Uuid,
     filename: &'a str,
     producer: &'a Value,
+    file: &'a FileFacts<'a>,
     actor_user: Option<Uuid>,
     imported_at: Option<DateTime<Utc>>,
 }
@@ -871,7 +971,7 @@ async fn insert_facts(
     let mut raised = 0;
     let empty = json!({});
     for &fact in facts {
-        let (sensitive, adult_onset, carrier) = sensitivity_flags(fact);
+        let (sensitive, adult_onset, carrier) = sensitivity_flags(fact, to.file);
         let level = fact.get("sensitivity").and_then(|x| s(x, "level")).unwrap_or("normal");
         if sensitive && level == "normal" {
             raised += 1;
@@ -1052,7 +1152,7 @@ mod tests {
     fn a_cited_site_in_a_sensitive_gene_makes_a_finding_sensitive() {
         let flag = |v: Value| {
             let open = json!({"chrom": "chr10", "pos": 94_781_859, "ref": "G", "alt": "A"});
-            sensitivity_flags(&json!({"category": "pgx", "gene": "CYP2C19", "variants": [open, v]})).0
+            sensitive_fact(&json!({"category": "pgx", "gene": "CYP2C19", "variants": [open, v]}))
         };
         let Some(span) = spans_overlapping("chr19", 44_908_684, 44_908_684).first().copied() else {
             panic!("the APOE span");
@@ -1143,6 +1243,7 @@ mod tests {
             assert_eq!(flag(v.clone()), inside, "{v}");
         }
         let normal = json!({"category": "pgx", "gene": "CYP2C19", "variants": []});
-        assert_eq!(sensitivity_flags(&normal), (false, false, false));
+        let alone = FileFacts::new(&json!({}), &json!({}), vec![&normal]);
+        assert_eq!(sensitivity_flags(&normal, &alone), (false, false, false));
     }
 }

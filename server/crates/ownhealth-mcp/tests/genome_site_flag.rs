@@ -264,3 +264,25 @@ async fn following_what_a_closed_lookup_names_tells_two_genomes_apart_nowhere() 
     assert_eq!(seen[0], seen[1]);
     Ok(())
 }
+
+/// An agent of a guardian: a child's one copy of a variant in a carrier-panel gene is withheld whatever category
+/// the file gives it, in the list and by its source.
+#[tokio::test]
+async fn an_agent_does_not_read_a_childs_carrier_state_under_another_category() -> R {
+    let w = world().await?;
+    let one_copy = finding("HFE", &[site("chr6", 26_092_913, "G", "A", "rs999000559")]);
+    let src = seed(&w, "lucia", one_copy).await?;
+    let c = w.connect_real(&w.tok().await?).await?;
+    let list = c
+        .call_tool(
+            "get_genome_findings",
+            json!({"profile": "lucia", "gene": "HFE", "min_evidence": "E4"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(list["data"]["findings"], json!([]), "{list}");
+    assert!(!dumps(&list).contains("SYNTHETIC-TEXT"), "{list}");
+    let source = c.call_tool("get_source", json!({"src_id": &src})).await?;
+    assert!(source.is_error, "the source opened: {}", source.sc);
+    Ok(())
+}

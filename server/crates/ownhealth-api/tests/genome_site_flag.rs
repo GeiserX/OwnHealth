@@ -334,3 +334,67 @@ async fn a_guardian_does_not_see_a_childs_carrier_state_under_another_category()
     assert!(ids(&e.page("alex").await?).contains(&id.as_str()));
     Ok(())
 }
+
+/// Two findings of one gene, each with one copy of its own variant: the child may have no working copy, so the
+/// one with a normal label shows, and says what is not known. The other one, which the file calls `carrier`,
+/// stays withheld, and nothing on the page names it. Withdrawing it withholds the first one too.
+#[tokio::test]
+async fn a_guardian_sees_one_of_two_variants_with_a_note_that_names_no_other() -> R {
+    let e = env().await?;
+    let one = |category: &str, v: Value, text: &str| {
+        json!({
+            "id": fact_id(category, "HFE", v["vrs_id"].as_str().unwrap_or_default()),
+            "category": category,
+            "gene": "HFE",
+            "variants": [v],
+            "condition": {"name": "Made-up condition", "inheritance": "AR"},
+            "summary": text,
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        })
+    };
+    let shown = one(
+        "monogenic_pathogenic",
+        site("chr6", 26_092_913, "G", "A", "rs999000559"),
+        "SHOWN-TEXT",
+    );
+    let other = one(
+        "carrier",
+        site("chr6", 26_091_128, "C", "G", "rs999000560"),
+        "OTHER-TEXT",
+    );
+    let (shown_id, other_id) = (
+        shown["id"].as_str().unwrap_or_default().to_string(),
+        other["id"].as_str().unwrap_or_default().to_string(),
+    );
+    let mut doc = genome_doc("SF-01", '1', true);
+    doc["facts"] = json!([shown, other]);
+    e.seed("lucia", &doc).await?;
+    let read = || async {
+        genome::overview(&e.rt, &e.person("alex"), "lucia", Some("E4"))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))
+    };
+    let page = read().await?;
+    assert_eq!(ids(&page), [shown_id.as_str()], "{page}");
+    let note = &page["findings"][0]["phase_note"];
+    assert_eq!(note["code"], "phase_unknown", "{page}");
+    assert!(
+        note["text"].as_str().is_some_and(|t| t.contains("not known whether")),
+        "{note}"
+    );
+    for named in ["OTHER-TEXT", "26091128", "rs999000560", other_id.as_str()] {
+        assert!(!page.to_string().contains(named), "{named}: {page}");
+    }
+
+    let lucia = e.fam.profile("lucia");
+    let mut c = e.db.pool.acquire().await?;
+    let gone = ownhealth_genome::withdrawal::withdraw(&mut c, lucia, &other_id, "a made-up reason", None).await?;
+    assert_eq!(ids(&read().await?), Vec::<&str>::new());
+    // a restore does not open it again: the next import judges it
+    let withdrawal = gone["withdrawal_id"].as_str().unwrap_or_default().parse()?;
+    ownhealth_genome::withdrawal::restore(&mut c, lucia, &other_id, withdrawal, None).await?;
+    assert_eq!(ids(&read().await?), Vec::<&str>::new());
+    Ok(())
+}
