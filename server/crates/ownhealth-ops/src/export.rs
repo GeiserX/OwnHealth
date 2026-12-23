@@ -514,6 +514,8 @@ pub struct ExportReach {
     pub genome_switch: bool,
     /// What `sensitive_genome` would be with the switch on.
     pub genome_granted: bool,
+    /// What `genome_files` would be with the switch on.
+    pub genome_files_granted: bool,
     /// Whether the person is a minor. The exporter sets it from the profile (`for_person`), whatever
     /// the caller asks for: nobody reads a minor's sensitive, adult-onset and carrier findings, nor the
     /// genome files, which hold them.
@@ -534,6 +536,7 @@ impl ExportReach {
         genome_files: true,
         genome_switch: true,
         genome_granted: true,
+        genome_files_granted: true,
         minor: false,
     };
 
@@ -555,21 +558,24 @@ impl ExportReach {
             genome_files: ownhealth_core::documents::genome_document_refusal(&own, genome_switch, false).is_none(),
             genome_switch,
             genome_granted: own.opens_sensitive_genome(true),
+            genome_files_granted: ownhealth_core::documents::genome_document_refusal(&own, true, false).is_none(),
             minor: false,
         }
     }
 
     /// The same reach on this person's data: a minor's genome opens as if no one read the sensitive part.
     /// The switch is off until someone turns it on, so without genome data it decides nothing.
-    fn for_person(self, minor: bool, has_genome: bool) -> ExportReach {
-        let sensitive_genome = if has_genome {
+    /// `known_genome` says whether the profile has genome data this caller may know of, `any_genome`
+    /// whether it has any.
+    fn for_person(self, minor: bool, known_genome: bool, any_genome: bool) -> ExportReach {
+        let sensitive_genome = if known_genome {
             self.sensitive_genome
         } else {
             self.genome_granted
         };
         ExportReach {
             sensitive_genome: sensitive_genome && !minor,
-            genome_files: (self.genome_files || !has_genome) && !minor,
+            genome_files: (self.genome_files || !any_genome) && !minor,
             minor,
             ..self
         }
@@ -789,8 +795,12 @@ pub async fn export_profile_for<W: Write + Seek>(
     .bind(profile_id)
     .fetch_one(&mut *conn)
     .await?;
+    // Every manager sees the datasets. A genome file nothing was read from is known only to a caller
+    // whose grant could open it, so for another caller neither the manifest nor a count changes with it.
+    let known_genome = genome_dataset || (genome_document && reach.genome_files_granted);
     let reach = reach.for_person(
         access::is_minor(birth, access::today(), majority),
+        known_genome,
         genome_dataset || genome_document,
     );
     let mut hidden = ProfileIds::hidden(&mut *conn, profile_id, reach.cycle).await?;
@@ -1733,9 +1743,8 @@ pub async fn export_profile_for<W: Write + Seek>(
     if reach.minor {
         // the same line for every minor, so it says nothing about what this one carries
         manifest["left_out"] = json!([MINOR_GENOME]);
-    } else if !reach.genome_switch && (genome_dataset || (genome_document && reach.genome_granted)) {
-        // the switch decides this line, never a finding. A caller whose grant does not open a genome
-        // file is not told that there is one.
+    } else if !reach.genome_switch && known_genome {
+        // the switch decides this line, never a finding
         manifest["left_out"] = json!([GENOME_SWITCH_OFF]);
     }
     blocking(|| w.finish(&manifest))?;

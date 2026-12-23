@@ -1551,6 +1551,25 @@ async fn an_export_says_the_genome_switch_is_off_without_saying_what_the_genome_
 
     // a genome file nothing was read from: only a grant that could open it is told
     let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    write_audit(
+        &mut c,
+        &AuditEvent {
+            profile_id: Some(e.pid),
+            withheld: Some(withheld.clone()),
+            ..AuditEvent::new("user", "ui", "search")
+        },
+    )
+    .await?;
+    drop(c);
+    let not_raw: Vec<String> = all_scopes()
+        .into_iter()
+        .filter(|scope| scope != "read:genome_raw")
+        .collect();
+    let not_raw: Vec<&str> = not_raw.iter().map(String::as_str).collect();
+    let no_file = e.guardian(&not_raw).await?;
+    let before = e.archive(no_file).await?;
+    assert_eq!(logged(&e, no_file).await?, withheld, "the counts before the file");
     let sha = e
         .blobs
         .put_bytes(BlobOwner::Profile(e.pid), b"{\"synthetic\": \"unread genome\"}")?;
@@ -1565,6 +1584,17 @@ async fn an_export_says_the_genome_switch_is_off_without_saying_what_the_genome_
     .await?;
     let plain = e.guardian(&PLAIN).await?;
     assert_eq!(e.left_out(plain).await?, Value::Null, "a plain grant is not told");
+    assert_eq!(
+        e.left_out(no_file).await?,
+        Value::Null,
+        "a grant without read:genome_raw is not told"
+    );
+    let after = e.archive(no_file).await?;
+    assert!(
+        before == after,
+        "the archive tells the unread file: {:?}",
+        difference(&before, &after)
+    );
     let reads = e
         .guardian(&[&PLAIN[..], &["read:sensitive", "read:genome_raw"]].concat())
         .await?;
