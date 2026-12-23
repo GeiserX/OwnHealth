@@ -168,6 +168,11 @@ pub struct RefBasis {
     /// analyte change or a FHIR endpoint scale conflict) and never judges the row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inactive: bool,
+    /// When true, the stored bounds are evidence only for now (issue 532): every range they can come
+    /// from is for a sex or an age this profile is known not to have, or was sent with its ends on two
+    /// scales. Every re-derivation decides it again, so a corrected profile takes it away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfit: bool,
     /// When true, the row was judged on the general band of a range that also has a band for
     /// pregnancy, with no pregnancy recorded: the judgment assumes the person is not pregnant
     /// (issue 432). A pregnancy recorded later makes `rederive` drop that judgment.
@@ -683,9 +688,13 @@ pub struct KeptBound {
 /// internal column (`ref_basis`, `ref_applies`, `interpretation`, `fhir`, `src`, ...) is refused
 /// with [`Error::BadRequest`]. Every accept applies it with [`ObservationEdit::apply`] and runs
 /// the result through [`judged`], the path a correction takes.
+///
+/// `shown_range` changes no column: it is the range the review card showed ([`ShownRange`]).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationEdit {
+    #[serde(default)]
+    shown_range: Option<ShownRange>,
     #[serde(default, deserialize_with = "edit::text")]
     printed_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "edit::text")]
@@ -721,6 +730,24 @@ pub struct ObservationEdit {
     #[serde(default, deserialize_with = "edit::text")]
     specimen: Option<Option<String>>,
 }
+
+/// The range a review card showed when its reviewer edited it, as the item's `observation` had it. The
+/// profile can be corrected between the card and the accept, which picks another range: an edit made
+/// against a range that is no longer the one shown is refused.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShownRange {
+    #[serde(default, deserialize_with = "crate::pyjson::opt_decimal::deserialize")]
+    ref_low: Option<Decimal>,
+    #[serde(default, deserialize_with = "crate::pyjson::opt_decimal::deserialize")]
+    ref_high: Option<Decimal>,
+    #[serde(default)]
+    printed_ref_range: Option<String>,
+}
+
+/// The answer to an edit of a range that is no longer the one its reviewer was shown.
+const RANGE_MOVED: &str = "The reference range of this result changed while it waited for review. Load the item \
+    again. Then leave the limits out to keep the range it shows, or send your limits with that range as shown_range.";
 
 /// Deserializers that tell a key left out (`None`) from a key set to null (`Some(None)`).
 mod edit {
@@ -783,6 +810,63 @@ fn required(name: &str, edit: &Option<Option<String>>, current: &str) -> Result<
 }
 
 impl ObservationEdit {
+    /// The queued result `obs` with the range its reviewer was shown, `now` (what accepting it with no
+    /// edits stores), when these edits touch the range: an edit is one against the card, so a limit typed
+    /// over the shown one is kept, also when it is the one first queued, and the shown one sent back is no
+    /// edit (issue 573). The range text cleared on a card that shows no range of the source's is an edit
+    /// too: the reviewer wants none, whichever the profile would pick later.
+    ///
+    /// The profile can also be corrected after the card was shown, so `now` is not what the reviewer saw.
+    /// An edit that says what it saw (`shown_range`) is refused when that is no longer the range. One that
+    /// does not say it is refused when the range moved since the item was queued: what it typed, left out or
+    /// sent back could be read against a range its reviewer never saw. A range that moved and came back is
+    /// not told apart without it.
+    pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> Result<ObservationIn> {
+        let shown = match &self.shown_range {
+            Some(shown) => (shown.ref_low, shown.ref_high, &shown.printed_ref_range),
+            None => (obs.ref_low, obs.ref_high, &obs.printed_ref_range),
+        };
+        if shown != (now.ref_low, now.ref_high, &now.printed_ref_range) {
+            return Err(Error::Review(RANGE_MOVED.into()));
+        }
+        if !self.touches_range() {
+            return Ok(obs);
+        }
+        let received = now
+            .ref_basis
+            .as_ref()
+            .is_some_and(|basis| basis.source == BoundsSource::Received);
+        let picked_again =
+            (now.ref_low, now.ref_high, &now.ref_applies) != (obs.ref_low, obs.ref_high, &obs.ref_applies);
+        obs.printed_ref_range = now.printed_ref_range;
+        if received && self.printed_ref_range == Some(None) && obs.printed_ref_range.is_none() {
+            // an empty text, so that clearing it differs from what is there
+            obs.printed_ref_range = Some(String::new());
+        }
+        obs.ref_low = now.ref_low;
+        obs.ref_high = now.ref_high;
+        obs.ref_applies = now.ref_applies;
+        // the limits of an item queued with no basis do not say their unit, and a basis judged now would
+        // claim it is known: only limits picked again now bring theirs, when their source stated one. An
+        // inactive basis is that of limits the source never sent, or sent on two scales
+        let states_unit = |basis: &RefBasis| !basis.inactive && basis.unit.is_some();
+        let unit_stated = picked_again && now.ref_basis.as_ref().is_some_and(states_unit);
+        if obs.ref_basis.is_some() || unit_stated {
+            obs.ref_basis = now.ref_basis;
+        }
+        Ok(obs)
+    }
+
+    /// Whether the edits name a reference limit or the range text.
+    fn touches_range(&self) -> bool {
+        self.printed_ref_range.is_some() || self.ref_low.is_some() || self.ref_high.is_some()
+    }
+
+    /// Whether the edits depend on the range the card showed.
+    pub(crate) fn reads_shown_range(&self) -> bool {
+        self.touches_range() || self.shown_range.is_some()
+    }
+
     /// Read an accept's `edits`. A key outside the struct is refused (HTTP 400); a value a column
     /// it names cannot hold is an invalid edit (HTTP 422).
     pub fn from_json(edits: Option<&Value>) -> Result<ObservationEdit> {
@@ -1326,6 +1410,15 @@ pub async fn correct_observation(
     .await?;
     if previous.document_id.is_some() || !matches!(previous.source_kind.as_str(), "self_reported" | "agent_written") {
         crate::dedup::link_observation(&mut tx, saved.id, &previous.src_id, previous.document_id).await?;
+    }
+    // a received range was picked for the sex and age the source row was judged with, and only a
+    // re-derivation picks it again
+    if replacement
+        .ref_basis
+        .as_ref()
+        .is_some_and(|b| b.source == BoundsSource::Received)
+    {
+        crate::jobs::follow_rederivation(&mut tx, replacement.profile_id).await?;
     }
     tx.commit().await?;
     Ok(saved)

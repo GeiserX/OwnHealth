@@ -393,6 +393,46 @@ pub fn payload_date(payload: &Value) -> Option<chrono::NaiveDate> {
     Some(timing.calendar_date())
 }
 
+/// The result a review payload holds, with the timing and the part of its FHIR resource an accept with no
+/// edits judges it by. None when the payload holds no readable result.
+pub fn held_result(payload: &Value) -> Option<(ObservationIn, EffectiveTiming, Option<crate::fhir::ValuePart>)> {
+    let mut obs = ObservationIn::from_json(payload.get("observation")?.clone()).ok()?;
+    let precision = payload_precision(payload).ok()?;
+    let timing = match legacy_measured(payload, precision) {
+        Some(measured) => {
+            obs.effective_at = measured.at();
+            measured
+        }
+        None => payload_timing(payload, &obs, precision, false),
+    };
+    let src = &payload["src"];
+    let part =
+        (src["kind"] == "fhir_import").then(|| crate::fhir::ValuePart::of_import_ref(src["import_ref"].as_str()));
+    Some((obs, timing, part))
+}
+
+/// `obs`, the result of `payload`, as its review card shows it, for the edits its reviewer made there
+/// ([`crate::observations::ObservationEdit::against_shown`]).
+pub async fn shown_for_edit(
+    conn: &mut PgConnection,
+    payload: &Value,
+    obs: ObservationIn,
+    edit: &crate::observations::ObservationEdit,
+) -> Result<ObservationIn> {
+    if !edit.reads_shown_range() {
+        return Ok(obs);
+    }
+    let Some((held, timing, part)) = held_result(payload) else {
+        return Ok(obs);
+    };
+    let as_it_stands = crate::observations::Edited::default();
+    match crate::observations::judged(conn, held, timing, part, &as_it_stands).await {
+        Ok(now) => edit.against_shown(obs, now),
+        Err(Error::Invalid(_)) => Ok(obs),
+        Err(e) => Err(e),
+    }
+}
+
 /// The time a FHIR result queued before payloads carried a precision was measured, as its resource
 /// states it. None when the payload has a precision, or the resource states only when it was issued.
 fn legacy_measured(payload: &Value, precision: EffectivePrecision) -> Option<EffectiveTiming> {
@@ -742,6 +782,7 @@ async fn accept_candidate(
     let edit = crate::observations::ObservationEdit::from_json(edits)?;
     let obs = ObservationIn::from_json(Value::Object(received.clone()))?;
     let precision = payload_precision(payload)?;
+    let obs = shown_for_edit(conn, payload, obs, &edit).await?;
     let (mut obs, edited, reread) = edit.apply_with_archive(obs, precision, archive_reexpression)?;
     let mut timing = payload_timing(payload, &obs, precision, edited.contains("effective_at"));
     // Recover a legacy measurement time without replacing a reviewer edit or promoting issued.

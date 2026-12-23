@@ -559,3 +559,39 @@ async fn a_finding_is_withdrawn_with_a_reason_audited_and_restored() -> R {
     assert_eq!(env.audits("alex", "genome_restore").await?.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn scope_a_locked_hla_winner_hides_the_weaker_copy() -> R {
+    let env = genome_family().await?;
+    let sam = env.login("sam", true).await?;
+    let mut c = env.db.pool.acquire().await?;
+    let marker = "HLA-B*58:01";
+    let id = ownhealth_genome::fact_id("hla", "HLA-B", marker);
+    for (sample, level, gate) in [("H1", "low", "normal"), ("H2", "high", "sensitive")] {
+        let mut doc = synthetic::sam_facts();
+        doc["subject"]["sample_id"] = json!(sample);
+        doc["facts"] = json!([{"id":id,"gene":"HLA-B","category":"hla","value":{"marker":marker,"present":true,"call_state":"alt"},
+        "evidence":{"level":"E1","native":"synthetic"},"confidence":{"level":level,"basis":"synthetic"},
+        "sensitivity":{"level":gate},"summary":"Synthetic."}]);
+        synthetic::seed_genome(
+            &mut c,
+            &env.rt.blobs,
+            env.fam.household_id,
+            env.fam.profile("sam"),
+            &doc,
+            &[],
+            "genome-facts.json",
+            None,
+        )
+        .await?;
+    }
+    drop(c);
+    let (status, body) = env.get(&sam, "/api/profiles/sam/genome").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["withheld"]["sensitive"], 1);
+    let uri = format!("/api/profiles/sam/genome/findings/{id}/withdraw");
+    let (status, _) = env.post(&sam, &uri, json!({"reason":"Synthetic correction"})).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!genes(&body).iter().any(|g| g == "HLA-B"), "{body}");
+    Ok(())
+}

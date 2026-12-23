@@ -761,6 +761,66 @@ fn rank(list: &[&str], v: &str) -> usize {
     list.iter().position(|x| *x == v).unwrap_or(usize::MAX)
 }
 
+fn is_hla(r: &FindingRow) -> bool {
+    r.gene.as_deref().is_some_and(|g| g.starts_with("HLA-"))
+}
+
+fn marker_result(r: &FindingRow) -> Option<(String, bool)> {
+    let result = crate::hla_marker_result(r.gene.as_deref()?, &r.fact.0["value"], r.call_state.as_deref())?;
+    (result.1 || matches!(r.confidence.as_str(), "high" | "medium")).then_some(result)
+}
+
+fn known_result(r: &FindingRow) -> bool {
+    if crate::is_unread(r.call_state.as_deref()) {
+        return false;
+    }
+    match r
+        .phenotype
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "unknown" | "no result" | "indeterminate" => false,
+        "" => r.activity_score.is_some() || r.diplotype.is_some() || r.call_state.is_some(),
+        _ => true,
+    }
+}
+
+fn guidance_matches_call(source: &FindingRow, winner: &FindingRow, own: bool) -> bool {
+    if is_hla(winner) {
+        // PGx ids can cover different markers with a null phenotype.
+        return match marker_result(winner) {
+            Some(m) => marker_result(source) == Some(m),
+            // without a marker, only its own text, and only for a positive that its phenotype names
+            None => {
+                own && crate::hla_positive_by_phenotype(
+                    winner.gene.as_deref().unwrap_or_default(),
+                    &winner.fact.0["value"],
+                    winner.call_state.as_deref(),
+                    winner.phenotype.as_deref(),
+                    winner.diplotype.as_deref(),
+                )
+            }
+        };
+    }
+    if own {
+        return true;
+    }
+    if source.gene.as_deref() == Some("CYP2C9")
+        && crate::unread_cyp2c9(source.call_state.as_deref(), &source.fact.0["value"])
+        && source.fact.0["drug_guidance"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|g| guidance_matches(g, "RxNorm:8183", Some("phenytoin")))
+    {
+        return false;
+    }
+    known_result(source) && known_result(winner) && same_phenotype(source, winner)
+}
+
 fn same_phenotype(a: &FindingRow, b: &FindingRow) -> bool {
     a.phenotype.as_deref().unwrap_or_default().to_lowercase()
         == b.phenotype.as_deref().unwrap_or_default().to_lowercase()
@@ -771,6 +831,12 @@ fn same_phenotype(a: &FindingRow, b: &FindingRow) -> bool {
 /// kept. Drug guidance is quoted from the source with the newest CPIC version that carries guidance
 /// for the winning phenotype (genomics.md 4), so an older call never brings older guidance with it.
 pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
+    dedupe_with(rows, |_| true)
+}
+
+// Visibility restricts which source can supply a quote. It must never change
+// which finding wins, including a winner hidden by the gate or evidence level.
+fn dedupe_with(rows: Vec<FindingRow>, visible: impl Fn(&FindingRow) -> bool) -> Vec<FindingRow> {
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<FindingRow>> = HashMap::new();
     let mut best: HashMap<String, usize> = HashMap::new();
@@ -808,7 +874,10 @@ pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
         // first maximal element)
         let mut source: Option<(usize, (String, bool))> = None;
         for (i, g) in group.iter().enumerate() {
-            if !(g.fact.0.get("drug_guidance").is_some_and(truthy) && same_phenotype(g, winner)) {
+            if !visible(g)
+                || !g.fact.0.get("drug_guidance").is_some_and(truthy)
+                || !guidance_matches_call(g, winner, i == bi)
+            {
                 continue;
             }
             let k = (g.cpic_version(), i == bi);
@@ -824,6 +893,11 @@ pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
             }
             r.guidance_cpic_version = Some(group[*si].cpic_version()).filter(|v| !v.is_empty());
         } else {
+            if is_hla(winner)
+                && let Some(fact) = r.fact.0.as_object_mut()
+            {
+                fact.shift_remove("drug_guidance");
+            }
             r.guidance_cpic_version = None;
         }
         out.push(r);
@@ -1018,7 +1092,15 @@ pub async fn collect_findings(
 
     let mut shown = Vec::new();
     let mut has_call = false;
-    for r in dedupe(visible_rows(&mut *conn, profile_id, known_at).await?) {
+    // Keep the locked counts, but never merge a hidden source into a visible one.
+    let below = |r: &FindingRow| {
+        r.evidence.as_str() > min_evidence
+            || (r.fact.0.get("hidden_by_default").is_some_and(truthy) && min_evidence != "E4")
+    };
+    let rows = visible_rows(&mut *conn, profile_id, known_at).await?;
+    for r in dedupe_with(rows, |r| {
+        ids.contains(&r.dataset_id) && withheld_reason(r, gate).is_none() && !below(r)
+    }) {
         if !ids.contains(&r.dataset_id) {
             continue;
         }
@@ -1054,9 +1136,7 @@ pub async fn collect_findings(
             }
             None => {}
         }
-        let below = r.evidence.as_str() > min_evidence
-            || (r.fact.0.get("hidden_by_default").is_some_and(truthy) && min_evidence != "E4");
-        if below {
+        if below(&r) {
             // a PGx or HLA call under the level asked for is hidden, never "no call in the file"; a row that
             // was not read is no call at any level
             if (r.category == "pgx" || r.category == "hla")
@@ -1248,6 +1328,40 @@ pub fn actionable_call(f: &Value) -> bool {
     actionable(f, f["drug_guidance"].as_array().map_or(&[], Vec::as_slice))
 }
 
+/// Every visible HLA row reaches marker selection. Other genes keep their
+/// usual winner, even when that winner is ultimately withheld. A row the gate
+/// withholds is not returned and supplies no quote.
+pub fn drug_rows(stored: Vec<FindingRow>, ids: &HashSet<Uuid>, gate: &Gate) -> Vec<FindingRow> {
+    let eligible = |r: &FindingRow| {
+        ids.contains(&r.dataset_id)
+            && matches!(r.category.as_str(), "pgx" | "hla")
+            && withheld_reason(r, gate).is_none()
+    };
+    let (mut rows, other): (Vec<_>, _) = stored.into_iter().partition(is_hla);
+    rows.retain(eligible);
+    rows.extend(dedupe_with(other, eligible).into_iter().filter(eligible));
+    rows
+}
+
+/// The row whose guidance for a drug an HLA row quotes: among `rows`, the newest CPIC version with an entry that
+/// fits the same marker and result (genomics.md 4). It never changes which row answers. The other genes went
+/// through [`dedupe_with`], which picks their guidance.
+fn guidance_row<'a>(r: &'a FindingRow, rows: &[&'a FindingRow], for_drug: impl Fn(&Value) -> bool) -> &'a FindingRow {
+    let Some((marker, positive)) = is_hla(r).then(|| marker_result(r)).flatten() else {
+        return r;
+    };
+    let quotes = |o: &FindingRow| {
+        o.fact.0["drug_guidance"].as_array().into_iter().flatten().any(|g| {
+            for_drug(g) && crate::hla_label_fits(&marker, positive, g.get("phenotype").and_then(Value::as_str))
+        })
+    };
+    rows.iter()
+        .copied()
+        .filter(|o| marker_result(o).is_some_and(|(m, p)| m == marker && p == positive) && quotes(o))
+        .max_by_key(|o| (o.cpic_version(), o.src_id == r.src_id, o.imported_at, o.src_id.clone()))
+        .unwrap_or(r)
+}
+
 /// PGx (and HLA) findings relevant to one drug: one entry per gene CPIC ties to the drug (from
 /// `genes`, else the CPIC snapshot pairs) plus any gene whose facts carry guidance for it. A gene with no
 /// PGx or HLA row is `not_assessed`, whatever its `coverage` says: a normal call is a row too, so a missing
@@ -1276,11 +1390,8 @@ pub async fn pgx_for_drug_with(
     let gate = Gate::new(false, minor);
     let datasets = current_datasets(&mut *conn, profile_id, as_of_bound(as_of)).await?;
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    let rows: Vec<FindingRow> = dedupe(visible_rows(&mut *conn, profile_id, as_of_bound(as_of)).await?)
-        .into_iter()
-        .filter(|r| ids.contains(&r.dataset_id) && (r.category == "pgx" || r.category == "hla"))
-        .filter(|r| withheld_reason(r, &gate).is_none())
-        .collect();
+    let stored = visible_rows(&mut *conn, profile_id, as_of_bound(as_of)).await?;
+    let rows = drug_rows(stored, &ids, &gate);
     for r in &rows {
         let guidance = r.fact.0.get("drug_guidance").and_then(Value::as_array);
         if guidance
@@ -1314,15 +1425,21 @@ pub async fn pgx_for_drug_with(
             );
             continue;
         }
-        for r in hits {
+        for &r in &hits {
             let f = finding_out(r);
-            let guidance: Vec<Value> = f["drug_guidance"]
+            let source = guidance_row(r, &hits, |g| guidance_matches(g, cpic_drug_id, name.as_deref()));
+            let guidance: Vec<Value> = finding_out(source)["drug_guidance"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|g| guidance_matches(g, cpic_drug_id, name.as_deref()))
                 .cloned()
                 .collect();
+            let quoted_version = if is_hla(r) && !guidance.is_empty() {
+                json!(Some(source.cpic_version()).filter(|v| !v.is_empty()))
+            } else {
+                f["guidance_cpic_version"].clone()
+            };
             out.push(json!({
                 "gene": r.gene,
                 "status": if is_unread(r.call_state.as_deref()) { "not_assessed" } else { "found" },
@@ -1339,7 +1456,7 @@ pub async fn pgx_for_drug_with(
                 "call_state": f["call_state"],
                 "actionable": actionable(&f, &guidance),
                 "guidance": guidance,
-                "guidance_cpic_version": f["guidance_cpic_version"],
+                "guidance_cpic_version": quoted_version,
                 "coverage": coverage,
                 "stale": stale_of(r, day_of(as_of)),
                 "src": f["src"],

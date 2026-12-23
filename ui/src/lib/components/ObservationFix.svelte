@@ -5,7 +5,7 @@
 	import { onMount } from 'svelte';
 	import { addManualObservation, retractObservation, searchObservations } from '#lib/api';
 	import type { ObservationOut, TrendPoint } from '#lib/api/types';
-	import { correctionLab, correctionValue, rangeClearing } from '#lib/logic/manual_entry';
+	import { changedMeanwhile, correctionLab, correctionValue, rangeClearing } from '#lib/logic/manual_entry';
 	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
@@ -23,8 +23,8 @@
 		point: TrendPoint;
 		alias_group: string;
 		mode: 'correct' | 'retract';
-		/** `what`: the line to show once it is saved. */
-		onsaved: (what: string) => void;
+		/** `what`: the line to show once it is saved, or (`refused`) once a newer version refused it. */
+		onsaved: (what: string, refused?: boolean) => void;
 		oncancel: () => void;
 	} = $props();
 
@@ -96,7 +96,9 @@
 				done(t('bio_done_correct'));
 			}
 		} catch (err) {
-			error = errText(err);
+			// this version is gone, so the form cannot save: the page loads the current one
+			if (changedMeanwhile(err)) done(t('bio_fix_changed'), true);
+			else error = errText(err);
 		} finally {
 			busy = false;
 		}

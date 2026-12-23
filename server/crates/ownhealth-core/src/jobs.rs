@@ -340,6 +340,36 @@ pub async fn enqueue_after_commit(conn: &mut PgConnection, kind: &str, payload: 
     Ok(())
 }
 
+/// Queue a re-derivation of `profile_id`'s stored results for after the caller's transaction commits.
+pub async fn enqueue_rederivation(conn: &mut PgConnection, profile_id: Uuid) -> sqlx::Result<()> {
+    enqueue_after_commit(
+        conn,
+        "normalize.rederive",
+        &json!({"profile_id": profile_id.to_string()}),
+        &format!("normalize.rederive:identity:{profile_id}"),
+    )
+    .await
+}
+
+/// Queue one more re-derivation of `profile_id` when one is queued or running. Call it after the
+/// caller locked the row it replaces: a running one that already listed that row waits for it, then
+/// skips it, and never sees the row that takes its place (issue 572). One that was done before has
+/// judged the old row, so nothing is queued then. The caller holds the profile since it judged the new
+/// row (`FOR KEY SHARE` or stronger), so no correction of sex or birth date commits in between.
+pub async fn follow_rederivation(conn: &mut PgConnection, profile_id: Uuid) -> sqlx::Result<()> {
+    let pending: bool = sqlx::query_scalar(
+        "select exists (select 1 from job where state in ('queued', 'running') and kind = 'normalize.rederive' \
+         and coalesce(payload->>'profile_id', $1) = $1)",
+    )
+    .bind(profile_id.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    if pending {
+        enqueue_rederivation(conn, profile_id).await?;
+    }
+    Ok(())
+}
+
 /// Reserved by `sources::enqueue_grant_poll` for the previous poll of a reconnected source.
 pub(crate) const PREVIOUS_POLL_SUFFIX: &str = ":previous";
 

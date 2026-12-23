@@ -1412,14 +1412,13 @@ async fn run(
     e.result_kind = Some(if truncated { "budget_cut" } else { "ok" }.into());
     e.rows_out = Some(i32::try_from(facts).unwrap_or(i32::MAX));
     e.bytes_out = Some(i32::try_from(nbytes).unwrap_or(i32::MAX));
-    let ids = if v2_call(Some(spec), args) {
-        envelope::collect_v2_src_ids(env)
-    } else {
-        collect_src_ids(&data)
-    };
+    // a v2 answer cites sources in its evidence too
+    let ids = collect_src_ids(if v2_call(Some(spec), args) { env } else { &data });
     let mut srcs: Vec<String> = ids.into_iter().take(500).collect();
-    if v2_call(Some(spec), args)
+    // the source a read opened is named by `src_id`, not by a `src` beside a fact (issue 553)
+    if (v2_call(Some(spec), args) || spec.name == source::SPEC.name)
         && let Some(id) = data.get("src_id").and_then(Value::as_str)
+        && !srcs.iter().any(|src| src == id)
     {
         srcs.push(id.into());
     }
@@ -1553,7 +1552,7 @@ pub(super) async fn visible_record_rows(call: &mut Call<'_>, rows: Vec<Value>) -
     let policy = call.gate()?;
     let mut withheld = Withheld::default();
     let data = Value::Array(rows);
-    let ids = envelope::collect_v2_src_ids(&data);
+    let ids = collect_src_ids(&data);
     let hidden = gate::hidden_v2_record_sources(&mut *call.conn, &perm, policy, &ids).await?;
     let Value::Array(rows) = gate::prune_v2(data, &hidden, &mut withheld) else {
         unreachable!("pruning an array returns an array");
@@ -1567,7 +1566,7 @@ async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) -> 
     let profile_source = perm
         .has("read:summary")
         .then(|| v2_contract::profile_source(&call.rt.settings.secret_key, call.principal, perm.profile.id));
-    let ids = envelope::collect_v2_src_ids(&data);
+    let ids = collect_src_ids(&data);
     let hidden = gate::hidden_v2_reasons(
         &mut *call.conn,
         &perm,
