@@ -227,7 +227,8 @@ pub(crate) async fn apply_to_stored(
         let gene = stored
             .iter()
             .find(|r| Some(r.fact_id.as_str()) == restored)
-            .map(gene_of);
+            .map(gene_of)
+            .filter(|g| !g.is_empty());
         for r in stored {
             let flags = sensitivity_flags(&r.fact.0, &file);
             if r.carrier && !flags.2 && gene.as_ref() == Some(&gene_of(r)) {

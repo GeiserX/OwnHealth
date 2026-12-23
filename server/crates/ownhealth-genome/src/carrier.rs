@@ -128,7 +128,9 @@ fn gene_of(fact: &Value) -> String {
 fn has_second_variant(fact: &Value, v: &Value, file: &FileFacts<'_>) -> bool {
     let is_plp = |f: &Value| s(f, "category").is_some_and(|c| PLP_CATEGORIES.contains(&c));
     let gene = gene_of(fact);
-    let in_gene = |v: &Value| panel_genes(v).is_some_and(|all| all.iter().any(|g| g.to_uppercase() == gene));
+    // one variant that reaches a second carrier-panel gene still tells one copy there
+    let in_gene =
+        |v: &Value| panel_genes(v).is_some_and(|all| !all.is_empty() && all.iter().all(|g| g.to_uppercase() == gene));
     if !is_plp(fact) || !in_gene(v) {
         return false;
     }
@@ -270,6 +272,17 @@ mod tests {
         let mut joined = site("chr2", 1_000_000, "het", "0/1");
         joined["alt"] = json!(format!("G]{}:{}]", HFE.0, HFE.1));
         assert!(hidden(&finding("monogenic_pathogenic", "MCM6", "AR", &[joined])));
+    }
+
+    #[test]
+    fn a_second_variant_does_not_open_one_that_reaches_another_carrier_gene() {
+        let other = finding("carrier", "HFE", "AR", &[site(HFE.0, 26_091_128, "het", "0/1")]);
+        let open = one_copy();
+        assert!(!hidden_in("female", &open, std::slice::from_ref(&other)));
+        // the same site joined to one in CFTR: nothing says that CFTR is affected
+        let mut joined = open;
+        joined["variants"][0]["alt"] = json!(format!("G]{}:{}]", CFTR.0, CFTR.1));
+        assert!(hidden_in("female", &joined, &[other]));
     }
 
     #[test]

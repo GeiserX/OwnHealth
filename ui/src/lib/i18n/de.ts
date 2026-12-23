@@ -1867,6 +1867,7 @@ export const de: Table = {
 	err_delete_cleanup: "Einige Dateien, Ordner oder der keyring-Eintrag eines gelöschten Profils ließen sich nach mehreren Versuchen nicht entfernen. Wer den Server betreibt, kann prüfen, ob der Datenordner und der keyring-Ordner beschreibbar sind.",
 	err_profile_deleted: "Dieses Profil wurde gelöscht. Eine Wiederherstellung einer älteren Sicherung brachte seine Einträge ohne seine Dateien zurück, daher nimmt es keine neue Datei an. Erneutes Löschen in den Einstellungen entfernt diese Einträge.",
 	err_internal: "Der Server ist fehlgeschlagen. Versuche es gleich noch einmal.",
+	err_busy: "An diesem Profil läuft gerade eine andere Änderung. Es wurde nichts gespeichert. Versuche es gleich noch einmal.",
 	err_refused: "Keine Verbindung: Der Server hat die Verbindung abgelehnt.",
 	err_unreachable: "Der Server war nicht erreichbar. Prüfe die Adresse und ob der Dienst läuft.",
 	err_dns: "Dieser Servername wurde nicht gefunden. Prüfe die Adresse.",

@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
-use ownhealth_core::access::Permission;
+use ownhealth_core::access::{Permission, get_profile, majority};
 use ownhealth_core::lifecycle::visible_sql;
 use ownhealth_core::pyjson::{f32_json, py_isoformat_utc};
 use ownhealth_core::{Error, Result};
@@ -1252,7 +1252,8 @@ pub fn actionable_call(f: &Value) -> bool {
 /// `genes`, else the CPIC snapshot pairs) plus any gene whose facts carry guidance for it. A gene with no
 /// PGx or HLA row is `not_assessed`, whatever its `coverage` says: a normal call is a row too, so a missing
 /// row is unknown, never a negative. A row that was not read is `not_assessed` too, with its `call_state`.
-/// Sensitive findings are never returned here.
+/// Sensitive findings are never returned here, and neither is one the minor rule withholds: its gene reads
+/// `not_assessed`, as a gene without a row does.
 pub async fn pgx_for_drug_with(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1268,11 +1269,17 @@ pub async fn pgx_for_drug_with(
         .iter()
         .map(|g| g.to_uppercase())
         .collect();
+    let profile = get_profile(&mut *conn, profile_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("profile {profile_id}")))?;
+    let minor = profile.is_minor(day_of(as_of), majority(&mut *conn, profile.household_id).await?);
+    let gate = Gate::new(false, minor);
     let datasets = current_datasets(&mut *conn, profile_id, as_of_bound(as_of)).await?;
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
     let rows: Vec<FindingRow> = dedupe(visible_rows(&mut *conn, profile_id, as_of_bound(as_of)).await?)
         .into_iter()
-        .filter(|r| ids.contains(&r.dataset_id) && (r.category == "pgx" || r.category == "hla") && !r.sensitive)
+        .filter(|r| ids.contains(&r.dataset_id) && (r.category == "pgx" || r.category == "hla"))
+        .filter(|r| withheld_reason(r, &gate).is_none())
         .collect();
     for r in &rows {
         let guidance = r.fact.0.get("drug_guidance").and_then(Value::as_array);

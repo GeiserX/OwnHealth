@@ -7,6 +7,7 @@
 //! with its reason, and the person can restore it. Both acts are audited by the caller.
 
 use chrono::{DateTime, Utc};
+use ownhealth_core::lock_set::{RowMode, lock_profile};
 use ownhealth_core::{Error, Result};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
@@ -31,6 +32,25 @@ async fn claim_write(conn: &mut PgConnection, profile_id: Uuid) -> Result<()> {
         .bind(profile_id)
         .execute(conn)
         .await?;
+    Ok(())
+}
+
+/// How long a withdrawal or a restore waits for another change of the person: a genome import or a ClinVar
+/// comparison can hold them for minutes. Then it fails with `lock_not_available`, which a route answers as
+/// "busy, try again" with nothing saved.
+const LOCK_WAIT: &str = "set local lock_timeout = '500ms'";
+
+/// Hold the person's `profile` row before a withdrawal or a restore: step 1 of the lock order
+/// ([`ownhealth_core::lock_set`]), so take it before any other lock. A genome import and a ClinVar comparison
+/// hold the same row in share mode until they commit, so one of the two always sees what the other wrote. The
+/// caller reads what it acts on after this, in a read committed transaction.
+pub async fn lock_person(conn: &mut PgConnection, profile_id: Uuid) -> Result<()> {
+    sqlx::query(LOCK_WAIT).execute(&mut *conn).await?;
+    let found = lock_profile(&mut *conn, profile_id, RowMode::NoKeyUpdate).await?;
+    sqlx::query("reset lock_timeout").execute(&mut *conn).await?;
+    if !found {
+        return Err(Error::NotFound(format!("profile {profile_id}")));
+    }
     Ok(())
 }
 
@@ -208,14 +228,16 @@ pub async fn withdraw(
 ) -> Result<Value> {
     check_fact_id(fact_id)?;
     let reason = clean_reason(reason)?;
-    let rows = visible_rows(&mut *conn, profile_id, None).await?;
+    let mut tx = conn.begin().await?;
+    lock_person(&mut tx, profile_id).await?;
+    let rows = visible_rows(&mut tx, profile_id, None).await?;
     if !rows.iter().any(|r| r.fact_id == fact_id) {
         let open: Option<i32> = sqlx::query_scalar(
             "select 1 from genome_finding_withdrawal where profile_id = $1 and fact_id = $2 and restored_at is null",
         )
         .bind(profile_id)
         .bind(fact_id)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut *tx)
         .await?;
         return Err(match open {
             Some(_) => Error::Lifecycle(format!("{fact_id}: this finding is already withdrawn")),
@@ -224,7 +246,6 @@ pub async fn withdraw(
     }
     // The stamp is taken under the writer lock and at the statement's own instant, never the
     // transaction's start, so a paged read pinned before this writer sees it as a later change.
-    let mut tx = conn.begin().await?;
     claim_write(&mut tx, profile_id).await?;
     let (id, at): (Uuid, DateTime<Utc>) = sqlx::query_as(
         "insert into genome_finding_withdrawal (profile_id, fact_id, reason, withdrawn_by, withdrawn_at) \
@@ -251,6 +272,15 @@ pub async fn withdraw(
     Ok(json!({"fact_id": fact_id, "withdrawal_id": id, "reason": reason, "withdrawn_at": at.to_rfc3339()}))
 }
 
+/// The withdrawal this transaction restores, for the guard of migration 1904.
+async fn name_restored(conn: &mut PgConnection, withdrawal: &str) -> Result<()> {
+    sqlx::query("select set_config('ownhealth.genome_restored', $1, true)")
+        .bind(withdrawal)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Restore the profile's withdrawn finding `fact_id`: it shows again everywhere. `withdrawal_id` names
 /// the withdrawal the person reviewed; when it is no longer the open one (restored meanwhile, perhaps
 /// withdrawn again with another reason) nothing changes and the answer is 409, so a restore never ends a
@@ -263,8 +293,9 @@ pub async fn restore(
     actor: Option<Uuid>,
 ) -> Result<Value> {
     check_fact_id(fact_id)?;
-    // stamped as a withdrawal is: under the writer lock, at the statement's own instant
     let mut tx = conn.begin().await?;
+    lock_person(&mut tx, profile_id).await?;
+    // stamped as a withdrawal is: under the writer lock, at the statement's own instant
     claim_write(&mut tx, profile_id).await?;
     let at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "update genome_finding_withdrawal set restored_at = greatest(clock_timestamp(), withdrawn_at), \
@@ -279,7 +310,10 @@ pub async fn restore(
     .await?;
     if at.is_some() {
         // a finding its withdrawal withheld from a child's guardians shows again, if the rule allows it now
+        // the lifecycle guard lets a carrier flag fall only while this names the restored withdrawal
+        name_restored(&mut tx, &withdrawal_id.to_string()).await?;
         crate::ingest::apply_to_stored(&mut tx, Some(profile_id), Some(fact_id)).await?;
+        name_restored(&mut tx, "").await?;
     }
     tx.commit().await?;
     if let Some(at) = at {

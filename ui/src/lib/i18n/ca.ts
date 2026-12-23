@@ -1867,6 +1867,7 @@ export const ca: Table = {
 	err_delete_cleanup: "No s'han pogut treure alguns fitxers, carpetes o l'entrada del keyring d'un perfil esborrat, després de diversos intents. Qui administra el servidor pot comprovar que es pot escriure a la carpeta de dades i a la del keyring.",
 	err_profile_deleted: "Aquest perfil es va esborrar. En recuperar una còpia de seguretat anterior en van tornar els registres, sense els fitxers, així que no admet fitxers nous. Esborrar-lo de nou a Configuració treu aquests registres.",
 	err_internal: "El servidor ha fallat. Torna-ho a provar d'aquí a un moment.",
+	err_busy: "Hi ha un altre canvi en curs en aquest perfil. No s'ha desat res. Torna-ho a provar d'aquí a un moment.",
 	err_refused: "No s'ha pogut connectar: el servidor ha rebutjat la connexió.",
 	err_unreachable: "No s'ha pogut arribar al servidor. Revisa l'adreça i que el servei estigui en marxa.",
 	err_dns: "No s'ha trobat aquest nom de servidor. Revisa l'adreça.",

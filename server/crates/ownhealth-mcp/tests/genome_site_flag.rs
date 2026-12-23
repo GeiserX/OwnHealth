@@ -34,11 +34,23 @@ fn finding(gene: &str, sites: &[Value]) -> Value {
 
 /// Import one made-up genome that holds `fact` alone, and return the source id of its finding.
 async fn seed(w: &World, slug: &str, fact: Value) -> anyhow::Result<String> {
+    let id = fact["id"].clone();
+    seed_all(w, slug, &[fact]).await?;
+    Ok(
+        sqlx::query_scalar("select src_id from genome_finding where profile_id = $1 and fact_id = $2")
+            .bind(w.pid(slug))
+            .bind(id.as_str())
+            .fetch_one(&w.db.pool)
+            .await?,
+    )
+}
+
+/// Import one made-up genome that holds `facts` alone.
+async fn seed_all(w: &World, slug: &str, facts: &[Value]) -> R {
     let mut doc = synthetic::sam_facts();
     doc["subject"]["sample_id"] = json!("SF-01");
     doc["subject"]["fingerprint"]["genotypes"] = json!("1".repeat(37));
-    let id = fact["id"].clone();
-    doc["facts"] = json!([fact]);
+    doc["facts"] = json!(facts);
     let mut c = w.conn().await?;
     synthetic::seed_genome(
         &mut c,
@@ -51,13 +63,7 @@ async fn seed(w: &World, slug: &str, fact: Value) -> anyhow::Result<String> {
         None,
     )
     .await?;
-    Ok(
-        sqlx::query_scalar("select src_id from genome_finding where profile_id = $1 and fact_id = $2")
-            .bind(w.pid(slug))
-            .bind(id.as_str())
-            .fetch_one(&mut *c)
-            .await?,
-    )
+    Ok(())
 }
 
 fn mixed_marker() -> Value {
@@ -284,5 +290,62 @@ async fn an_agent_does_not_read_a_childs_carrier_state_under_another_category() 
     assert!(!dumps(&list).contains("SYNTHETIC-TEXT"), "{list}");
     let source = c.call_tool("get_source", json!({"src_id": &src})).await?;
     assert!(source.is_error, "the source opened: {}", source.sc);
+    Ok(())
+}
+
+/// A child has two variants of HFE in one copy each: a finding a guardian sees and a `carrier` one.
+#[tokio::test]
+async fn an_agent_reads_the_note_on_one_of_two_variants_and_nothing_of_the_other() -> R {
+    let w = world().await?;
+    let shown = finding("HFE", &[site("chr6", 26_092_913, "G", "A", "rs999000559")]);
+    let mut other = finding("HFE", &[site("chr6", 26_091_128, "C", "G", "rs999000560")]);
+    other["category"] = json!("carrier");
+    other["id"] = json!(fact_id(
+        "carrier",
+        "HFE",
+        other["variants"][0]["vrs_id"].as_str().unwrap_or_default()
+    ));
+    other["condition"] = json!({"name": "Made-up condition", "inheritance": "AR"});
+    other["summary"] = json!("OTHER-TEXT");
+    let other_id = other["id"].as_str().unwrap_or_default().to_string();
+    seed_all(&w, "lucia", &[shown, other]).await?;
+    let c = w.connect_real(&w.tok().await?).await?;
+    let list = c
+        .call_tool(
+            "get_genome_findings",
+            json!({"profile": "lucia", "gene": "HFE", "min_evidence": "E4"}),
+        )
+        .await?
+        .ok();
+    let found = list["data"]["findings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(found.len(), 1, "{list}");
+    assert_eq!(found[0]["phase_note"]["code"], "phase_unknown", "{list}");
+    for named in ["OTHER-TEXT", "26091128", "rs999000560", other_id.as_str()] {
+        assert!(!dumps(&list).contains(named), "{named}: {list}");
+    }
+    Ok(())
+}
+
+/// The drug check of a child says the gene is unknown when its call also cites a site in a carrier-panel gene
+/// that guides no drug the child may be told of. The call over its own site alone is a result.
+#[tokio::test]
+async fn the_drug_check_does_not_tell_a_childs_carrier_state() -> R {
+    let own = site("chr1", 97_450_058, "C", "T", "rs3918290");
+    let cftr = site("chr7", 117_559_590, "G", "A", "rs999000571");
+    for (sites, told) in [(vec![own.clone(), cftr], false), (vec![own], true)] {
+        let w = world().await?;
+        let mut call = drug_response(&sites);
+        call["gene"] = json!("DPYD");
+        call["id"] = json!(fact_id("pgx", "DPYD", "DPYD"));
+        seed(&w, "lucia", call).await?;
+        let c = w.connect_real(&w.tok().await?).await?;
+        let r = c
+            .call_tool("check_drug", json!({"profile": "lucia", "drug": "fluorouracil"}))
+            .await?
+            .ok();
+        let unknown = dumps(&r).contains("DPYD: no genome finding on record");
+        assert_eq!(unknown, !told, "{r}");
+        assert_eq!(dumps(&r["data"]["pgx"]).contains("DPYD"), told, "{r}");
+    }
     Ok(())
 }

@@ -5,8 +5,8 @@
 -- withdrawn. The guard allows that change as it allows the one of 1903: false to true, on genome_finding alone.
 --
 -- A withdrawal can withhold another finding of the same file, so its restore must be able to undo that. The guard
--- allows true to false only in the transaction that restores a finding of the same file and gene, and never for a
--- finding the file itself calls `carrier`.
+-- allows true to false only while the transaction names, in ownhealth.genome_restored, the withdrawal it restored of
+-- a finding of the same file and gene, and never for a finding the file itself calls `carrier`.
 create or replace function oh_clinical_lifecycle_guard() returns trigger language plpgsql as $$
 declare
   frozen text[] := array['status', 'status_reason', 'superseded_at', 'effective_dedup_key'];
@@ -31,7 +31,8 @@ begin
     if old.carrier and not new.carrier and old.category <> 'carrier' and exists (
       select 1 from genome_finding_withdrawal w
       join genome_finding f on f.profile_id = w.profile_id and f.fact_id = w.fact_id
-      where w.profile_id = old.profile_id and w.restored_at >= transaction_timestamp()
+      where w.profile_id = old.profile_id and w.restored_at is not null
+        and w.id::text = current_setting('ownhealth.genome_restored', true)
         and f.dataset_id = old.dataset_id and upper(btrim(f.gene)) = upper(btrim(old.gene))
     ) then
       frozen := frozen || 'carrier'::text;

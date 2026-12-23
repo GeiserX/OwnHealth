@@ -10,8 +10,11 @@ use ownhealth_core::access::{Principal, set_genome_switches};
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::couple::{join, load_person};
+use ownhealth_genome::findings::pgx_for_drug_with;
 use ownhealth_genome::{Gate, fact_id, pgx_for_drug, synthetic, withdrawal};
 use serde_json::{Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
 
 type R = anyhow::Result<()>;
 
@@ -328,8 +331,10 @@ async fn a_guardian_does_not_see_a_childs_carrier_state_under_another_category()
     assert_eq!(page["withheld"], json!({"sensitive": 0, "minor_rule": 1}));
     assert_eq!(ids(&page), [fact_id("pgx", "DPYD", "DPYD")]);
 
-    // the same file of an adult shows both
-    e.seed("alex", &doc).await?;
+    // the same findings of an adult show both
+    let mut adults = genome_doc("SF-02", '2', true);
+    adults["facts"] = doc["facts"].clone();
+    e.seed("alex", &adults).await?;
     assert!(ids(&e.page("alex").await?).contains(&id.as_str()));
     Ok(())
 }
@@ -399,7 +404,7 @@ async fn a_guardian_sees_one_of_two_variants_with_a_note_that_names_no_other() -
     Ok(())
 }
 
-fn withdrawal_id(withdrawn: &Value) -> anyhow::Result<uuid::Uuid> {
+fn withdrawal_id(withdrawn: &Value) -> anyhow::Result<Uuid> {
     Ok(withdrawn["withdrawal_id"].as_str().unwrap_or_default().parse()?)
 }
 
@@ -499,5 +504,372 @@ async fn a_restore_shows_no_finding_that_is_still_withheld() -> R {
             .is_err_and(|e| e.to_string().contains("clinical rows are immutable")),
         "{e:?}"
     );
+    Ok(())
+}
+
+/// Two variants of HFE in one copy each, in the findings [`pair_id`] 0 and 1. A child's guardians see both,
+/// each because of the other.
+fn pair_doc(sample: &str) -> Value {
+    let one = |i: usize| {
+        json!({
+            "id": pair_id(i),
+            "category": "monogenic_pathogenic",
+            "gene": "HFE",
+            "variants": [pair_site(i)],
+            "condition": {"name": "Made-up condition", "inheritance": "AR"},
+            "summary": "SYNTHETIC-TEXT",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        })
+    };
+    let mut doc = genome_doc(sample, '1', true);
+    doc["facts"] = json!([one(0), one(1)]);
+    doc
+}
+
+fn pair_site(i: usize) -> Value {
+    let (pos, reference, alt) = [(26_092_913, "G", "A"), (26_091_128, "C", "G")][i];
+    site("chr6", pos, reference, alt, &format!("rs99900056{i}"))
+}
+
+fn pair_id(i: usize) -> String {
+    fact_id(
+        "monogenic_pathogenic",
+        "HFE",
+        pair_site(i)["vrs_id"].as_str().unwrap_or_default(),
+    )
+}
+
+impl Env {
+    /// Import `doc` for the child on `conn`, as the import job does in its one transaction.
+    async fn import(&self, conn: &mut PgConnection, doc: &Value) -> R {
+        synthetic::seed_genome(
+            conn,
+            &self.rt.blobs,
+            self.fam.household_id,
+            self.fam.profile("lucia"),
+            doc,
+            &[],
+            "genome-facts.json",
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The child's page as a guardian reads it.
+    async fn childs_page(&self) -> anyhow::Result<Value> {
+        genome::overview(&self.rt, &self.person("alex"), "lucia", Some("E4"))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))
+    }
+
+    /// The carrier flag of every stored copy of the finding, oldest import first.
+    async fn carrier_flags(&self, fact_id: &str) -> anyhow::Result<Vec<bool>> {
+        Ok(sqlx::query_scalar(
+            "select f.carrier from genome_finding f join genome_dataset d on d.id = f.dataset_id \
+             where f.fact_id = $1 order by d.sample_id",
+        )
+        .bind(fact_id)
+        .fetch_all(&self.db.pool)
+        .await?)
+    }
+
+    async fn open_withdrawals(&self) -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar("select count(*) from genome_finding_withdrawal where restored_at is null")
+                .fetch_one(&self.db.pool)
+                .await?,
+        )
+    }
+}
+
+fn says_busy(answer: &Result<Value, ownhealth_api::ApiError>) -> bool {
+    answer
+        .as_ref()
+        .is_err_and(|e| e.status == StatusCode::SERVICE_UNAVAILABLE && e.code == "busy")
+}
+
+/// A guardian withdraws a finding while a second file of the child is being imported. The answer is "busy" and
+/// nothing is saved; the same request after the import hides the other finding in both files. A restore waits
+/// for an import in the same way.
+#[tokio::test]
+async fn a_withdrawal_during_an_import_misses_no_imported_copy() -> R {
+    let e = env().await?;
+    let alex = e.person("alex");
+    let (gone, other) = (pair_id(0), pair_id(1));
+    e.seed("lucia", &pair_doc("SF-01")).await?;
+    assert_eq!(ids(&e.childs_page().await?).len(), 2);
+
+    let mut import = e.db.pool.begin().await?;
+    e.import(&mut import, &pair_doc("SF-02")).await?;
+    let first = genome::withdraw_finding(&e.rt, &alex, "lucia", &gone, "a made-up reason").await;
+    let saved = e.open_withdrawals().await?;
+    import.commit().await?;
+    if first.is_err() {
+        genome::withdraw_finding(&e.rt, &alex, "lucia", &gone, "a made-up reason")
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    }
+    assert_eq!(
+        e.carrier_flags(&other).await?,
+        [true, true],
+        "an imported copy stays visible"
+    );
+    let page = e.childs_page().await?;
+    assert_eq!(ids(&page), Vec::<&str>::new(), "{page}");
+    assert!(says_busy(&first), "{first:?}");
+    assert_eq!(saved, 0);
+
+    let withdrawal: Uuid = sqlx::query_scalar("select id from genome_finding_withdrawal")
+        .fetch_one(&e.db.pool)
+        .await?;
+    let lucia = e.fam.profile("lucia");
+    let mut import = e.db.pool.begin().await?;
+    e.import(&mut import, &pair_doc("SF-03")).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let first = withdrawal::restore(&mut c, lucia, &gone, withdrawal, None).await;
+    let still_open = e.open_withdrawals().await?;
+    import.commit().await?;
+    if first.is_err() {
+        withdrawal::restore(&mut c, lucia, &gone, withdrawal, None).await?;
+    }
+    assert_eq!(e.carrier_flags(&other).await?, [false, false, false]);
+    assert_eq!(ids(&e.childs_page().await?).len(), 2);
+    assert!(
+        says_busy(&first.map_err(ownhealth_api::ApiError::from)),
+        "the restore did not wait for the import"
+    );
+    assert_eq!(still_open, 1);
+    Ok(())
+}
+
+/// The other order: the withdrawal is written and not yet committed when the import starts. The import waits for
+/// it, then judges its findings without the withdrawn one.
+#[tokio::test]
+async fn an_import_during_a_withdrawal_reads_the_withdrawal() -> R {
+    let e = env().await?;
+    e.seed("lucia", &pair_doc("SF-01")).await?;
+    let mut writer = e.db.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await?;
+    withdrawal::withdraw(
+        &mut writer,
+        e.fam.profile("lucia"),
+        &pair_id(0),
+        "a made-up reason",
+        None,
+    )
+    .await?;
+    let import = async {
+        let mut tx = e.db.pool.begin().await?;
+        e.import(&mut tx, &pair_doc("SF-02")).await?;
+        tx.commit().await?;
+        R::Ok(())
+    };
+    tokio::pin!(import);
+    // poll the import until the database says that it waits for the withdrawal, or it ends without waiting
+    let waited = loop {
+        tokio::select! {
+            done = &mut import => {
+                done?;
+                break false;
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        let blocked: bool = sqlx::query_scalar(
+            "select exists (select from pg_stat_activity where datname = current_database() \
+             and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(&e.db.pool)
+        .await?;
+        if blocked {
+            break true;
+        }
+    };
+    writer.commit().await?;
+    if waited {
+        import.await?;
+    }
+    assert_eq!(
+        e.carrier_flags(&pair_id(1)).await?,
+        [true, true],
+        "the imported copy stays visible"
+    );
+    let page = e.childs_page().await?;
+    assert_eq!(ids(&page), Vec::<&str>::new(), "{page}");
+    assert!(waited, "the import did not wait for the withdrawal");
+    Ok(())
+}
+
+/// The withdrawal judges the rows committed since its transaction began, not a snapshot from before.
+#[tokio::test]
+async fn a_withdrawal_sees_an_import_that_committed_after_its_transaction_began() -> R {
+    let e = env().await?;
+    e.seed("lucia", &pair_doc("SF-01")).await?;
+    let mut tx = e.db.pool.begin().await?;
+    let before: i64 = sqlx::query_scalar("select count(*) from genome_finding")
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(before, 2);
+    e.seed("lucia", &pair_doc("SF-02")).await?;
+    withdrawal::withdraw(&mut tx, e.fam.profile("lucia"), &pair_id(0), "a made-up reason", None).await?;
+    tx.commit().await?;
+    assert_eq!(e.carrier_flags(&pair_id(1)).await?, [true, true]);
+    // the app's own connections start every transaction in that mode
+    let own = Runtime::new(e.db.settings(e._dir.path())?)?;
+    let level: String = sqlx::query_scalar("show transaction_isolation")
+        .fetch_one(&own.pool)
+        .await?;
+    assert_eq!(level, "read committed");
+    Ok(())
+}
+
+/// A ClinVar comparison copies the flag of a finding to the event it writes. A withdrawal waits for it as for an
+/// import, so the event of the other finding is withheld too, and a restore opens only that one again.
+#[tokio::test]
+async fn a_withdrawal_during_a_clinvar_comparison_withholds_the_new_event() -> R {
+    let e = env().await?;
+    let lucia = e.fam.profile("lucia");
+    e.seed("lucia", &pair_doc("SF-01")).await?;
+    let (dataset, document): (Uuid, Option<Uuid>) =
+        sqlx::query_as("select id, document_id from genome_dataset where profile_id = $1")
+            .bind(lucia)
+            .fetch_one(&e.db.pool)
+            .await?;
+    let mut comparison = e.db.pool.begin().await?;
+    let held = ownhealth_core::review_locks::lock_clinvar_dataset(&mut comparison, dataset, lucia, document).await?;
+    assert!(held.is_some());
+    // the event of the other finding as the comparison writes it, and one that names no finding
+    for (variation, named, carrier) in [(999_001_i64, Some(pair_id(1)), false), (999_002, None, true)] {
+        sqlx::query(
+            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+             carrier, old, new, release_from, release_to, alerted, fact_id) values ($1, $2, $3, \
+             'significance_changed', 'HFE', false, false, $5, '{}', '{\"class\": \"plp\", \"stars\": 2}', \
+             '2026-10-05', '2026-10-12', false, $4)",
+        )
+        .bind(lucia)
+        .bind(dataset)
+        .bind(variation)
+        .bind(named)
+        .bind(carrier)
+        .execute(&mut *comparison)
+        .await?;
+    }
+    let mut c = e.db.pool.acquire().await?;
+    let first = withdrawal::withdraw(&mut c, lucia, &pair_id(0), "a made-up reason", None).await;
+    comparison.commit().await?;
+    let waited = first.is_err();
+    let withdrawn = match first {
+        Ok(done) => done,
+        Err(_) => withdrawal::withdraw(&mut c, lucia, &pair_id(0), "a made-up reason", None).await?,
+    };
+    let flags = || async {
+        sqlx::query_scalar::<_, bool>("select carrier from genome_event order by variation_id")
+            .fetch_all(&e.db.pool)
+            .await
+    };
+    assert_eq!(flags().await?, [true, true], "the new event stays visible");
+    assert!(waited, "the withdrawal did not wait for the comparison");
+    withdrawal::restore(&mut c, lucia, &pair_id(0), withdrawal_id(&withdrawn)?, None).await?;
+    assert_eq!(flags().await?, [false, true]);
+    Ok(())
+}
+
+/// An adult sees both findings, and the same note on each.
+#[tokio::test]
+async fn an_adult_reads_the_note_on_two_variants_too() -> R {
+    let e = env().await?;
+    e.seed("alex", &pair_doc("SF-01")).await?;
+    let page = e.page("alex").await?;
+    assert_eq!(ids(&page).len(), 2, "{page}");
+    for f in page["findings"].as_array().into_iter().flatten() {
+        assert_eq!(f["phase_note"]["code"], "phase_unknown", "{f}");
+    }
+    Ok(())
+}
+
+/// The drug check of a child has no result for a call that tells a carrier state, as if the file held none. The
+/// same call of an adult, and a child's call that only guides drugs, are results.
+#[tokio::test]
+async fn the_drug_check_has_no_result_for_a_childs_carrier_state() -> R {
+    let e = env().await?;
+    let call = |gene: &str, sites: &[Value]| {
+        json!({
+            "id": fact_id("pgx", gene, gene),
+            "category": "pgx",
+            "gene": gene,
+            "variants": sites,
+            "value": {"diplotype": "made-up", "phenotype": "Made-up Metabolizer"},
+            "summary": "SYNTHETIC-TEXT",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        })
+    };
+    let cftr = site("chr7", 117_559_590, "G", "A", "rs999000571");
+    let dpyd = site("chr1", 97_450_058, "C", "T", "rs3918290");
+    let mut doc = genome_doc("SF-01", '1', true);
+    doc["facts"] = json!([
+        call("CFTR", std::slice::from_ref(&cftr)),
+        call("DPYD", &[dpyd.clone(), cftr])
+    ]);
+    let mut open = genome_doc("SF-02", '2', true);
+    open["facts"] = json!([call("DPYD", &[dpyd])]);
+    let genes = ["CFTR".to_string(), "DPYD".to_string()];
+    let mut c = e.db.pool.acquire().await?;
+    let mut check = async |slug: &str| {
+        pgx_for_drug_with(&mut c, e.fam.profile(slug), "RxNorm:4492", None, Some(&genes), None).await
+    };
+    let status = |rows: &[Value]| -> Vec<(String, String)> {
+        rows.iter()
+            .map(|r| {
+                let text = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+                (text("gene"), text("status"))
+            })
+            .collect()
+    };
+    let is = |a: &str, b: &str| [("CFTR".to_string(), a.to_string()), ("DPYD".to_string(), b.to_string())];
+    let mut adults = genome_doc("SF-03", '3', true);
+    adults["facts"] = doc["facts"].clone();
+    e.seed("alex", &adults).await?;
+    e.seed("lucia", &doc).await?;
+    let child = check("lucia").await?;
+    assert_eq!(status(&child), is("not_assessed", "not_assessed"), "{child:?}");
+    assert!(!json!(child).to_string().contains("Made-up"), "{child:?}");
+    assert_eq!(status(&check("alex").await?), is("found", "found"));
+    e.seed("sam", &open).await?;
+    sqlx::query("update profile set birth_date = (select birth_date from profile where id = $2) where id = $1")
+        .bind(e.fam.profile("sam"))
+        .bind(e.fam.profile("lucia"))
+        .execute(&e.db.pool)
+        .await?;
+    assert_eq!(status(&check("sam").await?), is("not_assessed", "found"));
+    Ok(())
+}
+
+/// A finding without a gene shares none with another: its restore judges no other finding again.
+#[tokio::test]
+async fn a_restore_of_a_finding_without_a_gene_leaves_the_others_as_they_are() -> R {
+    let e = env().await?;
+    let lucia = e.fam.profile("lucia");
+    e.seed("lucia", &pair_doc("SF-01")).await?;
+    let mut tx = e.db.pool.begin().await?;
+    for sql in [
+        "alter table genome_finding disable trigger genome_finding_lifecycle",
+        "update genome_finding set gene = null, category = 'trait', carrier = true, \
+         fact = (fact - 'gene') || '{\"category\": \"trait\", \"variants\": []}'",
+        "alter table genome_finding enable trigger genome_finding_lifecycle",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let gone = withdrawal::withdraw(&mut c, lucia, &pair_id(0), "a made-up reason", None).await?;
+    withdrawal::restore(&mut c, lucia, &pair_id(0), withdrawal_id(&gone)?, None).await?;
+    assert_eq!(e.carrier_flags(&pair_id(1)).await?, [true]);
     Ok(())
 }

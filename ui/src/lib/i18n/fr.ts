@@ -1867,6 +1867,7 @@ export const fr: Table = {
 	err_delete_cleanup: "Certains fichiers, dossiers ou l'entrée du keyring d'un profil supprimé n'ont pas pu être retirés après plusieurs tentatives. La personne qui administre le serveur peut vérifier que le dossier de données et celui du keyring sont accessibles en écriture.",
 	err_profile_deleted: "Ce profil a été supprimé. La restauration d'une ancienne sauvegarde a rétabli ses enregistrements, sans ses fichiers, il n'accepte donc aucun nouveau fichier. Le supprimer à nouveau dans Réglages retire ces enregistrements.",
 	err_internal: "Le serveur a échoué. Réessayez dans un instant.",
+	err_busy: "Une autre modification de ce profil est en cours. Rien n'a été enregistré. Réessayez dans un instant.",
 	err_refused: "Connexion impossible : le serveur a refusé la connexion.",
 	err_unreachable: "Le serveur est injoignable. Vérifiez l'adresse et que le service fonctionne.",
 	err_dns: "Ce nom de serveur est introuvable. Vérifiez l'adresse.",

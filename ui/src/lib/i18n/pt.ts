@@ -1867,6 +1867,7 @@ export const pt: Table = {
 	err_delete_cleanup: "Não foi possível remover alguns ficheiros, pastas ou a entrada do keyring de um perfil eliminado, após várias tentativas. Quem administra o servidor pode verificar se é possível escrever na pasta de dados e na do keyring.",
 	err_profile_deleted: "Este perfil foi eliminado. O restauro de uma cópia de segurança anterior trouxe de volta os seus registos, sem os ficheiros, por isso não aceita ficheiros novos. Eliminá-lo de novo em Definições remove esses registos.",
 	err_internal: "O servidor falhou. Tenta de novo dentro de um momento.",
+	err_busy: "Está a decorrer outra alteração neste perfil. Nada foi guardado. Tenta novamente dentro de momentos.",
 	err_refused: "Não foi possível ligar: o servidor recusou a ligação.",
 	err_unreachable: "Não foi possível chegar ao servidor. Verifica o endereço e se o serviço está a correr.",
 	err_dns: "Não se encontrou esse nome de servidor. Verifica o endereço.",

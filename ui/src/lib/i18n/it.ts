@@ -1867,6 +1867,7 @@ export const it: Table = {
 	err_delete_cleanup: "Alcuni file, cartelle o la voce del keyring di un profilo eliminato non si sono potuti rimuovere dopo diversi tentativi. Chi gestisce il server può verificare che la cartella dei dati e quella del keyring siano scrivibili.",
 	err_profile_deleted: "Questo profilo è stato eliminato. Il ripristino di un backup precedente ha riportato i suoi dati, senza i suoi file, quindi non accetta nuovi file. Eliminarlo di nuovo in Impostazioni rimuove questi dati.",
 	err_internal: "Il server non ha funzionato. Riprova tra un momento.",
+	err_busy: "È in corso un'altra modifica di questo profilo. Non è stato salvato nulla. Riprova tra un momento.",
 	err_refused: "Connessione non riuscita: il server ha rifiutato la connessione.",
 	err_unreachable: "Il server non è raggiungibile. Controlla l'indirizzo e che il servizio sia attivo.",
 	err_dns: "Quel nome di server non è stato trovato. Controlla l'indirizzo.",
