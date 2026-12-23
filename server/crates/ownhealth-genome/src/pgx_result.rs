@@ -93,6 +93,11 @@ impl PgxResult {
         }
     }
 
+    /// Whether both files give the same score, or neither gives one.
+    pub fn same_score(&self, other: &PgxResult) -> bool {
+        self.score == other.score
+    }
+
     /// Whether the two are different results. A field that only one file gives is no difference in itself. It is
     /// no agreement either: two results that share neither a phenotype nor a score are not known to agree, and
     /// neither hides the other. A score that CPIC reads as another phenotype than the one a file without a score

@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [e, f, g, h]
+        part: [e, f, g, h, i]
     runs-on: ubuntu-latest
     services:
       postgres:
