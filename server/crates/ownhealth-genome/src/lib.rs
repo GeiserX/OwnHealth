@@ -12,6 +12,7 @@ mod extents;
 pub mod findings;
 pub mod ingest;
 pub mod lookup;
+pub mod pgx_result;
 pub mod schema;
 pub mod sensitive;
 pub mod synthetic;
@@ -46,12 +47,250 @@ where
 pub const FACTS_SCHEMA: &str = "ownhealth.genome-facts/v1";
 /// Exactly five values, everywhere (mcp.md 5.5). A contract test rejects any other.
 pub const CALL_STATES: [&str; 5] = ["ref", "alt", "no_call", "not_on_array", "not_covered"];
-/// Whether a finding's call state says its site was not read. Such a finding is unknown, whatever phenotype
-/// it carries: every reader that acts on a result (a flag, a badge, a count, guidance) must leave it out.
-/// A finding with no call state is not one of them: the file states a result without naming its state.
+/// Missing states are allowed for older imports.
 pub fn is_unread(call_state: Option<&str>) -> bool {
     matches!(call_state, Some("no_call" | "not_on_array" | "not_covered"))
 }
+
+/// Older imports without cited sites can lack a stored state. Only the
+/// phenytoin lookup needs this fallback for its CYP2C9 partner.
+pub fn unread_cyp2c9(stored: Option<&str>, value: &Value) -> bool {
+    is_unread(stored.or_else(|| value["call_state"].as_str()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlaMarker {
+    pub canonical: String,
+    pub exact: bool,
+    resolved: bool,
+}
+
+/// One allele, including a family such as B*07 or an unexpressed allele.
+/// These can exclude a different marker without establishing a result.
+fn read_part(gene: &str, raw: &str) -> Option<HlaMarker> {
+    let gene = gene.trim().to_ascii_uppercase();
+    let raw = raw.trim().to_ascii_uppercase();
+    let locus = gene.strip_prefix("HLA-")?;
+    let allele = match raw.split_once('*') {
+        None => raw.as_str(),
+        Some((prefix, allele)) if prefix.is_empty() || prefix.trim_end() == locus || prefix.trim_end() == gene => {
+            allele
+        }
+        _ => return None,
+    };
+    let digits = allele
+        .strip_suffix(['G', 'P', 'L', 'S', 'C', 'A', 'Q', 'N'])
+        .unwrap_or(allele);
+    let fields: Vec<_> = digits.split(':').take(5).collect();
+    // A four-digit first field can be an old compact spelling (B*5801).
+    if fields.len() > 4
+        || fields[0].len() > 3
+        || fields
+            .iter()
+            .any(|f| f.len() < 2 || (f.len() > 2 && f.starts_with('0')) || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(HlaMarker {
+        canonical: format!("{gene}*{}", fields[..fields.len().min(2)].join(":")),
+        exact: fields.len() == 2 && digits == allele,
+        resolved: fields.len() >= 2 && !allele.ends_with('N'),
+    })
+}
+
+pub fn normalize_hla_marker(gene: &str, raw: &str) -> Option<HlaMarker> {
+    read_part(gene, raw).filter(|p| p.resolved)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Different,
+    Possible,
+    Matches,
+}
+
+/// A list excludes a marker only when every part is certainly different.
+fn parts(gene: &str, target: &str, text: Option<&str>) -> Part {
+    let classify = |word: &str| {
+        let Some(p) = read_part(gene, word) else {
+            return Part::Possible;
+        };
+        if p.resolved && p.canonical == target {
+            Part::Matches
+        } else if p.canonical == target || target.strip_prefix(&p.canonical).is_some_and(|s| s.starts_with(':')) {
+            Part::Possible
+        } else {
+            Part::Different
+        }
+    };
+    text.unwrap_or_default()
+        .split(['/', ',', ';', '+', '|'])
+        .map(|item| {
+            let mut words = item.split_whitespace().peekable();
+            let mut result = None;
+            while let Some(word) = words.next() {
+                // A separated gene and star are one allele, e.g. HLA-B *07:02.
+                let allele =
+                    if word.eq_ignore_ascii_case(gene) || word.eq_ignore_ascii_case(gene.trim_start_matches("HLA-")) {
+                        words.next_if(|s| s.starts_with('*')).unwrap_or(word)
+                    } else {
+                        word
+                    };
+                result = result.max(Some(classify(allele)));
+            }
+            result.unwrap_or(Part::Possible)
+        })
+        .max()
+        .unwrap_or(Part::Possible)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HlaEvidence {
+    Positive,
+    Negative,
+    Different,
+    NoCall,
+    Ambiguous,
+}
+
+/// CPIC can name the marker without its gene. Only an exact positive
+/// statement supplies a call. Other positive claims can still rule out absence.
+fn phenotype_claim(gene: &str, target: &str, text: Option<&str>) -> HlaEvidence {
+    use HlaEvidence::{Ambiguous, Different, Negative, NoCall, Positive};
+    let label = text
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let matches = |name: &str| normalize_hla_marker(gene, name).is_some_and(|m| m.canonical == target);
+    if label == "negative" || label.strip_suffix(" negative").is_some_and(matches) {
+        return Negative;
+    }
+    if label.strip_suffix(" positive").is_some_and(matches) {
+        return Positive;
+    }
+    if !label.split(|c: char| !c.is_alphanumeric()).any(|w| w == "positive") {
+        return NoCall;
+    }
+    let rest = label
+        .split_whitespace()
+        .filter(|&w| w != "positive")
+        .collect::<Vec<_>>()
+        .join(" ");
+    if parts(gene, target, Some(&rest)) == Part::Different {
+        Different
+    } else {
+        Ambiguous
+    }
+}
+
+/// Read one visible row against one drug marker. A typing can contradict a
+/// negative, but it never creates a marker call on its own.
+pub fn hla_evidence(
+    gene: &str,
+    target: &str,
+    value: &Value,
+    stored: Option<&str>,
+    phenotype: Option<&str>,
+    diplotype: Option<&str>,
+) -> HlaEvidence {
+    use HlaEvidence::{Ambiguous, Different, Negative, NoCall, Positive};
+    let read = |v: &Value| parts(gene, target, v.as_str());
+    let field = |key: &str| value.get(key).filter(|v| !v.is_null());
+    let alleles = field("alleles").and_then(|v| match v {
+        Value::Array(a) => a.iter().map(read).max(),
+        _ => Some(read(v)),
+    });
+    let typed_pair = field("diplotype")
+        .map(read)
+        .or_else(|| diplotype.map(|d| parts(gene, target, Some(d))));
+    let typing = [alleles, typed_pair, field("haplotype").map(read)];
+    let possible = typing.iter().flatten().any(|p| *p != Part::Different);
+    let named = value.get("marker");
+    let marker = named
+        .and_then(Value::as_str)
+        .and_then(|m| normalize_hla_marker(gene, m));
+    let own = marker.as_ref().is_some_and(|m| m.canonical == target);
+    let phenotype = phenotype.or_else(|| value["phenotype"].as_str());
+    let claim = if phenotype.is_some_and(|p| p.trim().eq_ignore_ascii_case("positive")) {
+        // A bare positive can exclude another marker only if the named call
+        // is consistent. The second read always has own == true.
+        if own {
+            Positive
+        } else if marker
+            .as_ref()
+            .is_some_and(|m| hla_evidence(gene, &m.canonical, value, stored, phenotype, diplotype) == Positive)
+        {
+            Different
+        } else {
+            Ambiguous
+        }
+    } else {
+        phenotype_claim(gene, target, phenotype)
+    };
+    let positive = claim == Positive;
+    if claim == Ambiguous && !(own && value["present"] == true) {
+        return Ambiguous;
+    }
+    if !own && !positive {
+        if possible || named.is_some_and(|v| read(v) != Part::Different) {
+            return Ambiguous;
+        }
+        if named.is_some() || claim == Different || typing.iter().any(Option::is_some) {
+            return Different;
+        }
+    }
+    let embedded = value["call_state"].as_str();
+    let states = [stored, embedded];
+    if field("present").is_some_and(|p| !p.is_boolean())
+        || value.get("call_state").is_some_and(|s| !s.is_string())
+        || states.iter().flatten().any(|s| !CALL_STATES.contains(s))
+    {
+        return Ambiguous;
+    }
+    if states.into_iter().any(is_unread) {
+        return if !possible
+            && matches!(claim, NoCall | Negative | Different)
+            && value["present"] != true
+            && !states.contains(&Some("alt"))
+        {
+            NoCall
+        } else {
+            Ambiguous
+        };
+    }
+    if !own && !positive {
+        return Ambiguous;
+    }
+    if positive || value["present"] == true || states.contains(&Some("alt")) {
+        if value["present"] == false
+            || states.contains(&Some("ref"))
+            || (named.is_some() && !own)
+            || typing.contains(&Some(Part::Different))
+            || claim == Negative
+        {
+            return Ambiguous;
+        }
+        return Positive;
+    }
+    if !possible && marker.is_some_and(|m| m.exact) && (value["present"] == false || states.contains(&Some("ref"))) {
+        Negative
+    } else {
+        Ambiguous
+    }
+}
+
+fn hla_marker_result(gene: &str, value: &Value, stored: Option<&str>) -> Option<(String, bool)> {
+    let m = normalize_hla_marker(gene, value["marker"].as_str()?)?;
+    let present = match hla_evidence(gene, &m.canonical, value, stored, None, None) {
+        HlaEvidence::Positive => true,
+        HlaEvidence::Negative => false,
+        _ => return None,
+    };
+    Some((m.canonical, present))
+}
+
 pub const CATEGORIES: [&str; 9] = [
     "pgx",
     "monogenic_pathogenic",
@@ -306,4 +545,66 @@ pub fn register() {
     jobs::register_handler("import.genome_facts", import_job_handler);
     demo::register_demo_hook("genome", 400, demo_hook);
     clinvar_fetch::register();
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::{hla_marker_result, normalize_hla_marker};
+    use serde_json::json;
+
+    #[test]
+    fn an_hla_marker_is_found_absent_or_not_known() {
+        for (mut value, call_state, want) in [
+            (json!({"present": true}), None, Some(true)),
+            (json!({"present": false}), None, Some(false)),
+            (json!({"present": false}), Some("ref"), Some(false)),
+            (json!({"present": false}), Some("alt"), None),
+            (json!({"present": false, "call_state":"alt"}), None, None),
+            (json!({}), Some("alt"), Some(true)),
+            (json!({}), Some("ref"), Some(false)),
+            (json!({}), None, None),
+            (json!({"present": false}), Some("no_call"), None),
+            (json!({"present": false, "call_state": "unknown"}), None, None),
+        ] {
+            value["marker"] = json!("HLA-B*58:01");
+            assert_eq!(
+                hla_marker_result("HLA-B", &value, call_state).map(|(_, p)| p),
+                want,
+                "{value} {call_state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hla_marker_spelling_and_resolution_follow_two_field_rules() {
+        for (raw, want_canon, want_exact) in [
+            ("HLA-B*58:01", "HLA-B*58:01", true),
+            ("B*58:01", "HLA-B*58:01", true),
+            ("hla-b*58:01", "HLA-B*58:01", true),
+            ("HLA-B*58:01:01", "HLA-B*58:01", false),
+            ("b*58:01:01:01", "HLA-B*58:01", false),
+        ] {
+            let parsed = normalize_hla_marker("HLA-B", raw);
+            assert_eq!(
+                parsed.as_ref().map(|p| (p.canonical.as_str(), p.exact)),
+                Some((want_canon, want_exact)),
+                "{raw}"
+            );
+        }
+        for bad in ["B*58", "HLA-B*58", "HLA-B*58:", "HLA-A*31:01", ""] {
+            assert_eq!(normalize_hla_marker("HLA-B", bad), None, "{bad}");
+        }
+        assert_eq!(
+            hla_marker_result("HLA-B", &json!({"marker": "HLA-B*58:01:01", "present": true}), None),
+            Some(("HLA-B*58:01".into(), true))
+        );
+        assert_eq!(
+            hla_marker_result("HLA-B", &json!({"marker": "HLA-B*58:01:01", "present": false}), None),
+            None
+        );
+        assert_eq!(
+            hla_marker_result("HLA-B", &json!({"marker": "B*58", "present": false}), None),
+            None
+        );
+    }
 }

@@ -7,13 +7,14 @@
 //! for the genotype phenotype only. Our own words never advise: they say what the record holds and
 //! what is not assessed.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use chrono::NaiveDate;
 use ownhealth_core::access::{Scopes, today_utc};
 use ownhealth_core::records::active_medications;
 use ownhealth_core::{Error, Result};
+use ownhealth_genome::pgx_result::{PgxResult, any_differ};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -54,9 +55,6 @@ fn own_text(key: &str, lang: &str) -> Result<String> {
 /// (genotype) phenotype. The file is untrusted: its url is kept only as an https URL and its level
 /// only as a short code, so neither carries free text past the quote's untrusted wrapper.
 fn dpwg_row(gene: &str, phenotype: Option<&str>, d: &Value) -> Option<Value> {
-    if d["source"] != "DPWG" {
-        return None;
-    }
     let text = d["recommendation"]["text"]
         .as_str()
         .or_else(|| d["recommendation"].as_str())?;
@@ -198,6 +196,15 @@ struct Person {
     activity_score: Option<Decimal>,
 }
 
+impl Person {
+    fn of(f: &Finding) -> Person {
+        Person {
+            phenotype: f.phenotype.clone(),
+            activity_score: f.activity_score,
+        }
+    }
+}
+
 /// Does a CPIC recommendation's lookup key fit the person's per-gene values?
 fn matches(rec: &Map<String, Value>, person: &HashMap<String, Person>) -> bool {
     let empty = Map::new();
@@ -236,6 +243,13 @@ fn matches(rec: &Map<String, Value>, person: &HashMap<String, Person>) -> bool {
         }
     }
     true
+}
+
+/// Whether an HLA marker of the drug was found.
+fn has_positive_marker(person: &HashMap<String, Person>) -> bool {
+    person
+        .iter()
+        .any(|(g, p)| g.starts_with("HLA-") && p.phenotype.as_deref().is_some_and(|p| p.ends_with(" positive")))
 }
 
 fn lookup_values(r: &Map<String, Value>) -> Vec<String> {
@@ -330,9 +344,177 @@ fn med_label(m: &Map<String, Value>) -> String {
         .join(" ")
 }
 
-/// A row whose site was not read: unknown, so no result, whatever phenotype it carries.
-fn unread(row: &Value) -> bool {
-    ownhealth_genome::is_unread(row["call_state"].as_str())
+/// The HLA marker CPIC ties to this drug, per gene: the snapshot keys a recommendation by `*58:01 positive`.
+fn hla_markers(snap: &Value, drug_id: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for r in arr(snap, "recommendations").filter(|r| str_of(r, "drugid") == Some(drug_id)) {
+        for (gene, key) in r.get("lookupkey").and_then(Value::as_object).into_iter().flatten() {
+            if let Some(allele) = key
+                .as_str()
+                .and_then(|k| k.strip_suffix(" positive").or_else(|| k.strip_suffix(" negative")))
+                && gene.starts_with("HLA-")
+            {
+                out.entry(gene.clone()).or_default().insert(format!("{gene}{allele}"));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct MarkerCall<'a> {
+    row: Option<&'a Value>,
+    positive: bool,
+    negative: bool,
+    ambiguous: bool,
+    unknown: bool,
+}
+
+/// Decide the requested marker across all visible sources. Rank only within
+/// a result, breaking equal-confidence ties by a stable source identifier.
+fn marker_call<'a>(rows: &'a [Value], gene: &str, marker: &str) -> MarkerCall<'a> {
+    let mut call = MarkerCall::default();
+    let mut best = None;
+    for row in rows
+        .iter()
+        .filter(|r| r["gene"] == gene && matches!(r["category"].as_str(), Some("hla" | "pgx")))
+    {
+        use ownhealth_genome::HlaEvidence;
+        let positive = match ownhealth_genome::hla_evidence(
+            gene,
+            marker,
+            &row["value"],
+            row["call_state"].as_str(),
+            row["phenotype"].as_str(),
+            row["diplotype"].as_str(),
+        ) {
+            HlaEvidence::Different => continue,
+            HlaEvidence::NoCall => {
+                call.unknown = true;
+                continue;
+            }
+            HlaEvidence::Ambiguous => {
+                call.ambiguous = true;
+                continue;
+            }
+            HlaEvidence::Positive => true,
+            HlaEvidence::Negative => false,
+        };
+        call.positive |= positive;
+        call.negative |= !positive;
+        let confidence = row["confidence"].as_str().unwrap_or_default();
+        if !positive && !matches!(confidence, "high" | "medium") {
+            continue;
+        }
+        let rank = ownhealth_genome::CONFIDENCE
+            .iter()
+            .position(|&c| c == confidence)
+            .unwrap_or(usize::MAX);
+        let key = (!positive, rank, row["src"].as_str(), row["fact_id"].as_str());
+        if best.is_none_or(|old| key < old) {
+            best = Some(key);
+            call.row = Some(row);
+        }
+    }
+    if call.ambiguous && !call.positive {
+        call.row = None;
+    }
+    call
+}
+
+#[derive(serde::Deserialize)]
+struct HlaRecommendations {
+    standard: Vec<u64>,
+    dose_change: Vec<u64>,
+    positive: Vec<u64>,
+    no_recommendation: Vec<u64>,
+}
+
+fn hla_recommendations() -> Result<&'static HlaRecommendations> {
+    static IDS: OnceLock<std::result::Result<HlaRecommendations, String>> = OnceLock::new();
+    IDS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../data/rules/cpic/hla.json")).map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| Error::Invalid(format!("CPIC HLA: {e}")))
+}
+
+fn cyp_phenotype(r: &Map<String, Value>) -> Option<&str> {
+    r.get("phenotypes")?.get("CYP2C9")?.as_str()
+}
+
+fn confidence_rank(f: &Finding) -> usize {
+    ownhealth_genome::CONFIDENCE
+        .iter()
+        .position(|&c| f.confidence == c)
+        .unwrap_or(usize::MAX)
+}
+
+fn pgx_result(gene: &str, f: &Finding) -> PgxResult {
+    let score = f.activity_score.and_then(|s| num(&s).parse().ok());
+    PgxResult::new(gene, f.phenotype.as_deref(), score, f.diplotype.as_deref())
+}
+
+/// Whether the result is the one that CPIC's usual dose is written for. The score decides where CPIC looks the gene up by score.
+fn is_standard_dosing(pack: &Pack, gene: &str, p: &Person) -> bool {
+    let normal = |p: &str| p == "normal" || p == "typical" || p.starts_with("normal ") || p.starts_with("extensive");
+    match p.activity_score {
+        Some(score) if gene == "CYP2D6" => band(pack, score).is_some_and(|b| normal(&norm_value(gene, Some(&b)))),
+        Some(score) if AS_GENES.contains(&gene) => score == Decimal::from(2),
+        _ => {
+            let phenotype = norm_value(gene, p.phenotype.as_deref());
+            // CPIC's usual tacrolimus dose is the one for people who do not express CYP3A5.
+            if gene == "CYP3A5" {
+                phenotype == "poor metabolizer"
+            } else {
+                normal(&phenotype)
+            }
+        }
+    }
+}
+
+/// CPIC's usual-dose texts for a drug, by population: the ones it gives when a gene is normal and every other gene
+/// it reads is normal too or has no result. CPIC gives the same text for some other results (clopidogrel for a
+/// rapid CYP2C19 metabolizer), so the text decides, not the result.
+fn usual_texts(pack: &Pack, snap: &Value, drug_id: &str) -> BTreeSet<(String, String)> {
+    arr(snap, "recommendations")
+        .filter(|r| str_of(r, "drugid") == Some(drug_id) && str_of(r, "classification") != Some("No Recommendation"))
+        .filter(|r| {
+            let mut normal = false;
+            r.get("lookupkey").and_then(Value::as_object).is_some_and(|lookup| {
+                lookup.iter().all(|(gene, key)| {
+                    let key = text(key);
+                    let score = num::parse(&key).filter(|_| AS_GENES.contains(&gene.as_str()));
+                    let unread = [NO_RESULT, "Indeterminate", "n/a"].contains(&key.as_str());
+                    let person = Person {
+                        phenotype: Some(key),
+                        activity_score: score,
+                    };
+                    let usual = is_standard_dosing(pack, gene, &person);
+                    normal |= usual;
+                    usual || unread
+                })
+            }) && normal
+        })
+        .map(population_and_text)
+        .collect()
+}
+
+fn population_and_text(r: &Map<String, Value>) -> (String, String) {
+    let of = |k: &str| r.get(k).map(text).unwrap_or_default().trim().to_string();
+    (of("population"), of("drugrecommendation"))
+}
+
+/// What CPIC answers to one reading of the files.
+struct Answer<'a> {
+    kind: &'static str,
+    /// The place of the reading in `readings`.
+    reading: usize,
+    /// The values the rows were looked up with.
+    read: HashMap<String, Person>,
+    /// The CYP2C9 score and phenotype of the reading do not fit together.
+    odd: bool,
+    rows: Vec<&'a Map<String, Value>>,
 }
 
 /// mcp.md 5.6 `data`: drug, pgx[], phenoconversion[], current_medications_relevant[],
@@ -418,67 +600,106 @@ pub async fn check_drug(
     let mut not_assessed: Vec<String> = Vec::new();
     let mut pgx = Vec::new();
     let mut findings: Vec<(String, Finding)> = Vec::new();
-    // DPWG rows of each kept finding's own drug_guidance (the genome crate keeps only this drug's)
-    let mut dpwg: Vec<(String, Value)> = Vec::new();
-    // each kept finding's `stale` (v0.3): a call made against an older CPIC or PharmCAT release
-    let mut stale: HashMap<String, Value> = HashMap::new();
+    // DPWG rows of each kept finding's own drug_guidance (the genome crate keeps only this drug's), by the
+    // finding's place in `findings`
+    let mut file_guidance = Vec::new();
+    let mut dpwg = BTreeSet::new();
+    let mut negative_marker = false;
+    let mut disagree: Vec<String> = Vec::new();
+    // the other genes for which the files give different results
+    let mut pgx_disagree: Vec<String> = Vec::new();
+    // by place in `findings`: the results whose usual-dose text from CPIC, or from the file, is not quoted, and
+    // the CPIC texts quoted for each result
+    let mut held: BTreeSet<usize> = BTreeSet::new();
+    let mut held_dpwg: BTreeSet<usize> = BTreeSet::new();
+    let mut quoted: BTreeMap<usize, BTreeSet<(String, String)>> = BTreeMap::new();
+    let mut inconsistent = false;
+    let markers = drug_id.as_deref().map(|id| hla_markers(snap, id)).unwrap_or_default();
     let finding =
         |findings: &[(String, Finding)], gene: &str| findings.iter().find(|(g, _)| g == gene).map(|(_, f)| f.clone());
     if has_genome && !pairs.is_empty() {
         if let Some(id) = &drug_id {
             let raws = genome::pgx_for_drug(&mut *conn, profile_id, id, as_of).await?;
-            let unread_hla: BTreeSet<&str> = raws
-                .iter()
-                .filter(|r| r["category"] == "hla" && unread(r))
-                .filter_map(|r| r["gene"].as_str())
-                .collect();
-            for raw in &raws {
-                // a gene the genome holds no call for comes back as a placeholder ("not_assessed",
-                // no phenotype): it is no result, never a finding, so it reads "no genome
-                // finding on record" and a recommendation over it matches "No Result"
-                if raw.get("status").is_some_and(|s| s != "found") || unread(raw) {
-                    continue;
-                }
-                // an HLA gene has a row per marker: a normal one that is not about this drug says nothing
-                // of the marker that was not read
-                if raw["category"] == "hla"
-                    && raw["call_state"] == "ref"
-                    && raw["guidance"].as_array().is_none_or(Vec::is_empty)
-                    && raw["gene"].as_str().is_some_and(|g| unread_hla.contains(g))
+            for gene in &genes {
+                let results: Vec<(&Value, Finding)> = if let Some(marker) = markers.get(gene).and_then(BTreeSet::first)
                 {
-                    continue;
-                }
-                let f = Finding::from_value(raw);
-                if let Some(g) = f.gene.clone()
-                    && genes.contains(&g)
-                    && finding(&findings, &g).is_none()
-                {
-                    for d in raw["guidance"].as_array().into_iter().flatten() {
-                        if let Some(d) = dpwg_row(&g, f.phenotype.as_deref(), d) {
-                            dpwg.push((g.clone(), d));
+                    let call = marker_call(&raws, gene, marker);
+                    let Some(raw) = call.row else {
+                        let line = if call.ambiguous || (call.unknown && !call.negative) {
+                            own_text("drug.na.hla_unknown", lang)?.replace("{marker}", marker)
+                        } else if call.negative {
+                            own_text("drug.na.hla_low_confidence", lang)?.replace("{marker}", marker)
+                        } else {
+                            t("drug.na.gene", &[("gene", P::from(marker))])?
+                        };
+                        not_assessed.push(line);
+                        continue;
+                    };
+                    negative_marker |= !call.positive;
+                    if call.positive && call.negative {
+                        disagree.push(marker.clone());
+                    }
+                    let mut f = Finding::from_value(raw);
+                    f.phenotype = Some(format!(
+                        "{marker} {}",
+                        if call.positive { "positive" } else { "negative" }
+                    ));
+                    vec![(raw, f)]
+                } else {
+                    let mut results: Vec<(&Value, Finding)> = Vec::new();
+                    for raw in raws.iter().filter(|r| {
+                        if r["gene"] != *gene || gene.starts_with("HLA-") {
+                            return false;
+                        }
+                        let stored = r["call_state"].as_str();
+                        let unread = if key == "phenytoin" && gene == "CYP2C9" {
+                            ownhealth_genome::unread_cyp2c9(stored, &r["value"])
+                        } else {
+                            ownhealth_genome::is_unread(stored)
+                        };
+                        r.get("status").is_none_or(|s| s == "found") && !unread
+                    }) {
+                        let f = Finding::from_value(raw);
+                        let result = pgx_result(gene, &f);
+                        if !results.iter().any(|(_, o)| pgx_result(gene, o) == result) {
+                            results.push((raw, f));
                         }
                     }
-                    stale.insert(g.clone(), raw.get("stale").cloned().unwrap_or(Value::Null));
-                    findings.push((g, f));
-                }
-            }
-            for gene in &genes {
-                let Some(f) = finding(&findings, gene) else {
-                    not_assessed.push(t("drug.na.gene", &[("gene", P::from(gene))])?);
-                    continue;
+                    if results.is_empty() {
+                        // A missing gene is CPIC No Result, never an empty phenotype.
+                        not_assessed.push(t("drug.na.gene", &[("gene", P::from(gene))])?);
+                        continue;
+                    }
+                    if any_differ(&results.iter().map(|(_, f)| pgx_result(gene, f)).collect::<Vec<_>>()) {
+                        // the normal results last, in an order that no import date moves
+                        let usual = |f: &Finding| is_standard_dosing(&pack, gene, &Person::of(f));
+                        results.sort_by_cached_key(|(_, f)| (usual(f), confidence_rank(f), pgx_result(gene, f)));
+                        pgx_disagree.push(gene.clone());
+                    } else {
+                        results.truncate(1);
+                    }
+                    results
                 };
-                pgx.push(json!({
-                    "gene": gene,
-                    "diplotype": f.diplotype,
-                    "phenotype": f.phenotype,
-                    "activity_score": f.activity_score.as_ref().map(num),
-                    "evidence": f.evidence,
-                    "confidence": f.confidence,
-                    "call_state": f.call_state,
-                    "cpic_level": level.get(gene),
-                    "stale": stale.get(gene).cloned().unwrap_or(Value::Null),
-                    "src": f.src,
-                }));
+                for (raw, f) in results {
+                    for d in raw["guidance"].as_array().into_iter().flatten() {
+                        if d["source"] == "DPWG" {
+                            file_guidance.push((findings.len(), d.clone()));
+                        }
+                    }
+                    pgx.push(json!({
+                        "gene": gene,
+                        "diplotype": f.diplotype,
+                        "phenotype": f.phenotype,
+                        "activity_score": f.activity_score.as_ref().map(num),
+                        "evidence": f.evidence,
+                        "confidence": f.confidence,
+                        "call_state": f.call_state,
+                        "cpic_level": level.get(gene),
+                        "stale": raw["stale"],
+                        "src": f.src,
+                    }));
+                    findings.push((gene.clone(), f));
+                }
             }
         }
     } else if has_genome && pairs.is_empty() {
@@ -494,150 +715,317 @@ pub async fn check_drug(
         .unwrap_or(&empty);
     let rule_gene = rule.get("gene").map(text);
     let mut phenoconversion: Vec<Map<String, Value>> = Vec::new();
-    let mut functional: HashMap<String, Person> = HashMap::new();
+    // by the place of the finding in `findings`: files that disagree have one for each result
+    let mut functional: HashMap<usize, Person> = HashMap::new();
     if has_genome && has_records {
         for gene in &genes {
             let inh = inhibitors(&pack, gene, &meds);
             let Some(&(strength, med)) = inh.first() else { continue };
-            let f = finding(&findings, gene);
-            let is_rule_gene = rule_gene.as_deref() == Some(gene.as_str());
-            let mut entry = Map::new();
-            entry.insert("gene".into(), json!(gene));
-            entry.insert("by".into(), json!(med_label(med)));
-            entry.insert("inhibitor_strength".into(), json!(strength));
-            entry.insert("computed".into(), json!(false));
-            entry.insert("functional_phenotype".into(), Value::Null);
-            entry.insert("activity_score".into(), Value::Null);
-            entry.insert("activity_score_functional".into(), Value::Null);
-            entry.insert(
-                "rule".into(),
-                if is_rule_gene {
-                    rule.get("id").cloned().unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                },
-            );
-            entry.insert(
-                "basis".into(),
-                pack.phenoconversion
-                    .get("inhibitors_cite")
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            );
-            entry.insert("src".into(), med.get("src_id").cloned().unwrap_or(Value::Null));
-            let strength_txt = t(&format!("strength.{strength}"), &[])?;
-            let score = f.as_ref().and_then(|f| f.activity_score);
-            if let (true, Some(f), Some(score)) = (is_rule_gene, f.as_ref(), score) {
-                let mult = dec(rule.get("multipliers").and_then(|m| m.get(strength)))
-                    .ok_or_else(|| Error::Invalid(format!("no multiplier for {strength}")))?;
-                let fscore = score * mult;
-                let fphen = band(&pack, fscore);
-                entry.insert("computed".into(), json!(true));
-                entry.insert("functional_phenotype".into(), json!(fphen));
-                entry.insert("activity_score".into(), json!(num(&score)));
-                entry.insert("activity_score_functional".into(), json!(score_key(&fscore)));
+            let mut results: Vec<Option<(usize, &Finding)>> = findings
+                .iter()
+                .enumerate()
+                .filter(|(_, (g, _))| g == gene)
+                .map(|(at, (_, f))| Some((at, f)))
+                .collect();
+            // one line is enough where nothing is computed
+            if results.is_empty() || rule_gene.as_deref() != Some(gene.as_str()) {
+                results = vec![results.first().copied().flatten()];
+            }
+            for result in results {
+                let f = result.map(|(_, f)| f);
+                let is_rule_gene = rule_gene.as_deref() == Some(gene.as_str());
+                let mut entry = Map::new();
+                entry.insert("gene".into(), json!(gene));
+                entry.insert("by".into(), json!(med_label(med)));
+                entry.insert("inhibitor_strength".into(), json!(strength));
+                entry.insert("computed".into(), json!(false));
+                entry.insert("functional_phenotype".into(), Value::Null);
+                entry.insert("activity_score".into(), Value::Null);
+                entry.insert("activity_score_functional".into(), Value::Null);
                 entry.insert(
-                    "text".into(),
-                    json!(t(
-                        "drug.pheno.computed",
-                        &[
-                            ("by", P::from(med_label(med))),
-                            ("strength", P::from(&strength_txt)),
-                            ("score", P::from(num(&score))),
-                            ("score_functional", P::from(score_key(&fscore))),
-                            (
-                                "functional_phenotype",
-                                P::from(words(fphen.as_deref().unwrap_or(NO_RESULT), lang))
-                            ),
-                            (
-                                "phenotype",
-                                P::from(words(f.phenotype.as_deref().unwrap_or(NO_RESULT), lang))
-                            ),
-                        ],
-                    )?),
+                    "rule".into(),
+                    if is_rule_gene {
+                        rule.get("id").cloned().unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    },
                 );
-                entry.insert("based_on".into(), json!([f.src, med.get("src_id")]));
-                if let Some(fp) = fphen
-                    && norm_value(gene, Some(&fp)) != norm_value(gene, f.phenotype.as_deref())
-                {
-                    functional.insert(
-                        gene.clone(),
-                        Person {
-                            phenotype: Some(fp),
-                            activity_score: Some(fscore),
-                        },
+                entry.insert(
+                    "basis".into(),
+                    pack.phenoconversion
+                        .get("inhibitors_cite")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+                entry.insert("src".into(), med.get("src_id").cloned().unwrap_or(Value::Null));
+                let strength_txt = t(&format!("strength.{strength}"), &[])?;
+                let score = f.and_then(|f| f.activity_score);
+                if let (true, Some((at, f)), Some(score)) = (is_rule_gene, result, score) {
+                    let mult = dec(rule.get("multipliers").and_then(|m| m.get(strength)))
+                        .ok_or_else(|| Error::Invalid(format!("no multiplier for {strength}")))?;
+                    let fscore = score * mult;
+                    let fphen = band(&pack, fscore);
+                    entry.insert("computed".into(), json!(true));
+                    entry.insert("functional_phenotype".into(), json!(fphen));
+                    entry.insert("activity_score".into(), json!(num(&score)));
+                    entry.insert("activity_score_functional".into(), json!(score_key(&fscore)));
+                    entry.insert(
+                        "text".into(),
+                        json!(t(
+                            "drug.pheno.computed",
+                            &[
+                                ("by", P::from(med_label(med))),
+                                ("strength", P::from(&strength_txt)),
+                                ("score", P::from(num(&score))),
+                                ("score_functional", P::from(score_key(&fscore))),
+                                (
+                                    "functional_phenotype",
+                                    P::from(words(fphen.as_deref().unwrap_or(NO_RESULT), lang))
+                                ),
+                                (
+                                    "phenotype",
+                                    P::from(words(f.phenotype.as_deref().unwrap_or(NO_RESULT), lang))
+                                ),
+                            ],
+                        )?),
+                    );
+                    entry.insert("based_on".into(), json!([f.src, med.get("src_id")]));
+                    if let Some(fp) = fphen
+                        && norm_value(gene, Some(&fp)) != norm_value(gene, f.phenotype.as_deref())
+                    {
+                        functional.insert(
+                            at,
+                            Person {
+                                phenotype: Some(fp),
+                                activity_score: Some(fscore),
+                            },
+                        );
+                    }
+                } else if is_rule_gene {
+                    entry.insert(
+                        "text".into(),
+                        json!(t(
+                            "drug.pheno.no_score",
+                            &[("by", P::from(med_label(med))), ("strength", P::from(&strength_txt))]
+                        )?),
+                    );
+                } else {
+                    entry.insert(
+                        "text".into(),
+                        json!(t(
+                            "drug.pheno.not_computed",
+                            &[
+                                ("by", P::from(med_label(med))),
+                                ("strength", P::from(&strength_txt)),
+                                ("gene", P::from(gene))
+                            ],
+                        )?),
                     );
                 }
-            } else if is_rule_gene {
-                entry.insert(
-                    "text".into(),
-                    json!(t(
-                        "drug.pheno.no_score",
-                        &[("by", P::from(med_label(med))), ("strength", P::from(&strength_txt))]
-                    )?),
-                );
-            } else {
-                entry.insert(
-                    "text".into(),
-                    json!(t(
-                        "drug.pheno.not_computed",
-                        &[
-                            ("by", P::from(med_label(med))),
-                            ("strength", P::from(&strength_txt)),
-                            ("gene", P::from(gene))
-                        ],
-                    )?),
-                );
+                if !phenoconversion.contains(&entry) {
+                    phenoconversion.push(entry);
+                }
             }
-            phenoconversion.push(entry);
         }
     }
 
     // guidance, verbatim from the CPIC snapshot
     let mut guidance: Vec<Value> = Vec::new();
     if let (false, Some(drug_id)) = (findings.is_empty(), drug_id.as_deref()) {
-        let person: HashMap<String, Person> = findings
-            .iter()
-            .map(|(g, f)| {
-                (
-                    g.clone(),
-                    Person {
-                        phenotype: f.phenotype.clone(),
-                        activity_score: f.activity_score,
-                    },
-                )
-            })
-            .collect();
-        let mut variants = vec![("genotype", person.clone())];
-        if !functional.is_empty() {
-            let mut both = person;
-            both.extend(functional.clone());
-            variants.push(("functional", both));
+        // One reading for each result: files that disagree on a gene give several, and a text names the result it
+        // rests on.
+        let mut readings: Vec<Vec<usize>> = vec![Vec::new()];
+        for gene in &genes {
+            let results: Vec<usize> = (0..findings.len()).filter(|&at| findings[at].0 == *gene).collect();
+            if !results.is_empty() {
+                readings = readings
+                    .iter()
+                    .flat_map(|base| results.iter().map(move |&at| [base.as_slice(), &[at]].concat()))
+                    .collect();
+            }
         }
+        let unknown_hla = finding(&findings, "HLA-B").is_none();
+        // the phenotype that a CYP2C9 score stands for, by the source of the result
+        let mut dose_phenotype: HashMap<Option<String>, &str> = HashMap::new();
+        let mut variants = Vec::new();
+        for (n, reading) in readings.iter().enumerate() {
+            let person: HashMap<String, Person> = reading
+                .iter()
+                .map(|&at| (findings[at].0.clone(), Person::of(&findings[at].1)))
+                .collect();
+            let mut both = person.clone();
+            both.extend(
+                reading
+                    .iter()
+                    .filter_map(|at| Some((findings[*at].0.clone(), functional.get(at)?.clone()))),
+            );
+            let converted = reading.iter().any(|at| functional.contains_key(at));
+            variants.push(("genotype", n, person));
+            if converted {
+                variants.push(("functional", n, both));
+            }
+        }
+        // the place in `findings` of the result that a reading has for a gene
+        let at_of = |n: usize, gene: &str| readings[n].iter().copied().find(|&at| findings[at].0 == gene);
         let via = phenoconversion
             .iter()
             .find(|p| p.get("computed") == Some(&json!(true)))
             .and_then(|p| p.get("src").and_then(Value::as_str).map(str::to_string));
-        let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
-        for (kind, values) in &variants {
-            for r in guidance_for(snap, drug_id, values) {
+        let mut suppressed_guidance = false;
+        let mut answers: Vec<Answer> = Vec::new();
+        for (kind, reading, values) in variants {
+            let mut odd = false;
+            let mut rows = guidance_for(snap, drug_id, &values);
+            let mut read = values.clone();
+            // a positive marker keeps its text when another gene's result fits no CPIC row: the row for the
+            // marker without that gene answers, and the gene is named. A negative one gets no such text
+            if rows.is_empty() && has_positive_marker(&values) {
+                read.retain(|g, _| g.starts_with("HLA-"));
+                rows = guidance_for(snap, drug_id, &read);
+                for (gene, p) in values
+                    .iter()
+                    .filter(|(g, _)| !rows.is_empty() && !read.contains_key(*g))
+                {
+                    let phenotype = P::from(words(p.phenotype.as_deref().unwrap_or(NO_RESULT), lang));
+                    let line = t("drug.na.no_rec", &[("gene", P::from(gene)), ("phenotype", phenotype)])?;
+                    if !not_assessed.contains(&line) {
+                        not_assessed.push(line);
+                    }
+                }
+            }
+            if !markers.is_empty() && !rows.is_empty() {
+                let ids = hla_recommendations()?;
+                let cyp = read.get("CYP2C9");
+                let scored = cyp.is_some_and(|p| p.activity_score.is_some());
+                let supplied = cyp.and_then(|p| p.phenotype.as_deref());
+                odd = scored
+                    && supplied.is_some()
+                    && rows
+                        .iter()
+                        .any(|r| norm_value("CYP2C9", cyp_phenotype(r)) != norm_value("CYP2C9", supplied));
+                inconsistent |= odd;
+                let has = |group: &[u64]| {
+                    rows.iter().any(|r| {
+                        r.get("id")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|id| group.contains(&id))
+                    })
+                };
+                // Intermediate without a score matches both 1.5 and 1.0.
+                if !scored && has(&ids.standard) && has(&ids.dose_change) {
+                    let line = own_text("drug.na.cyp_score", lang)?;
+                    if !not_assessed.contains(&line) {
+                        not_assessed.push(line);
+                    }
+                    rows.clear();
+                } else {
+                    rows.retain(|r| {
+                        let unknown = r.get("lookupkey").and_then(Value::as_object).is_some_and(|lookup| {
+                            lookup.iter().any(|(g, key)| g.starts_with("HLA-") && key == NO_RESULT)
+                        });
+                        let Some(id) = r.get("id").and_then(Value::as_u64) else {
+                            return false;
+                        };
+                        ids.positive.contains(&id)
+                            || ids.dose_change.contains(&id)
+                            || (!unknown && !odd && (ids.standard.contains(&id) || ids.no_recommendation.contains(&id)))
+                    });
+                }
+                if scored
+                    && kind == "genotype"
+                    && let Some(phenotype) = rows.iter().find_map(|r| {
+                        let id = r.get("id")?.as_u64()?;
+                        if ids.dose_change.contains(&id) {
+                            cyp_phenotype(r)
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    dose_phenotype.insert(
+                        at_of(reading, "CYP2C9").and_then(|at| findings[at].1.src.clone()),
+                        phenotype,
+                    );
+                }
+                suppressed_guidance |= rows.is_empty();
+            }
+            answers.push(Answer {
+                kind,
+                reading,
+                read,
+                odd,
+                rows,
+            });
+        }
+        let standard = &hla_recommendations()?.standard;
+        let usual_texts = usual_texts(&pack, snap, drug_id);
+        let is_usual = |r: &Map<String, Value>| {
+            if markers.is_empty() {
+                usual_texts.contains(&population_and_text(r))
+            } else {
+                r.get("id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|id| standard.contains(&id))
+            }
+        };
+        // Whether every reading leads to a usual-dose text, and to no other, for this population. A reading that a
+        // medicine does not change answers with its genotype.
+        let usual_for_all = |kind: &str, population: Option<&Value>| {
+            (0..readings.len()).all(|n| {
+                let of = |k: &str| answers.iter().find(|a| a.reading == n && a.kind == k);
+                let rows = of(kind)
+                    .or_else(|| of("genotype"))
+                    .map(|a| a.rows.as_slice())
+                    .unwrap_or_default();
+                let mut rows = rows.iter().filter(|r| r.get("population") == population).peekable();
+                rows.peek().is_some() && rows.all(|r| is_usual(r))
+            })
+        };
+        let mut seen: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+        for Answer {
+            kind,
+            reading,
+            read,
+            odd,
+            rows,
+        } in &answers
+        {
+            for &r in rows {
                 let lookup: BTreeSet<&String> = r
                     .get("lookupkey")
                     .and_then(Value::as_object)
                     .map(|m| m.keys().collect())
                     .unwrap_or_default();
+                // the results of a disagreement that this text rests on
+                let differing: BTreeMap<&str, usize> = lookup
+                    .iter()
+                    .filter(|g| pgx_disagree.contains(**g) && read.contains_key(**g))
+                    .filter_map(|g| Some((g.as_str(), at_of(*reading, g)?)))
+                    .collect();
+                // While the files disagree, the text for the usual dose is quoted only when every result leads to it.
+                if !differing.is_empty() && is_usual(r) && !usual_for_all(kind, r.get("population")) {
+                    held.extend(differing.values());
+                    continue;
+                }
+                for &at in differing.values() {
+                    quoted.entry(at).or_default().insert(population_and_text(r));
+                }
                 let phen = lookup
                     .iter()
                     .map(|g| {
                         // a lookup by activity score names no phenotype on the finding: the row's own
                         // phenotype for the gene says what the score stands for
-                        let term = values.get(*g).and_then(|p| p.phenotype.as_deref()).or_else(|| {
-                            values.get(*g)?;
-                            r.get("phenotypes")?
-                                .get(g.as_str())?
-                                .as_str()
-                                .filter(|s| !s.trim().is_empty())
-                        });
+                        let term = if *odd && g.as_str() == "CYP2C9" {
+                            cyp_phenotype(r)
+                        } else {
+                            read.get(*g).and_then(|p| p.phenotype.as_deref()).or_else(|| {
+                                read.get(*g)?;
+                                r.get("phenotypes")?
+                                    .get(g.as_str())?
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                        };
                         format!("{g} {}", words(term.unwrap_or(NO_RESULT), lang))
                     })
                     .collect::<Vec<_>>()
@@ -645,9 +1033,6 @@ pub async fn check_drug(
                 let applies = t(&format!("drug.applies.{kind}"), &[("phenotype", P::from(phen))])?;
                 let population = r.get("population").map(text).unwrap_or_else(|| "None".into());
                 let quote = r.get("drugrecommendation").map(text).unwrap_or_default();
-                if !seen.insert((kind.to_string(), population.clone(), quote)) {
-                    continue;
-                }
                 let levels: BTreeSet<&str> = lookup
                     .iter()
                     .filter_map(|g| level.get(*g).map(String::as_str))
@@ -656,7 +1041,8 @@ pub async fn check_drug(
                 let levels = levels.into_iter().collect::<Vec<_>>().join("/");
                 let mut based_on: Vec<String> = lookup
                     .iter()
-                    .filter_map(|g| finding(&findings, g).and_then(|f| f.src))
+                    .filter(|g| read.contains_key(**g))
+                    .filter_map(|g| at_of(*reading, g).and_then(|at| findings[at].1.src.clone()))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
@@ -665,12 +1051,18 @@ pub async fn check_drug(
                 {
                     based_on.push(v.clone());
                 }
+                // One text for two results of a disagreement is quoted for each; otherwise once.
+                let results: BTreeMap<&str, &Option<String>> =
+                    differing.iter().map(|(g, at)| (*g, &findings[*at].1.src)).collect();
+                if !seen.insert((kind.to_string(), population, quote, format!("{results:?}"))) {
+                    continue;
+                }
                 let pop = r
                     .get("population")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|p| !p.is_empty());
-                guidance.push(json!({
+                let mut entry = json!({
                     "source": "CPIC",
                     "level": if levels.is_empty() { Value::Null } else { json!(levels) },
                     "strength": r.get("classification"),
@@ -682,15 +1074,56 @@ pub async fn check_drug(
                     "origin": "cpic_snapshot",
                     "license": "CC0-1.0",
                     "based_on": based_on,
-                }));
+                });
+                // the least confident of the results that the files disagree on
+                if let Some(f) = differing
+                    .values()
+                    .map(|at| &findings[*at].1)
+                    .max_by_key(|f| confidence_rank(f))
+                {
+                    entry["confidence"] = f.confidence.clone();
+                    entry["results"] = json!(results);
+                }
+                guidance.push(entry);
             }
         }
         let cpic_empty = guidance.is_empty();
-        // DPWG beside CPIC: the genome file's own text, for the genotype phenotype only
-        for (gene, d) in &dpwg {
-            let Some(f) = finding(&findings, gene) else { continue };
-            let phen = format!("{gene} {}", words(f.phenotype.as_deref().unwrap_or(NO_RESULT), lang));
-            guidance.push(json!({
+        // In guarded cases a free-text quote needs an explicit phenotype
+        // supported by the lookup. Never infer its meaning from its wording.
+        let guarded = key == "phenytoin" && (unknown_hla || inconsistent);
+        // The file's own text for a normal result, or for one whose CPIC text is held back, waits too when the
+        // files disagree: nothing says which dose it means.
+        let normal = |at: usize| is_standard_dosing(&pack, &findings[at].0, &Person::of(&findings[at].1));
+        let waits: BTreeSet<usize> = (0..findings.len())
+            .filter(|at| pgx_disagree.contains(&findings[*at].0))
+            .filter(|&at| {
+                let mut others = (0..findings.len()).filter(|&o| findings[o].0 == findings[at].0);
+                (held.contains(&at) && !quoted.contains_key(&at)) || (normal(at) && others.any(|o| !normal(o)))
+            })
+            .collect();
+        for (at, entry) in &file_guidance {
+            let (gene, f) = &findings[*at];
+            let mut phenotype = f.phenotype.as_deref();
+            if guarded {
+                if entry["phenotype"].as_str().is_none() {
+                    continue;
+                }
+                match gene.as_str() {
+                    "CYP2C9" if dose_phenotype.contains_key(&f.src) => phenotype = dose_phenotype.get(&f.src).copied(),
+                    "HLA-B" if phenotype.is_some_and(|p| p.ends_with(" positive")) => {}
+                    _ => continue,
+                }
+            }
+            let Some(d) = dpwg_row(gene, phenotype, entry) else {
+                continue;
+            };
+            if waits.contains(at) {
+                held_dpwg.insert(*at);
+                continue;
+            }
+            dpwg.insert(gene.as_str());
+            let phen = format!("{gene} {}", words(phenotype.unwrap_or(NO_RESULT), lang));
+            let mut row = json!({
                 "source": "DPWG",
                 "level": d["level"],
                 "strength": null,
@@ -701,24 +1134,31 @@ pub async fn check_drug(
                 "recommendation_id": null,
                 "origin": "genome_facts",
                 "license": null,
-                "based_on": f.src.into_iter().collect::<Vec<_>>(),
-            }));
+                "based_on": f.src.iter().collect::<Vec<_>>(),
+            });
+            if pgx_disagree.contains(gene) {
+                row["confidence"] = f.confidence.clone();
+                row["results"] = json!({ gene: f.src });
+            }
+            guidance.push(row);
         }
-        // the checked genes whose fact carries no DPWG text we could quote
-        let uncovered: Vec<&str> = pgx
+        // Withheld text is still in the file. The HLA or score note explains its omission.
+        let mut uncovered: Vec<&str> = pgx
             .iter()
             .filter_map(|p| p["gene"].as_str())
-            .filter(|g| !dpwg.iter().any(|(d, _)| d == g))
+            .filter(|g| !dpwg.contains(g) && !held_dpwg.iter().any(|&at| findings[at].0 == *g))
+            .filter(|g| !guarded || !file_guidance.iter().any(|(at, _)| findings[*at].0 == *g))
             .collect();
+        uncovered.dedup();
         if !uncovered.is_empty() {
             not_assessed.push(own_text("drug.na.dpwg", lang)?.replace("{genes}", &uncovered.join(", ")));
         }
-        if cpic_empty {
+        if cpic_empty && !suppressed_guidance {
             if key == "warfarin" {
                 not_assessed.push(t("drug.na.warfarin", &[])?);
             } else {
-                for (gene, f) in &findings {
-                    not_assessed.push(t(
+                for (_, (gene, f)) in findings.iter().enumerate().filter(|(at, _)| !held.contains(at)) {
+                    let line = t(
                         "drug.na.no_rec",
                         &[
                             ("gene", P::from(gene)),
@@ -727,10 +1167,17 @@ pub async fn check_drug(
                                 P::from(words(f.phenotype.as_deref().unwrap_or(NO_RESULT), lang)),
                             ),
                         ],
-                    )?);
+                    )?;
+                    if !not_assessed.contains(&line) {
+                        not_assessed.push(line);
+                    }
                 }
             }
         }
+    }
+
+    for &at in held.union(&held_dpwg) {
+        pgx[at]["usual_dose_not_quoted"] = json!(true);
     }
 
     // current medications, each with how it relates to this drug
@@ -803,8 +1250,36 @@ pub async fn check_drug(
     if !phenoconversion.is_empty() {
         limitations.push(t("drug.lim.phenoconversion", &[])?);
     }
+    if negative_marker {
+        limitations.push(own_text("drug.lim.hla_visibility", lang)?);
+    }
     if !dpwg.is_empty() {
         limitations.push(own_text("drug.lim.dpwg", lang)?);
+    }
+    if inconsistent {
+        limitations.push(own_text("drug.lim.cyp_conflict", lang)?);
+    }
+    if !disagree.is_empty() {
+        limitations.push(own_text("drug.lim.conflict", lang)?.replace("{markers}", &disagree.join(", ")));
+    }
+    if !pgx_disagree.is_empty() {
+        limitations.push(own_text("drug.lim.pgx_conflict", lang)?.replace("{genes}", &pgx_disagree.join(", ")));
+    }
+    // A different result is one thing, a different recommendation another: say which it is.
+    let (mut same, mut other) = (Vec::new(), Vec::new());
+    for gene in &pgx_disagree {
+        let results = || findings.iter().enumerate().filter(|(_, (g, _))| g == gene);
+        let texts: Vec<_> = results().map(|(at, _)| quoted.get(&at)).collect();
+        if results().any(|(at, _)| held.contains(&at)) || texts.iter().any(|t| *t != texts[0]) {
+            other.push(gene.as_str());
+        } else if texts[0].is_some() {
+            same.push(gene.as_str());
+        }
+    }
+    for (key, genes) in [("drug.lim.pgx_other_text", other), ("drug.lim.pgx_same_text", same)] {
+        if !genes.is_empty() {
+            limitations.push(own_text(key, lang)?.replace("{genes}", &genes.join(", ")));
+        }
     }
     // CPIC rows only: a DPWG row has no population and is not one more indication
     let populations: BTreeSet<String> = guidance
@@ -852,7 +1327,6 @@ pub async fn check_drug(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     /// A name the table does not know gets the size of the table and the nearest names: a typo or a
     /// Spanish spelling one letter off, never a far guess, and nothing for a drug that is simply not
@@ -891,12 +1365,54 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../data/rules/check_drug.yaml");
         let file = crate::cited::load(&path)?;
         assert_eq!(file.version, "check_drug 0.1.0");
-        for key in ["drug.na.dpwg", "drug.lim.dpwg"] {
-            for lang in ["en", "es"] {
+        for key in [
+            "drug.na.dpwg",
+            "drug.lim.dpwg",
+            "drug.lim.conflict",
+            "drug.lim.pgx_conflict",
+            "drug.lim.pgx_other_text",
+            "drug.lim.pgx_same_text",
+            "drug.lim.cyp_conflict",
+            "drug.lim.hla_visibility",
+            "drug.na.cyp_score",
+            "drug.na.hla_unknown",
+            "drug.na.hla_low_confidence",
+        ] {
+            for lang in ownhealth_core::langs::LANGS {
                 assert!(!own_text(key, lang)?.is_empty(), "{key} {lang}");
             }
         }
         assert!(own_text("drug.na.missing", "en").is_err());
+        Ok(())
+    }
+
+    /// The check keeps one row per gene. That holds while CPIC ties a drug to one marker of an HLA gene.
+    #[test]
+    fn cpic_ties_a_drug_to_one_marker_of_an_hla_gene() -> Result<()> {
+        let snap = cpic_snapshot()?;
+        let mut all = BTreeMap::new();
+        for p in arr(snap, "pairs").filter(|p| str_of(p, "genesymbol").is_some_and(|g| g.starts_with("HLA-"))) {
+            let (drug, gene) = (
+                str_of(p, "drugname").unwrap_or_default(),
+                str_of(p, "genesymbol").unwrap_or_default(),
+            );
+            let id = drug_ids(snap)
+                .get(drug)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let own = hla_markers(snap, &id).remove(gene).unwrap_or_default();
+            all.insert(format!("{drug} {gene}"), own.into_iter().collect::<Vec<_>>());
+        }
+        let one = |m: &str| vec![m.to_string()];
+        let want = [
+            ("abacavir HLA-B", one("HLA-B*57:01")),
+            ("allopurinol HLA-B", one("HLA-B*58:01")),
+            ("carbamazepine HLA-A", one("HLA-A*31:01")),
+            ("carbamazepine HLA-B", one("HLA-B*15:02")),
+            ("phenytoin HLA-B", one("HLA-B*15:02")),
+        ];
+        assert_eq!(all, BTreeMap::from(want.map(|(k, v)| (k.to_string(), v))));
         Ok(())
     }
 

@@ -1191,6 +1191,7 @@ export const de: Table = {
 	i2_pgx: "Pharmakogenomik",
 	i2_recs: "{n} CPIC-Empfehlungen",
 	i2_no_recs: "Keine CPIC-Empfehlung",
+	i2_usual_not_quoted: "Text zur üblichen Dosis nicht zitiert",
 	i2_cpic_level: "CPIC-Stufe",
 	i2_diplotype: "Diplotyp",
 	i2_phenotype: "Phänotyp",
