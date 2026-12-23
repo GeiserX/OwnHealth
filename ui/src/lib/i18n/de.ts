@@ -491,7 +491,7 @@ export const de: Table = {
 	bio_fix_clear_range_kept: "Die Korrektur ist gespeichert, aber dieser Server hat den Bereich behalten. Lade die Seite neu und korrigiere den Wert noch einmal.",
 	bio_done_retract: "Zurückgezogen. Er erscheint nicht mehr im Diagramm und in der Tabelle.",
 	bio_done_correct: "Korrigiert. Der frühere Wert bleibt im Verlauf.",
-	bio_fix_changed: "Dieser Wert wurde inzwischen geändert oder zurückgezogen, deshalb wurde deine Änderung nicht gespeichert. Die Seite zeigt jetzt die aktuellen Werte.",
+	bio_fix_changed: "Dieser Wert wurde inzwischen geändert oder zurückgezogen, deshalb wurde deine Änderung nicht gespeichert.",
 	bio_fix_reason_required: "Zum Korrigieren dieses Werts ist ein Grund nötig.",
 	h1_w_stale: "Keine Werte in den letzten {n} Tagen. Letzter: {date}.",
 	h1_w_show_last: "Die {n} Tage bis dahin zeigen",

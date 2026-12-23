@@ -546,7 +546,9 @@ test('a value that changed while its form was open is reported in words and load
 	}
 	// the page's save callback closes the form, shows the line and loads the values again
 	const src = readFileSync(new URL('../src/lib/components/ObservationFix.svelte', import.meta.url), 'utf8');
-	assert.match(src, /if \(changedMeanwhile\(err\)\) done\(t\('bio_fix_changed'\)\);/);
+	assert.match(src, /if \(changedMeanwhile\(err\)\) done\(t\('bio_fix_changed'\), true\);/);
+	const page = readFileSync(new URL('../src/routes/biomarkers/+page.svelte', import.meta.url), 'utf8');
+	assert.match(page, /if \(open \|\| !refused\) fixed = what;\s+load\(\);/, 'a refusal of a cancelled form replaces no newer line');
 	for (const lang of ['en', 'es', 'ca', 'de', 'fr', 'it', 'pt'] as Lang[]) {
 		assert.ok((tableOf(lang) as Record<string, string>).bio_fix_changed, lang);
 	}

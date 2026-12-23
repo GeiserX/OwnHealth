@@ -23,8 +23,8 @@
 		point: TrendPoint;
 		alias_group: string;
 		mode: 'correct' | 'retract';
-		/** `what`: the line to show once it is saved, or once a newer version refused it. */
-		onsaved: (what: string) => void;
+		/** `what`: the line to show once it is saved, or (`refused`) once a newer version refused it. */
+		onsaved: (what: string, refused?: boolean) => void;
 		oncancel: () => void;
 	} = $props();
 
@@ -96,8 +96,8 @@
 				done(t('bio_done_correct'));
 			}
 		} catch (err) {
-			// this version is gone, so the form cannot save: the page loads the current one and says why
-			if (changedMeanwhile(err)) done(t('bio_fix_changed'));
+			// this version is gone, so the form cannot save: the page loads the current one
+			if (changedMeanwhile(err)) done(t('bio_fix_changed'), true);
 			else error = errText(err);
 		} finally {
 			busy = false;

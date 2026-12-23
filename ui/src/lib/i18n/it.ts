@@ -491,7 +491,7 @@ export const it: Table = {
 	bio_fix_clear_range_kept: "La correzione è salvata, ma questo server ha mantenuto l’intervallo. Ricarica la pagina e correggi di nuovo il valore.",
 	bio_done_retract: "Ritirato. Non compare più nel grafico né nella tabella.",
 	bio_done_correct: "Corretto. Il valore precedente resta nella sua cronologia.",
-	bio_fix_changed: "Questo valore è stato modificato o ritirato nel frattempo, quindi la tua modifica non è stata salvata. La pagina mostra ora i valori attuali.",
+	bio_fix_changed: "Questo valore è stato modificato o ritirato nel frattempo, quindi la tua modifica non è stata salvata.",
 	bio_fix_reason_required: "Serve un motivo per correggere questo valore.",
 	h1_w_stale: "Nessun valore negli ultimi {n} giorni. Ultimo: {date}.",
 	h1_w_show_last: "Mostra i {n} giorni fino ad allora",

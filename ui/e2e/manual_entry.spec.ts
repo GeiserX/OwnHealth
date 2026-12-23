@@ -893,6 +893,40 @@ test.describe('lab saves in flight', () => {
 		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toHaveCount(0);
 	});
 
+	// The refusal of a cancelled correction arrives after a newer one was saved: the newer confirmation stays.
+	test('a late refusal of a cancelled correction does not replace the confirmation of a newer one', async ({ page }) => {
+		const created = await page.request.post('/api/profiles/lucia/manual-observations', {
+			data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', value: '106', effective_at: '2025-05-05T08:00:00+02:00' }
+		});
+		expect(created.ok()).toBe(true);
+		const { alias_group } = await created.json();
+		await page.goto(`/biomarkers?code=${encodeURIComponent(alias_group)}&lang=es`);
+		const row = page.locator('tr', { hasText: '2025-05-05' });
+		const form = page.locator('form.p2row');
+		const type = async (value: string) => {
+			await row.getByRole('button', { name: 'Corregir' }).click();
+			await expect(form.getByLabel('Valor')).toHaveValue('106');
+			await form.getByLabel('Valor').fill(value);
+			await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
+		};
+		await type('107');
+		const release = await submitAndHold(page, form);
+		await form.getByRole('button', { name: 'Cancelar' }).click();
+		await type('108');
+		await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
+		await expect(row.locator('td').nth(1)).toContainText('108');
+		const refused = page.waitForResponse((r) => r.url().includes('/lucia/manual-observations') && r.status() === 409);
+		// the refusal still loads the values again
+		const reloaded = page.waitForResponse('**/api/profiles/lucia/trend?*');
+		release();
+		await refused;
+		await (await reloaded).finished();
+		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
+		await expect(page.getByRole('status').filter({ hasText: 'mientras tanto' })).toHaveCount(0);
+		await expect(row.locator('td').nth(1)).toContainText('108');
+	});
+
 	test('a correction answered after switching profiles keeps its confirmation on the original profile', async ({ page }) => {
 		const created = await page.request.post('/api/profiles/lucia/manual-observations', {
 			data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', value: '104', effective_at: '2025-05-04T08:00:00+02:00' }
