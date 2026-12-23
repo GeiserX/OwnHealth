@@ -56,6 +56,8 @@ pub fn profile_summary(perm: &Permission, principal: &Principal, on: NaiveDate, 
         .to_uppercase();
     let mut scopes: Vec<&String> = perm.read_scopes().iter().collect();
     scopes.sort();
+    let mut own_scopes: Vec<&String> = perm.own_scopes.iter().collect();
+    own_scopes.sort();
     json!({
         "id": p.id,
         "slug": p.slug,
@@ -72,6 +74,8 @@ pub fn profile_summary(perm: &Permission, principal: &Principal, on: NaiveDate, 
         "unit_pref": p.unit_pref,
         "genome_sensitive_ui": p.genome_sensitive_ui,
         "scopes": scopes,
+        // without what emergency access adds: an export reads with these alone
+        "own_scopes": own_scopes,
         "break_glass": perm.break_glass,
         // The upload route checks the same rule on the caller's own grant.
         "archive_intake": ownhealth_core::archive::may_intake(perm),
