@@ -405,6 +405,9 @@ async fn a_locked_finding_counts_once_however_many_sources_hold_it() -> R {
     let mut chip = wgs.clone();
     chip["subject"]["sample_id"] = json!("alex-chip-synthetic");
     chip["assay"] = json!({"type": "chip", "build": "GRCh38", "platform": "consumer array (synthetic)"});
+    if let Some(facts) = chip["facts"].as_array_mut() {
+        facts.retain(|f| f["gene"] == "APOE");
+    }
     let hidden = |body: &Value| -> i64 {
         let tiles = body["tiles"].as_array().into_iter().flatten();
         tiles.filter_map(|t| t["hidden"].as_i64()).sum()
