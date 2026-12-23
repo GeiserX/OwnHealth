@@ -2464,8 +2464,8 @@ async fn per_dataset_failure_retains_last_successful_release_and_unsupported_bui
 /// A second made-up variant of the same gene.
 const DPYD_OTHER: (&str, i64, &str, &str) = ("1", 97515787, "A", "C");
 
-/// A made-up DPYD finding of a child. `sensitive` ones and carrier ones are kept back.
-fn made_up(category: &str, at: (&str, i64, &str, &str), vid: Option<i64>, sensitive: bool) -> Value {
+/// A made-up DPYD finding of a child. A carrier one is kept back.
+fn made_up(category: &str, at: (&str, i64, &str, &str), vid: Option<i64>) -> Value {
     let chrom = format!("chr{}", at.0);
     let vrs = synthetic::vrs_id(&chrom, at.1, at.2, at.3);
     let mut site = json!({"chrom": chrom, "pos": at.1, "ref": at.2, "alt": at.3, "vrs_id": vrs,
@@ -2479,7 +2479,7 @@ fn made_up(category: &str, at: (&str, i64, &str, &str), vid: Option<i64>, sensit
         "variants": [site], "summary": "A made-up finding.",
         "evidence": {"level": "E1", "native": "synthetic"},
         "confidence": {"level": "high", "basis": "synthetic"},
-        "sensitivity": {"level": if sensitive { "sensitive" } else { "normal" }}});
+        "sensitivity": {"level": "normal"}});
     if category == "pgx" {
         fact["value"] = json!({"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"});
     } else {
@@ -2588,7 +2588,7 @@ fn told(changes: &[Value]) -> Vec<(&str, &str, bool)> {
 #[tokio::test]
 async fn a_finding_kept_back_does_not_decide_the_change_of_one_that_shows() -> R {
     let mut story = Story {
-        shown: made_up("pgx", DPYD_REF, None, false),
+        shown: made_up("pgx", DPYD_REF, None),
         kept_back: None,
         releases: vec![dpyd("Pathogenic", MULTI), dpyd("Uncertain_significance", MULTI)],
         away: None,
@@ -2602,7 +2602,7 @@ async fn a_finding_kept_back_does_not_decide_the_change_of_one_that_shows() -> R
             ("2026-10-12", "downgraded_from_plp", true)
         ]
     );
-    story.kept_back = Some(made_up("carrier", DPYD_REF, Some(900040), false));
+    story.kept_back = Some(made_up("carrier", DPYD_REF, Some(900040)));
     assert_eq!(story.changes().await?, alone);
     Ok(())
 }
@@ -2612,14 +2612,14 @@ async fn a_finding_kept_back_does_not_decide_the_change_of_one_that_shows() -> R
 #[tokio::test]
 async fn a_record_only_a_finding_kept_back_brings_in_adds_no_change() -> R {
     let mut story = Story {
-        shown: made_up("monogenic_pathogenic", DPYD_REF, Some(900040), false),
+        shown: made_up("monogenic_pathogenic", DPYD_REF, Some(900040)),
         kept_back: None,
         releases: vec![vec![cv(DPYD_OTHER, 900040, "Uncertain_significance", MULTI, "DPYD")]],
         away: None,
         no_place: false,
     };
     assert_eq!(story.changes().await?, Vec::<Value>::new());
-    story.kept_back = Some(made_up("pgx", DPYD_OTHER, Some(900040), true));
+    story.kept_back = Some(made_up("carrier", DPYD_OTHER, Some(900040)));
     assert_eq!(story.changes().await?, Vec::<Value>::new());
     Ok(())
 }
@@ -2628,7 +2628,7 @@ async fn a_record_only_a_finding_kept_back_brings_in_adds_no_change() -> R {
 /// kept back cites the same variant and was never withdrawn.
 #[tokio::test]
 async fn a_finding_kept_back_does_not_use_up_a_change_made_during_a_withdrawal() -> R {
-    let shown = made_up("pgx", DPYD_REF, None, false);
+    let shown = made_up("pgx", DPYD_REF, None);
     let mut story = Story {
         shown: shown.clone(),
         kept_back: None,
@@ -2642,7 +2642,7 @@ async fn a_finding_kept_back_does_not_use_up_a_change_made_during_a_withdrawal()
     };
     let alone = story.changes().await?;
     assert_eq!(told(&alone), [("2026-10-19", "upgraded_to_plp", true)]);
-    story.kept_back = Some(made_up("carrier", DPYD_REF, Some(900040), false));
+    story.kept_back = Some(made_up("carrier", DPYD_REF, Some(900040)));
     assert_eq!(story.changes().await?, alone);
     Ok(())
 }
@@ -2651,7 +2651,7 @@ async fn a_finding_kept_back_does_not_use_up_a_change_made_during_a_withdrawal()
 /// before the first comparison and restored after it, it gets a silent line and no alert.
 #[tokio::test]
 async fn the_record_number_of_a_finding_kept_back_sets_no_earlier_class() -> R {
-    let shown = made_up("monogenic_pathogenic", DPYD_REF, None, false);
+    let shown = made_up("monogenic_pathogenic", DPYD_REF, None);
     let mut story = Story {
         shown: shown.clone(),
         kept_back: None,
@@ -2664,7 +2664,7 @@ async fn the_record_number_of_a_finding_kept_back_sets_no_earlier_class() -> R {
         told(&alone),
         [("2026-10-12", "new_assertion_on_carried_variant", false)]
     );
-    story.kept_back = Some(made_up("pgx", DPYD_REF, Some(900040), true));
+    story.kept_back = Some(made_up("carrier", DPYD_REF, Some(900040)));
     assert_eq!(story.changes().await?, alone);
     Ok(())
 }
@@ -2674,7 +2674,7 @@ async fn the_record_number_of_a_finding_kept_back_sets_no_earlier_class() -> R {
 #[tokio::test]
 async fn a_withdrawn_finding_kept_back_holds_no_record_without_a_place() -> R {
     let mut story = Story {
-        shown: made_up("pgx", DPYD_REF, None, false),
+        shown: made_up("pgx", DPYD_REF, None),
         kept_back: None,
         releases: vec![dpyd("Pathogenic", MULTI), without_dpyd(), dpyd("Pathogenic", MULTI)],
         away: None,
@@ -2689,8 +2689,8 @@ async fn a_withdrawn_finding_kept_back_holds_no_record_without_a_place() -> R {
         ]
     );
     for other in [
-        made_up("carrier", DPYD_OTHER, None, false),
-        made_up("carrier", DPYD_REF, Some(900040), false),
+        made_up("carrier", DPYD_OTHER, None),
+        made_up("carrier", DPYD_REF, Some(900040)),
     ] {
         story.kept_back = Some(other.clone());
         story.away = Some((other, 1, 99));
