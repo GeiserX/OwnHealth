@@ -809,7 +809,11 @@ impl ObservationEdit {
         obs.ref_low = now.ref_low;
         obs.ref_high = now.ref_high;
         obs.ref_applies = now.ref_applies;
-        obs.ref_basis = now.ref_basis;
+        // an item queued with no basis gets none here: whether the unit of a limit its reviewer keeps can be
+        // told is read from the resource, and a basis judged now would claim it is known
+        if obs.ref_basis.is_some() {
+            obs.ref_basis = now.ref_basis;
+        }
         obs
     }
 

@@ -3880,8 +3880,8 @@ async fn a_bound_sent_unchanged_beside_a_new_one_is_typed() -> R {
 }
 
 /// An item queued before its range's basis was stored keeps a bound beside a typed one only in the
-/// unit its source sent that bound with: a bound sent in another unit, or one no sent range has, is
-/// refused, as for an item queued now.
+/// unit its source sent that bound with: a bound sent in another unit is refused, as for an item queued
+/// now. A queued bound no sent range has is not kept: the card shows the sent one instead (issue 573).
 #[tokio::test]
 async fn a_kept_bound_of_an_item_queued_without_a_basis_is_read_in_its_sent_unit() -> R {
     let env = Env::new().await?;
@@ -3907,8 +3907,8 @@ async fn a_kept_bound_of_an_item_queued_without_a_basis_is_read_in_its_sent_unit
     let (_, low, high, _) = bounds(&mut tx, kept[0]).await?;
     assert_eq!((low, high), (Some(60.0), Some(100.0)));
 
-    let unknown = glucose("synthetic-legacy-unknown-bound", 100.0, mgdl_range());
-    let held = hold_reviewed_rows(&mut tx, &env, &fam, "legacy-unknown", "urn:labnorte", &unknown).await?;
+    let unsent = glucose("synthetic-legacy-unknown-bound", 100.0, mgdl_range());
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "legacy-unknown", "urn:labnorte", &unsent).await?;
     queued_before(held[0].id).execute(&mut *tx).await?;
     sqlx::query(
         "update review_item set payload = jsonb_set(payload, '{observation,ref_high}', '\"90\"') where id = $1",
@@ -3916,11 +3916,12 @@ async fn a_kept_bound_of_an_item_queued_without_a_basis_is_read_in_its_sent_unit
     .bind(held[0].id)
     .execute(&mut *tx)
     .await?;
-    let refused = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await;
-    assert!(
-        matches!(&refused, Err(Error::Invalid(m)) if m.contains("cannot be told")),
-        "{refused:?}"
-    );
+    // the card shows the limit the source sent, not one it never sent, and that one is kept
+    let (_, _, shown, _) = card(&mut tx, held[0].id).await?.0;
+    assert_eq!(shown, Some(100.0));
+    let kept = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await?;
+    let (_, low, high, _) = bounds(&mut tx, kept[0]).await?;
+    assert_eq!((low, high), (Some(60.0), Some(100.0)));
     Ok(())
 }
 

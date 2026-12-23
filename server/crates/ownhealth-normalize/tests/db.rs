@@ -4186,7 +4186,7 @@ async fn a_waiting_printed_result_is_shown_as_it_would_be_accepted() -> R {
             "alias_group": "syntheticmenonly", "unit_ucum": "mg/dL", "interpretation": "H",
             "derivation_version": "v", "effective_at": "2025-05-10T12:00:00Z",
         },
-        "src": {"kind": "self_reported", "profile_id": pid},
+        "src": {"kind": "manual", "profile_id": pid},
         "checks": [{"name": "value", "ok": true}, {"name": "range", "ok": true}],
     });
     let item = ownhealth_core::review::create_item(
