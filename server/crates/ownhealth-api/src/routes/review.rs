@@ -456,8 +456,9 @@ async fn show_held_row(
 
 /// Which accepted result a held row is said to repeat or contradict: one this reviewer may read. A row an
 /// agent proposed holds all its matches, the one that counts first, when the agent was not told of all
-/// ([`ownhealth_mcp::tools::propose::HIDDEN_CHECKS`]). Then the first readable one takes the place of the
-/// one the agent was told of, so the row reads as if no other were on file. The field itself never shows.
+/// ([`ownhealth_mcp::tools::propose::HIDDEN_CHECKS`]). Then the first readable one is shown in place of the
+/// one the agent was told of, so the row reads as if no other were on file. A match always comes after the
+/// other checks: its place must not tell what the agent was told. The field itself never shows.
 async fn show_held_match(
     conn: &mut PgConnection,
     perm: Option<&Permission>,
@@ -473,17 +474,25 @@ async fn show_held_match(
     let told: Vec<Value> = checks.iter().filter(|check| matches(check)).cloned().collect();
     let mut shown = Vec::new();
     for check in all.unwrap_or(&told) {
-        let readable = match (perm, ownhealth_normalize::matched_observation(check)) {
-            (Some(perm), Some(id)) => ownhealth_normalize::observations_readable(&mut *conn, perm, &[id]).await?,
-            _ => false,
+        let (Some(perm), Some(id)) = (perm, ownhealth_normalize::matched_observation(check)) else {
+            continue;
         };
-        if readable {
-            shown.push(check.clone());
-            if all.is_some() {
-                break;
-            }
+        if !ownhealth_normalize::observations_readable(&mut *conn, perm, &[id]).await? {
+            continue;
+        }
+        // shown only because of emergency access: that is a use of it, also when the row itself is not
+        if perm.emergency.is_some()
+            && !ownhealth_normalize::observations_readable(&mut *conn, &perm.own_only(), &[id]).await?
+        {
+            perm.read_scopes();
+        }
+        shown.push(check.clone());
+        if all.is_some() {
+            break;
         }
     }
+    checks.retain(|check| !matches(check));
+    checks.extend(shown.iter().cloned());
     if shown == told {
         return Ok(());
     }
@@ -494,9 +503,6 @@ async fn show_held_match(
     withheld.any = true;
     withheld.dropped.extend(reasons(&told));
     withheld.added.extend(reasons(&shown));
-    let at = checks.iter().position(matches).unwrap_or(checks.len());
-    checks.retain(|check| !matches(check));
-    checks.splice(at..at, shown);
     Ok(())
 }
 

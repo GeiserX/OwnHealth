@@ -1431,13 +1431,16 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     // grounding or a decision between pages must never refresh or requeue the proposal, and the
     // cursor is sealed to the rows of the first page's answer.
     // What the review card alone reads may differ: the agent is not told that it did.
-    let same_for_agent = existing.as_ref().filter(|(_, document, stored)| {
-        *document == out.document_id
-            && out
-                .stored
-                .iter()
-                .all(|(key, value)| stored.get(key).map(for_agent) == Some(for_agent(value)))
-    });
+    let same = |part: fn(&Value) -> Value| {
+        existing.as_ref().filter(|(_, document, stored)| {
+            *document == out.document_id
+                && out
+                    .stored
+                    .iter()
+                    .all(|(key, value)| stored.get(key).map(part) == Some(part(value)))
+        })
+    };
+    let (same_for_agent, same_but_matches) = (same(for_agent), same(without_matches));
     if call.offset > 0 {
         let same = same_for_agent.is_some_and(|(id, _, _)| {
             call.inner_cursor.as_ref().and_then(Value::as_str)
@@ -1452,16 +1455,19 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             .into());
         }
     }
-    // Then only the stored rows are brought up to date: the refresh below also adds what the agent read
-    // since, which would tell a reviewer that something they may not read changed.
-    if let Some((id, _, _)) = same_for_agent.filter(|_| unchanged.is_none() && call.offset == 0) {
-        sqlx::query("update review_item set payload = payload || $1 where id = $2")
+    // When only the matches with accepted results differ, only the rows and their reasons are brought up
+    // to date. The refresh below also adds what the agent read since, which would tell a reviewer that
+    // something they may not read changed.
+    if let Some((id, _, _)) = same_but_matches.filter(|_| unchanged.is_none() && call.offset == 0) {
+        let reasons: BTreeSet<String> = out.reasons.iter().cloned().collect();
+        sqlx::query("update review_item set payload = payload || $1, reasons = $2 where id = $3")
             .bind(Value::Object(out.stored.clone()))
+            .bind(reasons.into_iter().collect::<Vec<_>>())
             .bind(id)
             .execute(&mut *call.conn)
             .await?;
     }
-    let item_id = match same_for_agent.map(|(id, _, _)| *id).or(settled) {
+    let item_id = match same_but_matches.map(|(id, _, _)| *id).or(settled) {
         Some(id) => id,
         None => {
             // only ids of this profile are kept: a token on two profiles never names the other one's
@@ -1621,6 +1627,17 @@ fn for_agent(value: &Value) -> Value {
     for row in value.as_array_mut().into_iter().flatten() {
         if let Some(row) = row.as_object_mut() {
             row.shift_remove(HIDDEN_CHECKS);
+        }
+    }
+    value
+}
+
+/// A stored part of a proposal without any check that names an accepted result.
+fn without_matches(value: &Value) -> Value {
+    let mut value = for_agent(value);
+    for row in value.as_array_mut().into_iter().flatten() {
+        if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
+            checks.retain(|check| ownhealth_normalize::matched_observation(check).is_none());
         }
     }
     value

@@ -6235,6 +6235,16 @@ async fn a_proposed_row_names_a_match_only_to_who_may_read_it() -> R {
             json!({"observation": observation, "checks": [found("conflict", ordinary), ungrounded]}),
             vec!["conflict", "not_grounded"],
         ),
+        // the agent was told of neither match, or there is only the one it was not told of
+        (
+            json!({"observation": observation, "checks": [ungrounded],
+                   "hidden_checks": [found("duplicate", sensitive), found("conflict", ordinary)]}),
+            vec!["not_grounded"],
+        ),
+        (
+            json!({"observation": observation, "checks": [ungrounded], "hidden_checks": [found("conflict", ordinary)]}),
+            vec!["not_grounded"],
+        ),
     ] {
         let item = ReviewItemIn {
             household_id: Some(a.family.household_id),
@@ -6303,6 +6313,36 @@ async fn a_proposed_row_names_a_match_only_to_who_may_read_it() -> R {
             "the card tells of a sensitive result"
         );
         assert_eq!(whole(&full, id).await?, with_both);
+    }
+    // the place of the check does not tell what the agent was told either
+    for id in [items[6], items[7]] {
+        assert_eq!(whole(&lab, id).await?, ordinary_only);
+    }
+
+    // a match that only emergency access shows is a use of it; the same card without one is not
+    alex_on_carmen(&a, &lab).await?;
+    let request: Uuid = sqlx::query_scalar(
+        "insert into break_glass_request (profile_id, contact_user_id, categories, reason, requested_at, \
+           activates_at, owner_feed_at, activated_at, expires_at, status) \
+         values ($1, $2, array['read:labs', 'read:sensitive'], 'Synthetic', now() - interval '2 minutes', \
+           now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', \
+           now() + interval '1 day', 'active') returning id",
+    )
+    .bind(carmen)
+    .bind(a.family.user("alex"))
+    .fetch_one(&a.rt.pool)
+    .await?;
+    for (id, name, uses) in [(items[2], "duplicate", 0), (items[0], "conflict", 1)] {
+        let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(v["reasons"].to_string().contains(name), "{v}");
+        let recorded: i64 = sqlx::query_scalar(
+            "select count(*) from audit_event where action = 'break_glass.use' and resource_ids = array[$1::text]",
+        )
+        .bind(request)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert_eq!(recorded, uses, "{name}");
     }
     Ok(())
 }

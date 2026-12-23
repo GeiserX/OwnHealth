@@ -1358,36 +1358,55 @@ async fn a_proposed_result_never_tells_of_one_the_agent_may_not_read() -> R {
     Ok(())
 }
 
-/// Issue 550: a match the agent may not read changes only the stored rows of an open proposal. What the agent
-/// read since then does not join the item, which would tell a reviewer without access that something changed.
+/// Issue 550: a new match changes only the checks and reasons of an open proposal, whether or not the agent may
+/// read it. What the agent read since then does not join the item, which would tell a reviewer without
+/// access that something changed.
 #[tokio::test]
 async fn a_hidden_match_changes_nothing_else_of_an_open_proposal() -> R {
-    let w = world().await?;
-    let token = w.tok_scopes(without(&["read:sensitive"])).await?;
-    let c = w.connect_real(&token).await?;
-    let args = ferritin(&w, "120", 1);
-    let first = c.call_tool("propose", args.clone()).await?.ok();
-    let handle = first["data"]["proposal_id"].as_str().unwrap_or_default().to_string();
-    let before = item(&w, &handle).await?;
-    assert!(!strs(&before["context_src_ids"]).contains(&w.s("vitd")), "{before}");
-    // what a tool audits when the agent reads a source
-    let read = AuditEvent {
-        token_id: Some(w.token_id(&token).await?),
-        profile_id: Some(w.pid("alex")),
-        src_ids: Some(vec![w.s("vitd")]),
-        ..AuditEvent::new("token", "mcp", "read")
-    };
-    write_audit(&mut *w.conn().await?, &read).await?;
-    c.call_tool("propose", args.clone()).await?.ok();
-    assert_eq!(item(&w, &handle).await?, before);
+    for (scopes, told) in [(without(&["read:sensitive"]), false), (all_scopes(), true)] {
+        let w = world().await?;
+        let token = w.tok_scopes(scopes).await?;
+        let c = w.connect_real(&token).await?;
+        let args = ferritin(&w, "120", 1);
+        let first = c.call_tool("propose", args.clone()).await?.ok();
+        let handle = first["data"]["proposal_id"].as_str().unwrap_or_default().to_string();
+        let before = item(&w, &handle).await?;
+        assert!(!strs(&before["context_src_ids"]).contains(&w.s("vitd")), "{before}");
+        // what a tool audits when the agent reads a source
+        let read = AuditEvent {
+            token_id: Some(w.token_id(&token).await?),
+            profile_id: Some(w.pid("alex")),
+            src_ids: Some(vec![w.s("vitd")]),
+            ..AuditEvent::new("token", "mcp", "read")
+        };
+        write_audit(&mut *w.conn().await?, &read).await?;
+        c.call_tool("propose", args.clone()).await?.ok();
+        assert_eq!(item(&w, &handle).await?, before);
 
-    sensitive_ferritin(&w).await?;
-    c.call_tool("propose", args.clone()).await?.ok();
-    let mut after = item(&w, &handle).await?;
-    let row = after["payload"]["rows"][0].as_object_mut();
-    let hidden = row.and_then(|row| row.shift_remove("hidden_checks"));
-    assert_eq!(hidden.map(|h| h[0]["name"].clone()), Some(json!("duplicate")));
-    assert_eq!(after, before);
+        sensitive_ferritin(&w).await?;
+        c.call_tool("propose", args.clone()).await?.ok();
+        let mut after = item(&w, &handle).await?;
+        assert_eq!(
+            strs(&after["reasons"]).contains(&"duplicate".to_string()),
+            told,
+            "{after}"
+        );
+        let row = &mut after["payload"]["rows"][0];
+        let hidden = row.as_object_mut().and_then(|row| row.shift_remove("hidden_checks"));
+        assert_eq!(
+            hidden.map(|h| h[0]["name"].clone()),
+            (!told).then(|| json!("duplicate"))
+        );
+        let checks = row["checks"].as_array_mut().expect("checks");
+        let all = checks.len();
+        checks.retain(|check| check["name"] != "duplicate");
+        assert_eq!(all - checks.len(), usize::from(told));
+        after["reasons"]
+            .as_array_mut()
+            .expect("reasons")
+            .retain(|reason| reason != "duplicate");
+        assert_eq!(after, before);
+    }
     Ok(())
 }
 

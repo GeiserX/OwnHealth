@@ -660,7 +660,7 @@ async fn a_proposed_row_has_the_checks_of_any_other_row() -> R {
             "mg/dL",
             Some("another value for this analyte and day is accepted ("),
         ),
-        // 97.06 mg/dL
+        // 97.05 mg/dL
         (
             "Colesterol LDL",
             "2,51",
