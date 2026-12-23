@@ -6594,10 +6594,12 @@ async fn an_archive_preview_gives_no_reason_of_a_result_the_reviewer_may_not_rea
     let hidden = accepted_result(&mut c, carmen, ("Ferritina", "123.45"), day, true).await?;
     let ordinary = accepted_result(&mut c, carmen, ("Ferritina", "87.65"), day, false).await?;
     let (doc, _) = lab_document(&mut c, &a, "carmen").await?;
-    sqlx::query("update document set flags = flags || '{\"archive_source\": true}' where id = $1")
-        .bind(doc)
-        .execute(&mut *c)
-        .await?;
+    sqlx::query(
+        "update document set doc_type = 'lab_report', flags = flags || '{\"archive_source\": true}' where id = $1",
+    )
+    .bind(doc)
+    .execute(&mut *c)
+    .await?;
     let mut rows = Vec::new();
     for old in [hidden, ordinary] {
         let check = json!({"name": "conflict", "ok": false, "reason": "conflict",
@@ -6649,7 +6651,8 @@ async fn an_update_shows_only_to_who_may_read_the_record_it_replaces() -> R {
         input.profile_id = Some(carmen);
         let src = create_src(&mut c, &input).await?;
         let condition: Uuid = sqlx::query_scalar(
-            "insert into condition (profile_id, text, src_id, sensitivity) values ($1, 'Synthetic', $2, $3) returning id",
+            "insert into condition (profile_id, text, src_id, sensitivity, fhir) \
+             values ($1, 'Synthetic', $2, $3, '{}') returning id",
         )
         .bind(carmen)
         .bind(src)
@@ -6700,6 +6703,8 @@ async fn an_update_shows_only_to_who_may_read_the_record_it_replaces() -> R {
 /// its value. A reviewer who may not read that result is shown neither the item nor its count.
 #[tokio::test]
 async fn an_item_that_replaces_a_result_shows_only_to_who_may_read_that_result() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
     let a = app().await?;
     let carmen = a.family.profile("carmen");
     let mut c = a.conn().await?;
@@ -6764,17 +6769,36 @@ async fn an_item_that_replaces_a_result_shows_only_to_who_may_read_that_result()
         );
     }
     // the item's own category does not open a stored result of another one
-    sqlx::query("update observation set category = 'vital-signs' where id = $1")
-        .bind(ordinary)
-        .execute(&a.rt.pool)
-        .await?;
+    let vital = lane_i::obs(carmen, "80", json!({"category": "vital-signs"}));
+    let mut c = a.conn().await?;
+    let src = SrcRef::New(SrcIn::manual(None));
+    let vital = commit_observation(&mut c, &vital, &src, CommitOptions::new("person"))
+        .await?
+        .id;
+    let mut ids = Vec::new();
+    for (kind, field) in [
+        ("amended_report", "old_observation_id"),
+        ("candidate_row", "supersedes"),
+    ] {
+        let mut payload = json!({"observation": lane_i::obs(carmen, "97", json!({})), "checks": []});
+        payload[field] = json!(vital);
+        let item = ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(carmen),
+            kind: kind.into(),
+            payload,
+            ..ReviewItemIn::default()
+        };
+        ids.push(create_item(&mut c, &item).await?);
+    }
+    drop(c);
     for (vitals, expected) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
         let mut scopes = vec!["read:summary", "read:labs", "read:sensitive"];
         scopes.extend(vitals.then_some("read:vitals"));
         alex_on_carmen(&a, &scopes).await?;
-        for (kind, _, id) in items.iter().filter(|(_, old, _)| *old == ordinary) {
+        for id in &ids {
             let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
-            assert_eq!(s, expected, "{kind}: {v}");
+            assert_eq!(s, expected, "{v}");
         }
     }
     Ok(())
