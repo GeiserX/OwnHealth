@@ -332,8 +332,14 @@ impl Withheld {
 
     /// The documents whose file the caller may not open because of what it holds.
     async fn closed_documents(conn: &mut PgConnection, profile: Uuid, reach: ExportReach) -> Result<HashSet<Uuid>> {
-        let rows: Vec<(Uuid, String, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
-            "select d.id, {}, {}, coalesce(d.flags ? 'archive_private', false) from document d where d.profile_id = $1",
+        let rows: Vec<(Uuid, String, bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+            "select d.id, {}, {}, coalesce(d.flags ? 'archive_private', false),
+             exists (select 1 from observation o left join src s on s.id = o.src_id
+                     where (o.document_id = d.id or s.document_id = d.id) and cardinality(o.sensitivity) > 0)
+             or exists (select 1 from review_item r
+                        where r.document_id = d.id and oh_held_is_sensitive(r.payload->'observation'))
+             or coalesce(d.flags ? 'unprojected' or d.flags ? 'sensitive', false)
+             from document d where d.profile_id = $1",
             documents::scope_sql(),
             documents::sensitive_document_sql("d.id")
         )))
@@ -342,10 +348,16 @@ impl Withheld {
         .await?;
         Ok(rows
             .into_iter()
-            .filter(|(_, scope, sensitive, private)| {
+            .filter(|(_, scope, sensitive, private, beyond_records)| {
                 let closed = match scope.as_str() {
                     // a genome file is sensitive whatever was read from it
                     "read:genome" => !reach.sensitive_genome,
+                    // A device file goes to every manager of the profile (`opens`). One that is sensitive
+                    // only through the records it holds follows their scope. A sensitive result in it,
+                    // or a part nobody read, needs the scope of the file.
+                    "read:wearables" => {
+                        *sensitive && !reach.wearables.1 && (*beyond_records || !reach.sensitive_records)
+                    }
                     scope => *sensitive && !reach.reads_sensitive(scope),
                 };
                 closed || (*private && !reach.sensitive_records)
@@ -456,7 +468,7 @@ impl Withheld {
             "state_snapshot" | "audit_event" | "review_item" | "src" => {}
             _ => {
                 if let Some(fields) = row.as_object_mut() {
-                    self.unlink(fields);
+                    self.clear_links(fields);
                 }
             }
         }
@@ -477,7 +489,7 @@ impl Withheld {
         (kind && !reach.sensitive_records) || fact
     }
 
-    fn unlink(&self, fields: &mut Map<String, Value>) {
+    fn clear_links(&self, fields: &mut Map<String, Value>) {
         let hidden = |v: &Value| v.as_str().is_some_and(|id| self.rows.contains(id));
         for key in LINKS {
             if let Some(link) = fields.get_mut(key).filter(|v| hidden(v)) {
