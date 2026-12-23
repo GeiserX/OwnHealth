@@ -748,6 +748,7 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
                 applies: sent_applies(rr),
                 normal,
                 scale_conflict: !one_scale,
+                conflicting: low_val.zip(high_val).filter(|_| !one_scale),
                 unitless_bounds,
                 inactive,
             }

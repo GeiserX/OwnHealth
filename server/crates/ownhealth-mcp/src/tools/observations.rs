@@ -330,7 +330,9 @@ fn opt_str(v: Option<&str>) -> Value {
 }
 
 fn range_of(r: &Observation) -> Value {
-    if r.ref_low.is_none() && r.ref_high.is_none() {
+    // bounds for another sex or age, or on two scales, are not this person's range (issue 532)
+    let unfit = r.basis().is_some_and(|b| b.unfit);
+    if unfit || (r.ref_low.is_none() && r.ref_high.is_none()) {
         return Value::Null;
     }
     let mut m = Map::new();
@@ -401,6 +403,10 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
     let assumed = r.assumptions();
     if !assumed.is_empty() {
         insert_some(&mut out, "assumptions", json!(assumed));
+    }
+    if r.basis().is_some_and(|b| b.unfit) && !full {
+        // the range as the lab wrote it, for a result it does not judge
+        insert_some(&mut out, "printed_range", wrap(r.printed_ref_range.as_deref(), origin));
     }
     if full {
         insert_some(&mut out, "category", json!(r.category));

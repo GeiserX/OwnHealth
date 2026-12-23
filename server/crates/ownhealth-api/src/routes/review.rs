@@ -5,6 +5,9 @@
 //! GET  /api/review/{id}
 //! GET  /api/review/{id}/family-preview ?ancestor_id=
 //! POST /api/review/{id}/accept         {"edits": {...} | null}
+//!      A lab result's edits can carry "shown_range": {"ref_low", "ref_high", "printed_ref_range"}, the
+//!      range the card showed. An edit of the range needs it when that is no longer the one first queued.
+//!      409 without it then, and when the range has changed since the card
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
@@ -336,6 +339,7 @@ pub(super) async fn shown_reasons(conn: &mut PgConnection, perm: &Permission, it
     let mut out = Map::new();
     out.insert("payload".into(), item.payload.clone());
     out.insert("reasons".into(), json!(item.reasons));
+    out.insert("status".into(), json!(item.status));
     let reader = Some(perm).filter(|perm| item.profile_id == Some(perm.profile.id));
     ownhealth_normalize::show_held_judgement(conn, reader, &mut out).await?;
     let reasons = out.get("reasons").and_then(Value::as_array).into_iter().flatten();

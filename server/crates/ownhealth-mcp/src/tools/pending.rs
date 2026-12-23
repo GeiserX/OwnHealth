@@ -5,7 +5,9 @@
 //! - `unparsed`: an open `pending_document` item (a scan or photo while the `ocr` profile is off, a lab
 //!   page no template read) or OCR that failed. With the `ocr` profile off, every such document is
 //!   listed. Documents still queued for our own OCR are not: they are not waiting for an agent.
-//! - `needs_review`: rows read from the document wait in the review queue.
+//! - `needs_review`: rows read from the document wait in the review queue. Only rows the review list
+//!   shows this caller count ([`crate::review_shown::shown_held_rows`]): a document whose every waiting
+//!   row is hidden from it reads as one with nothing waiting (issue 556).
 //!
 //! The title is derived (provider, kind, date), never the file's own name or metadata
 //! (security-privacy.md 4.2 #9), and is still `untrusted_text`: the provider name was read from the
@@ -90,9 +92,8 @@ fn sql() -> String {
         "\
 with pend as ({PENDING_PAGES} and r.profile_id = $1 group by r.document_id),
 rows as (
-  select document_id, array_agg(distinct coalesce(payload->>'page_no', payload->'src'->>'page_no')::int) \
-    filter (where coalesce(payload->>'page_no', payload->'src'->>'page_no') ~ '^[0-9]+$') as pages
-  from review_item where profile_id = $1 and kind = 'candidate_row' and status = 'open' group by document_id),
+  select h.document_id, array_agg(distinct h.page) filter (where h.page is not null) as pages
+  from unnest($6::uuid[], $7::int[]) as h(document_id, page) group by h.document_id),
 listed as (
   select d.id, coalesce((select min(s.received_at) from document_source s where s.document_id = d.id), d.created_at) as sort_at
   from document d
@@ -181,12 +182,21 @@ pub async fn list_pending_documents(call: &mut Call<'_>) -> ToolResult<Answer> {
             )
         })?;
     let (after_at, after_id) = after.unzip();
+    // decided before the query cuts the page: a row this caller is not shown must neither list its
+    // document nor take a place on the page (issue 556)
+    let (held_docs, held_pages): (Vec<Uuid>, Vec<Option<i32>>) =
+        crate::review_shown::shown_held_rows(&mut *call.conn, &perm)
+            .await?
+            .into_iter()
+            .unzip();
     let mut rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql()))
         .bind(pid)
         .bind(&state)
         .bind(after_at)
         .bind(after_id)
         .bind(PAGE_ROWS + 1)
+        .bind(&held_docs)
+        .bind(&held_pages)
         .fetch_all(&mut *call.conn)
         .await?;
     let more = rows.len() as i64 > PAGE_ROWS;

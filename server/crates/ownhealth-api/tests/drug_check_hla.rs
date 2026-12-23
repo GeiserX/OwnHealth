@@ -871,3 +871,104 @@ async fn a_hidden_positive_does_not_change_a_visible_negative_or_its_warning() -
     assert_eq!(before, after);
     Ok(())
 }
+
+/// The texts that the answer quotes from the genome files.
+fn file_texts(out: &Value) -> Vec<&str> {
+    out["guidance"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g["source"] == "DPWG")
+        .filter_map(|g| g["quote"]["text"].as_str())
+        .collect()
+}
+
+fn with_text(mut fact: Value, confidence: &str, phenotype: Option<&str>, text: &str) -> Value {
+    fact["confidence"]["level"] = json!(confidence);
+    let mut entry = json!({"drug":"allopurinol","source":"DPWG","level":"A","recommendation":text});
+    if let Some(p) = phenotype {
+        entry["phenotype"] = json!(p);
+    }
+    fact["drug_guidance"] = json!([entry]);
+    fact
+}
+
+/// Two files agree on the marker: the higher confidence answers, and the text comes from the file with the newest
+/// CPIC version. A hidden row, another result, a file without a text for the drug and a text for another result
+/// change nothing.
+#[tokio::test]
+async fn the_newest_matching_text_is_quoted_whichever_file_answers() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    let old = (with_text(hla(OWN, true), "high", None, "Older text"), "2026-09");
+    let new = (with_text(hla(OWN, true), "medium", None, "Newer text"), "2026-12");
+    let mut hidden = with_text(hla(OWN, true), "medium", None, "Hidden text");
+    hidden["sensitivity"]["level"] = json!("sensitive");
+    let later = [
+        (hidden, "2027-01"),
+        (with_text(hla(OWN, false), "medium", None, "Negative text"), "2027-02"),
+        (hla(OWN, true), "2027-03"),
+        (
+            with_text(hla(OWN, true), "medium", Some("HLA-B*58:01 negative"), "Misplaced text"),
+            "2027-04",
+        ),
+    ];
+    for (slug, first) in [("alex", [&old, &new]), ("sam", [&new, &old])] {
+        for (n, (fact, version)) in first.into_iter().chain(&later).enumerate() {
+            let mut doc = synthetic::sam_facts();
+            doc["subject"]["sample_id"] = json!(format!("{slug}-NEWEST-{n}"));
+            doc["provenance"]["db_versions"]["cpic"] = json!(version);
+            doc["facts"] = json!([fact]);
+            let name = "genome-facts.json";
+            let pid = fam.profile(slug);
+            synthetic::seed_genome(&mut c, &blobs, fam.household_id, pid, &doc, &[], name, None).await?;
+            if n == 0 {
+                continue;
+            }
+            let out = check_drug(&mut c, pid, "allopurinol", &all_scopes(), "en", None).await?;
+            assert_eq!(out["pgx"][0]["confidence"], "high", "{slug} {version}: {}", out["pgx"]);
+            assert_eq!(
+                file_texts(&out),
+                ["Newer text"],
+                "{slug} {version}: {}",
+                out["guidance"]
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A bare "Positive" or "Negative" in an entry speaks of the marker of its own fact. An entry for the opposite
+/// result or for another marker is not quoted.
+#[tokio::test]
+async fn a_bare_result_in_the_files_text_counts_for_its_own_marker() -> R {
+    for (present, own, opposite) in [(true, "Positive", "Negative"), (false, "Negative", "Positive")] {
+        let mut fact = with_text(hla(OWN, present), "medium", Some(own), "Own text");
+        fact["value"]["phenotype"] = json!(own);
+        let mut others = Vec::new();
+        for phenotype in [opposite.to_string(), format!("HLA-B*57:01 {}", own.to_lowercase())] {
+            let mut entry = fact["drug_guidance"][0].clone();
+            entry["phenotype"] = json!(phenotype);
+            entry["recommendation"] = json!("Other text");
+            others.push(entry);
+        }
+        let mut wrong = fact.clone();
+        wrong["drug_guidance"] = json!(others);
+        if let Some(all) = fact["drug_guidance"].as_array_mut() {
+            all.extend(others);
+        }
+        let (out, _) = allopurinol(&[fact]).await?;
+        assert_eq!(file_texts(&out), ["Own text"], "{own}: {}", out["guidance"]);
+        assert!(
+            !out["not_assessed"].to_string().contains("DPWG"),
+            "{own}: {}",
+            out["not_assessed"]
+        );
+        let (out, _) = allopurinol(&[wrong]).await?;
+        assert!(file_texts(&out).is_empty(), "{own}: {}", out["guidance"]);
+    }
+    Ok(())
+}

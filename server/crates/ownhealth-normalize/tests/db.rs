@@ -3779,6 +3779,44 @@ async fn past_job(
     .await?)
 }
 
+/// Issue 532: a start re-derives the results an older build stored before it knew whom a range is for,
+/// also when that build finished its own pass: release 1.0.6 (0.1.4), and a build of main between
+/// releases (0.1.9) with the same tables as this one. A result this version stored is left alone.
+#[tokio::test]
+async fn results_an_older_build_already_passed_are_queued_again_at_start() -> R {
+    let now = derivation_version();
+    let (_, tables) = now.split_once("+t").ok_or_else(|| anyhow::anyhow!("{now}"))?;
+    let main = format!("norm-0.1.9+t{tables}");
+    for (stored, done, expected) in [
+        ("norm-0.1.4+t00000000", false, 1),
+        ("norm-0.1.4+t00000000", true, 1),
+        (main.as_str(), false, 1),
+        (main.as_str(), true, 1),
+        (now.as_str(), false, 0),
+    ] {
+        let db = TestDb::new().await?;
+        let mut tx = db.pool.begin().await?;
+        let f = family(&mut tx).await?;
+        let mut n = row(&mut tx, &f, "Glucosa", "95", "mg/dL", Some("70 - 100")).await?;
+        n.observation.derivation_version = stored.into();
+        commit(&mut tx, &n, None).await?;
+        if done {
+            let alex = f.profile("alex");
+            let key = format!("normalize.rederive:{stored}:{alex}");
+            let job = past_job(&mut tx, alex, Some(&key), "done", 30, Some(20)).await?;
+            sqlx::query("update job set result = jsonb_build_object('derivation_version', $2::text) where id = $1")
+                .bind(job)
+                .bind(stored)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let queued = enqueue_outdated(&mut tx).await?;
+        assert_eq!(queued, expected, "stored by {stored}, its own pass done: {done}");
+        assert_eq!(enqueue_outdated(&mut tx).await?, 0, "queued twice for {stored}");
+    }
+    Ok(())
+}
+
 /// Issue 531: the re-derivation of a corrected sex at birth ran out of retries. The result keeps the
 /// flag of the old sex, under the current version, until a start queues the profile again. A repair
 /// that is lost too is queued again by the next start, and one that ran is not.
@@ -4097,5 +4135,72 @@ async fn test_rederive_never_publishes_an_implausible_value() -> R {
             .fetch_one(&mut *tx)
             .await?;
     assert_eq!(items, 2, "a run that holds only rows already listed adds no item");
+    Ok(())
+}
+
+/// Issue 532 for a printed range: a report that prints one for men only judges a man's result. Once the
+/// profile says female the limits stay and judge nothing; correcting it back judges the result again.
+#[tokio::test]
+async fn a_printed_range_for_another_sex_or_age_stays_and_judges_nothing() -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectivePrecision, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let pid = f.profile("alex");
+    let mut ids = Vec::new();
+    for (name, range, applies, sent_flag) in [
+        ("syntheticmenonly", "Men: <170", json!({"sex": "male"}), None),
+        (
+            "syntheticadultsonly",
+            "18-99 años: <170",
+            json!({"age_min": 18, "age_max": 99}),
+            None,
+        ),
+        // the report prints its own flag, which stands whether or not the range judges
+        ("syntheticflagged", "Men: <170", json!({"sex": "male"}), Some("H")),
+    ] {
+        let obs = ownhealth_core::observations::ObservationIn::from_json(json!({
+            "profile_id": pid, "printed_name": name, "printed_value": "185", "printed_unit": "mg/dL",
+            "printed_ref_range": range, "value_num": "185", "ref_high": "170", "ref_applies": applies,
+            "alias_group": name, "unit_ucum": "mg/dL", "interpretation": "H", "derivation_version": "v",
+            "effective_at": "2025-05-10T12:00:00Z", "printed_flag": sent_flag,
+        }))?;
+        let options = CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        };
+        let src = SrcRef::New(SrcIn::manual(Some(f.user("alex"))));
+        commit_observation(&mut tx, &obs, &src, options).await?;
+        ids.push((name, sent_flag));
+    }
+    for (sex, born, expected) in [
+        ("female", "2015-05-14", (None, true)),
+        ("male", "1979-05-14", (Some("H"), false)),
+        ("female", "2015-05-14", (None, true)),
+    ] {
+        sqlx::query("update profile set sex_at_birth = $2, birth_date = $3::date where id = $1")
+            .bind(pid)
+            .bind(sex)
+            .bind(born)
+            .execute(&mut *tx)
+            .await?;
+        for pass in ["first", "second"] {
+            ownhealth_normalize::rederive(&mut tx, Some(pid), None).await?;
+            for (name, sent_flag) in &ids {
+                let (flag, high, unfit): (Option<String>, Option<f64>, bool) = sqlx::query_as(
+                    "select interpretation, ref_high::float8, coalesce(ref_basis->'unfit' = 'true', false) \
+                     from observation where profile_id = $1 and printed_name = $2 and status = 'current'",
+                )
+                .bind(pid)
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await?;
+                assert_eq!(high, Some(170.0), "{name} as {sex}, {pass} pass: the limit is stored");
+                let expected = (expected.0.or(*sent_flag), expected.1);
+                assert_eq!((flag.as_deref(), unfit), expected, "{name} as {sex}, {pass} pass");
+            }
+        }
+    }
     Ok(())
 }
