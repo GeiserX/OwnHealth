@@ -3648,6 +3648,44 @@ async fn a_reviewed_unit_over_an_unreadable_code_survives_rederive() -> R {
     Ok(())
 }
 
+/// Issue 431: a placeholder a source sends as its unit code (`-`, `--`, `.`) is no code from the import
+/// through the review to re-derivation, so an INR keeps the unit its display gives, also when the
+/// reviewer corrects its value.
+#[tokio::test]
+async fn a_placeholder_code_is_no_code_from_import_to_rederive() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (reviewer, alex) = (fam.user("alex"), fam.profile("alex"));
+    let inr = |value: &str| {
+        (
+            Some("{INR}".to_string()),
+            value.parse::<Decimal>().ok(),
+            Some("{INR}".to_string()),
+        )
+    };
+    for (n, code) in ["-", "--", "."].into_iter().enumerate() {
+        for (edit, value) in [(None, "1.1"), (Some(json!({"value_num": "1.2"})), "1.2")] {
+            let id = format!("synthetic-inr-{n}-{}", edit.is_some());
+            let sent = json!({
+                "resourceType": "Observation", "id": id, "status": "final",
+                "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
+                "code": lab_coded("6301-6"),
+                "effectiveDateTime": format!("2026-05-1{n}T09:00:00+02:00"),
+                "valueQuantity": ucum(1.1, "INR", code),
+            });
+            let held = hold_reviewed_rows(&mut tx, &env, &fam, &id, "urn:labnorte", &sent).await?;
+            let row = review::accept(&mut tx, held[0].id, reviewer, edit.as_ref()).await?[0];
+            assert_eq!(canonical(&mut tx, row).await?, inr(value), "{code} accepted");
+            stale_flag(&mut tx, row).await?;
+            assert!(ownhealth_normalize::rederive(&mut tx, Some(alex), None).await? >= 1);
+            let successor = current_successor(&mut tx, row).await?;
+            assert_eq!(canonical(&mut tx, successor).await?, inr(value), "{code} derived again");
+        }
+    }
+    Ok(())
+}
+
 /// Run `sql` on row `id` with the triggers that keep rows immutable bypassed: a row as an older
 /// release stored it.
 async fn as_stored_before(conn: &mut PgConnection, sql: &'static str, id: Uuid) -> R {
