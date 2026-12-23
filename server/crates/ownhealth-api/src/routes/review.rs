@@ -18,7 +18,7 @@
 //! unknown id. So does a sync-gap alert on a profile the caller does not manage. A `document_id`
 //! filter on a document the caller cannot read lists nothing, as one on an unknown document does.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -35,8 +35,7 @@ use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
-    opens_document_in, opens_review_documents, record_replaced_read, rederive_row_withheld, shows_household_items,
-    visible,
+    opens_document_in, opens_review_documents, record_replaced_read, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -198,11 +197,11 @@ async fn item_out(
     }
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
         if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
-            payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+            payload.shift_remove(review::RECORD_SOURCE_ACCESS);
             let perm = item
                 .profile_id
                 .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
-            ownhealth_mcp::tools::change::settle_checks(conn, perm, payload).await?;
+            ownhealth_normalize::settle_change_checks(conn, perm, payload).await?;
         }
         if item.status == "accepted"
             && let Some(ids) = item.result_ids.as_deref()
@@ -214,11 +213,11 @@ async fn item_out(
             out.insert("result_ids".into(), json!(visible_ids));
         }
     } else {
-        show_held_judgement(conn, perms, item, &mut out).await?;
-        if let Some(perm) = item
+        let perm = item
             .profile_id
-            .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
-        {
+            .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
+        ownhealth_normalize::show_held_judgement(conn, perm, &mut out).await?;
+        if let Some(perm) = perm {
             record_replaced_read(conn, item, perm).await?;
         }
     }
@@ -309,253 +308,15 @@ async fn shown_payload_issuer(
     Ok(())
 }
 
-/// A result a review item holds (a candidate row, an amended report, each row an agent proposes) was
-/// judged as if no pregnancy were recorded, as a stored row is (issue 517). When a band for pregnancy
-/// could judge it, it is shown as a stored row is ([`ownhealth_normalize::show_judgements`]). A
-/// reviewer without read:sensitive for its category is shown it unassessed, with no range check, and
-/// without the reasons and the note that only a range check gave: the item reads the same whether or
-/// not a pregnancy is recorded (issue 432). Any other reviewer is shown it unassessed when a recorded
-/// pregnancy covers its date, with the check that says why. An agent's change to one record holds no
-/// judged result, only checks ([`ownhealth_mcp::tools::change::settle_checks`]).
-///
-/// A check that a held result repeats or contradicts an accepted one names that one, so it is shown only to
-/// a reviewer who may read it ([`show_held_match`], issues 550 and 551). A caller with no permission on the item's
-/// profile is shown none.
-async fn show_held_judgement(
-    conn: &mut PgConnection,
-    perms: &[Permission],
-    item: &ReviewItem,
-    out: &mut Map<String, Value>,
-) -> R<()> {
-    let perm = item
-        .profile_id
-        .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
-    let Some(payload) = out.get_mut("payload") else {
-        return Ok(());
-    };
-    let mut withheld = WithheldReasons::default();
-    let mut days = None;
-    if payload.get("observation").is_some_and(Value::is_object) {
-        show_held_row(conn, perm, payload, &mut days, &mut withheld).await?;
-    } else if let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut) {
-        for row in rows {
-            show_held_row(conn, perm, row, &mut days, &mut withheld).await?;
-        }
-    }
-    if !withheld.any {
-        return Ok(());
-    }
-    if !withheld.failed
-        && let Some(why_not) = payload.get_mut("why_not").and_then(Value::as_array_mut)
-    {
-        why_not.retain(|why| why.as_str() != Some("a check failed"));
-    }
-    if let Some(reasons) = out.get_mut("reasons").and_then(Value::as_array_mut) {
-        reasons.retain(|reason| {
-            reason
-                .as_str()
-                .is_none_or(|reason| !withheld.dropped.contains(reason) || withheld.kept.contains(reason))
-        });
-        for reason in withheld.added {
-            if !reasons.contains(&json!(reason)) {
-                reasons.push(json!(reason));
-                // in the order a proposal is stored with, so the place of a reason tells nothing
-                reasons.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// The reasons of a held item as its card shows them to `perm`, for a view that lists them without the card.
 pub(super) async fn shown_reasons(conn: &mut PgConnection, perm: &Permission, item: &ReviewItem) -> R<Vec<String>> {
     let mut out = Map::new();
     out.insert("payload".into(), item.payload.clone());
     out.insert("reasons".into(), json!(item.reasons));
-    show_held_judgement(conn, std::slice::from_ref(perm), item, &mut out).await?;
+    let reader = Some(perm).filter(|perm| item.profile_id == Some(perm.profile.id));
+    ownhealth_normalize::show_held_judgement(conn, reader, &mut out).await?;
     let reasons = out.get("reasons").and_then(Value::as_array).into_iter().flatten();
     Ok(reasons.filter_map(Value::as_str).map(String::from).collect())
-}
-
-/// What the results of one item leave of its reasons once range checks are withheld from a reviewer:
-/// the reasons only a withheld range check gave (`dropped`), those another failed check gives
-/// (`kept`), whether one of those failed at all, and the reasons of the checks added for this reviewer.
-#[derive(Default)]
-struct WithheldReasons {
-    any: bool,
-    dropped: BTreeSet<String>,
-    kept: BTreeSet<String>,
-    added: BTreeSet<String>,
-    failed: bool,
-}
-
-/// [`show_held_judgement`] for one held result: `row` has its `observation` and its `checks`. `days`
-/// are the recorded pregnancies, read once for the item and only for a reviewer who may read them.
-async fn show_held_row(
-    conn: &mut PgConnection,
-    perm: Option<&Permission>,
-    row: &mut Value,
-    days: &mut Option<ownhealth_normalize::PregnantDays>,
-    withheld: &mut WithheldReasons,
-) -> R<()> {
-    let date = ownhealth_core::review::payload_date(row);
-    let Some(row) = row.as_object_mut() else {
-        return Ok(());
-    };
-    ownhealth_core::review::settle_legacy_checks(row);
-    // whether the result is shown unassessed, and whether a recorded pregnancy is why
-    let (mut withhold, mut covered) = (false, false);
-    if let Some(perm) = perm
-        && let Some(observation) = row.get_mut("observation").and_then(Value::as_object_mut)
-    {
-        let category = observation
-            .get("category")
-            .and_then(Value::as_str)
-            .unwrap_or("laboratory");
-        let reads_sensitive = perm.may_read_sensitive(ownhealth_core::observations::category_scope(category));
-        let basis: Option<ownhealth_normalize::RefBasis> = observation
-            .get("ref_basis")
-            .and_then(|basis| serde_json::from_value(basis.clone()).ok());
-        let banded = ownhealth_normalize::pregnancy_band_could_judge(
-            observation.get("printed_ref_range").and_then(Value::as_str),
-            basis.as_ref(),
-            perm.profile.sex_at_birth.as_deref(),
-        );
-        if banded && reads_sensitive {
-            if days.is_none() {
-                *days = Some(ownhealth_normalize::PregnantDays::load(&mut *conn, perm.profile.id, None).await?);
-            }
-            if date.is_some_and(|date| days.as_ref().is_some_and(|days| days.covers(date))) {
-                let flag = ownhealth_normalize::unjudged_flag(
-                    basis.as_ref(),
-                    observation.get("printed_flag").and_then(Value::as_str),
-                );
-                ownhealth_normalize::withhold_held_assessment(observation);
-                observation.insert("interpretation".into(), json!(flag));
-                (withhold, covered) = (true, true);
-            }
-        } else if banded {
-            ownhealth_normalize::withhold_held_assessment(observation);
-            withhold = true;
-        }
-    }
-    withheld.any |= withhold;
-    show_held_match(&mut *conn, perm, row, withheld).await?;
-    // the checks that tell how the range judged an unassessed result go, with the reasons only they
-    // gave; every other failed check of the item keeps its reason
-    if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
-        checks.retain(|check| {
-            let range = withhold && ownhealth_normalize::check_tells_judgement(check);
-            if check.get("ok").and_then(Value::as_bool) != Some(true) {
-                let reason = check
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .filter(|reason| !reason.is_empty())
-                    .map(str::to_string);
-                if range {
-                    withheld.dropped.extend(reason);
-                } else {
-                    withheld.failed = true;
-                    withheld.kept.extend(reason);
-                }
-            }
-            !range
-        });
-        if covered {
-            let why = ownhealth_normalize::pregnancy_unjudged_check();
-            withheld.failed = true;
-            withheld.kept.extend(why.reason.clone());
-            checks.push(serde_json::to_value(why).map_err(Error::from)?);
-        }
-    }
-    Ok(())
-}
-
-/// Which stored result a held row is said to repeat or contradict: one this reviewer may read. A row whose own
-/// checks do not tell of all its matches holds them all, the one that counts first
-/// ([`ownhealth_core::review::HIDDEN_CHECKS`]). When the reviewer may not read all its own checks tell of, or
-/// the first match is not among them (an agent was not told of it), the first readable one is shown in place of
-/// them, so the row reads as if no other were on file. A match always comes after the other checks: its place
-/// must not tell what the agent was told.
-///
-/// A row a PDF import held has one check for each result it matches
-/// ([`ownhealth_core::review::STORED_MATCHES`]): every reviewer is shown those of the results they may read, in
-/// place of the row's own. Neither field itself ever shows.
-async fn show_held_match(
-    conn: &mut PgConnection,
-    perm: Option<&Permission>,
-    row: &mut Map<String, Value>,
-    withheld: &mut WithheldReasons,
-) -> R<()> {
-    let all = row.shift_remove(review::HIDDEN_CHECKS);
-    let all = all.as_ref().and_then(Value::as_array);
-    let stored = row.shift_remove(review::STORED_MATCHES);
-    let stored = stored.as_ref().and_then(Value::as_array);
-    let Some(checks) = row.get("checks").and_then(Value::as_array) else {
-        return Ok(());
-    };
-    let matches =
-        |check: &Value| check["ok"] != true && check["name"].as_str().is_some_and(ownhealth_normalize::matches_result);
-    let told: Vec<Value> = checks.iter().filter(|check| matches(check)).cloned().collect();
-    let observation = row.get("observation").unwrap_or(&Value::Null);
-    let mut shown = Vec::new();
-    if let Some(perm) = perm {
-        // a check that names no result is not among the stored ones: it keeps its own rule
-        let unnamed = told
-            .iter()
-            .filter(|check| stored.is_none() || ownhealth_normalize::matched_observation(check).is_none());
-        for check in stored.into_iter().flatten().chain(unnamed) {
-            if match_readable(&mut *conn, perm, observation, check).await? {
-                shown.push(check.clone());
-            }
-        }
-        if stored.is_none()
-            && let Some(all) = all
-            && (shown.len() < told.len() || all.first() != told.first())
-        {
-            shown.clear();
-            for check in all {
-                if match_readable(&mut *conn, perm, observation, check).await? {
-                    shown.push(check.clone());
-                    break;
-                }
-            }
-        }
-        // shown only because of emergency access: that is a use of it, also when the row itself is not
-        if perm.emergency.is_some() {
-            let own = perm.own_only();
-            for check in &shown {
-                if !match_readable(&mut *conn, &own, observation, check).await? {
-                    perm.read_scopes();
-                    break;
-                }
-            }
-        }
-    }
-    if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
-        checks.retain(|check| !matches(check));
-        checks.extend(shown.iter().cloned());
-    }
-    if shown == told {
-        return Ok(());
-    }
-    let reasons = |checks: &[Value]| -> Vec<String> {
-        let reasons = checks.iter().filter_map(|check| check["reason"].as_str());
-        reasons.filter(|reason| !reason.is_empty()).map(String::from).collect()
-    };
-    withheld.any = true;
-    withheld.dropped.extend(reasons(&told));
-    withheld.added.extend(reasons(&shown));
-    Ok(())
-}
-
-/// Whether `perm` may be shown a check of a held row that tells of a stored result: the one it names, or, from
-/// an import that did not name it yet, every one it can be about.
-async fn match_readable(conn: &mut PgConnection, perm: &Permission, observation: &Value, check: &Value) -> R<bool> {
-    Ok(match ownhealth_normalize::matched_observation(check) {
-        Some(id) => ownhealth_normalize::observations_readable(conn, perm, &[id]).await?,
-        None => ownhealth_normalize::unnamed_match_readable(conn, perm, observation, check).await?,
-    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -646,11 +407,11 @@ async fn enrich_rederive_rows(
     // a row a band for pregnancy could judge is read unassessed by a reader without read:sensitive
     // (issue 432): the flag and bounds a re-derivation of it changed are no more shown to that
     // reader than the row's own are, pregnant or not. The same rule hides an item with no entry left
-    // to show ([`rederive_row_withheld`])
+    // to show ([`ownhealth_normalize::rederive_row_withheld`])
     let by_id: HashMap<Uuid, RederiveObsRow> = fetched
         .into_iter()
         .filter(|r| {
-            !rederive_row_withheld(
+            !ownhealth_normalize::rederive_row_withheld(
                 perm,
                 r.is_sensitive,
                 r.printed_ref_range.as_deref(),

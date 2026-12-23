@@ -2268,11 +2268,12 @@ async fn profile_export_leaves_a_result_a_pregnancy_covers_unjudged() -> R {
     Ok(())
 }
 
-/// Issues 550 and 551: a held row keeps every stored result it matches for the review card alone, which judges
-/// each by who asks. The archive holds the row without that list.
+/// Issues 550, 551 and 559: a held row keeps every stored result it matches in lists that never go out under their
+/// own name. The archive judges each match by who asks, as the review card does.
 #[tokio::test]
 async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
-    use ownhealth_core::review::{ReviewItemIn, create_item};
+    use ownhealth_core::review::{HIDDEN_CHECKS, ReviewItemIn, STORED_MATCHES, create_item};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
     let blobs = BlobStore::new(dir.path())?;
@@ -2282,10 +2283,13 @@ async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
     let other = json!([{"name": "conflict", "ok": false, "reason": "conflict",
                         "detail": "another document holds 123.45 for this date"}]);
     for (kind, payload) in [
-        ("candidate_row", json!({"checks": [], "stored_matches": other})),
+        (
+            "candidate_row",
+            json!({"observation": {}, "checks": [], "stored_matches": other}),
+        ),
         (
             "agent_proposal",
-            json!({"rows": [{"printed_name": "Synthetic", "hidden_checks": other}]}),
+            json!({"rows": [{"printed_name": "Synthetic", "checks": [], "hidden_checks": other}]}),
         ),
     ] {
         let item = ReviewItemIn {
@@ -2297,13 +2301,24 @@ async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
         };
         create_item(&mut c, &item).await?;
     }
-    let mut out = Cursor::new(Vec::new());
-    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
-    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
-    let items = ndjson(&read(&mut zip, "ownhealth/review_item.ndjson")?)?;
-    assert_eq!(items.len(), 2, "{items:?}");
-    assert!(!json!(items).to_string().contains("123.45"), "{items:?}");
-    assert!(json!(items).to_string().contains("Synthetic"), "{items:?}");
+    let no_labs = ExportReach {
+        sensitive_labs: false,
+        ..ExportReach::FULL
+    };
+    for (reach, told) in [(ExportReach::FULL, true), (no_labs, false)] {
+        let mut out = Cursor::new(Vec::new());
+        export_profile_for(&mut c, &blobs, pid, &mut out, "zip", reach).await?;
+        let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+        let items = ndjson(&read(&mut zip, "ownhealth/review_item.ndjson")?)?;
+        assert_eq!(items.len(), 2, "{items:?}");
+        let items = json!(items).to_string();
+        assert!(
+            !items.contains(HIDDEN_CHECKS) && !items.contains(STORED_MATCHES),
+            "{items}"
+        );
+        assert_eq!(items.contains("123.45"), told, "{items}");
+        assert!(items.contains("Synthetic"), "{items}");
+    }
     Ok(())
 }
 

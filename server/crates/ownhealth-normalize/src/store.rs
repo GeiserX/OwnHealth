@@ -1,6 +1,8 @@
 //! The parts of `normalize/__init__.py` that read or write the database: `normalize_row` with its
 //! duplicate check, household aliases, `rederive` and its job.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
@@ -21,6 +23,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
+use crate::held::ResultReader;
 use crate::text::{AGE_KEYS, Age, is_literal_result, looks_like_range, py_repr};
 use crate::units::UnitInput;
 use crate::{
@@ -560,14 +563,14 @@ pub fn matched_observation(check: &Value) -> Option<Uuid> {
 /// for an `edition` check, nothing says which result was meant: only a reader of every result of the category
 /// is shown it. That holds for "the original report has no stored result" too, which would otherwise tell by
 /// its absence that there is one.
-pub async fn unnamed_match_readable(
+pub async fn unnamed_match_readable<R: ResultReader>(
     conn: &mut PgConnection,
-    reader: &Permission,
+    reader: &R,
     observation: &Value,
     check: &Value,
 ) -> Result<bool> {
     let category = observation["category"].as_str().unwrap_or("laboratory");
-    let reads_all = reader.may_read_sensitive(ownhealth_core::observations::category_scope(category));
+    let reads_all = reader.reads_sensitive(ownhealth_core::observations::category_scope(category));
     if check["name"] == "edition" {
         return Ok(reads_all);
     }
@@ -582,7 +585,7 @@ pub async fn unnamed_match_readable(
         "select id from observation where profile_id = $1 and alias_group = $2 \
          and abs((effective_at at time zone 'UTC')::date - ($3 at time zone 'UTC')::date) <= 1",
     )
-    .bind(reader.profile.id)
+    .bind(reader.profile_id())
     .bind(group)
     .bind(at)
     .fetch_all(&mut *conn)
@@ -595,29 +598,45 @@ pub async fn unnamed_match_readable(
 
 /// Whether `reader` may read all of these results of the profile, each in its later versions too: one marked
 /// sensitive since is sensitive.
-pub async fn observations_readable(conn: &mut PgConnection, reader: &Permission, ids: &[Uuid]) -> Result<bool> {
+pub async fn observations_readable<R: ResultReader>(conn: &mut PgConnection, reader: &R, ids: &[Uuid]) -> Result<bool> {
+    Ok(unreadable_observations(conn, reader, ids).await?.is_empty())
+}
+
+/// Those of these results that `reader` may not read ([`observations_readable`]), an unknown one among them.
+pub async fn unreadable_observations<R: ResultReader>(
+    conn: &mut PgConnection,
+    reader: &R,
+    ids: &[Uuid],
+) -> Result<HashSet<Uuid>> {
     if ids.is_empty() {
-        return Ok(true);
+        return Ok(HashSet::new());
     }
     let versions: Vec<(Uuid, Uuid, String, Vec<String>)> = sqlx::query_as(
         "with recursive version as ( \
-           select id, profile_id, category, sensitivity from observation where id = any($1) \
-           union select o.id, o.profile_id, o.category, o.sensitivity \
+           select id as named, id, profile_id, category, sensitivity from observation where id = any($1) \
+           union select v.named, o.id, o.profile_id, o.category, o.sensitivity \
            from observation o join version v on o.supersedes = v.id) \
-         select id, profile_id, category, sensitivity from version",
+         select named, profile_id, category, sensitivity from version",
     )
     .bind(ids)
     .fetch_all(conn)
     .await?;
-    Ok(ids.iter().all(|id| versions.iter().any(|(version, ..)| version == id))
-        && versions.iter().all(|(_, profile, category, sensitivity)| {
-            *profile == reader.profile.id && may_compare(reader, category, sensitivity)
-        }))
+    let known: HashSet<Uuid> = versions.iter().map(|(named, ..)| *named).collect();
+    let mut unreadable: HashSet<Uuid> = ids.iter().copied().filter(|id| !known.contains(id)).collect();
+    unreadable.extend(
+        versions
+            .into_iter()
+            .filter(|(_, profile, category, sensitivity)| {
+                *profile != reader.profile_id() || !may_compare(reader, category, sensitivity)
+            })
+            .map(|(named, ..)| named),
+    );
+    Ok(unreadable)
 }
 
-fn may_compare(reader: &Permission, category: &str, sensitivity: &[String]) -> bool {
+fn may_compare<R: ResultReader>(reader: &R, category: &str, sensitivity: &[String]) -> bool {
     let scope = ownhealth_core::observations::category_scope(category);
-    reader.has(scope) && (sensitivity.is_empty() || reader.may_read_sensitive(scope))
+    reader.reads(scope) && (sensitivity.is_empty() || reader.reads_sensitive(scope))
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.

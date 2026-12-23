@@ -567,7 +567,7 @@ async fn prepare(
                     input.unassessed_checks.clone()
                 },
                 // the card can only follow the pregnancies of a date the proposal says
-                stored: if change::change_date(Some(fields), Some(&before)).is_some() {
+                stored: if ownhealth_normalize::change_date(Some(fields), Some(&before)).is_some() {
                     input.pregnancy_checks
                 } else {
                     actual.clone()
@@ -988,7 +988,7 @@ async fn observation_input(
     } else {
         unassessed_checks.clone()
     };
-    let pregnant = change::pregnancy_covers(conn, ctx.permission, timing.calendar_date()).await?;
+    let pregnant = ownhealth_normalize::pregnancy_covers(conn, ctx.permission, timing.calendar_date()).await?;
     Ok(ObservationInput {
         observation: obs,
         timing,
