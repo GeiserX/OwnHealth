@@ -130,6 +130,22 @@ impl Env {
         .execute(&mut *c)
         .await?;
         self.old_entries("lucia", hidden).await?;
+        // a daily state of an older version, with the number of hidden results and the hash over it
+        let n = 2 * i32::from(hidden);
+        let state = json!({"state_hash": format!("sha256:0{n}"), "withheld": if hidden {
+            json!({"sensitive": n, "minor_rule": n})
+        } else {
+            Value::Null
+        }});
+        sqlx::query(
+            "insert into state_snapshot (profile_id, as_of, rules_version, rules_sha256, derivation_version, \
+             state_hash, body) values ($1, '2026-05-01', 'test', '\\x00', 'test', decode($2, 'hex'), $3)",
+        )
+        .bind(lucia)
+        .bind(format!("0{n}"))
+        .bind(state)
+        .execute(&mut *c)
+        .await?;
         if !hidden {
             return Ok(());
         }
@@ -193,6 +209,34 @@ impl Env {
         let status = res.status();
         let body = to_bytes(res.into_body(), 1 << 24).await?;
         Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+    }
+
+    /// The ZIP archive of the person as the guardian gets it: the rows of each file, and what the manifest counts.
+    async fn archive(&self, slug: &str) -> anyhow::Result<Vec<(String, Vec<Value>)>> {
+        let mut c = self.db.pool.acquire().await?;
+        let secret = sessions::create_session(&mut c, self.fam.user("alex"), None, None, "passkey").await?;
+        drop(c);
+        let req = Request::post(format!("/api/profiles/{slug}/export"))
+            .header("cookie", format!("{}={secret}", sessions::COOKIE))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"fmt": "zip"}).to_string()))?;
+        let res = self.app.clone().oneshot(req).await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        let zip = to_bytes(res.into_body(), 1 << 26).await?;
+        let mut out = Vec::new();
+        for (name, body) in ownhealth_auth::testing::unzip(&zip)? {
+            if name.ends_with(".ndjson") {
+                let rows: Result<Vec<Value>, _> = String::from_utf8(body)?.lines().map(serde_json::from_str).collect();
+                out.push((name, rows?));
+            } else if name == "export-manifest.json" {
+                let manifest: Value = serde_json::from_slice(&body)?;
+                let said = ["counts", "left_out", "missing_blobs"].map(|k| manifest[k].clone());
+                out.push((name, said.to_vec()));
+            } else {
+                out.push((name, vec![]));
+            }
+        }
+        Ok(out)
     }
 
     /// The words of the person's open ClinVar alerts in the inbox. The counts say the same number.
@@ -339,7 +383,8 @@ impl Env {
         Ok(out)
     }
 
-    /// What the app tells the guardian about the person's failed import: the job, the inbox and the item.
+    /// What the app tells the guardian about the person's failed import: the job, the inbox, the item and the
+    /// archive.
     async fn import_errors(&self, slug: &str) -> anyhow::Result<Vec<String>> {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let (_, jobs) = self.app("alex", None, "/api/jobs").await?;
@@ -349,7 +394,15 @@ impl Env {
         let (_, one) = self
             .app("alex", None, &format!("/api/review/{}", text(&item["id"])))
             .await?;
+        let archive = self.archive(slug).await?;
+        let items = archive.iter().find(|(file, _)| file == "ownhealth/review_item.ndjson");
+        let mut items = items.iter().flat_map(|(_, rows)| rows);
+        let stored = items
+            .find(|row| row["kind"] == "job_failed")
+            .cloned()
+            .unwrap_or_default();
         Ok(vec![
+            text(&stored["payload"]["error"]),
             text(&jobs["jobs"][0]["last_error"]),
             text(&item["payload"]["error"]),
             text(&one["payload"]["error"]),
@@ -556,6 +609,14 @@ impl Env {
             let r = genome::restore_finding(rt, &who, "lucia", &id, Uuid::nil()).await;
             out.push((format!("restore {what}"), json!(format!("{r:?}"))));
         }
+        // the archive, twice: the second one also holds the log entry of the first
+        for time in ["first", "second"] {
+            for (file, rows) in self.archive("lucia").await? {
+                let mut rows: Vec<String> = rows.into_iter().map(|row| stored_words(row).to_string()).collect();
+                rows.sort();
+                out.push((format!("{time} archive {file}"), json!(rows)));
+            }
+        }
         // the import of the file, and what its retraction names: last, because the file is gone after it
         let doc: String =
             sqlx::query_scalar("select result->>'document_id' from job where kind = 'import.genome_facts'")
@@ -626,6 +687,14 @@ fn hidden_id(gene: &str) -> String {
     let own = |f: &&Value| f["gene"] == gene;
     let fact = facts["facts"].as_array().into_iter().flatten().find(own);
     fact.and_then(|f| f["id"].as_str()).unwrap_or_default().to_string()
+}
+
+/// A stored row without what differs between any two databases, in every column.
+fn stored_words(row: Value) -> Value {
+    let own = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9-]{10}T[0-9:.]{8,}(Z|[+-][0-9:]{5})|[0-9a-f]{64}";
+    let text = same_words(row).to_string();
+    let text = Regex::new(own).map_or(text.clone(), |r| r.replace_all(&text, "own").into_owned());
+    serde_json::from_str(&text).unwrap_or_default()
 }
 
 /// The answer without what differs between any two databases: row ids, source ids and times.
@@ -714,7 +783,7 @@ async fn a_failed_import_of_a_child_names_no_single_fact() -> R {
 
     let e = env().await?;
     let stored = e.failed_import("alex", synthetic::alex_facts(), "CYP2C19").await?;
-    assert_eq!(e.import_errors("alex").await?, [stored.clone(), stored.clone(), stored]);
+    assert_eq!(e.import_errors("alex").await?, vec![stored; 4]);
     Ok(())
 }
 

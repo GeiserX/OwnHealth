@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 
 /// The agent tools and pages whose answer holds genome results, alone or among other data. A tool or route with
 /// `genome` in its name is one too, as is every resource an agent reads and every source opened by its id.
-const ANSWERS_WITH_GENOME: [&str; 8] = [
+const ANSWERS_WITH_GENOME: [&str; 9] = [
     "check_drug",
     "get_health_status",
     "get_source",
@@ -26,6 +26,8 @@ const ANSWERS_WITH_GENOME: [&str; 8] = [
     "GET /api/profiles/{p}/drug-check",
     "GET /api/profiles/{p}/status",
     "POST /api/profiles/{p}/summary.pdf",
+    // an archive: how many rows and bytes it held
+    "POST /api/profiles/export",
 ];
 
 /// A log entry of a minor as it shows (#561). The entries are from every version of the app, and an old one can

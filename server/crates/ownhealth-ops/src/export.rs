@@ -42,7 +42,7 @@ mod review_items;
 mod withheld;
 
 use review_items::{Caller, Items, without_internal_fields};
-use withheld::Withheld;
+use withheld::{Withheld, shown_for_a_minor};
 
 pub const FORMAT: &str = "ownhealth.export/v1";
 pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
@@ -594,8 +594,8 @@ impl ExportReach {
         }
     }
 
-    /// Whether the caller may know how many sensitive facts a read left out. A minor's genome findings
-    /// have a count of their own (`minor_rule`), which the app shows too.
+    /// Whether the caller may know how many sensitive facts a read left out. The minor rule decides about a
+    /// minor's genome findings (`shown_for_a_minor`).
     fn counts_sensitive(self) -> bool {
         ExportReach {
             sensitive_genome: self.sensitive_genome || self.minor,
@@ -1576,6 +1576,13 @@ pub async fn export_profile_for<W: Write + Seek>(
             } else {
                 Some(row)
             };
+            let row = row.map(|row| {
+                if reach.minor {
+                    shown_for_a_minor(table, row)
+                } else {
+                    row
+                }
+            });
             let Some(mut row) = row.and_then(|row| withheld.raw_row(table, row)) else {
                 continue;
             };
