@@ -499,12 +499,83 @@ impl JudgingContext {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, false, false, None, None, false).await
+    let (normalized, _) = normalize_with_previous(conn, row, None, None, None, false, false, None, None, false).await?;
+    Ok(normalized)
+}
+
+/// [`normalize_row`] for a row an agent proposes. The checks compare it only with the results `reader`
+/// may read. The second list is for the reviewer (issue 550): the checks for all the results the row
+/// matches, the one that counts first. A reviewer is told of the first one they may read, as if no other were on
+/// file. It is empty when the row matches nothing else than what `reader` is told of.
+pub async fn normalize_proposed_row(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    reader: &Permission,
+) -> Result<(Normalized, Vec<Check>)> {
+    let (mut normalized, matches) =
+        normalize_with_previous(conn, row, None, None, None, false, false, None, None, false).await?;
+    let Some(at) = normalized.checks.iter().position(|check| compares(&check.name)) else {
+        return Ok((normalized, Vec::new()));
+    };
+    let shown = first_readable(&matches, Some(reader));
+    normalized.checks.retain(|check| !compares(&check.name));
+    let known = shown.iter().len();
+    normalized.checks.splice(at..at, shown);
+    let for_reviewer = if matches.len() == known {
+        Vec::new()
+    } else {
+        matches.into_iter().map(|found| found.check).collect()
+    };
+    Ok((normalized, for_reviewer))
+}
+
+/// Whether a check of this name compares a row with the accepted results.
+fn compares(name: &str) -> bool {
+    matches!(name, "duplicate" | "conflict")
+}
+
+/// The accepted result a stored `duplicate` or `conflict` check names, in the detail [`accepted_matches`] gives it.
+pub fn matched_observation(check: &Value) -> Option<Uuid> {
+    if !check["name"].as_str().is_some_and(compares) {
+        return None;
+    }
+    check["detail"]
+        .as_str()?
+        .split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+        .find_map(|word| Uuid::parse_str(word).ok())
+}
+
+/// Whether `reader` may read all of these results of the profile, each in its later versions too: one marked
+/// sensitive since is sensitive.
+pub async fn observations_readable(conn: &mut PgConnection, reader: &Permission, ids: &[Uuid]) -> Result<bool> {
+    if ids.is_empty() {
+        return Ok(true);
+    }
+    let versions: Vec<(Uuid, Uuid, String, Vec<String>)> = sqlx::query_as(
+        "with recursive version as ( \
+           select id, profile_id, category, sensitivity from observation where id = any($1) \
+           union select o.id, o.profile_id, o.category, o.sensitivity \
+           from observation o join version v on o.supersedes = v.id) \
+         select id, profile_id, category, sensitivity from version",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+    Ok(ids.iter().all(|id| versions.iter().any(|(version, ..)| version == id))
+        && versions.iter().all(|(_, profile, category, sensitivity)| {
+            *profile == reader.profile.id && may_compare(reader, category, sensitivity)
+        }))
+}
+
+fn may_compare(reader: &Permission, category: &str, sensitivity: &[String]) -> bool {
+    let scope = ownhealth_core::observations::category_scope(category);
+    reader.has(scope) && (sensitivity.is_empty() || reader.may_read_sensitive(scope))
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, None, true, false, None, None, false).await
+    let (normalized, _) = normalize_with_previous(conn, row, None, None, None, true, false, None, None, false).await?;
+    Ok(normalized)
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -622,7 +693,7 @@ pub async fn normalize_correction_edited(
     corrected_value: Option<ParsedValue>,
     loinc_edited: bool,
 ) -> Result<Normalized> {
-    normalize_with_previous(
+    let (normalized, _) = normalize_with_previous(
         conn,
         row,
         Some(previous),
@@ -634,7 +705,8 @@ pub async fn normalize_correction_edited(
         None,
         false,
     )
-    .await
+    .await?;
+    Ok(normalized)
 }
 
 /// Normalize a row a structured source sent (FHIR): its value and its numeric reference bounds are
@@ -666,7 +738,7 @@ pub async fn normalize_received_row_with_facts(
         text_code: received.value_code.clone(),
         reason: printed.reason,
     };
-    normalize_with_previous(
+    let (normalized, _) = normalize_with_previous(
         conn,
         row,
         None,
@@ -678,9 +750,11 @@ pub async fn normalize_received_row_with_facts(
         reviewer,
         reproductive_facts,
     )
-    .await
+    .await?;
+    Ok(normalized)
 }
 
+/// The normalized row, and every accepted result it matches ([`accepted_matches`]).
 #[allow(clippy::too_many_arguments)]
 async fn normalize_with_previous(
     conn: &mut PgConnection,
@@ -693,7 +767,7 @@ async fn normalize_with_previous(
     unit_ucum: Option<&str>,
     reviewer: Option<&Permission>,
     reproductive_facts: bool,
-) -> Result<Normalized> {
+) -> Result<(Normalized, Vec<AcceptedMatch>)> {
     // a regional tag (`es-ES`, `es-419`) reads as its language, as the judge and rederive read it
     let row = &RowIn {
         lang: known_lang(Some(row.lang)),
@@ -956,7 +1030,8 @@ async fn normalize_with_previous(
         Some(old) if same_instant(row.timing, old) => fhir_timing(&mut *conn, old.id).await?,
         _ => false,
     };
-    checks.extend(duplicates(&mut *conn, row, &derived, &pv, fhir, reviewer).await?);
+    let matches = accepted_matches(&mut *conn, row, &derived, &pv, fhir).await?;
+    checks.extend(first_readable(&matches, reviewer));
     let mut basis = resolved.basis().clone();
     if keep_prev_identity {
         basis.keep_identity = true;
@@ -1003,7 +1078,7 @@ async fn normalize_with_previous(
         let value_unit = crate::units::unit_of(prev_source_ucum.as_deref(), row.printed_unit);
         derive_canonical_fields(&mut observation, value_unit)?;
     }
-    Ok(Normalized { observation, checks })
+    Ok((Normalized { observation, checks }, matches))
 }
 
 #[derive(sqlx::FromRow)]
@@ -1020,6 +1095,23 @@ struct Accepted {
     document_id: Option<Uuid>,
     category: String,
     sensitivity: Vec<String>,
+}
+
+/// The check for an accepted result that a row repeats or contradicts, with what says who may read that result.
+struct AcceptedMatch {
+    check: Check,
+    category: String,
+    sensitivity: Vec<String>,
+}
+
+impl AcceptedMatch {
+    fn new(name: &str, detail: String, accepted: Accepted) -> Self {
+        Self {
+            check: fail(name, name, detail),
+            category: accepted.category,
+            sensitivity: accepted.sensitivity,
+        }
+    }
 }
 
 /// True when two units read on one scale: the same UCUM code, or codes of one dimension that convert
@@ -1041,15 +1133,15 @@ fn blank(s: &Option<String>) -> Option<&str> {
 /// One fact from two sources (architecture.md, dedup): same alias group and collection, equal value, the
 /// same comparator and the same method (both empty counts as equal), from another source. A direct
 /// and a calculated LDL are two analytes, not a conflict; `<5` beside `5` is a conflict; rows of one
-/// source are never merged.
-async fn duplicates(
+/// source are never merged. The match that counts comes first: a duplicate, else a conflict, else a
+/// result this one cannot be compared with.
+async fn accepted_matches(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
     derived: &Derived,
     pv: &ParsedValue,
     fhir: bool,
-    reviewer: Option<&Permission>,
-) -> Result<Vec<Check>> {
+) -> Result<Vec<AcceptedMatch>> {
     let (profile_id, effective_at, document_id) = (row.profile_id, row.timing.at(), row.document_id);
     // Two exact FHIR times match only by instant, also after a correction kept a FHIR row's instant
     // (the chain below, as `fhir_timing` reads it for the incoming row). Other sources also match by
@@ -1097,15 +1189,8 @@ async fn duplicates(
         return Ok(Vec::new());
     }
     let tolerance = Decimal::new(1, 6);
-    let mut conflict: Option<Uuid> = None;
-    let mut uncertain: Option<Uuid> = None;
-    for r in &rows {
-        if let Some(permission) = reviewer {
-            let scope = ownhealth_core::observations::category_scope(&r.category);
-            if !permission.has(scope) || (!r.sensitivity.is_empty() && !permission.may_read_sensitive(scope)) {
-                continue;
-            }
-        }
+    let (mut same, mut conflicts, mut uncertain) = (Vec::new(), Vec::new(), Vec::new());
+    for r in rows {
         if blank(&r.method) != blank(&derived.method) {
             continue;
         }
@@ -1134,7 +1219,11 @@ async fn duplicates(
             _ => false,
         });
         if pair.is_none() && pv.value.is_some() && (r.value_num.is_some() || r.value_canonical.is_some()) {
-            uncertain = uncertain.or(Some(r.id));
+            let detail = format!(
+                "another value for this analyte and day is accepted in a unit this one cannot be compared with ({})",
+                r.id
+            );
+            uncertain.push(AcceptedMatch::new("conflict", detail, r));
             continue;
         }
         let same_code = pv
@@ -1145,29 +1234,24 @@ async fn duplicates(
             if document_id.is_some() && r.document_id == document_id {
                 continue; // the same source twice: never merged
             }
-            return Ok(vec![fail(
-                "duplicate",
-                "duplicate",
-                format!("the same value is already accepted as observation {}", r.id),
-            )]);
+            let detail = format!("the same value is already accepted as observation {}", r.id);
+            same.push(AcceptedMatch::new("duplicate", detail, r));
+            continue;
         }
-        conflict = conflict.or(Some(r.id));
+        let detail = format!("another value for this analyte and day is accepted ({})", r.id);
+        conflicts.push(AcceptedMatch::new("conflict", detail, r));
     }
-    Ok(match (conflict, uncertain) {
-        (Some(id), _) => vec![fail(
-            "conflict",
-            "conflict",
-            format!("another value for this analyte and day is accepted ({id})"),
-        )],
-        (None, Some(id)) => vec![fail(
-            "conflict",
-            "conflict",
-            format!(
-                "another value for this analyte and day is accepted in a unit this one cannot be compared with ({id})"
-            ),
-        )],
-        (None, None) => Vec::new(),
-    })
+    same.extend(conflicts);
+    same.extend(uncertain);
+    Ok(same)
+}
+
+/// The check that counts for `reader`, or for a reader of every result: the first one of a result it may read.
+fn first_readable(matches: &[AcceptedMatch], reader: Option<&Permission>) -> Option<Check> {
+    matches
+        .iter()
+        .find(|found| reader.is_none_or(|reader| may_compare(reader, &found.category, &found.sensitivity)))
+        .map(|found| found.check.clone())
 }
 
 // -------------------------------------------------------------------- aliases ----

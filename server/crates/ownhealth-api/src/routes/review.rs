@@ -310,18 +310,19 @@ async fn shown_payload_issuer(
 /// not a pregnancy is recorded (issue 432). Any other reviewer is shown it unassessed when a recorded
 /// pregnancy covers its date, with the check that says why. An agent's change to one record holds no
 /// judged result, only checks ([`ownhealth_mcp::tools::change::settle_checks`]).
+///
+/// A check that a held result repeats or contradicts an accepted one names that one, so it is shown only to
+/// a reviewer who may read it ([`show_held_match`], issue 550). A caller with no permission on the item's
+/// profile is shown none.
 async fn show_held_judgement(
     conn: &mut PgConnection,
     perms: &[Permission],
     item: &ReviewItem,
     out: &mut Map<String, Value>,
 ) -> R<()> {
-    let Some(perm) = item
+    let perm = item
         .profile_id
-        .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
-    else {
-        return Ok(());
-    };
+        .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
     let Some(payload) = out.get_mut("payload") else {
         return Ok(());
     };
@@ -348,18 +349,26 @@ async fn show_held_judgement(
                 .as_str()
                 .is_none_or(|reason| !withheld.dropped.contains(reason) || withheld.kept.contains(reason))
         });
+        for reason in withheld.added {
+            if !reasons.contains(&json!(reason)) {
+                reasons.push(json!(reason));
+                // in the order a proposal is stored with, so the place of a reason tells nothing
+                reasons.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            }
+        }
     }
     Ok(())
 }
 
 /// What the results of one item leave of its reasons once range checks are withheld from a reviewer:
 /// the reasons only a withheld range check gave (`dropped`), those another failed check gives
-/// (`kept`), and whether one of those failed at all.
+/// (`kept`), whether one of those failed at all, and the reasons of the checks added for this reviewer.
 #[derive(Default)]
 struct WithheldReasons {
     any: bool,
     dropped: BTreeSet<String>,
     kept: BTreeSet<String>,
+    added: BTreeSet<String>,
     failed: bool,
 }
 
@@ -367,7 +376,7 @@ struct WithheldReasons {
 /// are the recorded pregnancies, read once for the item and only for a reviewer who may read them.
 async fn show_held_row(
     conn: &mut PgConnection,
-    perm: &Permission,
+    perm: Option<&Permission>,
     row: &mut Value,
     days: &mut Option<ownhealth_normalize::PregnantDays>,
     withheld: &mut WithheldReasons,
@@ -379,7 +388,9 @@ async fn show_held_row(
     ownhealth_core::review::settle_legacy_checks(row);
     // whether the result is shown unassessed, and whether a recorded pregnancy is why
     let (mut withhold, mut covered) = (false, false);
-    if let Some(observation) = row.get_mut("observation").and_then(Value::as_object_mut) {
+    if let Some(perm) = perm
+        && let Some(observation) = row.get_mut("observation").and_then(Value::as_object_mut)
+    {
         let category = observation
             .get("category")
             .and_then(Value::as_str)
@@ -412,6 +423,7 @@ async fn show_held_row(
         }
     }
     withheld.any |= withhold;
+    show_held_match(&mut *conn, perm, row, withheld).await?;
     // the checks that tell how the range judged an unassessed result go, with the reasons only they
     // gave; every other failed check of the item keeps its reason
     if let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) {
@@ -439,6 +451,58 @@ async fn show_held_row(
             checks.push(serde_json::to_value(why).map_err(Error::from)?);
         }
     }
+    Ok(())
+}
+
+/// Which accepted result a held row is said to repeat or contradict: one this reviewer may read. A row an
+/// agent proposed holds all its matches, the one that counts first, when the agent was not told of all
+/// ([`ownhealth_mcp::tools::propose::HIDDEN_CHECKS`]). Then the first readable one is shown in place of the
+/// one the agent was told of, so the row reads as if no other were on file. A match always comes after the
+/// other checks: its place must not tell what the agent was told. The field itself never shows.
+async fn show_held_match(
+    conn: &mut PgConnection,
+    perm: Option<&Permission>,
+    row: &mut Map<String, Value>,
+    withheld: &mut WithheldReasons,
+) -> R<()> {
+    let all = row.shift_remove(ownhealth_mcp::tools::propose::HIDDEN_CHECKS);
+    let all = all.as_ref().and_then(Value::as_array);
+    let Some(checks) = row.get_mut("checks").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    let matches = |check: &Value| ownhealth_normalize::matched_observation(check).is_some();
+    let told: Vec<Value> = checks.iter().filter(|check| matches(check)).cloned().collect();
+    let mut shown = Vec::new();
+    for check in all.unwrap_or(&told) {
+        let (Some(perm), Some(id)) = (perm, ownhealth_normalize::matched_observation(check)) else {
+            continue;
+        };
+        if !ownhealth_normalize::observations_readable(&mut *conn, perm, &[id]).await? {
+            continue;
+        }
+        // shown only because of emergency access: that is a use of it, also when the row itself is not
+        if perm.emergency.is_some()
+            && !ownhealth_normalize::observations_readable(&mut *conn, &perm.own_only(), &[id]).await?
+        {
+            perm.read_scopes();
+        }
+        shown.push(check.clone());
+        if all.is_some() {
+            break;
+        }
+    }
+    checks.retain(|check| !matches(check));
+    checks.extend(shown.iter().cloned());
+    if shown == told {
+        return Ok(());
+    }
+    let reasons = |checks: &[Value]| -> Vec<String> {
+        let reasons = checks.iter().filter_map(|check| check["reason"].as_str());
+        reasons.filter(|reason| !reason.is_empty()).map(String::from).collect()
+    };
+    withheld.any = true;
+    withheld.dropped.extend(reasons(&told));
+    withheld.added.extend(reasons(&shown));
     Ok(())
 }
 
