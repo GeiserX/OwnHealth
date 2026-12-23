@@ -27,8 +27,8 @@ use uuid::Uuid;
 
 use crate::findings::{
     CoverageRow, DatasetRow, FindingRow, coverage_rows, coverage_short, current_datasets, truthy, visible_rows,
-    withheld_reason,
 };
+use crate::ingest::label_flags;
 use crate::schema::{int_of, py_repr, variant_extent};
 use crate::sensitive::{
     GeneSpan, carrier_spans_overlapping, norm_chrom, pgx_site_at, pgx_site_by_rsid, spans_overlapping,
@@ -647,6 +647,12 @@ fn gate_at(gate: &Gate, chrom: &str, pos: i64, end: i64) -> Gate {
     }
 }
 
+/// Like [`crate::withheld_reason`], but not for a site the finding cites: a lookup gates each site by itself.
+fn withheld_by_label(r: &FindingRow, gate: &Gate) -> bool {
+    let (sensitive, ..) = label_flags(&r.fact.0);
+    (gate.minor && (sensitive || r.adult_onset || r.carrier)) || (sensitive && !gate.sensitive)
+}
+
 fn span_reason(gate: &Gate) -> Option<&'static str> {
     if gate.minor {
         return Some("minor");
@@ -829,13 +835,14 @@ pub async fn lookup(
         )));
     }
     let current: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    // Flagged findings never participate, even in resolving an identifier. Of any other finding, a variant
+    // A finding withheld by its label or gene never participates, even in resolving an identifier. One that is
+    // withheld for a site it cites is not dropped whole, or its open sites would show it. Of any finding, a variant
     // that overlaps a protected span or its flank supplies nothing, and its other variants answer as they
     // would without it: the answer about an open site never shows that the finding cites a withheld one.
     let rows: Vec<FindingRow> = visible_rows(&mut *conn, profile_id, None)
         .await?
         .into_iter()
-        .filter(|r| current.contains(&r.dataset_id) && withheld_reason(r, gate).is_none())
+        .filter(|r| current.contains(&r.dataset_id) && !withheld_by_label(r, gate))
         .collect();
     let (open, excluded): (Vec<_>, Vec<_>) = rows
         .iter()

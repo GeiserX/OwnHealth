@@ -475,6 +475,14 @@ pub async fn start(rt: &Runtime) -> Result<Background, Error> {
     } else {
         migrate::check_schema_known(&rt.pool).await?;
     }
+    // Before anything is served: a finding stored under an earlier rule must not be shown once.
+    let raised = ownhealth_genome::ingest::recheck_stored_flags(&rt.pool).await?;
+    if raised > 0 {
+        tracing::info!(
+            findings = raised,
+            "updated the sharing flag of genome findings stored earlier"
+        );
+    }
     check_profile_keys(rt).await?;
     // Reading still works with a keyring the app cannot write, so the start goes on; /readyz fails
     // until the folder is fixed.

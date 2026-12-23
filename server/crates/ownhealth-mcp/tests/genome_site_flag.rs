@@ -167,3 +167,44 @@ async fn a_family_hint_does_not_name_the_gene_of_a_finding_that_cites_a_withheld
     assert_eq!(opened["data"]["family"]["hints"][0]["gene"], "HFE", "{opened}");
     Ok(())
 }
+
+/// Two genomes with the same open drug-response site: in one the finding cites a withheld site too. With the
+/// switch off the lookup answers the same, and so does everything the answer names when the agent follows it.
+#[tokio::test]
+async fn following_what_a_closed_lookup_names_tells_two_genomes_apart_nowhere() -> R {
+    let mut seen = Vec::new();
+    for mixed in [true, false] {
+        let w = world().await?;
+        let mut sites = vec![site("chr10", 94_781_859, "G", "A", "rs4244285")];
+        if mixed {
+            sites.push(site("chr19", 44_908_684, "T", "C", "rs429358"));
+        }
+        let mut fact = finding("CYP2C19", &sites);
+        fact["id"] = json!(fact_id("pgx", "CYP2C19", "CYP2C19"));
+        fact["category"] = json!("pgx");
+        fact["value"] = json!({"diplotype": "*1/*2", "phenotype": "Intermediate Metabolizer"});
+        let finding_src = seed(&w, "alex", fact).await?;
+        w.set_switch("alex", false).await?;
+        let c = w.connect_real(&w.tok().await?).await?;
+        let answer = c
+            .call_tool("lookup_variant", json!({"profile": "alex", "rsid": "rs4244285"}))
+            .await?
+            .ok();
+        let named = all_srcs(&answer);
+        assert!(!named.is_empty() && !named.contains(&finding_src), "{answer}");
+        assert_eq!(answer["data"]["cited_by_findings"], json!([]), "{answer}");
+        assert!(answer["data"]["variant"]["gene"].is_null(), "{answer}");
+        let mut opened = Vec::new();
+        for src in &named {
+            let r = c.call_tool("get_source", json!({"src_id": src})).await?;
+            opened.push((r.is_error, r.sc["code"].clone()));
+        }
+        let mut data = answer["data"].clone();
+        for call in data["calls"].as_array_mut().into_iter().flatten() {
+            call["src"] = json!("<src>");
+        }
+        seen.push((data, answer["limitations"].clone(), answer["withheld"].clone(), opened));
+    }
+    assert_eq!(seen[0], seen[1]);
+    Ok(())
+}

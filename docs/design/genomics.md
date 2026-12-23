@@ -423,6 +423,8 @@ Per-profile settings, changed only by the profile owner (or a guardian for a min
 
 Sensitive list v1: APOE e4 (any copy), ACMG SF v3.3 cancer and cardiac genes, HTT and other predictive neurological repeats. OwnHealth applies its own gene list in addition to the producer's `sensitivity` tag, and CI checks that the two lists agree.
 
+A finding is sensitive when its label says so, when its gene is on the list, or when any site it cites lies in a gene on the list, because its text and its result speak of every site. A breakend counts by its mate too, and a variant that cannot be placed counts as inside. The importer stores the result in `genome_finding.sensitive`, and every reader uses that column: the genome page, the drug check, the couple view, family hints, agents, ClinVar events and exports. Each start applies the rule to the findings already stored before anything is served, and only ever raises the flag. A lookup is the one exception: it gates each site by itself, so the open sites of such a finding still answer (section 6).
+
 Minors (profile age under 18 by birth date):
 
 - Withheld from the UI and MCP until the person turns 18: `adult_onset` facts, `sensitive` facts, carrier status, PRS for adult-onset conditions. They are stored (the file holds them) but not served.
