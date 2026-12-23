@@ -37,6 +37,10 @@ use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+mod withheld;
+
+use withheld::Withheld;
+
 pub const FORMAT: &str = "ownhealth.export/v1";
 pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
 /// Not part of a person's export: access control and secrets, inbox configuration (v0.2: token hashes,
@@ -138,8 +142,8 @@ struct Lines {
 }
 
 /// Writes zip entries and remembers sha256, size and line count for the manifest. Every line passes
-/// the reader's cycle reach: a line that names an id of the cycle history the reader may not see is
-/// never written ([`ownhealth_core::cycle_reach::ProfileIds`]), whichever table or file it is for.
+/// the reader's reach: a line that names an id of the cycle history, or of a sensitive record, the
+/// reader may not see is never written ([`ownhealth_core::cycle_reach::ProfileIds`]), whichever table or file it is for.
 struct Writer<W: Write + Seek> {
     zip: ZipWriter<W>,
     files: Vec<Value>,
@@ -482,6 +486,16 @@ pub struct ExportReach {
     pub sensitive_labs: bool,
     /// The same for vital signs, surveys and exams (`read:vitals`).
     pub sensitive_vitals: bool,
+    /// Whether the caller may read sensitive records (`read:records`): pregnancies, and conditions,
+    /// medicines, doses, visits, notes, relatives and the other records that carry a privacy label.
+    /// Without it, as without any of the other sensitive reads for its own kind of data, the archive
+    /// holds none of them and no line that names one.
+    pub sensitive_records: bool,
+    /// The same for the notes `read:summary` opens (`notes::LEGACY_NOTE_KINDS`).
+    pub sensitive_summary: bool,
+    /// The same for the genome (`read:genome`): sensitive findings and changes, and the genome files,
+    /// which hold them all.
+    pub sensitive_genome: bool,
 }
 
 impl ExportReach {
@@ -492,30 +506,55 @@ impl ExportReach {
         wearables: (true, true),
         sensitive_labs: true,
         sensitive_vitals: true,
+        sensitive_records: true,
+        sensitive_summary: true,
+        sensitive_genome: true,
     };
 
     /// What the caller's own grant reads (`Permission::own_has`, as a change needs it).
     pub fn of(perm: &ownhealth_core::access::Permission) -> ExportReach {
+        let own = perm.own_only();
         ExportReach {
             cycle: perm.own_has(ownhealth_core::access::CYCLE_DATA),
             cycle_cgm: perm.own_has(ownhealth_core::access::CYCLE_DATA) && perm.own_has("read:wearables"),
             wearables: (perm.has("read:wearables"), perm.may_read_sensitive("read:wearables")),
             sensitive_labs: perm.may_read_sensitive("read:labs"),
             sensitive_vitals: perm.may_read_sensitive("read:vitals"),
+            sensitive_records: own.may_read_sensitive("read:records"),
+            sensitive_summary: own.may_read_sensitive("read:summary"),
+            sensitive_genome: own.may_read_sensitive("read:genome"),
         }
     }
 
     /// Whether the caller may read a sensitive result of `category`, by the rule of every other read.
     fn reads_sensitive_result(self, category: &str) -> bool {
-        match ownhealth_core::observations::category_scope(category) {
+        self.reads_sensitive(ownhealth_core::observations::category_scope(category))
+    }
+
+    /// Whether the caller may read sensitive data of `scope`.
+    fn reads_sensitive(self, scope: &str) -> bool {
+        match scope {
+            "read:labs" => self.sensitive_labs,
             "read:vitals" => self.sensitive_vitals,
             "read:wearables" => self.wearables.1,
-            _ => self.sensitive_labs,
+            "read:genome" => self.sensitive_genome,
+            "read:summary" => self.sensitive_summary,
+            _ => self.sensitive_records,
         }
     }
 
+    fn reads_all_sensitive(self) -> bool {
+        self.sensitive_labs
+            && self.sensitive_vitals
+            && self.wearables.1
+            && self.sensitive_genome
+            && self.sensitive_summary
+            && self.sensitive_records
+    }
+
     /// Whether the archive holds a document that needs `scope` (`documents::scope_for`): the cycle
-    /// key follows `cycle`; every other document goes to every manager of the profile.
+    /// key follows `cycle`; every other document goes to every manager of the profile, unless it holds
+    /// sensitive data the caller may not read.
     pub fn opens(self, scope: &str) -> bool {
         match scope {
             s if s == ownhealth_core::access::CYCLE_DATA => self.cycle,
@@ -760,6 +799,7 @@ pub async fn export_profile_for<W: Write + Seek>(
             hidden.hide(doc_id.to_string());
         }
     }
+    let withheld = Withheld::load(&mut *conn, profile_id, reach, &mut hidden).await?;
     let mut w = Writer::new(out, hidden.clone());
     // A hidden standalone id in the profile's display name redacts only that field rather than
     // dropping the whole Patient resource; the manifest uses the same redacted display name.
@@ -921,6 +961,9 @@ pub async fn export_profile_for<W: Write + Seek>(
         while let Some((id, fhir, status, src_id, family_conditions, ancestor, _, row_columns)) =
             rows.try_next().await?
         {
+            if withheld.row(&id) {
+                continue;
+            }
             let (fhir, src_id) = match ancestor.and(shared.get(&id)) {
                 Some((value, citation)) => (Some(value.clone()), citation.clone()),
                 None if ancestor.is_some() => continue,
@@ -944,6 +987,9 @@ pub async fn export_profile_for<W: Write + Seek>(
                     u.import_ref.as_deref(),
                     u.loinc.as_deref(),
                 );
+            }
+            if let Some(resource) = fhir.as_mut() {
+                withheld.unreference(resource);
             }
             let mut res = match fhir {
                 Some(Value::Object(m)) => m,
@@ -1179,7 +1225,7 @@ pub async fn export_profile_for<W: Write + Seek>(
     // the original of a cycle CSV import, without the cycle reach: neither its entry nor its file
     let docs: Vec<DocRow> = docs
         .into_iter()
-        .filter(|d| !hidden.contains(&d.0.to_string()))
+        .filter(|d| !hidden.contains(&d.0.to_string()) && !withheld.document(d.0))
         .collect();
     let mut written_docs: HashSet<Uuid> = HashSet::new();
     for (id, sha, filename, mime, size, doc_type, status, collected, created) in &docs {
@@ -1219,6 +1265,9 @@ pub async fn export_profile_for<W: Write + Seek>(
     let mut written_shared: HashSet<Uuid> = HashSet::new();
     let mut shared_link_lines = 0usize;
     for row in &shared_docs {
+        if !reach.sensitive_records && row.try_get::<bool, _>("sensitivity")? {
+            continue;
+        }
         let id: Uuid = row.try_get("id")?;
         let ancestor: Uuid = row.try_get("ancestor_id")?;
         let member: Uuid = row.try_get("member_id")?;
@@ -1369,7 +1418,7 @@ pub async fn export_profile_for<W: Write + Seek>(
         }
     }
 
-    // genome files
+    // genome files: each holds every finding, the sensitive ones too
     let genome: Vec<(Uuid, Vec<Option<String>>)> = sqlx::query_as(
         "select id, array[encode(facts_blob, 'hex'), encode(vcf_blob, 'hex'), encode(tbi_blob, 'hex'), \
          encode(coverage_blob, 'hex')] from genome_dataset where profile_id = $1 order by id",
@@ -1377,7 +1426,7 @@ pub async fn export_profile_for<W: Write + Seek>(
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
-    for (gid, shas) in genome {
+    for (gid, shas) in genome.into_iter().filter(|_| reach.sensitive_genome) {
         for ((_, name), sha) in GENOME_FILES.iter().zip(shas) {
             if let Some(sha) = sha {
                 let path = format!("genome/{gid}/{name}");
@@ -1393,6 +1442,9 @@ pub async fn export_profile_for<W: Write + Seek>(
     for table in &raw_tables {
         // Without the cycle reach the archive does not even name the cycle tables.
         if !reach.cycle && CYCLE_TABLES.contains(&table.as_str()) {
+            continue;
+        }
+        if withheld.table(table) {
             continue;
         }
         let path = format!("ownhealth/{table}.ndjson");
@@ -1414,7 +1466,10 @@ pub async fn export_profile_for<W: Write + Seek>(
             .bind(profile_id)
             .fetch(&mut *conn);
         let mut n = 0u64;
-        while let Some(mut row) = rows.try_next().await? {
+        while let Some(row) = rows.try_next().await? {
+            let Some(mut row) = withheld.raw_row(table, row) else {
+                continue;
+            };
             // a review item shows without the hidden ids its agent read, or not at all when it is
             // about hidden data itself; any other row that names a hidden id the writer leaves out
             if table == "review_item" {

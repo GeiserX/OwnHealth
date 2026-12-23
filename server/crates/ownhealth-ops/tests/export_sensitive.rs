@@ -1,0 +1,691 @@
+//! The archive of a caller who may not read every sensitive record (issue 538): it holds none of
+//! them, and nothing in it tells that one was left out.
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
+
+use ownhealth_core::access::{Principal, effective_permission};
+use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::demo::{Family, create_rivera_family};
+use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
+use ownhealth_core::testing::TestDb;
+use ownhealth_ops::export::{ExportReach, export_profile_for};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+type R = anyhow::Result<()>;
+
+/// Every scope an ordinary guardian has, without `read:sensitive`.
+const PLAIN: [&str; 5] = [
+    "read:summary",
+    "read:labs",
+    "read:vitals",
+    "read:records",
+    "read:genome",
+];
+
+struct Env {
+    db: TestDb,
+    _dir: tempfile::TempDir,
+    blobs: BlobStore,
+    family: Family,
+    pid: Uuid,
+}
+
+/// Every entry of one archive, its lines sorted. The manifest keeps what it says of the content: the
+/// counts and the entry names.
+type Archive = BTreeMap<String, Vec<String>>;
+
+impl Env {
+    async fn new() -> anyhow::Result<Env> {
+        let db = TestDb::new().await?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::new(dir.path())?;
+        let mut c = db.pool.acquire().await?;
+        let family = create_rivera_family(&mut c, "Rivera (sensitive export)").await?;
+        let pid = family.profile("carmen");
+        drop(c);
+        Ok(Env {
+            db,
+            _dir: dir,
+            blobs,
+            family,
+            pid,
+        })
+    }
+
+    /// What the export route gives a guardian of carmen with `categories`.
+    async fn guardian(&self, categories: &[&str]) -> anyhow::Result<ExportReach> {
+        let mut c = self.db.pool.acquire().await?;
+        let alex = self.family.user("alex");
+        sqlx::query(
+            "update profile_grant set role = 'guardian', categories = $3 where user_id = $1 and profile_id = $2",
+        )
+        .bind(alex)
+        .bind(self.pid)
+        .bind(categories)
+        .execute(&mut *c)
+        .await?;
+        let perm = effective_permission(&mut c, &Principal::session(alex, self.family.household_id), self.pid).await?;
+        Ok(ExportReach::of(&perm))
+    }
+
+    async fn archive(&self, reach: ExportReach) -> anyhow::Result<Archive> {
+        let mut out = Cursor::new(Vec::new());
+        let mut c = self.db.pool.acquire().await?;
+        let manifest = export_profile_for(&mut c, &self.blobs, self.pid, &mut out, "zip", reach).await?;
+        let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+        let mut entries = Archive::new();
+        for i in 0..zip.len() {
+            let mut file = zip.by_index(i)?;
+            let name = file.name().to_string();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            if name != "export-manifest.json" {
+                let mut lines: Vec<String> = String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect();
+                lines.sort();
+                entries.insert(name, lines);
+            }
+        }
+        let paths: Vec<&Value> = manifest["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|file| &file["path"])
+            .collect();
+        entries.insert(
+            "manifest".into(),
+            vec![
+                manifest["counts"].to_string(),
+                json!(paths).to_string(),
+                manifest["missing_blobs"].to_string(),
+            ],
+        );
+        Ok(entries)
+    }
+
+    async fn src(&self, c: &mut PgConnection, import_ref: &str) -> anyhow::Result<String> {
+        let src = SrcIn {
+            profile_id: Some(self.pid),
+            import_ref: Some(import_ref.into()),
+            ..SrcIn::new("fhir_import")
+        };
+        Ok(create_src(c, &src).await?)
+    }
+
+    /// One row of a clinical table, by its own insert.
+    async fn row(&self, c: &mut PgConnection, table: &str, fields: Value) -> anyhow::Result<Uuid> {
+        let mut row = fields;
+        let src = self.src(&mut *c, &format!("{table}/{}", Uuid::new_v4())).await?;
+        row["profile_id"] = json!(self.pid);
+        if row.get("src_id").is_none() {
+            row["src_id"] = json!(src);
+        }
+        let columns: Vec<String> = row
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(column, _)| format!("\"{column}\""))
+            .collect();
+        let columns = columns.join(", ");
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "insert into {table} ({columns}) select {columns} from jsonb_populate_record(null::{table}, $1) returning id"
+        )))
+        .bind(row)
+        .fetch_one(c)
+        .await?)
+    }
+
+    async fn audit(&self, c: &mut PgConnection, kind: &str, ids: &[Uuid], args: &str) -> R {
+        write_audit(
+            c,
+            &AuditEvent {
+                profile_id: Some(self.pid),
+                resource_type: Some(kind.into()),
+                resource_ids: Some(ids.iter().map(Uuid::to_string).collect()),
+                args_summary: Some(args.into()),
+                ..AuditEvent::new("user", "ui", "read")
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn review(&self, c: &mut PgConnection, payload: Value) -> R {
+        sqlx::query(
+            "insert into review_item (household_id, profile_id, kind, payload) values ($1, $2, 'fhir_unmapped', $3)",
+        )
+        .bind(self.family.household_id)
+        .bind(self.pid)
+        .bind(payload)
+        .execute(c)
+        .await?;
+        Ok(())
+    }
+}
+
+/// The entries that differ, for a failure message.
+fn difference(before: &Archive, after: &Archive) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in before
+        .keys()
+        .chain(after.keys().filter(|name| !before.contains_key(*name)))
+    {
+        let (old, new) = (before.get(name), after.get(name));
+        if old != new {
+            let old = old.cloned().unwrap_or_default();
+            let added: Vec<String> = new
+                .into_iter()
+                .flatten()
+                .filter(|l| !old.contains(l))
+                .cloned()
+                .collect();
+            out.push(format!("{name}: {added:?}"));
+        }
+    }
+    out
+}
+
+fn text(archive: &Archive) -> String {
+    archive
+        .iter()
+        .map(|(name, lines)| format!("{name}\n{}\n", lines.join("\n")))
+        .collect()
+}
+
+/// Issue 538: a guardian without read:sensitive got the recorded pregnancies.
+#[tokio::test]
+async fn a_guardian_without_read_sensitive_exports_no_pregnancy_and_no_hint_of_one() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let before = e.archive(guardian).await?;
+    for word in ["pregnancy", "EpisodeOfCare"] {
+        assert!(
+            !text(&before).contains(word),
+            "the archive names {word} with none recorded"
+        );
+    }
+
+    let mut c = e.db.pool.acquire().await?;
+    let episode = log::add(
+        &mut c,
+        kinds::PREGNANCY_EPISODE,
+        e.pid,
+        json!({"start_on": "2026-03-01", "estimated_due_on": "2026-12-06", "note": "Synthetic secret"})
+            .as_object()
+            .expect("object"),
+        &[],
+        &SrcRef::New(SrcIn::manual(None)),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    e.audit(&mut c, "pregnancy_episode", &[episode.id], "action=add")
+        .await?;
+    e.audit(&mut c, "profile", &[], "record_kind=pregnancy_episode;rows=1")
+        .await?;
+    e.review(
+        &mut c,
+        json!({"projection": "health_log", "record_kind": "pregnancy_episode", "fields": {}}),
+    )
+    .await?;
+    drop(c);
+
+    let after = e.archive(guardian).await?;
+    assert_eq!(difference(&before, &after), Vec::<String>::new(), "the pregnancy shows");
+    let full = e.archive(ExportReach::FULL).await?;
+    assert_eq!(full["ownhealth/pregnancy_episode.ndjson"].len(), 1);
+    assert_eq!(full["fhir/EpisodeOfCare.ndjson"].len(), 1);
+    // with read:sensitive the guardian gets what the owner's rule gives
+    let reads = e.guardian(&[&PLAIN[..], &["read:sensitive"]].concat()).await?;
+    assert_eq!(e.archive(reads).await?["ownhealth/pregnancy_episode.ndjson"].len(), 1);
+    Ok(())
+}
+
+/// Every record type with a privacy label: the archive with sensitive rows equals the one without.
+#[tokio::test]
+async fn an_export_without_read_sensitive_holds_no_sensitive_record_and_no_hint_of_one() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    // (table, its fields), each seeded plain and then sensitive
+    let seeds = [
+        (
+            "allergy",
+            json!({"substance": "Synthetic secret allergy", "fhir": {"resourceType": "AllergyIntolerance"}}),
+        ),
+        (
+            "condition",
+            json!({"text": "Synthetic secret condition", "fhir": {"resourceType": "Condition", "id": "c-7"}}),
+        ),
+        (
+            "encounter",
+            json!({"reason_text": "Synthetic secret visit", "fhir": {
+            "resourceType": "Encounter", "reasonCode": [{"text": "Synthetic secret encounter"}]}}),
+        ),
+        (
+            "immunization",
+            json!({"vaccine": "Synthetic secret immunization", "fhir": {"resourceType": "Immunization"}}),
+        ),
+        (
+            "medication_statement",
+            json!({"name": "Synthetic secret medication_statement",
+            "fhir": {"resourceType": "MedicationStatement"}}),
+        ),
+        (
+            "procedure",
+            json!({"text": "Synthetic secret procedure", "fhir": {"resourceType": "Procedure"}}),
+        ),
+        (
+            "appointment",
+            json!({"title": "Synthetic secret appointment", "starts_at": "2026-05-01T10:00:00Z"}),
+        ),
+        (
+            "care_directive",
+            json!({"title": "Directive", "body": "Synthetic secret care_directive"}),
+        ),
+        (
+            "supplement_plan",
+            json!({"name": "Synthetic secret supplement_plan", "decision": "planned"}),
+        ),
+        (
+            "dose_event",
+            json!({"medicine": "Synthetic secret dose_event", "dose_state": "taken",
+            "occurred_at": "2026-05-01T10:00:00Z"}),
+        ),
+        (
+            "note",
+            json!({"kind": "journal", "author_kind": "person", "body": "Synthetic secret note"}),
+        ),
+        (
+            "family_member",
+            json!({"relationship": "MTH", "display_name": "Synthetic secret family_member",
+            "conditions": [], "fhir": {"resourceType": "FamilyMemberHistory", "name": "Synthetic secret family_member"}}),
+        ),
+        (
+            "observation",
+            json!({"category": "laboratory", "source_kind": "clinical", "printed_name": "Synthetic", "alias_group": "synthetic_secret",
+            "printed_value": "1", "derivation_version": "test", "effective_at": "2026-05-01T10:00:00Z",
+            "fhir": {"resourceType": "Observation", "code": {"text": "Synthetic secret observation"}}}),
+        ),
+    ];
+    let mut c = e.db.pool.acquire().await?;
+    let labelled = |mut row: Value, labels: &[&str]| {
+        row["sensitivity"] = json!(labels);
+        row
+    };
+    for (table, fields) in &seeds {
+        let plain: Value = serde_json::from_str(&fields.to_string().replace("secret", "plain").replace("c-7", "c-8"))?;
+        e.row(&mut c, table, labelled(plain, &[])).await?;
+    }
+    let visit = json!({"fhir": {"resourceType": "Encounter", "reasonReference": [{"reference": "Condition/c-8"}]}});
+    e.row(&mut c, "encounter", labelled(visit, &[])).await?;
+    let before = e.archive(guardian).await?;
+    for (table, _) in &seeds {
+        assert!(
+            text(&before).contains(&format!("Synthetic plain {table}")),
+            "{table} is not exported at all"
+        );
+    }
+
+    let mut ids = Vec::new();
+    for (table, fields) in &seeds {
+        let id = e
+            .row(&mut c, table, labelled(fields.clone(), &["mental_health"]))
+            .await?;
+        e.audit(&mut c, table, &[id], "action=open").await?;
+        ids.push(id);
+    }
+    // what names a hidden record goes with it: a proposal about one, another source of one, a note
+    // attached to one, and a held record that is sensitive itself
+    e.review(
+        &mut c,
+        json!({"record": {"text": "Synthetic secret held", "sensitivity": ["mental_health"]}}),
+    )
+    .await?;
+    e.review(&mut c, json!({"about": ids[1]})).await?;
+    let printed_twice = e.src(&mut c, "Condition/again").await?;
+    sqlx::query(
+        "insert into archive_record_source (src_id, profile_id, record_kind, record_id) values ($1, $2, 'condition', $3)",
+    )
+    .bind(&printed_twice)
+    .bind(e.pid)
+    .bind(ids[1])
+    .execute(&mut *c)
+    .await?;
+    let cited: String = sqlx::query_scalar("select src_id from condition where id = $1")
+        .bind(ids[1])
+        .fetch_one(&mut *c)
+        .await?;
+    let comment =
+        json!({"kind": "journal", "author_kind": "person", "attach_to": cited, "body": "Synthetic secret comment"});
+    e.row(&mut c, "note", labelled(comment, &[])).await?;
+    drop(c);
+
+    let after = e.archive(guardian).await?;
+    assert_eq!(
+        difference(&before, &after),
+        Vec::<String>::new(),
+        "a sensitive record shows"
+    );
+    let full = text(&e.archive(ExportReach::FULL).await?);
+    for (table, _) in &seeds {
+        assert!(
+            full.contains(&format!("Synthetic secret {table}")),
+            "{table}: the full archive lacks it"
+        );
+    }
+    assert!(full.contains(&printed_twice) && full.contains("Synthetic secret comment"));
+    Ok(())
+}
+
+/// A record that became sensitive hides its earlier version too. A record the caller may read stays,
+/// and its link to a hidden one reads as no link, in its row and in its FHIR form.
+#[tokio::test]
+async fn an_earlier_version_and_a_link_tell_nothing_of_a_sensitive_record() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let condition = async |c: &mut PgConnection,
+                           text: &str,
+                           supersedes: Option<Uuid>,
+                           status: &str,
+                           labels: &[&str]| {
+        let row = json!({
+            "id": Uuid::new_v4(), "text": text, "status": status, "supersedes": supersedes, "sensitivity": labels,
+            "status_reason": (status == "superseded").then_some("corrected"),
+            "clinical_status": "active", "verification_status": "confirmed", "accepted_by": "person",
+            "recorded_at": "2026-05-02T10:00:00Z", "fhir": {"resourceType": "Condition", "id": "c-7", "code": {"text": text}},
+        });
+        e.row(c, "condition", row).await
+    };
+    let old = condition(&mut *c, "Synthetic earlier wording", None, "superseded", &[]).await?;
+    let new = condition(
+        &mut *c,
+        "Synthetic secret wording",
+        Some(old),
+        "current",
+        &["reproductive"],
+    )
+    .await?;
+    let encounter = |labels: &[&str], fhir: Value| {
+        json!({"id": Uuid::new_v4(), "status": "current", "sensitivity": labels, "accepted_by": "person",
+            "recorded_at": "2026-05-02T10:00:00Z", "fhir": fhir})
+    };
+    let hidden_visit = e
+        .row(
+            &mut c,
+            "encounter",
+            encounter(&["mental_health"], json!({"resourceType": "Encounter"})),
+        )
+        .await?;
+    let open_visit = json!({
+        "resourceType": "Encounter", "id": "open-visit",
+        "reasonReference": [{"reference": "Condition/c-7"}], "reasonCode": [{"text": "Synthetic open visit"}],
+    });
+    e.row(&mut c, "encounter", encounter(&[], open_visit)).await?;
+    let journal = |body: &str, link: Value| {
+        let mut row = json!({"id": Uuid::new_v4(), "kind": "journal", "author_kind": "person", "body": body,
+            "status": "current", "sensitivity": [], "recorded_at": "2026-05-02T10:00:00Z"});
+        for (key, value) in link.as_object().into_iter().flatten() {
+            row[key] = value.clone();
+        }
+        row
+    };
+    e.row(
+        &mut c,
+        "note",
+        journal("Synthetic linked note", json!({"visit_id": hidden_visit})),
+    )
+    .await?;
+    // a label a person took off: the earlier version stays sensitive, the later one opens
+    let mut closed = journal("Synthetic secret draft", json!({"sensitivity": ["mental_health"]}));
+    closed["status"] = json!("superseded");
+    closed["status_reason"] = json!("corrected");
+    let closed = e.row(&mut c, "note", closed).await?;
+    e.row(
+        &mut c,
+        "note",
+        journal("Synthetic opened note", json!({"supersedes": closed})),
+    )
+    .await?;
+    drop(c);
+
+    let archive = e.archive(guardian).await?;
+    let all = text(&archive);
+    for (what, trace) in [
+        ("the sensitive version", new.to_string()),
+        ("its earlier version", old.to_string()),
+        ("its earlier wording", "Synthetic earlier wording".into()),
+        ("its FHIR id", "Condition/c-7".into()),
+        ("the hidden visit", hidden_visit.to_string()),
+        ("the hidden note", closed.to_string()),
+        ("any hidden text", "Synthetic secret".into()),
+    ] {
+        assert!(!all.contains(&trace), "{what} shows: {trace}");
+    }
+    let notes: Vec<Value> = archive["ownhealth/note.ndjson"]
+        .iter()
+        .map(|line| serde_json::from_str(line))
+        .collect::<Result<_, _>>()?;
+    let note = |body: &str| notes.iter().find(|n| n["body"] == body).cloned().unwrap_or_default();
+    assert_eq!(note("Synthetic linked note")["visit_id"], Value::Null, "{notes:?}");
+    assert_eq!(
+        note("Synthetic linked note")["status"],
+        "current",
+        "the linked note is gone: {notes:?}"
+    );
+    assert_eq!(note("Synthetic opened note")["supersedes"], Value::Null, "{notes:?}");
+    assert_eq!(
+        note("Synthetic opened note")["status"],
+        "current",
+        "the opened note is gone: {notes:?}"
+    );
+    assert!(all.contains("Synthetic open visit"), "the open visit is gone");
+    let full = text(&e.archive(ExportReach::FULL).await?);
+    for trace in [old, new, hidden_visit, closed] {
+        assert!(full.contains(&trace.to_string()), "the full archive lacks {trace}");
+    }
+    assert!(full.contains("Condition/c-7"));
+    Ok(())
+}
+
+/// A file that holds a sensitive record stays out, by the rule of the file's own route. A record read
+/// from it that is not sensitive stays, without its place in the file.
+#[tokio::test]
+async fn a_file_with_a_sensitive_record_stays_out_of_an_export_without_read_sensitive() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let mut docs = Vec::new();
+    for (name, labels) in [("open.txt", &[][..]), ("closed.txt", &["mental_health"][..])] {
+        let body = format!("Synthetic letter {name}");
+        let sha = e.blobs.put_bytes(BlobOwner::Reference, body.as_bytes())?;
+        let doc = create_document(
+            &mut c,
+            &NewDocument {
+                filename: Some(name),
+                ..NewDocument::upload(
+                    e.family.household_id,
+                    Some(e.pid),
+                    &sha,
+                    "text/plain",
+                    body.len() as i64,
+                )
+            },
+        )
+        .await?
+        .id;
+        for (text, labels) in [("open", &[][..]), ("labelled", labels)] {
+            let src = SrcIn {
+                profile_id: Some(e.pid),
+                document_id: Some(doc),
+                page_no: Some(1),
+                label: Some(format!("Synthetic label {name}")),
+                ..SrcIn::new("fhir_import")
+            };
+            let src = create_src(&mut c, &src).await?;
+            let text = format!("Synthetic {text} diagnosis of {name}");
+            let row = json!({
+                "id": Uuid::new_v4(), "src_id": src, "text": text, "status": "current", "sensitivity": labels,
+                "clinical_status": "active", "verification_status": "confirmed", "accepted_by": "person",
+                "recorded_at": "2026-05-02T10:00:00Z", "fhir": {"resourceType": "Condition", "code": {"text": text}},
+            });
+            e.row(&mut c, "condition", row).await?;
+        }
+        docs.push(doc);
+    }
+    drop(c);
+    let all = text(&e.archive(guardian).await?);
+    assert!(all.contains("Synthetic letter open.txt") && all.contains(&docs[0].to_string()));
+    for trace in [
+        "Synthetic letter closed.txt".to_string(),
+        "Synthetic label closed.txt".into(),
+        "Synthetic labelled diagnosis of closed.txt".into(),
+        docs[1].to_string(),
+    ] {
+        assert!(!all.contains(&trace), "the closed file shows: {trace}");
+    }
+    assert!(
+        all.contains("Synthetic open diagnosis of closed.txt"),
+        "a readable record is gone"
+    );
+    assert!(text(&e.archive(ExportReach::FULL).await?).contains("Synthetic letter closed.txt"));
+    Ok(())
+}
+
+/// Sensitive genome findings and the files that hold them need read:sensitive for the genome.
+#[tokio::test]
+async fn an_export_without_read_sensitive_holds_no_sensitive_genome_finding() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let facts = b"{\"synthetic\": \"genome facts\"}";
+    let sha = e.blobs.put_bytes(BlobOwner::Profile(e.pid), facts)?;
+    let src = e.src(&mut c, "genome-facts.json").await?;
+    let dataset: Uuid = sqlx::query_scalar(
+        "insert into genome_dataset (profile_id, sample_id, assay, facts_schema, facts_sha256, facts_blob, \
+         owngenome_version, db_versions, src_id) values ($1, 'S1', 'wgs', 'ownhealth.genome-facts/v1', \
+         decode($2, 'hex'), decode($2, 'hex'), '1.4.2', '{}', $3) returning id",
+    )
+    .bind(e.pid)
+    .bind(&sha)
+    .bind(&src)
+    .fetch_one(&mut *c)
+    .await?;
+    for (fact, gene, sensitive) in [
+        ("f_0000000000000001", "GENEOPEN", false),
+        ("f_0000000000000002", "GENESECRET", true),
+    ] {
+        let src = e.src(&mut c, &format!("genome-facts.json#{fact}")).await?;
+        sqlx::query(
+            "insert into genome_finding (dataset_id, profile_id, fact_id, category, gene, evidence, confidence, \
+             sensitive, adult_onset, src_id, fact) values ($1, $2, $3, 'acmg_sf', $4, 'E1', 'high', $5, false, $6, '{}')",
+        )
+        .bind(dataset)
+        .bind(e.pid)
+        .bind(fact)
+        .bind(gene)
+        .bind(sensitive)
+        .bind(&src)
+        .execute(&mut *c)
+        .await?;
+        sqlx::query("insert into genome_finding_withdrawal (profile_id, fact_id, reason) values ($1, $2, 'Synthetic')")
+            .bind(e.pid)
+            .bind(fact)
+            .execute(&mut *c)
+            .await?;
+    }
+    sqlx::query(
+        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, carrier, \
+         old, new, release_to, alerted) values ($1, $2, 1, 'vus_resolved', 'GENESECRET', true, false, false, '{}', '{}', \
+         '2026-10', false)",
+    )
+    .bind(e.pid)
+    .bind(dataset)
+    .execute(&mut *c)
+    .await?;
+    drop(c);
+    let all = text(&e.archive(guardian).await?);
+    assert!(all.contains("GENEOPEN") && all.contains("f_0000000000000001"));
+    for trace in [
+        "GENESECRET",
+        "f_0000000000000002",
+        "genome-facts.json\n",
+        "genome facts",
+    ] {
+        assert!(!all.contains(trace), "the sensitive finding shows: {trace}");
+    }
+    let full = text(&e.archive(ExportReach::FULL).await?);
+    assert!(full.contains("GENESECRET") && full.contains("genome facts"));
+    Ok(())
+}
+
+/// read:sensitive opens a sensitive record only with the scope of its own category.
+#[tokio::test]
+async fn a_sensitive_result_needs_its_own_scope_in_an_export() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    for (category, name) in [
+        ("laboratory", "Synthetic secret lab"),
+        ("vital-signs", "Synthetic secret vital"),
+    ] {
+        let row = json!({
+            "id": Uuid::new_v4(), "category": category, "source_kind": "clinical", "printed_name": name, "alias_group": name,
+            "printed_value": "1", "derivation_version": "test", "effective_at": "2026-05-01T10:00:00Z", "status": "current", "accepted_by": "person",
+            "recorded_at": "2026-05-02T10:00:00Z", "sensitivity": ["sexual_health"],
+            "fhir": {"resourceType": "Observation", "code": {"text": name}},
+        });
+        e.row(&mut c, "observation", row).await?;
+    }
+    drop(c);
+    let reads_vitals = e
+        .guardian(&["read:summary", "read:labs", "read:vitals", "read:sensitive"])
+        .await?;
+    let all = text(&e.archive(reads_vitals).await?);
+    assert!(all.contains("Synthetic secret lab") && all.contains("Synthetic secret vital"));
+    let no_labs = e.guardian(&["read:summary", "read:vitals", "read:sensitive"]).await?;
+    let all = text(&e.archive(no_labs).await?);
+    assert!(all.contains("Synthetic secret vital"), "a readable result is gone");
+    assert!(
+        !all.contains("Synthetic secret lab"),
+        "a sensitive result shows without its scope"
+    );
+    Ok(())
+}
+
+/// A stored daily state says how many facts it left out as sensitive.
+#[tokio::test]
+async fn a_daily_state_does_not_count_the_sensitive_facts_in_an_export_without_them() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    sqlx::query(
+        "insert into state_snapshot (profile_id, as_of, rules_version, rules_sha256, derivation_version, state_hash, body) \
+         select $1, day::timestamptz, 'test', decode('00', 'hex'), 'test', decode('00', 'hex'), body::jsonb \
+         from (values ('2026-05-01', '{\"withheld\": {\"sensitive\": 2, \"minor_rule\": 0}}'), \
+                      ('2026-05-02', '{\"withheld\": {\"sensitive\": 2, \"minor_rule\": 3}}'), \
+                      ('2026-05-03', '{\"withheld\": null}')) as s(day, body)",
+    )
+    .bind(e.pid)
+    .execute(&e.db.pool)
+    .await?;
+    let counts = async |reach| -> anyhow::Result<Vec<Value>> {
+        let mut rows: Vec<Value> = e.archive(reach).await?["ownhealth/state_snapshot.ndjson"]
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect::<Result<_, _>>()?;
+        rows.sort_by_key(|row| row["as_of"].to_string());
+        Ok(rows.iter().map(|row| row["body"]["withheld"].clone()).collect())
+    };
+    assert_eq!(
+        counts(guardian).await?,
+        [Value::Null, json!({"sensitive": 0, "minor_rule": 3}), Value::Null]
+    );
+    assert_eq!(
+        counts(ExportReach::FULL).await?[0],
+        json!({"sensitive": 2, "minor_rule": 0})
+    );
+    Ok(())
+}
