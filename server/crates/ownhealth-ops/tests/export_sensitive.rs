@@ -638,8 +638,8 @@ async fn a_device_file_with_a_sensitive_result_needs_its_own_scope_in_an_export(
     Ok(())
 }
 
-/// A device file closes to a caller without the wearables scope whatever makes it sensitive, as the
-/// file route closes it, and no document, study or proposal that stays names it.
+/// A device file with a sensitive result, committed or held, or with a part nobody read, closes to a
+/// caller without the wearables scope, and no document or proposal that stays names it.
 #[tokio::test]
 async fn every_sensitive_device_file_and_each_link_to_it_stays_out_without_its_scope() -> R {
     let e = Env::new().await?;
