@@ -835,8 +835,8 @@ fn guidance_matches_call(source: &FindingRow, winner: &FindingRow, own: bool) ->
 }
 
 fn same_phenotype(a: &FindingRow, b: &FindingRow) -> bool {
-    a.phenotype.as_deref().unwrap_or_default().to_lowercase()
-        == b.phenotype.as_deref().unwrap_or_default().to_lowercase()
+    let gene = b.gene.as_deref().unwrap_or_default();
+    pgx_result::label_fits(gene, b.phenotype.as_deref(), a.phenotype.as_deref().unwrap_or_default())
 }
 
 /// 1 for a guidance entry with a text that can be quoted, else 0: a missing, empty or blank text says nothing.
@@ -1388,7 +1388,8 @@ pub fn actionable_call(f: &Value) -> bool {
 }
 
 /// The usual winner of each finding. When visible files give different results for it, one row for each of the
-/// other results follows (#567). A withheld winner still withholds the finding.
+/// other results follows (#567), and a text stays with the result of its own file: the same phenotype with another
+/// score can mean another dose. A withheld winner still withholds the finding.
 fn every_result(
     rows: Vec<FindingRow>,
     visible: impl Fn(&FindingRow) -> bool + Copy,
@@ -1414,8 +1415,19 @@ fn every_result(
             by_result.entry(result(r)).or_default().push(r.clone());
         }
         let different = any_differ(&by_result.keys().cloned().collect::<Vec<_>>());
-        by_result.remove(&result(&winner));
-        out.push(winner);
+        let own = result(&winner);
+        if different {
+            let agrees =
+                |r: &&FindingRow| r.fact_id == winner.fact_id && visible(r) && called(r) && !result(r).differs(&own);
+            let agree = rows.iter().filter(agrees).cloned().collect();
+            let alone = dedupe_with(agree, visible, rank)
+                .into_iter()
+                .find(|r| r.id == winner.id);
+            out.push(alone.unwrap_or(winner));
+        } else {
+            out.push(winner);
+        }
+        by_result.remove(&own);
         if different {
             out.extend(by_result.into_values().flat_map(|g| dedupe_with(g, visible, rank)));
         }
