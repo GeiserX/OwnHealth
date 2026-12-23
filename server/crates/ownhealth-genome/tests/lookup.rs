@@ -3274,3 +3274,89 @@ async fn plain_vcf_with_symbolic_and_breakend_alts_imports_and_answers() -> R {
     );
     Ok(())
 }
+
+// ------------------------------------------------ an INFO/END short of the REF bases (#546) ----
+
+/// A deletion written out in full that reaches the flank before BRCA1, and a site it covers outside that
+/// flank. An index window of 16 kb ends between the two, so an index that places the deletion by an END at
+/// its POS does not return it for the site. Returns (POS, site, last REF base, REF).
+fn long_ref_deletion() -> (i64, i64, i64, String) {
+    let flank = brca1_span() - ownhealth_genome::lookup::FLANK_BP;
+    let window = (flank - 200) / 16_384 * 16_384;
+    let (pos, at, last) = (window - 50, window + 50, flank + 10);
+    let bases = usize::try_from(last - pos).unwrap_or(0);
+    (pos, at, last, format!("G{}", "A".repeat(bases)))
+}
+
+async fn extents_of(c: &mut PgConnection, p: Uuid) -> anyhow::Result<Vec<(String, i64, i64)>> {
+    Ok(sqlx::query_as(
+        "select x.chrom, x.pos, x.reach from genome_record_extent x join genome_dataset d on d.id = x.dataset_id \
+         where d.profile_id = $1 order by x.chrom, x.pos",
+    )
+    .bind(p)
+    .fetch_all(&mut *c)
+    .await?)
+}
+
+/// A withheld record covers a site from every base of its REF, whatever its INFO/END says: a reference
+/// block over the site does not answer ref in its place.
+#[tokio::test]
+async fn a_withheld_record_with_a_short_end_keeps_its_last_ref_bases_unknown() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (pos, at, last, bases) = long_ref_deletion();
+    let deletion = VcfRow::new("chr17", pos, &bases, "G", "0/1").block_end(pos);
+    let block = VcfRow::new("chr17", at - 10, "N", "<NON_REF>", "0/0").block_end(at + 10);
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &[deletion], &[block]).await?;
+    let p = e.profile("carmen");
+    let shut = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_unknown(&shut, "not_covered", "gvcf_block", "no_reference_block");
+    assert_eq!(extents_of(&mut c, p).await?, [("chr17".to_string(), pos, last)]);
+    // Nothing is withheld under an open gate: the block answers.
+    let opened = look(&e, &mut c, p, &open(), hgvs(&chr17(at))).await?;
+    assert_eq!(state(&opened), "ref", "{opened}");
+    Ok(())
+}
+
+/// Migration 1901 has every scanned dataset scanned once more and keeps the extents it has until then.
+#[tokio::test]
+async fn a_dataset_scanned_before_the_short_ends_is_scanned_again() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (pos, at, last, bases) = long_ref_deletion();
+    let calls = [
+        VcfRow::new("chr3", 5_000_000, "N", "<DEL>", "0/1").svlen(-2_000_000),
+        VcfRow::new("chr17", pos, &bases, "G", "0/1").block_end(pos),
+    ];
+    let block = VcfRow::new("chr17", at - 10, "N", "<NON_REF>", "0/0").block_end(at + 10);
+    seed_wgs(&e, &mut c, "carmen", "DL-01", "2", &calls, &[block]).await?;
+    let p = e.profile("carmen");
+    // As the earlier scan left it: marked as scanned, without the record whose END is short.
+    sqlx::query(
+        "delete from genome_record_extent where chrom = 'chr17' and dataset_id in \
+         (select id from genome_dataset where profile_id = $1)",
+    )
+    .bind(p)
+    .execute(&mut *c)
+    .await?;
+    let kept = ("chr3".to_string(), 5_000_000, 7_000_000);
+    assert!(scanned_at(&mut c, p).await?.is_some());
+    assert_eq!(extents_of(&mut c, p).await?, std::slice::from_ref(&kept));
+
+    sqlx::raw_sql(include_str!("../../../../migrations/1901_genome_extent_rescan.sql"))
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(scanned_at(&mut c, p).await?, None);
+    assert_eq!(extents_of(&mut c, p).await?, std::slice::from_ref(&kept));
+    // The look-back finds the record in the meantime.
+    let before = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_unknown(&before, "not_covered", "gvcf_block", "no_reference_block");
+
+    let done = ownhealth_genome::ingest::backfill_record_extents(&e.db.pool, &e.blobs).await?;
+    assert_eq!((done.scanned, done.failed), (1, 0));
+    assert!(scanned_at(&mut c, p).await?.is_some());
+    assert_eq!(extents_of(&mut c, p).await?, [("chr17".to_string(), pos, last), kept]);
+    let after = look(&e, &mut c, p, &closed(), hgvs(&chr17(at))).await?;
+    assert_unknown(&after, "not_covered", "gvcf_block", "no_reference_block");
+    Ok(())
+}

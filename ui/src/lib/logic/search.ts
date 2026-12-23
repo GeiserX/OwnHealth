@@ -25,12 +25,31 @@ export function searchNav(href: string): { url: string; state: { q?: string; dru
 	return { url: u.pathname + u.search + u.hash, state: { [key]: v } };
 }
 
+const ORF = '(?:C(?:[1-9]|1\\d|2[0-2]|X|Y)ORF[1-9]\\d*[A-Z]?)';
+const ORF_SYMBOL = new RegExp(`^(?=(?:[A-Z0-9]+-)*${ORF}(?:-|$))(?:${ORF}|[A-Z0-9]+)(?:-(?:${ORF}|[A-Z0-9]+))*$`, 'i');
+
+/** Whether a term is the symbol of an open reading frame gene (C9orf72, C9orf72-AS1, ZHX1-C8orf76), in any letter case. */
+export function isOrfSymbol(term: string): boolean {
+	return term.length <= 20 && ORF_SYMBOL.test(term);
+}
+
+/** A gene as HGNC writes it: capitals, but for the `orf` of an open reading frame gene. */
+export function hgncCase(gene: string): string {
+	const orf = /^(C(?:[1-9]|1\d|2[0-2]|X|Y))ORF([1-9]\d*[A-Z]?)$/;
+	return gene
+		.toUpperCase()
+		.split('-')
+		.map((part) => part.replace(orf, '$1orf$2'))
+		.join('-');
+}
+
 // Where the top-bar search sends a typed term. The term always travels on, so no page opens unfiltered.
 export function searchTarget(term: string): string | null {
 	const v = term.trim();
 	if (!v) return null;
 	const q = encodeURIComponent(v);
 	const l = v.toLowerCase();
+	if (isOrfSymbol(v)) return `/genome?q=${q}`;
 	if (/clopi|drug|warf|codein|fármaco|farmaco|statin|estatin|omepra|ibupro/.test(l)) return `/drug-check?drug=${q}`;
 	if (/^(apoe|hfe|cyp|gene|gen$|genom|rs\d)/.test(l)) return `/genome?q=${q}`;
 	// Long names match anywhere; short ones (ALT, T4, PCR…) only as a whole word, so 'salt' stays a search.

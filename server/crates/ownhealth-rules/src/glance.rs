@@ -507,7 +507,8 @@ pub async fn build_dashboard(
 
     // medication strip with PGx badges (CPIC level A pairs with a non-normal phenotype)
     let genome_ok = scopes.contains("read:genome");
-    let findings = if genome_ok { &ev.findings[..] } else { &[] };
+    let on_file = if genome_ok { &ev.findings[..] } else { &[] };
+    let findings: Vec<_> = on_file.iter().filter(|f| !f.unread()).collect();
     let snap = cpic_snapshot()?;
     let pairs: Vec<&Map<String, Value>> = snap
         .get("pairs")
@@ -559,7 +560,7 @@ pub async fn build_dashboard(
     let mut genome = Value::Null;
     let hidden = ev.genome_withheld_sensitive + ev.genome_withheld_minor;
     let any_withheld = ev.genome_withheld_sensitive != 0 || ev.genome_withheld_minor != 0;
-    if genome_ok && (!findings.is_empty() || any_withheld) {
+    if genome_ok && (!on_file.is_empty() || any_withheld) {
         let pgx: Vec<_> = findings
             .iter()
             .filter(|f| f.category.as_deref() == Some("pgx") && actionable_phenotype(f.phenotype.as_deref()))

@@ -493,6 +493,28 @@ async fn a_gene_shows_only_through_the_targets_open_gate() -> R {
 }
 
 #[tokio::test]
+async fn two_spellings_of_one_gene_give_one_cascade_hint() -> R {
+    let e = env().await?;
+    let mut c = e.db.pool.acquire().await?;
+    for gene in ["C19ORF12", "C19orf12"] {
+        sf_finding(&mut c, e.fam.profile("alex"), gene, "high").await?;
+    }
+    set_genome_switches(&mut c, e.fam.profile("carmen"), Some(true), Some(false)).await?;
+    drop(c);
+    e.share("alex", "alex", "carmen", &["cascade"]).await?;
+    let seen = e.pedigree("alex", "carmen").await?;
+    let genes: Vec<&str> = seen["hints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| h["gene"].as_str())
+        .filter(|g| g.eq_ignore_ascii_case("C19orf12"))
+        .collect();
+    assert_eq!(genes, ["C19orf12"], "{seen}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_unconfirmed_call_feeds_no_cascade_hint() -> R {
     let e = env().await?;
     let mut c = e.db.pool.acquire().await?;

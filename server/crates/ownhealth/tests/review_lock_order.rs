@@ -198,15 +198,23 @@ async fn wait_for_advisory(pool: &PgPool, blocker: i32, key: &str) -> Result<()>
 async fn waiting_query(pool: &PgPool, waiter: i32, blocker: i32) -> Result<String> {
     let query = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let query: Option<String> = sqlx::query_scalar(
-                "select lower(ltrim(query)) from pg_stat_activity
-                 where pid = $1 and wait_event_type = 'Lock' and $2 = any(pg_blocking_pids(pid))",
+            let waits: bool = sqlx::query_scalar(
+                "select exists (select from pg_stat_activity
+                 where pid = $1 and wait_event_type = 'Lock' and $2 = any(pg_blocking_pids(pid)))",
             )
             .bind(waiter)
             .bind(blocker)
-            .fetch_optional(pool)
+            .fetch_one(pool)
             .await?;
-            if let Some(query) = query {
+            // Read the text after the wait was seen: one read of both can pair the wait with the
+            // statement before it, because PostgreSQL copies the text first.
+            if waits
+                && let Some(query) =
+                    sqlx::query_scalar::<_, String>("select lower(ltrim(query)) from pg_stat_activity where pid = $1")
+                        .bind(waiter)
+                        .fetch_optional(pool)
+                        .await?
+            {
                 return Ok::<_, sqlx::Error>(query);
             }
             tokio::time::sleep(Duration::from_millis(15)).await;

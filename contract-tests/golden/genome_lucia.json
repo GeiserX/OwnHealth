@@ -233,7 +233,6 @@
       "status": {
         "|": [
           "=found",
-          "=no_finding",
           "=not_assessed"
         ]
       },

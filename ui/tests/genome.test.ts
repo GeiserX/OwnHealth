@@ -33,10 +33,12 @@ test('file sizes reach gigabytes, and a dataset that names no file is left out o
 });
 
 test('an absence on partial coverage reads as partial with its reason, never as an assessed negative', () => {
-	const r = row({ status: 'partial', coverage: { state: 'partial', reason: 'paralog' } });
+	const r = row({ status: 'not_assessed', coverage: { state: 'partial', reason: 'paralog' } });
 	assert.equal(gridCall(r, en), 'partial coverage · a similar gene nearby (paralog)');
 	assert.equal(gridCall(r, es), 'cobertura parcial · un gen parecido cerca (parálogo)');
 	assert.notEqual(gridCall(r, en), en('gen_grid_no_finding'));
+	const covered = row({ status: 'not_assessed', coverage: { state: 'assessed', reason: null } });
+	assert.equal(gridCall(covered, en), 'assessed · no call in the file');
 });
 
 test('a coverage reason is words in the reader language, never the code', () => {
@@ -86,7 +88,7 @@ test('a refused PRS reads not interpretable even when its fact carries a phenoty
 test('a dataset whose only call sits below the table level still shows the grid, not the import card', () => {
 	const base = { findings: [], locked: [], withheld: { minor_rule: 0 }, pgx_grid: [] as { status: string }[] };
 	assert.equal(genomeEmpty({ ...base, pgx_grid: [{ status: 'found' }, { status: 'not_assessed' }] }, true), false);
-	assert.equal(genomeEmpty({ ...base, pgx_grid: [{ status: 'not_assessed' }, { status: 'no_finding' }] }, true), true);
+	assert.equal(genomeEmpty({ ...base, pgx_grid: [{ status: 'not_assessed' }, { status: 'withheld' }] }, true), true);
 	assert.equal(genomeEmpty({ ...base, pgx_grid: [{ status: 'found' }] }, false), true);
 });
 
@@ -102,6 +104,39 @@ test('the finding table reads an unstated HLA marker as not determined too', () 
 	assert.equal(resultCell(hla(null), en, tf), 'HLA-B*07:02 · HLA-B*58:01 not determined');
 	assert.equal(resultCell(hla(false), es, tf), 'HLA-B*07:02 · HLA-B*58:01 ausente');
 	assert.equal(resultCell(hla(true), en, tf), 'HLA-B*07:02 · HLA-B*58:01 present');
+});
+
+test('a finding whose site was not read never reads as a result', () => {
+	const tf = (k: string) => en(k);
+	for (const call_state of ['no_call', 'not_on_array', 'not_covered']) {
+		const pgx = { category: 'pgx', diplotype: '*1/*2', phenotype: 'Intermediate Metabolizer', value: {}, call_state };
+		assert.equal(resultCell(pgx, en, tf), 'not assessed');
+		assert.equal(resultCell(pgx, es, tf), 'no evaluado');
+		const box = row({ status: 'not_assessed', call_state });
+		assert.ok(gridCall(box, en).startsWith('not assessed'), gridCall(box, en));
+
+		const hla = (id: string, marker: string, present: boolean, state: string) => ({
+			id, category: 'hla', gene: 'HLA-B', call_state: state, drugs: [`drug_${id}`],
+			value: { marker, present, alleles: [`HLA-B*0${id.slice(-1)}:01`] }
+		});
+		for (const present of [true, false]) {
+			const unread = hla('f_1', 'HLA-B*15:02', present, call_state);
+			const read = hla('f_2', 'HLA-B*58:01', false, 'ref');
+			const alone = groupHla([unread])[0];
+			assert.equal(alone.call_state, call_state);
+			assert.equal(hlaResult(alone.value?.alleles as string[], alone.hla_markers ?? [], en), 'B*15:02 not determined');
+			for (const both of [[unread, read], [read, unread]]) {
+				const g = groupHla(both)[0];
+				assert.equal(g.call_state, 'ref', 'the row takes the state of the marker that was read');
+				assert.deepEqual(g.drugs, ['drug_f_2']);
+				const text = hlaResult(g.value?.alleles as string[], g.hla_markers ?? [], en);
+				assert.ok(text.includes('B*15:02 not determined') && text.includes('B*58:01 absent'), text);
+				assert.ok(text.startsWith('HLA-B*02:01 · B*'), text);
+			}
+		}
+	}
+	const read = { category: 'pgx', diplotype: '*1/*2', phenotype: null, value: {}, call_state: 'alt' };
+	assert.equal(resultCell(read, en, tf), '*1/*2');
 });
 
 test('the stale texts name the OwnGenome command that re-runs the out-of-date steps', () => {

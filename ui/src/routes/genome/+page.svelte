@@ -217,7 +217,7 @@
 	// grid cell and finding rows marked, or said missing.
 	const query = $derived(genomeQuery(page.state.q));
 	const qGene = $derived(query && 'gene' in query ? query.gene : null);
-	const geneHit = (gene: string | null | undefined) => !!qGene && (gene ?? '').toUpperCase() === qGene;
+	const geneHit = (gene: string | null | undefined) => !!qGene && (gene ?? '').toUpperCase() === qGene.toUpperCase();
 	const qMissing = $derived(!!qGene && !!g && !grid.some((r) => geneHit(r.gene)) && !g.findings.some((f) => geneHit(f.gene)) && !g.locked.some((l) => geneHit(l.gene)));
 	$effect(() => {
 		const q = query;
@@ -383,7 +383,8 @@
 						<td>
 							{#if f.hla_markers && f.hla_markers.length > 1}
 								<!-- Each tested allele opens its own finding's source: they may come from different genome files. -->
-								<span>{hlaTyping(v(f, 'alleles') as string[] | undefined, f.hla_markers)}</span>{#each f.hla_markers as m (m.id)}{' · '}<button class="lnk" onclick={() => openSource(m.src ?? f.src)} title={t('open_src')}>{hlaMarkerText(m, t)}</button>{/each}
+								{@const typing = hlaTyping(v(f, 'alleles') as string[] | undefined, f.hla_markers)}
+								<span>{typing}</span>{#each f.hla_markers as m, i (m.id)}{typing || i ? ' · ' : ''}<button class="lnk" onclick={() => openSource(m.src ?? f.src)} title={t('open_src')}>{hlaMarkerText(m, t)}</button>{/each}
 							{:else}
 								<button class="lnk" onclick={() => openSource(f.src)} title={t('open_src')}>{rowResult(f)}</button>
 							{/if}

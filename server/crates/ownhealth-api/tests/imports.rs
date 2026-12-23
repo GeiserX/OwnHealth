@@ -2661,18 +2661,27 @@ async fn stage_document(
     Ok(queued)
 }
 
+/// The backend that waits for a lock `blocker` holds, and the statement it waits with.
 async fn transfer_lock_waiter(pool: &sqlx::PgPool, blocker: i32) -> anyhow::Result<(i32, String)> {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            if let Some(waiter) = sqlx::query_as(
-                "select pid, query from pg_stat_activity where datname = current_database()
+            let waiter: Option<i32> = sqlx::query_scalar(
+                "select pid from pg_stat_activity where datname = current_database()
                  and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))",
             )
             .bind(blocker)
             .fetch_optional(pool)
-            .await?
+            .await?;
+            // Read the text after the wait was seen: one read of both can pair the wait with the
+            // statement before it, because PostgreSQL copies the text first.
+            if let Some(waiter) = waiter
+                && let Some(query) =
+                    sqlx::query_scalar::<_, String>("select query from pg_stat_activity where pid = $1")
+                        .bind(waiter)
+                        .fetch_optional(pool)
+                        .await?
             {
-                return Ok::<_, sqlx::Error>(waiter);
+                return Ok::<_, sqlx::Error>((waiter, query));
             }
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }

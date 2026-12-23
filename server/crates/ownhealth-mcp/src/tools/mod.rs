@@ -935,10 +935,14 @@ pub async fn execute(
         limits: lim,
         day,
         wait,
+        gone,
         egress,
     } = Admission::take(rt, principal, false).await?;
     let spec = spec(name);
     let outcome: Result<Sealed, ToolError> = async {
+        if gone {
+            return Err(v2_contract::scope_missing());
+        }
         if let Some(w) = wait {
             return Err(ToolError::fix(
                 "rate_limited",
@@ -994,18 +998,12 @@ pub async fn execute(
     .await;
     match outcome {
         Ok(v) => Ok(v),
-        Err(err) => {
+        Err(mut err) => {
             let mut tx = rt.pool.begin().await?;
-            limits::add_usage(
-                &mut tx,
-                token_id,
-                day,
-                Usage {
-                    calls: 1,
-                    ..Usage::default()
-                },
-            )
-            .await?;
+            if !limits::count_refused(&mut tx, token_id, day).await? {
+                // the token is gone, so the refusal no longer names what it reached
+                err = v2_contract::scope_missing();
+            }
             let mut e = tool_event(principal, if spec.is_some() { name } else { "unknown" }, meta);
             e.result_kind = Some(
                 if DENIED_CODES.contains(&err.code.as_str()) {

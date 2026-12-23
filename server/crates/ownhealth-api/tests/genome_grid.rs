@@ -69,8 +69,12 @@ async fn the_grid_names_each_gene_and_the_current_medicines_it_touches() -> R {
     // paracetamol has no CPIC gene; SLCO1B1 guides no current medicine here
     assert_eq!(row(&body, "SLCO1B1")["meds"], json!([]));
     assert!(!body["pgx_grid"].to_string().contains("Paracetamol"));
-    // a CPIC gene with no finding and an assessed coverage entry
-    assert_eq!(row(&body, "CYP3A5")["status"], "no_finding");
+    // a CPIC gene with an assessed coverage entry and no call is unknown
+    let cyp3a5 = row(&body, "CYP3A5");
+    assert_eq!(
+        (&cyp3a5["status"], &cyp3a5["coverage"]["state"]),
+        (&json!("not_assessed"), &json!("assessed"))
+    );
     // the demo was called with PharmCAT 3.1.0: an older minor than the shipped release
     let steps: Vec<&Value> = cyp["stale"]["rerun_steps"]
         .as_array()
@@ -341,6 +345,51 @@ async fn an_e4_call_stays_hidden_in_the_grid_until_the_reader_asks_for_e4() -> R
     Ok(())
 }
 
+/// A finding whose site was not read is no result: the table lists it with its call state, no tile counts it.
+#[tokio::test]
+async fn a_tile_counts_no_finding_that_was_not_read() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    let person = Principal::session(fam.user("alex"), fam.household_id);
+    let alex = fam.profile("alex");
+    let mut tiles = Vec::new();
+    for state in ["alt", "no_call"] {
+        let mut facts = synthetic::alex_facts();
+        for f in facts["facts"].as_array_mut().into_iter().flatten() {
+            if f["gene"] == "CYP2C19" {
+                f["variants"] = json!([]);
+                f["value"]["call_state"] = json!(state);
+            }
+        }
+        let name = format!("{state}.json");
+        // the second file is a re-run of the first, so it replaces it
+        facts["provenance"]["generated_utc"] = json!(if state == "alt" {
+            "2026-10-02T09:15:00Z"
+        } else {
+            "2026-10-03T09:15:00Z"
+        });
+        synthetic::seed_genome(&mut c, &rt.blobs, fam.household_id, alex, &facts, &[], &name, None).await?;
+        let body = genome::overview(&rt, &person, "alex", None)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let listed = body["findings"].to_string().contains("CYP2C19");
+        assert!(listed, "{state}: the table lists the finding");
+        let tile = body["tiles"]
+            .as_array()
+            .and_then(|t| t.iter().find(|t| t["key"] == "pgx"))
+            .cloned()
+            .unwrap_or_default();
+        let count: usize = tile["value"].as_str().unwrap_or_default().parse()?;
+        tiles.push((count, tile["genes"].to_string().contains("CYP2C19")));
+    }
+    let read = tiles[0].0;
+    assert_eq!(tiles, [(read, true), (read - 1, false)]);
+    Ok(())
+}
+
 /// A gene box shows every HLA marker it read, so the box is Stale when any of them is: here the WGS
 /// call was made with the newest PharmCAT and CPIC, and a second HLA-B marker from a chip with an
 /// older PharmCAT.
@@ -398,5 +447,54 @@ async fn a_box_is_stale_when_any_marker_it_shows_is_stale() -> R {
     let hla_b = row(&body, "HLA-B");
     assert_eq!(hla_b["markers"].as_array().map(Vec::len), Some(2), "{hla_b}");
     assert_eq!(hla_b["stale"]["by"], json!(["PharmCAT 3.4.0"]), "{hla_b}");
+    Ok(())
+}
+
+/// Two samples may spell one open reading frame gene in two ways: the overview names the gene once, as HGNC
+/// writes it, and still counts both findings.
+#[tokio::test]
+async fn a_gene_spelled_two_ways_is_named_once_in_the_overview() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
+    let mut c = db.pool.acquire().await?;
+    let fam = create_rivera_family(&mut c, "Rivera").await?;
+    let alex = fam.profile("alex");
+    for (gene, pos, sample) in [("C19ORF12", 29_700_000, "AR-01"), ("C19orf12", 29_700_001, "AR-02")] {
+        let vrs = synthetic::vrs_id("chr19", pos, "A", "G");
+        let mut facts = synthetic::alex_facts();
+        facts["subject"]["sample_id"] = json!(sample);
+        let list = facts["facts"].as_array_mut().expect("facts");
+        list.retain(|f| f["category"] != "carrier");
+        list.push(json!({
+            "id": ownhealth_genome::schema::fact_id("carrier", gene, &vrs),
+            "category": "carrier",
+            "gene": gene,
+            "variants": [{"chrom": "chr19", "pos": pos, "ref": "A", "alt": "G", "vrs_id": vrs,
+                          "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+            "condition": {"name": "Made-up condition", "inheritance": "AR"},
+            "summary": "One copy of a made-up variant (synthetic).",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        }));
+        let name = format!("{sample}.json");
+        synthetic::seed_genome(&mut c, &rt.blobs, fam.household_id, alex, &facts, &[], &name, None).await?;
+    }
+    drop(c);
+    let person = Principal::session(fam.user("alex"), fam.household_id);
+    let body = genome::overview(&rt, &person, "alex", None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let tile = body["tiles"]
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["key"] == "carrier"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        (&tile["value"], &tile["genes"]),
+        (&json!("2"), &json!("C19orf12")),
+        "{tile}"
+    );
     Ok(())
 }

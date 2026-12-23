@@ -1362,9 +1362,10 @@ pub struct McpChange {
     /// which note it replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces_note: Option<ReplacedNote>,
-    /// The checks a reviewer without `read:sensitive` for `category` is shown instead of `checks`,
-    /// when they differ: an observation's checks judged without a recorded pregnancy, the same
-    /// inside and outside one (issue 432). The review card never shows this field itself.
+    /// The checks of an observation on a date no recorded pregnancy covers, when they differ from
+    /// `checks`, which are then those for a covered date. The review card picks one of the two when
+    /// it is read (issue 522), always this one for a reviewer without `read:sensitive` for `category`
+    /// (issue 432), and never shows this field itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unassessed_checks: Option<Vec<ChangeCheck>>,
 }

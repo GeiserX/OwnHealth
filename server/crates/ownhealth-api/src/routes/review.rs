@@ -198,18 +198,10 @@ async fn item_out(
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
         if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
             payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
-            // a reviewer without read:sensitive is shown the checks judged without a recorded
-            // pregnancy, which never tell one apart (issue 432); the field itself never shows
-            if let Some(unassessed) = payload.shift_remove("unassessed_checks") {
-                let category = payload.get("category").and_then(Value::as_str).unwrap_or_default();
-                let reads_sensitive = item
-                    .profile_id
-                    .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
-                    .is_some_and(|p| p.may_read_sensitive(category));
-                if !reads_sensitive {
-                    payload.insert("checks".into(), unassessed);
-                }
-            }
+            let perm = item
+                .profile_id
+                .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
+            ownhealth_mcp::tools::change::settle_checks(conn, perm, payload).await?;
         }
         if item.status == "accepted"
             && let Some(ids) = item.result_ids.as_deref()
@@ -317,7 +309,7 @@ async fn shown_payload_issuer(
 /// without the reasons and the note that only a range check gave: the item reads the same whether or
 /// not a pregnancy is recorded (issue 432). Any other reviewer is shown it unassessed when a recorded
 /// pregnancy covers its date, with the check that says why. An agent's change to one record holds no
-/// judged result, only checks, and keeps its own `unassessed_checks`.
+/// judged result, only checks ([`ownhealth_mcp::tools::change::settle_checks`]).
 async fn show_held_judgement(
     conn: &mut PgConnection,
     perms: &[Permission],

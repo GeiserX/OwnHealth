@@ -819,6 +819,18 @@ pub async fn lock_profile_for_key_share(conn: &mut PgConnection, profile_id: Uui
     lock_profile_row(conn, profile_id, ProfileLock::KeyShare).await
 }
 
+/// The same lock without a wait: false when another transaction deletes the profile or changes the login it
+/// belongs to. For a path that holds rows such a transaction takes after the profile. It must let them go,
+/// wait with [`lock_profile_for_key_share`], and start again. One rare wait is left: PostgreSQL waits when the
+/// row gets a new version and a lock on it while this statement runs.
+pub async fn try_lock_profile_for_key_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
+    let free: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for key share skip locked")
+        .bind(profile_id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(free.is_some())
+}
+
 /// Lock profile `profile_id` in `mode`, then hold `user`'s grant on it and the user's account
 /// `FOR SHARE` while that account is enabled: a write that must keep its owner fixed until it
 /// commits. False when the profile, the grant or an enabled account is missing.
