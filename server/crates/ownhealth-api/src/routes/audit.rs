@@ -118,8 +118,6 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
     let mut ages = HashMap::new();
     for id in rows.iter().filter_map(|r| r.profile_id).collect::<HashSet<_>>() {
         let Some(person) = get_profile(&mut tx, id).await? else {
-            // Deleted: nothing says any more whether the person was a minor, so the rule applies.
-            minors.insert(id);
             continue;
         };
         let aom = match ages.get(&person.household_id) {
