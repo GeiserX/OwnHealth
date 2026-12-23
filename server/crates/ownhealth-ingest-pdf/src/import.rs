@@ -703,12 +703,23 @@ async fn import_locked(
             }
         }
         if let Some(prior) = old_rows.get(&cand.observation.alias_group) {
-            let mut equivalent = prior.iter().filter(|old| same_edition_result(old, &cand.observation));
-            let exact = equivalent.next();
-            let unique_exact = exact.filter(|_| equivalent.next().is_none());
+            // Ordinary results decide alone what becomes of the row: its card shows to people who may
+            // not read the sensitive ones. Those only add a check that names them.
+            let (sensitive, ordinary): (Vec<&OldObs>, Vec<&OldObs>) = prior.iter().partition(|old| old.sensitive);
+            let (deciding, others) = if ordinary.is_empty() {
+                (sensitive, Vec::new())
+            } else {
+                (ordinary, sensitive)
+            };
+            let (exact, unique_exact) = equal_results(&deciding, &cand.observation);
+            // the same sample printed again: the row is the one stored result it equals, of either kind
+            let reprinted = match exact {
+                Some(_) => unique_exact,
+                None => equal_results(&others, &cand.observation).1,
+            };
             if trusted_for_edition
                 && dates_ok
-                && let Some(old) = unique_exact
+                && let Some(old) = reprinted
                 && editions_of.of(old) == Some(EditionMatch::Sample)
             {
                 if link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await? {
@@ -725,8 +736,8 @@ async fn import_locked(
             } else {
                 // Without an equivalent reading, only a single prior result can be
                 // designated as the target of an amendment.
-                let target = unique_exact.or(match prior.as_slice() {
-                    [old] => Some(old),
+                let target = unique_exact.or(match deciding.as_slice() {
+                    [old] => Some(*old),
                     _ => None,
                 });
                 if let Some(old) = target
@@ -735,15 +746,19 @@ async fn import_locked(
                 {
                     let item = amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
                     // compared here only by the normalizer, like an archive row
-                    let others = normalizer_matches(&mut *conn, &input).await?;
-                    let matches = stored_matches(Vec::new(), &[], &cand.observation, others, Vec::new(), &cand.checks);
+                    let compared = normalizer_matches(&mut *conn, &input).await?;
+                    let told = others.iter().map(|old| edition_check(old, &cand.observation)).collect();
+                    let matches = stored_matches(Vec::new(), &[], &cand.observation, compared, told, &cand.checks);
                     keep_matches(&mut *conn, Some(item), &matches).await?;
                     summary.queued += 1;
                     bump(&mut summary, "amended_value");
                     continue;
                 }
-                cand.checks
-                    .extend(exact.or(prior.first()).map(|old| edition_check(old, &cand.observation)));
+                cand.checks.extend(
+                    exact
+                        .or(deciding.first().copied())
+                        .map(|old| edition_check(old, &cand.observation)),
+                );
                 editions.extend(prior.iter().map(|old| edition_check(old, &cand.observation)));
             }
         }
@@ -1295,6 +1310,13 @@ async fn keep_matches(conn: &mut PgConnection, item: Option<Uuid>, matches: &[Ch
         .execute(conn)
         .await?;
     Ok(())
+}
+
+/// The first of `results` that equals the row, and the one that does when no other equals it too.
+fn equal_results<'a>(results: &[&'a OldObs], obs: &ObservationIn) -> (Option<&'a OldObs>, Option<&'a OldObs>) {
+    let mut equal = results.iter().copied().filter(|old| same_edition_result(old, obs));
+    let first = equal.next();
+    (first, first.filter(|_| equal.next().is_none()))
 }
 
 /// What an earlier edition's result says of a row of the same analyte.
@@ -2154,6 +2176,12 @@ impl EarlierEditions {
 
 /// The results of the earlier report by analyte, each kind from the report identified for it.
 async fn edition_results(conn: &mut PgConnection, editions: &EarlierEditions) -> Result<HashMap<String, Vec<OldObs>>> {
+    if editions.ordinary == editions.sensitive {
+        return match editions.ordinary {
+            Some((id, edition)) => observations_of(conn, id, edition == EditionMatch::Sample).await,
+            None => Ok(HashMap::new()),
+        };
+    }
     let mut out: HashMap<String, Vec<OldObs>> = HashMap::new();
     for (found, sensitive) in [(editions.ordinary, false), (editions.sensitive, true)] {
         let Some((id, edition)) = found else { continue };

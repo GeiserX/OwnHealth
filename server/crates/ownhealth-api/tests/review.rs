@@ -6596,63 +6596,84 @@ struct SecondReport {
     stored: Vec<(String, Uuid)>,
 }
 
+/// The rows of a report of 5 May. Every test has another value in the second report (`at` 1), so each row
+/// it shares with an earlier one is held.
+fn day_rows(names: &[&str], at: usize) -> Vec<ownhealth_core::demo_pdf::LabRow> {
+    use ownhealth_core::demo_pdf::LabRow;
+    let row = |name: &&str| match *name {
+        "Ferritina" => LabRow::new(name, ["150", "160"][at], "ng/mL", "10 - 291"),
+        "Glucosa" => LabRow::new(name, ["92", "95"][at], "mg/dL", "70 - 110"),
+        "Creatinina" => LabRow::new(name, ["0,95", "0,85"][at], "mg/dL", "0,70 - 1,30"),
+        "Sodio" => LabRow::new(name, ["141", "139"][at], "mmol/L", "136 - 145"),
+        "Triglicéridos" => LabRow::new(name, ["88", "91"][at], "mg/dL", "< 150"),
+        _ => LabRow::new(name, ["182", "175"][at], "mg/dL", "< 200"),
+    };
+    names.iter().map(row).collect()
+}
+
+/// Imports an earlier report, marks `sensitive` of its results, and drops its sample id unless `has_sample`.
+async fn earlier_report(
+    a: &App,
+    report_id: &str,
+    names: &[&str],
+    sensitive: &[&str],
+    has_sample: bool,
+) -> anyhow::Result<Uuid> {
+    ownhealth_ingest_pdf::register();
+    let doc = carmen_report_of(a, report_id, day_rows(names, 0), false).await?;
+    let stored: i64 =
+        sqlx::query_scalar("select count(*) from observation where document_id = $1 and status = 'current'")
+            .bind(doc)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(stored, names.len() as i64, "the earlier report is stored whole");
+    sqlx::query(
+        "update observation set sensitivity = '{mental_health}' where document_id = $1 and printed_name = any($2)",
+    )
+    .bind(doc)
+    .bind(sensitive.iter().map(|name| name.to_string()).collect::<Vec<_>>())
+    .execute(&a.rt.pool)
+    .await?;
+    if !has_sample {
+        sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+            .bind(doc)
+            .execute(&a.rt.pool)
+            .await?;
+    }
+    Ok(doc)
+}
+
 impl SecondReport {
-    /// Imports the first report, marks `sensitive` of its results, and imports the second. The two print
-    /// different sample ids, or the first is stored without one.
+    /// Imports the two reports. They print different sample ids, or the first is stored without one.
     async fn import(
         first: &[&str],
         sensitive: &[&str],
         second: &[&str],
         first_has_sample: bool,
     ) -> anyhow::Result<SecondReport> {
-        use ownhealth_core::demo_pdf::LabRow;
-        ownhealth_ingest_pdf::register();
         let a = app().await?;
-        // every shared test has another value in the second report, so each of its rows is held
-        let rows = |names: &[&str], at: usize| -> Vec<LabRow> {
-            let row = |name: &&str| match *name {
-                "Ferritina" => LabRow::new(name, ["150", "160"][at], "ng/mL", "10 - 291"),
-                "Glucosa" => LabRow::new(name, ["92", "95"][at], "mg/dL", "70 - 110"),
-                "Creatinina" => LabRow::new(name, ["0,95", "0,85"][at], "mg/dL", "0,70 - 1,30"),
-                "Sodio" => LabRow::new(name, ["141", "139"][at], "mmol/L", "136 - 145"),
-                "Triglicéridos" => LabRow::new(name, ["88", "91"][at], "mg/dL", "< 150"),
-                _ => LabRow::new(name, ["182", "175"][at], "mg/dL", "< 200"),
-            };
-            names.iter().map(row).collect()
+        let earlier = earlier_report(&a, "LN-560-1", first, sensitive, first_has_sample).await?;
+        SecondReport::after(a, earlier, second).await
+    }
+
+    /// Imports the second report after `earlier`.
+    async fn after(a: App, earlier: Uuid, names: &[&str]) -> anyhow::Result<SecondReport> {
+        let stored =
+            sqlx::query_as("select printed_name, id from observation where document_id = $1 order by recorded_at, id")
+                .bind(earlier)
+                .fetch_all(&a.rt.pool)
+                .await?;
+        let doc = carmen_report_of(&a, "LN-560-2", day_rows(names, 1), false).await?;
+        let sample = async |id: Uuid| -> anyhow::Result<Option<String>> {
+            Ok(
+                sqlx::query_scalar("select flags->>'sample_hash' from document where id = $1")
+                    .bind(id)
+                    .fetch_one(&a.rt.pool)
+                    .await?,
+            )
         };
-        let earlier = carmen_report_of(&a, "LN-560-1", rows(first, 0), false).await?;
-        sqlx::query(
-            "update observation set sensitivity = '{mental_health}' where document_id = $1 and printed_name = any($2)",
-        )
-        .bind(earlier)
-        .bind(sensitive.iter().map(|name| name.to_string()).collect::<Vec<_>>())
-        .execute(&a.rt.pool)
-        .await?;
-        if !first_has_sample {
-            sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
-                .bind(earlier)
-                .execute(&a.rt.pool)
-                .await?;
-        }
-        let stored: Vec<(String, Uuid)> =
-            sqlx::query_as("select printed_name, id from observation where document_id = $1 and status = 'current'")
-                .bind(earlier)
-                .fetch_all(&a.rt.pool)
-                .await?;
-        assert_eq!(
-            stored.len(),
-            first.len(),
-            "the first report is stored whole: {stored:?}"
-        );
-        let doc = carmen_report_of(&a, "LN-560-2", rows(second, 1), false).await?;
-        let samples: Vec<Option<String>> =
-            sqlx::query_scalar("select flags->>'sample_hash' from document where id = any($1) order by id = $2")
-                .bind(vec![earlier, doc])
-                .bind(doc)
-                .fetch_all(&a.rt.pool)
-                .await?;
-        assert_eq!(samples[0].is_some(), first_has_sample, "{samples:?}");
-        assert!(samples[1].is_some() && samples[0] != samples[1], "{samples:?}");
+        let own = sample(doc).await?;
+        assert!(own.is_some() && own != sample(earlier).await?, "the samples differ");
         Ok(SecondReport { app: a, doc, stored })
     }
 
@@ -6773,6 +6794,70 @@ async fn a_sensitive_result_does_not_make_an_ordinary_row_an_amendment() -> R {
         assert_eq!(kind.as_deref(), Some("amended_report"), "{name}");
     }
     assert!(ordinary.supersedes().await?);
+    Ok(())
+}
+
+/// Issue 560: a sensitive result of the same test, in the same earlier report or in another one of that day,
+/// must not turn the amendment of an ordinary result into another card, or take it away.
+#[tokio::test]
+async fn a_sensitive_result_of_the_same_test_leaves_the_amendment_of_an_ordinary_one() -> R {
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    let first = ["Glucosa", "Creatinina"];
+    let second = ["Ferritina", "Glucosa", "Creatinina"];
+    let names = |told: &[Value]| -> Vec<Value> { told.iter().map(|check| check["name"].clone()).collect() };
+    let control = SecondReport::import(&first, &[], &second, false).await?;
+    let (kind, told) = control.card(&lab, "Glucosa").await?.unwrap_or_default();
+    assert_eq!(kind, "amended_report");
+    let expected = names(&told);
+
+    // the second report prints 95
+    for (value, status) in [("99", "current"), ("95", "current"), ("95", "provisional")] {
+        for same_report in [true, false] {
+            let case = format!("{value} {status}, same report: {same_report}");
+            let a = app().await?;
+            let earlier = earlier_report(&a, "LN-560-1", &first, &[], false).await?;
+            let holder = if same_report {
+                earlier
+            } else {
+                earlier_report(&a, "LN-560-3", &["Ferritina"], &["Ferritina"], false).await?
+            };
+            let ordinary: Uuid =
+                sqlx::query_scalar("select id from observation where document_id = $1 and printed_name = 'Glucosa'")
+                    .bind(earlier)
+                    .fetch_one(&a.rt.pool)
+                    .await?;
+            let mut c = a.conn().await?;
+            let carmen = a.family.profile("carmen");
+            let hidden = accepted_result(&mut c, carmen, ("Glucosa", value), "2026-05-05", true).await?;
+            drop(c);
+            sqlx::query("update observation set document_id = $2, status = $3 where id = $1")
+                .bind(hidden)
+                .bind(holder)
+                .bind(status)
+                .execute(&a.rt.pool)
+                .await?;
+            let report = SecondReport::after(a, earlier, &second).await?;
+
+            let (kind, told) = report.card(&lab, "Glucosa").await?.unwrap_or_default();
+            assert_eq!(kind, "amended_report", "{case}");
+            assert_eq!(names(&told), expected, "{case}");
+            for check in &told {
+                assert_eq!(
+                    ownhealth_normalize::matched_observation(check),
+                    Some(ordinary),
+                    "{case}"
+                );
+            }
+            // who may read it is told of the sensitive result on the same card
+            let (_, told) = report.card(&full, "Glucosa").await?.unwrap_or_default();
+            assert!(
+                told.iter().any(|check| check["name"] == "edition"
+                    && ownhealth_normalize::matched_observation(check) == Some(hidden)),
+                "{case}: {told:?}"
+            );
+        }
+    }
     Ok(())
 }
 
