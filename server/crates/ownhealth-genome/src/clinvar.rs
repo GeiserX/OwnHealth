@@ -640,6 +640,23 @@ struct FactSite {
     withdrawn: bool,
 }
 
+impl FactSite {
+    /// Whether the minor rule keeps the finding back while the person is a minor.
+    fn kept_back(&self) -> bool {
+        self.sensitive || self.adult_onset || self.carrier
+    }
+}
+
+/// The findings that decide the change of a ClinVar record all of `named` cite. For a minor these are the ones
+/// that show, when there is one (#576): a finding that is kept back must neither stop their change nor cause one.
+/// A record that only findings kept back cite is judged from them, and its event is kept back too.
+fn deciding(named: Vec<&FactSite>, minor: bool) -> Vec<&FactSite> {
+    if !minor || named.iter().all(|s| s.kept_back()) {
+        return named;
+    }
+    named.into_iter().filter(|s| !s.kept_back()).collect()
+}
+
 /// (fact id, category, sensitive, adult onset, carrier, fact, withdrawn) of one finding row.
 type FactSiteRow = (String, String, bool, bool, bool, sqlx::types::Json<Value>, bool);
 
@@ -882,12 +899,23 @@ async fn diff_dataset(
         return Ok(report);
     }
     let basis = if ds.vcf.is_some() { "vcf" } else { "facts_only" };
+    let profile = get_profile(&mut tx, ds.profile_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("profile {}", ds.profile_id)))?;
+    let aom = majority(&mut tx, ds.household_id).await?;
+    let minor = profile.is_minor(today(), aom);
     let sites = fact_sites(&mut tx, ds.id).await?;
     let label = format!("the calls VCF of dataset {}", ds.id);
     let (store, vcf, owner) = (blobs.clone(), ds.vcf.clone(), BlobOwner::Profile(ds.profile_id));
     let fact_alleles: Vec<(Key, String, String)> = sites
         .iter()
         .filter(|s| s.alt_called)
+        .filter(|s| {
+            let same = sites.iter().filter(|o| o.key == s.key && o.alleles == s.alleles);
+            deciding(same.collect(), minor)
+                .iter()
+                .any(|d| d.kept_back() == s.kept_back())
+        })
         .map(|s| (s.key, s.alleles.0.clone(), s.alleles.1.clone()))
         .collect();
     let rel = release.to_path_buf();
@@ -1033,11 +1061,6 @@ async fn diff_dataset(
         None => facts_release.clone(),
     };
     let release_to = date.to_string();
-    let profile = get_profile(&mut tx, ds.profile_id)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("profile {}", ds.profile_id)))?;
-    let aom = majority(&mut tx, ds.household_id).await?;
-    let minor = profile.is_minor(today(), aom);
     let unconfirmed = matches!(ds.assay.as_str(), "chip" | "chip_imputed");
 
     let mut seen = std::collections::HashSet::new();
@@ -1062,10 +1085,11 @@ async fn diff_dataset(
             ref_allele: site.2.clone(),
             alt_allele: site.3.clone(),
         });
-        let named: Vec<&FactSite> = sites
+        let named = sites
             .iter()
             .filter(|s| s.variation_id == Some(c.variation_id) || (s.key == c.key && s.alleles == alleles))
             .collect();
+        let named = deciding(named, minor);
         // The comparison baseline before this release: a frozen pre-withdrawal baseline takes
         // precedence over the previous release's carried classification.
         let baseline = prev_frozen
@@ -1261,7 +1285,7 @@ async fn diff_dataset(
             .site
             .as_ref()
             .and_then(|(chrom, pos, r, a)| contig_rank(chrom).map(|rank| ((rank, *pos), trim_alleles(r, a))));
-        let named: Vec<&FactSite> = sites
+        let named = sites
             .iter()
             .filter(|s| {
                 s.variation_id == Some(*vid)
@@ -1270,6 +1294,7 @@ async fn diff_dataset(
                         .is_some_and(|(key, alleles)| s.key == *key && s.alleles == *alleles)
             })
             .collect();
+        let named = deciding(named, minor);
         if (!named.is_empty() && named.iter().all(|s| s.withdrawn))
             || (baseline.site.is_none() && named.is_empty() && has_withdrawn_allele_only)
         {
@@ -1288,10 +1313,11 @@ async fn diff_dataset(
             if seen.contains(&vid) || next_frozen.contains_key(&vid) {
                 continue;
             }
-            let named: Vec<&FactSite> = sites
+            let named = sites
                 .iter()
                 .filter(|o| o.variation_id == Some(vid) || (o.key == s.key && o.alleles == s.alleles))
                 .collect();
+            let named = deciding(named, minor);
             if !named.is_empty() && named.iter().all(|o| o.withdrawn) {
                 next_frozen.insert(
                     vid,
