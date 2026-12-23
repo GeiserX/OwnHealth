@@ -612,6 +612,13 @@ impl Env {
         // the archive, twice: the second one also holds the log entry of the first
         for time in ["first", "second"] {
             for (file, rows) in self.archive("lucia").await? {
+                // `same_words` leaves the hash out, and the hash of an old state covers the number
+                for state in rows.iter().filter(|_| file == "ownhealth/state_snapshot.ndjson") {
+                    assert_eq!(
+                        json!([state["state_hash"], state["body"]["state_hash"]]),
+                        json!([null, null])
+                    );
+                }
                 let mut rows: Vec<String> = rows.into_iter().map(|row| stored_words(row).to_string()).collect();
                 rows.sort();
                 out.push((format!("{time} archive {file}"), json!(rows)));

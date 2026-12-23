@@ -1576,6 +1576,13 @@ pub async fn export_profile_for<W: Write + Seek>(
             } else {
                 Some(row)
             };
+            // before the ids go: they say what else the entry is about
+            if reach.minor
+                && table == "audit_event"
+                && row.as_ref().is_some_and(|row| withheld.entry_names_other(row, &hidden))
+            {
+                continue;
+            }
             let row = row.map(|row| {
                 if reach.minor {
                     shown_for_a_minor(table, row)

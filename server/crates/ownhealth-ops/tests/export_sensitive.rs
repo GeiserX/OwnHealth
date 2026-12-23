@@ -2018,3 +2018,71 @@ async fn a_daily_state_of_a_minor_tells_an_export_nothing_of_a_hidden_result() -
     }
     Ok(())
 }
+
+/// Issue 561: the log of a minor loses the ids of every entry that can hold genome results. An entry about another
+/// sensitive record still stays out for a caller who may not read that record, and an entry about a hidden finding
+/// stays in, without its ids.
+#[tokio::test]
+async fn an_entry_about_another_sensitive_record_of_a_minor_stays_out_of_an_export() -> R {
+    let mut e = Env::new().await?;
+    e.pid = e.family.profile("lucia");
+    genome(&e).await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let (secret_src, plain_src) = (e.src(&mut c, "secret").await?, e.src(&mut c, "plain").await?);
+    let mut records = Vec::new();
+    for (src, labels) in [(&secret_src, json!(["mental_health"])), (&plain_src, json!([]))] {
+        let fields = json!({"text": "Synthetic condition", "sensitivity": labels, "src_id": src, "fhir": {}});
+        records.push(e.row(&mut c, "condition", fields).await?.to_string());
+    }
+    let hidden: (Uuid, String) =
+        sqlx::query_as("select id, src_id from genome_finding where profile_id = $1 and gene = 'GENECARRIER'")
+            .bind(e.pid)
+            .fetch_one(&mut *c)
+            .await?;
+    let finding = hidden.0.to_string();
+    for (tool, resource, ids, srcs) in [
+        ("GET /api/sources", Some("src"), vec![], vec![&secret_src]),
+        ("get_source", None, vec![], vec![&secret_src]),
+        ("get_health_status", None, vec![&records[0]], vec![]),
+        // it names a hidden finding too
+        ("get_health_status", None, vec![&records[0], &finding], vec![&hidden.1]),
+        ("GET /api/sources", Some("src"), vec![], vec![&plain_src]),
+        ("get_source", None, vec![], vec![&hidden.1]),
+        ("get_health_status", None, vec![&records[1], &finding], vec![&hidden.1]),
+    ] {
+        write_audit(
+            &mut c,
+            &AuditEvent {
+                profile_id: Some(e.pid),
+                tool: Some(tool.into()),
+                resource_type: resource.map(str::to_string),
+                resource_ids: Some(ids.into_iter().cloned().collect()),
+                src_ids: Some(srcs.into_iter().cloned().collect()),
+                ..AuditEvent::new("user", "ui", "opened")
+            },
+        )
+        .await?;
+    }
+    drop(c);
+    let logged = async |reach: ExportReach| -> anyhow::Result<Vec<String>> {
+        let mut tools = Vec::new();
+        for line in &e.archive(reach).await?["ownhealth/audit_event.ndjson"] {
+            let row: Value = serde_json::from_str(line)?;
+            if row["action"] == "opened" {
+                assert_eq!(json!([row["resource_ids"], row["src_ids"]]), json!([[], []]), "{row}");
+                tools.push(row["tool"].as_str().unwrap_or_default().to_string());
+            }
+        }
+        tools.sort();
+        Ok(tools)
+    };
+    let open = ["GET /api/sources", "get_health_status", "get_source"];
+    assert_eq!(logged(guardian).await?, open);
+    assert_eq!(
+        logged(ExportReach::FULL).await?.len(),
+        7,
+        "who reads the record reads the log about it"
+    );
+    Ok(())
+}
