@@ -61,10 +61,20 @@ fn dpwg_row(gene: &str, phenotype: Option<&str>, d: &Value) -> Option<Value> {
     if text.trim().is_empty() {
         return None;
     }
-    if let Some(p) = d["phenotype"].as_str()
-        && norm_value(gene, Some(p)) != norm_value(gene, phenotype)
-    {
-        return None;
+    if let Some(p) = d["phenotype"].as_str() {
+        // an HLA finding reads "<marker> positive" or "<marker> negative" here
+        let call = phenotype.filter(|_| gene.starts_with("HLA-")).and_then(|f| {
+            f.strip_suffix(" positive")
+                .map(|marker| (marker, true))
+                .or_else(|| f.strip_suffix(" negative").map(|marker| (marker, false)))
+        });
+        let fits = match call {
+            Some((marker, positive)) => ownhealth_genome::hla_label_fits(marker, positive, Some(p)),
+            None => norm_value(gene, Some(p)) == norm_value(gene, phenotype),
+        };
+        if !fits {
+            return None;
+        }
     }
     let url = d["url"]
         .as_str()
@@ -601,7 +611,7 @@ pub async fn check_drug(
     let mut pgx = Vec::new();
     let mut findings: Vec<(String, Finding)> = Vec::new();
     // DPWG rows of each kept finding's own drug_guidance (the genome crate keeps only this drug's), by the
-    // finding's place in `findings`
+    // finding's place in `findings`, and the source of their text
     let mut file_guidance = Vec::new();
     let mut dpwg = BTreeSet::new();
     let mut negative_marker = false;
@@ -683,7 +693,11 @@ pub async fn check_drug(
                 for (raw, f) in results {
                     for d in raw["guidance"].as_array().into_iter().flatten() {
                         if d["source"] == "DPWG" {
-                            file_guidance.push((findings.len(), d.clone()));
+                            file_guidance.push((
+                                findings.len(),
+                                d.clone(),
+                                raw["guidance_src"].as_str().map(str::to_string),
+                            ));
                         }
                     }
                     pgx.push(json!({
@@ -1101,7 +1115,7 @@ pub async fn check_drug(
                 (held.contains(&at) && !quoted.contains_key(&at)) || (normal(at) && others.any(|o| !normal(o)))
             })
             .collect();
-        for (at, entry) in &file_guidance {
+        for (at, entry, text_src) in &file_guidance {
             let (gene, f) = &findings[*at];
             let mut phenotype = f.phenotype.as_deref();
             if guarded {
@@ -1123,6 +1137,9 @@ pub async fn check_drug(
             }
             dpwg.insert(gene.as_str());
             let phen = format!("{gene} {}", words(phenotype.unwrap_or(NO_RESULT), lang));
+            // the source of the result, then the one of the text when another file gave it
+            let mut based_on: Vec<&str> = f.src.as_deref().into_iter().collect();
+            based_on.extend(text_src.as_deref().filter(|s| f.src.as_deref() != Some(*s)));
             let mut row = json!({
                 "source": "DPWG",
                 "level": d["level"],
@@ -1134,7 +1151,7 @@ pub async fn check_drug(
                 "recommendation_id": null,
                 "origin": "genome_facts",
                 "license": null,
-                "based_on": f.src.iter().collect::<Vec<_>>(),
+                "based_on": based_on,
             });
             if pgx_disagree.contains(gene) {
                 row["confidence"] = f.confidence.clone();
@@ -1147,7 +1164,7 @@ pub async fn check_drug(
             .iter()
             .filter_map(|p| p["gene"].as_str())
             .filter(|g| !dpwg.contains(g) && !held_dpwg.iter().any(|&at| findings[at].0 == *g))
-            .filter(|g| !guarded || !file_guidance.iter().any(|(at, _)| findings[*at].0 == *g))
+            .filter(|g| !guarded || !file_guidance.iter().any(|(at, ..)| findings[*at].0 == *g))
             .collect();
         uncovered.dedup();
         if !uncovered.is_empty() {

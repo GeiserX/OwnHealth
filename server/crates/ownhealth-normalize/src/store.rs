@@ -2919,7 +2919,7 @@ fn repick_sent_range(
 /// date that row has: a correction that moves the date keeps the received range, so only a corrected
 /// sex or birth date picks another. A range or bounds that person typed, or cleared, are never
 /// received ones, so never picked again; an older row with neither a basis nor bounds does not say
-/// which, and stays without a range for good.
+/// which, and stays without a range for good, unless it still has the text its source sent alone.
 async fn corrected_sent_repick(
     conn: &mut PgConnection,
     r: &Observation,
@@ -2957,7 +2957,15 @@ async fn corrected_sent_repick(
     let reviewed = if r.basis().is_some() {
         None
     } else if r.ref_low.is_none() && r.ref_high.is_none() {
-        Some(ReviewedRange::Removed)
+        let sent_limits = sent.o.ref_low.is_some() || sent.o.ref_high.is_some();
+        if sent_limits || r.printed_ref_range.is_none() {
+            Some(ReviewedRange::Removed)
+        } else if r.printed_ref_range != sent.o.printed_ref_range {
+            Some(ReviewedRange::Typed(BoundsSource::Printed))
+        } else {
+            // a range sent as text alone has no limits to remove: the correction kept it
+            reviewed_range(&mut *conn, &sent.o).await?
+        }
     } else if (r.ref_low, r.ref_high) != (sent.o.ref_low, sent.o.ref_high) {
         Some(ReviewedRange::Typed(BoundsSource::Typed))
     } else {
