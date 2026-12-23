@@ -79,6 +79,23 @@ async fn every_tool_answers_in_the_envelope_with_its_shape() -> anyhow::Result<(
             "{name}: {}",
             &r.text[..80.min(r.text.len())]
         );
+        if name == "get_genome_findings" {
+            let mut all = r.sc.clone();
+            let mut page = r.sc.clone();
+            for n in 0..20 {
+                let rows = page["data"]["findings"].as_array().cloned().unwrap_or_default();
+                let said: Vec<String> = rows.iter().map(|f| format!("{}/{}/{}", f["category"], f["gene"], f["src"])).collect();
+                eprintln!("PROBE call {i} page {n} rows {} budget {} {said:?}", rows.len(), page["budget"]);
+                if n > 0 && let Some(list) = all["data"]["findings"].as_array_mut() {
+                    list.extend(rows);
+                }
+                let Some(cursor) = page["next_cursor"].as_str() else { break };
+                let mut more = args.clone();
+                more["cursor"] = json!(cursor);
+                page = m.ok(name, more).await?;
+            }
+            eprintln!("PROBE call {i} all pages: {:?}", assert_shape(&format!("mcp_{i}_{name}"), &all));
+        }
         assert_shape(&format!("mcp_{i}_{name}"), &r.sc)?;
     }
     // get_source on a fact the status cites
