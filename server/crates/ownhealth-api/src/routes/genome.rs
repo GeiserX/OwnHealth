@@ -389,20 +389,15 @@ pub async fn consent(rt: &Runtime, principal: &Principal, p: &str, ui: Option<bo
     }))
 }
 
-const UNKNOWN_FINDING: &str = "not a genome finding of this profile";
-const NOT_WITHDRAWN: &str = "this finding is not withdrawn";
-
 /// The profile for a withdrawal or a restore: read:genome and the right to write on the profile, in the
 /// app only (an agent never changes genome data, genomics.md 6). The finding must be one the caller
 /// may see on this surface, so a withheld finding cannot be named by its id.
-/// `unknown` is what the caller answers for an id that is no finding: a withheld one gets the same words.
 async fn finding_writer(
     tx: &mut PgConnection,
     rt: &Runtime,
     principal: &Principal,
     p: &str,
     fact_id: &str,
-    unknown: &str,
 ) -> R<Permission> {
     if principal.kind == PrincipalKind::Token {
         return Err(Error::access_denied(
@@ -424,17 +419,15 @@ async fn finding_writer(
         .iter()
         .any(|r| withheld_reason(r, &gate).is_some());
     if withheld {
-        return Err(Error::NotFound(format!("{fact_id}: {unknown}")).into());
+        return Err(Error::NotFound(format!("{fact_id}: not a genome finding of this profile")).into());
     }
     Ok(perm)
 }
 
 /// `POST /profiles/{p}/genome/findings/{fact_id}/withdraw` for one principal.
 pub async fn withdraw_finding(rt: &Runtime, principal: &Principal, p: &str, fact_id: &str, reason: &str) -> R<Value> {
-    // said before the finding is looked up, so that a hidden one and an unknown one answer alike
-    ownhealth_genome::withdrawal::clean_reason(reason)?;
     let mut tx = rt.pool.begin().await?;
-    let perm = finding_writer(&mut tx, rt, principal, p, fact_id, UNKNOWN_FINDING).await?;
+    let perm = finding_writer(&mut tx, rt, principal, p, fact_id).await?;
     let out =
         ownhealth_genome::withdrawal::withdraw(&mut tx, perm.profile.id, fact_id, reason, principal.user_id).await?;
     let mut e = event(
@@ -460,7 +453,7 @@ pub async fn restore_finding(
     withdrawal_id: Uuid,
 ) -> R<Value> {
     let mut tx = rt.pool.begin().await?;
-    let perm = finding_writer(&mut tx, rt, principal, p, fact_id, NOT_WITHDRAWN).await?;
+    let perm = finding_writer(&mut tx, rt, principal, p, fact_id).await?;
     let out =
         ownhealth_genome::withdrawal::restore(&mut tx, perm.profile.id, fact_id, withdrawal_id, principal.user_id)
             .await?;
@@ -478,7 +471,7 @@ pub async fn restore_finding(
 }
 
 /// `GET /profiles/{p}/genome/withdrawn` for one principal: the findings withdrawn now, with their
-/// reasons, behind the same gate as the overview; withheld ones are only counted, and for a minor not even that.
+/// reasons, behind the same gate as the overview; withheld ones are only counted.
 pub async fn withdrawn(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
     let mut tx = rt.pool.begin().await?;
     let perm = Caller(principal.clone())
@@ -494,7 +487,7 @@ pub async fn withdrawn(rt: &Runtime, principal: &Principal, p: &str) -> R<Value>
     e.rows_out = i32::try_from(items.len()).ok();
     write_audit(&mut tx, &e).await?;
     tx.commit().await?;
-    Ok(json!({"items": items, "withheld": if gate.minor { 0 } else { hidden }}))
+    Ok(json!({"items": items, "withheld": hidden}))
 }
 
 type Params = Query<HashMap<String, String>>;

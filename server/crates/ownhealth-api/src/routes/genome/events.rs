@@ -69,7 +69,7 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
     let gate = gate(rt, &mut tx, &perm, principal).await?;
     // An event that rests on a finding the person withdrew leaves this list until a restore, as on MCP.
     let on_file = ownhealth_genome::withdrawal::on_file(&mut tx).await?;
-    let mut rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id, e.dataset_id, e.variation_id, e.kind, e.gene, e.sensitive, e.adult_onset, e.carrier, e.old, e.new, \
          e.release_from, e.release_to, e.alerted, e.created_at, d.assay from genome_event e \
          join genome_dataset d on d.id = e.dataset_id and d.profile_id = e.profile_id \
@@ -82,12 +82,16 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
     .bind(perm.profile.id)
     .fetch_all(&mut *tx)
     .await?;
-    // a line for a hidden change would say that there is one: a child's list leaves it out
-    rows.retain(|r| !(gate.minor && (r.sensitive || r.adult_onset || r.carrier)));
-    let mut withheld_sensitive = 0;
+    let (mut withheld_sensitive, mut withheld_minor) = (0, 0);
     let mut out = Vec::new();
     for r in &rows {
-        let reason = (r.sensitive && !gate.sensitive).then_some("sensitive");
+        let reason = if gate.minor && (r.sensitive || r.adult_onset || r.carrier) {
+            Some("minor")
+        } else if r.sensitive && !gate.sensitive {
+            Some("sensitive")
+        } else {
+            None
+        };
         let unconfirmed = matches!(r.assay.as_str(), "chip" | "chip_imputed");
         let old = class(&r.old.0).map(|c| Before {
             class: c,
@@ -123,7 +127,11 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
         });
         match reason {
             Some(why) => {
-                withheld_sensitive += 1;
+                if why == "minor" {
+                    withheld_minor += 1;
+                } else {
+                    withheld_sensitive += 1;
+                }
                 e["withheld"] = json!(why);
             }
             None => {
@@ -138,7 +146,7 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
         }
         out.push(e);
     }
-    let withheld = json!({"sensitive": withheld_sensitive, "minor_rule": i64::from(gate.minor)});
+    let withheld = json!({"sensitive": withheld_sensitive, "minor_rule": withheld_minor});
     let datasets = list_dataset_comparisons(&mut tx, perm.profile.id).await?;
     let release = datasets
         .iter()
