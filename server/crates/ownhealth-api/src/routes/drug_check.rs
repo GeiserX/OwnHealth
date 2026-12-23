@@ -55,10 +55,15 @@ pub async fn drug_check(rt: &Runtime, principal: &Principal, p: &str, drug: &str
         }
         other => other?,
     };
+    let rows = |part: &str| out[part].as_array().into_iter().flatten();
+    // a quoted text can come from another source than the result it speaks of
+    let quoted = rows("guidance").flat_map(|g| g["based_on"].as_array().into_iter().flatten());
     let srcs: BTreeSet<String> = ["pgx", "current_medications_relevant", "relevant_labs"]
-        .iter()
-        .flat_map(|part| out[*part].as_array().into_iter().flatten())
-        .filter_map(|x| x["src"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+        .into_iter()
+        .flat_map(rows)
+        .map(|x| &x["src"])
+        .chain(quoted)
+        .filter_map(|s| s.as_str().filter(|s| !s.is_empty()).map(str::to_string))
         .collect();
     let id = [&out["drug"]["cpic_drug_id"], &out["drug"]["name"]]
         .into_iter()

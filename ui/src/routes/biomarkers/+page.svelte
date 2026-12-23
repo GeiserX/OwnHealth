@@ -65,14 +65,16 @@
 		fixed = '';
 	});
 	// A save answers the editor it came from: one cancelled while its save was on the way reloads the
-	// values but leaves a newer editor open, with what is typed in it.
+	// values but leaves a newer editor open, with what is typed in it. A cancelled one that was refused
+	// says nothing: its line would replace what a newer save said.
 	function savedFor(session: typeof fixing) {
 		const slug = profile?.slug;
 		const marker = code;
-		return (what: string) => {
+		return (what: string, refused = false) => {
 			if (profile?.slug !== slug || code !== marker) return;
-			if (fixing === session) fixing = null;
-			fixed = what;
+			const open = fixing === session;
+			if (open) fixing = null;
+			if (open || !refused) fixed = what;
 			load();
 		};
 	}

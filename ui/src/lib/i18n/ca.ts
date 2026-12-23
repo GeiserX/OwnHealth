@@ -491,6 +491,7 @@ export const ca: Table = {
 	bio_fix_clear_range_kept: "La correcció està desada, però aquest servidor ha mantingut el rang. Torna a carregar la pàgina i corregeix el valor un altre cop.",
 	bio_done_retract: "Retirat. Ja no apareix al gràfic ni a la taula.",
 	bio_done_correct: "Corregit. El valor anterior es queda al seu historial.",
+	bio_fix_changed: "Aquest valor s'ha canviat o retirat mentrestant, així que el teu canvi no s'ha desat.",
 	bio_fix_reason_required: "Cal un motiu per corregir aquest valor.",
 	h1_w_stale: "Sense valors als últims {n} dies. L'últim: {date}.",
 	h1_w_show_last: "Veure els {n} dies fins llavors",

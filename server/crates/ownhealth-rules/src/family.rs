@@ -1134,7 +1134,7 @@ async fn load_hint_sources(
         let aom = ownhealth_core::access::majority(&mut *conn, source.household_id).await?;
         let mut s = HintSource {
             rel,
-            minor: source.is_minor(as_of, aom),
+            minor: source.is_minor_now_or_on(as_of, aom),
             categories,
             ..HintSource::default()
         };
@@ -1283,7 +1283,7 @@ async fn hint_viewer(
         labs: perm.has("read:labs"),
         genome: perm.has("read:genome"),
         sensitive: gate.sensitive,
-        target_minor: target.is_minor(as_of, aom),
+        target_minor: target.is_minor_now_or_on(as_of, aom),
         guardian: perm.role == "guardian",
     })
 }

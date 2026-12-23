@@ -341,7 +341,7 @@ For a correction, use `propose_change` with `record_kind: "wearable_derived_day"
 
 ### list_pending_documents
 
-Documents of one profile that wait for someone to read their values: scans and photos with no word layer yet (OCR off or failed), pages no parser could read, and documents whose rows wait in the review queue. `pages_pending` names the pages to read. The title is built from the provider, the kind and the date, never from the file name, and it is still `untrusted_text` because the provider name was read from the document.
+Documents of one profile that wait for someone to read their values: scans and photos with no word layer yet (OCR off or failed), pages no parser could read, and documents whose rows wait in the review queue. `pages_pending` names the pages to read. A waiting row counts only when the review queue would show it to this token: a document whose only waiting rows are hidden from it is not listed for them, and their pages are not named. The title is built from the provider, the kind and the date, never from the file name, and it is still `untrusted_text` because the provider name was read from the document.
 
 Input: `profile`, `state` (`unparsed`, `needs_review` or `any`), `cursor`. Scope: `write:propose`.
 

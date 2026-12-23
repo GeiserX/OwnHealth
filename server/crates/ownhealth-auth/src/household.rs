@@ -782,6 +782,9 @@ pub async fn set_identity(
         display_name: display_name.to_string(),
         ..new.clone()
     };
+    // `FOR UPDATE`, never weaker: hand entry holds the profile only `FOR KEY SHARE` while it judges a
+    // result on these fields, and no weaker lock waits for that (issue 523, the exception in
+    // `ownhealth_core::lock_set`)
     let before: Option<Identity> =
         if ownhealth_core::access::lock_profile(&mut *conn, profile_id, ownhealth_core::access::ProfileLock::Update)
             .await?
@@ -806,13 +809,7 @@ pub async fn set_identity(
         .execute(&mut *conn)
         .await?;
     if (before.birth_date, &before.sex_at_birth) != (after.birth_date, &after.sex_at_birth) {
-        ownhealth_core::jobs::enqueue_after_commit(
-            &mut *conn,
-            "normalize.rederive",
-            &serde_json::json!({"profile_id": profile_id.to_string()}),
-            &format!("normalize.rederive:identity:{profile_id}"),
-        )
-        .await?;
+        ownhealth_core::jobs::enqueue_rederivation(&mut *conn, profile_id).await?;
     }
     Ok((before, after))
 }

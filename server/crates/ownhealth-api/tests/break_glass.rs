@@ -4568,6 +4568,31 @@ async fn archive_intake_requires_records_on_the_guardians_own_grant() -> R {
     Ok(())
 }
 
+/// Issue 582: Settings says what the ZIP export leaves out, and the export reads with the person's own grant.
+/// So `/me` tells that grant's scopes apart from those emergency access adds.
+#[tokio::test]
+async fn me_tells_the_own_scopes_apart_from_the_emergency_ones() -> R {
+    let mut b = setup().await?;
+    let own = ["read:genome_raw", "read:sensitive", "read:summary"];
+    b.grant_sam("guardian", &own).await?;
+    let mut sam = b.sam().await?;
+    let before = me_alex(&mut sam).await?;
+    assert_eq!(
+        (&before["scopes"], &before["own_scopes"]),
+        (&json!(own), &json!(own)),
+        "no emergency access yet"
+    );
+    b.open_for(b.env.user("sam"), &mut sam, json!(["read:genome"])).await?;
+    let open = me_alex(&mut sam).await?;
+    assert_eq!(open["break_glass"], true);
+    assert_eq!(
+        open["scopes"],
+        json!(["read:genome", "read:genome_raw", "read:sensitive", "read:summary"])
+    );
+    assert_eq!(open["own_scopes"], json!(own));
+    Ok(())
+}
+
 /// The get-route sweep reaches `/archive` with an ordinary lab PDF, which the route refuses for its
 /// missing archive flag whatever the grant. A real archive PDF opens for a reviewer's own grant and
 /// stays closed when only emergency access adds the scope its file needs: review never reads through
