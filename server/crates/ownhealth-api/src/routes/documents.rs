@@ -1197,7 +1197,7 @@ async fn retract_with_recovery_check(
     if let Some(records) = out.get_mut("records").and_then(Value::as_object_mut)
         && records.contains_key("genome_finding")
         && ownhealth_genome::clinvar::is_minor_now(&mut *conn, &doc.perm.profile).await?
-        && let Some(findings) = records.remove("genome_finding")
+        && let Some(findings) = records.shift_remove("genome_finding")
     {
         let ids: Vec<Uuid> = serde_json::from_value(findings).map_err(Error::from)?;
         let ids = ownhealth_genome::clinvar::shown_to_a_minor(&mut *conn, &ids).await?;
