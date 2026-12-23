@@ -474,8 +474,9 @@ impl ProfileIds {
         let obj = row.as_object_mut()?;
         let mut context = Vec::new();
         for key in ["context_documents", "context_src_ids"] {
-            if let Some(v) = obj.shift_remove(key) {
-                context.push((key, v));
+            // each column keeps its place: one that moved would tell that the profile has a hidden id
+            if let Some(v) = obj.get_mut(key) {
+                context.push((key, v.take()));
             }
         }
         if self.names(&row) {

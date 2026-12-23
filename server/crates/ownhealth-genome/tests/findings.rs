@@ -772,16 +772,53 @@ async fn a_withheld_positive_changes_none_of_the_marker_pairs() -> R {
             }
         }
     }
-    for a in &cases {
-        for b in &cases {
-            let plain = drug_rows(vec![a.clone(), b.clone()], &ids);
-            let extra = drug_rows(vec![a.clone(), hidden.clone(), b.clone()], &ids);
-            assert_eq!(plain.len(), 2);
-            assert_eq!(extra.len(), 2);
-            for (expected, actual) in plain.iter().zip(&extra) {
-                assert_eq!(finding_out(expected), finding_out(actual));
+    // The minor rule also withholds a row that no sensitive tag marks.
+    let mut carrier = hidden.clone();
+    (carrier.sensitive, carrier.carrier) = (false, true);
+    for (hidden, gate) in [(&hidden, closed()), (&carrier, Gate::new(false, true))] {
+        for a in &cases {
+            for b in &cases {
+                let plain = drug_rows(vec![a.clone(), b.clone()], &ids, &gate);
+                let extra = drug_rows(vec![a.clone(), hidden.clone(), b.clone()], &ids, &gate);
+                assert_eq!(plain.len(), 2);
+                assert_eq!(extra.len(), 2);
+                for (expected, actual) in plain.iter().zip(&extra) {
+                    assert_eq!(finding_out(expected), finding_out(actual));
+                }
             }
         }
+    }
+    Ok(())
+}
+
+/// The newest guidance for one finding can sit in a row that the minor rule withholds. A child's drug check then
+/// quotes the visible row; an adult's quotes the newest.
+#[tokio::test]
+async fn a_childs_withheld_row_supplies_no_quote() -> R {
+    use ownhealth_genome::findings::{drug_rows, visible_rows};
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.seed(&mut c, "sam", &synthetic::sam_facts(), &[]).await?;
+    let mut own = visible_rows(&mut c, e.profile("sam"), None)
+        .await?
+        .into_iter()
+        .find(|r| r.gene.as_deref() == Some("CYP2D6"))
+        .ok_or_else(|| anyhow::anyhow!("missing row"))?;
+    own.confidence = "high".into();
+    own.fact.0["drug_guidance"][0]["recommendation"] = json!("Visible text");
+    let mut carrier = own.clone();
+    carrier.confidence = "medium".into();
+    carrier.carrier = true;
+    carrier.db_versions.0["cpic"] = json!("2099-01");
+    carrier.fact.0["drug_guidance"][0]["recommendation"] = json!("Withheld text");
+    let ids = [own.dataset_id].into_iter().collect();
+    for (minor, text) in [(true, "Visible text"), (false, "Withheld text")] {
+        let rows = drug_rows(vec![own.clone(), carrier.clone()], &ids, &Gate::new(false, minor));
+        assert_eq!(rows.len(), 1, "minor {minor}");
+        assert_eq!(
+            rows[0].fact.0["drug_guidance"][0]["recommendation"], text,
+            "minor {minor}"
+        );
     }
     Ok(())
 }

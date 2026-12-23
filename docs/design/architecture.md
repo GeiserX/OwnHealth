@@ -680,7 +680,7 @@ The auto-accept rule is the one in [ingestion.md section 9](ingestion.md#9-valid
 
 - Import accepts Bundles of type `collection`, `document` (IPS, including EU Patient Summary profiles) and `searchset`, plus the `clinical-records/*.json` files in an Apple Health export zip. Each imported resource keeps its original JSON in `fhir` and gets a `src(kind='fhir_import', import_ref=<fullUrl or id>)`.
 - Resources we do not map are stored in the blob store as received, listed in review as `fhir_unmapped`, and exported back unchanged. Nothing is dropped.
-- Export: full export is a zip with a FHIR R4 Bundle (`collection`) of everything plus the original blobs. IPS export is a `document` Bundle with Composition sections. Export runs from the UI only; no MCP tool can export or share.
+- Export: full export is a zip with a FHIR R4 Bundle (`collection`) plus the original blobs, of what the caller's own grant reads. Sensitive genome findings and original genome files also need the profile's UI switch, and a minor's archive never has them ([security-privacy.md](security-privacy.md), sections 6.4 and 12). IPS export is a `document` Bundle with Composition sections. Export runs from the UI only; no MCP tool can export or share.
 - CI validates exports with the HL7 FHIR validator jar. The JVM runs in CI only.
 
 Sources: https://hl7.org/fhir/R4/ https://hl7.org/fhir/uv/ips/en/ https://build.fhir.org/ig/hl7-eu/eps/ https://hl7.org/fhir/uv/genomics-reporting/

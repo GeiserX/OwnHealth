@@ -330,6 +330,8 @@ extraction.insert("parser".into(), json!(parser));
 slug.push_str(if ps.is_empty() { "provider" } else { ps });
 
 == ownhealth-normalize/src/store.rs
+-- the raw group of a held row only finds the stored results of the same analyte; it is never shown
+observation["alias_group"].as_str(),
 -- the lab slug of an unmapped group when a value is stored
 Some(id) => sqlx::query_scalar("select provider_name from document where id = $1")
 provider_name: Option<String>,

@@ -1,0 +1,3 @@
+### Fixed
+
+- **The profile archive shows a held result as its review card does.** A result that waits for review says which stored results it repeats or contradicts. The ZIP export copied those checks as stored, so they could quote the value of a sensitive result to someone who may not read it, and some held rows were left out whole. The archive now asks the same rule as the review card: such a check goes and the row stays. The same holds for the results a re-derivation lists, for a file that looks like one the caller may not open, and for conflicts about a sensitive relative. Fields that no review card shows are in no archive.
