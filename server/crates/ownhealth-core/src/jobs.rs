@@ -353,8 +353,9 @@ pub async fn enqueue_rederivation(conn: &mut PgConnection, profile_id: Uuid) -> 
 
 /// Queue one more re-derivation of `profile_id` when one is queued or running. Call it after the
 /// caller locked the row it replaces: a running one that already listed that row waits for it, then
-/// skips it, and never sees the row that takes its place (issue 572). One that ended before has judged
-/// the old row, so nothing is queued then.
+/// skips it, and never sees the row that takes its place (issue 572). One that was done before has
+/// judged the old row, so nothing is queued then. The caller holds the profile since it judged the new
+/// row (`FOR KEY SHARE` or stronger), so no correction of sex or birth date commits in between.
 pub async fn follow_rederivation(conn: &mut PgConnection, profile_id: Uuid) -> sqlx::Result<()> {
     let pending: bool = sqlx::query_scalar(
         "select exists (select 1 from job where state in ('queued', 'running') and kind = 'normalize.rederive' \

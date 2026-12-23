@@ -5364,13 +5364,32 @@ async fn rederive_next(pool: &sqlx::PgPool) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Issue 572: a correction by hand keeps the range the source sent, and the re-derivation that picks it
-/// for a corrected sex has already listed the row this correction replaces. It skips that row and does
-/// not see the new one, so another re-derivation must follow.
-#[tokio::test]
-async fn a_value_corrected_while_results_are_judged_again_gets_the_range_for_the_corrected_sex() -> R {
-    use ownhealth_core::observations::{correct_observation, get_observation_for_profile};
-    use ownhealth_core::provenance::{SrcIn, SrcRef};
+/// Whether a backend waits for a lock that backend `holder` holds, asked until one does or `task` ends.
+async fn waits_for<T>(pool: &sqlx::PgPool, holder: i32, task: &tokio::task::JoinHandle<T>) -> anyhow::Result<bool> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if waits || task.is_finished() {
+                return anyhow::Ok(waits);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+/// Issue 572: a correction by hand keeps the range the source sent, and only a re-derivation picks the
+/// one for a corrected sex. One that lists the row this correction replaces waits for it, skips it and
+/// does not see the new one. `running`: the worker took the job and waits on the row before the
+/// correction is stored; otherwise the job is still queued then.
+async fn corrected_during_a_rederivation(running: bool) -> R {
+    use ownhealth_core::observations::get_observation_for_profile;
     use ownhealth_ingest_structured::manual::{ManualBuildIn, prepare_manual_observation};
     let env = Env::new().await?;
     let pool = env.db.pool.clone();
@@ -5416,43 +5435,67 @@ async fn a_value_corrected_while_results_are_judged_again_gets_the_range_for_the
         },
     )
     .await?;
-    let saved = correct_observation(
-        &mut entry,
-        &previous,
-        prepared.observation,
-        &SrcRef::New(SrcIn::manual(Some(reviewer))),
-        "corrected",
-        reviewer,
-        &timing,
-    )
-    .await?;
-    assert_eq!(bounds(&mut entry, saved.id).await?.2, Some(80.0), "the range it had");
     let worker = pool.clone();
-    let judging = tokio::spawn(async move { rederive_next(&worker).await });
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let waits: bool = sqlx::query_scalar(
-                "select exists (select 1 from pg_stat_activity where datname = current_database() \
-                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
-            )
-            .bind(holder)
-            .fetch_one(&pool)
+    let judge = async move { rederive_next(&worker).await };
+    let judging = if running {
+        // the lock the correction takes first on the row it replaces
+        sqlx::query("select 1 from observation where id = $1 for update")
+            .bind(row)
+            .execute(&mut *entry)
             .await?;
-            if waits || judging.is_finished() {
-                return anyhow::Ok(waits);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await??;
+        let task = tokio::spawn(judge);
+        assert!(
+            waits_for(&pool, holder, &task).await?,
+            "the re-derivation did not wait for the correction"
+        );
+        correct_by_hand(&mut entry, &previous, prepared.observation, reviewer).await?;
+        task
+    } else {
+        correct_by_hand(&mut entry, &previous, prepared.observation, reviewer).await?;
+        // a worker asks for the job now: it may wait on the row, or find that the job must wait
+        let task = tokio::spawn(judge);
+        waits_for(&pool, holder, &task).await?;
+        task
+    };
     entry.commit().await?;
     judging.await??;
     while rederive_next(&pool).await? {}
-    assert!(waited, "the re-derivation did not wait for the correction");
 
     let mut conn = pool.acquire().await?;
     let current = current_of(&mut conn, row).await?.0;
     let (flag, _, high, basis) = bounds(&mut conn, current).await?;
     assert_eq!((flag.as_deref(), high), (Some("H"), Some(40.0)), "{basis}");
     Ok(())
+}
+
+/// Store `replacement` as a person's correction of `previous`: it still has the range `previous` had.
+async fn correct_by_hand(
+    conn: &mut PgConnection,
+    previous: &ownhealth_core::observations::Observation,
+    replacement: ownhealth_core::observations::ObservationIn,
+    reviewer: Uuid,
+) -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let saved = ownhealth_core::observations::correct_observation(
+        &mut *conn,
+        previous,
+        replacement,
+        &SrcRef::New(SrcIn::manual(Some(reviewer))),
+        "corrected",
+        reviewer,
+        &previous.timing(),
+    )
+    .await?;
+    assert_eq!(bounds(conn, saved.id).await?.2, Some(80.0), "the range it had");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_value_corrected_while_results_are_judged_again_gets_the_range_for_the_corrected_sex() -> R {
+    corrected_during_a_rederivation(true).await
+}
+
+#[tokio::test]
+async fn a_value_corrected_before_results_are_judged_again_gets_the_range_for_the_corrected_sex() -> R {
+    corrected_during_a_rederivation(false).await
 }
