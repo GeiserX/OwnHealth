@@ -338,6 +338,28 @@ async fn same_report_in_another_file_is_linked_not_duplicated() -> R {
 
 /// Supersedes every other live result of `doc` once the first row of a later document is cited on
 /// one of them: what another writer could do between the read of the earlier edition and the citation.
+/// Every check of the document's held rows that tells of a stored result names it, so the review card can
+/// leave it out for a reviewer who may not read that result (issue 551). At least one does.
+async fn held_rows_name_their_matches(c: &mut PgConnection, doc: Uuid) -> R {
+    let mut told = 0;
+    for item in items(c, doc, Some("candidate_row")).await? {
+        for check in item["payload"]["checks"].as_array().into_iter().flatten() {
+            if check["ok"] == false
+                && ["duplicate", "conflict", "edition"]
+                    .iter()
+                    .any(|name| check["name"] == *name)
+            {
+                let detail = check["detail"].as_str().unwrap_or_default();
+                let id = detail.rsplit(['(', ')']).find_map(|word| Uuid::parse_str(word).ok());
+                assert!(id.is_some(), "{check}");
+                told += 1;
+            }
+        }
+    }
+    assert!(told > 0, "no held row tells of a stored result");
+    Ok(())
+}
+
 async fn supersede_the_rest_on_first_citation(c: &mut PgConnection, doc: Uuid) -> R {
     // `doc` is a Uuid from this test's own import, never outside text: safe to format into the SQL.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -379,7 +401,7 @@ async fn rows_whose_stored_result_was_replaced_wait_for_review(pdf: &[u8], again
     .fetch_one(&mut *c)
     .await?;
     assert_eq!(waiting, i64::try_from(stored)? - 1, "{}", s.to_value());
-    Ok(())
+    held_rows_name_their_matches(&mut c, second).await
 }
 
 #[tokio::test]
@@ -432,7 +454,7 @@ async fn conflicting_value_from_another_lab_goes_to_review() -> R {
     let s = import_pdf(&mut c, &e.blobs, doc_b, false).await?;
     assert_eq!(s.accepted, 0);
     assert_eq!(s.reasons.get("conflict"), Some(&1));
-    Ok(())
+    held_rows_name_their_matches(&mut c, doc_b).await
 }
 
 fn strs(v: &Value) -> BTreeSet<String> {
@@ -1676,7 +1698,7 @@ async fn the_same_fact_again_is_linked_and_a_date_only_one_goes_to_review() -> R
     let s = import_pdf(&mut c, &e.blobs, d, false).await?;
     assert_eq!(s.reasons.get("collection_time_unknown"), Some(&1), "{}", s.to_value());
     assert_eq!(glucose_rows(&mut c).await?, 1);
-    Ok(())
+    held_rows_name_their_matches(&mut c, d).await
 }
 
 #[tokio::test]

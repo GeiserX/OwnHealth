@@ -639,6 +639,22 @@ async fn unjudged_in_pregnancy(
         .collect())
 }
 
+/// Leaves out of a review item's payload what it keeps of every stored result a held row matches: only the
+/// review card reads that, and judges each one by who asks (issues 550 and 551).
+fn forget_other_matches(payload: &mut Value) {
+    use ownhealth_core::review::{HIDDEN_CHECKS, STORED_MATCHES};
+    let forget = |row: &mut Value| {
+        if let Some(row) = row.as_object_mut() {
+            row.shift_remove(HIDDEN_CHECKS);
+            row.shift_remove(STORED_MATCHES);
+        }
+    };
+    forget(payload);
+    if let Some(rows) = payload.get_mut("rows").and_then(Value::as_array_mut) {
+        rows.iter_mut().for_each(forget);
+    }
+}
+
 /// [`export_profile`], holding only what `reach` allows.
 pub async fn export_profile_for<W: Write + Seek>(
     conn: &mut PgConnection,
@@ -1422,6 +1438,7 @@ pub async fn export_profile_for<W: Write + Seek>(
                     continue;
                 };
                 row = shown;
+                forget_other_matches(&mut row["payload"]);
             }
             if table == "document"
                 && !row["id"]

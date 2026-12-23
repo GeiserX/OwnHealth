@@ -316,7 +316,7 @@ const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("ownhealth-core/src/archive.rs", "reading", "self"),
     ("ownhealth-core/src/archive.rs", "from_pdf", "obs"),
     // Dedup comparison and SQL bind in `ownhealth-core/src/dedup.rs`.
-    ("ownhealth-core/src/dedup.rs", "match_observation", "obs"),
+    ("ownhealth-core/src/dedup.rs", "match_observations", "obs"),
     ("ownhealth-core/src/dedup.rs", "same_manual_observations", "obs"),
     // PDF import dedup comparison in `ownhealth-ingest-pdf/src/import.rs`.
     ("ownhealth-ingest-pdf/src/import.rs", "same_value", "old"),
