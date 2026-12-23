@@ -3994,13 +3994,15 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     // corrected values replaces the lost one (issue 531). One still queued does. One running or done
     // does only when it was created after the lost job ended: an earlier one may have read the profile
     // before the correction was committed. `enqueue_after_commit` gives the job no key when two are
-    // already running, and nothing else queues a re-derivation without one.
+    // already running, and nothing else queues a re-derivation without one. The profile is compared as
+    // text: a lost job that names none, or one deleted since, is left out and never fails the start.
     let lost: Vec<(Uuid, i64)> = sqlx::query_as(
-        "select (d.payload->>'profile_id')::uuid, max(d.id) from job d \
-         where d.kind = 'normalize.rederive' and d.state = 'dead' and d.payload->>'profile_id' is not null \
+        "select p.id, max(d.id) from job d join profile p on p.id::text = d.payload->>'profile_id' \
+         where d.kind = 'normalize.rederive' and d.state = 'dead' \
          and (d.dedupe_key is null or d.dedupe_key like 'normalize.rederive:identity:%') \
          and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
-           and (j.state = 'queued' or (j.state in ('running', 'done') and j.created_at >= d.finished_at)) \
+           and (j.state = 'queued' or (j.state in ('running', 'done') \
+             and j.created_at >= coalesce(d.finished_at, d.created_at))) \
            and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = d.payload->>'profile_id')) \
          group by 1",
     )

@@ -3812,6 +3812,42 @@ async fn only_a_rederivation_created_after_a_lost_one_ended_replaces_it() -> R {
     Ok(())
 }
 
+/// Issue 531: a lost job whose payload names no profile on file neither fails the start nor queues
+/// anything, and one with no end time is queued again once, not at every start.
+#[tokio::test]
+async fn a_malformed_lost_rederivation_does_not_stop_the_others() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let (alex, sam) = (f.profile("alex"), f.profile("sam"));
+    for payload in [
+        json!({"profile_id": "not-a-uuid"}),
+        json!({"profile_id": 7}),
+        json!({"profile_id": Uuid::new_v4().to_string()}),
+    ] {
+        let key = format!("normalize.rederive:identity:{alex}");
+        let bad = past_job(&mut tx, alex, Some(&key), "dead", 30, Some(10)).await?;
+        sqlx::query("update job set payload = $2 where id = $1")
+            .bind(bad)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let key = format!("normalize.rederive:identity:{sam}");
+    let lost = past_job(&mut tx, sam, Some(&key), "dead", 30, None).await?;
+    let first = enqueue_outdated(&mut tx).await.map_err(|e| e.to_string());
+    assert_eq!(first, Ok(1));
+    let queued: Vec<String> = sqlx::query_scalar("select dedupe_key from job where state = 'queued'")
+        .fetch_all(&mut *tx)
+        .await?;
+    assert_eq!(queued, [format!("{key}:repair:{lost}")]);
+    sqlx::query("update job set state = 'done', finished_at = now() where state = 'queued'")
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(enqueue_outdated(&mut tx).await?, 0, "it is queued at every start");
+    Ok(())
+}
+
 /// Issue 391: a start after an upgrade queues one re-derivation per profile whose rows an earlier
 /// version derived, and only once per version: a row the job leaves unchanged keeps its old
 /// version, and its job keeps later starts from queueing the profile again.
