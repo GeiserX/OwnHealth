@@ -595,8 +595,8 @@ async fn import_locked(
     } else {
         Vec::new()
     };
-    let earlier = if can_match_editions && copies.is_empty() {
-        earlier_edition(
+    let editions_of = if can_match_editions && copies.is_empty() {
+        earlier_editions(
             &mut *conn,
             &doc,
             profile_id,
@@ -606,14 +606,14 @@ async fn import_locked(
         )
         .await?
     } else {
-        None
+        EarlierEditions::default()
     };
     // an edition of an earlier report is linked row by row below; only a document nothing else
     // recognised gets the "probably the same as" review
-    if earlier.is_none() && copies.is_empty() {
+    if editions_of.ordinary.is_none() && copies.is_empty() {
         flag_near(&mut *conn, &doc, near.as_ref(), &mut summary).await?;
     }
-    if let Some((e, EditionMatch::Sample | EditionMatch::Overlap)) = earlier {
+    if let Some((e, EditionMatch::Sample | EditionMatch::Overlap)) = editions_of.ordinary {
         sqlx::query("update document set supersedes_document = $1 where id = $2")
             .bind(e)
             .bind(document_id)
@@ -625,11 +625,7 @@ async fn import_locked(
     } else {
         Some(copy_observations(&mut *conn, &copies, &config_hash).await?)
     };
-    let old_rows = if let Some((e, edition)) = earlier {
-        observations_of(&mut *conn, e, edition == EditionMatch::Sample).await?
-    } else {
-        HashMap::new()
-    };
+    let old_rows = edition_results(&mut *conn, &editions_of).await?;
     let provisional = cls.report_status == "preliminary";
 
     for NormalizedRow {
@@ -706,16 +702,14 @@ async fn import_locked(
                 });
             }
         }
-        if let Some((_, edition)) = earlier
-            && let Some(prior) = old_rows.get(&cand.observation.alias_group)
-        {
+        if let Some(prior) = old_rows.get(&cand.observation.alias_group) {
             let mut equivalent = prior.iter().filter(|old| same_edition_result(old, &cand.observation));
             let exact = equivalent.next();
             let unique_exact = exact.filter(|_| equivalent.next().is_none());
-            if edition == EditionMatch::Sample
-                && trusted_for_edition
+            if trusted_for_edition
                 && dates_ok
                 && let Some(old) = unique_exact
+                && editions_of.of(old) == Some(EditionMatch::Sample)
             {
                 if link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await? {
                     if old.status == "provisional" && !provisional {
@@ -735,8 +729,8 @@ async fn import_locked(
                     [old] => Some(old),
                     _ => None,
                 });
-                if edition != EditionMatch::DifferentSample
-                    && let Some(old) = target
+                if let Some(old) = target
+                    && editions_of.of(old) != Some(EditionMatch::DifferentSample)
                     && (exact.is_none() || old.status == "provisional")
                 {
                     let item = amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
@@ -2020,6 +2014,7 @@ pub(crate) struct OldObs {
     interpretation: Option<String>,
     printed_flag: Option<String>,
     document_id: Option<Uuid>,
+    sensitive: bool,
 }
 
 fn old_obs(r: &sqlx::postgres::PgRow) -> Result<OldObs> {
@@ -2034,6 +2029,7 @@ fn old_obs(r: &sqlx::postgres::PgRow) -> Result<OldObs> {
         interpretation: r.try_get("interpretation")?,
         printed_flag: r.try_get("printed_flag")?,
         document_id: r.try_get("document_id")?,
+        sensitive: r.try_get("sensitive")?,
     })
 }
 
@@ -2044,7 +2040,7 @@ async fn observations_of(
 ) -> Result<HashMap<String, Vec<OldObs>>> {
     let rows = sqlx::query(
         "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, printed_ref_range, \
-         interpretation, printed_flag, document_id from observation \
+         interpretation, printed_flag, document_id, sensitivity <> '{}' as sensitive from observation \
          where status in ('current', 'provisional') and id in ( \
              select id from observation where document_id = $1 \
              union all \
@@ -2139,15 +2135,52 @@ enum EditionMatch {
     DifferentSample,
 }
 
+/// The earlier report a document is compared with. An ordinary result counts only when ordinary results
+/// alone identify the report: a check on it shows to people who may not read the sensitive ones, so it
+/// must not depend on them. A sensitive result shows only to who may read it, and counts by them all.
+#[derive(Clone, Copy, Default)]
+struct EarlierEditions {
+    ordinary: Option<(Uuid, EditionMatch)>,
+    sensitive: Option<(Uuid, EditionMatch)>,
+}
+
+impl EarlierEditions {
+    /// How the report that holds `old` was identified.
+    fn of(&self, old: &OldObs) -> Option<EditionMatch> {
+        let found = if old.sensitive { self.sensitive } else { self.ordinary };
+        found.map(|(_, edition)| edition)
+    }
+}
+
+/// The results of the earlier report by analyte, each kind from the report identified for it.
+async fn edition_results(conn: &mut PgConnection, editions: &EarlierEditions) -> Result<HashMap<String, Vec<OldObs>>> {
+    let mut out: HashMap<String, Vec<OldObs>> = HashMap::new();
+    for (found, sensitive) in [(editions.ordinary, false), (editions.sensitive, true)] {
+        let Some((id, edition)) = found else { continue };
+        for (group, results) in observations_of(&mut *conn, id, edition == EditionMatch::Sample).await? {
+            let mut kept = results.into_iter().filter(|old| old.sensitive == sensitive).peekable();
+            if kept.peek().is_some() {
+                out.entry(group).or_default().extend(kept);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the analytes two reports share are at least half of all they hold.
+fn overlaps(theirs: &BTreeSet<&String>, groups: &BTreeSet<&String>) -> bool {
+    !theirs.is_empty() && !groups.is_empty() && 2 * theirs.intersection(groups).count() >= theirs.union(groups).count()
+}
+
 /// A shared sample identifies an edition. Analyte overlap suggests an edition for review.
-async fn earlier_edition(
+async fn earlier_editions(
     conn: &mut PgConnection,
     doc: &Doc,
     profile_id: Uuid,
     sample_hash: Option<&str>,
     effective_at: &DateTime<FixedOffset>,
     groups: &BTreeSet<String>,
-) -> Result<Option<(Uuid, EditionMatch)>> {
+) -> Result<EarlierEditions> {
     let cands = sqlx::query(
         "select d.id, d.flags->>'sample_hash' as sh from document d \
          where d.profile_id = $1 and d.id <> $2 and d.status = 'active' and d.collected_at::date = $3 \
@@ -2159,30 +2192,38 @@ async fn earlier_edition(
     .bind(doc.created_at)
     .fetch_all(&mut *conn)
     .await?;
-    let mut overlap = None;
+    let groups: BTreeSet<&String> = groups.iter().collect();
+    let mut found = EarlierEditions::default();
     for c in cands {
         let id: Uuid = c.try_get("id")?;
         let sh: Option<String> = c.try_get("sh")?;
         if sample_hash.is_some() && sh.as_deref() == sample_hash {
-            return Ok(Some((id, EditionMatch::Sample)));
+            let same = Some((id, EditionMatch::Sample));
+            return Ok(EarlierEditions {
+                ordinary: same,
+                sensitive: same,
+            });
         }
-        let theirs: BTreeSet<String> = observations_of(&mut *conn, id, false).await?.into_keys().collect();
-        if theirs.is_empty() {
-            continue;
+        let edition = if sample_hash.is_some() && sh.is_some() {
+            EditionMatch::DifferentSample
+        } else {
+            EditionMatch::Overlap
+        };
+        let results = observations_of(&mut *conn, id, false).await?;
+        let all = results.keys().collect();
+        let ordinary = results
+            .iter()
+            .filter(|(_, held)| held.iter().any(|old| !old.sensitive))
+            .map(|(group, _)| group)
+            .collect();
+        if found.sensitive.is_none() && overlaps(&all, &groups) {
+            found.sensitive = Some((id, edition));
         }
-        if overlap.is_none()
-            && !groups.is_empty()
-            && 2 * theirs.intersection(groups).count() >= theirs.union(groups).count()
-        {
-            let edition = if sample_hash.is_some() && sh.is_some() {
-                EditionMatch::DifferentSample
-            } else {
-                EditionMatch::Overlap
-            };
-            overlap = Some((id, edition));
+        if found.ordinary.is_none() && overlaps(&ordinary, &groups) {
+            found.ordinary = Some((id, edition));
         }
     }
-    Ok(overlap)
+    Ok(found)
 }
 
 /// The producing document or a later citation can identify the observation's sample.
@@ -2211,7 +2252,7 @@ pub(crate) async fn day_results(
 ) -> Result<Vec<OldObs>> {
     let rows = sqlx::query(
         "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, printed_ref_range, \
-         interpretation, printed_flag, document_id from observation \
+         interpretation, printed_flag, document_id, sensitivity <> '{}' as sensitive from observation \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
          and (effective_at at time zone 'UTC')::date = ($3 at time zone 'UTC')::date \
          and document_id is distinct from $4 order by recorded_at desc, id",
@@ -2333,6 +2374,7 @@ mod same_value_tests {
             interpretation: None,
             printed_flag: None,
             document_id: None,
+            sensitive: false,
         };
         let new_lt10 = obs_in(Some(Decimal::from(10)), Some("<"), "<10", Some("mg/dL"));
         assert!(!same_value(&old_10, &new_lt10), "<10 and 10 must never merge");
@@ -2348,6 +2390,7 @@ mod same_value_tests {
             interpretation: None,
             printed_flag: None,
             document_id: None,
+            sensitive: false,
         };
         let new_titre_colon = obs_in(None, None, "1:160", None);
         assert!(same_value(&old_titre, &new_titre_colon), "1:160 and 1/160 must match");
@@ -2371,6 +2414,7 @@ mod same_value_tests {
             interpretation: Some("A".into()),
             printed_flag: None,
             document_id: None,
+            sensitive: false,
         };
         let mut final_report = obs_in(None, None, "1:160", None);
         final_report.printed_ref_range = Some("<1:80".into());

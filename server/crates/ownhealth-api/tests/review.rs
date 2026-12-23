@@ -6414,8 +6414,24 @@ fn told_matches(card: &Value) -> Vec<Value> {
 
 /// Issue 551: a report of 5 May for Carmen, imported as it is or as the original of an archive.
 async fn carmen_report(a: &App, glucose: &str, archive: bool) -> anyhow::Result<Uuid> {
+    use ownhealth_core::demo_pdf::LabRow;
+    let rows = vec![
+        LabRow::new("Ferritina", "150", "ng/mL", "10 - 291"),
+        LabRow::new("Glucosa", glucose, "mg/dL", "70 - 110"),
+        LabRow::new("Creatinina", "0,95", "mg/dL", "0,70 - 1,30"),
+    ];
+    carmen_report_of(a, "LN-551", rows, archive).await
+}
+
+/// A report of 5 May for Carmen that holds `rows`.
+async fn carmen_report_of(
+    a: &App,
+    report_id: &str,
+    rows: Vec<ownhealth_core::demo_pdf::LabRow>,
+    archive: bool,
+) -> anyhow::Result<Uuid> {
     use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
     let carmen = a.family.profile("carmen");
     let (pdf, _) = lab_report_pdf(&LabReport {
         lab: "LabNorte",
@@ -6423,12 +6439,8 @@ async fn carmen_report(a: &App, glucose: &str, archive: bool) -> anyhow::Result<
         patient: "ORTEGA, CARMEN",
         birth: "30/01/1955",
         collected: "05/05/2026",
-        report_id: "LN-551",
-        pages: vec![vec![
-            LabRow::new("Ferritina", "150", "ng/mL", "10 - 291"),
-            LabRow::new("Glucosa", glucose, "mg/dL", "70 - 110"),
-            LabRow::new("Creatinina", "0,95", "mg/dL", "0,70 - 1,30"),
-        ]],
+        report_id,
+        pages: vec![rows],
     });
     let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), &pdf)?;
     let mut tx = a.rt.pool.begin().await?;
@@ -6573,6 +6585,194 @@ async fn an_imported_row_tells_of_a_match_only_to_who_may_read_it() -> R {
         let card = shown(scopes, creatinine_row).await?;
         assert_eq!(told_matches(&card).len(), told, "{card}");
     }
+    Ok(())
+}
+
+/// What Alex may see of the second of two reports of 5 May for Carmen (issue 560).
+struct SecondReport {
+    app: App,
+    doc: Uuid,
+    /// The results of the first report by printed name.
+    stored: Vec<(String, Uuid)>,
+}
+
+impl SecondReport {
+    /// Imports the first report, marks `sensitive` of its results, and imports the second. The two print
+    /// different sample ids, or the first is stored without one.
+    async fn import(
+        first: &[&str],
+        sensitive: &[&str],
+        second: &[&str],
+        first_has_sample: bool,
+    ) -> anyhow::Result<SecondReport> {
+        use ownhealth_core::demo_pdf::LabRow;
+        ownhealth_ingest_pdf::register();
+        let a = app().await?;
+        // every shared test has another value in the second report, so each of its rows is held
+        let rows = |names: &[&str], at: usize| -> Vec<LabRow> {
+            let row = |name: &&str| match *name {
+                "Ferritina" => LabRow::new(name, ["150", "160"][at], "ng/mL", "10 - 291"),
+                "Glucosa" => LabRow::new(name, ["92", "95"][at], "mg/dL", "70 - 110"),
+                "Creatinina" => LabRow::new(name, ["0,95", "0,85"][at], "mg/dL", "0,70 - 1,30"),
+                "Sodio" => LabRow::new(name, ["141", "139"][at], "mmol/L", "136 - 145"),
+                "Triglicéridos" => LabRow::new(name, ["88", "91"][at], "mg/dL", "< 150"),
+                _ => LabRow::new(name, ["182", "175"][at], "mg/dL", "< 200"),
+            };
+            names.iter().map(row).collect()
+        };
+        let earlier = carmen_report_of(&a, "LN-560-1", rows(first, 0), false).await?;
+        sqlx::query(
+            "update observation set sensitivity = '{mental_health}' where document_id = $1 and printed_name = any($2)",
+        )
+        .bind(earlier)
+        .bind(sensitive.iter().map(|name| name.to_string()).collect::<Vec<_>>())
+        .execute(&a.rt.pool)
+        .await?;
+        if !first_has_sample {
+            sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+                .bind(earlier)
+                .execute(&a.rt.pool)
+                .await?;
+        }
+        let stored: Vec<(String, Uuid)> =
+            sqlx::query_as("select printed_name, id from observation where document_id = $1 and status = 'current'")
+                .bind(earlier)
+                .fetch_all(&a.rt.pool)
+                .await?;
+        assert_eq!(
+            stored.len(),
+            first.len(),
+            "the first report is stored whole: {stored:?}"
+        );
+        let doc = carmen_report_of(&a, "LN-560-2", rows(second, 1), false).await?;
+        let samples: Vec<Option<String>> =
+            sqlx::query_scalar("select flags->>'sample_hash' from document where id = any($1) order by id = $2")
+                .bind(vec![earlier, doc])
+                .bind(doc)
+                .fetch_all(&a.rt.pool)
+                .await?;
+        assert_eq!(samples[0].is_some(), first_has_sample, "{samples:?}");
+        assert!(samples[1].is_some() && samples[0] != samples[1], "{samples:?}");
+        Ok(SecondReport { app: a, doc, stored })
+    }
+
+    /// The card of the second report's row for `name`: its kind, and the stored results it tells of.
+    /// None when Alex is shown no such card.
+    async fn card(&self, scopes: &[&str], name: &str) -> anyhow::Result<Option<(String, Vec<Value>)>> {
+        alex_on_carmen(&self.app, scopes).await?;
+        let items: Vec<(Uuid, String)> = sqlx::query_as(
+            "select id, kind from review_item where document_id = $1 and kind in ('candidate_row', 'amended_report') \
+             and payload->'observation'->>'printed_name' = $2",
+        )
+        .bind(self.doc)
+        .bind(name)
+        .fetch_all(&self.app.rt.pool)
+        .await?;
+        assert_eq!(items.len(), 1, "one held row for {name}: {items:?}");
+        let (id, kind) = items[0].clone();
+        let (s, v) = self.app.get("alex", &format!("/review/{id}")).await?;
+        if s == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        assert_eq!(s, StatusCode::OK, "{v}");
+        Ok(Some((kind, told_matches(&v))))
+    }
+
+    /// The names of the checks on the card of `name` that tell of its stored result, in order.
+    async fn told(&self, scopes: &[&str], name: &str) -> anyhow::Result<Vec<String>> {
+        let (kind, told) = self.card(scopes, name).await?.unwrap_or_default();
+        assert_eq!(kind, "candidate_row", "{name}");
+        let id = self.stored.iter().find(|(stored, _)| stored == name).map(|(_, id)| *id);
+        for check in &told {
+            assert_eq!(ownhealth_normalize::matched_observation(check), id, "{check}");
+        }
+        let mut names: Vec<String> = told
+            .iter()
+            .filter_map(|check| Some(check["name"].as_str()?.to_string()))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    async fn supersedes(&self) -> anyhow::Result<bool> {
+        Ok(
+            sqlx::query_scalar("select supersedes_document is not null from document where id = $1")
+                .bind(self.doc)
+                .fetch_one(&self.app.rt.pool)
+                .await?,
+        )
+    }
+}
+
+/// Issue 560: whether a card tells of an earlier report must not depend on results its reader may not read.
+#[tokio::test]
+async fn a_sensitive_result_does_not_make_an_ordinary_row_tell_of_an_earlier_report() -> R {
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    let second = ["Ferritina", "Glucosa", "Creatinina"];
+
+    // two of three tests are shared, and glucose is the only ordinary one: alone it is one of three
+    let with = SecondReport::import(&["Ferritina", "Glucosa"], &["Ferritina"], &second, true).await?;
+    let without = SecondReport::import(&["Glucosa"], &[], &second, true).await?;
+    assert_eq!(without.told(&lab, "Glucosa").await?, ["conflict"]);
+    assert_eq!(
+        with.told(&lab, "Glucosa").await?,
+        ["conflict"],
+        "the card tells of an earlier report"
+    );
+    // who may read the sensitive result is told of the earlier report on the row it is about
+    assert_eq!(with.told(&full, "Glucosa").await?, ["conflict"]);
+    assert_eq!(with.told(&full, "Ferritina").await?, ["conflict", "edition"]);
+    assert_eq!(with.told(&lab, "Ferritina").await?, Vec::<String>::new());
+
+    // the control: two ordinary results do identify the report, for both readers alike
+    let ordinary = SecondReport::import(&["Ferritina", "Glucosa"], &[], &second, true).await?;
+    for scopes in [&lab[..], &full[..]] {
+        for name in ["Ferritina", "Glucosa"] {
+            assert_eq!(ordinary.told(scopes, name).await?, ["conflict", "edition"], "{name}");
+        }
+    }
+    Ok(())
+}
+
+/// Issue 560, the other way round: sensitive results the second report does not hold must not take the
+/// earlier report off the card of an ordinary row.
+#[tokio::test]
+async fn sensitive_results_do_not_hide_the_earlier_report_of_ordinary_rows() -> R {
+    let lab = ["read:summary", "read:labs"];
+    let extra = ["Sodio", "Triglicéridos", "Colesterol total"];
+    let first = ["Ferritina", "Glucosa", "Sodio", "Triglicéridos", "Colesterol total"];
+    let second = ["Ferritina", "Glucosa", "Creatinina"];
+    let with = SecondReport::import(&first, &extra, &second, true).await?;
+    for name in ["Ferritina", "Glucosa"] {
+        assert_eq!(with.told(&lab, name).await?, ["conflict", "edition"], "{name}");
+    }
+    Ok(())
+}
+
+/// Issue 560 without a sample id on the first report: the second one may amend it, and the kind of the
+/// card and the link between the documents must not tell of a sensitive result either.
+#[tokio::test]
+async fn a_sensitive_result_does_not_make_an_ordinary_row_an_amendment() -> R {
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    let first = ["Ferritina", "Glucosa"];
+    let second = ["Ferritina", "Glucosa", "Creatinina"];
+    let with = SecondReport::import(&first, &["Ferritina"], &second, false).await?;
+    assert_eq!(with.told(&lab, "Glucosa").await?, ["conflict"]);
+    assert!(!with.supersedes().await?);
+    // the sensitive result still gets its amendment, for who may read it
+    assert_eq!(with.card(&lab, "Ferritina").await?, None);
+    let kind = with.card(&full, "Ferritina").await?.map(|(kind, _)| kind);
+    assert_eq!(kind.as_deref(), Some("amended_report"));
+
+    // the control: ordinary results alone identify the report
+    let ordinary = SecondReport::import(&first, &[], &second, false).await?;
+    for name in first {
+        let kind = ordinary.card(&lab, name).await?.map(|(kind, _)| kind);
+        assert_eq!(kind.as_deref(), Some("amended_report"), "{name}");
+    }
+    assert!(ordinary.supersedes().await?);
     Ok(())
 }
 
