@@ -726,6 +726,20 @@ async fn import_locked(
                     if old.status == "provisional" && !provisional {
                         confirm_observation(&mut *conn, old.id).await?;
                     }
+                    // A final row may also be the final form of a sensitive provisional result. Only who
+                    // may read that one is asked: the item shows to nobody else.
+                    let waiting = others.iter().filter(|other| {
+                        !provisional
+                            && other.id != old.id
+                            && other.status == "provisional"
+                            && same_edition_result(other, &cand.observation)
+                    });
+                    for other in waiting {
+                        let item = amended_item(&mut *conn, run_id, &doc, &cand, other, provisional).await?;
+                        keep_amendment_matches(&mut *conn, item, &cand, &input, Vec::new()).await?;
+                        summary.queued += 1;
+                        bump(&mut summary, "amended_value");
+                    }
                     summary.skipped += 1;
                     bump(&mut summary, "identical_in_earlier_edition");
                     continue;
@@ -745,11 +759,8 @@ async fn import_locked(
                     && (exact.is_none() || old.status == "provisional")
                 {
                     let item = amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
-                    // compared here only by the normalizer, like an archive row
-                    let compared = normalizer_matches(&mut *conn, &input).await?;
                     let told = others.iter().map(|old| edition_check(old, &cand.observation)).collect();
-                    let matches = stored_matches(Vec::new(), &[], &cand.observation, compared, told, &cand.checks);
-                    keep_matches(&mut *conn, Some(item), &matches).await?;
+                    keep_amendment_matches(&mut *conn, item, &cand, &input, told).await?;
                     summary.queued += 1;
                     bump(&mut summary, "amended_value");
                     continue;
@@ -1310,6 +1321,20 @@ async fn keep_matches(conn: &mut PgConnection, item: Option<Uuid>, matches: &[Ch
         .execute(conn)
         .await?;
     Ok(())
+}
+
+/// Keeps the matches of an amendment: like an archive row, it is compared only by the normalizer. `told`
+/// are the checks of sensitive results the earlier edition holds beside the one it amends.
+async fn keep_amendment_matches(
+    conn: &mut PgConnection,
+    item: Uuid,
+    cand: &CandidateIn,
+    input: &RowIn<'_>,
+    told: Vec<Check>,
+) -> Result<()> {
+    let compared = normalizer_matches(&mut *conn, input).await?;
+    let matches = stored_matches(Vec::new(), &[], &cand.observation, compared, told, &cand.checks);
+    keep_matches(conn, Some(item), &matches).await
 }
 
 /// The first of `results` that equals the row, and the one that does when no other equals it too.
