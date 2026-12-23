@@ -561,3 +561,23 @@ async fn a_withheld_positive_changes_none_of_the_marker_pairs() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn phenotype_with_the_cpic_spelling_keeps_its_markers_guidance() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::alex_facts();
+    let hla = fact_mut(&mut doc, "HLA-B");
+    hla["value"] = json!({"marker":"HLA-B*58:01","present":true,"call_state":"alt","phenotype":"*58:01 positive"});
+    hla["drug_guidance"][0]["phenotype"] = json!("*58:01 positive");
+    hla["drug_guidance"][0]["recommendation"] = json!("Synthetic positive text");
+    e.seed(&mut c, "alex", &doc, &[]).await?;
+    let found = find(&mut c, e.profile("alex"), &closed(), gene("HLA-B")).await?;
+    assert_eq!(found.findings.len(), 1);
+    assert!(
+        found.findings[0]["drug_guidance"]
+            .to_string()
+            .contains("Synthetic positive text")
+    );
+    Ok(())
+}
