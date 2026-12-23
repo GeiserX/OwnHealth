@@ -331,6 +331,9 @@ mod marker_tests {
             (json!({}), Some("ref"), Some(false)),
             (json!({}), None, None),
             (json!({"present": false}), Some("no_call"), None),
+            // the import stores no call state for these: only the file's own value says that it was not read
+            (json!({"present": false, "call_state": "no_call"}), None, None),
+            (json!({"present": false, "call_state": "ref"}), None, Some(false)),
         ] {
             assert_eq!(marker_present(&value, call_state), want, "{value} {call_state:?}");
         }
