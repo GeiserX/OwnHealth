@@ -939,8 +939,9 @@ pub async fn import(
         }
         e => e,
     })?;
-    sqlx::query("update genome_dataset set extents_scanned_at = now() where id = $1")
+    sqlx::query(crate::extents::MARK_SCANNED)
         .bind(dataset_id)
+        .bind(crate::extents::SCAN_VERSION)
         .execute(&mut *conn)
         .await?;
 

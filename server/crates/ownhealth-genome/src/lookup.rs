@@ -755,14 +755,16 @@ async fn stored_at(
         .iter()
         .map(|(s, flank)| (s.start.saturating_sub(*flank).max(1), s.end.saturating_add(*flank)))
         .unzip();
-    let rows: Vec<(Uuid, bool, bool, bool)> = sqlx::query_as(
-        "select d.id, d.extents_scanned_at is not null, \
+    let rows: Vec<(Uuid, bool, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select d.id, {}, \
          coalesce(bool_or(x.file = 'vcf'), false), coalesce(bool_or(x.file = 'gvcf'), false) \
          from genome_dataset d left join genome_record_extent x on x.dataset_id = d.id and x.chrom = $2 \
          and x.pos <= $3 and x.reach >= $3 and exists (select 1 from \
          unnest(cast($4 as bigint[]), cast($5 as bigint[])) as s(a, b) where x.pos <= s.b and x.reach >= s.a) \
-         where d.id = any($1) group by d.id, d.extents_scanned_at",
-    )
+         where d.id = any($1) group by d.id, d.extents_scanned_at, \
+         d.extents_scan_version",
+        crate::extents::scanned_sql("d")
+    )))
     .bind(&ids)
     .bind(chrom)
     .bind(pos)
