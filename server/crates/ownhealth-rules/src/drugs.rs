@@ -70,7 +70,7 @@ fn dpwg_row(gene: &str, phenotype: Option<&str>, d: &Value) -> Option<Value> {
         });
         let fits = match call {
             Some((marker, positive)) => ownhealth_genome::hla_label_fits(marker, positive, Some(p)),
-            None => norm_value(gene, Some(p)) == norm_value(gene, phenotype),
+            None => ownhealth_genome::pgx_result::label_fits(gene, phenotype, p),
         };
         if !fits {
             return None;

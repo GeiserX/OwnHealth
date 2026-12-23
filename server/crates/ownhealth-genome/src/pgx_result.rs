@@ -46,8 +46,13 @@ fn bare(gene: &str, v: Option<&str>) -> Option<String> {
     (!v.is_empty()).then(|| v.to_string())
 }
 
+/// Whether the phenotype that a guidance entry is written for is the one of the result.
+pub fn label_fits(gene: &str, phenotype: Option<&str>, label: &str) -> bool {
+    bare(gene, Some(label)) == bare(gene, phenotype)
+}
+
 /// The phenotype that CPIC gives an activity score, for the genes it looks up by score.
-fn scored_as(gene: &str, score: f64) -> Option<&'static str> {
+pub(crate) fn scored_as(gene: &str, score: f64) -> Option<&'static str> {
     let is = |values: &[f64]| values.iter().any(|v| (v - score).abs() < 1e-9);
     match gene.to_uppercase().as_str() {
         "CYP2D6" if is(&[0.0]) => Some(POOR),

@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::carrier::{FileFacts, has_unknown_phase};
 use crate::clinvar::PLP_CATEGORIES;
 use crate::is_unread;
-use crate::pgx_result::{PgxResult, any_differ};
+use crate::pgx_result::{self, PgxResult, any_differ};
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
@@ -851,11 +851,28 @@ fn guidance_rank(r: &FindingRow, rank: impl Fn(&Value) -> u8) -> u8 {
     entries.into_iter().flatten().map(rank).max().unwrap_or(0)
 }
 
+/// Whether a guidance entry is written for the result of `winner`. An entry without a label is. The drug check reads
+/// phenytoin by the CYP2C9 score, so a phenotype that the file gives beside another score does not count there.
+fn label_fits(winner: &FindingRow, g: &Value) -> bool {
+    let Some(label) = g.get("phenotype").and_then(Value::as_str) else {
+        return true;
+    };
+    if is_hla(winner) {
+        return marker_result(winner).is_none_or(|(m, positive)| crate::hla_label_fits(&m, positive, Some(label)));
+    }
+    let gene = winner.gene.as_deref().unwrap_or_default();
+    let by_score = winner
+        .activity_score
+        .filter(|_| gene == "CYP2C9" && guidance_matches(g, "RxNorm:8183", Some("phenytoin")))
+        .and_then(|score| pgx_result::scored_as(gene, score));
+    pgx_result::label_fits(gene, by_score.or(winner.phenotype.as_deref()), label)
+}
+
 /// One row per fact id across sources: a call wins over a site that was not read, then the higher
 /// confidence wins, then the newer import. The count of sources is
 /// kept. Drug guidance is quoted from the source with the newest CPIC version that carries guidance
 /// for the winning phenotype (genomics.md 4), so an older call never brings older guidance with it. A source
-/// whose guidance has no text to quote never hides one that has.
+/// whose guidance has no text to quote, or only texts written for another result, never hides one that has.
 pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
     dedupe_with(rows, |_| true, quotable)
 }
@@ -901,10 +918,11 @@ fn dedupe_with(
         let winner = &group[bi];
         let mut r = winner.clone();
         r.n_sources = group.len();
-        // a text that can be quoted first, then the newest CPIC version
+        // a text that can be quoted for this result first, then the newest CPIC version
         // on a tie the winning call's own guidance (Python's max keeps the
         // first maximal element)
         let mut source: Option<(usize, (u8, String, bool))> = None;
+        let fitting = |e: &Value| if label_fits(winner, e) { rank_entry(e) } else { 0 };
         for (i, g) in group.iter().enumerate() {
             if !visible(g)
                 || !g.fact.0.get("drug_guidance").is_some_and(truthy)
@@ -912,7 +930,7 @@ fn dedupe_with(
             {
                 continue;
             }
-            let k = (guidance_rank(g, &rank_entry), g.cpic_version(), i == bi);
+            let k = (guidance_rank(g, fitting), g.cpic_version(), i == bi);
             if source.as_ref().is_none_or(|(_, cur)| k > *cur) {
                 source = Some((i, k));
             }
@@ -1434,12 +1452,7 @@ fn guidance_row<'a>(r: &'a FindingRow, rows: &[&'a FindingRow], rank: impl Fn(&V
     let Some((marker, positive)) = is_hla(r).then(|| marker_result(r)).flatten() else {
         return r;
     };
-    let quotes = |o: &FindingRow| {
-        guidance_rank(o, |g| {
-            let fits = crate::hla_label_fits(&marker, positive, g.get("phenotype").and_then(Value::as_str));
-            if fits { rank(g) } else { 0 }
-        })
-    };
+    let quotes = |o: &FindingRow| guidance_rank(o, |g| if label_fits(r, g) { rank(g) } else { 0 });
     rows.iter()
         .copied()
         .filter(|o| marker_result(o).is_some_and(|(m, p)| m == marker && p == positive) && quotes(o) > 0)
