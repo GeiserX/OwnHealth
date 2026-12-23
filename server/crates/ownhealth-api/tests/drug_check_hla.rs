@@ -183,3 +183,57 @@ async fn a_marker_that_was_not_read_is_not_known() -> R {
     );
     Ok(())
 }
+
+/// A low-confidence or unconfirmed negative HLA call quotes no CPIC text, a low-confidence positive still shows
+/// with its text, a higher-confidence negative answers beside a low one, and any positive beside a low negative
+/// keeps the disagreement note.
+#[tokio::test]
+async fn a_low_confidence_negative_does_not_reassure_and_a_positive_still_shows() -> R {
+    let want = "HLA-B*58:01: this result comes from a low-confidence source and does not count as a negative result";
+    for level in ["low", "unconfirmed"] {
+        let mut neg = hla(OWN, false);
+        neg["confidence"]["level"] = json!(level);
+        let (out, _) = allopurinol(&[neg]).await?;
+        assert_eq!(answer(&out), (None, None), "{level}: {}", out["pgx"]);
+        assert_eq!(out["guidance"], json!([]), "{level}: {}", out["guidance"]);
+        assert!(
+            out["not_assessed"].to_string().contains(want),
+            "{level}: {}",
+            out["not_assessed"]
+        );
+    }
+    let mut low_pos = hla(OWN, true);
+    low_pos["confidence"]["level"] = json!("low");
+    let (out, own) = allopurinol(&[low_pos.clone()]).await?;
+    assert_eq!(answer(&out), (Some("HLA-B*58:01 positive"), own.as_deref()));
+    assert_eq!(out["pgx"][0]["confidence"], json!("low"));
+    assert!(out["guidance"].as_array().is_some_and(|g| !g.is_empty()));
+
+    let mut low_neg = hla(OWN, false);
+    low_neg["confidence"]["level"] = json!("low");
+    let med_neg = hla(OWN, false);
+    let (low_neg_file, med_neg_file) = ([low_neg.clone()], [med_neg]);
+    for files in [
+        [&low_neg_file[..], &med_neg_file[..]],
+        [&med_neg_file[..], &low_neg_file[..]],
+    ] {
+        let (out, _) = allopurinol_of(&files).await?;
+        assert_eq!(answer(&out).0, Some("HLA-B*58:01 negative"), "{}", out["pgx"]);
+        assert_eq!(out["pgx"][0]["confidence"], json!("medium"));
+        assert!(out["guidance"].as_array().is_some_and(|g| !g.is_empty()));
+        assert!(!says_disagree(&out));
+    }
+
+    let (low_pos_file, low_neg_file) = ([low_pos], [low_neg]);
+    for files in [
+        [&low_pos_file[..], &low_neg_file[..]],
+        [&low_neg_file[..], &low_pos_file[..]],
+    ] {
+        let (out, own) = allopurinol_of(&files).await?;
+        assert_eq!(answer(&out), (Some("HLA-B*58:01 positive"), own.as_deref()));
+        assert_eq!(out["pgx"][0]["confidence"], json!("low"));
+        assert!(out["guidance"].as_array().is_some_and(|g| !g.is_empty()));
+        assert!(says_disagree(&out), "{}", out["limitations"]);
+    }
+    Ok(())
+}

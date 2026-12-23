@@ -32,3 +32,11 @@ templates:
     ca: "Els fitxers genòmics no coincideixen en {markers}: un l'ha trobat i un altre no. La resposta fa servir el resultat positiu; confirma'l amb una prova clínica."
     it: "I file genomici non concordano su {markers}: uno lo ha trovato e un altro no. La risposta usa il risultato positivo; va confermato con un test clinico."
     pt: "Os ficheiros genómicos não coincidem em {markers}: um encontrou-o e outro não. A resposta usa o resultado positivo; confirme-o com um teste clínico."
+  drug.na.hla_low_confidence:
+    en: "{marker}: this result comes from a low-confidence source and does not count as a negative result"
+    es: "{marker}: este resultado procede de una fuente de baja confianza y no cuenta como resultado negativo"
+    de: "{marker}: dieses Ergebnis stammt aus einer Quelle mit geringer Zuverlässigkeit und zählt nicht als negatives Ergebnis"
+    fr: "{marker} : ce résultat provient d'une source de faible fiabilité et ne compte pas comme résultat négatif"
+    ca: "{marker}: aquest resultat prové d'una font de baixa confiança i no compta com a resultat negatiu"
+    it: "{marker}: questo risultato proviene da una fonte a bassa affidabilità e non conta come risultato negativo"
+    pt: "{marker}: este resultado provém de uma fonte de baixa confiança e não conta como resultado negativo"

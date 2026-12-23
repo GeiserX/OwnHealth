@@ -292,7 +292,21 @@ fn unknown_gene(out: &Value, gene: &str) -> bool {
 fn hla(marker: &str, state: &str, src: &str) -> Value {
     let gene = marker.split('*').next();
     json!({"category": "hla", "gene": gene, "status": "found", "phenotype": null, "call_state": state,
-           "value": {"marker": marker, "present": state == "alt"}, "evidence": "E1", "src": src, "guidance": []})
+           "value": {"marker": marker, "present": state == "alt"}, "evidence": "E1", "confidence": "medium",
+           "src": src, "guidance": []})
+}
+
+fn hla_with_confidence(marker: &str, state: &str, confidence: Option<&str>, src: &str) -> Value {
+    let mut row = hla(marker, state, src);
+    match confidence {
+        Some(level) => row["confidence"] = json!(level),
+        None => {
+            if let Some(obj) = row.as_object_mut() {
+                obj.shift_remove("confidence");
+            }
+        }
+    }
+    row
 }
 
 /// The phenotype and source of each HLA gene in the answer.
@@ -529,6 +543,170 @@ async fn each_hla_drug_quotes_the_cpic_rows_of_its_own_results() -> R {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// A low-confidence or unconfirmed negative HLA result quotes no CPIC text and names the marker as not assessed
+/// in all seven UI languages.
+#[tokio::test]
+async fn hla_low_confidence_negative_quotes_no_cpic_text() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let needles = [
+        ("en", "low-confidence source and does not count as a negative result"),
+        ("es", "baja confianza y no cuenta como resultado negativo"),
+        ("de", "geringer Zuverlässigkeit und zählt nicht als negatives Ergebnis"),
+        ("fr", "faible fiabilité et ne compte pas comme résultat négatif"),
+        ("ca", "baixa confiança i no compta com a resultat negatiu"),
+        ("it", "bassa affidabilità e non conta come risultato negativo"),
+        ("pt", "baixa confiança e não conta como resultado negativo"),
+    ];
+    for level in ["low", "unconfirmed"] {
+        s.set_findings(
+            "carmen",
+            vec![hla_with_confidence("HLA-B*58:01", "ref", Some(level), "src_g71")],
+        );
+        for (lang, needle) in needles {
+            let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), lang, Some(as_of())).await?;
+            assert_eq!(out["pgx"], json!([]), "{level} {lang}: {}", out["pgx"]);
+            assert_eq!(out["guidance"], json!([]), "{level} {lang}: {}", out["guidance"]);
+            assert!(
+                out["not_assessed"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|n| n.starts_with("HLA-B*58:01") && n.contains(needle)),
+                "{level} {lang}: {}",
+                out["not_assessed"]
+            );
+        }
+    }
+    // multi-gene drugs treat the low-confidence negative as unassessed without hiding another assessed gene
+    s.set_findings(
+        "carmen",
+        vec![
+            hla_with_confidence("HLA-A*31:01", "ref", Some("low"), "src_g71"),
+            hla("HLA-B*15:02", "alt", "src_g72"),
+        ],
+    );
+    let cbz = check_drug(&mut tx, pid, "carbamazepine", &all_scopes(), "en", Some(as_of())).await?;
+    assert_eq!(hla_of(&cbz), [("HLA-B*15:02 positive", "src_g72")]);
+    assert!(cbz["not_assessed"].to_string().contains("HLA-A*31:01: this result"));
+    let mut got: Vec<String> = cbz["guidance"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|q| q["recommendation_id"].to_string())
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        cpic_rows(
+            "RxNorm:2002",
+            &json!({"HLA-A": "No Result", "HLA-B": "*15:02 positive"})
+        )?
+    );
+    s.set_findings(
+        "carmen",
+        vec![
+            hla_with_confidence("HLA-B*15:02", "ref", Some("low"), "src_g71"),
+            cyp2c9("Normal Metabolizer", "2.0"),
+        ],
+    );
+    let pht = check_drug(&mut tx, pid, "phenytoin", &all_scopes(), "en", Some(as_of())).await?;
+    assert!(hla_of(&pht).is_empty(), "{}", pht["pgx"]);
+    assert!(pht["not_assessed"].to_string().contains("HLA-B*15:02: this result"));
+    let mut got: Vec<String> = pht["guidance"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|q| q["recommendation_id"].to_string())
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        cpic_rows("RxNorm:8183", &json!({"CYP2C9": "2.0", "HLA-B": "No Result"}))?
+    );
+    Ok(())
+}
+
+/// A low-confidence or unconfirmed positive HLA result still shows with its CPIC text and its confidence.
+#[tokio::test]
+async fn hla_low_confidence_positive_keeps_its_cpic_text() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let want = cpic_rows("RxNorm:519", &json!({"HLA-B": "*58:01 positive"}))?;
+    for level in ["low", "unconfirmed"] {
+        s.set_findings(
+            "carmen",
+            vec![hla_with_confidence("HLA-B*58:01", "alt", Some(level), "src_g71")],
+        );
+        let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), "en", Some(as_of())).await?;
+        assert_eq!(hla_of(&out), [("HLA-B*58:01 positive", "src_g71")], "{level}");
+        assert_eq!(out["pgx"][0]["confidence"], json!(level), "{level}");
+        let mut got: Vec<String> = out["guidance"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|q| q["recommendation_id"].to_string())
+            .collect();
+        got.sort();
+        assert_eq!(got, want, "{level}");
+    }
+    Ok(())
+}
+
+/// Beside a low-confidence negative for the same marker, a higher-confidence negative answers as today.
+#[tokio::test]
+async fn hla_low_confidence_negative_yields_to_higher_confidence() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let low = hla_with_confidence("HLA-B*58:01", "ref", Some("low"), "src_g71");
+    let med = hla_with_confidence("HLA-B*58:01", "ref", Some("medium"), "src_g72");
+    for rows in [vec![low.clone(), med.clone()], vec![med, low]] {
+        s.set_findings("carmen", rows);
+        let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), "en", Some(as_of())).await?;
+        assert_eq!(hla_of(&out), [("HLA-B*58:01 negative", "src_g72")], "{}", out["pgx"]);
+        assert_eq!(out["pgx"][0]["confidence"], json!("medium"));
+        assert!(
+            out["guidance"].as_array().is_some_and(|g| !g.is_empty()),
+            "{}",
+            out["guidance"]
+        );
+        assert!(
+            !out["not_assessed"].to_string().contains("HLA-B*58:01"),
+            "{}",
+            out["not_assessed"]
+        );
+    }
+    Ok(())
+}
+
+/// A missing or null confidence value on a negative HLA row does not count as good enough to reassure.
+#[tokio::test]
+async fn hla_low_confidence_missing_does_not_reassure() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    let omitted = hla_with_confidence("HLA-B*58:01", "ref", None, "src_g71");
+    let mut null_conf = hla("HLA-B*58:01", "ref", "src_g71");
+    null_conf["confidence"] = Value::Null;
+    let want = "HLA-B*58:01: this result comes from a low-confidence source and does not count as a negative result";
+    for row in [omitted, null_conf] {
+        s.set_findings("carmen", vec![row]);
+        let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), "en", Some(as_of())).await?;
+        assert_eq!(out["pgx"], json!([]), "{}", out["pgx"]);
+        assert_eq!(out["guidance"], json!([]), "{}", out["guidance"]);
+        assert!(
+            out["not_assessed"].to_string().contains(want),
+            "{}",
+            out["not_assessed"]
+        );
+    }
     Ok(())
 }
 
