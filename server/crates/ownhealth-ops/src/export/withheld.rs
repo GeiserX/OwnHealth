@@ -49,6 +49,9 @@ const REPEATS_SOURCE: [&str; 4] = [
     "family_publication",
 ];
 
+/// A hidden row: its id, its source, and the type and id of its resource as received.
+type HiddenRow = (Uuid, Option<String>, Option<String>, Option<String>);
+
 #[derive(Debug, Default)]
 pub(super) struct Withheld {
     rows: HashSet<String>,
@@ -156,9 +159,8 @@ impl Withheld {
         let mut sources: HashSet<String> = HashSet::new();
         for (table, when) in sensitive_rows(reach) {
             // the earlier versions of a sensitive record are the same record
-            let rows: Vec<(Uuid, Option<String>, Option<String>, Option<String>)> =
-                sqlx::query_as(AssertSqlSafe(format!(
-                    "with recursive hidden(id) as (
+            let rows: Vec<HiddenRow> = sqlx::query_as(AssertSqlSafe(format!(
+                "with recursive hidden(id) as (
                          select t.id from {table} t where t.profile_id = $1 and ({when})
                          union
                          select t.supersedes from {table} t join hidden h on h.id = t.id
@@ -166,11 +168,11 @@ impl Withheld {
                      )
                      select t.id, t.src_id, to_jsonb(t.*) #>> '{{fhir,resourceType}}', to_jsonb(t.*) #>> '{{fhir,id}}'
                      from {table} t join hidden h on h.id = t.id where t.profile_id = $1",
-                    table = quote(table)
-                )))
-                .bind(profile)
-                .fetch_all(&mut *conn)
-                .await?;
+                table = quote(table)
+            )))
+            .bind(profile)
+            .fetch_all(&mut *conn)
+            .await?;
             for (id, src, resource, received) in rows {
                 out.rows.insert(id.to_string());
                 sources.extend(src);
