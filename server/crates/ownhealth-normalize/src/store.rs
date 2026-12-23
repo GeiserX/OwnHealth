@@ -2426,12 +2426,12 @@ fn decide_outcome(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOu
                 return Ok((RangeOutcome::Band(new_band.clone()), check, false));
             }
         }
-        // the numbers are only those of bands for another sex or age: they stay as evidence (issue 532)
-        let mut own = bands
-            .iter()
-            .filter(|r| (r.low, r.high) == (row.ref_low, row.ref_high))
-            .peekable();
-        if own.peek().is_some() && own.all(|r| for_someone_else(&r.applies_to, ctx)) {
+        // every band is for another sex or age, the stored numbers among them: they stay as evidence
+        // (issue 532). A band that does apply but cannot judge the number (text only, or its ends out of
+        // order) still leaves the stored numbers judging
+        if bands.iter().any(|r| (r.low, r.high) == (row.ref_low, row.ref_high))
+            && bands.iter().all(|r| for_someone_else(&r.applies_to, ctx))
+        {
             return Ok((
                 RangeOutcome::Unfit {
                     low: row.ref_low,

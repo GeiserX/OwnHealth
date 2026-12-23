@@ -5472,34 +5472,59 @@ async fn limits_a_reviewer_removed_before_an_upgrade_never_come_back() -> R {
 /// has no limits and no word on why, so none is picked for it on any pass.
 #[tokio::test]
 async fn limits_removed_from_a_corrected_older_result_never_come_back() -> R {
+    use ownhealth_core::observations::{correct_observation, get_observation_for_profile};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualBuildIn, prepare_manual_observation};
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
     let alex = fam.profile("alex");
     let ranges = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 50.0)]);
-    let sent = glucose("synthetic-corrected-removed", 60.0, ranges);
+    let mut sent = glucose("synthetic-corrected-removed", 60.0, ranges);
+    sent["code"]["text"] = json!("Glucose");
     let row = stored_by_1_0_6(&mut tx, &env, &fam, &sent, Some((None, None))).await?;
-    // the row that replaced it carries the person's own source
-    stale_flag(&mut tx, row).await?;
-    ownhealth_normalize::rederive(&mut tx, Some(alex), None).await?;
-    let replaced = current_of(&mut tx, row).await?.0;
-    let by_hand =
-        ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(Some(fam.user("alex"))));
-    let manual = ownhealth_core::provenance::ensure_src(&mut tx, &by_hand, Some(alex)).await?;
-    sqlx::query("set local session_replication_role = replica")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "update observation set src_id = $2, source_fhir = null, ref_basis = null, ref_low = null, ref_high = null, \
-         ref_applies = null, printed_ref_range = null where id = $1",
+    let previous = get_observation_for_profile(&mut tx, alex, row)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the accepted row"))?;
+    let timing = previous.timing();
+    let prepared = prepare_manual_observation(
+        &mut tx,
+        &ManualBuildIn {
+            profile_id: alex,
+            user_id: fam.user("alex"),
+            name: &previous.printed_name,
+            value: "65",
+            value_cmp: None,
+            unit: Some("mg/dL"),
+            ref_low: None,
+            ref_high: None,
+            ref_text: None,
+            timing,
+            category: None,
+            loinc: None,
+            value_code: None,
+            previous: Some(&previous),
+            reproductive_facts: true,
+            clear_range: false,
+        },
     )
-    .bind(replaced)
-    .bind(manual)
-    .execute(&mut *tx)
     .await?;
-    sqlx::query("set local session_replication_role = origin")
-        .execute(&mut *tx)
-        .await?;
+    let src = SrcRef::New(SrcIn::manual(Some(fam.user("alex"))));
+    let user = fam.user("alex");
+    let row = correct_observation(
+        &mut tx,
+        &previous,
+        prepared.observation,
+        &src,
+        "corrected",
+        user,
+        &timing,
+    )
+    .await?
+    .id;
+    // as 1.0.6 stored it
+    as_stored_before(&mut tx, "update observation set ref_basis = null where id = $1", row).await?;
+    assert_eq!(bounds(&mut tx, row).await?, (None, None, None, Value::Null));
     for pass in ["first", "second", "third"] {
         let now = current_of(&mut tx, row).await?.0;
         stale_flag(&mut tx, now).await?;
