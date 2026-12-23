@@ -6253,7 +6253,8 @@ async fn a_reviewers_limits_stand_and_unfit_ones_judge_nothing_when_a_waiting_re
         (
             "synthetic-sent-back",
             &both,
-            json!({"ref_low": null, "ref_high": "40"}),
+            json!({"ref_low": null, "ref_high": "40",
+                "shown_range": {"ref_low": null, "ref_high": "40", "printed_ref_range": "< 40"}}),
             typed("H", 40.0),
             typed("N", 80.0),
         ),
@@ -6299,6 +6300,97 @@ async fn a_reviewers_limits_stand_and_unfit_ones_judge_nothing_when_a_waiting_re
     assert_eq!((flag, low, high, basis["unfit"] == true), unfit, "accepted");
     assert_eq!(judged_as(&mut tx, alex, row, Some("male")).await?, unfit, "later");
     Ok(())
+}
+
+/// Issue 573: a limit typed on a card whose range another request changes before the accept is never taken for
+/// the new range. The accept is refused, with or without word of what the card showed, and the item stays
+/// open. An unchanged echo is no edit, and a limit typed on a card that still stands is kept.
+#[tokio::test]
+async fn a_limit_typed_on_a_card_that_went_stale_is_never_dropped() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, reviewer) = (fam.profile("alex"), fam.user("alex"));
+    let ranges = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 40.0)]);
+    let limits = |flag: &str, high: f64| (Some(flag.to_string()), None, Some(high), false);
+    set_sex(&mut tx, alex, "male").await?;
+    let mut items = Vec::new();
+    for id in ["synthetic-stale", "synthetic-echo", "synthetic-standing"] {
+        let sent = glucose(id, 60.0, ranges.clone());
+        let item = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?[0].id;
+        assert_eq!(
+            card(&mut tx, item).await?.0,
+            limits("N", 80.0),
+            "{id}: the card for a man"
+        );
+        items.push(item);
+    }
+    let man = shown_range(&mut tx, items[0]).await?;
+
+    // typed 40 over the 80 shown, then the profile is corrected and the source's limit is 40 too
+    set_sex(&mut tx, alex, "female").await?;
+    for edit in [
+        json!({"ref_high": "40"}),
+        json!({"ref_low": null, "ref_high": "40"}),
+        json!({"ref_high": "40", "shown_range": man}),
+        // sent back as the old card showed it
+        json!({"ref_high": "80", "shown_range": man}),
+    ] {
+        let refused = review::accept(&mut tx, items[0], reviewer, Some(&edit)).await;
+        assert!(
+            matches!(&refused, Err(Error::Review(why)) if why.contains("shown_range")),
+            "{edit}: {refused:?}"
+        );
+        let open = review::get_item(&mut tx, items[0]).await?.expect("the item");
+        assert_eq!(open.status, "open", "{edit}");
+    }
+    // on the card as it is now, a limit of the reviewer's own stands for good
+    let woman = shown_range(&mut tx, items[0]).await?;
+    let edit = json!({"ref_high": "50", "shown_range": woman});
+    let row = review::accept(&mut tx, items[0], reviewer, Some(&edit)).await?[0];
+    for sex in ["male", "female"] {
+        assert_eq!(
+            judged_as(&mut tx, alex, row, Some(sex)).await?,
+            limits("H", 50.0),
+            "as {sex}"
+        );
+    }
+
+    // control: the limit the card shows, sent back, is no edit
+    let edit = json!({"ref_high": "40", "shown_range": woman});
+    let row = review::accept(&mut tx, items[1], reviewer, Some(&edit)).await?[0];
+    assert_eq!(
+        judged_as(&mut tx, alex, row, Some("male")).await?,
+        limits("N", 80.0),
+        "the echo"
+    );
+
+    // the profile is a man's again, so the first card stands: the typed 40 survives a later change
+    let edit = json!({"ref_high": "40", "shown_range": man});
+    let row = review::accept(&mut tx, items[2], reviewer, Some(&edit)).await?[0];
+    for sex in ["female", "male"] {
+        assert_eq!(
+            judged_as(&mut tx, alex, row, Some(sex)).await?,
+            limits("H", 40.0),
+            "typed, as {sex}"
+        );
+    }
+    Ok(())
+}
+
+/// The range the review card of `item` shows now, as an edit made on it says it (`shown_range`).
+async fn shown_range(conn: &mut PgConnection, item: Uuid) -> anyhow::Result<Value> {
+    let item = review::get_item(&mut *conn, item).await?.expect("the item");
+    let mut shown = Map::new();
+    shown.insert("status".into(), json!(item.status));
+    shown.insert("payload".into(), item.payload.clone());
+    let reader: Option<&ownhealth_core::access::Permission> = None;
+    ownhealth_normalize::show_held_judgement(conn, reader, &mut shown).await?;
+    let observation = &shown["payload"]["observation"];
+    Ok(
+        json!({"ref_low": observation["ref_low"], "ref_high": observation["ref_high"],
+        "printed_ref_range": observation["printed_ref_range"]}),
+    )
 }
 
 /// A reviewer of one profile who may not read its sensitive results.

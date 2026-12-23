@@ -5,6 +5,8 @@
 //! GET  /api/review/{id}
 //! GET  /api/review/{id}/family-preview ?ancestor_id=
 //! POST /api/review/{id}/accept         {"edits": {...} | null}
+//!      A lab result's edits can carry "shown_range": {"ref_low", "ref_high", "printed_ref_range"}, the
+//!      range the card showed; 409 when an edit of the range was made against one that has changed since
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}

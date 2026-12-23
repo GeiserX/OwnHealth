@@ -688,9 +688,13 @@ pub struct KeptBound {
 /// internal column (`ref_basis`, `ref_applies`, `interpretation`, `fhir`, `src`, ...) is refused
 /// with [`Error::BadRequest`]. Every accept applies it with [`ObservationEdit::apply`] and runs
 /// the result through [`judged`], the path a correction takes.
+///
+/// `shown_range` changes no column: it is the range the review card showed ([`ShownRange`]).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationEdit {
+    #[serde(default)]
+    shown_range: Option<ShownRange>,
     #[serde(default, deserialize_with = "edit::text")]
     printed_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "edit::text")]
@@ -726,6 +730,24 @@ pub struct ObservationEdit {
     #[serde(default, deserialize_with = "edit::text")]
     specimen: Option<Option<String>>,
 }
+
+/// The range a review card showed when its reviewer edited it, as the item's `observation` had it. The
+/// profile can be corrected between the card and the accept, which picks another range: an edit made
+/// against a range that is no longer the one shown is refused.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShownRange {
+    #[serde(default, deserialize_with = "crate::pyjson::opt_decimal::deserialize")]
+    ref_low: Option<Decimal>,
+    #[serde(default, deserialize_with = "crate::pyjson::opt_decimal::deserialize")]
+    ref_high: Option<Decimal>,
+    #[serde(default)]
+    printed_ref_range: Option<String>,
+}
+
+/// The answer to an edit of a range that is no longer the one its reviewer was shown.
+const RANGE_MOVED: &str = "The reference range of this result changed while it waited for review. Load the item \
+    again. Then leave the limits out to keep the range it shows, or send your limits with that range as shown_range.";
 
 /// Deserializers that tell a key left out (`None`) from a key set to null (`Some(None)`).
 mod edit {
@@ -793,9 +815,24 @@ impl ObservationEdit {
     /// over the shown one is kept, also when it is the one first queued, and the shown one sent back is no
     /// edit (issue 573). The range text cleared on a card that shows no range of the source's is an edit
     /// too: the reviewer wants none, whichever the profile would pick later.
-    pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> ObservationIn {
+    ///
+    /// The profile can also be corrected after the card was shown, so `now` is not what the reviewer saw.
+    /// An edit that says what it saw (`shown_range`) is refused when that is no longer the range. One that
+    /// does not say it is refused when it would pass for no edit only because the range moved since the
+    /// item was queued: a limit a person typed is never dropped without a word.
+    pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> Result<ObservationIn> {
+        let moved = match &self.shown_range {
+            Some(shown) => {
+                (shown.ref_low, shown.ref_high, &shown.printed_ref_range)
+                    != (now.ref_low, now.ref_high, &now.printed_ref_range)
+            }
+            None => self.changes_range(&obs) && !self.changes_range(&now),
+        };
+        if moved {
+            return Err(Error::Review(RANGE_MOVED.into()));
+        }
         if !self.touches_range() {
-            return obs;
+            return Ok(obs);
         }
         let received = now
             .ref_basis
@@ -819,12 +856,24 @@ impl ObservationEdit {
         if obs.ref_basis.is_some() || unit_stated {
             obs.ref_basis = now.ref_basis;
         }
-        obs
+        Ok(obs)
+    }
+
+    /// Whether the edits give another reference limit or range text than `obs` has.
+    fn changes_range(&self, obs: &ObservationIn) -> bool {
+        changed(&self.printed_ref_range, &obs.printed_ref_range).is_some()
+            || changed(&self.ref_low, &obs.ref_low).is_some()
+            || changed(&self.ref_high, &obs.ref_high).is_some()
     }
 
     /// Whether the edits name a reference limit or the range text.
-    pub(crate) fn touches_range(&self) -> bool {
+    fn touches_range(&self) -> bool {
         self.printed_ref_range.is_some() || self.ref_low.is_some() || self.ref_high.is_some()
+    }
+
+    /// Whether the edits depend on the range the card showed.
+    pub(crate) fn reads_shown_range(&self) -> bool {
+        self.touches_range() || self.shown_range.is_some()
     }
 
     /// Read an accept's `edits`. A key outside the struct is refused (HTTP 400); a value a column

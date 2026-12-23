@@ -419,7 +419,7 @@ pub async fn shown_for_edit(
     obs: ObservationIn,
     edit: &crate::observations::ObservationEdit,
 ) -> Result<ObservationIn> {
-    if !edit.touches_range() {
+    if !edit.reads_shown_range() {
         return Ok(obs);
     }
     let Some((held, timing, part)) = held_result(payload) else {
@@ -427,7 +427,7 @@ pub async fn shown_for_edit(
     };
     let as_it_stands = crate::observations::Edited::default();
     match crate::observations::judged(conn, held, timing, part, &as_it_stands).await {
-        Ok(now) => Ok(edit.against_shown(obs, now)),
+        Ok(now) => edit.against_shown(obs, now),
         Err(Error::Invalid(_)) => Ok(obs),
         Err(e) => Err(e),
     }
