@@ -3542,7 +3542,6 @@ async fn cited_document_moves_while_a_result_is_replaced(rederive: bool) -> R {
         Ok::<_, anyhow::Error>(())
     };
     let moving = async {
-        // the replacement holds the result and waits for the document
         wait_for_review_lock(&a.rt.pool, mover, None).await?;
         let moved =
             ownhealth_ingest_pdf::assign_document_as_system(&mut moving, &a.rt.blobs, cited, destination, actor, None)
@@ -3578,33 +3577,38 @@ async fn review_lock_order_rederivation_and_move_of_a_cited_document() -> R {
 #[tokio::test]
 async fn review_lock_order_household_alias_and_document_move() -> R {
     let a = app().await?;
-    let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
+    // profiles are derived in id order: the document is on the second of the two, so a run that locked
+    // one profile at a time would hold the first one's result by then
+    let mut order = [("alex", a.family.profile("alex")), ("lucia", a.family.profile("lucia"))];
+    order.sort_by_key(|(_, id)| *id);
+    let [(_, first), (slug, second)] = order;
     let actor = a.family.user("alex");
     let mut setup = a.rt.pool.begin().await?;
-    let (document, _) = lab_document(&mut setup, &a, "lucia").await?;
+    let (document, _) = lab_document(&mut setup, &a, slug).await?;
     // sharing an alias needs review access to every profile of the household
     sqlx::query("update profile_grant set role = 'caregiver' where user_id = $1 and profile_id = $2")
         .bind(actor)
         .bind(a.family.profile("sam"))
         .execute(&mut *setup)
         .await?;
-    let kept = lane_i::obs(alex, "101", json!({}));
-    ownhealth_core::observations::commit_observation(
+    let kept = lane_i::obs(first, "101", json!({}));
+    let kept = ownhealth_core::observations::commit_observation(
         &mut setup,
         &kept,
         &ownhealth_core::provenance::SrcRef::New(lane_i::manual_src()),
         ownhealth_core::observations::CommitOptions::new("person"),
     )
-    .await?;
+    .await?
+    .id;
     setup.commit().await?;
-    stored_from(&a, lucia, document).await?;
+    stored_from(&a, second, document).await?;
 
     let mut moving = a.rt.pool.begin().await?;
     sqlx::query("set local deadlock_timeout = '10ms'")
         .execute(&mut *moving)
         .await?;
     sqlx::query("select id from profile where id = any($1) order by id for share")
-        .bind(&[alex, lucia][..])
+        .bind(&[first, second][..])
         .execute(&mut *moving)
         .await?;
     let mover: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
@@ -3616,23 +3620,32 @@ async fn review_lock_order_household_alias_and_document_move() -> R {
     let sharing = a.post("alex", "/aliases", Some(alias));
     let moving = async {
         wait_for_review_lock(&a.rt.pool, mover, None).await?;
+        let free: Option<Uuid> = sqlx::query_scalar("select id from observation where id = $1 for update skip locked")
+            .bind(kept)
+            .fetch_optional(&a.rt.pool)
+            .await?;
         let moved =
-            ownhealth_ingest_pdf::assign_document_as_system(&mut moving, &a.rt.blobs, document, alex, actor, None)
+            ownhealth_ingest_pdf::assign_document_as_system(&mut moving, &a.rt.blobs, document, first, actor, None)
                 .await;
         if moved.is_ok() {
             moving.commit().await?;
         } else {
             moving.rollback().await?;
         }
-        Ok::<_, anyhow::Error>(moved)
+        Ok::<_, anyhow::Error>((moved, free))
     };
     let (shared, moved) = tokio::join!(sharing, moving);
-    let (moved, (status, body)) = (moved?, shared?);
+    let ((moved, free), (status, body)) = (moved?, shared?);
     assert!(
         moved.is_ok() && status == StatusCode::OK,
         "one of the two failed; the move: {moved:?}; the alias answered {status}: {body}"
     );
-    // the move withdrew Lucía's result; Alex's was derived again
+    assert_eq!(
+        free,
+        Some(kept),
+        "the alias held a result while it waited for a document"
+    );
+    // the move withdrew the second profile's result; the first one's was derived again
     assert_eq!(body["rederived"], 1, "{body}");
     assert_eq!(live_results(&a, document).await?, 0);
     Ok(())
@@ -3753,6 +3766,75 @@ async fn review_lock_order_rederivation_stops_at_a_result_with_a_new_document() 
     let mut tx = a.rt.pool.begin().await?;
     assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(profile), None).await?, 2);
     tx.commit().await?;
+    Ok(())
+}
+
+/// Issue 592: a run over every profile locks those with results. A result typed later for another profile
+/// stops it as well: storing the replacement would wait for a deletion of that profile.
+#[tokio::test]
+async fn review_lock_order_rederivation_of_every_profile_stops_at_a_new_profile() -> R {
+    let a = app().await?;
+    let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let mut setup = a.rt.pool.begin().await?;
+    sqlx::query("select set_config('session_replication_role', 'replica', true)")
+        .execute(&mut *setup)
+        .await?;
+    sqlx::query("delete from observation where profile_id = $1")
+        .bind(lucia)
+        .execute(&mut *setup)
+        .await?;
+    sqlx::query("select set_config('session_replication_role', 'origin', true)")
+        .execute(&mut *setup)
+        .await?;
+    let queued = create_item(
+        &mut setup,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(alex),
+            kind: "candidate_row".into(),
+            payload: json!({"archive_pdf": true}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    setup.commit().await?;
+
+    let mut deciding = a.rt.pool.begin().await?;
+    let decider: i32 = sqlx::query_scalar("select pg_backend_pid() from review_item where id = $1 for update")
+        .bind(queued)
+        .fetch_one(&mut *deciding)
+        .await?;
+    let rederiving = async {
+        let mut tx = a.rt.pool.begin().await?;
+        let changed = ownhealth_normalize::rederive(&mut tx, None, None).await;
+        tx.rollback().await?;
+        Ok::<_, anyhow::Error>(changed)
+    };
+    let typing = async {
+        wait_for_review_lock(&a.rt.pool, decider, None).await?;
+        let mut tx = a.rt.pool.begin().await?;
+        ownhealth_core::observations::commit_observation(
+            &mut tx,
+            &lane_i::obs(lucia, "101", json!({})),
+            &ownhealth_core::provenance::SrcRef::New(lane_i::manual_src()),
+            ownhealth_core::observations::CommitOptions::new("person"),
+        )
+        .await?;
+        tx.commit().await?;
+        sqlx::query("update review_item set status = 'rejected' where id = $1")
+            .bind(queued)
+            .execute(&mut *deciding)
+            .await?;
+        deciding.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (changed, typed) = tokio::join!(rederiving, typing);
+    typed?;
+    let changed = changed?;
+    assert!(
+        matches!(&changed, Err(ownhealth_core::Error::Lifecycle(why)) if why.contains("new results arrived")),
+        "{changed:?}"
+    );
     Ok(())
 }
 

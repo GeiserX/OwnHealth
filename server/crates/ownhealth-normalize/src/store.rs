@@ -9,6 +9,7 @@ use ownhealth_core::acceptance::Check;
 use ownhealth_core::access::Permission;
 use ownhealth_core::fhir::{Received, ValuePart, sent_ucum};
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_core::lock_set::LockSet;
 pub use ownhealth_core::observations::{BoundsSource, RefBasis};
 use ownhealth_core::observations::{
     CommitOptions, Edited, EffectiveTiming, Observation, ObservationIn, register_judge,
@@ -4016,25 +4017,25 @@ async fn rederive_in_order(
     for &target in &targets {
         lock_rederivation(&mut tx, target).await?;
     }
-    let documents = lock_rederived_documents(&mut tx, profiles).await?;
+    let held = lock_rederived_documents(&mut tx, profiles).await?;
     for &target in &targets {
         refresh_archive_rows(&mut tx, target).await?;
     }
     let mut changed = 0;
     for &target in &targets {
-        changed += rederive_results(&mut tx, target, since, &documents).await?;
+        changed += rederive_results(&mut tx, target, since, &held).await?;
     }
     tx.commit().await?;
     Ok(changed)
 }
 
-/// Derive the current lab results of `profile_id` (every profile when none) again. `documents` are the
-/// ones the run holds.
+/// Derive the current lab results of `profile_id` (every profile when none) again. `locks` are the
+/// profiles and documents the run holds.
 async fn rederive_results(
     conn: &mut PgConnection,
     profile_id: Option<Uuid>,
     since: Option<NaiveDate>,
-    documents: &BTreeSet<Uuid>,
+    locks: &LockSet,
 ) -> Result<i64> {
     let version = derivation_version();
     let since = since.and_then(|d| {
@@ -4050,20 +4051,24 @@ async fn rederive_results(
                left join document d on d.id = o.document_id where o.status = 'current' and o.superseded_at is null \
                and o.category = 'laboratory' and ($1::uuid is null or o.profile_id = $1) \
                and ($2::timestamptz is null or o.effective_at >= $2) \
-               order by o.profile_id, o.effective_at, o.id for update of o";
-    let rows: Vec<RederiveRow> = sqlx::query_as(AssertSqlSafe(sql))
+               order by o.id for update of o";
+    // locked by id, as a move or a retraction of a document takes them, then derived in date order
+    let mut rows: Vec<RederiveRow> = sqlx::query_as(AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(since)
         .fetch_all(&mut *conn)
         .await?;
-    // results stored since the documents were locked, that name one the run does not hold
+    rows.sort_by_key(|row| (row.o.profile_id, row.o.effective_at, row.o.id));
+    // results stored since the profiles and documents were locked, that name one the run does not hold
     let late: HashSet<Uuid> = sqlx::query_scalar(
-        "select id from observation where id = any($1) and document_id is not null and document_id <> all($2) \
+        "select id from observation where id = any($1) and (profile_id <> all($3) \
+           or (document_id is not null and document_id <> all($2))) \
          union select observation_id from observation_link where observation_id = any($1) \
          and document_id is not null and document_id <> all($2)",
     )
     .bind(rows.iter().map(|row| row.o.id).collect::<Vec<_>>())
-    .bind(documents.iter().copied().collect::<Vec<_>>())
+    .bind(locks.documents().collect::<Vec<_>>())
+    .bind(locks.profiles().collect::<Vec<_>>())
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
@@ -4213,8 +4218,8 @@ async fn rederive_results(
         if changed.is_empty() {
             continue;
         }
-        // Waiting for its document here could deadlock with a move, and leaving it out would let the job
-        // finish as if it were derived: the run stops, and the job runs again.
+        // Waiting for its document or profile here could deadlock with a move or a deletion, and leaving
+        // it out would let the job finish as if it were derived: the run stops, and the job runs again.
         if late.contains(&r.id) {
             return Err(Error::Lifecycle(RESULTS_ARRIVED.into()));
         }

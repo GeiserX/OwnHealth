@@ -22,7 +22,7 @@ use crate::review::{MCP_CHANGE_KIND, ReviewItem, family_approval_profile, get_it
 use crate::{Error, Result};
 
 pub const MAX_REASSIGN_RETRIES: usize = MAX_LOCK_ATTEMPTS;
-/// Why a re-derivation stops: a result it would replace names a document it does not hold.
+/// Why a re-derivation stops: a result it would replace names a profile or a document it does not hold.
 pub const RESULTS_ARRIVED: &str = "new results arrived while the stored ones were derived again; try again";
 pub const SOURCE_CHANGED: &str = "the review item's source changed repeatedly during the decision";
 
@@ -1696,9 +1696,9 @@ struct RederivedResults<'p> {
 }
 
 impl LockPlan for RederivedResults<'_> {
-    type Out = BTreeSet<Uuid>;
+    type Out = LockSet;
 
-    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, BTreeSet<Uuid>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, LockSet> {
         Box::pin(async move {
             let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
                 "with result as (select id, profile_id, document_id from observation \
@@ -1712,7 +1712,6 @@ impl LockPlan for RederivedResults<'_> {
             .fetch_all(conn)
             .await?;
             let mut set = LockSet::new();
-            let mut documents = BTreeSet::new();
             for &profile in self.profiles.unwrap_or_default() {
                 set.profile(profile, RowMode::KeyShare);
             }
@@ -1720,10 +1719,9 @@ impl LockPlan for RederivedResults<'_> {
                 set.profile(profile, RowMode::KeyShare);
                 if let Some(document) = document {
                     set.document(document, RowMode::KeyShare);
-                    documents.insert(document);
                 }
             }
-            Ok(Some((set, documents)))
+            Ok(Some((set.clone(), set)))
         })
     }
 
@@ -1736,13 +1734,13 @@ impl LockPlan for RederivedResults<'_> {
 /// their profiles, then the documents they came from and those that cite them. The insert checks each
 /// one, and that check waits for a move of the document or a deletion of the profile, which in turn
 /// waits for the result. So a re-derivation takes them before any result (steps 1 and 3 before step 9).
-/// Returns the documents it holds. A result stored later can name another one, and the caller must not
-/// replace it ([`RESULTS_ARRIVED`]).
-pub async fn lock_rederived_documents(conn: &mut PgConnection, profiles: Option<&[Uuid]>) -> Result<BTreeSet<Uuid>> {
+/// Returns the set it holds. A result stored later can name a profile or a document outside it, and the
+/// caller must not replace that result ([`RESULTS_ARRIVED`]).
+pub async fn lock_rederived_documents(conn: &mut PgConnection, profiles: Option<&[Uuid]>) -> Result<LockSet> {
     let mut plan = RederivedResults { profiles };
     Ok(lock_planned(conn, &mut plan)
         .await?
-        .map(|(documents, _)| documents)
+        .map(|(set, _)| set)
         .unwrap_or_default())
 }
 
