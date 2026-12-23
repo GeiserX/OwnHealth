@@ -184,3 +184,68 @@ async fn review_full_findings_never_copy_unread_or_withheld_guidance() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn an_agent_and_the_page_agree_when_pgx_files_disagree() -> R {
+    let w = world().await?;
+    let mut c = w.conn().await?;
+    let pid = w.pid("alex");
+    let files = [
+        json!({
+            "id": fact_id("pgx", "CYP2C19", "CYP2C19"),
+            "category": "pgx",
+            "gene": "CYP2C19",
+            "value": {"diplotype": "*1/*1", "phenotype": "Normal Metabolizer", "call_state": "alt"},
+            "summary": "Made up.",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        }),
+        json!({
+            "id": fact_id("pgx", "CYP2C19", "CYP2C19"),
+            "category": "pgx",
+            "gene": "CYP2C19",
+            "value": {"diplotype": "*2/*2", "phenotype": "Poor Metabolizer", "call_state": "alt"},
+            "summary": "Made up.",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "medium", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        }),
+    ];
+    for (n, fact) in files.iter().enumerate() {
+        let mut doc = synthetic::sam_facts();
+        doc["subject"]["sample_id"] = json!(format!("HM-PGX-{n}"));
+        doc["facts"] = json!([fact]);
+        synthetic::seed_genome(
+            &mut c,
+            &w.rt.blobs,
+            w.family.household_id,
+            pid,
+            &doc,
+            &[],
+            "genome-facts.json",
+            None,
+        )
+        .await?;
+    }
+    drop(c);
+    let agent = w.connect_real(&w.tok().await?).await?;
+    let mut c = w.conn().await?;
+    let page = ownhealth_rules::check_drug(&mut c, pid, "clopidogrel", &all_scopes(), "en", None).await?;
+    drop(c);
+    let env = agent
+        .call_tool("check_drug", json!({"profile": "alex", "drug": "clopidogrel"}))
+        .await?
+        .ok();
+    assert_eq!(page["pgx"].as_array().map(Vec::len), Some(2), "{page}");
+    assert_eq!(env["data"]["pgx"], page["pgx"]);
+    assert_eq!(env["data"]["guidance"], page["guidance"]);
+    for part in ["not_assessed", "limitations"] {
+        let told = env[part].as_array().cloned().unwrap_or_default();
+        for line in page[part].as_array().into_iter().flatten() {
+            assert!(told.contains(line), "{part}: {line} is not in {told:?}");
+        }
+    }
+    assert!(env["limitations"].to_string().contains("disagree on CYP2C19"));
+    Ok(())
+}

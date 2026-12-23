@@ -123,9 +123,9 @@
 {:else if c}
 	<div class="drug">
 		<div class="grid" style="align-content:start">
-			{#each c.pgx as x (x.gene)}
-				{@const recs = c.guidance.filter((gd) => gd.source !== 'DPWG' && appliesToGene(gd.applies_to, x.gene))}
-				{@const dpwg = c.guidance.filter((gd) => gd.source === 'DPWG' && appliesToGene(gd.applies_to, x.gene) && quoteText(gd.quote))}
+			{#each c.pgx as x, i (`${x.gene}:${i}`)}
+				{@const recs = c.guidance.filter((gd) => gd.source !== 'DPWG' && appliesToGene(gd.applies_to, x.gene) && (!gd.based_on?.length || !x.src || gd.based_on.includes(x.src)))}
+				{@const dpwg = c.guidance.filter((gd) => gd.source === 'DPWG' && appliesToGene(gd.applies_to, x.gene) && quoteText(gd.quote) && (!gd.based_on?.length || !x.src || gd.based_on.includes(x.src)))}
 				{@const missing = x.evidence == null && x.diplotype == null}
 				<!-- Amber only when the phenotype changes what CPIC says: standard dosing is not a warning. -->
 				{@const act = recs.length > 0 && isActionable(x.phenotype)}

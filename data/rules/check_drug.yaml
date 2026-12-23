@@ -72,3 +72,11 @@ templates:
     ca: "{marker}: aquest resultat prové d'una font de baixa confiança i no compta com a resultat negatiu"
     it: "{marker}: questo risultato proviene da una fonte a bassa affidabilità e non conta come risultato negativo"
     pt: "{marker}: este resultado provém de uma fonte de baixa confiança e não conta como resultado negativo"
+  drug.lim.pgx_conflict:
+    en: "The genome files disagree on {genes}. Both results are shown with their source and confidence; standard-dosing text is not quoted on a normal result alone, and a clinical test is needed to confirm which result applies."
+    es: "Los archivos genómicos no coinciden en {genes}. Se muestran ambos resultados con su fuente y confianza; no se cita texto de dosis estándar solo por un resultado normal, y hace falta una prueba clínica para confirmar cuál corresponde."
+    de: "Die Genomdateien stimmen bei {genes} nicht überein. Beide Ergebnisse werden mit Quelle und Zuverlässigkeit gezeigt; ein Standarddosierungstext wird nicht allein wegen eines normalen Ergebnisses zitiert, und zur Bestätigung ist ein klinischer Test erforderlich."
+    fr: "Les fichiers génomiques ne concordent pas pour {genes}. Les deux résultats sont affichés avec leur source et leur fiabilité ; aucun texte de posologie standard n'est cité sur la seule base d'un résultat normal, et un test clinique est nécessaire pour confirmer lequel s'applique."
+    ca: "Els fitxers genòmics no coincideixen en {genes}. Es mostren tots dos resultats amb la seva font i confiança; no se cita text de dosi estàndard només per un resultat normal, i és necessària una prova clínica per confirmar quin correspon."
+    it: "I file genomici non concordano su {genes}. Entrambi i risultati sono mostrati con la loro fonte e affidabilità; il testo di dosaggio standard non viene citato sulla base del solo risultato normale, ed è necessario un test clinico per confermare quale si applica."
+    pt: "Os ficheiros genómicos não coincidem em {genes}. Ambos os resultados são mostrados com a respetiva fonte e confiança; não é citado texto de dose padrão apenas por um resultado normal, e é necessário um teste clínico para confirmar qual se aplica."
