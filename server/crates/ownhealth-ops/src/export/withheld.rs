@@ -338,7 +338,12 @@ impl Withheld {
                      where (o.document_id = d.id or s.document_id = d.id) and cardinality(o.sensitivity) > 0)
              or exists (select 1 from review_item r
                         where r.document_id = d.id and oh_held_is_sensitive(r.payload->'observation'))
-             or coalesce(d.flags ? 'unprojected' or d.flags ? 'sensitive', false)
+             or coalesce(d.flags ? 'unprojected', false)
+             or (coalesce(d.flags ? 'sensitive', false) and not exists (
+                 select 1 from src s where s.document_id = d.id and (
+                     exists (select 1 from cycle_entry e where e.src_id = s.id)
+                     or exists (select 1 from cycle_interval i where i.src_id = s.id)
+                     or exists (select 1 from cycle_source_link l where l.src_id = s.id))))
              from document d where d.profile_id = $1",
             documents::scope_sql(),
             documents::sensitive_document_sql("d.id")
@@ -354,7 +359,8 @@ impl Withheld {
                     "read:genome" => !reach.sensitive_genome,
                     // A device file goes to every manager of the profile (`opens`). One that is sensitive
                     // only through the records it holds follows their scope. A sensitive result in it,
-                    // or a part nobody read, needs the scope of the file.
+                    // or a part nobody read, needs the scope of the file. The cycle import marks its own file
+                    // as sensitive, so there the mark says no more than its records do.
                     "read:wearables" => {
                         *sensitive && !reach.wearables.1 && (*beyond_records || !reach.sensitive_records)
                     }
