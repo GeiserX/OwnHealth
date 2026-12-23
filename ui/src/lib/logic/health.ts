@@ -10,7 +10,7 @@ export function withheldBy(byScope: readonly string[] | null | undefined, scope:
 /** A phenotype that changes what CPIC says to do (not normal function or normal metabolism). */
 export function isActionable(phenotype: string | null | undefined): boolean {
 	if (!phenotype) return false;
-	return !/^\s*normal\b|\bnegative\s*$/i.test(phenotype);
+	return !/^\s*(?:normal\b|HLA-[A-Z0-9]+\*[0-9]+:[0-9]+\s+negative\s*$)/i.test(phenotype);
 }
 
 /** The sources named on the days on screen, each once, in the order they first appear. */

@@ -750,9 +750,18 @@ pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
             order.push(fid.clone());
             Vec::new()
         });
+        let effective_state = |r: &FindingRow| {
+            r.call_state.as_deref().or_else(|| {
+                r.fact
+                    .0
+                    .get("value")
+                    .and_then(|v| v.get("call_state"))
+                    .and_then(Value::as_str)
+            })
+        };
         let order = |r: &FindingRow| {
             (
-                is_unread(r.call_state.as_deref()),
+                is_unread(effective_state(r)),
                 rank(&CONFIDENCE, &r.confidence),
                 -r.imported_at.timestamp_micros(),
             )
@@ -801,21 +810,31 @@ pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
     out
 }
 
-fn marker_of(r: &FindingRow) -> Option<bool> {
+fn hla_result_of(r: &FindingRow) -> Option<(String, bool)> {
+    let gene = r.gene.as_deref()?;
+    if !gene.to_uppercase().starts_with("HLA-") {
+        return None;
+    }
     let value = r.fact.0.get("value").unwrap_or(&Value::Null);
-    crate::marker_present(value, r.call_state.as_deref())
+    crate::hla_marker_result(gene, value, r.call_state.as_deref())
 }
 
-/// The fact ids of the HLA markers that one file found and another did not. A drug check must not pick one of the
-/// two by confidence or date: it answers with the positive one and says that the files disagree.
+/// Canonical two-field HLA markers (`HLA-B*58:01`) that one row found and another did not, across
+/// any spelling (`B*58:01`, `HLA-B*58:01:01`) and both `hla` and `pgx` categories. A drug check
+/// must not pick one of the two by confidence or date: it answers with the positive one and says
+/// that the files disagree.
 fn split_markers<'a>(rows: impl Iterator<Item = &'a FindingRow>) -> HashSet<String> {
     let (mut found, mut absent) = (HashSet::new(), HashSet::new());
-    for r in rows.filter(|r| r.category == "hla") {
-        match marker_of(r) {
-            Some(true) => found.insert(r.fact_id.clone()),
-            Some(false) => absent.insert(r.fact_id.clone()),
-            None => false,
-        };
+    for r in rows {
+        match hla_result_of(r) {
+            Some((marker, true)) => {
+                found.insert(marker);
+            }
+            Some((marker, false)) => {
+                absent.insert(marker);
+            }
+            None => {}
+        }
     }
     found.intersection(&absent).cloned().collect()
 }
@@ -1253,12 +1272,21 @@ pub async fn pgx_for_drug_with(
     let datasets = current_datasets(&mut *conn, profile_id, as_of_bound(as_of)).await?;
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
     let mut stored = visible_rows(&mut *conn, profile_id, as_of_bound(as_of)).await?;
-    let split = split_markers(stored.iter().filter(|r| ids.contains(&r.dataset_id) && !r.sensitive));
-    stored.retain(|r| !split.contains(&r.fact_id) || marker_of(r) == Some(true));
-    let rows: Vec<FindingRow> = dedupe(stored)
-        .into_iter()
-        .filter(|r| ids.contains(&r.dataset_id) && (r.category == "pgx" || r.category == "hla") && !r.sensitive)
-        .collect();
+    // filter out withheld rows (sensitive, adult-onset, carrier) before dedupe, conflict detection,
+    // and guidance selection so the answer is identical with and without any withheld row
+    stored.retain(|r| {
+        ids.contains(&r.dataset_id)
+            && (r.category == "pgx" || r.category == "hla")
+            && !r.sensitive
+            && !r.adult_onset
+            && !r.carrier
+    });
+    let split = split_markers(stored.iter());
+    stored.retain(|r| match hla_result_of(r) {
+        Some((marker, present)) if split.contains(&marker) => present,
+        _ => true,
+    });
+    let rows: Vec<FindingRow> = dedupe(stored);
     for r in &rows {
         let guidance = r.fact.0.get("drug_guidance").and_then(Value::as_array);
         if guidance
@@ -1322,7 +1350,7 @@ pub async fn pgx_for_drug_with(
                 "stale": stale_of(r, day_of(as_of)),
                 "src": f["src"],
             });
-            if split.contains(&r.fact_id) {
+            if hla_result_of(r).is_some_and(|(m, _)| split.contains(&m)) {
                 row["conflict"] = json!(true);
             }
             out.push(row);

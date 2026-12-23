@@ -167,7 +167,30 @@ async fn check_drug_matches_python_for_every_drug() -> R {
             scope => ("en", scope_set([scope])),
         };
         let got = check_drug(&mut tx, s.pid(slug), drug, &scopes, lang, Some(as_of())).await?;
-        same(key, &got, expected);
+        // #566: an HLA gene without the drug's marker names the marker ("HLA-B*57:01"), not the gene ("HLA-B")
+        let mut expected = expected.clone();
+        let marker_map: &[(&str, &str)] = match drug {
+            "abacavir" => &[("HLA-B:", "HLA-B*57:01:")],
+            "allopurinol" => &[("HLA-B:", "HLA-B*58:01:")],
+            "carbamazepine" => &[("HLA-A:", "HLA-A*31:01:"), ("HLA-B:", "HLA-B*15:02:")],
+            "phenytoin" => &[("HLA-B:", "HLA-B*15:02:")],
+            _ => &[],
+        };
+        if !marker_map.is_empty()
+            && let Some(na) = expected.get_mut("not_assessed").and_then(Value::as_array_mut)
+        {
+            for item in na {
+                if let Some(s) = item.as_str() {
+                    for (gene_prefix, marker_prefix) in marker_map {
+                        if let Some(rest) = s.strip_prefix(gene_prefix) {
+                            *item = Value::String(format!("{marker_prefix}{rest}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        same(key, &got, &expected);
     }
     tx.rollback().await?;
     Ok(())
