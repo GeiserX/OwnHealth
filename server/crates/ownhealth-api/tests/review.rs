@@ -6655,10 +6655,10 @@ async fn an_imported_result_with_a_pregnancy_range_routes_the_same_without_read_
     Ok(())
 }
 
-/// Issue 432: an agent's proposed change to a result keeps the checks judged with the profile's
-/// facts and, where they differ, those judged as if no pregnancy were recorded
-/// (`unassessed_checks`). The review card shows a reviewer without read:sensitive the second in
-/// place of `checks`, and a reviewer with it the first. Nobody is shown `unassessed_checks` itself.
+/// Issue 432: an agent's proposed change to a result keeps the checks for a date a pregnancy covers
+/// and, where they differ, those for any other date (`unassessed_checks`). The review card shows a
+/// reviewer without read:sensitive the second in place of `checks`. This proposal does not say its
+/// date, so a reviewer with it is shown the first. Nobody is shown `unassessed_checks` itself.
 #[tokio::test]
 async fn a_change_card_shows_the_unassessed_checks_to_a_reviewer_without_read_sensitive() -> R {
     use ownhealth_core::review::{ChangeCheck, ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange};
@@ -6735,6 +6735,192 @@ async fn a_change_card_shows_the_unassessed_checks_to_a_reviewer_without_read_se
     assert!(with["payload"].get("unassessed_checks").is_none(), "{with}");
     let (_, listed) = a.get("alex", "/review?profile=carmen").await?;
     assert_eq!(listed_payload(&listed), with["payload"], "{listed}");
+    Ok(())
+}
+
+/// One correction of a result on Carmen's profile that an agent of Alex's, with every scope the
+/// checks need, sends through `propose_change`: the id of its review item and the checks the agent
+/// was answered with. The result, of `source_kind`, is new for each call: 18 on 2026-04-10 with a range
+/// for women beside one for pregnancy.
+async fn propose_on_carmen(a: &App, source_kind: &str, fields: Value) -> anyhow::Result<(Uuid, Value)> {
+    use axum::body::Body;
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use tower::ServiceExt as _;
+
+    let (alex, carmen) = (a.family.user("alex"), a.family.profile("carmen"));
+    let mut c = a.conn().await?;
+    let group = format!("synthetic_banded_{}", Uuid::new_v4().simple());
+    let row = ObservationIn::from_json(json!({
+        "profile_id": carmen, "category": "laboratory", "source_kind": source_kind,
+        "printed_name": group, "printed_value": "18", "printed_unit": "mg/dL",
+        "printed_ref_range": "Women: 15 - 25; Pregnancy: 12 - 20",
+        "alias_group": group, "derivation_version": "test",
+        "effective_at": "2026-04-10T12:00:00Z"
+    }))?;
+    let src = SrcRef::New(SrcIn::manual(Some(alex)));
+    let stored = commit_observation(&mut c, &row, &src, CommitOptions::new("person"))
+        .await?
+        .id;
+    let scopes = [
+        "read:summary",
+        "read:labs",
+        "read:vitals",
+        "read:sensitive",
+        "write:propose",
+    ];
+    let token = ownhealth_auth::tokens::create_token(
+        &mut c,
+        &ownhealth_auth::tokens::TokenIn {
+            user_id: alex,
+            label: "synthetic-proposer",
+            profile_ids: vec![carmen],
+            scopes: scopes.map(String::from).to_vec(),
+            default_profile: None,
+            days: 30,
+            identity_mode: "full",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?
+    .plaintext;
+    drop(c);
+    let call = async |name: &str, arguments: Value| -> anyhow::Result<Value> {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments,
+                       "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                 "io.modelcontextprotocol/clientCapabilities": {}}}});
+        let req = http::Request::post("/mcp")
+            .header("host", "127.0.0.1:8080")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("authorization", format!("Bearer {token}"))
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", name)
+            .body(Body::from(body.to_string()))?;
+        let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 24).await?)?;
+        anyhow::ensure!(body["result"]["isError"] == json!(false), "{name}: {body}");
+        Ok(body["result"]["structuredContent"]["data"].clone())
+    };
+    let listed = call(
+        "list_records",
+        json!({"profile": "carmen", "kind": "observation", "id": stored}),
+    )
+    .await?;
+    let queued = call(
+        "propose_change",
+        json!({
+            "profile": "carmen", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
+            "target": {"id": stored, "version": listed["records"][0]["version"]},
+            "reason": "Synthetic correction", "fields": fields,
+        }),
+    )
+    .await?;
+    Ok((
+        serde_json::from_value(queued["proposal_id"].clone())?,
+        queued["checks"].clone(),
+    ))
+}
+
+/// The checks on the card of `item`, the same in the item and in the list, as Alex is shown them
+/// with `scopes` on Carmen's profile.
+async fn card_checks(a: &App, item: Uuid, scopes: &[&str]) -> anyhow::Result<Value> {
+    alex_on_carmen(a, scopes).await?;
+    let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+    anyhow::ensure!(s == StatusCode::OK, "{card}");
+    anyhow::ensure!(card["payload"].get("unassessed_checks").is_none(), "{card}");
+    let (_, listed) = a.get("alex", "/review?profile=carmen").await?;
+    let in_list = listed["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|i| i["id"] == json!(item))
+        .ok_or_else(|| anyhow::anyhow!("not listed: {listed}"))?;
+    anyhow::ensure!(in_list["payload"] == card["payload"], "{listed}");
+    Ok(card["payload"]["checks"].clone())
+}
+
+const CARD_LAB: [&str; 3] = ["read:summary", "read:labs", "read:vitals"];
+const CARD_FULL: [&str; 4] = ["read:summary", "read:labs", "read:vitals", "read:sensitive"];
+
+/// Issue 522: a pregnancy recorded after a correction was proposed puts the warning on its card, for a
+/// reviewer with read:sensitive only. A proposal that moves the result to a date the pregnancy does
+/// not cover never has it, and neither has a male profile.
+#[tokio::test]
+async fn a_change_card_warns_of_a_pregnancy_recorded_after_the_proposal() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &CARD_FULL).await?;
+    let warning = json!([{"code": "range_parse", "severity": "warning"}]);
+    let (covered, told) = propose_on_carmen(&a, "clinical", json!({"value": "22"})).await?;
+    assert_eq!(told, json!([]), "no pregnancy is recorded yet");
+    let (moved, _) =
+        propose_on_carmen(&a, "clinical", json!({"value": "22", "timing": {"date": "2025-06-20"}})).await?;
+    assert_eq!(card_checks(&a, covered, &CARD_FULL).await?, json!([]));
+    assert_eq!(card_checks(&a, covered, &CARD_LAB).await?, json!([]));
+
+    carmen_pregnancy(&a).await?;
+    assert_eq!(card_checks(&a, covered, &CARD_FULL).await?, warning);
+    assert_eq!(card_checks(&a, moved, &CARD_FULL).await?, json!([]));
+    assert_eq!(
+        card_checks(&a, covered, &CARD_LAB).await?,
+        json!([]),
+        "the card tells a lab reader of the pregnancy"
+    );
+
+    sqlx::query("update profile set sex_at_birth = 'male' where id = $1")
+        .bind(a.family.profile("carmen"))
+        .execute(&a.rt.pool)
+        .await?;
+    assert_eq!(card_checks(&a, covered, &CARD_FULL).await?, json!([]));
+    Ok(())
+}
+
+/// Issue 522: the warning of a correction proposed during a recorded pregnancy leaves its card once
+/// that pregnancy is retracted.
+#[tokio::test]
+async fn a_change_card_drops_the_warning_of_a_retracted_pregnancy() -> R {
+    use ownhealth_core::health_log::{self as log, kinds};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    alex_on_carmen(&a, &CARD_FULL).await?;
+    carmen_pregnancy(&a).await?;
+    let warning = json!([{"code": "range_parse", "severity": "warning"}]);
+    let (item, told) = propose_on_carmen(&a, "clinical", json!({"value": "22"})).await?;
+    assert_eq!(told, warning);
+    assert_eq!(card_checks(&a, item, &CARD_FULL).await?, warning);
+    assert_eq!(card_checks(&a, item, &CARD_LAB).await?, json!([]));
+
+    let mut tx = a.rt.pool.begin().await?;
+    let episode: Uuid =
+        sqlx::query_scalar("select id from pregnancy_episode where profile_id = $1 and status = 'current'")
+            .bind(carmen)
+            .fetch_one(&mut *tx)
+            .await?;
+    log::retract(&mut tx, kinds::PREGNANCY_EPISODE, carmen, episode, "synthetic").await?;
+    tx.commit().await?;
+    assert_eq!(card_checks(&a, item, &CARD_FULL).await?, json!([]));
+    assert_eq!(card_checks(&a, item, &CARD_LAB).await?, json!([]));
+    Ok(())
+}
+
+/// A correction that moves a result to a category of another scope does not quote its previous
+/// fields, its date included. Its card keeps the checks it was proposed with: no warning where no
+/// pregnancy was recorded.
+#[tokio::test]
+async fn a_change_card_without_a_date_does_not_warn_of_a_pregnancy_nobody_recorded() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &CARD_FULL).await?;
+    let (item, told) = propose_on_carmen(
+        &a,
+        "self_reported",
+        json!({"value": "22", "category": "vital", "range": "Women: 15 - 26; Pregnancy: 12 - 20"}),
+    )
+    .await?;
+    assert_eq!(told, json!([]));
+    assert_eq!(card_checks(&a, item, &CARD_FULL).await?, json!([]));
     Ok(())
 }
 
