@@ -780,41 +780,40 @@ async fn a_hidden_export_does_not_choose_the_hrv_device() -> R {
     Ok(())
 }
 
-/// With only hidden days, a metric answers exactly as it did before the profile had any day of it, for a
-/// caller with and without the wearables scope (issue 609).
-#[tokio::test]
-async fn a_metric_with_only_hidden_days_answers_as_if_it_had_none() -> R {
+/// Ask before the profile has any wearable day, with visible days, and with the same days all hidden. Only
+/// the visible days may change what each caller is told (issue 609).
+async fn assert_hidden_days_leave_no_trace(callers: &[&[&str]], asked: &[(&str, Value)]) -> R {
     let w = world().await?;
-    let mut callers = Vec::new();
-    for token in [w.tok().await?, w.tok_scopes(scopes(&["read:labs"])).await?] {
-        callers.push(w.connect_real(&token).await?);
+    let mut clients = Vec::new();
+    for missing in callers {
+        clients.push(w.connect_real(&w.tok_scopes(without(missing)).await?).await?);
     }
-    let asked = [
-        (
-            "get_trend",
-            json!({"profile": "alex", "code": "steps", "window": "all"}),
-        ),
-        ("search_observations", json!({"profile": "alex", "query": "steps"})),
-        (
-            "search_observations",
-            json!({"profile": "alex", "query": "steps", "detail": "full", "flagged_only": true,
-                   "from": day(10).to_string(), "to": day(0).to_string()}),
-        ),
-    ];
-    // what each caller is told, without what differs from call to call
     let mut told: Vec<Vec<Value>> = Vec::new();
     for round in 0..3 {
         if round == 1 {
-            let _ = seed(&w).await?;
+            let (watch, a, b) = seed(&w).await?;
+            // two devices with heart-rate variability, so that a visible answer names one as left out
+            let ring: i16 = sqlx::query_scalar(
+                "insert into wearable_source (profile_id, provider, device) \
+                 values ($1, 'apple_health', 'Ring One') returning id",
+            )
+            .bind(w.pid("alex"))
+            .fetch_one(&w.db.pool)
+            .await?;
+            sample(&w, watch, "hrv_rmssd", at(day(3), 12)?, None, 40.0, Some(b)).await?;
+            sample(&w, ring, "hrv_rmssd", at(day(4), 12)?, None, 60.0, Some(a)).await?;
+            let mut conn = w.conn().await?;
+            ownhealth_ingest_structured::wearables::recompute_rollups(&mut conn, w.pid("alex"), None, None).await?;
         }
         if round == 2 {
             detach(&w, "src_cite_export_a").await?;
             detach(&w, "src_cite_export_b").await?;
         }
         let mut answers = Vec::new();
-        for c in &callers {
-            for (tool, args) in &asked {
+        for c in &clients {
+            for (tool, args) in asked {
                 let r = c.call(tool, args.clone()).await?;
+                // without what differs from call to call
                 answers.push(if r.is_error {
                     json!(["error", r.err()["code"]])
                 } else {
@@ -829,6 +828,54 @@ async fn a_metric_with_only_hidden_days_answers_as_if_it_had_none() -> R {
         assert_eq!(before, &told[2][i], "hidden days must not change answer {i}");
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn get_trend_with_only_hidden_days_answers_as_if_there_were_none() -> R {
+    let trend = |code: &str| json!({"profile": "alex", "code": code, "window": "all"});
+    assert_hidden_days_leave_no_trace(
+        &[&[], &["read:wearables"]],
+        &[("get_trend", trend("steps")), ("get_trend", trend("hrv_rmssd"))],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn search_observations_with_only_hidden_days_answers_as_if_there_were_none() -> R {
+    let (from, to) = (day(10).to_string(), day(0).to_string());
+    assert_hidden_days_leave_no_trace(
+        &[&[], &["read:wearables"]],
+        &[
+            ("search_observations", json!({"profile": "alex", "query": "steps"})),
+            ("search_observations", json!({"profile": "alex", "query": "hrv_rmssd"})),
+            (
+                "search_observations",
+                json!({"profile": "alex", "query": "steps", "detail": "full", "flagged_only": true,
+                       "from": from, "to": to}),
+            ),
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn get_wearables_with_only_hidden_days_answers_as_if_there_were_none() -> R {
+    let (from, to) = (day(10).to_string(), day(0).to_string());
+    assert_hidden_days_leave_no_trace(
+        &[&[]],
+        &[
+            (
+                "get_wearables",
+                json!({"profile": "alex", "view": "series", "metric": "hrv_rmssd", "from": from, "to": to}),
+            ),
+            (
+                "get_wearables",
+                json!({"profile": "alex", "view": "series", "metric": "steps", "from": from, "to": to}),
+            ),
+            ("get_wearables", json!({"profile": "alex", "from": from, "to": to})),
+        ],
+    )
+    .await
 }
 
 /// The summary of `get_wearables` gives the newest day the caller may see, and its coverage counts only
