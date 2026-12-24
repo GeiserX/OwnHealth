@@ -19,7 +19,7 @@
 	import { phenotypeText } from '#lib/logic/genome';
 	import { scheduleLine } from '#lib/logic/manual_entry';
 	import { isActionable } from '#lib/logic/health';
-	import { DECISION_RECORDED, appliesToGene, codeChips, conflictOf, courseDates, decisionOf, decisionReasonOf, drugOf, geneCheck, historyGroups, medicationState, otherName, pgxFor, replacedReason, uncalledGenes, type PgxViews } from '#lib/logic/meds';
+	import { DECISION_RECORDED, appliesToGene, codeChips, conflictOf, courseDates, decisionOf, decisionReasonOf, drugOf, geneCheck, historyGroups, medicationState, onlyByCode, otherName, pgxFor, replacedReason, uncalledGenes, type PgxViews } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
@@ -152,6 +152,7 @@
 			{#each current as r (r.id)}
 				{@const chips = codeChips(r.detail)}
 				{@const conflict = conflictOf(r)}
+				{@const coded = onlyByCode(r)}
 				<div class="medrow">
 					<div class="p2row" style="align-items:flex-start;flex-wrap:nowrap">
 						<div style="flex:1;min-width:0">
@@ -166,6 +167,8 @@
 							</div>
 							{#if conflict}
 								<div class="line"><span class="pill p-watch"><i aria-hidden="true"></i>{t('med_id_conflict')}</span> <span class="muted">{tf('med_id_conflict_d', conflictDrugs(conflict))}</span></div>
+							{:else if coded}
+								<div class="muted line">{tf('med_checked_as', { drug: cap(coded) })}</div>
 							{/if}
 							{#if s(r, 'reason_text') || s(r, 'prescriber')}
 								<div class="dim line">

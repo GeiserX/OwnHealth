@@ -166,6 +166,31 @@ async fn an_inhibitor_by_name_with_another_code_is_not_lost() -> R {
     Ok(())
 }
 
+/// Alex is CYP2C19 *1/*2. The code is not clopidogrel and the name is: the warning of the name stays, on the
+/// status flags and on the dashboard.
+#[tokio::test]
+async fn a_warning_for_the_drug_of_the_name_survives_a_code_for_another_drug() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    add(&s, &mut tx, "alex", "Plavix", RXNORM, SIMVASTATIN).await?;
+    let body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
+    assert!(
+        body["flags"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|f| f["rule"] == "pgx.cyp2c19.clopidogrel")),
+        "{}",
+        body["flags"]
+    );
+    let dash = dashboard(&mut tx, s.pid("alex"), as_of(), "en", &all_scopes()).await?;
+    let med = dash["medications"]
+        .as_array()
+        .and_then(|m| m.iter().find(|m| m["name"] == "Plavix"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(med["pgx"]["gene"], "CYP2C19", "{med}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_unknown_code_or_another_system_falls_back_to_the_name() -> R {
     let s = seeded().await?;

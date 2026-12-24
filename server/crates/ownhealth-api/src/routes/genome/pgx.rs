@@ -6,7 +6,7 @@
 //! calls stay hidden until asked for (genomics.md 3); a CPIC gene whose only call is hidden or under
 //! the level reads `withheld`, never "no call in the file".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
@@ -14,12 +14,14 @@ use ownhealth_core::audit::AuditEvent;
 use ownhealth_core::records::active_medications;
 use ownhealth_genome::findings::{genes_for_drug_name, pgx_grid};
 use ownhealth_genome::{FindingsQuery, Gate, list_findings_typed};
-use ownhealth_rules::engine::{med_drug, str_of};
+use ownhealth_rules::engine::str_of;
 use ownhealth_rules::load_pack;
+use ownhealth_rules::medicine::med_drugs;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
-/// Gene -> the current medicines (name, kind, src) whose CPIC drug that gene guides.
+/// Gene -> the current medicines (name, kind, src) whose CPIC drug that gene guides. A medicine whose code
+/// and words name different drugs is listed under the genes of both.
 async fn meds_by_gene(conn: &mut PgConnection, perm: &Permission) -> Result<BTreeMap<String, Vec<Value>>> {
     let pack = load_pack()?;
     let meds = active_medications(
@@ -33,14 +35,17 @@ async fn meds_by_gene(conn: &mut PgConnection, perm: &Permission) -> Result<BTre
     .await?;
     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for m in &meds {
-        let Some(drug) = med_drug(&pack, m) else { continue };
         // the label the drug check shows: "Atorvastatin 20 mg"
         let name: Vec<&str> = [str_of(m, "name"), str_of(m, "strength")]
             .into_iter()
             .flatten()
             .filter(|x| !x.is_empty())
             .collect();
-        for gene in genes_for_drug_name(&drug) {
+        let genes: BTreeSet<String> = med_drugs(&pack, m)
+            .iter()
+            .flat_map(|drug| genes_for_drug_name(drug))
+            .collect();
+        for gene in genes {
             out.entry(gene).or_default().push(json!({
                 "name": name.join(" "),
                 "kind": str_of(m, "kind"),

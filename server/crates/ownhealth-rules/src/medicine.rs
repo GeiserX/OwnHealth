@@ -60,7 +60,8 @@ fn coded_drugs() -> &'static HashMap<String, String> {
     })
 }
 
-fn coded_drug(med: &Map<String, Value>) -> Option<&'static str> {
+/// The drug a record's own RxNorm code names, when the snapshot holds the code.
+pub(crate) fn coded_drug(med: &Map<String, Value>) -> Option<&'static str> {
     let system = str_of(med, "code_system")?.trim();
     if !RXNORM.iter().any(|s| s.eq_ignore_ascii_case(system)) {
         return None;
@@ -88,6 +89,17 @@ pub fn drug_identity(pack: &Pack, med: &Map<String, Value>) -> Option<DrugIdenti
         drug: code_drug.to_string(),
         conflict,
     })
+}
+
+/// Every drug a medicine record may be: the drug it is first, then the drug of its words when they differ
+/// from the code. A warning that is raised for a drug asks here, so a record in conflict never loses the
+/// warnings of either drug.
+pub fn med_drugs(pack: &Pack, med: &Map<String, Value>) -> Vec<String> {
+    drug_identity(pack, med)
+        .into_iter()
+        .flat_map(|id| [Some(id.drug), id.conflict.map(|c| c.text_drug)])
+        .flatten()
+        .collect()
 }
 
 #[cfg(test)]
@@ -173,7 +185,17 @@ mod tests {
             med["code"] = json!("36567");
             assert_eq!(identity(med)?, conflict, "{words}");
         }
+        let pack = load_pack()?;
+        let both = json!({"name": "Aldocumar", "code_system": "rxnorm", "code": "36567"});
+        assert_eq!(
+            med_drugs(&pack, both.as_object().unwrap_or(&Map::new())),
+            ["simvastatin", "warfarin"]
+        );
         let agrees = json!({"name": "Zocor", "ingredient": "simvastatina", "code_system": "rxnorm", "code": "36567"});
+        assert_eq!(
+            med_drugs(&pack, agrees.as_object().unwrap_or(&Map::new())),
+            ["simvastatin"]
+        );
         assert_eq!(identity(agrees)?, plain("simvastatin"));
         Ok(())
     }

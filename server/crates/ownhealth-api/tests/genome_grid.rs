@@ -50,6 +50,12 @@ async fn the_grid_names_each_gene_and_the_current_medicines_it_touches() -> R {
         )?;
         add_record(&mut c, &med, &SrcRef::New(src.clone()), RecordOptions::new("person")).await?;
     }
+    // the code is simvastatin's and the name is clopidogrel's: listed under the genes of both (#525)
+    let both = RecordIn::from_json(
+        "medication",
+        json!({"profile_id": alex, "name": "Plavix", "started": "2026-01-01", "code_system": "rxnorm", "code": "36567"}),
+    )?;
+    add_record(&mut c, &both, &SrcRef::New(src.clone()), RecordOptions::new("person")).await?;
     drop(c);
 
     let person = Principal::session(fam.user("alex"), fam.household_id);
@@ -66,8 +72,15 @@ async fn the_grid_names_each_gene_and_the_current_medicines_it_touches() -> R {
         cyp["meds"][0]["src"].as_str().is_some_and(|s| s.starts_with("src_")),
         "{cyp}"
     );
-    // paracetamol has no CPIC gene; SLCO1B1 guides no current medicine here
-    assert_eq!(row(&body, "SLCO1B1")["meds"], json!([]));
+    // paracetamol has no CPIC gene; CYP3A5 guides no current medicine here
+    assert_eq!(row(&body, "CYP3A5")["meds"], json!([]));
+    for gene in ["CYP2C19", "SLCO1B1"] {
+        let meds = &row(&body, gene)["meds"];
+        assert!(
+            meds.as_array().is_some_and(|m| m.iter().any(|m| m["name"] == "Plavix")),
+            "{gene}: {meds}"
+        );
+    }
     assert!(!body["pgx_grid"].to_string().contains("Paracetamol"));
     // a CPIC gene with an assessed coverage entry and no call is unknown
     let cyp3a5 = row(&body, "CYP3A5");

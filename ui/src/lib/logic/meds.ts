@@ -30,6 +30,18 @@ export function conflictOf(r: Identified): DrugIdentity['conflict'] {
 	return r.drug_identity?.conflict ?? null;
 }
 
+/**
+ * The drug a medicine is checked as when no word of its record says it: only its code names that drug. A
+ * brand says nothing to a reader who does not know it, and a code can be wrong, so the row shows it. Null
+ * when the ingredient or the name has the drug, when the words were what named it, and for a conflict.
+ */
+export function onlyByCode(r: Identified): string | null {
+	const id = r.drug_identity;
+	if (!id || id.conflict || !str(r.detail.code)) return null;
+	const words = [r.detail.ingredient, r.detail.name].map((w) => (str(w) ?? '').toLowerCase());
+	return words.some((w) => w.includes(id.drug.toLowerCase())) ? null : id.drug;
+}
+
 /** The name a medicine is shown under: a brand or a combination keeps its own, whatever drug it is. */
 const nameOf = (r: Identified): string => str(r.detail.name) ?? r.title;
 

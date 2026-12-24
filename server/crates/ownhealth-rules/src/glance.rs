@@ -14,7 +14,8 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::engine::{Evaluation, Marker, casefold, iso, med_drug, parse_date, str_of};
+use crate::engine::{Evaluation, Marker, casefold, iso, parse_date, str_of};
+use crate::medicine::med_drugs;
 use crate::num::{self, num, to_f64};
 use crate::pack::{P, Pack, cpic_snapshot, int, text, truthy};
 
@@ -520,11 +521,11 @@ pub async fn build_dashboard(
     let mut medications = Vec::new();
     if scopes.contains("read:records") {
         for med in &ev.medications {
-            let key = med_drug(pack, med);
+            let drugs = med_drugs(pack, med);
             let mut badge = Value::Null;
             for pair in pairs
                 .iter()
-                .filter(|p| key.is_some() && str_of(p, "drugname") == key.as_deref())
+                .filter(|p| str_of(p, "drugname").is_some_and(|d| drugs.iter().any(|k| k == d)))
             {
                 let gene = str_of(pair, "genesymbol");
                 let hit = findings.iter().find(|f| f.gene.as_deref() == gene);

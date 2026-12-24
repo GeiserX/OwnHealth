@@ -18,7 +18,7 @@ use sqlx::{AssertSqlSafe, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::genome;
-use crate::medicine::drug_identity;
+use crate::medicine::{drug_identity, med_drugs};
 use crate::num::{self, dec, from_f64, num, py_sum, quantize};
 use crate::pack::{Pack, PackError, System, int, text, truthy};
 
@@ -1386,16 +1386,12 @@ async fn evaluate_as(
             let names: Vec<String> = meds_all
                 .iter()
                 .map(|m| {
-                    let id = drug_identity(pack, m);
-                    let drug = id.as_ref().map_or("", |i| i.drug.as_str());
-                    // a code that names another drug than the words decides alone, as everywhere
-                    if id.as_ref().is_some_and(|i| i.conflict.is_some()) {
-                        return casefold(drug);
-                    }
+                    // the words and the drug of the code: a record where they differ meets the rules of both
                     casefold(&format!(
-                        "{} {} {drug}",
+                        "{} {} {}",
                         str_of(m, "name").unwrap_or_default(),
-                        str_of(m, "ingredient").unwrap_or_default()
+                        str_of(m, "ingredient").unwrap_or_default(),
+                        med_drug(pack, m).unwrap_or_default()
                     ))
                 })
                 .collect();
@@ -1411,11 +1407,16 @@ async fn evaluate_as(
     }
 
     let mut med_by_drug: Vec<(String, &Map<String, Value>)> = Vec::new();
-    for med in &ev.medications {
-        if let Some(k) = med_drug(pack, med)
-            && !med_by_drug.iter().any(|(x, _)| *x == k)
-        {
-            med_by_drug.push((k, med));
+    // the drug each medicine is, then the drug of the words where the code names another: a flag for either
+    // is raised, and cites a medicine that is surely the drug when there is one
+    let drugs: Vec<_> = ev.medications.iter().map(|m| (m, med_drugs(pack, m))).collect();
+    for nth in 0..2 {
+        for (med, names) in &drugs {
+            if let Some(k) = names.get(nth)
+                && !med_by_drug.iter().any(|(x, _)| x == k)
+            {
+                med_by_drug.push((k.clone(), *med));
+            }
         }
     }
     let med_for = |drug: &str| med_by_drug.iter().find(|(k, _)| k == drug).map(|(_, m)| *m);

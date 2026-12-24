@@ -611,9 +611,10 @@ test('a renamed medicine keeps its saved code only when the person says so', () 
 	const stored = { name: 'Zocor', code_system: 'rxnorm', code: '36567' };
 	const match = { code_system: 'http://www.nlm.nih.gov/research/umls/rxnorm', code: '11289' };
 	// a name the drug table does not know: the old code would name the old drug, and the checks read it first
-	assert.deepEqual(sent(stored, 'Zorvexil', null, false), { code_system: null, code: null });
+	assert.deepEqual(sent(stored, 'Zorvexil', null, false), { code_system: null, code: null, codes: null });
 	assert.deepEqual(sent(stored, 'Zorvexil', null, true), {}, 'kept: the stored code stays');
-	assert.deepEqual(sent(stored, 'Warfarin', match, false), match, 'the match replaces it');
+	assert.deepEqual(sent(stored, 'Warfarin', match, false), { ...match, codes: null }, 'the match replaces it');
+	assert.deepEqual(sent(undefined, 'Warfarin', match, false), match, 'a new medicine has no old codes');
 	// another field corrected, a medicine with no code, and a new medicine: nothing is sent
 	assert.deepEqual(sent(stored, ' Zocor ', null, false), {});
 	assert.deepEqual(sent({ name: 'Zocor' }, 'Zorvexil', null, false), {});
@@ -621,4 +622,7 @@ test('a renamed medicine keeps its saved code only when the person says so', () 
 	const src = readFileSync(new URL('../src/lib/components/ManualEntry.svelte', import.meta.url), 'utf8');
 	assert.match(src, /\{#if renamed && !\(match && useMedCode\)\}/, 'the form shows the choice');
 	assert.match(src, /med_code_keep/);
+	// the answer belongs to the name it was given for: a late match does not undo it, a new name asks again
+	assert.match(src, /if \(m\) useMedCode = keepFor !== name;/);
+	assert.match(src, /const keepSavedCode = \$derived\(keepFor !== null && keepFor === /);
 });
