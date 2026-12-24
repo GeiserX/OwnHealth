@@ -3313,6 +3313,8 @@ fn validate_kept_bound(
 }
 
 fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edited) -> Result<ObservationIn> {
+    // a row queued with a placeholder as its code, or proposed with one, has no code (issue 593)
+    obs.unit_ucum = obs.unit_ucum.filter(|c| !crate::units::is_absent_unit(Some(c)));
     let received = part.is_some();
     let mut orig_src = ValueSource::committing(&obs, part);
     orig_src.carried_ucum = None;
@@ -5099,5 +5101,30 @@ mod tests {
             ..Edited::default()
         };
         assert!(judge_non_lab(obs, part, &both_supplied_edit).is_ok());
+    }
+
+    /// Every writer that commits a queued or proposed row through core has it judged here, with or
+    /// without a reviewer's edits (issue 593).
+    #[test]
+    fn a_non_lab_row_queued_with_a_placeholder_code_is_judged_without_one() {
+        let queued = |code: &str| -> ObservationIn {
+            serde_json::from_value(serde_json::json!({
+                "profile_id": Uuid::nil(), "category": "vital-signs", "source_kind": "clinical",
+                "printed_name": "Synthetic weight", "printed_value": "70", "value_num": "70",
+                "printed_unit": "kg", "unit_ucum": code, "alias_group": "synthetic_593",
+                "derivation_version": "test", "effective_at": "2026-06-01T08:00:00Z",
+            }))
+            .expect("obs")
+        };
+        for code in ["-", "--", "."] {
+            let judged = judge_non_lab(queued(code), None, &Edited::default()).expect("judged");
+            assert_eq!(
+                (judged.unit_ucum, judged.printed_unit.as_deref()),
+                (None, Some("kg")),
+                "{code}"
+            );
+        }
+        let judged = judge_non_lab(queued("kg"), None, &Edited::default()).expect("judged");
+        assert_eq!(judged.unit_ucum.as_deref(), Some("kg"));
     }
 }

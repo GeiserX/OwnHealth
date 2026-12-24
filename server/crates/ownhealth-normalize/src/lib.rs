@@ -764,8 +764,14 @@ pub fn apply_derived_identity(
     target.alias_group = identity.alias_group.clone();
     target.method = identity.method.clone();
     target.specimen = identity.specimen.clone();
+    // A placeholder stored as the code (issue 593) is no unit to keep: the unit, and the canonical value
+    // that goes with it, are derived again.
     let preserve_units = !clear_units
         && previous.is_some_and(|prev| {
+            let placeholder_code = prev
+                .unit_ucum
+                .as_deref()
+                .is_some_and(|code| units::is_absent_unit(Some(code)));
             let has_stored_units =
                 prev.unit_ucum.is_some() || prev.value_canonical.is_some() || prev.unit_canonical.is_some();
             let value_unchanged = prev.value_num == target.value_num
@@ -777,7 +783,7 @@ pub fn apply_derived_identity(
             let analyte_unchanged = prev.loinc == target.loinc
                 && prev.printed_name == target.printed_name
                 && prev.alias_group == target.alias_group;
-            has_stored_units && value_unchanged && unit_unchanged && analyte_unchanged
+            has_stored_units && !placeholder_code && value_unchanged && unit_unchanged && analyte_unchanged
         });
     if clear_units {
         target.unit_ucum = None;
@@ -1299,6 +1305,27 @@ mod tests {
         assert_eq!(timing_only.unit_ucum.as_deref(), Some("mg/dL"));
         assert_eq!(timing_only.value_canonical, Some(Decimal::new(527, 2)));
         assert_eq!(timing_only.unit_canonical.as_deref(), Some("mmol/L"));
+
+        // 4. A placeholder stored as the code (issue 593) is not kept, nor the canonical value beside it.
+        for code in ["-", "--", "."] {
+            let placeholder = Observation {
+                unit_ucum: Some(code.into()),
+                ..prev.clone()
+            };
+            let mut corrected = placeholder.correction_input(now.into());
+            apply_derived_identity(&mut corrected, &same_identity, None, false, Some(&placeholder));
+            assert_eq!(corrected.unit_ucum, None, "{code}");
+            assert_eq!(corrected.value_canonical, None, "{code}");
+            assert_eq!(corrected.unit_canonical, None, "{code}");
+        }
+        // a row with a canonical value and no code keeps it
+        let no_code = Observation {
+            unit_ucum: None,
+            ..prev.clone()
+        };
+        let mut corrected = no_code.correction_input(now.into());
+        apply_derived_identity(&mut corrected, &same_identity, None, false, Some(&no_code));
+        assert_eq!(corrected.value_canonical, Some(Decimal::new(527, 2)));
     }
 
     fn sent(low: i64, high: i64, unit: &str) -> SentRange {
