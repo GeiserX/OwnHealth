@@ -1761,3 +1761,44 @@ async fn an_unmapped_row_from_a_report_keeps_its_lab_in_the_group() -> R {
     assert!(group.ends_with("@labnorte"), "{group}");
     Ok(())
 }
+
+/// The value a proposed note names was corrected before a person approved the note: the note goes to the
+/// corrected value. It stays on the value it names when the corrected one needs more access (#526).
+#[tokio::test]
+async fn a_note_approved_after_a_correction_goes_to_the_corrected_value() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation, supersede_observation};
+
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let alex = w.pid("alex");
+    let src = SrcRef::New(manual(alex));
+    for (group, sensitive) in [("synthetic_open_fix", false), ("synthetic_private_fix", true)] {
+        let value = |value: &str| obs("Synthetic marker", value, Some("mg/dL"), group, None, "2024-03-02");
+        let mut conn = w.conn().await?;
+        let old = commit_observation(&mut conn, &value("7").model(alex)?, &src, CommitOptions::new("person")).await?;
+        let queued = c
+            .call_tool(
+                "propose",
+                json!({"profile": "alex", "kind": "note",
+                       "payload": {"text": "Synthetic waiting note", "attach_to": old.src_id}}),
+            )
+            .await?
+            .ok();
+        assert_eq!(queued["data"]["checks"][0]["ok"], true, "{queued}");
+        let fixed = if sensitive {
+            value("8").sensitive("mental_health")
+        } else {
+            value("8")
+        };
+        let new = supersede_observation(&mut conn, old.id, &fixed.model(alex)?, &src, "person", "typo", None).await?;
+        let waiting = item(&w, queued["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+        let ids = review::accept(&mut conn, item_id(&waiting)?, w.user("alex"), None).await?;
+        let saved: (String, Option<String>) = sqlx::query_as("select kind, attach_to from note where id = any($1)")
+            .bind(&ids)
+            .fetch_one(&mut *conn)
+            .await?;
+        let on = if sensitive { old.src_id } else { new.src_id };
+        assert_eq!(saved, ("journal".to_owned(), Some(on)), "{group}");
+    }
+    Ok(())
+}

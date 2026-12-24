@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use ownhealth_core::access::Permission;
-use ownhealth_core::notes::replace_value_note;
+use ownhealth_core::notes::{keep_note_evidence, replace_value_note};
 use ownhealth_core::observations::{
     CommitOptions, EffectivePrecision, EffectiveTiming, Observation, ObservationIn, SENSITIVITY, category_scope,
     commit_observation, correct_observation, get_observation_for_profile, retract_observation,
@@ -1149,9 +1149,13 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                     }
                 }
                 let note_src = create_src(conn, &source).await?;
-                sqlx::query(
+                // and its title and links, so a visit it is linked to still shows it
+                let note_id: Uuid = sqlx::query_scalar(
                     "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, \
-                     sensitivity, supersedes) values ($1, 'journal', 'agent', $2, $3, $4, $5, $6, $7, $8, $9)",
+                     sensitivity, supersedes, title, visit_id, relative_ids, appointment_id) \
+                     select $1, 'journal', 'agent', $2, $3, $4, $5, $6, $7, $8, $9, \
+                     n.title, n.visit_id, coalesce(n.relative_ids, '{}'), n.appointment_id \
+                     from (select 1) as one left join note n on n.id = $9 returning id",
                 )
                 .bind(obs.profile_id)
                 .bind(proposer.principal.user_id)
@@ -1162,8 +1166,11 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                 .bind(&note_src)
                 .bind(&labels)
                 .bind(supersedes)
-                .execute(&mut *conn)
+                .fetch_one(&mut *conn)
                 .await?;
+                if let Some(before) = supersedes {
+                    keep_note_evidence(conn, before, note_id).await?;
+                }
             }
             saved
         }

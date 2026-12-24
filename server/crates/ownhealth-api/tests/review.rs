@@ -9174,3 +9174,65 @@ async fn a_printed_range_whose_limits_the_card_hides_can_be_edited() -> R {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+/// An approved amended report and an approved new version from the source replace a stored value: the notes
+/// written on that value go to the approved one (#526).
+#[tokio::test]
+async fn an_approved_new_version_takes_the_notes_of_the_value_it_replaces() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+
+    ownhealth_ingest_pdf::register();
+    ownhealth_ingest_structured::register();
+    for (kind, names_old, reason) in [
+        ("amended_report", "old_observation_id", "amended report"),
+        ("candidate_row", "supersedes", "updated at the source"),
+    ] {
+        let a = app().await?;
+        let alex = a.family.profile("alex");
+        let mut c = a.conn().await?;
+        let old = commit_observation(
+            &mut c,
+            &lane_i::obs(alex, "95", json!({})),
+            &SrcRef::New(lane_i::manual_src()),
+            CommitOptions::new("person"),
+        )
+        .await?;
+        for note in ["journal", "note"] {
+            sqlx::query(
+                "insert into note (profile_id, kind, author_kind, attach_to, body, src_id) \
+                 values ($1, $2, 'person', $3, 'Synthetic remark', $3)",
+            )
+            .bind(alex)
+            .bind(note)
+            .bind(&old.src_id)
+            .execute(&mut *c)
+            .await?;
+        }
+        drop(c);
+        let mut payload = json!({"observation": lane_i::obs(alex, "97", json!({})),
+                                 "src": {"kind": "manual", "profile_id": alex}});
+        payload[names_old] = json!(old.id);
+        let proposal = item(&a, "alex", kind, Some(payload), json!({})).await?;
+        let (s, accepted) = a
+            .post("alex", &format!("/review/{proposal}/accept"), Some(json!({})))
+            .await?;
+        assert_eq!(s, StatusCode::OK, "{kind}: {accepted}");
+
+        let (replaced, new_src): (Option<String>, String) = sqlx::query_as(
+            "select old.status_reason, o.src_id from observation o join observation old on old.id = o.supersedes \
+             where old.id = $1",
+        )
+        .bind(old.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert_eq!(replaced.as_deref(), Some(reason), "{kind}");
+        let notes: Vec<(String, Option<String>)> =
+            sqlx::query_as("select kind, attach_to from note where status = 'current' order by kind")
+                .fetch_all(&a.rt.pool)
+                .await?;
+        let on_new = |note: &str| (note.to_owned(), Some(new_src.clone()));
+        assert_eq!(notes, [on_new("journal"), on_new("note")], "{kind}");
+    }
+    Ok(())
+}

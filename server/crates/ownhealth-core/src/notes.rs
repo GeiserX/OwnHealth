@@ -2323,16 +2323,23 @@ pub(crate) async fn move_value_notes(
         .bind((!shared).then_some(id))
         .fetch_one(&mut *conn)
         .await?;
-        copy_quotes(&mut *conn, id, moved).await?;
-        sqlx::query(
-            "insert into note_source (note_id, position, src_id) \
-             select $1, position, src_id from note_source where note_id = $2",
-        )
-        .bind(moved)
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
+        keep_note_evidence(&mut *conn, id, moved).await?;
     }
+    Ok(())
+}
+
+/// Give note `to`, the next version of note `from`, the quotes and citations of `from`, those its
+/// writer cannot see included.
+pub async fn keep_note_evidence(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
+    copy_quotes(&mut *conn, from, to).await?;
+    sqlx::query(
+        "insert into note_source (note_id, position, src_id) \
+         select $1, position, src_id from note_source where note_id = $2",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
