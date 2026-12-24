@@ -361,6 +361,19 @@ test('a record whose code and name differ joins the group of neither drug', () =
 	assert.equal(logic.conflictOf(rec('n', { name: 'N' })), null);
 });
 
+test('a medicine only its code identifies says which drug it is checked as', () => {
+	const coded = (detail: Record<string, unknown>, id: object) => logic.onlyByCode(rec('a', { code: '36567', ...detail }, id));
+	assert.equal(typeof logic.onlyByCode, 'function');
+	assert.equal(coded({ name: 'Enalapril' }, is('simvastatin')), 'simvastatin', 'renamed under its old code');
+	assert.equal(coded({ name: 'Simvastatin 20 mg' }, is('simvastatin')), null);
+	assert.equal(coded({ name: 'Zocor', ingredient: 'Simvastatin' }, is('simvastatin')), null);
+	assert.equal(coded({ name: 'Aldocumar' }, is('simvastatin', 'warfarin')), null, 'a conflict has its own line');
+	assert.equal(coded({ name: 'Zorvexil' }, { drug_identity: null }), null);
+	assert.equal(logic.onlyByCode(rec('b', { name: 'Zocor' }, is('simvastatin'))), null, 'no code');
+	assert.match(source('../src/routes/drug-check/+page.svelte'), /\{:else if coded\}\s*<div class="muted line">\{tf\('med_checked_as', \{ drug: cap\(coded\) \}\)\}/);
+	for (const l of LANGS) assert.ok((l.table as Record<string, string>).med_checked_as?.includes('{drug}'), l.code);
+});
+
 test('the row of a medicine in conflict says so in words, naming both drugs and the one the checks use', () => {
 	const page = source('../src/routes/drug-check/+page.svelte');
 	assert.match(page, /\{t\('med_id_conflict'\)\}<\/span> <span class="muted">\{tf\('med_id_conflict_d', conflictDrugs\(conflict\)\)\}/, 'the current row');

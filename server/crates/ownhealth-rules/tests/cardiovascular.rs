@@ -1559,6 +1559,9 @@ async fn a_medicine_whose_code_and_name_differ_counts_by_its_code_and_says_so() 
     assert_eq!(by_name, (json!("not_recorded"), conflict.clone()));
     let by_code = prevent_with(&[("Warfarin", Some("36567"))]).await?;
     assert_eq!(by_code, (json!("recorded"), conflict));
+    // the drug table does not know this name, but the calculator does: only the drug of the code counts
+    let other_table = prevent_with(&[("Ramipril", Some("36567"))]).await?;
+    assert_eq!(other_table, (json!("recorded"), json!(["medicine_code_conflict"])));
     // two statins: the class is not in doubt
     let same_class = prevent_with(&[("Atorvastatin", Some("36567"))]).await?;
     assert_eq!(same_class, (json!("recorded"), json!([])));

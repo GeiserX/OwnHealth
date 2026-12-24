@@ -2320,6 +2320,7 @@ export const fr: Table = {
 	med_code_match: "Enregistrer le code de la table des médicaments : {name} · RxNorm {code}",
 	med_code_keep: "Garder le code enregistré ({code}) avec le nouveau nom",
 	med_codes: "Codes tels que la source les a envoyés",
+	med_checked_as: "Vérifié comme {drug}",
 	med_id_conflict: "Le code et le nom ne concordent pas",
 	med_id_conflict_d: "Le code enregistré correspond à {code_drug}, mais la substance active ou le nom inscrit correspond à {text_drug}. Les vérifications utilisent le code : {code_drug}.",
 	med_id_conflict_h: "le code correspond à {code_drug}, la substance active ou le nom à {text_drug}",

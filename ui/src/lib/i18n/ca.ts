@@ -2320,6 +2320,7 @@ export const ca: Table = {
 	med_code_match: "Desar el codi de la taula de fàrmacs: {name} · RxNorm {code}",
 	med_code_keep: "Conservar el codi guardat ({code}) amb el nom nou",
 	med_codes: "Codis tal com els va enviar l'origen",
+	med_checked_as: "Es comprova com a {drug}",
 	med_id_conflict: "El codi i el nom no coincideixen",
 	med_id_conflict_d: "El codi guardat correspon a {code_drug}, però el principi actiu o el nom del registre correspon a {text_drug}. Les comprovacions fan servir el codi: {code_drug}.",
 	med_id_conflict_h: "el codi correspon a {code_drug}; el principi actiu o el nom, a {text_drug}",

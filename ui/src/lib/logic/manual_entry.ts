@@ -259,15 +259,17 @@ export function renamedCoded(stored: Record<string, unknown> | undefined, name: 
 /**
  * The code a medicine form sends over the stored one: the drug table's match when the person takes it; none
  * when the name changed and the person did not keep the saved code; else nothing, so the stored one stays.
+ * The other codes the source sent go with the old one, because an export sends them all.
  */
 export function medicineCode(
 	stored: Record<string, unknown> | undefined,
 	name: string,
 	match: { code_system: string; code: string } | null,
 	keepSaved: boolean
-): { code_system?: string | null; code?: string | null } {
-	if (match) return { code_system: match.code_system, code: match.code };
-	return renamedCoded(stored, name) && !keepSaved ? { code_system: null, code: null } : {};
+): { code_system?: string | null; code?: string | null; codes?: null } {
+	const renamed = renamedCoded(stored, name);
+	if (match) return { code_system: match.code_system, code: match.code, ...(renamed ? { codes: null } : {}) };
+	return renamed && !keepSaved ? { code_system: null, code: null, codes: null } : {};
 }
 
 /** A form's fields from a stored record: its values as text, and for a medicine its type and whether it is stopped or on hold. */

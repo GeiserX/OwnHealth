@@ -646,7 +646,9 @@ pub const CONDITION_STATUSES: &[&str] = &["active", "recurrence", "relapse", "in
 pub const ALLERGY_STATUSES: &[&str] = &["active", "inactive", "resolved"];
 
 /// Validate a reviewed add or correction from its explicit fields. The previous version comes
-/// from the scoped reader. Unmentioned fields survive, and null clears a nullable field.
+/// from the scoped reader. Unmentioned fields survive, and null clears a nullable field. One exception: a
+/// medicine given another name or ingredient loses the codes the patch does not repeat, because they may
+/// be another drug's and the checks read the code first.
 pub fn prepare_record_patch(
     kind: &str,
     profile_id: Uuid,
@@ -696,11 +698,30 @@ pub fn prepare_record_patch(
         }
         merged.insert(field.clone(), value.clone());
     }
+    if kind == "medication" && names_another_medicine(previous, patch) {
+        if !patch.contains_key("code") && !patch.contains_key("code_system") {
+            merged.insert("code_system".into(), Value::Null);
+            merged.insert("code".into(), Value::Null);
+        }
+        if !patch.contains_key("codes") {
+            merged.insert("codes".into(), Value::Null);
+        }
+    }
     merged.insert("profile_id".into(), serde_json::json!(profile_id));
     // an end before the start says which dates, so the caller can name them
     RecordIn::from_correction(kind, Value::Object(merged), previous).map_err(|e| match e {
         e @ Error::DateRange { .. } => e,
         _ => invalid(),
+    })
+}
+
+/// Whether a patch gives a stored medicine another name, or another ingredient than the one it had. An
+/// ingredient added where there was none only completes the record.
+fn names_another_medicine(previous: Option<&Map<String, Value>>, patch: &Map<String, Value>) -> bool {
+    ["name", "ingredient"].into_iter().any(|field| {
+        let text = |row: &Map<String, Value>| row.get(field).and_then(Value::as_str).map(|t| t.trim().to_lowercase());
+        let (old, new) = (previous.and_then(text), text(patch));
+        old.is_some() && new.is_some() && old != new
     })
 }
 

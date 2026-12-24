@@ -40,7 +40,7 @@ use super::score2::{self, Scale};
 use super::{Calc, Data, Draw, Obs, Person, Refusal, Sex, input_json, item, refused, units};
 use crate::cited::CitedError;
 use crate::engine::{day_end, iso, str_of};
-use crate::medicine::drug_identity;
+use crate::medicine::{coded_drug, drug_identity};
 use crate::num::{from_f64, num, quantize};
 use crate::pack::{Pack, load_pack};
 use ownhealth_core::lifecycle::visible_sql;
@@ -351,7 +351,9 @@ pub struct MedicineClasses<'a> {
 
 /// The classes of one medicine record: those of its words and of the drug it is (`drug_identity`, so a
 /// medicine known only by its code counts). When the code names another drug than the words, only the
-/// drug of the code counts, and a class that one side has and the other lacks is `disputed`.
+/// drug of the code counts, and a class that one side has and the other lacks is `disputed`. The words may
+/// name a drug that only this table knows: they disagree with the code when they have a class and share
+/// none with it (words that share one are a combination, and all of it counts).
 pub fn medicine_classes<'a>(cv: &'a CvData, pack: &Pack, med: &Map<String, Value>) -> MedicineClasses<'a> {
     let s = |k: &str| str_of(med, k).unwrap_or_default();
     let by_text = drug_class(cv, &[s("name"), s("ingredient")]);
@@ -363,7 +365,9 @@ pub fn medicine_classes<'a>(cv: &'a CvData, pack: &Pack, med: &Map<String, Value
     };
     let by_drug = drug_class(cv, &[id.drug.as_str()]);
     let ids: Vec<&'a str> = cv.drugs.iter().map(|c| c.id.as_str()).collect();
-    if id.conflict.is_none() {
+    let differ = id.conflict.is_some()
+        || (coded_drug(med).is_some() && !by_text.is_empty() && !by_text.iter().any(|c| by_drug.contains(c)));
+    if !differ {
         return MedicineClasses {
             counted: ids
                 .into_iter()

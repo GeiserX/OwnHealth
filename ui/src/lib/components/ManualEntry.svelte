@@ -105,6 +105,8 @@
 	// has its code, is not asked about.
 	let medMatch = $state<{ for: string; name: string; code_system: string; code: string } | null>(null);
 	let useMedCode = $state(true);
+	// the new name the person kept the saved code for; another name asks again
+	let keepFor = $state<string | null>(null);
 	$effect(() => {
 		const name = (fieldText(f.name) ?? '').trim();
 		const storedName = (fieldText(correcting?.detail?.name as string | null) ?? '').trim();
@@ -117,14 +119,15 @@
 			() => lookupDrug(name),
 			(m) => {
 				medMatch = m && { for: name, ...m };
-				if (m) useMedCode = true;
+				// a saved code kept for this name is the person's answer already
+				if (m) useMedCode = keepFor !== name;
 			}
 		);
 	});
 	// the match, only while it still belongs to the name in the form
 	const match = $derived(medMatch && medMatch.for === (fieldText(f.name) ?? '').trim() ? medMatch : null);
 	// A new name with no match taken: the saved code may be for another drug, so it goes unless kept here.
-	let keepSavedCode = $state(false);
+	const keepSavedCode = $derived(keepFor !== null && keepFor === (fieldText(f.name) ?? '').trim());
 	const renamed = $derived(kind === 'medication' && !stopping && renamedCoded(correcting?.detail, fieldText(f.name) ?? ''));
 	const medCode = () =>
 		kind === 'medication' && !stopping ? medicineCode(correcting?.detail, fieldText(f.name) ?? '', useMedCode ? match : null, keepSavedCode) : {};
@@ -401,7 +404,7 @@
 		{/if}
 		{#if renamed && !(match && useMedCode)}
 			<label class="mecheck"
-				><input type="checkbox" bind:checked={keepSavedCode} disabled={busy} />{tf('med_code_keep', { code: String(correcting?.detail.code) })}</label
+				><input type="checkbox" checked={keepSavedCode} onchange={(e) => (keepFor = e.currentTarget.checked ? (fieldText(f.name) ?? '').trim() : null)} disabled={busy} />{tf('med_code_keep', { code: String(correcting?.detail.code) })}</label
 			>
 		{/if}
 	{/if}

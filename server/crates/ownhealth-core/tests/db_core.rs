@@ -933,6 +933,41 @@ async fn condition_correction_and_retraction() -> R {
     Ok(())
 }
 
+/// The checks read a medicine's code before its name (#525), so a code must not stay under a new name unseen.
+#[test]
+fn a_patch_that_renames_a_medicine_drops_the_codes_it_does_not_repeat() -> R {
+    let p = Uuid::new_v4();
+    let object = |value: Value| match value {
+        Value::Object(fields) => fields,
+        _ => panic!("fixture must be an object"),
+    };
+    let codes = json!([{"system": "http://www.whocc.no/atc", "code": "C10AA01"}]);
+    let old = object(json!({
+        "name": "Zocor", "ingredient": "simvastatin", "code_system": "rxnorm", "code": "36567", "codes": codes,
+    }));
+    let patched = |patch: Value| -> anyhow::Result<(Option<String>, Option<String>, usize)> {
+        let RecordIn::Medication(m) = prepare_record_patch("medication", p, Some(&old), &object(patch))? else {
+            panic!("expected medication");
+        };
+        Ok((m.code_system, m.code, m.codes.map_or(0, |c| c.len())))
+    };
+    let kept = (Some("rxnorm".to_string()), Some("36567".to_string()), 1);
+    assert_eq!(patched(json!({"name": "Enalapril"}))?, (None, None, 0));
+    assert_eq!(patched(json!({"ingredient": "enalapril"}))?, (None, None, 0));
+    // the same name, another field, or an ingredient taken away: the codes stay
+    for patch in [
+        json!({"name": " zocor "}),
+        json!({"dose_text": "1 tablet"}),
+        json!({"ingredient": null}),
+    ] {
+        assert_eq!(patched(patch)?, kept);
+    }
+    // codes given with the new name are the ones saved
+    let given = json!({"name": "Simvastatin", "code_system": "rxnorm", "code": "36567", "codes": codes});
+    assert_eq!(patched(given)?, kept);
+    Ok(())
+}
+
 #[test]
 fn a_reviewed_patch_validates_the_merge_and_preserves_legacy_fields() -> R {
     let p = Uuid::new_v4();
