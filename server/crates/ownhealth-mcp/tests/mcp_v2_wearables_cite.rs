@@ -403,3 +403,120 @@ async fn both_exports_of_a_shared_day_are_audited_and_reach_a_later_proposal() -
     }
     Ok(())
 }
+
+/// [date, src, based_on] of each step day `tool` returns, newest first (`based_on` is null when absent).
+fn step_days(env: &Value, list: &str) -> Vec<Value> {
+    env["data"][list]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| json!([p["date"], p["src"], p["based_on"]]))
+        .collect()
+}
+
+/// Read the steps with both tools, naming the profile by its slug and by its handle. Each answer must hold
+/// exactly `want`, and none may name `hidden` anywhere.
+async fn assert_step_days(w: &World, want: &[Value], hidden: Option<&str>) -> R {
+    let token = w.tok().await?;
+    let handle = w.handle(&token, "alex").await?;
+    let c = w.connect_real(&token).await?;
+    let (from, to) = (day(10).to_string(), today().to_string());
+    for profile in ["alex", handle.as_str()] {
+        for (tool, list, args) in [
+            (
+                "get_wearables",
+                "items",
+                json!({"profile": profile, "view": "series", "metric": "steps", "from": from, "to": to}),
+            ),
+            (
+                "search_observations",
+                "results",
+                json!({"profile": profile, "query": "steps", "category": "wearable", "detail": "full",
+                       "from": from, "to": to}),
+            ),
+        ] {
+            let answer = c.call(tool, args).await?;
+            assert!(!answer.is_error, "{}", answer.raw);
+            assert_eq!(
+                step_days(&answer.sc, list),
+                want,
+                "{tool}, profile {profile}: {}",
+                answer.sc
+            );
+            if let Some(hidden) = hidden {
+                assert!(
+                    !dumps(&answer.raw).contains(hidden),
+                    "{tool}, profile {profile} names the hidden source: {}",
+                    answer.raw
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every step day of `seed`, while the caller may see both exports.
+fn all_step_days() -> Vec<Value> {
+    vec![
+        json!([day(2).to_string(), "src_cite_export_b", null]),
+        json!([day(3).to_string(), "src_cite_export_b", null]),
+        json!([day(4).to_string(), "src_cite_export_b", ["src_cite_export_a"]]),
+        json!([day(5).to_string(), "src_cite_export_a", null]),
+    ]
+}
+
+/// The step days that rest on export B alone.
+fn later_export_step_days() -> Vec<Value> {
+    all_step_days().into_iter().take(2).collect()
+}
+
+/// A shared day whose earlier export is detached from its document is left out, whichever form names the
+/// profile (issue 568). Deleting a document clears `src.document_id`, and the day then stops citing that
+/// source, so the test sets the flag itself and keeps the link.
+#[tokio::test]
+async fn a_shared_day_is_left_out_when_its_earlier_export_is_detached() -> R {
+    let w = world().await?;
+    let _ = seed(&w).await?;
+    assert_step_days(&w, &all_step_days(), None).await?;
+    let done = sqlx::query("update src set document_detached = true where id = 'src_cite_export_a'")
+        .execute(&w.db.pool)
+        .await?;
+    assert_eq!(done.rows_affected(), 1);
+    assert_step_days(&w, &later_export_step_days(), Some("src_cite_export_a")).await
+}
+
+/// The same when the earlier export's document is on another profile (issue 568). Moving a document also
+/// deletes its samples, so the test moves the document row alone, as a read sees it when the move commits
+/// between the read of the days and the check of their sources.
+#[tokio::test]
+async fn a_shared_day_is_left_out_when_its_earlier_export_is_on_another_profile() -> R {
+    let w = world().await?;
+    let (_, a, _) = seed(&w).await?;
+    assert_step_days(&w, &all_step_days(), None).await?;
+    let done = sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(w.pid("lucia"))
+        .bind(a)
+        .execute(&w.db.pool)
+        .await?;
+    assert_eq!(done.rows_affected(), 1);
+    assert_step_days(&w, &later_export_step_days(), Some("src_cite_export_a")).await
+}
+
+/// `prune` reads `based_on` as source ids: a fact that rests on a hidden one goes, and an id that is no
+/// hidden source (a document id, a null) changes nothing.
+#[test]
+fn prune_drops_a_fact_that_rests_on_a_hidden_source_and_no_other() {
+    use ownhealth_mcp::gate::{Why, Withheld, prune};
+    let hidden = std::collections::HashMap::from([("src_hidden".to_string(), Why::Sensitive)]);
+    let kept = json!({"src": "src_a", "based_on": ["src_b", "doc_2026-10-20_3fa85f64", null]});
+    let rests = json!({"src": "src_a", "based_on": ["src_b", "src_hidden"]});
+    let quote = json!({"quote": "Made up.", "based_on": ["src_hidden"]});
+    let mut withheld = Withheld::default();
+    let out = prune(
+        json!({"items": [kept, rests, quote], "one": rests, "other": kept}),
+        &hidden,
+        &mut withheld,
+    );
+    assert_eq!(out, json!({"items": [kept], "one": null, "other": kept}));
+    assert_eq!(withheld.sensitive, 3);
+}

@@ -1554,7 +1554,7 @@ pub(super) async fn visible_record_rows(call: &mut Call<'_>, rows: Vec<Value>) -
     let data = Value::Array(rows);
     let ids = collect_src_ids(&data);
     let hidden = gate::hidden_v2_record_sources(&mut *call.conn, &perm, policy, &ids).await?;
-    let Value::Array(rows) = gate::prune_v2(data, &hidden, &mut withheld) else {
+    let Value::Array(rows) = gate::prune(data, &hidden, &mut withheld) else {
         unreachable!("pruning an array returns an array");
     };
     Ok((rows, withheld))
@@ -1576,7 +1576,7 @@ async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) -> 
         call.as_of.at_utc(),
     )
     .await?;
-    Ok(gate::prune_v2(data, &hidden, withheld))
+    Ok(gate::prune(data, &hidden, withheld))
 }
 
 /// Prune, redact, cut to the budget, seal the cursor, render the text block.

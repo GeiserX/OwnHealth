@@ -605,25 +605,26 @@ pub async fn hidden_record_sources(
     hidden_v2_record_sources(conn, perm, policy, src_ids).await
 }
 
-fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>, v2: bool) -> Option<&'h Why> {
+/// Why the fact cites a source the caller may not see: its own `src`, or one it rests on (`based_on`).
+fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>) -> Option<&'h Why> {
     let node = node.as_object()?;
     let cited = |field| {
         node.get(field)
             .and_then(|refs| src_values(refs).into_iter().find_map(|id| hidden.get(&id)))
     };
-    cited("src").or_else(|| if v2 { cited("based_on") } else { None })
+    cited("src").or_else(|| cited("based_on"))
 }
 
-fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: bool) -> Value {
+fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
     match node {
         Value::Array(items) => {
             let mut out = Vec::new();
             for item in items {
-                if let Some(why) = cites(item, hidden, v2) {
+                if let Some(why) = cites(item, hidden) {
                     withheld.record(why);
                     continue;
                 }
-                out.push(go(item, hidden, withheld, v2));
+                out.push(go(item, hidden, withheld));
             }
             Value::Array(out)
         }
@@ -631,13 +632,13 @@ fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: 
             let mut out = Map::new();
             for (k, v) in m {
                 if !v.is_array()
-                    && let Some(why) = cites(v, hidden, v2)
+                    && let Some(why) = cites(v, hidden)
                 {
                     withheld.record(why);
                     out.insert(k.clone(), Value::Null);
                     continue;
                 }
-                out.insert(k.clone(), go(v, hidden, withheld, v2));
+                out.insert(k.clone(), go(v, hidden, withheld));
             }
             Value::Object(out)
         }
@@ -645,20 +646,13 @@ fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: 
     }
 }
 
-/// A copy without the facts that cite a hidden src. List items are removed; a dict field that is
-/// itself such a fact becomes null.
+/// A copy without the facts that cite a hidden source in `src` or `based_on`. List items are removed;
+/// a dict field that is itself such a fact becomes null.
 pub fn prune(obj: Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
     if hidden.is_empty() {
         return obj;
     }
-    go(&obj, hidden, withheld, false)
-}
-
-pub(crate) fn prune_v2(obj: Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
-    if hidden.is_empty() {
-        return obj;
-    }
-    go(&obj, hidden, withheld, true)
+    go(&obj, hidden, withheld)
 }
 
 /// The page still waits for extraction: an open pending_document item lists it (or lists no pages).
