@@ -1,0 +1,98 @@
+diff --git a/server/crates/ownhealth-mcp/src/gate.rs b/server/crates/ownhealth-mcp/src/gate.rs
+index a8af1ffe..dfae32bb 100644
+--- a/server/crates/ownhealth-mcp/src/gate.rs
++++ b/server/crates/ownhealth-mcp/src/gate.rs
+@@ -605,26 +605,25 @@ pub async fn hidden_record_sources(
+     hidden_v2_record_sources(conn, perm, policy, src_ids).await
+ }
+ 
+-/// Why the fact cites a source the caller may not see: its own `src`, or one it rests on (`based_on`).
+-fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>) -> Option<&'h Why> {
++fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>, v2: bool) -> Option<&'h Why> {
+     let node = node.as_object()?;
+     let cited = |field| {
+         node.get(field)
+             .and_then(|refs| src_values(refs).into_iter().find_map(|id| hidden.get(&id)))
+     };
+-    cited("src").or_else(|| cited("based_on"))
++    cited("src").or_else(|| if v2 { cited("based_on") } else { None })
+ }
+ 
+-fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
++fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: bool) -> Value {
+     match node {
+         Value::Array(items) => {
+             let mut out = Vec::new();
+             for item in items {
+-                if let Some(why) = cites(item, hidden) {
++                if let Some(why) = cites(item, hidden, v2) {
+                     withheld.record(why);
+                     continue;
+                 }
+-                out.push(go(item, hidden, withheld));
++                out.push(go(item, hidden, withheld, v2));
+             }
+             Value::Array(out)
+         }
+@@ -632,13 +631,13 @@ fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> V
+             let mut out = Map::new();
+             for (k, v) in m {
+                 if !v.is_array()
+-                    && let Some(why) = cites(v, hidden)
++                    && let Some(why) = cites(v, hidden, v2)
+                 {
+                     withheld.record(why);
+                     out.insert(k.clone(), Value::Null);
+                     continue;
+                 }
+-                out.insert(k.clone(), go(v, hidden, withheld));
++                out.insert(k.clone(), go(v, hidden, withheld, v2));
+             }
+             Value::Object(out)
+         }
+@@ -646,13 +645,20 @@ fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> V
+     }
+ }
+ 
+-/// A copy without the facts that cite a hidden source in `src` or `based_on`. List items are removed;
+-/// a dict field that is itself such a fact becomes null.
++/// A copy without the facts that cite a hidden src. List items are removed; a dict field that is
++/// itself such a fact becomes null.
+ pub fn prune(obj: Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
+     if hidden.is_empty() {
+         return obj;
+     }
+-    go(&obj, hidden, withheld)
++    go(&obj, hidden, withheld, false)
++}
++
++pub(crate) fn prune_v2(obj: Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
++    if hidden.is_empty() {
++        return obj;
++    }
++    go(&obj, hidden, withheld, true)
+ }
+ 
+ /// The page still waits for extraction: an open pending_document item lists it (or lists no pages).
+diff --git a/server/crates/ownhealth-mcp/src/tools/mod.rs b/server/crates/ownhealth-mcp/src/tools/mod.rs
+index 3e8f148b..409a7c46 100644
+--- a/server/crates/ownhealth-mcp/src/tools/mod.rs
++++ b/server/crates/ownhealth-mcp/src/tools/mod.rs
+@@ -1554,7 +1554,7 @@ pub(super) async fn visible_record_rows(call: &mut Call<'_>, rows: Vec<Value>) -
+     let data = Value::Array(rows);
+     let ids = collect_src_ids(&data);
+     let hidden = gate::hidden_v2_record_sources(&mut *call.conn, &perm, policy, &ids).await?;
+-    let Value::Array(rows) = gate::prune(data, &hidden, &mut withheld) else {
++    let Value::Array(rows) = gate::prune_v2(data, &hidden, &mut withheld) else {
+         unreachable!("pruning an array returns an array");
+     };
+     Ok((rows, withheld))
+@@ -1576,7 +1576,7 @@ async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) ->
+         call.as_of.at_utc(),
+     )
+     .await?;
+-    Ok(gate::prune(data, &hidden, withheld))
++    Ok(gate::prune_v2(data, &hidden, withheld))
+ }
+ 
+ /// Prune, redact, cut to the budget, seal the cursor, render the text block.
