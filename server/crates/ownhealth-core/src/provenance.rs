@@ -422,7 +422,11 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
     }
     let ids: Vec<_> = sources.keys().cloned().collect();
     for table in FACT_TABLES {
-        let sql = format!("select id, profile_id, status, status_reason, src_id from {table} where src_id = any($1)");
+        // a replaced row can share its source with the row that is current: the current one answers
+        let sql = format!(
+            "select id, profile_id, status, status_reason, src_id from {table} where src_id = any($1) \
+             order by (status = 'superseded')"
+        );
         for row in sqlx::query(AssertSqlSafe(sql)).bind(&ids).fetch_all(&mut *conn).await? {
             let id: &str = row.try_get("src_id")?;
             if let Some(source) = sources.get_mut(id) {
