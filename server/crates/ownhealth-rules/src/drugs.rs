@@ -381,7 +381,8 @@ struct MarkerCall<'a> {
 }
 
 /// Decide the requested marker across all visible sources. Rank only within
-/// a result, breaking equal-confidence ties by a stable source identifier.
+/// a result, breaking equal-confidence ties by the sample id of the file, as the findings list does: a source id
+/// ends at random, so it only separates the rows of one file.
 fn marker_call<'a>(rows: &'a [Value], gene: &str, marker: &str) -> MarkerCall<'a> {
     let mut call = MarkerCall::default();
     let mut best = None;
@@ -420,7 +421,13 @@ fn marker_call<'a>(rows: &'a [Value], gene: &str, marker: &str) -> MarkerCall<'a
             .iter()
             .position(|&c| c == confidence)
             .unwrap_or(usize::MAX);
-        let key = (!positive, rank, row["src"].as_str(), row["fact_id"].as_str());
+        let key = (
+            !positive,
+            rank,
+            row["sample_id"].as_str(),
+            row["src"].as_str(),
+            row["fact_id"].as_str(),
+        );
         if best.is_none_or(|old| key < old) {
             best = Some(key);
             call.row = Some(row);

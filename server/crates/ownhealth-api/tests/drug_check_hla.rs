@@ -2140,3 +2140,201 @@ async fn no_text_that_the_phenytoin_check_accepts_is_quoted_from_no_file() -> R 
     }
     Ok(())
 }
+
+/// A positive result for `OWN` that only its phenotype names. Only a PGx row can come without a marker.
+fn by_phenotype() -> Value {
+    let mut fact = pgx(OWN, true);
+    fact["value"] = json!({"phenotype": "*58:01 positive", "call_state": "alt"});
+    fact
+}
+
+/// `doc` as the file of another sample, so that two files with one version stay beside each other.
+fn of_sample(mut doc: Value, sample: &str) -> Value {
+    doc["subject"]["sample_id"] = json!(sample);
+    doc
+}
+
+/// A result without a marker takes the text of another file with the same result, and lends its own. The answer and
+/// the audit entries name both files, and the version is the one of the text.
+#[tokio::test]
+async fn a_result_without_a_marker_shares_the_text_for_its_marker() -> R {
+    use ownhealth_genome::pgx_for_drug;
+    for (case, one, two) in [
+        ("borrows from a marker", by_phenotype(), pgx(OWN, true)),
+        ("borrows from another finding", by_phenotype(), hla(OWN, true)),
+        ("both without a marker", by_phenotype(), by_phenotype()),
+        ("lends to a marker", pgx(OWN, true), by_phenotype()),
+    ] {
+        let (wrong, right) = (Some("HLA-B*58:01 negative"), Some("HLA-B*58:01 positive"));
+        let result = labelled_file(&one, "allopurinol", "high", "Misplaced text", "2026-12", wrong);
+        let other = labelled_file(&two, "allopurinol", "medium", "Fitting text", "2026-09", right);
+        for in_order in [true, false] {
+            let e = Asked::new().await?;
+            let [a, b] = seed_two(&e, [&result, &other], in_order).await?;
+            let (out, audits) = e.ask("allopurinol").await?;
+            let what = format!("{case}, in order {in_order}: {out}");
+            assert_eq!(answer(&out), (Some("HLA-B*58:01 positive"), Some(a.as_str())), "{what}");
+            assert_eq!(file_quotes(&out), [("Fitting text", json!([a, b]))], "{what}");
+            assert!(!out["not_assessed"].to_string().contains("DPWG"), "{what}");
+            for audit in &audits {
+                assert!(audit.contains(&a) && audit.contains(&b), "{audit:?} {what}");
+            }
+            let mut c = e.db.pool.acquire().await?;
+            let rows = pgx_for_drug(&mut c, e.fam.profile("alex"), "RxNorm:519", None).await?;
+            drop(c);
+            let row = rows.iter().find(|r| r["src"] == *a);
+            assert_eq!(
+                row.map(|r| &r["guidance_cpic_version"]),
+                Some(&json!("2026-09")),
+                "{what}"
+            );
+            // the list merges the rows of one finding only
+            if one["id"] != two["id"] {
+                continue;
+            }
+            let (found, told) = e.listed().await?;
+            assert_eq!(found["src"], json!(a), "{what} {found}");
+            assert_eq!(found["guidance_src"], json!(b), "{what} {found}");
+            assert_eq!(found["guidance_cpic_version"], "2026-09", "{what} {found}");
+            let quoted = &found["drug_guidance"][0]["recommendation"]["text"];
+            assert_eq!(quoted, "Fitting text", "{what} {found}");
+            for (_, audit) in &told {
+                assert!(audit.contains(&a) && audit.contains(&b), "{audit:?} {what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Without a text that certainly fits, a result without a marker has none and the answer says so. A text for another
+/// marker or for the opposite result, one of a file whose result is not certain, and one of a hidden file are never
+/// used, and their files are not named.
+#[tokio::test]
+async fn a_result_without_a_marker_takes_no_text_for_another_result() -> R {
+    let mut bare = by_phenotype();
+    bare["value"]["phenotype"] = json!("Positive");
+    let (positive, negative) = ("HLA-B*58:01 positive", "HLA-B*58:01 negative");
+    for (case, fact, label) in [
+        ("labelled negative", pgx(OWN, true), Some(negative)),
+        (
+            "labelled for another marker",
+            pgx(OWN, true),
+            Some("HLA-B*57:01 positive"),
+        ),
+        ("the opposite result", pgx(OWN, false), None),
+        ("another marker", pgx(OTHERS[0], true), None),
+        ("a positive that names no marker", bare, None),
+        ("hidden", pgx(OWN, true), Some(positive)),
+    ] {
+        let result = labelled_file(
+            &by_phenotype(),
+            "allopurinol",
+            "high",
+            "Misplaced text",
+            "2026-09",
+            Some(negative),
+        );
+        let mut other = labelled_file(&fact, "allopurinol", "medium", "Other text", "2026-12", label);
+        if case == "hidden" {
+            other["facts"][0]["sensitivity"]["level"] = json!("sensitive");
+        }
+        for in_order in [true, false] {
+            let e = Asked::new().await?;
+            let [a, b] = seed_two(&e, [&result, &other], in_order).await?;
+            let (out, audits) = e.ask("allopurinol").await?;
+            let what = format!("{case}, in order {in_order}: {out}");
+            assert_eq!(answer(&out), (Some(positive), Some(a.as_str())), "{what}");
+            assert!(file_quotes(&out).is_empty(), "{what}");
+            assert!(out["not_assessed"].to_string().contains("DPWG"), "{what}");
+            assert_eq!(says_disagree(&out), case == "the opposite result", "{what}");
+            assert!(!out.to_string().contains(&b), "{what}");
+            // the list keeps the file's own text, which it shows with its label
+            let (found, told) = e.listed().await?;
+            assert_eq!(found["guidance_src"], json!(a), "{what} {found}");
+            for (answer, _) in &told {
+                assert!(
+                    !answer.contains(&b) && !answer.contains("Other text"),
+                    "{what} {answer}"
+                );
+            }
+            for audit in audits.iter().chain(told.iter().map(|(_, srcs)| srcs)) {
+                assert!(audit.contains(&a) && !audit.contains(&b), "{audit:?} {what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two files give the same result with the same confidence and the same version, each with its own fitting text. The
+/// drug check, the findings list and the audit entries name the first sample id, whichever file came first.
+#[tokio::test]
+async fn two_equal_files_name_one_file_everywhere() -> R {
+    for (case, one, two) in [
+        ("two markers", hla(OWN, true), hla(OWN, true)),
+        ("two negatives", hla(OWN, false), hla(OWN, false)),
+        ("without a marker", by_phenotype(), pgx(OWN, true)),
+    ] {
+        let first = text_file(&one, "allopurinol", "medium", "Text A", "2026-09");
+        let first = of_sample(first, "TIE-A");
+        let second = text_file(&two, "allopurinol", "medium", "Text B", "2026-09");
+        let second = of_sample(second, "TIE-B");
+        for in_order in [true, false] {
+            let e = Asked::new().await?;
+            let [a, b] = seed_two(&e, [&first, &second], in_order).await?;
+            let (found, told) = e.listed().await?;
+            let what = format!("{case}, in order {in_order}: {found}");
+            assert_eq!(found["src"], json!(a), "{what}");
+            assert_eq!(found["guidance_src"], json!(a), "{what}");
+            assert_eq!(found["drug_guidance"][0]["recommendation"]["text"], "Text A", "{what}");
+            let (out, audits) = e.ask("allopurinol").await?;
+            assert_eq!(answer(&out).1, Some(a.as_str()), "{what} {out}");
+            assert_eq!(file_quotes(&out), [("Text A", json!([a]))], "{what} {out}");
+            for audit in audits.iter().chain(told.iter().map(|(_, srcs)| srcs)) {
+                assert!(audit.contains(&a) && !audit.contains(&b), "{audit:?} {what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The file with the result has no text, and two others have one of the same version. Both answers take it from the
+/// first sample id. A hidden file that sorts before them lends nothing and is not named.
+#[tokio::test]
+async fn two_equal_texts_come_from_one_file_everywhere() -> R {
+    let file = |sample: &str, confidence: &str, text: &str| {
+        let doc = text_file(&hla(OWN, true), "allopurinol", confidence, text, "2026-09");
+        of_sample(doc, sample)
+    };
+    let mut result = file("TIE-R", "high", "");
+    result["facts"][0]["drug_guidance"] = json!([]);
+    let mut hidden = file("TIE-0", "medium", "Hidden text");
+    hidden["facts"][0]["sensitivity"]["level"] = json!("sensitive");
+    let docs = [
+        result,
+        file("TIE-A", "medium", "Text A"),
+        file("TIE-B", "medium", "Text B"),
+        hidden,
+    ];
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+        let e = Asked::new().await?;
+        let mut srcs = vec![String::new(); docs.len()];
+        for at in order {
+            srcs[at] = e.seed(&docs[at]).await?;
+        }
+        let (found, told) = e.listed().await?;
+        assert_eq!(found["src"], json!(srcs[0]), "{order:?} {found}");
+        assert_eq!(found["guidance_src"], json!(srcs[1]), "{order:?} {found}");
+        let (out, audits) = e.ask("allopurinol").await?;
+        assert_eq!(
+            file_quotes(&out),
+            [("Text A", json!([srcs[0], srcs[1]]))],
+            "{order:?} {out}"
+        );
+        for audit in audits.iter().chain(told.iter().map(|(_, srcs)| srcs)) {
+            for (src, named) in srcs.iter().zip([true, true, false, false]) {
+                assert_eq!(audit.contains(src), named, "{audit:?} {order:?}");
+            }
+        }
+    }
+    Ok(())
+}

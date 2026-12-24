@@ -291,24 +291,23 @@ fn hla_marker_result(gene: &str, value: &Value, stored: Option<&str>) -> Option<
     Some((m.canonical, present))
 }
 
-/// Whether a row without a marker is a positive call for the one marker that its phenotype names, as in
-/// "*58:01 positive".
+/// The marker that the phenotype of a row without one names, as in "*58:01 positive", when the row is certainly a
+/// positive call for it.
 fn hla_positive_by_phenotype(
     gene: &str,
     value: &Value,
     stored: Option<&str>,
     phenotype: Option<&str>,
     diplotype: Option<&str>,
-) -> bool {
+) -> Option<String> {
+    if !value["marker"].is_null() {
+        return None;
+    }
     let label = phenotype.or_else(|| value["phenotype"].as_str()).unwrap_or_default();
     let label = label.trim().to_ascii_lowercase();
-    value["marker"].is_null()
-        && label
-            .strip_suffix(" positive")
-            .and_then(|name| normalize_hla_marker(gene, name))
-            .is_some_and(|m| {
-                hla_evidence(gene, &m.canonical, value, stored, phenotype, diplotype) == HlaEvidence::Positive
-            })
+    let m = normalize_hla_marker(gene, label.strip_suffix(" positive")?)?;
+    let evidence = hla_evidence(gene, &m.canonical, value, stored, phenotype, diplotype);
+    (evidence == HlaEvidence::Positive).then_some(m.canonical)
 }
 
 /// Whether the phenotype of a guidance entry fits the call for `marker`. An entry without one, or with a bare

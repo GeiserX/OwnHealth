@@ -989,9 +989,10 @@ async fn a_phenotype_that_names_one_marker_keeps_its_own_guidance() -> R {
     Ok(())
 }
 
-/// A row that names its marker only in the phenotype neither borrows text from another row nor lends its own.
+/// A row that names its marker only in the phenotype counts for that marker: it borrows a text from a row with the
+/// same result and lends its own, and it takes none for another marker.
 #[tokio::test]
-async fn a_marker_named_only_by_the_phenotype_borrows_and_lends_nothing() -> R {
+async fn a_marker_named_only_by_the_phenotype_borrows_and_lends_for_that_marker() -> R {
     let named = json!({"phenotype":"*58:01 positive","call_state":"alt"});
     let marker = json!({"marker":"HLA-B*57:01","present":true,"call_state":"alt"});
     let same = json!({"marker":"HLA-B*58:01","present":true,"call_state":"alt"});
@@ -1006,7 +1007,13 @@ async fn a_marker_named_only_by_the_phenotype_borrows_and_lends_nothing() -> R {
             "alex",
             hla_b(&same, "high", None),
             hla_b(&named, "medium", Some("Other text")),
-            "[]",
+            "Other text",
+        ),
+        (
+            "sam",
+            hla_b(&named, "high", Some("Own text")),
+            hla_b(&same, "medium", Some("Other text")),
+            "Other text",
         ),
     ] {
         let e = env().await?;
@@ -1020,8 +1027,61 @@ async fn a_marker_named_only_by_the_phenotype_borrows_and_lends_nothing() -> R {
         }
         let found = find(&mut c, e.profile(slug), &closed(), gene("HLA-B")).await?;
         assert_eq!(found.findings.len(), 1);
-        let quoted = found.findings[0]["drug_guidance"].to_string();
-        assert!(quoted.contains(want) && !quoted.contains("Other text"), "{quoted}");
+        let quoted = &found.findings[0]["drug_guidance"];
+        assert_eq!(quoted.as_array().map(Vec::len), Some(1), "{quoted}");
+        assert_eq!(quoted[0]["recommendation"]["text"], want, "{quoted}");
     }
+    Ok(())
+}
+
+/// Two files with one positive marker and one confidence, imported in the order of their sample ids. `levels` are
+/// their evidence levels.
+async fn two_equal_markers(levels: [&str; 2]) -> anyhow::Result<(common::Env, [String; 2])> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let value = json!({"marker":"HLA-B*58:01","present":true,"call_state":"alt"});
+    let mut srcs = [String::new(), String::new()];
+    for (n, level) in levels.into_iter().enumerate() {
+        let sample = format!("TIE-{n}");
+        let mut doc = synthetic::sam_facts();
+        doc["subject"]["sample_id"] = json!(sample);
+        doc["facts"] = json!([hla_b(&value, "high", None)]);
+        doc["facts"][0]["evidence"]["level"] = json!(level);
+        e.seed(&mut c, "sam", &doc, &[]).await?;
+        let src = "select f.src_id from genome_finding f join genome_dataset d on d.id = f.dataset_id \
+                   where d.sample_id = $1";
+        srcs[n] = sqlx::query_scalar(src).bind(sample).fetch_one(&mut *c).await?;
+    }
+    drop(c);
+    Ok((e, srcs))
+}
+
+/// The first sample id answers for two equal files. The hash of a backup keeps the order of the older releases, in
+/// which the newer import answers, so an older backup still verifies (#596).
+#[tokio::test]
+async fn two_equal_files_are_settled_everywhere_but_in_the_hash_of_a_backup() -> R {
+    let (e, [first, newer]) = two_equal_markers(["E1", "E1"]).await?;
+    let mut c = e.conn().await?;
+    for (for_backup, want) in [(false, &first), (true, &newer)] {
+        let q = FindingsQuery {
+            for_backup,
+            ..gene("HLA-B")
+        };
+        let found = find(&mut c, e.profile("sam"), &closed(), q).await?;
+        assert_eq!(found.findings.len(), 1);
+        assert_eq!(found.findings[0]["src"], json!(want), "for a backup: {for_backup}");
+    }
+    Ok(())
+}
+
+/// A file whose result is under the evidence level of the page is not equal to one whose result shows: the tie never
+/// hides a positive marker (#596).
+#[tokio::test]
+async fn a_tie_between_two_files_never_hides_a_result_that_shows() -> R {
+    let (e, [_, newer]) = two_equal_markers(["E4", "E1"]).await?;
+    let mut c = e.conn().await?;
+    let found = find(&mut c, e.profile("sam"), &closed(), gene("HLA-B")).await?;
+    let srcs: Vec<&Value> = found.findings.iter().map(|f| &f["src"]).collect();
+    assert_eq!(srcs, [&json!(newer)]);
     Ok(())
 }
