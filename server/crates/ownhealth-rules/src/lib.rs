@@ -155,28 +155,58 @@ pub fn body_from(ev: &engine::Evaluation, pack: &Pack) -> Value {
 
 /// Upsert the snapshot for (profile, as_of, pack). Writes nothing when the hash is unchanged.
 pub async fn store_snapshot(conn: &mut PgConnection, profile_id: Uuid, body: &Value, pack: &Pack) -> Result<bool> {
+    upsert_snapshot(conn, profile_id, body, pack, Replace::Any).await
+}
+
+/// Which stored state a new one may replace.
+enum Replace {
+    Any,
+    /// Only the one stored at this time, and none when there was none.
+    StoredAt(Option<DateTime<Utc>>),
+}
+
+/// The key of a body's snapshot beside its profile: the day and the pack.
+fn snapshot_key(body: &Value, pack: &Pack) -> Result<(DateTime<Utc>, Vec<u8>)> {
     let as_of = body
         .get("as_of")
         .and_then(Value::as_str)
         .and_then(engine::parse_date)
         .ok_or_else(|| Error::Invalid("state body without as_of".into()))?;
+    let rules_sha = hex::decode(&pack.sha256).map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok((engine::day_end(as_of) - chrono::Duration::days(1), rules_sha))
+}
+
+async fn upsert_snapshot(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    body: &Value,
+    pack: &Pack,
+    replace: Replace,
+) -> Result<bool> {
+    let (as_of, rules_sha) = snapshot_key(body, pack)?;
     let hash = body.get("state_hash").and_then(Value::as_str).unwrap_or_default();
     let hash = hex::decode(hash.split_once(':').map_or(hash, |(_, h)| h)).map_err(|e| Error::Invalid(e.to_string()))?;
-    let rules_sha = hex::decode(&pack.sha256).map_err(|e| Error::Invalid(e.to_string()))?;
+    let (any, stored_at) = match replace {
+        Replace::Any => (true, None),
+        Replace::StoredAt(at) => (false, at),
+    };
     let row: Option<i32> = sqlx::query_scalar(
         "insert into state_snapshot (profile_id, as_of, rules_version, rules_sha256, derivation_version, \
          state_hash, body) values ($1, $2, $3, $4, $5, $6, $7) \
          on conflict (profile_id, as_of, rules_sha256) do update set state_hash = excluded.state_hash, \
          body = excluded.body, derivation_version = excluded.derivation_version, created_at = now() \
-         where state_snapshot.state_hash <> excluded.state_hash returning 1",
+         where state_snapshot.state_hash <> excluded.state_hash \
+         and ($8 or state_snapshot.created_at = $9) returning 1",
     )
     .bind(profile_id)
-    .bind(engine::day_end(as_of) - chrono::Duration::days(1))
+    .bind(as_of)
     .bind(&pack.version)
     .bind(rules_sha)
     .bind(body.get("derivation").and_then(Value::as_str).unwrap_or_default())
     .bind(hash)
     .bind(sqlx::types::Json(body))
+    .bind(any)
+    .bind(stored_at)
     .fetch_optional(conn)
     .await?;
     Ok(row.is_some())
@@ -250,20 +280,46 @@ pub async fn build_state(
 }
 
 /// The current state for a reader who may not see the wearable days in `left_out`: the body and the hash of a
-/// profile that never had them. It is not stored then, because the snapshot keeps the whole state. With nothing
-/// left out this is [`build_state`].
-pub async fn build_state_without(
+/// profile that never had them. It writes nothing. Only the state with nothing left out may be stored
+/// ([`store_state`]), because the snapshot keeps the whole state.
+pub async fn state_without(
     conn: &mut PgConnection,
     profile_id: Uuid,
     as_of: NaiveDate,
     left_out: &DaysLeftOut,
 ) -> Result<Value> {
     if left_out.is_empty() {
-        return build_state(conn, profile_id, as_of, None).await;
+        return Ok(evaluate_state(conn, profile_id, as_of, None).await?.0);
     }
     let pack = load_pack()?;
     let ev = engine::evaluate_without(conn, profile_id, as_of, &pack, left_out).await?;
     hashed_body(&ev, &pack)
+}
+
+/// When the state that is stored for the profile, day and pack of `body` was stored. Read it in the snapshot
+/// that built `body`, for [`store_state`].
+pub async fn stored_at(conn: &mut PgConnection, profile_id: Uuid, body: &Value) -> Result<Option<DateTime<Utc>>> {
+    let (as_of, rules_sha) = snapshot_key(body, &*load_pack()?)?;
+    Ok(sqlx::query_scalar(
+        "select created_at from state_snapshot where profile_id = $1 and as_of = $2 and rules_sha256 = $3",
+    )
+    .bind(profile_id)
+    .bind(as_of)
+    .bind(rules_sha)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Store a state [`state_without`] built with nothing left out in an earlier snapshot, which had `stored_at`.
+/// A state another transaction stored since then stays: it can be newer than this one.
+pub async fn store_state(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    body: &Value,
+    stored_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+    upsert_snapshot(conn, profile_id, body, &*load_pack()?, Replace::StoredAt(stored_at)).await?;
+    Ok(())
 }
 
 /// The wearable metrics the rules and the calculators read for `as_of`, and the days they read them from.
