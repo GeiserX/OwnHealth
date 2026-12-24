@@ -292,16 +292,19 @@ pub(crate) async fn newest_day(
 ) -> Result<Option<chrono::NaiveDate>, Error> {
     let pid = perm.profile.id;
     // the day buckets: an hour's bucket is in UTC and can be on another date than the person's day. A day is
-    // stored as its date at midnight UTC, and east of Greenwich it began up to 14 hours before that
-    let last_start = until.map(|t| t + chrono::Duration::hours(14));
+    // stored as its date at midnight UTC, and east of Greenwich it began up to 14 hours before that: such a day
+    // counts when a sample taken by `until` is on it by the person's own clock
     let newest: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         "select max(r.t) from wearable_rollup r join wearable_source s on s.id = r.source_id \
          where r.profile_id = $1 and r.bucket = 'day' and s.provider = any($2) \
-         and ($3::timestamptz is null or r.t <= $3)",
+         and ($3::timestamptz is null or r.t <= $3 or (r.t <= $3 + interval '14 hours' and exists ( \
+           select 1 from wearable_sample w where w.profile_id = r.profile_id and w.metric = r.metric \
+           and w.source_id = r.source_id and w.t <= $3 and w.t > r.t - interval '2 days' \
+           and coalesce(w.t_end, w.t) + make_interval(mins => coalesce(w.tz_offset_min, 0)) >= r.t)))",
     )
     .bind(pid)
     .bind(ownhealth_core::providers::served_providers())
-    .bind(last_start)
+    .bind(until)
     .fetch_one(&mut *conn)
     .await?;
     let Some(newest) = newest.map(|t| t.date_naive()) else {
