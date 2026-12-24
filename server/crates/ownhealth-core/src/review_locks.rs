@@ -943,9 +943,6 @@ async fn add_decision(
     if let Some(profile) = destination {
         set.profile(profile, RowMode::Share);
     }
-    if let Some(old) = amended_result(item, decision) {
-        add_correction_documents(&mut *conn, set, old).await?;
-    }
     if let Some(id) = upload_id(item)
         && let Some(row) = imaging_import(conn, id).await?
     {
