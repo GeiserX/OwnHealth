@@ -943,3 +943,46 @@ async fn a_brief_search_passes_over_a_newest_day_that_rests_on_a_hidden_export()
     }
     Ok(())
 }
+
+/// The newest wearable day that list_profiles or the profiles resource gives for Alex:
+/// with every export visible, with the newest three days hidden, and with every day hidden (issue 612).
+async fn assert_newest_wearable_day(place: &str) -> R {
+    for (hidden, newest) in [
+        (vec![], json!(day(2).to_string())),
+        (vec!["src_cite_export_b"], json!(day(5).to_string())),
+        (vec!["src_cite_export_b", "src_cite_export_a"], Value::Null),
+    ] {
+        let w = world().await?;
+        let _ = seed(&w).await?;
+        for src in &hidden {
+            detach(&w, src).await?;
+        }
+        let token = w.tok().await?;
+        let c = w.connect_real(&token).await?;
+        let day = match place {
+            "list_profiles" => {
+                let env = c.call("list_profiles", json!({})).await?.ok();
+                // the token reads one profile
+                env["data"]["profiles"][0]["freshness"]["wearables"].clone()
+            }
+            _ => {
+                let read: Value = serde_json::from_str(&c.read_text("ownhealth://profiles").await?)?;
+                let rows = read["profiles"].as_array().cloned().unwrap_or_default();
+                let row = rows.into_iter().find(|p| p["slug"] == "alex");
+                row.ok_or_else(|| anyhow::anyhow!("no row for Alex: {read}"))?["data_freshness"]["wearables"].clone()
+            }
+        };
+        assert_eq!(day, newest, "{place}, hidden: {hidden:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_profiles_gives_no_date_of_a_hidden_wearable_day() -> R {
+    assert_newest_wearable_day("list_profiles").await
+}
+
+#[tokio::test]
+async fn the_profiles_resource_gives_no_date_of_a_hidden_wearable_day() -> R {
+    assert_newest_wearable_day("resource").await
+}

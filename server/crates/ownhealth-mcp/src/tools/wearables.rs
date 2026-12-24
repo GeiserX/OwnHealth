@@ -7,16 +7,19 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ownhealth_core::Error;
+use ownhealth_core::access::Permission;
 use ownhealth_core::derived_wearables as dw;
 use ownhealth_core::pyjson::py_date;
 use ownhealth_core::text::untrusted;
 use ownhealth_ingest_structured::py::round as py_round;
 use ownhealth_ingest_structured::wearables as w;
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{Answer, Call, Keyset, ToolResult, ToolSpec, visible_v2_rows};
-use crate::gate::{self, Why, Withheld};
+use crate::gate::{self, GenomeGate, Why, Withheld};
 use crate::v2_contract as v2;
 
 pub static SPEC: ToolSpec = ToolSpec {
@@ -154,11 +157,24 @@ pub(super) struct Cite {
 
 impl Cite {
     pub(super) async fn read(call: &mut Call<'_>, pid: Uuid) -> ToolResult<Cite> {
+        let perm = call.perm()?.clone();
+        let policy = call.gate()?;
+        let at = call.as_of.at_utc();
+        Ok(Cite::of(&mut *call.conn, pid, &perm, policy, at).await?)
+    }
+
+    async fn of(
+        conn: &mut PgConnection,
+        pid: Uuid,
+        perm: &Permission,
+        policy: GenomeGate,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Cite, Error> {
         let apple: HashSet<i16> = sqlx::query_scalar::<_, i16>(
             "select id from wearable_source where profile_id = $1 and provider = 'apple_health'",
         )
         .bind(pid)
-        .fetch_all(&mut *call.conn)
+        .fetch_all(&mut *conn)
         .await?
         .into_iter()
         .collect();
@@ -168,7 +184,7 @@ impl Cite {
              order by created_at desc",
         )
         .bind(pid)
-        .fetch_all(&mut *call.conn)
+        .fetch_all(&mut *conn)
         .await?;
         let src = imports.first().map(|i| i.0.clone());
         let citable: Vec<String> = imports
@@ -176,10 +192,7 @@ impl Cite {
             .enumerate()
             .filter_map(|(at, (id, has_document))| (at == 0 || has_document).then_some(id))
             .collect();
-        let perm = call.perm()?.clone();
-        let policy = call.gate()?;
-        let hidden =
-            gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &citable, None, call.as_of.at_utc()).await?;
+        let hidden = gate::hidden_v2_reasons(conn, perm, policy, &citable, None, at).await?;
         Ok(Cite { apple, src, hidden })
     }
 
@@ -267,6 +280,51 @@ impl Cite {
             .filter(|srcs| !srcs.is_empty())
             .map_or(self.src.as_slice(), Vec::as_slice)
     }
+}
+
+/// The date of the newest wearable day the caller may see, up to `until`. Providers the provider policy
+/// withholds never count, and neither does a day that rests on a hidden import (issue 612).
+pub(crate) async fn newest_day(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    policy: GenomeGate,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<chrono::NaiveDate>, Error> {
+    let pid = perm.profile.id;
+    let newest: Option<chrono::NaiveDate> = sqlx::query_scalar(
+        "select max(r.t)::date from wearable_rollup r join wearable_source s on s.id = r.source_id \
+         where r.profile_id = $1 and s.provider = any($2) and ($3::timestamptz is null or r.t <= $3)",
+    )
+    .bind(pid)
+    .bind(ownhealth_core::providers::served_providers())
+    .bind(until)
+    .fetch_one(&mut *conn)
+    .await?;
+    let Some(newest) = newest else {
+        return Ok(None);
+    };
+    let cite = Cite::of(&mut *conn, pid, perm, policy, until).await?;
+    if cite.hidden.is_empty() {
+        return Ok(Some(newest));
+    }
+    let first = w::day_start(chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap_or(newest));
+    let last = until.unwrap_or_else(|| w::day_start(newest));
+    let mut seen: Option<chrono::DateTime<chrono::Utc>> = None;
+    for metric in w::metrics_present(&mut *conn, pid).await? {
+        let mut points = w::candidates(&mut *conn, pid, &metric, first, last, "day", w::Reader::Shared)
+            .await?
+            .points();
+        // only a later day than the one found so far needs its sources read
+        points.retain(|pt| seen.is_none_or(|t| pt.t > t));
+        let days = w::day_sources(&mut *conn, pid, &metric, &points, &cite.apple).await?;
+        let visible = points
+            .iter()
+            .filter(|pt| !cite.sources(&days, pt).iter().any(|s| cite.hidden.contains_key(s)))
+            .map(|pt| pt.t)
+            .max();
+        seen = seen.max(visible);
+    }
+    Ok(seen.map(|t| t.date_naive()))
 }
 
 /// What one metric's window read found, with the provider policy and the source gate applied.

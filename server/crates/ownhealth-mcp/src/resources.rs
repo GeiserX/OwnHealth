@@ -31,10 +31,12 @@ use sqlx::{Connection, PgConnection};
 
 use crate::egress::{Admission, Egress, Sealed};
 use crate::envelope::{ToolError, collect_src_ids, count_facts, dumps, py_float, query_hash, z_time};
+use crate::gate;
 use crate::limits::{self, Limits, Usage};
 use crate::redact;
 use crate::services::Services;
-use crate::tools::{AsOf, Call, Fail, Meta, current_cutoff, finish, parse_as_of, token_event};
+use crate::tools::wearables::newest_day;
+use crate::tools::{AsOf, Call, Fail, Meta, current_cutoff, finish, majority_of, parse_as_of, token_event};
 use crate::v2_contract;
 
 pub const MINUTE: u64 = 60_000;
@@ -257,15 +259,9 @@ async fn profiles(conn: &mut PgConnection, principal: &Principal, secret: &str) 
             }
         }
         if perm.has("read:wearables") {
-            // the newest day an agent may read: providers the provider policy withholds never count
-            let d: Option<NaiveDate> = sqlx::query_scalar(
-                "select max(r.t)::date from wearable_rollup r join wearable_source ws on ws.id = r.source_id \
-                 where r.profile_id = $1 and ws.provider = any($2)",
-            )
-            .bind(p.id)
-            .bind(ownhealth_core::providers::served_providers())
-            .fetch_one(&mut *conn)
-            .await?;
+            let majority = majority_of(&mut *conn, Some(&perm)).await?;
+            let policy = gate::genome_gate(&perm, ownhealth_core::access::today(), majority);
+            let d = newest_day(&mut *conn, &perm, policy, None).await?;
             fresh.insert("wearables".into(), json!(d.map(|d| py_date(&d))));
         }
         let mut scopes: Vec<&String> = perm.scopes.iter().collect();

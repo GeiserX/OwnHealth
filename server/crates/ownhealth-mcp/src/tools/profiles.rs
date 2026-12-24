@@ -5,7 +5,9 @@ use ownhealth_core::access::{self, Permission};
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
 
+use super::wearables::newest_day;
 use super::{Answer, Call, ToolResult, ToolSpec, source};
+use crate::gate;
 use crate::redact;
 use crate::v2_contract;
 
@@ -124,15 +126,8 @@ async fn freshness(call: &mut Call<'_>, perm: &Permission) -> ToolResult<Map<Str
         }
     }
     if perm.has("read:wearables") {
-        let date: Option<NaiveDate> = sqlx::query_scalar(
-            "select max(r.t)::date from wearable_rollup r join wearable_source s on s.id = r.source_id \
-             where r.profile_id = $1 and s.provider = any($2) and r.t <= $3",
-        )
-        .bind(perm.profile.id)
-        .bind(ownhealth_core::providers::served_providers())
-        .bind(cutoff)
-        .fetch_one(&mut *call.conn)
-        .await?;
+        let policy = gate::genome_gate(perm, access::today(), call.majority);
+        let date = newest_day(&mut *call.conn, perm, policy, cutoff).await?;
         if let Some(date) = date {
             result.insert("wearables".into(), date_value(call, date));
         }
