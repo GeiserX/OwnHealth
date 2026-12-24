@@ -3314,7 +3314,7 @@ fn validate_kept_bound(
 
 fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edited) -> Result<ObservationIn> {
     // a row queued with a placeholder as its code, or proposed with one, has no code (issue 593)
-    obs.unit_ucum = obs.unit_ucum.filter(|c| !crate::units::is_absent_unit(Some(c)));
+    obs.drop_placeholder_code();
     let received = part.is_some();
     let mut orig_src = ValueSource::committing(&obs, part);
     orig_src.carried_ucum = None;

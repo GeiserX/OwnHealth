@@ -311,6 +311,14 @@ pub struct ObservationIn {
 }
 
 impl ObservationIn {
+    /// Outside the laboratory, a row whose code is a placeholder (`-`, `--`, `.`) has no code (issue
+    /// 593). A laboratory row keeps the text for its judge, which refuses a code it cannot read.
+    pub fn drop_placeholder_code(&mut self) {
+        if self.category != "laboratory" && is_absent_unit(self.unit_ucum.as_deref()) {
+            self.unit_ucum = None;
+        }
+    }
+
     /// The Literal checks of the pydantic model.
     pub fn validate(&self) -> Result<()> {
         let bad = |field: &str, v: &str| Err(Error::Invalid(format!("{field}: unknown value {v:?}")));
@@ -995,16 +1003,16 @@ impl ObservationEdit {
         // Outside the laboratory a placeholder (`-`, `--`, `.`) is no code (issue 593). A queued one is
         // dropped before the edit is compared with it, or clearing it would clear the printed unit
         // too; a typed one is a code the reviewer did not send. A blank code clears it, as null does.
-        let mut sent_ucum = self.unit_ucum.clone();
+        obs.drop_placeholder_code();
+        let mut typed_code = self.unit_ucum.clone();
         if obs.category != "laboratory" {
-            obs.unit_ucum = obs.unit_ucum.filter(|c| !is_absent_unit(Some(c)));
-            sent_ucum = match sent_ucum {
+            typed_code = match typed_code {
                 Some(Some(c)) if c.trim().is_empty() => Some(None),
                 Some(Some(c)) if is_absent_unit(Some(&c)) => None,
                 sent => sent,
             };
         }
-        let ucum = changed(&sent_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
+        let ucum = changed(&typed_code, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
         let display = changed(&self.printed_unit, &obs.printed_unit);
         if ucum.is_some() || display.is_some() {
             edited.unit = true;
@@ -1013,7 +1021,7 @@ impl ObservationEdit {
             // the code the reviewer sent with the edit, changed or not: the judge checks the pair
             // (a code it cannot read, or one on another scale than the display, is refused); a
             // display edited with no code sent drops the old code, which named the old display
-            edited.ucum = sent_ucum.flatten().filter(|c| !c.trim().is_empty());
+            edited.ucum = typed_code.flatten().filter(|c| !c.trim().is_empty());
             edited.display_unit_sent = self.printed_unit.is_some();
             let prev_printed_unit = obs.printed_unit.clone();
             obs.printed_unit = match (&self.printed_unit, &ucum) {
