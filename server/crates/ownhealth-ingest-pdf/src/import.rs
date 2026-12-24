@@ -697,7 +697,7 @@ async fn import_locked(
                 cand.checks.push(Check {
                     name: "edition".into(),
                     ok: false,
-                    detail: Some("the original report has no stored result for this row".into()),
+                    detail: Some(COPY_ROW_UNMATCHED.into()),
                     reason: Some("duplicate".into()),
                 });
             }
@@ -1279,6 +1279,9 @@ fn edition_row_changed(observation_id: Uuid) -> Check {
     )
 }
 
+/// What the check of a copy's row says when the original has no result for it. There is none to name: the original
+/// itself is found by [`copied_files`].
+pub const COPY_ROW_UNMATCHED: &str = "the original report has no stored result for this row";
 pub(crate) const MAYBE_SAME: &str = "maybe the same result as one already stored";
 pub(crate) const ALREADY_STORED: &str = "the same result is already stored";
 const OTHER_SAMPLE: &str = "the same reading is stored for a different printed sample ID";
@@ -1532,6 +1535,16 @@ pub(crate) async fn accept_amended(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| Error::Review("amended_report item without old_observation_id".into()))?;
+    let withdrawn: bool =
+        sqlx::query_scalar("select exists (select 1 from observation where id = $1 and status = 'retracted')")
+            .bind(old_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if withdrawn {
+        return Err(Error::Review(
+            "The result this row would replace was withdrawn, so the row cannot be accepted.".into(),
+        ));
+    }
     let status = if p["provisional"].as_bool() == Some(true) {
         "provisional"
     } else {
@@ -2172,6 +2185,29 @@ async fn matching_copies(
     .bind(pages)
     .bind(sample_hash)
     .bind(ext.config_hash())
+    .fetch_all(conn)
+    .await?)
+}
+
+/// The files each of `documents` is a copy of, on any profile of the household: (document, earlier file). The import
+/// keeps no link to them, so they are recognised as it did, by the same page layers ([`matching_copies`]).
+pub async fn copied_files(conn: &mut PgConnection, documents: &[Uuid]) -> Result<Vec<(Uuid, Uuid)>> {
+    if documents.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(
+        // the first page finds the few files to compare in full
+        "select c.id, d.id from document c \
+           join document_page mine on mine.document_id = c.id and mine.page_no = 1 \
+           join document_page theirs on theirs.page_no = 1 and theirs.words_blob = mine.words_blob \
+           join document d on d.id = theirs.document_id and d.household_id = c.household_id and d.id <> c.id \
+             and d.pages = c.pages and d.created_at <= c.created_at \
+         where c.id = any($1) and c.pages > 0 \
+           and (select count(*) from document_page a join document_page b on a.page_no = b.page_no \
+                where a.document_id = c.id and b.document_id = d.id \
+                  and a.words_blob = b.words_blob and a.phash is not distinct from b.phash) = c.pages",
+    )
+    .bind(documents)
     .fetch_all(conn)
     .await?)
 }

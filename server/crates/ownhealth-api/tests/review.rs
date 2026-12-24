@@ -7884,25 +7884,33 @@ async fn glucose_amendment(hidden: Option<(&str, &str)>) -> anyhow::Result<(App,
 /// has none; who may read the sensitive one is told of it.
 #[tokio::test]
 async fn i560_an_amendment_reads_the_same_with_and_without_a_sensitive_result() -> R {
-    // what an export shows of the item; the link to its earlier report is empty when that file is closed
+    // what an export shows of the item
     let exported = |places: &[(String, Value)], item: Uuid| -> Value {
         let items = places.last().and_then(|(_, items)| items.as_array());
         let row = items.into_iter().flatten().find(|row| row["id"] == json!(item));
-        let mut row = row.cloned().unwrap_or(Value::Null);
-        if let Some(payload) = row["payload"].as_object_mut() {
-            payload.shift_remove("old_document_id");
-        }
-        row
+        row.cloned().unwrap_or(Value::Null)
     };
+    // the link to the earlier report is empty when that file is closed
+    fn without_earlier_file(shown: &mut Value) {
+        match shown {
+            Value::Object(fields) => {
+                fields.shift_remove("old_document_id");
+                fields.values_mut().for_each(without_earlier_file);
+            }
+            Value::Array(items) => items.iter_mut().for_each(without_earlier_file),
+            _ => {}
+        }
+    }
     let handle = regex::Regex::new(r"doc_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9a-f]{8}")?;
     let normalized = |places: &[(String, Value)], item: Uuid| -> anyhow::Result<Vec<(String, String)>> {
         let mut out = Vec::new();
         for (place, shown) in places {
-            let shown = if place == "export" {
+            let mut shown = if place == "export" {
                 exported(places, item)
             } else {
                 shown.clone()
             };
+            without_earlier_file(&mut shown);
             // agents get a handle made of the document's id
             let shown = ids_and_instants_normalized(&shown)?;
             out.push((place.clone(), handle.replace_all(&shown, "<document>").into_owned()));
@@ -9141,11 +9149,8 @@ async fn imported_by_a_job(
     day: &str,
     rows: Vec<ownhealth_core::demo_pdf::LabRow>,
 ) -> anyhow::Result<(Uuid, i64)> {
-    use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
-    use ownhealth_core::jobs::{EnqueueOptions, drain, enqueue};
     ownhealth_ingest_pdf::register();
-    let carmen = a.family.profile("carmen");
     let (pdf, _) = lab_report_pdf(&LabReport {
         lab: "LabNorte",
         title: "Informe",
@@ -9155,21 +9160,23 @@ async fn imported_by_a_job(
         report_id,
         pages: vec![rows],
     });
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), &pdf)?;
+    file_imported_by(a, "import.pdf", "application/pdf", &pdf).await
+}
+
+/// Stores a file of Carmen's and runs its import as a job of `kind`. Returns the document and the job.
+async fn file_imported_by(a: &App, kind: &str, mime: &str, bytes: &[u8]) -> anyhow::Result<(Uuid, i64)> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::jobs::{EnqueueOptions, drain, enqueue};
+    let carmen = a.family.profile("carmen");
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), bytes)?;
     let mut tx = a.rt.pool.begin().await?;
-    let new = NewDocument::upload(
-        a.family.household_id,
-        Some(carmen),
-        &sha,
-        "application/pdf",
-        pdf.len() as i64,
-    );
+    let new = NewDocument::upload(a.family.household_id, Some(carmen), &sha, mime, bytes.len() as i64);
     let doc = create_document(&mut tx, &new).await?.id;
-    let payload = json!({"document_id": doc, "profile_id": carmen, "filename": "report.pdf"});
-    let job = enqueue(&mut tx, "import.pdf", &payload, EnqueueOptions::default()).await?;
+    let payload = json!({"document_id": doc, "profile_id": carmen, "filename": "report"});
+    let job = enqueue(&mut tx, kind, &payload, EnqueueOptions::default()).await?;
     tx.commit().await?;
     let job = job.ok_or_else(|| anyhow::anyhow!("no job was queued"))?;
-    drain(&a.rt.job_context(), "core", 5, Some(&["import.pdf".to_string()])).await?;
+    drain(&a.rt.job_context(), "core", 5, Some(&[kind.to_string()])).await?;
     let state: String = sqlx::query_scalar("select state from job where id = $1")
         .bind(job)
         .fetch_one(&a.rt.pool)
@@ -9209,18 +9216,28 @@ async fn move_to_lucia(a: &App, document: Uuid) -> R {
     Ok(())
 }
 
+/// Alex reaches Carmen's profile and no longer Lucia's.
+async fn alex_leaves_lucia(a: &App) -> R {
+    sqlx::query("delete from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(a.family.profile("lucia"))
+        .execute(&a.rt.pool)
+        .await?;
+    Ok(())
+}
+
 /// Issue 621: a finished import counted its matches with an earlier file, and kept telling of them once that file
 /// had moved to another profile. It then reads as the import of the same file with no earlier one.
 #[tokio::test]
 async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
-    let names = ["Glucosa", "Creatinina", "Sodio"];
-    // (the reason, the day and the sample id of the earlier file)
-    for (reason, day, sample) in [
-        ("near_duplicate", "04/05/2026", "LN-621-1"),
-        ("identical_in_earlier_edition", "05/05/2026", "LN-621-2"),
+    let (names, day) = (SIX_TESTS, "05/05/2026");
+    // (the reason, the sample id of the earlier file)
+    for (reason, sample) in [
+        ("near_duplicate", "LN-621-1"),
+        ("identical_in_earlier_edition", "LN-621-2"),
     ] {
         let twin = app().await?;
-        let (_, job) = imported_by_a_job(&twin, "LN-621-2", "05/05/2026", day_rows(&names, 0)).await?;
+        let (_, job) = imported_by_a_job(&twin, "LN-621-2", day, day_rows(&names, 0)).await?;
         let expected = job_result(&twin, &SENSITIVE_READER, job).await?;
         assert_eq!(expected["accepted"], json!(names.len()), "{reason}: {expected}");
 
@@ -9231,39 +9248,303 @@ async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
             rows.reverse();
         }
         let (earlier, _) = imported_by_a_job(&a, sample, day, rows).await?;
-        let (_, job) = imported_by_a_job(&a, "LN-621-2", "05/05/2026", day_rows(&names, 0)).await?;
+        if reason == "near_duplicate" {
+            // the same words, of ten days before: no edition of the second file, and no result near its day
+            sqlx::query("update document set collected_at = collected_at - interval '10 days' where id = $1")
+                .bind(earlier)
+                .execute(&a.rt.pool)
+                .await?;
+            let mut tx = editing_stored(&a).await?;
+            sqlx::query(
+                "update observation set effective_at = effective_at - interval '10 days', \
+                 effective_date = effective_date - 10 where document_id = $1",
+            )
+            .bind(earlier)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+        let (_, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&names, 0)).await?;
         let before = job_result(&a, &SENSITIVE_READER, job).await?;
         assert!(before["reasons"][reason].is_i64(), "{reason}: {before}");
         assert_eq!(job_result(&a, &LAB_READER, job).await?, Value::Null, "{reason}");
         move_to_lucia(&a, earlier).await?;
+        let both = job_result(&a, &SENSITIVE_READER, job).await?;
+        if reason == "near_duplicate" {
+            // its item shows only while both files are on the profile
+            assert_eq!(both, expected, "{reason}: opens both");
+        } else {
+            assert_eq!(both, before, "{reason}: opens both");
+        }
+        alex_leaves_lucia(&a).await?;
         assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, expected, "{reason}");
         assert_eq!(job_result(&a, &LAB_READER, job).await?, Value::Null, "{reason}");
     }
     Ok(())
 }
 
-/// Issue 621: the rows of a report that amend an earlier one still wait once that file has moved. The finished
-/// import counts them, as the review list does, and does not say why.
+/// Issue 621: the rows of a report that amend an earlier one show to nobody once that one has moved. The finished
+/// import counts none of them as waiting, and reads as the import of the same file with no earlier one.
 #[tokio::test]
-async fn i621_a_finished_import_counts_the_cards_shown_and_no_amendment_of_a_file_that_left() -> R {
-    let names = ["Glucosa", "Creatinina"];
+async fn i621_a_finished_import_counts_no_amendment_of_a_file_that_left() -> R {
+    let (names, day) = (["Glucosa", "Creatinina"], "05/05/2026");
+    let twin = app().await?;
+    let (_, job) = imported_by_a_job(&twin, "LN-621-2", day, day_rows(&names, 1)).await?;
+    let expected = job_result(&twin, &SENSITIVE_READER, job).await?;
+
     let a = app().await?;
-    let (earlier, _) = imported_by_a_job(&a, "LN-621-1", "05/05/2026", day_rows(&names, 0)).await?;
+    let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&names, 0)).await?;
     sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
         .bind(earlier)
         .execute(&a.rt.pool)
         .await?;
-    let (doc, job) = imported_by_a_job(&a, "LN-621-2", "05/05/2026", day_rows(&names, 1)).await?;
+    let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&names, 1)).await?;
+    let cards = async || -> anyhow::Result<usize> {
+        let (_, list) = a
+            .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
+            .await?;
+        Ok(list["items"].as_array().map_or(0, Vec::len))
+    };
     let before = job_result(&a, &SENSITIVE_READER, job).await?;
     assert_eq!(before["reasons"]["amended_value"], json!(2), "{before}");
+    assert_eq!((&before["queued"], cards().await?), (&json!(2), 2), "{before}");
     move_to_lucia(&a, earlier).await?;
+    // who opens the file on its new profile keeps the cards and the counts
+    let both = job_result(&a, &SENSITIVE_READER, job).await?;
+    assert_eq!((&both, cards().await?), (&before, 2), "opens both");
+    alex_leaves_lucia(&a).await?;
     let after = job_result(&a, &SENSITIVE_READER, job).await?;
-    let (_, list) = a
-        .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
+    assert_eq!((&after["queued"], cards().await?), (&json!(0), 0), "{after}");
+    assert_eq!(after, expected);
+    Ok(())
+}
+
+/// Issue 621: one amendment that names no result that can be read hides the matches of its own import, and no more:
+/// the list and every other job still answer.
+#[tokio::test]
+async fn i621_an_amendment_with_an_unreadable_id_hides_only_its_own_matches() -> R {
+    let (names, day) = (["Glucosa", "Creatinina"], "05/05/2026");
+    let a = app().await?;
+    let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&names, 0)).await?;
+    sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+        .bind(earlier)
+        .execute(&a.rt.pool)
         .await?;
-    let cards = list["items"].as_array().map_or(0, Vec::len);
-    assert_eq!(after["queued"], json!(cards), "{after} beside {list}");
-    assert_eq!(after["reasons"], json!({}), "{after}");
+    let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&names, 1)).await?;
+    let (_, other) = imported_by_a_job(&a, "LN-621-3", "20/06/2026", day_rows(&names, 1)).await?;
+    let untouched = job_result(&a, &SENSITIVE_READER, other).await?;
+    for id in [json!("synthetic"), json!(""), json!(7), Value::Null] {
+        sqlx::query(
+            "update review_item set payload = payload || jsonb_build_object('old_observation_id', $2::jsonb) \
+             where id = (select id from review_item where document_id = $1 and kind = 'amended_report' \
+                         order by id limit 1)",
+        )
+        .bind(doc)
+        .bind(&id)
+        .execute(&a.rt.pool)
+        .await?;
+        let shown = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(shown["reasons"].get("amended_value"), None, "{id}: {shown}");
+        assert_eq!(job_result(&a, &SENSITIVE_READER, other).await?, untouched, "{id}");
+    }
+    Ok(())
+}
+
+/// Issue 621: rows held because another sample's report holds the same results are counted for who may open that
+/// report. Each check names its result, and the count is settled by those names: a check that names none, as the
+/// imports before issue 551 wrote them, hides the count.
+#[tokio::test]
+async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_result() -> R {
+    for unnamed in [false, true] {
+        let a = app().await?;
+        let day = "05/05/2026";
+        let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&SIX_TESTS, 0)).await?;
+        let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&SIX_TESTS, 0)).await?;
+        let checks = "select c from review_item i, jsonb_path_query(i.payload, '$.*[*] ? (@.ok == false && @.reason == \"duplicate\")') c \
+                      where i.document_id = $1";
+        let checks: Vec<Value> = sqlx::query_scalar(checks).bind(doc).fetch_all(&a.rt.pool).await?;
+        assert!(checks.len() >= SIX_TESTS.len(), "{checks:?}");
+        for check in &checks {
+            assert!(
+                ownhealth_normalize::matched_observation(check).is_some(),
+                "names no result: {check}"
+            );
+        }
+        let before = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(before["reasons"]["duplicate"], json!(SIX_TESTS.len()), "{before}");
+        if unnamed {
+            sqlx::query(
+                "update review_item set payload = \
+                 regexp_replace(payload::text, ' \\([0-9a-f-]{36}\\)\"', '\"', 'g')::jsonb \
+                 where id = (select id from review_item where document_id = $1 and kind = 'candidate_row' limit 1)",
+            )
+            .bind(doc)
+            .execute(&a.rt.pool)
+            .await?;
+        } else {
+            move_to_lucia(&a, earlier).await?;
+            let both = job_result(&a, &SENSITIVE_READER, job).await?;
+            assert_eq!(
+                both["reasons"]["duplicate"],
+                json!(SIX_TESTS.len()),
+                "opens both: {both}"
+            );
+            alex_leaves_lucia(&a).await?;
+        }
+        let after = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(after["reasons"].get("duplicate"), None, "unnamed {unnamed}: {after}");
+        let (_, list) = a
+            .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
+            .await?;
+        let cards = list["items"].as_array().map_or(0, Vec::len);
+        // the rows still wait for a person, and tell of no match
+        assert_eq!(
+            (&after["queued"], cards),
+            (&json!(SIX_TESTS.len()), SIX_TESTS.len()),
+            "unnamed {unnamed}: {after} beside {list}"
+        );
+        if !unnamed {
+            for check in &checks {
+                let result = ownhealth_normalize::matched_observation(check).unwrap_or_default();
+                assert!(
+                    !list.to_string().contains(&result.to_string()),
+                    "names a result that left: {list}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Issue 621: a copy of a report has a row whose result the original no longer holds. The check on it names no result,
+/// so the counts are settled by the original itself: who may open both files gets them as the import wrote them.
+#[tokio::test]
+async fn i621_a_finished_import_of_a_copy_counts_its_matches_while_the_original_opens() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
+    ownhealth_ingest_pdf::register();
+    let names = ["Glucosa", "Creatinina", "Sodio"];
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "ORTEGA, CARMEN",
+        birth: "30/01/1955",
+        collected: "05/05/2026",
+        report_id: "LN-621-4",
+        pages: vec![day_rows(&names, 0)],
+    });
+    let copy = [pdf.as_slice(), b"\n%copy"].concat();
+    // with every result withdrawn no row of the copy is linked, and only its pages tell of the original
+    for withdrawn in [1, names.len()] {
+        let a = app().await?;
+        let (original, _) = file_imported_by(&a, "import.pdf", "application/pdf", &pdf).await?;
+        let results: Vec<Uuid> = sqlx::query_scalar("select id from observation where document_id = $1 order by id")
+            .bind(original)
+            .fetch_all(&a.rt.pool)
+            .await?;
+        assert_eq!(results.len(), names.len());
+        let mut c = a.conn().await?;
+        for result in &results[..withdrawn] {
+            ownhealth_core::observations::retract_observation(&mut c, *result, "Synthetic withdrawal").await?;
+        }
+        drop(c);
+        let (doc, job) = file_imported_by(&a, "import.pdf", "application/pdf", &copy).await?;
+        let mut stored: Value = sqlx::query_scalar("select result from job where id = $1")
+            .bind(job)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        if let Some(fields) = stored.as_object_mut() {
+            fields.shift_remove("document_id");
+        }
+        assert_eq!(stored["reasons"]["copy_row_unmatched"], json!(withdrawn), "{stored}");
+        assert_eq!(stored["skipped"], json!(names.len() - withdrawn), "{stored}");
+        assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, stored);
+
+        move_to_lucia(&a, original).await?;
+        assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, stored, "opens both");
+        alex_leaves_lucia(&a).await?;
+        let after = job_result(&a, &SENSITIVE_READER, job).await?;
+        for reason in ["copy_row_unmatched", "duplicate", "identical_in_earlier_edition"] {
+            assert_eq!(after["reasons"].get(reason), None, "{withdrawn}: {after}");
+        }
+        let (_, list) = a
+            .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
+            .await?;
+        let cards = list["items"].as_array().map_or(0, Vec::len);
+        assert_eq!(
+            (&after["queued"], &after["skipped"]),
+            (&json!(cards), &json!(0)),
+            "{after}"
+        );
+    }
+    Ok(())
+}
+
+/// Issue 621: a third file with the same pages went to a profile the reader does not reach. While the original opens
+/// to them, the counts of a copy are those of an import that never had a third file beside it.
+#[tokio::test]
+async fn i621_a_closed_third_copy_changes_no_count_while_the_original_opens() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
+    ownhealth_ingest_pdf::register();
+    let names = ["Glucosa", "Creatinina", "Sodio"];
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "ORTEGA, CARMEN",
+        birth: "30/01/1955",
+        collected: "05/05/2026",
+        report_id: "LN-621-5",
+        pages: vec![day_rows(&names, 0)],
+    });
+    let mut shown = Vec::new();
+    for third in [false, true] {
+        let a = app().await?;
+        let (original, _) = file_imported_by(&a, "import.pdf", "application/pdf", &pdf).await?;
+        let mut closed = None;
+        if third {
+            let bytes = [pdf.as_slice(), b"\n%third"].concat();
+            let (file, _) = file_imported_by(&a, "import.pdf", "application/pdf", &bytes).await?;
+            move_to_lucia(&a, file).await?;
+            alex_leaves_lucia(&a).await?;
+            closed = Some(file);
+        }
+        let result: Uuid =
+            sqlx::query_scalar("select id from observation where document_id = $1 and printed_name = 'Glucosa'")
+                .bind(original)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        let mut c = a.conn().await?;
+        ownhealth_core::observations::retract_observation(&mut c, result, "Synthetic withdrawal").await?;
+        let copy = [pdf.as_slice(), b"\n%copy"].concat();
+        let (doc, job) = file_imported_by(&a, "import.pdf", "application/pdf", &copy).await?;
+        let mut same_pages: Vec<Uuid> = ownhealth_ingest_pdf::copied_files(&mut c, &[doc])
+            .await?
+            .into_iter()
+            .map(|(_, file)| file)
+            .collect();
+        let mut expected: Vec<Uuid> = closed.into_iter().chain([original]).collect();
+        same_pages.sort();
+        expected.sort();
+        assert_eq!(same_pages, expected, "third file {third}");
+        drop(c);
+        let counts = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(
+            counts["reasons"]["copy_row_unmatched"],
+            json!(1),
+            "third file {third}: {counts}"
+        );
+        shown.push(counts);
+
+        // with the original closed as well, nothing with these pages opens
+        move_to_lucia(&a, original).await?;
+        alex_leaves_lucia(&a).await?;
+        let counts = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(
+            counts["reasons"].get("copy_row_unmatched"),
+            None,
+            "third file {third}: {counts}"
+        );
+    }
+    assert_eq!(shown[0], shown[1], "the counts tell of the third file");
     Ok(())
 }
 
@@ -9279,7 +9560,8 @@ async fn amendment_places(a: &App, scopes: &[&str], doc: Uuid, item: Uuid) -> an
 }
 
 /// Issue 621: the card of an amended ordinary result named the earlier file also to a reader who may not open it.
-/// The card stays, without that id, wherever it shows. Who may open both files still gets it.
+/// The card stays, without that id, wherever it shows. Who may open both files still gets it. Once the earlier file
+/// has moved, its result was withdrawn and nobody reads it here: the card, which quotes that result, shows nowhere.
 #[tokio::test]
 async fn i621_an_amendment_names_the_earlier_file_only_to_who_may_open_it() -> R {
     for (hidden, moved) in [(false, false), (true, false), (false, true)] {
@@ -9291,10 +9573,52 @@ async fn i621_an_amendment_names_the_earlier_file_only_to_who_may_open_it() -> R
                 .fetch_one(&a.rt.pool)
                 .await?;
         if moved {
+            let (_, card) = a.get("alex", &format!("/review/{item}")).await?;
+            let quoted = card["payload"]["old_printed_value"].clone();
+            assert!(quoted.is_string(), "{case}: {card}");
             move_to_lucia(&a, earlier).await?;
+            // who opens the file on its new profile keeps the card, and is told why it cannot be accepted
+            for scopes in [&LAB_READER[..], &SENSITIVE_READER[..]] {
+                for (place, shown) in amendment_places(&a, scopes, doc, item).await? {
+                    if ["list", "list of a document", "item"].contains(&place.as_str()) {
+                        for told in [item, earlier] {
+                            assert!(
+                                shown.contains(&told.to_string()),
+                                "{case}: opens both: {place}: {shown}"
+                            );
+                        }
+                    } else if place == "export" {
+                        // an export is of one profile
+                        assert!(!shown.contains(&item.to_string()), "{case}: opens both: {shown}");
+                    }
+                }
+            }
+            let (_, counted) = a.get("alex", "/review?profile=carmen").await?;
+            // the glucose and the creatinine
+            assert_eq!(counted["open_by_kind"]["amended_report"], json!(2), "{case}: {counted}");
+            let uri = format!("/review/{item}/accept");
+            let (status, body) = a.post("alex", &uri, Some(json!({}))).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+            assert!(body.to_string().contains("was withdrawn"), "{case}: {body}");
+            alex_leaves_lucia(&a).await?;
+            for (reader, scopes) in [("ordinary", &LAB_READER[..]), ("sensitive", &SENSITIVE_READER[..])] {
+                for (place, shown) in amendment_places(&a, scopes, doc, item).await? {
+                    for told in [item, earlier] {
+                        assert!(!shown.contains(&told.to_string()), "{case}: {reader}: {place}: {shown}");
+                    }
+                }
+                let (_, counted) = a.get("alex", "/review?profile=carmen").await?;
+                assert_eq!(counted["open_by_kind"].get("amended_report"), None, "{case}: {counted}");
+                for decision in ["accept", "reject", "dismiss"] {
+                    let uri = format!("/review/{item}/{decision}");
+                    let (status, body) = a.post("alex", &uri, Some(json!({"reason": "Not the same"}))).await?;
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{case}: {reader}: {decision}: {body}");
+                }
+            }
+            continue;
         }
         for (reader, scopes) in [("ordinary", &LAB_READER[..]), ("sensitive", &SENSITIVE_READER[..])] {
-            let opens = !moved && (!hidden || reader == "sensitive");
+            let opens = !hidden || reader == "sensitive";
             for (place, shown) in amendment_places(&a, scopes, doc, item).await? {
                 if place == "agents" {
                     assert!(!shown.contains("old_document_id"), "{case}: {reader}: {place}: {shown}");
@@ -9308,20 +9632,18 @@ async fn i621_an_amendment_names_the_earlier_file_only_to_who_may_open_it() -> R
                 );
             }
         }
-        if !moved {
-            alex_on_carmen(&a, &LAB_READER).await?;
-            let (status, body) = a
-                .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
-                .await?;
-            assert_eq!(status, StatusCode::OK, "{case}: {body}");
-            assert!(!body.to_string().contains(&earlier.to_string()), "{case}: {body}");
-            let (_, accepted) = a.get("alex", &format!("/review/{item}")).await?;
-            assert_eq!(
-                accepted.to_string().contains(&earlier.to_string()),
-                !hidden,
-                "{case}: {accepted}"
-            );
-        }
+        alex_on_carmen(&a, &LAB_READER).await?;
+        let (status, body) = a
+            .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        assert!(!body.to_string().contains(&earlier.to_string()), "{case}: {body}");
+        let (_, accepted) = a.get("alex", &format!("/review/{item}")).await?;
+        assert_eq!(
+            accepted.to_string().contains(&earlier.to_string()),
+            !hidden,
+            "{case}: {accepted}"
+        );
     }
     Ok(())
 }
@@ -9392,7 +9714,13 @@ async fn i560_a_final_report_confirms_an_ordinary_result_beside_an_equal_sensiti
         let (a, doc, ordinary, _) = final_after_preliminary(twin).await?;
         assert_eq!(stored_as(&a, ordinary).await?, confirmed, "sensitive twin {twin}");
         let mut places = review_places(&a, &LAB_READER, doc, ordinary).await?;
-        let (_, results) = a.get("alex", "/profiles/carmen/observations").await?;
+        let (_, mut results) = a.get("alex", "/profiles/carmen/observations").await?;
+        // results of one time are listed by id, which differs from run to run
+        for list in results.as_object_mut().into_iter().flat_map(|body| body.values_mut()) {
+            if let Some(list) = list.as_array_mut() {
+                list.sort_by_key(|result| result["name"].to_string());
+            }
+        }
         places.push(("results".into(), results));
         let mut shown = Vec::new();
         for (place, v) in places {
@@ -9876,5 +10204,192 @@ async fn a_printed_range_whose_limits_the_card_hides_can_be_edited() -> R {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Scratch only: the time of the job list, 200 finished jobs over 100 reports of held rows.
+#[tokio::test]
+async fn i621_cost_of_the_job_list_300_rows() -> R {
+    cost_of_the_job_list("300 rows", 50, false).await
+}
+
+#[tokio::test]
+async fn i621_cost_of_the_job_list_300_rows_of_300_results() -> R {
+    cost_of_the_job_list("300 rows of 300 results", 50, true).await
+}
+
+#[tokio::test]
+async fn i621_cost_of_the_job_list_18_rows() -> R {
+    cost_of_the_job_list("18 rows", 3, false).await
+}
+
+async fn cost_of_the_job_list(shape: &str, times: i32, own_results: bool) -> R {
+    let a = app().await?;
+    let day = "05/05/2026";
+    imported_by_a_job(&a, "LN-621-1", day, day_rows(&SIX_TESTS, 0)).await?;
+    let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&SIX_TESTS, 0)).await?;
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("create temp table copies as select n, gen_random_uuid() as id from generate_series(1, 100) n")
+        .execute(&mut *tx)
+        .await?;
+    let docs = sqlx::query(
+        "insert into document select (jsonb_populate_record(d, jsonb_build_object('id', c.id, 'blob_sha256', \
+           '\\x' || encode(sha256(c.id::text::bytea), 'hex')))).* from document d, copies c where d.id = $1",
+    )
+    .bind(doc)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(docs.rows_affected(), 100);
+    let items = sqlx::query(
+        "insert into review_item select (jsonb_populate_record(i, jsonb_build_object('id', gen_random_uuid(), \
+           'document_id', c.id, 'payload', replace(i.payload::text, o.id::text, case when $3 \
+             then md5(o.id::text || g)::uuid else o.id end::text)::jsonb))).* \
+         from review_item i join observation o on o.document_id <> i.document_id \
+             and strpos(i.payload::text, o.id::text) > 0, copies c, generate_series(1, $2) g \
+         where i.document_id = $1 and i.kind = 'candidate_row'",
+    )
+    .bind(doc)
+    .bind(times)
+    .bind(own_results)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(items.rows_affected(), 600 * times as u64);
+    if own_results {
+        // every column but the generated one
+        let columns: String = sqlx::query_scalar(
+            "select string_agg(quote_ident(column_name), ', ') from information_schema.columns \
+             where table_name = 'observation' and table_schema = 'public' and is_generated = 'NEVER'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let results = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into observation ({columns}) select {columns} from ( \
+               select (jsonb_populate_record(o, jsonb_build_object('id', md5(o.id::text || g)::uuid))).* \
+               from observation o, generate_series(1, $2) g where o.document_id <> $1 and o.profile_id = $3) made"
+        )))
+        .bind(doc)
+        .bind(times)
+        .bind(a.family.profile("carmen"))
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(results.rows_affected(), 6 * times as u64);
+    }
+    let jobs = sqlx::query(
+        "insert into job (kind, payload, state, result, finished_at) \
+         select j.kind, j.payload || jsonb_build_object('document_id', c.id), 'done', \
+           j.result || jsonb_build_object('document_id', c.id), now() \
+         from job j, copies c, generate_series(1, 2) where j.id = $1",
+    )
+    .bind(job)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(jobs.rows_affected(), 200);
+    tx.commit().await?;
+    sqlx::query("analyze").execute(&a.rt.pool).await?;
+    alex_on_carmen(&a, &SENSITIVE_READER).await?;
+    let newest: Vec<i64> = sqlx::query_scalar("select id from job order by id desc limit 3")
+        .fetch_all(&a.rt.pool)
+        .await?;
+    let polled = format!("/jobs?ids={},{},{}", newest[0], newest[1], newest[2]);
+    for uri in ["/jobs?limit=200", "/jobs", polled.as_str()] {
+        let mut took = Vec::new();
+        for _ in 0..12 {
+            let start = std::time::Instant::now();
+            let (status, body) = a.get("alex", uri).await?;
+            took.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body["jobs"][0]["result"]["reasons"]["duplicate"],
+                json!(SIX_TESTS.len())
+            );
+        }
+        took.sort_by(f64::total_cmp);
+        println!(
+            "COST {shape} {uri}: median {:.1} ms, slowest {:.1} ms",
+            took[6], took[11]
+        );
+    }
+    Ok(())
+}
+
+/// Scratch only: the time of the job list, 200 finished jobs over 100 copies of one report, each with a row that names
+/// no result, in a household with 2,000 other files.
+#[tokio::test]
+async fn i621_cost_of_a_job_list_of_copies() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "ORTEGA, CARMEN",
+        birth: "30/01/1955",
+        collected: "05/05/2026",
+        report_id: "LN-621-9",
+        pages: vec![day_rows(&["Glucosa", "Creatinina", "Sodio"], 0)],
+    });
+    let (original, _) = file_imported_by(&a, "import.pdf", "application/pdf", &pdf).await?;
+    let result: Uuid = sqlx::query_scalar("select id from observation where document_id = $1 order by id limit 1")
+        .bind(original)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    ownhealth_core::observations::retract_observation(&mut *a.conn().await?, result, "Synthetic withdrawal").await?;
+    let copy = [pdf.as_slice(), b"\n%copy"].concat();
+    let (doc, job) = file_imported_by(&a, "import.pdf", "application/pdf", &copy).await?;
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("create temp table copies as select n, gen_random_uuid() as id from generate_series(1, 2100) n")
+        .execute(&mut *tx)
+        .await?;
+    for (rows, sql) in [
+        (
+            2100,
+            "insert into document select (jsonb_populate_record(d, jsonb_build_object('id', c.id, 'blob_sha256', \
+               '\\x' || encode(sha256(c.id::text::bytea), 'hex')))).* from document d, copies c where d.id = $1",
+        ),
+        (
+            2100,
+            "insert into document_page select (jsonb_populate_record(p, jsonb_build_object('document_id', c.id) \
+               || case when c.n > 100 then jsonb_build_object('words_blob', \
+                    '\\x' || encode(sha256(c.id::text::bytea), 'hex')) else '{}' end)).* \
+             from document_page p, copies c where p.document_id = $1",
+        ),
+        (
+            100,
+            "insert into review_item select (jsonb_populate_record(i, jsonb_build_object('id', gen_random_uuid(), \
+               'document_id', c.id))).* from review_item i, copies c \
+             where i.document_id = $1 and i.kind = 'candidate_row' and c.n <= 100",
+        ),
+    ] {
+        let added = sqlx::query(sql).bind(doc).execute(&mut *tx).await?;
+        assert_eq!(added.rows_affected(), rows, "{sql}");
+    }
+    let jobs = sqlx::query(
+        "insert into job (kind, payload, state, result, finished_at) \
+         select j.kind, j.payload || jsonb_build_object('document_id', c.id), 'done', \
+           j.result || jsonb_build_object('document_id', c.id), now() \
+         from job j, copies c, generate_series(1, 2) where j.id = $1 and c.n <= 100",
+    )
+    .bind(job)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(jobs.rows_affected(), 200);
+    tx.commit().await?;
+    sqlx::query("analyze").execute(&a.rt.pool).await?;
+    alex_on_carmen(&a, &SENSITIVE_READER).await?;
+    for uri in ["/jobs?limit=200", "/jobs"] {
+        let mut took = Vec::new();
+        for _ in 0..12 {
+            let start = std::time::Instant::now();
+            let (status, body) = a.get("alex", uri).await?;
+            took.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["jobs"][0]["result"]["reasons"]["copy_row_unmatched"], json!(1));
+        }
+        took.sort_by(f64::total_cmp);
+        println!(
+            "COST copies {uri}: median {:.1} ms, slowest {:.1} ms",
+            took[6], took[11]
+        );
+    }
     Ok(())
 }

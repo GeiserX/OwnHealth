@@ -599,7 +599,8 @@ pub async fn unnamed_match_readable<R: ResultReader>(
 }
 
 /// Whether `reader` may read all of these results of the profile, each in its later versions too: one marked
-/// sensitive since is sensitive.
+/// sensitive since is sensitive. A result whose file is on another profile now was withdrawn here when the file
+/// moved: only who opens the file there still reads it (issue 621).
 pub async fn observations_readable<R: ResultReader>(conn: &mut PgConnection, reader: &R, ids: &[Uuid]) -> Result<bool> {
     Ok(unreadable_observations(conn, reader, ids).await?.is_empty())
 }
@@ -613,23 +614,36 @@ pub async fn unreadable_observations<R: ResultReader>(
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let versions: Vec<(Uuid, Uuid, String, Vec<String>)> = sqlx::query_as(
+    type Version = (Uuid, Uuid, String, Vec<String>, Option<Uuid>);
+    let versions: Vec<Version> = sqlx::query_as(
         "with recursive version as ( \
-           select id as named, id, profile_id, category, sensitivity from observation where id = any($1) \
-           union select v.named, o.id, o.profile_id, o.category, o.sensitivity \
+           select o.id as named, o.id, o.profile_id, o.category, o.sensitivity, \
+             case when d.profile_id is distinct from o.profile_id then d.id end as moved_file \
+           from observation o left join src s on s.id = o.src_id \
+             left join document d on d.id = coalesce(o.document_id, s.document_id) where o.id = any($1) \
+           union select v.named, o.id, o.profile_id, o.category, o.sensitivity, v.moved_file \
            from observation o join version v on o.supersedes = v.id) \
-         select named, profile_id, category, sensitivity from version",
+         select named, profile_id, category, sensitivity, moved_file from version",
     )
     .bind(ids)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
     let known: HashSet<Uuid> = versions.iter().map(|(named, ..)| *named).collect();
     let mut unreadable: HashSet<Uuid> = ids.iter().copied().filter(|id| !known.contains(id)).collect();
+    let moved: HashSet<Uuid> = versions.iter().filter_map(|(.., file)| *file).collect();
+    let mut closed = HashSet::new();
+    for file in moved {
+        if !reader.opens_moved_file(&mut *conn, file).await? {
+            closed.insert(file);
+        }
+    }
     unreadable.extend(
         versions
             .into_iter()
-            .filter(|(_, profile, category, sensitivity)| {
-                *profile != reader.profile_id() || !may_compare(reader, category, sensitivity)
+            .filter(|(_, profile, category, sensitivity, moved_file)| {
+                moved_file.is_some_and(|file| closed.contains(&file))
+                    || *profile != reader.profile_id()
+                    || !may_compare(reader, category, sensitivity)
             })
             .map(|(named, ..)| named),
     );

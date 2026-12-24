@@ -237,6 +237,24 @@ async fn item_out(
     if let Some(payload) = out.get_mut("payload") {
         shown_payload_issuer(conn, perms, item, payload).await?;
     }
+    // an amendment names the file of the result it amends to who may open that file only (issue 621)
+    if item.kind == "amended_report"
+        && let Some(earlier) = out
+            .get_mut("payload")
+            .and_then(|payload| payload.get_mut("old_document_id"))
+        && let Some(file) = earlier.as_str().and_then(|id| id.parse::<Uuid>().ok())
+    {
+        let perm = item
+            .profile_id
+            .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
+        let opens = match perm {
+            Some(perm) => ownhealth_core::documents::file_opens_anywhere(conn, perm, file).await?,
+            None => false,
+        };
+        if !opens {
+            *earlier = Value::Null;
+        }
+    }
     // a shared-relative item never names a target: the preview lists the ones the reader sees, and
     // what an approval wrote shows only in that approval's own answer (round 2, finding 2)
     if let Some(payload) = out.get_mut("payload") {

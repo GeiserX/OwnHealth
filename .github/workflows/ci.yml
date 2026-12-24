@@ -34,7 +34,13 @@ jobs:
       matrix:
         include:
           - part: new
-            run: cargo test -p ownhealth-api --test review --locked --no-fail-fast -- i621_ i560_ sensitive
+            run: cargo test -p ownhealth-api --test review --locked --no-fail-fast -- --skip i621_cost_ i621_ i560_ sensitive
+          - part: cost-after
+            run: cargo test -p ownhealth-api --test review --locked --no-fail-fast -- --nocapture --test-threads=1 i621_cost_
+          - part: cost-before
+            run: (cd .. && git apply before.patch) && cargo test -p ownhealth-api --test review --locked --no-fail-fast -- --nocapture --test-threads=1 i621_cost_
+          - part: checks
+            run: cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings
     services:
       postgres:
         image: postgres:17.11
