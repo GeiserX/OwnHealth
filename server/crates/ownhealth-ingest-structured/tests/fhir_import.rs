@@ -3648,6 +3648,55 @@ async fn a_reviewed_unit_over_an_unreadable_code_survives_rederive() -> R {
     Ok(())
 }
 
+/// Issue 431: a placeholder a source sends as its unit code (`-`, `--`, `.`) is no code from the import
+/// through the review to re-derivation. The result waits for a person, as one sent with no code does,
+/// and its unit is the one its display gives. A row stored with the placeholder as its unit is repaired.
+#[tokio::test]
+async fn a_placeholder_code_is_no_code_from_import_to_rederive() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (reviewer, alex) = (fam.user("alex"), fam.profile("alex"));
+    let mut day = 10;
+    for code in ["-", "--", "."] {
+        for (loinc, sent, unit, stored_unit, edit, value) in [
+            ("6301-6", 1.1, "INR", "{INR}", None, "1.1"),
+            ("2345-7", 92.0, "mg/dL", "mg/dL", Some(json!({"value_num": "95"})), "95"),
+        ] {
+            let case = format!("{unit} sent with the code {code}");
+            let id = format!("synthetic-placeholder-{day}");
+            let at = format!("2026-05-{day}T09:00:00+02:00");
+            let mut bundle = lab_bundle(&id, &[(id.as_str(), loinc, 1, unit, at.as_str())])?;
+            day += 1;
+            bundle["entry"][1]["resource"]["valueQuantity"] = ucum(sent, unit, code);
+            let bytes = serde_json::to_vec(&bundle)?;
+            let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &bytes, "synthetic.json", JSON).await?;
+            let s = import_fhir(&mut tx, &env.blobs, doc).await?;
+            assert_eq!((s.accepted, s.queued), (0, 1), "{case}: {:?}", s.reasons);
+            assert_eq!(s.reasons, reasons(&[("unit_unconvertible", 1)]), "{case}");
+            let held = items(&mut tx, doc, None).await?;
+            assert_eq!(
+                held[0].payload["observation"]["unit_ucum"],
+                json!(stored_unit),
+                "{case}: held"
+            );
+            let expected = (
+                Some(stored_unit.to_string()),
+                value.parse::<Decimal>().ok(),
+                Some(stored_unit.to_string()),
+            );
+            let row = review::accept(&mut tx, held[0].id, reviewer, edit.as_ref()).await?[0];
+            assert_eq!(canonical(&mut tx, row).await?, expected, "{case}: accepted");
+            // the row as an import before this rule stored it
+            as_stored_before(&mut tx, "update observation set unit_ucum = '-' where id = $1", row).await?;
+            assert!(ownhealth_normalize::rederive(&mut tx, Some(alex), None).await? >= 1);
+            let successor = current_successor(&mut tx, row).await?;
+            assert_eq!(canonical(&mut tx, successor).await?, expected, "{case}: derived again");
+        }
+    }
+    Ok(())
+}
+
 /// Run `sql` on row `id` with the triggers that keep rows immutable bypassed: a row as an older
 /// release stored it.
 async fn as_stored_before(conn: &mut PgConnection, sql: &'static str, id: Uuid) -> R {
