@@ -22,13 +22,14 @@
 //! Health) shows its filename, error and result on the terms of that document, where it is now
 //! ([`jobs`]).
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ownhealth_core::access::{Permission, accessible_profiles};
+use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::documents::import_transfer::review_details;
 use ownhealth_core::documents::{
@@ -38,7 +39,7 @@ use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
 pub use ownhealth_devices::WEARABLE_JOBS;
 use ownhealth_mcp::review_shown::{JobReader, job_reader};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sqlx::PgConnection;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
@@ -435,7 +436,7 @@ fn withhold(j: &mut Value) {
     j["last_error"] = Value::Null;
 }
 
-/// The reasons an import counts for a row that matches, or may match, a result stored before it.
+/// The reasons an import counts for a row that matches, or may match, something stored before it.
 const MATCH_REASONS: [&str; 8] = [
     "amended_value",
     "collection_time_unknown",
@@ -447,72 +448,131 @@ const MATCH_REASONS: [&str; 8] = [
     "range_or_interpretation_differs",
 ];
 
-/// Takes the matches with an earlier file out of the counts of `document`'s finished import, unless `perm` opens
-/// that file. A file can move to another profile, or close, after the job ended, so the counts are settled each
-/// time they are read. They then read as if the earlier file had never been there: a row linked to one of its
-/// results counts as accepted, and the hidden "probably the same" item does not count as waiting.
-async fn settle_matches(conn: &mut PgConnection, perm: &Permission, document: Uuid, result: &mut Value) -> R<()> {
-    let counted = |reason: &str| result["reasons"][reason].as_i64().unwrap_or(0);
-    let near = counted("near_duplicate");
-    let matched = MATCH_REASONS.iter().any(|reason| counted(reason) > 0);
-    if near == 0 && !matched {
-        return Ok(());
-    }
-    let (near_file, edition): (Option<Uuid>, Option<Uuid>) =
-        sqlx::query_as("select near_duplicate_of, supersedes_document from document where id = $1")
-            .bind(document)
-            .fetch_optional(&mut *conn)
-            .await?
-            .unwrap_or_default();
-    // The results the import met: those its rows cite, those its review items are about, and those a check names
-    // at its end. One that a person corrected, and that holds no file of its own, came from the one it replaced.
-    let met: Vec<Option<Uuid>> = sqlx::query_scalar(
-        "with recursive met (id) as ( \
-             select c.observation_id from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
-                 where r.document_id = $1 and c.observation_id is not null \
-             union \
-             select observation_id from review_item where document_id = $1 and observation_id is not null \
-             union \
-             select m[1]::uuid from review_item i, \
-                 regexp_matches(i.payload::text, '\\(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\\)', 'g') m \
-                 where i.document_id = $1 \
-             union \
-             select o.supersedes from met join observation o on o.id = met.id left join src s on s.id = o.src_id \
-                 where o.supersedes is not null and coalesce(o.document_id, s.document_id) is null \
-         ) \
-         select distinct coalesce(o.document_id, s.document_id) from met join observation o on o.id = met.id \
-             left join src s on s.id = o.src_id \
-             where coalesce(o.document_id, s.document_id) is distinct from $1",
-    )
-    .bind(document)
-    .fetch_all(&mut *conn)
-    .await?;
-    let earlier: Vec<Uuid> = met.iter().copied().chain([edition]).flatten().collect();
-    let asked: Vec<Uuid> = earlier.iter().copied().chain(near_file).collect();
-    let open = ownhealth_core::documents::files_open(conn, perm, &asked).await?;
-    let near_opens = near_file.is_some_and(|file| open.contains(&file));
-    // a match nothing is left of may have been with any file
-    let matches_open = (edition.is_some() || !met.is_empty()) && earlier.iter().all(|file| open.contains(file));
+fn counted(result: &Value, reason: &str) -> i64 {
+    result["reasons"][reason].as_i64().unwrap_or(0)
+}
+
+/// Whether the counts of an import tell of an earlier file.
+fn tells_of_matches(result: &Value) -> bool {
+    counted(result, "near_duplicate") > 0 || MATCH_REASONS.iter().any(|reason| counted(result, reason) > 0)
+}
+
+/// Takes the matches with an earlier file out of an import's counts, which then read as if that file had never
+/// been there: the `linked` rows, stored as one more source of a result, count as accepted. With `near` the "probably
+/// the same" item goes too, and with `rows` the matches of single rows.
+fn leave_out_matches(result: &mut Value, near: bool, rows: bool, linked: i64) {
+    let near_items = counted(result, "near_duplicate");
     let Some(fields) = result.as_object_mut() else {
-        return Ok(());
+        return;
     };
-    let count = |fields: &Map<String, Value>, key: &str| fields.get(key).and_then(Value::as_i64).unwrap_or(0);
-    if !near_opens {
-        let queued = count(fields, "queued") - near;
-        fields.insert("queued".into(), json!(queued.max(0)));
+    let mut add = |key: &str, n: i64| {
+        if let Some(count) = fields.get_mut(key)
+            && let Some(now) = count.as_i64()
+        {
+            *count = json!((now + n).max(0));
+        }
+    };
+    if near {
+        add("queued", -near_items);
     }
-    if matched && !matches_open {
-        let accepted = count(fields, "accepted") + count(fields, "skipped");
-        fields.insert("accepted".into(), json!(accepted));
-        fields.insert("skipped".into(), json!(0));
+    if rows {
+        add("accepted", linked);
+        add("skipped", -linked);
     }
     if let Some(reasons) = fields.get_mut("reasons").and_then(Value::as_object_mut) {
-        reasons.retain(|reason, _| match reason.as_str() {
-            "near_duplicate" => near_opens,
-            reason => matches_open || !MATCH_REASONS.contains(&reason),
+        reasons.retain(|reason, _| {
+            !(near && reason == "near_duplicate" || rows && MATCH_REASONS.contains(&reason.as_str()))
         });
     }
-    Ok(())
+}
+
+/// The counts of a structured import (FHIR, C-CDA, Apple Health) without its matches. It keeps nothing of a
+/// resource it skipped, so no later read can say which file held that one, or whether the reader may open it.
+pub(super) fn leave_out_structured_matches(result: &mut Value) {
+    let linked = counted(result, "duplicate").min(result["skipped"].as_i64().unwrap_or(0));
+    leave_out_matches(result, false, true, linked);
+}
+
+/// The earlier files a finished PDF import matched.
+#[derive(Default)]
+struct Earlier {
+    /// The file it is probably the same as.
+    near: Option<Uuid>,
+    /// The files of the results its rows met.
+    files: BTreeSet<Uuid>,
+    /// Whether it met something, and every match names its result.
+    traced: bool,
+}
+
+/// The [`Earlier`] files of the imports of `documents`.
+async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap<Uuid, Earlier>> {
+    let mut out: HashMap<Uuid, Earlier> = HashMap::new();
+    let named: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("select id, near_duplicate_of, supersedes_document from document where id = any($1)")
+            .bind(documents)
+            .fetch_all(&mut *conn)
+            .await?;
+    for (document, near, edition) in named {
+        let earlier = out.entry(document).or_default();
+        earlier.near = near;
+        earlier.traced = edition.is_some();
+        earlier.files.extend(edition);
+    }
+    // the checks that tell of a stored result, each naming it; those from before issue 551 do not
+    let checks: Vec<(Uuid, Value)> = sqlx::query_as(
+        "select i.document_id, c from review_item i, jsonb_path_query(i.payload, \
+             '$.*[*] ? (@.ok == false && (@.name == \"duplicate\" || @.name == \"conflict\" || @.name == \"edition\"))') c \
+         where i.document_id = any($1) and i.kind in ('candidate_row', 'amended_report')",
+    )
+    .bind(documents)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut unnamed = BTreeSet::new();
+    let (mut of, mut results) = (Vec::new(), Vec::new());
+    for (document, check) in checks {
+        match ownhealth_normalize::matched_observation(&check) {
+            Some(result) => {
+                of.push(document);
+                results.push(result);
+            }
+            None => {
+                unnamed.insert(document);
+            }
+        }
+    }
+    // The results the import met: those its rows cite, those its items amend and those its checks name. A
+    // corrected one that holds no file of its own came from the one it replaced.
+    let met: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "with recursive met (document, id) as ( \
+             select document_id, observation_id from observation_link where document_id = any($1) \
+             union \
+             select document_id, observation_id from review_item \
+                 where document_id = any($1) and observation_id is not null \
+             union \
+             select * from unnest($2::uuid[], $3::uuid[]) \
+             union \
+             select met.document, o.supersedes from met join observation o on o.id = met.id \
+                 left join src s on s.id = o.src_id \
+                 where o.supersedes is not null and coalesce(o.document_id, s.document_id) is null \
+         ) \
+         select distinct met.document, coalesce(o.document_id, s.document_id) \
+             from met join observation o on o.id = met.id left join src s on s.id = o.src_id \
+             where coalesce(o.document_id, s.document_id) is distinct from met.document",
+    )
+    .bind(documents)
+    .bind(&of)
+    .bind(&results)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (document, file) in met {
+        let earlier = out.entry(document).or_default();
+        earlier.traced = true;
+        earlier.files.extend(file);
+    }
+    for document in unnamed {
+        out.entry(document).or_default().traced = false;
+    }
+    Ok(out)
 }
 
 /// Import jobs of the caller's profiles, newest first; `ids=1,2,3` to poll specific ones.
@@ -526,7 +586,8 @@ async fn settle_matches(conn: &mut PgConnection, perm: &Permission, document: Uu
 ///   review list hides). A job whose document is gone, or is on a profile the caller cannot read with
 ///   that scope, shows none of them; so does a PDF job that names no document. A structured job whose
 ///   document does not exist yet shows its filename and error with read:records on its profile.
-/// - the matches a PDF job counts with an earlier file: only to who may open that one ([`settle_matches`]).
+/// - the matches a PDF job counts with an earlier file: only to who may open that one
+///   ([`earlier_files`]). A structured job shows none ([`leave_out_structured_matches`]).
 /// - a [`WEARABLE_JOBS`] job: read:wearables on its profile; a DICOM import: read:records.
 ///
 /// A response that shows a job's filename, error or result writes one read audit row per profile it
@@ -570,6 +631,28 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         .iter()
         .map(|r| row_to_json(r).map(Value::Object))
         .collect::<Result<Vec<_>, _>>()?;
+    // A file can move to another profile, or close, after the job ended: what the counts tell of an earlier file is
+    // settled each time they are read, here for the PDF imports.
+    let matched: Vec<Uuid> = jobs
+        .iter()
+        .filter(|j| j["kind"] == "import.pdf" && tells_of_matches(&j["result"]))
+        .filter_map(|j| {
+            j["document_id"]
+                .as_str()
+                .or_else(|| j["result"]["document_id"].as_str())
+        })
+        .filter_map(|d| Uuid::parse_str(d).ok())
+        .collect();
+    let earlier = if matched.is_empty() {
+        HashMap::new()
+    } else {
+        earlier_files(&mut tx, &matched).await?
+    };
+    let asked: Vec<Uuid> = earlier
+        .values()
+        .flat_map(|met| met.files.iter().copied().chain(met.near))
+        .collect();
+    let mut open_files: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
     // Audit, by profile, every job whose filename, error or result goes out.
     let mut read_jobs = BTreeMap::<_, Vec<_>>::new();
     for j in &mut jobs {
@@ -581,6 +664,7 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         let kind = j["kind"].as_str().unwrap_or_default();
         let wearable = WEARABLE_JOBS.contains(&kind);
         let dicom = kind == ownhealth_imaging::import::JOB;
+        let structured = ownhealth_ingest_structured::DOCUMENT_IMPORT_JOBS.contains(&kind);
         if let Some(perm) = permission {
             perm.record_read(if wearable { &["read:wearables"] } else { &[] });
         }
@@ -630,10 +714,24 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                         perm.record_read(&[scope]);
                         if !perm.may_read_sensitive(scope) {
                             j["result"] = Value::Null;
-                        } else if kind == "import.pdf"
-                            && let Some(Some(d)) = doc
+                        } else if structured {
+                            leave_out_structured_matches(&mut j["result"]);
+                        } else if let Some(Some(d)) = doc
+                            && tells_of_matches(&j["result"])
                         {
-                            settle_matches(&mut tx, perm, d, &mut j["result"]).await?;
+                            let nothing = Earlier::default();
+                            let met = earlier.get(&d).unwrap_or(&nothing);
+                            let open = match open_files.entry(perm.profile.id) {
+                                Entry::Occupied(known) => known.into_mut(),
+                                Entry::Vacant(new) => {
+                                    let files = ownhealth_core::documents::files_open(&mut tx, perm, &asked).await?;
+                                    new.insert(files)
+                                }
+                            };
+                            let near = met.near.is_none_or(|file| !open.contains(&file));
+                            let rows = !met.traced || !met.files.is_subset(open);
+                            let linked = j["result"]["skipped"].as_i64().unwrap_or(0);
+                            leave_out_matches(&mut j["result"], near, rows, linked);
                         }
                     }
                     None => {
