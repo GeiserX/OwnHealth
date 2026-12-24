@@ -13177,3 +13177,205 @@ async fn encounter_status(a: &App, id: &str) -> anyhow::Result<String> {
             .await?,
     )
 }
+
+/// Issue 593: the texts that print no unit, as every other reader takes them.
+const NO_UNIT: [&str; 3] = ["-", "--", "."];
+
+/// Queue `name` of `category`, 70 in `printed` with the code `ucum`, for a person to review.
+async fn queue_typed_unit(
+    a: &App,
+    category: &str,
+    name: &str,
+    printed: Option<&str>,
+    ucum: Option<&str>,
+) -> anyhow::Result<Uuid> {
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+    let pid = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    Ok(create_item(
+        &mut conn,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(pid),
+            kind: "candidate_row".into(),
+            payload: json!({
+                "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
+                    profile_id: Some(pid),
+                    ..ownhealth_core::provenance::SrcIn::new("manual")
+                })?,
+                "observation": {
+                    "profile_id": pid, "category": category, "printed_name": name, "printed_value": "70",
+                    "value_num": "70", "printed_unit": printed, "unit_ucum": ucum,
+                    "alias_group": "synthetic_593", "derivation_version": "test", "effective_at": AT18,
+                }
+            }),
+            ..Default::default()
+        },
+    )
+    .await?)
+}
+
+/// What is wrong with the unit `row` stored after a placeholder was typed as its code.
+fn placeholder_faults(what: &str, row: &ownhealth_core::observations::Observation, printed: &str) -> Vec<String> {
+    let absent = |u: Option<&str>| u.is_some_and(|u| NO_UNIT.contains(&u.trim()));
+    let carried = row.basis().and_then(|b| b.carried_ucum.clone());
+    println!(
+        "593 {what}: printed_unit={:?} unit_ucum={:?} carried={carried:?} basis_unit={:?}",
+        row.printed_unit,
+        row.unit_ucum,
+        row.basis().and_then(|b| b.unit.clone())
+    );
+    let mut faults = Vec::new();
+    if absent(row.unit_ucum.as_deref()) {
+        faults.push(format!("{what}: unit_ucum is {:?}", row.unit_ucum));
+    }
+    if absent(carried.as_deref()) {
+        faults.push(format!("{what}: carried_ucum is {carried:?}"));
+    }
+    if row.printed_unit.as_deref() != Some(printed) {
+        faults.push(format!(
+            "{what}: printed_unit {printed:?} became {:?}",
+            row.printed_unit
+        ));
+    }
+    faults
+}
+
+/// Accept `item` with `edits`: the stored row, or the refusal as a fault.
+async fn accept_typed_unit(
+    a: &App,
+    item: Uuid,
+    name: &str,
+    edits: Value,
+) -> anyhow::Result<Result<ownhealth_core::observations::Observation, String>> {
+    let (s, out) = post(a, "alex", &format!("/review/{item}/accept"), json!({"edits": edits})).await?;
+    if s != StatusCode::OK {
+        return Ok(Err(format!("{name}: answered {s}: {out}")));
+    }
+    Ok(Ok(current_by_name(a, name).await?))
+}
+
+#[tokio::test]
+async fn i593_a_placeholder_typed_alone_is_no_unit() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let mut faults = Vec::new();
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic alone {i}");
+        let item = queue_typed_unit(&a, "vital-signs", &name, Some("kg"), Some("kg")).await?;
+        match accept_typed_unit(&a, item, &name, json!({"unit_ucum": code})).await? {
+            Ok(row) => faults.extend(placeholder_faults(&format!("alone {code}"), &row, "kg")),
+            Err(refused) => faults.push(refused),
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn i593_a_placeholder_typed_beside_a_display_unit_is_no_code() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let mut faults = Vec::new();
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic beside {i}");
+        let item = queue_typed_unit(&a, "vital-signs", &name, Some("g"), Some("g")).await?;
+        match accept_typed_unit(&a, item, &name, json!({"printed_unit": "kg", "unit_ucum": code})).await? {
+            Ok(row) => faults.extend(placeholder_faults(&format!("beside {code}"), &row, "kg")),
+            Err(refused) => faults.push(refused),
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn i593_a_placeholder_typed_on_a_received_result_keeps_its_unit() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let mut faults = Vec::new();
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic received {i}");
+        let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+            {"resource": {"resourceType": "Patient", "id": "alex-rivera", "name": [{"text": "Alex Rivera"}],
+                          "birthDate": "2008-12-07"}},
+            {"resource": {"resourceType": "Observation", "id": format!("i593-{i}"), "status": "final",
+                "category": [{"coding": [{"code": "vital-signs"}]}], "code": {"text": name},
+                "subject": {"reference": "Patient/alex-rivera"}, "effectiveDateTime": AT18,
+                "valueQuantity": {"value": 70, "unit": "kg", "system": "http://unitsofmeasure.org", "code": "kg"}}}
+        ]});
+        let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+        let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+        {
+            let mut conn = a.rt.pool.acquire().await?;
+            let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("profile"))?;
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, &format!("i593-{i}"), "FHIR")
+                .await?;
+            tx.commit().await?;
+        }
+        let item: Uuid = sqlx::query_scalar(
+            "select id from review_item where profile_id = $1 and status = 'open' \
+             and payload->'observation'->>'printed_name' = $2",
+        )
+        .bind(pid)
+        .bind(&name)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        match accept_typed_unit(&a, item, &name, json!({"unit_ucum": code})).await? {
+            Ok(row) => faults.extend(placeholder_faults(&format!("received {code}"), &row, "kg")),
+            Err(refused) => faults.push(refused),
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+/// The hand correction has a display unit only: whatever it stores as printed, the code is never one.
+#[tokio::test]
+async fn i593_a_placeholder_in_a_hand_correction_is_no_code() -> R {
+    let a = app().await?;
+    let mut faults = Vec::new();
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic corrected {i}");
+        let body = json!({"name": name, "value": "70", "unit": "kg", "date": "2026-03-01", "category": "vital-signs"});
+        let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body.clone()).await?;
+        assert_eq!(s, StatusCode::CREATED, "{first}");
+        let edit = merge(&body, json!({"unit": code, "corrects": first["id"], "reason": "typo"}));
+        let (s, out) = post(&a, "alex", "/profiles/alex/manual-observations", edit).await?;
+        assert_eq!(s, StatusCode::CREATED, "{out}");
+        let row = current_by_name(&a, &name).await?;
+        // the person typed this text as the printed unit: only the codes are checked
+        faults.extend(placeholder_faults(&format!("corrected {code}"), &row, code));
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+/// Controls: a valid code typed on a vital sign is stored; what a laboratory result does with a
+/// placeholder is printed for comparison.
+#[tokio::test]
+async fn i593_control_a_valid_code_is_stored() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let item = queue_typed_unit(&a, "vital-signs", "Synthetic valid", Some("g"), Some("g")).await?;
+    let row = accept_typed_unit(&a, item, "Synthetic valid", json!({"unit_ucum": "kg"}))
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic lab {i}");
+        let item = queue_typed_unit(&a, "laboratory", &name, Some("mg/dL"), Some("mg/dL")).await?;
+        match accept_typed_unit(&a, item, &name, json!({"unit_ucum": code})).await? {
+            Ok(row) => println!("593 lab {code}: {:?} {:?}", row.printed_unit, row.unit_ucum),
+            Err(refused) => println!("593 lab {code} refused: {refused}"),
+        }
+    }
+    assert_eq!(
+        (row.unit_ucum.as_deref(), row.printed_unit.as_deref()),
+        (Some("kg"), Some("kg"))
+    );
+    Ok(())
+}
