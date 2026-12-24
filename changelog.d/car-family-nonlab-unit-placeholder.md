@@ -1,0 +1,2 @@
+### Fixed
+- **A placeholder (`-`, `--`, `.`) typed as the unit code of a vital sign, or of any other result that is not a laboratory result, no longer becomes its unit.** Accepting a review item with one stored the placeholder as the code and could replace the printed unit with it. It now counts as a code that was not typed, so the unit the result came with stays. An item already waiting with such a code is stored without one, and a correction no longer copies one from the result it replaces. Results already stored with a placeholder are not changed (#593).

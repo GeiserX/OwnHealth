@@ -304,6 +304,8 @@ const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("ownhealth-normalize/src/store.rs", "rederive_results", "derived"),
     // Struct conversion, edit payload, and SQL storage write in `ownhealth-core/src/observations.rs`.
     ("ownhealth-core/src/observations.rs", "correction_input", "self"),
+    // Clears a placeholder code and returns nothing, so no caller learns the code from it (#593).
+    ("ownhealth-core/src/observations.rs", "drop_placeholder_code", "self"),
     ("ownhealth-core/src/observations.rs", "apply_with_archive", "self"),
     ("ownhealth-core/src/observations.rs", "commit_observation", "obs"),
     // FHIR export rendering in `ownhealth-core/src/fhir.rs`.

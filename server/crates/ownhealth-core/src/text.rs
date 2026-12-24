@@ -2,6 +2,7 @@
 //! wraps such text before it goes out over MCP.
 
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{Error, Result};
 
@@ -34,6 +35,19 @@ pub fn is_untrusted(value: &Value) -> bool {
     value.get("trust").and_then(Value::as_str) == Some("untrusted_text") && value.get("text").is_some()
 }
 
+/// True when a unit cell prints no unit: blank, or a placeholder such as `-`, `--` or `.`. A row
+/// with such a cell has no unit, which is not the same as a unit we cannot read.
+pub fn is_absent_unit(printed: Option<&str>) -> bool {
+    printed.is_none_or(|p| {
+        let s: String = p
+            .nfkc()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| if matches!(c, '−' | '–') { '-' } else { c })
+            .collect();
+        matches!(s.as_str(), "" | "-" | "--" | ".")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,5 +62,16 @@ mod tests {
         assert!(v.as_ref().is_some_and(is_untrusted));
         assert_eq!(untrusted(None, "nope").ok(), Some(Value::Null));
         assert!(untrusted(Some("x"), "nope").is_err());
+    }
+
+    #[test]
+    fn a_blank_or_placeholder_cell_prints_no_unit() {
+        assert!(is_absent_unit(None));
+        for cell in ["", "  ", "-", "--", ".", "−", "–", "－", "⁻", " - ", "- -", "\u{a0}"] {
+            assert!(is_absent_unit(Some(cell)), "{cell:?}");
+        }
+        for cell in ["kg", "%", "1", "/", "---", "mg/dL", "{INR}", "—"] {
+            assert!(!is_absent_unit(Some(cell)), "{cell:?}");
+        }
     }
 }
