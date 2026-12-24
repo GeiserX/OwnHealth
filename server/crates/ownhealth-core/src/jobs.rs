@@ -248,6 +248,22 @@ pub fn handler_for(kind: &str) -> Option<Handler> {
     HANDLERS.read().ok().and_then(|m| m.get(kind).copied())
 }
 
+/// What a job kind does when [`reap_expired`] marks one of its jobs dead: it runs in that transaction,
+/// after the job is marked, so either both happen or neither.
+pub type LostHook = for<'c> fn(&'c mut PgConnection, &'c Job) -> BoxFuture<'c, sqlx::Result<()>>;
+
+static LOST_HOOKS: LazyLock<RwLock<HashMap<String, LostHook>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+
+pub fn register_lost_hook(kind: &str, hook: LostHook) {
+    if let Ok(mut m) = LOST_HOOKS.write() {
+        m.insert(kind.to_string(), hook);
+    }
+}
+
+fn lost_hook_for(kind: &str) -> Option<LostHook> {
+    LOST_HOOKS.read().ok().and_then(|m| m.get(kind).copied())
+}
+
 pub fn registered_kinds() -> Vec<String> {
     let mut v: Vec<String> = HANDLERS.read().map(|m| m.keys().cloned().collect()).unwrap_or_default();
     v.sort();
@@ -724,6 +740,7 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
 
 /// Running jobs whose lease ran out (the worker died, e.g. OOM) count as a failed attempt, so a
 /// job that keeps killing its worker ends dead with a job_failed item instead of looping forever.
+/// The kind of a job that ends dead here can queue its repair ([`register_lost_hook`]).
 /// Also retries finalization for terminal jobs left in `failed` when their file-removal enqueue
 /// failed. Each job runs in its own transaction so removal-key locks are never retained across jobs.
 pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
@@ -754,7 +771,15 @@ pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
             continue;
         };
         // one job that cannot be recorded leaves the others to this pass: it stays expired for the next
-        if let Err(error) = record_failure(&mut tx, &job, &err, Guard::Expired).await {
+        let recorded: sqlx::Result<()> = async {
+            let state = record_failure(&mut tx, &job, &err, Guard::Expired).await?;
+            match lost_hook_for(&job.kind) {
+                Some(hook) if state == "dead" => hook(&mut tx, &job).await,
+                _ => Ok(()),
+            }
+        }
+        .await;
+        if let Err(error) = recorded {
             tracing::warn!(job = job.id, %error, "reaping an expired job failed");
             tx.rollback().await?;
             continue;
