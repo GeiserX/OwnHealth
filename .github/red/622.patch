@@ -1,0 +1,174 @@
+diff --git a/server/crates/ownhealth-mcp/src/gate.rs b/server/crates/ownhealth-mcp/src/gate.rs
+index b1ff314d..a8af1ffe 100644
+--- a/server/crates/ownhealth-mcp/src/gate.rs
++++ b/server/crates/ownhealth-mcp/src/gate.rs
+@@ -608,24 +608,11 @@ pub async fn hidden_record_sources(
+ /// Why the fact cites a source the caller may not see: its own `src`, or one it rests on (`based_on`).
+ fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>) -> Option<&'h Why> {
+     let node = node.as_object()?;
+-    let cited = ["src", "based_on"].into_iter().filter_map(|field| node.get(field));
+-    why_hidden(cited.flat_map(src_values), hidden)
+-}
+-
+-/// Why a fact that rests on all of `srcs` is hidden, if one of them is. A foreign source wins over every
+-/// other reason: the fact is then not counted, because a count would say that it exists.
+-pub(crate) fn why_hidden<S: AsRef<str>>(
+-    srcs: impl IntoIterator<Item = S>,
+-    hidden: &HashMap<String, Why>,
+-) -> Option<&Why> {
+-    let mut first = None;
+-    for why in srcs.into_iter().filter_map(|src| hidden.get(src.as_ref())) {
+-        if *why == Why::Foreign {
+-            return Some(why);
+-        }
+-        first = first.or(Some(why));
+-    }
+-    first
++    let cited = |field| {
++        node.get(field)
++            .and_then(|refs| src_values(refs).into_iter().find_map(|id| hidden.get(&id)))
++    };
++    cited("src").or_else(|| cited("based_on"))
+ }
+ 
+ fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
+diff --git a/server/crates/ownhealth-mcp/src/tools/observations.rs b/server/crates/ownhealth-mcp/src/tools/observations.rs
+index f38bc10c..7dc1be23 100644
+--- a/server/crates/ownhealth-mcp/src/tools/observations.rs
++++ b/server/crates/ownhealth-mcp/src/tools/observations.rs
+@@ -27,7 +27,7 @@ use uuid::Uuid;
+ use super::wearables::{Cite, add_day_sources};
+ use super::{Answer, Call, ToolResult, ToolSpec, end_of_day, parse_iso_date, start_of_day};
+ use crate::envelope::{ToolError, z_time};
+-use crate::gate::{self, Why, Withheld};
++use crate::gate::Withheld;
+ 
+ const FLAGGED: [&str; 5] = ["L", "H", "LL", "HH", "A"];
+ pub const MAX_POINTS: usize = 120;
+@@ -557,38 +557,34 @@ impl<'a> ObservationChoice<'a> {
+     }
+ }
+ 
++enum WithheldReason {
++    ByScope(String),
++    Sensitive,
++}
++
+ /// The profile's in-window rows in the requested categories, split by what this reader may see
+-/// BEFORE any query matching, fallback priority, choice building, or counting. A row whose source
+-/// the reader may not see is not visible either: the finished answer leaves its point out, so nothing
+-/// may be computed from it.
++/// BEFORE any query matching, fallback priority, choice building, or counting.
+ struct CandidateSet {
+     visible: Vec<Observation>,
+-    withheld: Vec<(Observation, Why)>,
++    withheld: Vec<(Observation, WithheldReason)>,
+ }
+ 
+ async fn visible_candidates(call: &mut Call<'_>, window: Days, categories: &[&str]) -> ToolResult<CandidateSet> {
+-    let mut known = known_rows(call, window).await?;
+-    known.retain(|r| categories.contains(&obs_category(&r.category)));
+-    let hidden = hidden_sources(call, &known).await?;
++    let known = known_rows(call, window).await?;
+     let mut visible = Vec::new();
+     let mut withheld = Vec::new();
+     for r in known {
+-        let source = hidden.get(&r.src_id);
+-        // not even counted: a count would say that the result exists
+-        if source == Some(&Why::Foreign) {
++        let cat = obs_category(&r.category);
++        if !categories.contains(&cat) {
+             continue;
+         }
+-        let scope = category_scope(obs_category(&r.category));
++        let scope = category_scope(cat);
+         if !call.has(scope) {
+-            withheld.push((r, Why::Scope(gate::scope_label(scope))));
++            withheld.push((r, WithheldReason::ByScope(crate::gate::scope_label(scope))));
+             continue;
+         }
+         if !r.sensitivity.is_empty() && !call.perm()?.may_read_sensitive(scope) {
+-            withheld.push((r, Why::Sensitive));
+-            continue;
+-        }
+-        if let Some(why) = source {
+-            withheld.push((r, why.clone()));
++            withheld.push((r, WithheldReason::Sensitive));
+             continue;
+         }
+         visible.push(r);
+@@ -596,15 +592,6 @@ async fn visible_candidates(call: &mut Call<'_>, window: Days, categories: &[&st
+     Ok(CandidateSet { visible, withheld })
+ }
+ 
+-/// Why the reader may not see the source of each row, by the gate that the finished answer applies.
+-async fn hidden_sources(call: &mut Call<'_>, rows: &[Observation]) -> ToolResult<HashMap<String, Why>> {
+-    let ids: BTreeSet<&String> = rows.iter().map(|r| &r.src_id).collect();
+-    let ids: Vec<String> = ids.into_iter().cloned().collect();
+-    let (perm, policy, at) = (call.perm()?.clone(), call.gate()?, call.as_of.at_utc());
+-    let v2 = super::v2_call(super::spec(&call.tool), &call.args);
+-    Ok(gate::hidden_reasons_for(&mut *call.conn, &perm, policy, &ids, v2, at).await?)
+-}
+-
+ /// One visibility-first observation query: builds the reader's visible candidate set for `window`
+ /// and `categories` first, runs all matching and fallback priority strictly on that visible set,
+ /// and computes withheld counts separately on the withheld rows of the same query.
+@@ -744,8 +731,9 @@ async fn query_observations(
+         .filter(|r| visible_groups.contains(&r.alias_group))
+         .collect();
+ 
+-    let mut withheld = Withheld::default();
+-    for (r, why) in candidates.withheld {
++    let mut sensitive = 0i64;
++    let mut by_scope: BTreeSet<String> = BTreeSet::new();
++    for (r, reason) in candidates.withheld {
+         let matches = match &withheld_match {
+             WithheldMatch::None => false,
+             WithheldMatch::Loinc(code) => {
+@@ -766,7 +754,14 @@ async fn query_observations(
+             }
+         };
+         if matches {
+-            withheld.record(&why);
++            match reason {
++                WithheldReason::ByScope(label) => {
++                    by_scope.insert(label);
++                }
++                WithheldReason::Sensitive => {
++                    sensitive += 1;
++                }
++            }
+         }
+     }
+ 
+@@ -774,7 +769,7 @@ async fn query_observations(
+         Resolution { method, vocabulary },
+         Visible {
+             rows,
+-            withheld: Value::Object(withheld.as_map()),
++            withheld: json!({"sensitive": sensitive, "by_scope": by_scope, "minor_rule": 0}),
+         },
+     ))
+ }
+@@ -783,7 +778,7 @@ async fn query_observations(
+ struct Visible {
+     rows: Vec<Observation>,
+     /// `{sensitive, by_scope, minor_rule}`: rows of the query in the window the caller's scopes or
+-    /// sensitivity keep back, on the row or on its source. Counted, never shown, and never read as absence.
++    /// sensitivity keep back. Counted, never shown, and never read as absence.
+     withheld: Value,
+ }
+ 
+diff --git a/server/crates/ownhealth-mcp/src/tools/wearables.rs b/server/crates/ownhealth-mcp/src/tools/wearables.rs
+index afdb14bc..09ed9ab9 100644
+--- a/server/crates/ownhealth-mcp/src/tools/wearables.rs
++++ b/server/crates/ownhealth-mcp/src/tools/wearables.rs
+@@ -211,7 +211,7 @@ impl Cite {
+             let mut dropped = HashSet::new();
+             let mut counted = HashSet::new();
+             for pt in &points {
+-                let Some(why) = gate::why_hidden(self.sources(&days, pt), &self.hidden) else {
++                let Some(why) = self.sources(&days, pt).iter().find_map(|s| self.hidden.get(s)) else {
+                     continue;
+                 };
+                 dropped.insert((pt.source_id, pt.t));

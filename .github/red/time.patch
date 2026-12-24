@@ -1,0 +1,50 @@
+diff --git a/server/crates/ownhealth-mcp/tests/result_gate_time.rs b/server/crates/ownhealth-mcp/tests/result_gate_time.rs
+new file mode 100644
+index 00000000..0274bee9
+--- /dev/null
++++ b/server/crates/ownhealth-mcp/tests/result_gate_time.rs
+@@ -0,0 +1,44 @@
++//! Scratch only: how long the two observation tools take on a profile with 5000 results.
++mod common;
++use common::*;
++use serde_json::json;
++
++#[tokio::test]
++async fn time_of_the_observation_tools() -> R {
++    let w = world().await?;
++    let pid = w.pid("alex");
++    let o = obs("Synthetic marker", "5", Some("mg/dL"), "synthetic_marker", None, "2026-12-01");
++    let src = add_obs(&mut *w.conn().await?, pid, o, None).await?;
++    sqlx::query(
++        "insert into src select (jsonb_populate_record(s, jsonb_build_object('id', 'src_bulk_' || g))).* \
++         from src s, generate_series(1, 5000) g where s.id = $1",
++    )
++    .bind(&src)
++    .execute(&w.db.pool)
++    .await?;
++    sqlx::query(
++        "insert into observation select (jsonb_populate_record(o, jsonb_build_object('id', gen_random_uuid(), \
++         'src_id', 'src_bulk_' || g, 'effective_at', o.effective_at - g * interval '1 day', \
++         'alias_group', 'synthetic_' || g % 50))).* \
++         from observation o, generate_series(1, 5000) g where o.src_id = $1",
++    )
++    .bind(&src)
++    .execute(&w.db.pool)
++    .await?;
++    w.exec("analyze").await?;
++    let c = w.connect_real(&w.tok().await?).await?;
++    for (tool, args) in [
++        ("get_trend", json!({"profile": "alex", "code": "synthetic_7", "window": "all"})),
++        ("search_observations", json!({"profile": "alex", "query": "synthetic_7"})),
++    ] {
++        let mut ms = Vec::new();
++        for _ in 0..8 {
++            let start = std::time::Instant::now();
++            let r = c.call(tool, args.clone()).await?;
++            assert!(!r.is_error, "{}", r.raw);
++            ms.push(start.elapsed().as_millis());
++        }
++        println!("TIME {tool} {ms:?} ms");
++    }
++    Ok(())
++}
