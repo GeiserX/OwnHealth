@@ -96,19 +96,6 @@ async fn shown(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) ->
         }
         return Ok(Some(item));
     }
-    // it goes with its file: the row may be a sensitive result that is on file (issue 617)
-    if matches!(kind.as_str(), "candidate_row" | "amended_report") {
-        let category = fields["payload"]["observation"]["category"]
-            .as_str()
-            .unwrap_or_default();
-        let id = fields["id"].as_str().and_then(|id| id.parse().ok());
-        if !caller.reads_sensitive(ownhealth_core::observations::category_scope(category))
-            && let Some(id) = id
-            && ownhealth_core::review::may_be_sensitive(&mut *conn, id).await?
-        {
-            return Ok(None);
-        }
-    }
     ownhealth_normalize::show_held_judgement(&mut *conn, Some(caller), fields).await?;
     let shows = match fields.get_mut("payload").and_then(Value::as_object_mut) {
         Some(payload) if kind == "rederive_diff" => show_rederived(conn, caller, payload).await?,
