@@ -3,9 +3,9 @@
 
 mod lane_i;
 
-use http::StatusCode;
+use http::{Request, StatusCode, header};
 use lane_i::{App, R, app};
-use ownhealth_core::access::{Principal, effective_permission};
+use ownhealth_core::access::{Principal, all_scopes, effective_permission};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
 use ownhealth_core::documents::{NewDocument, create_document, document_is_sensitive};
@@ -17,10 +17,25 @@ use ownhealth_core::review::{ReviewItemIn, create_item, may_be_sensitive};
 use ownhealth_ops::export::{ExportReach, export_profile_for};
 use serde_json::{Value, json};
 use std::io::{Cursor, Read};
+use tower::ServiceExt as _;
 use uuid::Uuid;
 
-const PLAIN: [&str; 3] = ["read:summary", "read:labs", "read:records"];
-const SENSITIVE: [&str; 4] = ["read:summary", "read:labs", "read:records", "read:sensitive"];
+/// Everything about a report but its sensitive results. An agent proposes with `write:propose`.
+const PLAIN: [&str; 5] = [
+    "read:summary",
+    "read:labs",
+    "read:records",
+    "read:documents_text",
+    "write:propose",
+];
+const SENSITIVE: [&str; 6] = [
+    "read:summary",
+    "read:labs",
+    "read:records",
+    "read:documents_text",
+    "write:propose",
+    "read:sensitive",
+];
 
 /// Alex's categories on Carmen's profile, as her guardian (a review and an export need that).
 async fn alex_on_carmen(a: &App, categories: &[&str]) -> R {
@@ -77,23 +92,24 @@ async fn corrected_ferritin(a: &App, first: &[&str], second: &[&str]) -> anyhow:
     Ok([old, new.id])
 }
 
-/// The text of everything in the export Alex may make of Carmen's profile.
-async fn export(a: &App) -> anyhow::Result<String> {
+/// The file names and the text of everything in the export Alex may make of Carmen's profile.
+async fn export(a: &App) -> anyhow::Result<(String, String)> {
     let mut c = a.conn().await?;
     let alex = Principal::session(a.family.user("alex"), a.family.household_id);
     let reach = ExportReach::of(&effective_permission(&mut c, &alex, a.family.profile("carmen")).await?);
     let mut out = Cursor::new(Vec::new());
     export_profile_for(&mut c, &a.rt.blobs, a.family.profile("carmen"), &mut out, "zip", reach).await?;
     let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
-    let mut text = String::new();
+    let (mut names, mut text) = (String::new(), String::new());
     for i in 0..zip.len() {
         let mut file = zip.by_index(i)?;
-        text.push_str(file.name()?.as_ref());
+        names.push_str(file.name()?.as_ref());
+        names.push('\n');
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         text.push_str(&String::from_utf8_lossy(&bytes));
     }
-    Ok(text)
+    Ok((names, text))
 }
 
 /// Which places give Alex the report or the card of its row: the file, a page, its words, the card, the review
@@ -126,18 +142,18 @@ async fn open_places(a: &App, doc: Uuid, item: Uuid, waits: bool) -> anyhow::Res
         assert_eq!(status, StatusCode::OK, "{shown}");
         out.push(("document count", shown["open_review"] != json!(0)));
     }
-    let archive = export(a).await?;
+    let (names, archive) = export(a).await?;
     out.push(("exported card", archive.contains(&item.to_string())));
     let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
         .bind(doc)
         .fetch_one(&a.rt.pool)
         .await?;
-    out.push(("exported file", archive.contains(&format!("{sha}."))));
+    out.push(("exported file", names.contains(&sha)));
     Ok(out)
 }
 
-/// Imports Carmen's report of 5 May, which prints the same ferritin with the day only.
-async fn report(a: &App) -> anyhow::Result<Uuid> {
+/// Imports a report of Carmen's of 5 May with one row and the day only.
+async fn report(a: &App, row: LabRow) -> anyhow::Result<Uuid> {
     ownhealth_ingest_pdf::register();
     let carmen = a.family.profile("carmen");
     let (pdf, _) = lab_report_pdf(&LabReport {
@@ -147,7 +163,7 @@ async fn report(a: &App) -> anyhow::Result<Uuid> {
         birth: "30/01/1955",
         collected: "05/05/2026",
         report_id: "LN-617",
-        pages: vec![vec![LabRow::new("Ferritina", "150", "ng/mL", "10 - 291")]],
+        pages: vec![vec![row]],
     });
     let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), &pdf)?;
     let mut tx = a.rt.pool.begin().await?;
@@ -162,6 +178,11 @@ async fn report(a: &App) -> anyhow::Result<Uuid> {
     ownhealth_ingest_pdf::import_pdf(&mut tx, &a.rt.blobs, doc, false).await?;
     tx.commit().await?;
     Ok(doc)
+}
+
+/// The row that prints the stored ferritin again.
+fn same_ferritin() -> LabRow {
+    LabRow::new("Ferritina", "150", "ng/mL", "10 - 291")
 }
 
 /// The one row of the report that waits.
@@ -188,7 +209,7 @@ async fn i617_a_report_is_closed_while_its_row_may_be_a_sensitive_result() -> R 
         let a = app().await?;
         let labels: &[&str] = if sensitive { &["mental_health"] } else { &[] };
         let stored = stored_ferritin(&a, labels).await?;
-        let doc = report(&a).await?;
+        let doc = report(&a, same_ferritin()).await?;
         let (item, payload) = held_row(&a, doc).await?;
         assert!(
             payload["stored_matches"].to_string().contains(&stored.to_string()),
@@ -249,7 +270,7 @@ async fn i617_only_a_row_that_may_be_a_sensitive_result_closes_its_report() -> R
     let [was_sensitive, now_ordinary] = corrected_ferritin(&a, label, &[]).await?;
     let [was_ordinary, now_sensitive] = corrected_ferritin(&a, &[], label).await?;
     let row = serde_json::to_value(ferritin(&a, "150", &[]).await?)?;
-    let doc = report(&a).await?;
+    let doc = report(&a, same_ferritin()).await?;
     let mut c = a.conn().await?;
     sqlx::query("delete from review_item where document_id = $1")
         .bind(doc)
@@ -417,5 +438,115 @@ async fn i617_only_a_row_that_may_be_a_sensitive_result_closes_its_report() -> R
             .execute(&mut *c)
             .await?;
     }
+    Ok(())
+}
+
+/// The answer to one `propose` call of the agent with `token`.
+async fn propose(a: &App, token: &str, args: &Value) -> anyhow::Result<Value> {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose", "arguments": args,
+                   "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                             "io.modelcontextprotocol/clientCapabilities": {}}}});
+    let req = Request::post("/mcp")
+        .header("host", "127.0.0.1:8080")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "propose")
+        .body(axum::body::Body::from(call.to_string()))?;
+    let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    let v: Value = serde_json::from_slice(&bytes)?;
+    let mut data = v["result"]["structuredContent"]["data"].clone();
+    let Some(fields) = data.as_object_mut().filter(|data| data.contains_key("proposal_id")) else {
+        anyhow::bail!("no proposal: {v}");
+    };
+    // which proposal it is
+    fields.shift_remove("proposal_id");
+    fields.shift_remove("review_url");
+    Ok(data)
+}
+
+/// An agent without read:sensitive proposes a row of an open report. Whether an equal sensitive result is on file
+/// changes nothing it can see: not the answer, not the status while the proposal waits or after a decision, not the
+/// report. A reviewer without the right sees the same card too. Only who may read the result is told of the match.
+#[tokio::test]
+async fn i617_a_proposed_row_tells_nobody_without_the_right_of_a_match() -> R {
+    let a = app().await?;
+    let doc = report(&a, LabRow::new("Sodio", "141", "mmol/L", "136 - 145")).await?;
+    alex_on_carmen(&a, &PLAIN).await?;
+    let token = ownhealth_auth::tokens::create_token(
+        &mut *a.conn().await?,
+        &ownhealth_auth::tokens::TokenIn {
+            user_id: a.family.user("alex"),
+            label: "synthetic-proposal-check",
+            profile_ids: vec![a.family.profile("carmen")],
+            scopes: all_scopes()
+                .into_iter()
+                .filter(|scope| scope != "read:sensitive")
+                .collect(),
+            default_profile: None,
+            days: 30,
+            identity_mode: "full",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?
+    .plaintext;
+    let row = json!({"name": "Ferritina", "value": "150", "unit": "ng/mL", "date": "2026-05-05", "page": 1});
+    let args = |id: Uuid| {
+        json!({"profile": "carmen", "kind": "observations", "request_id": id,
+               "payload": {"doc_id": doc, "rows": [row]}})
+    };
+    let mut seen = Vec::new();
+    for matched in [false, true] {
+        if matched {
+            stored_ferritin(&a, &["mental_health"]).await?;
+        }
+        let request = Uuid::new_v4();
+        let first = propose(&a, &token, &args(request)).await?;
+        let (item, stored): (Uuid, Value) = sqlx::query_as(
+            "select id, payload from review_item where kind = 'agent_proposal' order by created_at desc, id limit 1",
+        )
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert_eq!(
+            stored["rows"][0].get("hidden_checks").is_some(),
+            matched,
+            "the stored row keeps the match: {stored}"
+        );
+        let waiting = propose(&a, &token, &args(request)).await?;
+        let card = async |scopes: &[&str]| -> anyhow::Result<String> {
+            alex_on_carmen(&a, scopes).await?;
+            let (status, card) = a.get("alex", &format!("/review/{item}")).await?;
+            assert_eq!(status, StatusCode::OK, "matched {matched}: {card}");
+            Ok(json!([card["status"], card["reasons"], card["payload"]["rows"]]).to_string())
+        };
+        let told = card(&SENSITIVE).await?;
+        assert_eq!(
+            told.contains("\"duplicate\""),
+            matched,
+            "who may read it is told: {told}"
+        );
+        let plain = card(&PLAIN).await?;
+        let (status, body) = a.get("alex", &format!("/documents/{doc}/file")).await?;
+        assert_eq!(status, StatusCode::OK, "matched {matched}: {body}");
+
+        let (status, body) = a
+            .post("alex", &format!("/review/{item}/reject"), Some(json!({})))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "matched {matched}: {body}");
+        let decided = propose(&a, &token, &args(request)).await?;
+        assert_eq!(decided["review_status"], json!("rejected"), "{decided}");
+        let rejected = card(&PLAIN).await?;
+        let (status, body) = a.get("alex", &format!("/documents/{doc}/file")).await?;
+        assert_eq!(status, StatusCode::OK, "matched {matched}, rejected: {body}");
+        let answers = [first, waiting, decided].map(|answer| answer.to_string());
+        seen.push((answers, [plain, rejected]));
+    }
+    assert_eq!(seen[0], seen[1], "the agent or the card tells of the match");
     Ok(())
 }
