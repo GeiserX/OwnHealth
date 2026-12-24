@@ -311,13 +311,32 @@ impl SourceGate for BrowserSources<'_> {
         ids: &'a [String],
         purpose: SourceUse,
     ) -> BoxFuture<'a, ownhealth_core::Result<HashSet<String>>> {
-        Box::pin(async move {
-            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-            match purpose {
-                SourceUse::Read => super::core::visible_sources_recorded(conn, self.0, &ids).await,
-                SourceUse::Write => super::core::own_sources(conn, self.0, &ids).await,
-            }
-        })
+        Box::pin(self.check(conn, ids, purpose, false))
+    }
+
+    fn records<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        ids: &'a [String],
+        purpose: SourceUse,
+    ) -> BoxFuture<'a, ownhealth_core::Result<HashSet<String>>> {
+        Box::pin(self.check(conn, ids, purpose, true))
+    }
+}
+
+impl BrowserSources<'_> {
+    async fn check(
+        &self,
+        conn: &mut PgConnection,
+        ids: &[String],
+        purpose: SourceUse,
+        records: bool,
+    ) -> ownhealth_core::Result<HashSet<String>> {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        match purpose {
+            SourceUse::Read => super::core::visible_sources_recorded(conn, self.0, &ids, records).await,
+            SourceUse::Write => super::core::own_sources(conn, self.0, &ids, records).await,
+        }
     }
 }
 

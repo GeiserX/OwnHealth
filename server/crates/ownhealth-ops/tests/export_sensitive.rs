@@ -2023,3 +2023,65 @@ async fn a_note_on_a_sensitive_value_stays_out_of_an_export_without_read_sensiti
     }
     Ok(())
 }
+
+/// A sensitive note typed with an ordinary value stays out alone: the value and its other notes stay (#624).
+#[tokio::test]
+async fn a_sensitive_note_takes_no_other_note_of_its_value_out_of_an_export() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let value = result(&e, &mut c, "Synthetic ordinary result", "1", &[]).await?;
+    let src: String = sqlx::query_scalar("select src_id from observation where id = $1")
+        .bind(value)
+        .fetch_one(&mut *c)
+        .await?;
+    let note = |body: &str, labels: &[&str]| {
+        json!({"id": Uuid::new_v4(), "kind": "journal", "author_kind": "person", "attach_to": src, "body": body,
+               "sensitivity": labels, "status": "current", "recorded_at": "2026-05-02T10:00:00Z"})
+    };
+    let mut typed = note("Synthetic secret typed note", &["mental_health"]);
+    typed["src_id"] = json!(src);
+    e.row(&mut c, "note", typed).await?;
+    e.row(&mut c, "note", note("Synthetic plain note", &[])).await?;
+    drop(c);
+    let reach = e.guardian(&PLAIN).await?;
+    let all = text(&e.archive(reach).await?);
+    assert!(all.contains("Synthetic ordinary result") && all.contains("Synthetic plain note"));
+    assert!(!all.contains("Synthetic secret typed note"));
+    Ok(())
+}
+
+/// The archive of a minor with a withheld finding and a note on it equals the one without both (#624).
+#[tokio::test]
+async fn a_note_on_a_withheld_finding_leaves_no_trace_in_an_export_of_a_minor() -> R {
+    let mut e = Env::new().await?;
+    e.pid = e.family.profile("lucia");
+    let open: Vec<Finding> = FINDINGS.into_iter().filter(|f| f.1 == "GENEOPEN").collect();
+    genome_with(&e, &open).await?;
+    let reach = e.guardian(&[&PLAIN[..], &["read:sensitive"]].concat()).await?;
+    let before = [e.archive(reach).await?, e.archive(ExportReach::FULL).await?];
+
+    let mut c = e.db.pool.acquire().await?;
+    let dataset: Uuid = sqlx::query_scalar("select id from genome_dataset where profile_id = $1")
+        .bind(e.pid)
+        .fetch_one(&mut *c)
+        .await?;
+    let finding = json!({"dataset_id": dataset, "fact_id": "f_00000000000000aa", "category": "risk",
+        "gene": "GENESYNTH", "evidence": "E1", "confidence": "high", "adult_onset": true, "fact": {}});
+    let finding = e.row(&mut c, "genome_finding", finding).await?;
+    let src: String = sqlx::query_scalar("select src_id from genome_finding where id = $1")
+        .bind(finding)
+        .fetch_one(&mut *c)
+        .await?;
+    let note = json!({"kind": "journal", "author_kind": "person", "attach_to": src, "body": "GENESYNTH-NOTE"});
+    e.row(&mut c, "note", note).await?;
+    drop(c);
+    let after = [e.archive(reach).await?, e.archive(ExportReach::FULL).await?];
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!(
+            difference(before, after),
+            Vec::<String>::new(),
+            "the finding or its note shows"
+        );
+    }
+    Ok(())
+}
