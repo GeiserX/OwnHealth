@@ -15,6 +15,7 @@
 //! | 7 | A held mail's `quarantine_item` row, for its release (`quarantine::lock_held`) |
 //! | 8 | Record-writer advisory locks, by profile and record table ([`lock_record_writers`]) |
 //! | 9 | Saved record versions (`observation`, `condition`, `appointment` and the other record tables): an archive batch's citation links (`archive::link_many`), a correction's old version (`lifecycle::lock_current`) |
+//! | 10 | `note` rows, after the result they are written on (`notes::lock_note_value`, `notes::move_value_notes`) |
 //!
 //! A path never waits for a lock of a lower step while it holds one of a higher step, and within a
 //! step it takes rows in key order. The order a path writes in, or answers in, is its own: a bulk
@@ -101,7 +102,11 @@
 //! under its dataset lock. Source, dataset, study and review-item rows do not close the order (see
 //! `Rank::closes_the_order`). Step 9 rows are taken outside this file and not recorded: a path that
 //! saves a version of a record it locked (a correction) takes the writer lock of its table first, so
-//! it never waits for that lock while it holds a row an archive batch waits for.
+//! it never waits for that lock while it holds a row an archive batch waits for. A correction of a result
+//! takes the documents its new version names before that row too
+//! (`review_locks::lock_correction_documents`): a move of one holds it and waits for the row. A
+//! re-derivation does the same for every result it reads, after their profiles
+//! (`review_locks::lock_rederived_documents`).
 
 use std::collections::{BTreeMap, BTreeSet};
 

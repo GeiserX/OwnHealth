@@ -2669,9 +2669,38 @@ async fn a_correction_on_the_biomarkers_page_keeps_the_values_notes() -> R {
     .await?;
     let new_src = fixed["src"].as_str().unwrap_or_default().to_string();
     assert!(!new_src.is_empty(), "{fixed}");
-    assert!(
-        attached.contains(&new_src),
-        "the corrected value keeps its note: {attached:?} vs {new_src}"
+    assert_eq!(attached, [new_src], "one current note, on the corrected value");
+
+    // a second correction moves it again, and its history still reaches the note as first written
+    let (s, again) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic noted marker", "value": "4,4", "unit": "mg/dL",
+            "effective_at": "2026-03-02", "corrects": fixed["id"], "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{again}");
+    let history: Vec<(Option<String>, String)> = sqlx::query_as(
+        "with recursive version as ( \
+           select id, supersedes, attach_to, status, 0 as depth from note \
+           where body = 'synthetic note kept through a correction' and status = 'current' \
+           union all select n.id, n.supersedes, n.attach_to, n.status, v.depth + 1 \
+           from note n join version v on n.id = v.supersedes) \
+         select attach_to, status from version order by depth",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    let on = |value: &Value| value["src"].as_str().map(str::to_owned);
+    assert_eq!(
+        history,
+        [
+            (on(&again), "current".to_owned()),
+            (on(&fixed), "superseded".to_owned()),
+            (on(&first), "superseded".to_owned()),
+        ]
     );
     Ok(())
 }
@@ -2770,7 +2799,7 @@ async fn a_correction_keeps_the_title_links_citations_and_quotes_of_a_note() -> 
                    from note_source c where c.note_id = n.id), \
          'quotes', (select jsonb_agg(to_jsonb(q) - 'id' - 'note_id' - 'created_at' order by q.position) \
                     from note_quote q where q.note_id = n.id)) \
-         from note n where n.body = 'synthetic full note' and n.attach_to = $1 and n.status = 'current'";
+         from note n where n.body = 'synthetic full note' and n.attach_to = $1";
     let original: Value = sqlx::query_scalar(whole).bind(&first_src).fetch_one(pool).await?;
     let kept: Value = sqlx::query_scalar(whole)
         .bind(fixed["src"].as_str())
@@ -2780,6 +2809,11 @@ async fn a_correction_keeps_the_title_links_citations_and_quotes_of_a_note() -> 
     assert_eq!(original["cites"].as_array().map(Vec::len), Some(2), "{original}");
     assert_eq!(original["quotes"][0]["quoted_text"], "synthetic excerpt", "{original}");
     assert_eq!(kept, original, "the corrected value keeps the whole note");
+    let current: Vec<Option<String>> =
+        sqlx::query_scalar("select attach_to from note where body = 'synthetic full note' and status = 'current'")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(current, [fixed["src"].as_str().map(str::to_owned)]);
     Ok(())
 }
 
@@ -13176,4 +13210,281 @@ async fn encounter_status(a: &App, id: &str) -> anyhow::Result<String> {
             .fetch_one(&a.rt.pool)
             .await?,
     )
+}
+
+/// Issue 593: the texts that print no unit, as every other reader takes them.
+const NO_UNIT: [&str; 3] = ["-", "--", "."];
+
+/// Queue `name` of `category`, 70 in `printed` with the code `ucum`, for a person to review.
+async fn queue_typed_unit(
+    a: &App,
+    category: &str,
+    name: &str,
+    printed: Option<&str>,
+    ucum: Option<&str>,
+) -> anyhow::Result<Uuid> {
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+    let pid = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    Ok(create_item(
+        &mut conn,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(pid),
+            kind: "candidate_row".into(),
+            payload: json!({
+                "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
+                    profile_id: Some(pid),
+                    ..ownhealth_core::provenance::SrcIn::new("manual")
+                })?,
+                "observation": {
+                    "profile_id": pid, "category": category, "printed_name": name, "printed_value": "70",
+                    "value_num": "70", "printed_unit": printed, "unit_ucum": ucum,
+                    "alias_group": "synthetic_593", "derivation_version": "test", "effective_at": AT18,
+                }
+            }),
+            ..Default::default()
+        },
+    )
+    .await?)
+}
+
+/// What is wrong with the unit `row` stored after a placeholder was typed as its code.
+fn placeholder_faults(what: &str, row: &ownhealth_core::observations::Observation, printed: &str) -> Vec<String> {
+    let absent = |u: Option<&str>| u.is_some_and(|u| NO_UNIT.contains(&u.trim()));
+    let carried = row.basis().and_then(|b| b.carried_ucum.clone());
+    let mut faults = Vec::new();
+    if absent(row.unit_ucum.as_deref()) {
+        faults.push(format!("{what}: unit_ucum is {:?}", row.unit_ucum));
+    }
+    if absent(carried.as_deref()) {
+        faults.push(format!("{what}: carried_ucum is {carried:?}"));
+    }
+    if row.printed_unit.as_deref() != Some(printed) {
+        faults.push(format!(
+            "{what}: printed_unit {printed:?} became {:?}",
+            row.printed_unit
+        ));
+    }
+    faults
+}
+
+/// Accept `item` with `edits`: the stored row, or the refusal as a fault.
+async fn accept_typed_unit(
+    a: &App,
+    item: Uuid,
+    name: &str,
+    edits: Value,
+) -> anyhow::Result<Result<ownhealth_core::observations::Observation, String>> {
+    let (s, out) = post(a, "alex", &format!("/review/{item}/accept"), json!({"edits": edits})).await?;
+    if s != StatusCode::OK {
+        return Ok(Err(format!("{name}: answered {s}: {out}")));
+    }
+    Ok(Ok(current_by_name(a, name).await?))
+}
+
+#[tokio::test]
+async fn i593_a_placeholder_typed_alone_is_no_unit() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let mut faults = Vec::new();
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic alone {i}");
+        let item = queue_typed_unit(&a, "vital-signs", &name, Some("kg"), Some("kg")).await?;
+        match accept_typed_unit(&a, item, &name, json!({"unit_ucum": code})).await? {
+            Ok(row) => faults.extend(placeholder_faults(&format!("alone {code}"), &row, "kg")),
+            Err(refused) => faults.push(refused),
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn i593_a_placeholder_typed_beside_a_display_unit_is_no_code() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let mut faults = Vec::new();
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic beside {i}");
+        let item = queue_typed_unit(&a, "vital-signs", &name, Some("g"), Some("g")).await?;
+        match accept_typed_unit(&a, item, &name, json!({"printed_unit": "kg", "unit_ucum": code})).await? {
+            Ok(row) => faults.extend(placeholder_faults(&format!("beside {code}"), &row, "kg")),
+            Err(refused) => faults.push(refused),
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn i593_a_placeholder_typed_on_a_received_result_keeps_its_unit() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let mut faults = Vec::new();
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic received {i}");
+        let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+            {"resource": {"resourceType": "Patient", "id": "alex-rivera", "name": [{"text": "Alex Rivera"}],
+                          "birthDate": "2008-12-07"}},
+            {"resource": {"resourceType": "Observation", "id": format!("i593-{i}"), "status": "final",
+                "category": [{"coding": [{"code": "vital-signs"}]}], "code": {"text": name},
+                "subject": {"reference": "Patient/alex-rivera"}, "effectiveDateTime": AT18,
+                "valueQuantity": {"value": 70, "unit": "kg", "system": "http://unitsofmeasure.org", "code": "kg"}}}
+        ]});
+        let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+        let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+        {
+            let mut conn = a.rt.pool.acquire().await?;
+            let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("profile"))?;
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, &format!("i593-{i}"), "FHIR")
+                .await?;
+            tx.commit().await?;
+        }
+        let item: Uuid = sqlx::query_scalar(
+            "select id from review_item where profile_id = $1 and status = 'open' \
+             and payload->'observation'->>'printed_name' = $2",
+        )
+        .bind(pid)
+        .bind(&name)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        match accept_typed_unit(&a, item, &name, json!({"unit_ucum": code})).await? {
+            Ok(row) => faults.extend(placeholder_faults(&format!("received {code}"), &row, "kg")),
+            Err(refused) => faults.push(refused),
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+/// The hand correction has a display unit only: whatever it stores as printed, the code is never one.
+#[tokio::test]
+async fn i593_a_placeholder_in_a_hand_correction_is_no_code() -> R {
+    let a = app().await?;
+    let mut faults = Vec::new();
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic corrected {i}");
+        let body = json!({"name": name, "value": "70", "unit": "kg", "date": "2026-03-01", "category": "vital-signs"});
+        let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body.clone()).await?;
+        assert_eq!(s, StatusCode::CREATED, "{first}");
+        let edit = merge(&body, json!({"unit": code, "corrects": first["id"], "reason": "typo"}));
+        let (s, out) = post(&a, "alex", "/profiles/alex/manual-observations", edit).await?;
+        assert_eq!(s, StatusCode::CREATED, "{out}");
+        let row = current_by_name(&a, &name).await?;
+        // the person typed this text as the printed unit: only the codes are checked
+        faults.extend(placeholder_faults(&format!("corrected {code}"), &row, code));
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+/// A valid code typed on a vital sign is stored, an explicit null clears the unit, and a laboratory
+/// result refuses a placeholder as a code it cannot read.
+#[tokio::test]
+async fn i593_a_valid_code_a_null_and_a_lab_result_are_read_as_before() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let mut stored = Vec::new();
+    for (name, code) in [("Synthetic valid", json!("kg")), ("Synthetic cleared", Value::Null)] {
+        let item = queue_typed_unit(&a, "vital-signs", name, Some("g"), Some("g")).await?;
+        let row = accept_typed_unit(&a, item, name, json!({"unit_ucum": code}))
+            .await?
+            .map_err(anyhow::Error::msg)?;
+        stored.push((row.unit_ucum, row.printed_unit));
+    }
+    assert_eq!(stored, [(Some("kg".into()), Some("kg".into())), (None, None)]);
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic lab {i}");
+        let item = queue_typed_unit(&a, "laboratory", &name, Some("mg/dL"), Some("mg/dL")).await?;
+        let (s, out) = post(
+            &a,
+            "alex",
+            &format!("/review/{item}/accept"),
+            json!({"edits": {"unit_ucum": code}}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{code}: {out}");
+        assert!(out.to_string().contains("is not a UCUM unit we read"), "{code}: {out}");
+    }
+    Ok(())
+}
+
+/// An item queued with a placeholder as its code, before the import read one as no code: however it
+/// is accepted, it stores what an item queued with no code stores.
+#[tokio::test]
+async fn i593_an_item_queued_with_a_placeholder_code_is_stored_as_one_with_none() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let edits = [
+        json!({}),
+        json!({"unit_ucum": "-"}),
+        json!({"unit_ucum": null}),
+        json!({"unit_ucum": ""}),
+        json!({"printed_unit": "g", "unit_ucum": "-"}),
+    ];
+    let mut faults = Vec::new();
+    for (i, edit) in edits.into_iter().enumerate() {
+        let mut rows = Vec::new();
+        for (queued, code) in [("placeholder", Some("-")), ("no code", None)] {
+            let name = format!("Synthetic queued {i} {queued}");
+            let item = queue_typed_unit(&a, "vital-signs", &name, Some("kg"), code).await?;
+            let row = accept_typed_unit(&a, item, &name, edit.clone())
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            rows.push((
+                row.printed_unit,
+                row.unit_ucum,
+                row.ref_basis,
+                row.fhir["valueQuantity"].clone(),
+            ));
+        }
+        let printed = edit["printed_unit"].as_str().unwrap_or("kg");
+        if rows[0] != rows[1] || rows[0].0.as_deref() != Some(printed) || rows[0].1.is_some() {
+            faults.push(format!("{edit}: {rows:?}"));
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+/// A row stored with a placeholder as its code: a correction that keeps its value and unit does not
+/// copy the placeholder to the new version.
+#[tokio::test]
+async fn i593_a_correction_does_not_copy_a_stored_placeholder_code() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let mut faults = Vec::new();
+    for (i, code) in NO_UNIT.iter().enumerate() {
+        let name = format!("Synthetic stored {i}");
+        let old = commit_observation(
+            &mut *a.rt.pool.acquire().await?,
+            &ObservationIn::from_json(json!({
+                "profile_id": a.family.profile("alex"), "category": "vital-signs", "printed_name": name,
+                "printed_value": "70", "value_num": "70", "printed_unit": "kg", "unit_ucum": code,
+                "alias_group": ownhealth_normalize::resolve::unmapped_group(&ownhealth_normalize::tables::fold(&name), None),
+                "derivation_version": "test", "effective_at": AT18
+            }))?,
+            &SrcRef::New(SrcIn::manual(None)),
+            CommitOptions::new("person"),
+        )
+        .await?;
+        let edit = json!({"name": name, "value": "70", "unit": "kg", "date": "2026-03-01",
+                          "category": "vital-signs", "corrects": old.id, "reason": "typo"});
+        let (s, out) = post(&a, "alex", "/profiles/alex/manual-observations", edit).await?;
+        assert_eq!(s, StatusCode::CREATED, "{out}");
+        let row = current_by_name(&a, &name).await?;
+        assert_ne!(row.id, old.id);
+        faults.extend(placeholder_faults(&format!("stored {code}"), &row, "kg"));
+        if row.fhir["valueQuantity"]["code"] == json!(code) {
+            faults.push(format!("stored {code}: exported as {}", row.fhir["valueQuantity"]));
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
 }

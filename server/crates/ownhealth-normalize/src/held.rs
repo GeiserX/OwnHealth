@@ -124,6 +124,35 @@ pub async fn show_held_judgement<R: ResultReader>(
     Ok(())
 }
 
+/// The range the card of a waiting result shows `reader`, when it hides the one accepting it now would store
+/// ([`show_held_judgement`]). None when it shows that one, or holds no single result.
+pub async fn hidden_card_range<R: ResultReader>(
+    conn: &mut PgConnection,
+    reader: &R,
+    payload: &Value,
+) -> Result<Option<Value>> {
+    let Some(mut payload) = payload.as_object().cloned() else {
+        return Ok(None);
+    };
+    if !payload.get("observation").is_some_and(Value::is_object) {
+        return Ok(None);
+    }
+    // the range alone: no check is shown, so none is read
+    review::settle_legacy_checks(&mut payload);
+    payload.shift_remove("checks");
+    let mut item = Map::from_iter([("payload".to_string(), Value::Object(payload))]);
+    let mut stored = item.clone();
+    show_held_judgement(&mut *conn, Some(reader), &mut item).await?;
+    show_held_judgement(&mut *conn, None::<&R>, &mut stored).await?;
+    let range = |item: &Map<String, Value>| {
+        let shown = &item["payload"]["observation"];
+        json!({"ref_low": shown["ref_low"], "ref_high": shown["ref_high"],
+            "printed_ref_range": shown["printed_ref_range"]})
+    };
+    let shown = range(&item);
+    Ok((shown != range(&stored)).then_some(shown))
+}
+
 /// What the results of one item leave of its reasons once range checks are withheld from a reviewer:
 /// the reasons only a withheld range check gave (`dropped`), those another failed check gives
 /// (`kept`), whether one of those failed at all, and the reasons of the checks added for this reviewer.

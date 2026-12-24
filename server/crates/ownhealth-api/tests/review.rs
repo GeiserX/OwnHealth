@@ -3230,6 +3230,604 @@ async fn review_lock_order_agent_accept_and_document_move() -> R {
     Ok(())
 }
 
+/// Issue 571: a hand correction of a result and a move of its document both finish. The move is paused
+/// with its locks on both profiles and the document, before it withdraws the result.
+#[tokio::test]
+async fn review_lock_order_manual_correction_and_document_move() -> R {
+    let a = app().await?;
+    let (source, destination) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let actor = a.family.user("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
+    setup.commit().await?;
+    let stored = stored_from(&a, source, document).await?;
+    let body = json!({"name": "Colesterol LDL", "value": "79", "unit": "mg/dL", "date": "2026-09-14",
+                      "corrects": stored, "reason": "typo"});
+
+    let mut moving = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *moving)
+        .await?;
+    sqlx::query("select id from profile where id = any($1) order by id for share")
+        .bind(&[source, destination][..])
+        .execute(&mut *moving)
+        .await?;
+    let mover: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
+        .bind(document)
+        .fetch_one(&mut *moving)
+        .await?;
+    let correcting = a.post("alex", "/profiles/alex/manual-observations", Some(body));
+    let moving = async {
+        wait_for_review_lock(&a.rt.pool, mover, None).await?;
+        let moved = ownhealth_ingest_pdf::assign_document_as_system(
+            &mut moving,
+            &a.rt.blobs,
+            document,
+            destination,
+            actor,
+            None,
+        )
+        .await;
+        if moved.is_ok() {
+            moving.commit().await?;
+        } else {
+            moving.rollback().await?;
+        }
+        Ok::<_, anyhow::Error>(moved)
+    };
+    let (corrected, moved) = tokio::join!(correcting, moving);
+    let (moved, (status, body)) = (moved?, corrected?);
+    assert!(
+        moved.is_ok(),
+        "the move failed: {moved:?}; the correction answered {status}: {body}"
+    );
+    // the move withdrew the result, so there is nothing left to correct
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(live_results(&a, document).await?, 0);
+    assert_eq!(owner_of(&a, document).await?, destination);
+    Ok(())
+}
+
+/// A result of `profile` that came from `document`.
+async fn stored_from(a: &App, profile: Uuid, document: Uuid) -> anyhow::Result<Uuid> {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+    let mut c = a.conn().await?;
+    let row = lane_i::obs(profile, "97", json!({"document_id": document}));
+    let src = SrcRef::New(lane_i::manual_src());
+    Ok(commit_observation(&mut c, &row, &src, CommitOptions::new("person"))
+        .await?
+        .id)
+}
+
+async fn live_results(a: &App, document: Uuid) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "select count(*) from observation where document_id = $1 and status in ('current', 'provisional')",
+    )
+    .bind(document)
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+async fn owner_of(a: &App, document: Uuid) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(document)
+        .fetch_one(&a.rt.pool)
+        .await?)
+}
+
+/// Issue 571, the other order: the move waits for a correction that came first, then withdraws the
+/// corrected result as well.
+#[tokio::test]
+async fn review_lock_order_document_move_waits_for_a_correction() -> R {
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
+    let a = app().await?;
+    let (source, destination) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let actor = a.family.user("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
+    setup.commit().await?;
+    let stored = stored_from(&a, source, document).await?;
+
+    let mut correcting = a.rt.pool.begin().await?;
+    let corrector: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *correcting)
+        .await?;
+    let typed = ManualObservation {
+        profile_id: source,
+        user_id: actor,
+        name: "Colesterol LDL",
+        value: "79",
+        unit: Some("mg/dL"),
+        effective_at: chrono::DateTime::parse_from_rfc3339("2026-09-14T08:00:00+00:00")?,
+        note: None,
+        category: None,
+        loinc: None,
+        value_code: None,
+        corrects: Some(stored),
+        reason: Some("typo"),
+    };
+    let corrected = add_manual_observation(&mut correcting, &typed).await?;
+    let moving = async {
+        let mut c = a.conn().await?;
+        let moved =
+            ownhealth_ingest_pdf::assign_document_as_system(&mut c, &a.rt.blobs, document, destination, actor, None)
+                .await;
+        Ok::<_, anyhow::Error>(moved)
+    };
+    let committing = async {
+        let waited = wait_for_review_lock(&a.rt.pool, corrector, None).await;
+        correcting.commit().await?;
+        waited
+    };
+    let (moved, committed) = tokio::join!(moving, committing);
+    committed?;
+    let moved = moved?;
+    assert!(moved.is_ok(), "the move failed: {moved:?}");
+    let status: String = sqlx::query_scalar("select status from observation where id = $1")
+        .bind(corrected.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(status, "retracted");
+    assert_eq!(live_results(&a, document).await?, 0);
+    assert_eq!(owner_of(&a, document).await?, destination);
+    Ok(())
+}
+
+/// Issue 592: a re-derivation and a move of the document of a result it replaces both finish. The move
+/// is paused with its locks on both profiles and the document, before it withdraws the result.
+#[tokio::test]
+async fn review_lock_order_rederivation_and_document_move() -> R {
+    let a = app().await?;
+    let (source, destination) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let actor = a.family.user("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
+    setup.commit().await?;
+    stored_from(&a, source, document).await?;
+
+    let mut moving = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *moving)
+        .await?;
+    sqlx::query("select id from profile where id = any($1) order by id for share")
+        .bind(&[source, destination][..])
+        .execute(&mut *moving)
+        .await?;
+    let mover: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
+        .bind(document)
+        .fetch_one(&mut *moving)
+        .await?;
+    let rederiving = async {
+        let mut tx = a.rt.pool.begin().await?;
+        let changed = ownhealth_normalize::rederive(&mut tx, Some(source), None).await;
+        if changed.is_ok() {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok::<_, anyhow::Error>(changed)
+    };
+    let moving = async {
+        wait_for_review_lock(&a.rt.pool, mover, None).await?;
+        let moved = ownhealth_ingest_pdf::assign_document_as_system(
+            &mut moving,
+            &a.rt.blobs,
+            document,
+            destination,
+            actor,
+            None,
+        )
+        .await;
+        if moved.is_ok() {
+            moving.commit().await?;
+        } else {
+            moving.rollback().await?;
+        }
+        Ok::<_, anyhow::Error>(moved)
+    };
+    let (changed, moved) = tokio::join!(rederiving, moving);
+    let (moved, changed) = (moved?, changed?);
+    assert!(
+        moved.is_ok() && changed.is_ok(),
+        "one of the two failed; the move: {moved:?}; the re-derivation: {changed:?}"
+    );
+    // the move withdrew the result, so there is nothing left to derive again
+    assert_eq!(changed?, 0);
+    assert_eq!(live_results(&a, document).await?, 0);
+    assert_eq!(owner_of(&a, document).await?, destination);
+    Ok(())
+}
+
+/// Issue 592, the other order: the move waits for a re-derivation that came first, then withdraws the
+/// result it stored as well.
+#[tokio::test]
+async fn review_lock_order_document_move_waits_for_a_rederivation() -> R {
+    let a = app().await?;
+    let (source, destination) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let actor = a.family.user("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
+    setup.commit().await?;
+    stored_from(&a, source, document).await?;
+
+    let mut rederiving = a.rt.pool.begin().await?;
+    let rederiver: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *rederiving)
+        .await?;
+    // the stored result is replaced, so a re-derivation needs its document
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut rederiving, Some(source), None).await?,
+        1
+    );
+    let moving = async {
+        let mut c = a.conn().await?;
+        let moved =
+            ownhealth_ingest_pdf::assign_document_as_system(&mut c, &a.rt.blobs, document, destination, actor, None)
+                .await;
+        Ok::<_, anyhow::Error>(moved)
+    };
+    let committing = async {
+        let waited = wait_for_review_lock(&a.rt.pool, rederiver, None).await;
+        rederiving.commit().await?;
+        waited
+    };
+    let (moved, committed) = tokio::join!(moving, committing);
+    committed?;
+    let moved = moved?;
+    assert!(moved.is_ok(), "the move failed: {moved:?}");
+    assert_eq!(live_results(&a, document).await?, 0);
+    assert_eq!(owner_of(&a, document).await?, destination);
+    Ok(())
+}
+
+/// A move of a document that only cites a result does not wait for that result, so a correction and a
+/// re-derivation that wait for the document's lock get it when the move ends.
+async fn cited_document_moves_while_a_result_is_replaced(rederive: bool) -> R {
+    let a = app().await?;
+    let (source, destination) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let actor = a.family.user("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
+    let pdf = lane_i::glucose_pdf("LN-CITED");
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &pdf)?;
+    let cited = create_document(
+        &mut setup,
+        &NewDocument::upload(
+            a.family.household_id,
+            Some(source),
+            &sha,
+            "application/pdf",
+            pdf.len() as i64,
+        ),
+    )
+    .await?
+    .id;
+    setup.commit().await?;
+    let stored = stored_from(&a, source, document).await?;
+    let mut c = a.conn().await?;
+    let src: String = sqlx::query_scalar("select src_id from observation where id = $1")
+        .bind(stored)
+        .fetch_one(&mut *c)
+        .await?;
+    ownhealth_core::dedup::link_observation(&mut c, stored, &src, Some(cited)).await?;
+    drop(c);
+
+    let mut moving = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *moving)
+        .await?;
+    sqlx::query("select id from profile where id = any($1) order by id for share")
+        .bind(&[source, destination][..])
+        .execute(&mut *moving)
+        .await?;
+    let mover: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
+        .bind(cited)
+        .fetch_one(&mut *moving)
+        .await?;
+    let replacing = async {
+        if rederive {
+            let mut tx = a.rt.pool.begin().await?;
+            let changed = ownhealth_normalize::rederive(&mut tx, Some(source), None).await?;
+            tx.commit().await?;
+            assert_eq!(changed, 1);
+        } else {
+            let body = json!({"name": "Colesterol LDL", "value": "79", "unit": "mg/dL", "date": "2026-09-14",
+                              "corrects": stored, "reason": "typo"});
+            let (status, body) = a.post("alex", "/profiles/alex/manual-observations", Some(body)).await?;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let moving = async {
+        wait_for_review_lock(&a.rt.pool, mover, None).await?;
+        let moved =
+            ownhealth_ingest_pdf::assign_document_as_system(&mut moving, &a.rt.blobs, cited, destination, actor, None)
+                .await;
+        if moved.is_ok() {
+            moving.commit().await?;
+        } else {
+            moving.rollback().await?;
+        }
+        Ok::<_, anyhow::Error>(moved)
+    };
+    let (replaced, moved) = tokio::join!(replacing, moving);
+    let moved = moved?;
+    assert!(moved.is_ok(), "the move failed: {moved:?}");
+    replaced?;
+    assert_eq!(live_results(&a, document).await?, 1);
+    assert_eq!(owner_of(&a, cited).await?, destination);
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_lock_order_correction_and_move_of_a_cited_document() -> R {
+    cited_document_moves_while_a_result_is_replaced(false).await
+}
+
+#[tokio::test]
+async fn review_lock_order_rederivation_and_move_of_a_cited_document() -> R {
+    cited_document_moves_while_a_result_is_replaced(true).await
+}
+
+/// Issue 592: an alias saved for the household derives several profiles again in one transaction, and
+/// waits for a move of a document of one of them before it takes a result of any.
+#[tokio::test]
+async fn review_lock_order_household_alias_and_document_move() -> R {
+    let a = app().await?;
+    // profiles are derived in id order: the document is on the second of the two, so a run that locked
+    // one profile at a time would hold the first one's result by then
+    let mut order = [("alex", a.family.profile("alex")), ("lucia", a.family.profile("lucia"))];
+    order.sort_by_key(|(_, id)| *id);
+    let [(_, first), (slug, second)] = order;
+    let actor = a.family.user("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, slug).await?;
+    // sharing an alias needs review access to every profile of the household
+    sqlx::query("update profile_grant set role = 'caregiver' where user_id = $1 and profile_id = $2")
+        .bind(actor)
+        .bind(a.family.profile("sam"))
+        .execute(&mut *setup)
+        .await?;
+    let kept = lane_i::obs(first, "101", json!({}));
+    let kept = ownhealth_core::observations::commit_observation(
+        &mut setup,
+        &kept,
+        &ownhealth_core::provenance::SrcRef::New(lane_i::manual_src()),
+        ownhealth_core::observations::CommitOptions::new("person"),
+    )
+    .await?
+    .id;
+    setup.commit().await?;
+    stored_from(&a, second, document).await?;
+
+    let mut moving = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *moving)
+        .await?;
+    sqlx::query("select id from profile where id = any($1) order by id for share")
+        .bind(&[first, second][..])
+        .execute(&mut *moving)
+        .await?;
+    let mover: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
+        .bind(document)
+        .fetch_one(&mut *moving)
+        .await?;
+    let alias = json!({"profile": "alex", "alias": "Synth KDX", "alias_group": "glucose", "lang": "es",
+                       "scope": "household"});
+    let sharing = a.post("alex", "/aliases", Some(alias));
+    let moving = async {
+        wait_for_review_lock(&a.rt.pool, mover, None).await?;
+        let free: Option<Uuid> = sqlx::query_scalar("select id from observation where id = $1 for update skip locked")
+            .bind(kept)
+            .fetch_optional(&a.rt.pool)
+            .await?;
+        let moved =
+            ownhealth_ingest_pdf::assign_document_as_system(&mut moving, &a.rt.blobs, document, first, actor, None)
+                .await;
+        if moved.is_ok() {
+            moving.commit().await?;
+        } else {
+            moving.rollback().await?;
+        }
+        Ok::<_, anyhow::Error>((moved, free))
+    };
+    let (shared, moved) = tokio::join!(sharing, moving);
+    let ((moved, free), (status, body)) = (moved?, shared?);
+    assert!(
+        moved.is_ok() && status == StatusCode::OK,
+        "one of the two failed; the move: {moved:?}; the alias answered {status}: {body}"
+    );
+    assert_eq!(
+        free,
+        Some(kept),
+        "the alias held a result while it waited for a document"
+    );
+    // the move withdrew the second profile's result; the first one's was derived again
+    assert_eq!(body["rederived"], 1, "{body}");
+    assert_eq!(live_results(&a, document).await?, 0);
+    Ok(())
+}
+
+/// Issue 592: a re-derivation takes the profile before its results, as a deletion of the profile does.
+#[tokio::test]
+async fn review_lock_order_rederivation_and_profile_delete() -> R {
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
+    setup.commit().await?;
+    stored_from(&a, profile, document).await?;
+
+    let mut deleting = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *deleting)
+        .await?;
+    let deleter: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
+        .bind(profile)
+        .fetch_one(&mut *deleting)
+        .await?;
+    let rederiving = async {
+        let mut tx = a.rt.pool.begin().await?;
+        let changed = ownhealth_normalize::rederive(&mut tx, Some(profile), None).await;
+        if changed.is_ok() {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok::<_, anyhow::Error>(changed)
+    };
+    let deleting = async {
+        wait_for_review_lock(&a.rt.pool, deleter, None).await?;
+        let deleted = ownhealth_auth::household::delete_profile(&mut deleting, profile)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"));
+        if deleted.is_ok() {
+            deleting.commit().await?;
+        } else {
+            deleting.rollback().await?;
+        }
+        Ok::<_, anyhow::Error>(deleted)
+    };
+    let (changed, deleted) = tokio::join!(rederiving, deleting);
+    let (changed, deleted) = (changed?, deleted?);
+    assert!(
+        deleted.is_ok() && changed.is_ok(),
+        "one of the two failed; the deletion: {deleted:?}; the re-derivation: {changed:?}"
+    );
+    assert_eq!(changed?, 0);
+    assert_eq!(count(&a, "observation", profile).await?, 0);
+    Ok(())
+}
+
+/// Issue 592: a result stored after a re-derivation locked its documents can name one it does not hold.
+/// The run stops and stores nothing, and the next one derives both results.
+#[tokio::test]
+async fn review_lock_order_rederivation_stops_at_a_result_with_a_new_document() -> R {
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let queued = create_item(
+        &mut setup,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(profile),
+            kind: "candidate_row".into(),
+            payload: json!({"archive_pdf": true}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    let kept = lane_i::obs(profile, "101", json!({"day": "2026-08-03"}));
+    ownhealth_core::observations::commit_observation(
+        &mut setup,
+        &kept,
+        &ownhealth_core::provenance::SrcRef::New(lane_i::manual_src()),
+        ownhealth_core::observations::CommitOptions::new("person"),
+    )
+    .await?;
+    setup.commit().await?;
+
+    // the run waits for a queued archive row, which it takes after its documents
+    let mut deciding = a.rt.pool.begin().await?;
+    let decider: i32 = sqlx::query_scalar("select pg_backend_pid() from review_item where id = $1 for update")
+        .bind(queued)
+        .fetch_one(&mut *deciding)
+        .await?;
+    let rederiving = async {
+        let mut tx = a.rt.pool.begin().await?;
+        let changed = ownhealth_normalize::rederive(&mut tx, Some(profile), None).await;
+        tx.rollback().await?;
+        Ok::<_, anyhow::Error>(changed)
+    };
+    let arriving = async {
+        wait_for_review_lock(&a.rt.pool, decider, None).await?;
+        let mut tx = a.rt.pool.begin().await?;
+        let (document, _) = lab_document(&mut tx, &a, "alex").await?;
+        tx.commit().await?;
+        stored_from(&a, profile, document).await?;
+        sqlx::query("update review_item set status = 'rejected' where id = $1")
+            .bind(queued)
+            .execute(&mut *deciding)
+            .await?;
+        deciding.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (changed, arrived) = tokio::join!(rederiving, arriving);
+    arrived?;
+    let changed = changed?;
+    assert!(
+        matches!(&changed, Err(ownhealth_core::Error::Lifecycle(why)) if why.contains("new results arrived")),
+        "{changed:?}"
+    );
+    let mut tx = a.rt.pool.begin().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(profile), None).await?, 2);
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Issue 592: a run over every profile locks those with results. A result typed later for another profile
+/// stops it as well: storing the replacement would wait for a deletion of that profile.
+#[tokio::test]
+async fn review_lock_order_rederivation_of_every_profile_stops_at_a_new_profile() -> R {
+    let a = app().await?;
+    let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let mut setup = a.rt.pool.begin().await?;
+    let queued = create_item(
+        &mut setup,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(alex),
+            kind: "candidate_row".into(),
+            payload: json!({"archive_pdf": true}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    setup.commit().await?;
+
+    let mut deciding = a.rt.pool.begin().await?;
+    let decider: i32 = sqlx::query_scalar("select pg_backend_pid() from review_item where id = $1 for update")
+        .bind(queued)
+        .fetch_one(&mut *deciding)
+        .await?;
+    let rederiving = async {
+        let mut tx = a.rt.pool.begin().await?;
+        let changed = ownhealth_normalize::rederive(&mut tx, None, None).await;
+        tx.rollback().await?;
+        Ok::<_, anyhow::Error>(changed)
+    };
+    let typing = async {
+        wait_for_review_lock(&a.rt.pool, decider, None).await?;
+        let mut tx = a.rt.pool.begin().await?;
+        ownhealth_core::observations::commit_observation(
+            &mut tx,
+            &lane_i::obs(lucia, "101", json!({})),
+            &ownhealth_core::provenance::SrcRef::New(lane_i::manual_src()),
+            ownhealth_core::observations::CommitOptions::new("person"),
+        )
+        .await?;
+        tx.commit().await?;
+        sqlx::query("update review_item set status = 'rejected' where id = $1")
+            .bind(queued)
+            .execute(&mut *deciding)
+            .await?;
+        deciding.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (changed, typed) = tokio::join!(rederiving, typing);
+    typed?;
+    let changed = changed?;
+    assert!(
+        matches!(&changed, Err(ownhealth_core::Error::Lifecycle(why)) if why.contains("new results arrived")),
+        "{changed:?}"
+    );
+    Ok(())
+}
+
 async fn delete_profile_during_review_change(action: &str, imaging: bool, direct: bool) -> R {
     let a = app().await?;
     let profile = a.family.profile("alex");
@@ -6414,8 +7012,24 @@ fn told_matches(card: &Value) -> Vec<Value> {
 
 /// Issue 551: a report of 5 May for Carmen, imported as it is or as the original of an archive.
 async fn carmen_report(a: &App, glucose: &str, archive: bool) -> anyhow::Result<Uuid> {
+    use ownhealth_core::demo_pdf::LabRow;
+    let rows = vec![
+        LabRow::new("Ferritina", "150", "ng/mL", "10 - 291"),
+        LabRow::new("Glucosa", glucose, "mg/dL", "70 - 110"),
+        LabRow::new("Creatinina", "0,95", "mg/dL", "0,70 - 1,30"),
+    ];
+    carmen_report_of(a, "LN-551", rows, archive).await
+}
+
+/// A report of 5 May for Carmen that holds `rows`.
+async fn carmen_report_of(
+    a: &App,
+    report_id: &str,
+    rows: Vec<ownhealth_core::demo_pdf::LabRow>,
+    archive: bool,
+) -> anyhow::Result<Uuid> {
     use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
     let carmen = a.family.profile("carmen");
     let (pdf, _) = lab_report_pdf(&LabReport {
         lab: "LabNorte",
@@ -6423,12 +7037,8 @@ async fn carmen_report(a: &App, glucose: &str, archive: bool) -> anyhow::Result<
         patient: "ORTEGA, CARMEN",
         birth: "30/01/1955",
         collected: "05/05/2026",
-        report_id: "LN-551",
-        pages: vec![vec![
-            LabRow::new("Ferritina", "150", "ng/mL", "10 - 291"),
-            LabRow::new("Glucosa", glucose, "mg/dL", "70 - 110"),
-            LabRow::new("Creatinina", "0,95", "mg/dL", "0,70 - 1,30"),
-        ]],
+        report_id,
+        pages: vec![rows],
     });
     let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), &pdf)?;
     let mut tx = a.rt.pool.begin().await?;
@@ -6572,6 +7182,378 @@ async fn an_imported_row_tells_of_a_match_only_to_who_may_read_it() -> R {
     for (scopes, told) in [(&lab[..], 0), (&full[..], 1)] {
         let card = shown(scopes, creatinine_row).await?;
         assert_eq!(told_matches(&card).len(), told, "{card}");
+    }
+    Ok(())
+}
+
+/// A transaction that may edit stored results in place, to set up what an import or a person left there.
+async fn editing_stored(a: &App) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = a.rt.pool.begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// What Alex may see of the second of two reports of 5 May for Carmen (issue 560).
+struct SecondReport {
+    app: App,
+    doc: Uuid,
+    /// The results of the first report by printed name.
+    stored: Vec<(String, Uuid)>,
+}
+
+/// The rows of a report of 5 May. Every test has another value in the second report (`at` 1), so each row
+/// it shares with an earlier one is held.
+fn day_rows(names: &[&str], at: usize) -> Vec<ownhealth_core::demo_pdf::LabRow> {
+    use ownhealth_core::demo_pdf::LabRow;
+    let row = |name: &&str| match *name {
+        "Ferritina" => LabRow::new(name, ["150", "160"][at], "ng/mL", "10 - 291"),
+        "Glucosa" => LabRow::new(name, ["92", "95"][at], "mg/dL", "70 - 110"),
+        "Creatinina" => LabRow::new(name, ["0,95", "0,85"][at], "mg/dL", "0,70 - 1,30"),
+        "Sodio" => LabRow::new(name, ["141", "139"][at], "mmol/L", "136 - 145"),
+        "Triglicéridos" => LabRow::new(name, ["88", "91"][at], "mg/dL", "< 150"),
+        _ => LabRow::new(name, ["182", "175"][at], "mg/dL", "< 200"),
+    };
+    names.iter().map(row).collect()
+}
+
+/// Imports an earlier report, marks `sensitive` of its results, and drops its sample id unless `has_sample`.
+async fn earlier_report(
+    a: &App,
+    report_id: &str,
+    names: &[&str],
+    sensitive: &[&str],
+    has_sample: bool,
+) -> anyhow::Result<Uuid> {
+    ownhealth_ingest_pdf::register();
+    let doc = carmen_report_of(a, report_id, day_rows(names, 0), false).await?;
+    let stored: i64 =
+        sqlx::query_scalar("select count(*) from observation where document_id = $1 and status = 'current'")
+            .bind(doc)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(stored, names.len() as i64, "the earlier report is stored whole");
+    let mut tx = editing_stored(a).await?;
+    sqlx::query(
+        "update observation set sensitivity = '{mental_health}' where document_id = $1 and printed_name = any($2)",
+    )
+    .bind(doc)
+    .bind(sensitive.iter().map(|name| name.to_string()).collect::<Vec<_>>())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if !has_sample {
+        sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+            .bind(doc)
+            .execute(&a.rt.pool)
+            .await?;
+    }
+    Ok(doc)
+}
+
+impl SecondReport {
+    /// Imports the two reports. They print different sample ids, or the first is stored without one.
+    async fn import(
+        first: &[&str],
+        sensitive: &[&str],
+        second: &[&str],
+        first_has_sample: bool,
+    ) -> anyhow::Result<SecondReport> {
+        let a = app().await?;
+        let earlier = earlier_report(&a, "LN-560-1", first, sensitive, first_has_sample).await?;
+        SecondReport::after(a, earlier, second).await
+    }
+
+    /// Imports the second report after `earlier`.
+    async fn after(a: App, earlier: Uuid, names: &[&str]) -> anyhow::Result<SecondReport> {
+        let stored =
+            sqlx::query_as("select printed_name, id from observation where document_id = $1 order by recorded_at, id")
+                .bind(earlier)
+                .fetch_all(&a.rt.pool)
+                .await?;
+        let doc = carmen_report_of(&a, "LN-560-2", day_rows(names, 1), false).await?;
+        let sample = async |id: Uuid| -> anyhow::Result<Option<String>> {
+            Ok(
+                sqlx::query_scalar("select flags->>'sample_hash' from document where id = $1")
+                    .bind(id)
+                    .fetch_one(&a.rt.pool)
+                    .await?,
+            )
+        };
+        let own = sample(doc).await?;
+        assert!(own.is_some() && own != sample(earlier).await?, "the samples differ");
+        Ok(SecondReport { app: a, doc, stored })
+    }
+
+    /// The card of the second report's row for `name`: its kind, and the stored results it tells of.
+    /// None when Alex is shown no such card.
+    async fn card(&self, scopes: &[&str], name: &str) -> anyhow::Result<Option<(String, Vec<Value>)>> {
+        alex_on_carmen(&self.app, scopes).await?;
+        let items: Vec<(Uuid, String)> = sqlx::query_as(
+            "select id, kind from review_item where document_id = $1 and kind in ('candidate_row', 'amended_report') \
+             and payload->'observation'->>'printed_name' = $2",
+        )
+        .bind(self.doc)
+        .bind(name)
+        .fetch_all(&self.app.rt.pool)
+        .await?;
+        assert_eq!(items.len(), 1, "one held row for {name}: {items:?}");
+        let (id, kind) = items[0].clone();
+        let (s, v) = self.app.get("alex", &format!("/review/{id}")).await?;
+        if s == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        assert_eq!(s, StatusCode::OK, "{v}");
+        Ok(Some((kind, told_matches(&v))))
+    }
+
+    /// The names of the checks on the card of `name` that tell of its stored result, in order.
+    async fn told(&self, scopes: &[&str], name: &str) -> anyhow::Result<Vec<String>> {
+        let (kind, told) = self.card(scopes, name).await?.unwrap_or_default();
+        assert_eq!(kind, "candidate_row", "{name}");
+        let id = self.stored.iter().find(|(stored, _)| stored == name).map(|(_, id)| *id);
+        for check in &told {
+            assert_eq!(ownhealth_normalize::matched_observation(check), id, "{check}");
+        }
+        let mut names: Vec<String> = told
+            .iter()
+            .filter_map(|check| Some(check["name"].as_str()?.to_string()))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    async fn supersedes(&self) -> anyhow::Result<bool> {
+        Ok(
+            sqlx::query_scalar("select supersedes_document is not null from document where id = $1")
+                .bind(self.doc)
+                .fetch_one(&self.app.rt.pool)
+                .await?,
+        )
+    }
+}
+
+/// Issue 560: whether a card tells of an earlier report must not depend on results its reader may not read.
+#[tokio::test]
+async fn a_sensitive_result_does_not_make_an_ordinary_row_tell_of_an_earlier_report() -> R {
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    let second = ["Ferritina", "Glucosa", "Creatinina"];
+
+    // two of three tests are shared, and glucose is the only ordinary one: alone it is one of three
+    let with = SecondReport::import(&["Ferritina", "Glucosa"], &["Ferritina"], &second, true).await?;
+    let without = SecondReport::import(&["Glucosa"], &[], &second, true).await?;
+    assert_eq!(without.told(&lab, "Glucosa").await?, ["conflict"]);
+    assert_eq!(
+        with.told(&lab, "Glucosa").await?,
+        ["conflict"],
+        "the card tells of an earlier report"
+    );
+    // who may read the sensitive result is told of the earlier report on the row it is about
+    assert_eq!(with.told(&full, "Glucosa").await?, ["conflict"]);
+    assert_eq!(with.told(&full, "Ferritina").await?, ["conflict", "edition"]);
+    assert_eq!(with.told(&lab, "Ferritina").await?, Vec::<String>::new());
+
+    // the control: two ordinary results do identify the report, for both readers alike
+    let ordinary = SecondReport::import(&["Ferritina", "Glucosa"], &[], &second, true).await?;
+    for scopes in [&lab[..], &full[..]] {
+        for name in ["Ferritina", "Glucosa"] {
+            assert_eq!(ordinary.told(scopes, name).await?, ["conflict", "edition"], "{name}");
+        }
+    }
+    Ok(())
+}
+
+/// Issue 560, the other way round: sensitive results the second report does not hold must not take the
+/// earlier report off the card of an ordinary row.
+#[tokio::test]
+async fn sensitive_results_do_not_hide_the_earlier_report_of_ordinary_rows() -> R {
+    let lab = ["read:summary", "read:labs"];
+    let extra = ["Sodio", "Triglicéridos", "Colesterol total"];
+    let first = ["Ferritina", "Glucosa", "Sodio", "Triglicéridos", "Colesterol total"];
+    let second = ["Ferritina", "Glucosa", "Creatinina"];
+    let with = SecondReport::import(&first, &extra, &second, true).await?;
+    for name in ["Ferritina", "Glucosa"] {
+        assert_eq!(with.told(&lab, name).await?, ["conflict", "edition"], "{name}");
+    }
+    Ok(())
+}
+
+/// Issue 560 without a sample id on the first report: the second one may amend it, and the kind of the
+/// card and the link between the documents must not tell of a sensitive result either.
+#[tokio::test]
+async fn a_sensitive_result_does_not_make_an_ordinary_row_an_amendment() -> R {
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    let first = ["Ferritina", "Glucosa"];
+    let second = ["Ferritina", "Glucosa", "Creatinina"];
+    let with = SecondReport::import(&first, &["Ferritina"], &second, false).await?;
+    assert_eq!(with.told(&lab, "Glucosa").await?, ["conflict"]);
+    assert!(!with.supersedes().await?);
+    // the sensitive result still gets its amendment, for who may read it
+    assert_eq!(with.card(&lab, "Ferritina").await?, None);
+    let kind = with.card(&full, "Ferritina").await?.map(|(kind, _)| kind);
+    assert_eq!(kind.as_deref(), Some("amended_report"));
+
+    // the control: ordinary results alone identify the report
+    let ordinary = SecondReport::import(&first, &[], &second, false).await?;
+    for name in first {
+        let kind = ordinary.card(&lab, name).await?.map(|(kind, _)| kind);
+        assert_eq!(kind.as_deref(), Some("amended_report"), "{name}");
+    }
+    assert!(ordinary.supersedes().await?);
+    Ok(())
+}
+
+/// Gives `result` the printed range, flag and reading of `like`, as if one report had printed both.
+async fn print_like(a: &App, result: Uuid, like: Uuid) -> R {
+    let mut tx = editing_stored(a).await?;
+    let done = sqlx::query(
+        "update observation o set printed_ref_range = l.printed_ref_range, printed_flag = l.printed_flag, \
+           interpretation = l.interpretation, unit_ucum = l.unit_ucum \
+         from observation l where o.id = $1 and l.id = $2 and l.printed_ref_range is not null",
+    )
+    .bind(result)
+    .bind(like)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert_eq!(done.rows_affected(), 1);
+    Ok(())
+}
+
+/// Issue 560, with one sample id on both reports: a final row equal to an ordinary result is linked to it,
+/// whatever else is on file, and a sensitive provisional result it may confirm waits for who may read it.
+#[tokio::test]
+async fn a_final_row_asks_about_an_equal_sensitive_result_only_who_may_read_it() -> R {
+    let a = app().await?;
+    ownhealth_ingest_pdf::register();
+    let carmen = a.family.profile("carmen");
+    let earlier = carmen_report_of(&a, "LN-560-2", day_rows(&["Glucosa", "Creatinina"], 1), false).await?;
+    let ordinary: Uuid =
+        sqlx::query_scalar("select id from observation where document_id = $1 and printed_name = 'Glucosa'")
+            .bind(earlier)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    // stored with a value of its own first, so that it is not taken for the ordinary one
+    let mut c = a.conn().await?;
+    let hidden = accepted_result(&mut c, carmen, ("Glucosa", "99"), "2026-05-05", true).await?;
+    drop(c);
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query(
+        "update observation o set document_id = $2, status = 'provisional', value_num = l.value_num, \
+           printed_value = l.printed_value from observation l where o.id = $1 and l.id = $3",
+    )
+    .bind(hidden)
+    .bind(earlier)
+    .bind(ordinary)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    print_like(&a, hidden, ordinary).await?;
+
+    let names = ["Ferritina", "Glucosa", "Creatinina"];
+    let doc = carmen_report_of(&a, "LN-560-2", day_rows(&names, 1), false).await?;
+    let linked: Vec<Uuid> = sqlx::query_scalar(
+        "select l.observation_id from observation_link l join observation o on o.id = l.observation_id \
+         where l.document_id = $1 and o.printed_name = 'Glucosa'",
+    )
+    .bind(doc)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(linked, [ordinary], "the row is linked to the ordinary result alone");
+    // the one item of that row is about the sensitive result, and `card` finds no other
+    let report = SecondReport {
+        app: a,
+        doc,
+        stored: Vec::new(),
+    };
+    let old: Vec<Option<Uuid>> =
+        sqlx::query_scalar("select observation_id from review_item where document_id = $1 and kind = 'amended_report'")
+            .bind(doc)
+            .fetch_all(&report.app.rt.pool)
+            .await?;
+    assert_eq!(
+        old,
+        [Some(hidden)],
+        "the sensitive provisional result waits for a person"
+    );
+    assert_eq!(report.card(&["read:summary", "read:labs"], "Glucosa").await?, None);
+    let card = report
+        .card(&["read:summary", "read:labs", "read:sensitive"], "Glucosa")
+        .await?;
+    assert_eq!(card.map(|(kind, _)| kind).as_deref(), Some("amended_report"));
+    Ok(())
+}
+
+/// Issue 560: a sensitive result of the same test, in the same earlier report or in another one of that day,
+/// must not turn the amendment of an ordinary result into another card, or take it away.
+#[tokio::test]
+async fn a_sensitive_result_of_the_same_test_leaves_the_amendment_of_an_ordinary_one() -> R {
+    let lab = ["read:summary", "read:labs"];
+    let full = ["read:summary", "read:labs", "read:sensitive"];
+    let first = ["Glucosa", "Creatinina"];
+    let second = ["Ferritina", "Glucosa", "Creatinina"];
+    let names = |told: &[Value]| -> Vec<Value> { told.iter().map(|check| check["name"].clone()).collect() };
+    let control = SecondReport::import(&first, &[], &second, false).await?;
+    let (kind, told) = control.card(&lab, "Glucosa").await?.unwrap_or_default();
+    assert_eq!(kind, "amended_report");
+    let expected = names(&told);
+
+    // the second report prints 95
+    for (value, status) in [("99", "current"), ("95", "current"), ("95", "provisional")] {
+        for same_report in [true, false] {
+            let case = format!("{value} {status}, same report: {same_report}");
+            let a = app().await?;
+            let earlier = earlier_report(&a, "LN-560-1", &first, &[], false).await?;
+            let holder = if same_report {
+                earlier
+            } else {
+                earlier_report(&a, "LN-560-3", &["Ferritina"], &["Ferritina"], false).await?
+            };
+            let ordinary: Uuid =
+                sqlx::query_scalar("select id from observation where document_id = $1 and printed_name = 'Glucosa'")
+                    .bind(earlier)
+                    .fetch_one(&a.rt.pool)
+                    .await?;
+            let mut c = a.conn().await?;
+            let carmen = a.family.profile("carmen");
+            let hidden = accepted_result(&mut c, carmen, ("Glucosa", value), "2026-05-05", true).await?;
+            drop(c);
+            let mut tx = editing_stored(&a).await?;
+            sqlx::query("update observation set document_id = $2, status = $3 where id = $1")
+                .bind(hidden)
+                .bind(holder)
+                .bind(status)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            print_like(&a, hidden, ordinary).await?;
+            let report = SecondReport::after(a, earlier, &second).await?;
+
+            let (kind, told) = report.card(&lab, "Glucosa").await?.unwrap_or_default();
+            assert_eq!(kind, "amended_report", "{case}");
+            assert_eq!(names(&told), expected, "{case}");
+            for check in &told {
+                assert_eq!(
+                    ownhealth_normalize::matched_observation(check),
+                    Some(ordinary),
+                    "{case}"
+                );
+            }
+            // who may read it is told of the sensitive result on the same card
+            let (_, told) = report.card(&full, "Glucosa").await?.unwrap_or_default();
+            let edition = told.iter().find(|check| {
+                check["name"] == "edition" && ownhealth_normalize::matched_observation(check) == Some(hidden)
+            });
+            let reason = if value == "95" { "duplicate" } else { "conflict" };
+            assert_eq!(
+                edition.map(|check| &check["reason"]),
+                Some(&json!(reason)),
+                "{case}: {told:?}"
+            );
+        }
     }
     Ok(())
 }
@@ -6736,7 +7718,8 @@ async fn a_result_with_another_comparator_is_told_as_a_maybe_and_as_a_conflict()
 #[tokio::test]
 async fn an_update_shows_only_to_who_may_read_the_record_it_replaces() -> R {
     use ownhealth_core::family::{self, MemberIn};
-    use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
     let a = app().await?;
     let carmen = a.family.profile("carmen");
     let mut c = a.conn().await?;
@@ -6745,16 +7728,12 @@ async fn an_update_shows_only_to_who_may_read_the_record_it_replaces() -> R {
     for labels in [vec!["mental_health".to_string()], Vec::new()] {
         let mut input = SrcIn::manual(None);
         input.profile_id = Some(carmen);
-        let src = create_src(&mut c, &input).await?;
-        let condition: Uuid = sqlx::query_scalar(
-            "insert into condition (profile_id, text, src_id, sensitivity, fhir) \
-             values ($1, 'Synthetic', $2, $3, '{}') returning id",
-        )
-        .bind(carmen)
-        .bind(src)
-        .bind(&labels)
-        .fetch_one(&mut *c)
-        .await?;
+        let condition = json!({"profile_id": carmen, "text": "Synthetic", "sensitivity": labels});
+        let condition = RecordIn::from_json("condition", condition)?;
+        let src = SrcRef::New(input.clone());
+        let condition = add_record(&mut c, &condition, &src, RecordOptions::new("person"))
+            .await?
+            .id;
         let mut member = MemberIn::new(carmen, "MGRMTH");
         member.display_name = Some("Synthetic relative".into());
         member.sensitivity = labels.clone();
@@ -7753,5 +8732,507 @@ async fn the_summary_reads_no_picked_range_of_a_result_a_pregnancy_could_judge()
         (point.ref_text.as_deref(), point.ref_low, point.ref_high),
         (None, None, None)
     );
+    Ok(())
+}
+
+/// The readers whose card of [`carmen_held_glucose`] shows no range (issue 586), by whether a pregnancy covering
+/// its date is recorded and what Alex may read.
+const HIDDEN_RANGE_CARDS: [(&str, bool, &[&str]); 3] = [
+    ("no scope", false, &["read:summary", "read:labs", "read:records"]),
+    (
+        "no scope, pregnancy",
+        true,
+        &["read:summary", "read:labs", "read:records"],
+    ),
+    (
+        "covered by the pregnancy",
+        true,
+        &["read:summary", "read:labs", "read:records", "read:sensitive"],
+    ),
+];
+
+/// The range on Alex's card of `item`, as an edit says it (`shown_range`).
+async fn range_on_card(a: &App, item: Uuid) -> anyhow::Result<Value> {
+    let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+    anyhow::ensure!(s == StatusCode::OK, "{card}");
+    let shown = &card["payload"]["observation"];
+    Ok(json!({"ref_low": shown["ref_low"], "ref_high": shown["ref_high"],
+        "printed_ref_range": shown["printed_ref_range"]}))
+}
+
+/// Alex's accept of `item` with `edits`: the status and the answer, its ids and instants replaced.
+async fn accept_edited(a: &App, item: Uuid, edits: &Value) -> anyhow::Result<(StatusCode, String)> {
+    let (s, v) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({"edits": edits})))
+        .await?;
+    Ok((s, ids_and_instants_normalized(&v)?))
+}
+
+/// The limits and the range text stored for the result `item` was accepted as, after a later re-check of it.
+async fn stored_range(a: &App, item: Uuid) -> anyhow::Result<(Option<f64>, Option<f64>, Option<String>)> {
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(a.family.profile("carmen")), None).await?;
+    tx.commit().await?;
+    Ok(sqlx::query_as(
+        "with recursive chain(id) as (select unnest(result_ids) from review_item where id = $1 union all \
+           select o.id from observation o join chain c on o.supersedes = c.id) \
+         select o.ref_low::float8, o.ref_high::float8, o.printed_ref_range from observation o \
+         join chain c on o.id = c.id where o.status = 'current'",
+    )
+    .bind(item)
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+/// Issue 586: a card that hides the range of a result shows an empty one, and edits are made on that, whether or
+/// not they say it is the range shown. The range can be removed or replaced, and no limits sent back is no edit.
+#[tokio::test]
+async fn a_range_the_card_hides_can_be_edited_on_the_empty_one_it_shows() -> R {
+    let empty = json!({"ref_low": null, "ref_high": null, "printed_ref_range": null});
+    let sent = (Some(70.0), Some(100.0));
+    let mut wrong = Vec::new();
+    for ((case, pregnant, scopes), told) in HIDDEN_RANGE_CARDS.into_iter().flat_map(|c| [(c, true), (c, false)]) {
+        for (edit, expected) in [
+            (json!({"printed_ref_range": null}), (None, None)),
+            (empty.clone(), (None, None)),
+            (json!({"ref_high": "90"}), (None, Some(90.0))),
+            (json!({"ref_low": null, "ref_high": "60"}), (None, Some(60.0))),
+            (json!({"ref_low": "5"}), (Some(5.0), None)),
+            (json!({"ref_low": null, "ref_high": null}), sent),
+            (json!({}), sent),
+        ] {
+            let a = app().await?;
+            let item = carmen_held_glucose(&a).await?;
+            if pregnant {
+                carmen_pregnancy(&a).await?;
+            }
+            alex_on_carmen(&a, scopes).await?;
+            assert_eq!(
+                range_on_card(&a, item).await?,
+                empty,
+                "{case}: the card hides the range"
+            );
+            let mut edits = edit.clone();
+            if told {
+                edits["shown_range"] = empty.clone();
+            }
+            let (s, answer) = accept_edited(&a, item, &edits).await?;
+            if s != StatusCode::OK {
+                wrong.push(format!("{case}, told {told}, {edit}: {s} {answer}"));
+                continue;
+            }
+            let (low, high, text) = stored_range(&a, item).await?;
+            if (low, high) != expected {
+                wrong.push(format!(
+                    "{case}, told {told}, {edit}: stored {low:?} - {high:?}, {text:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Issue 586: a hidden range that moved since the item was queued refuses no edit, whether or not it says the
+/// range shown: the card showed none before and shows none now.
+#[tokio::test]
+async fn a_hidden_range_that_moved_since_it_was_queued_refuses_no_edit() -> R {
+    let mut wrong = Vec::new();
+    for ((case, pregnant, scopes), told) in HIDDEN_RANGE_CARDS.into_iter().flat_map(|c| [(c, true), (c, false)]) {
+        let a = app().await?;
+        let set_sex = async |sex: &str| -> R {
+            sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+                .bind(a.family.profile("carmen"))
+                .bind(sex)
+                .execute(&a.rt.pool)
+                .await?;
+            Ok(())
+        };
+        // queued for a man, whom no range its source sent fits: the one for women is picked now
+        set_sex("male").await?;
+        let item = carmen_held_glucose(&a).await?;
+        set_sex("female").await?;
+        if pregnant {
+            carmen_pregnancy(&a).await?;
+        }
+        alex_on_carmen(&a, scopes).await?;
+        let mut edits = json!({"ref_high": "60"});
+        if told {
+            edits["shown_range"] = range_on_card(&a, item).await?;
+        }
+        let (s, answer) = accept_edited(&a, item, &edits).await?;
+        if s != StatusCode::OK {
+            wrong.push(format!("{case}, told {told}: {s} {answer}"));
+            continue;
+        }
+        let (low, high, _) = stored_range(&a, item).await?;
+        if (low, high) != (None, Some(60.0)) {
+            wrong.push(format!("{case}, told {told}: stored {low:?} - {high:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Retract the pregnancy recorded for Carmen, if one is.
+async fn retract_carmen_pregnancy(a: &App) -> R {
+    use ownhealth_core::health_log::{self as log, kinds};
+    let carmen = a.family.profile("carmen");
+    let recorded: Option<Uuid> =
+        sqlx::query_scalar("select id from pregnancy_episode where profile_id = $1 and status = 'current'")
+            .bind(carmen)
+            .fetch_optional(&a.rt.pool)
+            .await?;
+    if let Some(episode) = recorded {
+        let mut tx = a.rt.pool.begin().await?;
+        log::retract(&mut tx, kinds::PREGNANCY_EPISODE, carmen, episode, "synthetic").await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// Issue 586: a limit typed in place of a hidden range is the reviewer's own, also when it equals the hidden one,
+/// and what the source sent stays in the received resource. A pregnancy recorded or retracted later, each with a
+/// re-check, brings no limit of the source back.
+#[tokio::test]
+async fn a_range_typed_in_place_of_a_hidden_one_stays_the_reviewers_own() -> R {
+    for (case, pregnant, scopes) in HIDDEN_RANGE_CARDS {
+        for (high, told) in [(90.0, true), (100.0, true), (100.0, false)] {
+            let a = app().await?;
+            let item = carmen_held_glucose(&a).await?;
+            if pregnant {
+                carmen_pregnancy(&a).await?;
+            }
+            alex_on_carmen(&a, scopes).await?;
+            let mut edits = json!({"ref_high": high.to_string()});
+            if told {
+                edits["shown_range"] = range_on_card(&a, item).await?;
+            }
+            let what = format!("{case}, {high}, told {told}");
+            let (s, answer) = accept_edited(&a, item, &edits).await?;
+            assert_eq!(s, StatusCode::OK, "{what}: {answer}");
+            let expected = (None, Some(high), Some(format!("≤ {high}")));
+            assert_eq!(stored_range(&a, item).await?, expected, "{what}");
+            let (source, sent): (Option<String>, Value) = sqlx::query_as(
+                "select o.ref_basis->>'source', coalesce(o.source_fhir, o.fhir)->'referenceRange' \
+                 from observation o join review_item i on o.id = any(i.result_ids) where i.id = $1",
+            )
+            .bind(item)
+            .fetch_one(&a.rt.pool)
+            .await?;
+            assert_eq!(source.as_deref(), Some("typed"), "{what}");
+            let limits = [&sent[0]["low"], &sent[0]["high"], &sent[1]["high"]].map(|limit| limit["value"].as_f64());
+            assert_eq!(limits, [Some(70.0), Some(100.0), Some(92.0)], "{what}: {sent}");
+            retract_carmen_pregnancy(&a).await?;
+            assert_eq!(stored_range(&a, item).await?, expected, "{what}, no pregnancy");
+            carmen_pregnancy(&a).await?;
+            assert_eq!(stored_range(&a, item).await?, expected, "{what}, a pregnancy recorded");
+            retract_carmen_pregnancy(&a).await?;
+            assert_eq!(
+                stored_range(&a, item).await?,
+                expected,
+                "{what}, the pregnancy retracted"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The controls of issue 586: a reviewer whose card shows the range edits it with that range as the one shown,
+/// and one whose card hides it accepts the result without an edit.
+#[tokio::test]
+async fn a_range_the_card_shows_is_edited_and_a_hidden_one_accepted_as_it_is() -> R {
+    let a = app().await?;
+    let item = carmen_held_glucose(&a).await?;
+    alex_on_carmen(&a, &["read:summary", "read:labs", "read:records", "read:sensitive"]).await?;
+    let shown = range_on_card(&a, item).await?;
+    assert_ne!(shown["ref_high"], Value::Null, "{shown}");
+    let (s, answer) = accept_edited(&a, item, &json!({"ref_high": "90", "shown_range": shown})).await?;
+    assert_eq!(s, StatusCode::OK, "{answer}");
+    let (low, high, _) = stored_range(&a, item).await?;
+    assert_eq!(
+        (low, high),
+        (Some(70.0), Some(90.0)),
+        "the limit shown and left out is kept"
+    );
+    for (case, pregnant, scopes) in HIDDEN_RANGE_CARDS {
+        let a = app().await?;
+        let item = carmen_held_glucose(&a).await?;
+        if pregnant {
+            carmen_pregnancy(&a).await?;
+        }
+        alex_on_carmen(&a, scopes).await?;
+        let (s, answer) = accept_edited(&a, item, &json!({})).await?;
+        assert_eq!(s, StatusCode::OK, "{case}: {answer}");
+        let (low, high, _) = stored_range(&a, item).await?;
+        assert_eq!((low, high), (Some(70.0), Some(100.0)), "{case}");
+    }
+    Ok(())
+}
+
+/// Issue 586: an edit made on a card that showed another range than the card shows now is refused, whether the
+/// card hides the range since or shows it since, and the item stays open.
+#[tokio::test]
+async fn an_edit_is_refused_when_the_card_starts_or_stops_hiding_the_range() -> R {
+    let lab = ["read:summary", "read:labs", "read:records"];
+    let full = ["read:summary", "read:labs", "read:records", "read:sensitive"];
+    let mut taken = Vec::new();
+    for (case, before, after) in [
+        ("the scope is withdrawn", (&full[..], false), (&lab[..], false)),
+        ("the scope is given", (&lab[..], false), (&full[..], false)),
+        ("a pregnancy is recorded", (&full[..], false), (&full[..], true)),
+        ("the pregnancy is retracted", (&full[..], true), (&full[..], false)),
+    ] {
+        let a = app().await?;
+        let item = carmen_held_glucose(&a).await?;
+        let set = async |(scopes, pregnant): (&[&str], bool)| -> R {
+            retract_carmen_pregnancy(&a).await?;
+            if pregnant {
+                carmen_pregnancy(&a).await?;
+            }
+            alex_on_carmen(&a, scopes).await
+        };
+        set(before).await?;
+        let shown = range_on_card(&a, item).await?;
+        set(after).await?;
+        assert_ne!(range_on_card(&a, item).await?, shown, "{case}: the card changed");
+        for edit in [json!({"printed_ref_range": null}), json!({"ref_high": "90"}), json!({})] {
+            let mut edits = edit.clone();
+            edits["shown_range"] = shown.clone();
+            let (s, answer) = accept_edited(&a, item, &edits).await?;
+            if s != StatusCode::CONFLICT || status_of(&a, item).await? != "open" {
+                taken.push(format!("{case}, {edit}: {s} {answer}"));
+            }
+        }
+    }
+    assert!(taken.is_empty(), "{}", taken.join("\n"));
+    Ok(())
+}
+
+/// Issue 586, decided: an edit that does not say the range shown is taken on the card as it is when the edit comes.
+/// Alex saw 70 - 100, a pregnancy recorded since hides it, and the one limit typed then stands alone. The same edit
+/// with the range seen is refused.
+#[tokio::test]
+async fn a_limit_typed_without_the_range_shown_stands_alone_once_the_card_hides_it() -> R {
+    for told in [false, true] {
+        let a = app().await?;
+        let item = carmen_held_glucose(&a).await?;
+        alex_on_carmen(&a, &["read:summary", "read:labs", "read:records", "read:sensitive"]).await?;
+        let seen = range_on_card(&a, item).await?;
+        assert_eq!(
+            [&seen["ref_low"], &seen["ref_high"]].map(|limit| limit.as_str().and_then(|l| l.parse::<f64>().ok())),
+            [Some(70.0), Some(100.0)],
+            "{seen}"
+        );
+        carmen_pregnancy(&a).await?;
+        let mut edits = json!({"ref_high": "90"});
+        if told {
+            edits["shown_range"] = seen;
+        }
+        let (s, answer) = accept_edited(&a, item, &edits).await?;
+        if told {
+            assert_eq!(s, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(status_of(&a, item).await?, "open");
+            continue;
+        }
+        assert_eq!(s, StatusCode::OK, "{answer}");
+        let (low, high, _) = stored_range(&a, item).await?;
+        assert_eq!(
+            (low, high),
+            (None, Some(90.0)),
+            "the limit seen before is not merged in"
+        );
+    }
+    Ok(())
+}
+
+/// Issue 586: a reviewer without read:sensitive is answered the same whether or not a pregnancy is recorded, also
+/// when their limit contradicts one the card hides, and no answer has a limit of the hidden range.
+#[tokio::test]
+async fn an_edit_of_a_hidden_range_tells_neither_the_range_nor_a_pregnancy() -> R {
+    let empty = json!({"ref_low": null, "ref_high": null, "printed_ref_range": null});
+    let untold = Value::Null;
+    let guessed = json!({"ref_low": "70", "ref_high": "100", "printed_ref_range": null});
+    for (edit, shown, expected) in [
+        (json!({"printed_ref_range": null}), &empty, StatusCode::OK),
+        (json!({"ref_high": "60"}), &empty, StatusCode::OK),
+        (json!({"ref_low": "120"}), &empty, StatusCode::OK),
+        (json!({}), &empty, StatusCode::OK),
+        (json!({"printed_ref_range": null}), &untold, StatusCode::OK),
+        (json!({"ref_high": "60"}), &untold, StatusCode::OK),
+        (json!({"ref_low": "120"}), &untold, StatusCode::OK),
+        (json!({"ref_high": "60"}), &guessed, StatusCode::CONFLICT),
+        (json!({}), &guessed, StatusCode::CONFLICT),
+        (
+            json!({"ref_low": "9", "ref_high": "8"}),
+            &empty,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for pregnant in [false, true] {
+            let a = app().await?;
+            let item = carmen_held_glucose(&a).await?;
+            if pregnant {
+                carmen_pregnancy(&a).await?;
+            }
+            alex_on_carmen(&a, &["read:summary", "read:labs", "read:records"]).await?;
+            let mut edits = edit.clone();
+            edits["shown_range"] = shown.clone();
+            let (s, answer) = accept_edited(&a, item, &edits).await?;
+            assert_eq!(s, expected, "{edit} on {shown}: {answer}");
+            for told in ["70", "100", "regnan"] {
+                assert!(!answer.contains(told), "{edit} on {shown}: {answer}");
+            }
+            answers.push(answer);
+        }
+        assert_eq!(answers[0], answers[1], "{edit} on {shown}");
+    }
+    Ok(())
+}
+
+/// Issue 586 for a printed range with a band for pregnancy, on a new result and on an amended report: no limits
+/// sent back is no edit, a limit typed stands alone, and the range can be removed.
+#[tokio::test]
+async fn a_printed_range_whose_limits_the_card_hides_can_be_edited() -> R {
+    use ownhealth_core::observations::EffectiveTiming;
+    let text = "Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0";
+    let mut wrong = Vec::new();
+    for kind in ["candidate_row", "amended_report"] {
+        for (case, pregnant, scopes) in HIDDEN_RANGE_CARDS {
+            for (edit, expected) in [
+                (
+                    json!({"ref_low": null, "ref_high": null}),
+                    (Some(12.0), Some(16.0), Some(text)),
+                ),
+                (json!({"ref_high": "11"}), (None, Some(11.0), Some("≤ 11"))),
+                (json!({"printed_ref_range": null}), (None, None, None)),
+            ] {
+                let a = app().await?;
+                let carmen = a.family.profile("carmen");
+                let mut c = a.conn().await?;
+                let old = accepted_result(&mut c, carmen, ("Hemoglobina", "13,0"), "2026-05-12", false).await?;
+                let n = ownhealth_normalize::normalize_row(
+                    &mut c,
+                    &ownhealth_normalize::RowIn {
+                        profile_id: carmen,
+                        printed_name: "Hemoglobina",
+                        printed_value: "11,5",
+                        printed_unit: Some("g/dL"),
+                        printed_range: Some(text),
+                        printed_flag: None,
+                        timing: EffectiveTiming::unspecified(chrono::DateTime::parse_from_rfc3339(
+                            "2026-05-12T00:00:00Z",
+                        )?),
+                        lang: "es",
+                        specimen: None,
+                        provider: None,
+                        loinc: None,
+                        method: None,
+                        document_id: None,
+                    },
+                )
+                .await?;
+                let mut payload = json!({"observation": n.observation, "checks": n.checks,
+                    "src": {"kind": "manual", "profile_id": carmen}});
+                if kind == "amended_report" {
+                    payload["old_observation_id"] = json!(old);
+                }
+                let item = create_item(
+                    &mut c,
+                    &ReviewItemIn {
+                        household_id: Some(a.family.household_id),
+                        profile_id: Some(carmen),
+                        kind: kind.into(),
+                        payload,
+                        ..ReviewItemIn::default()
+                    },
+                )
+                .await?;
+                drop(c);
+                if pregnant {
+                    carmen_pregnancy(&a).await?;
+                }
+                alex_on_carmen(&a, scopes).await?;
+                let shown = range_on_card(&a, item).await?;
+                let limits = (&shown["ref_low"], &shown["ref_high"]);
+                assert_eq!(limits, (&Value::Null, &Value::Null), "{kind}, {case}: {shown}");
+                let mut edits = edit.clone();
+                edits["shown_range"] = shown;
+                let (s, answer) = accept_edited(&a, item, &edits).await?;
+                if s != StatusCode::OK {
+                    wrong.push(format!("{kind}, {case}, {edit}: {s} {answer}"));
+                    continue;
+                }
+                let stored = stored_range(&a, item).await?;
+                if (stored.0, stored.1, stored.2.as_deref()) != expected {
+                    wrong.push(format!("{kind}, {case}, {edit}: stored {stored:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// An approved amended report and an approved new version from the source replace a stored value: the notes
+/// written on that value go to the approved one (#526).
+#[tokio::test]
+async fn an_approved_new_version_takes_the_notes_of_the_value_it_replaces() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+
+    ownhealth_ingest_pdf::register();
+    ownhealth_ingest_structured::register();
+    for (kind, names_old, reason) in [
+        ("amended_report", "old_observation_id", "amended report"),
+        ("candidate_row", "supersedes", "updated at the source"),
+    ] {
+        let a = app().await?;
+        let alex = a.family.profile("alex");
+        let mut c = a.conn().await?;
+        let old = commit_observation(
+            &mut c,
+            &lane_i::obs(alex, "95", json!({})),
+            &SrcRef::New(lane_i::manual_src()),
+            CommitOptions::new("person"),
+        )
+        .await?;
+        for note in ["journal", "note"] {
+            sqlx::query(
+                "insert into note (profile_id, kind, author_kind, attach_to, body, src_id) \
+                 values ($1, $2, 'person', $3, 'Synthetic remark', $3)",
+            )
+            .bind(alex)
+            .bind(note)
+            .bind(&old.src_id)
+            .execute(&mut *c)
+            .await?;
+        }
+        drop(c);
+        let mut payload = json!({"observation": lane_i::obs(alex, "97", json!({})),
+                                 "src": {"kind": "manual", "profile_id": alex}});
+        payload[names_old] = json!(old.id);
+        let proposal = item(&a, "alex", kind, Some(payload), json!({})).await?;
+        let (s, accepted) = a
+            .post("alex", &format!("/review/{proposal}/accept"), Some(json!({})))
+            .await?;
+        assert_eq!(s, StatusCode::OK, "{kind}: {accepted}");
+
+        let (replaced, new_src): (Option<String>, String) = sqlx::query_as(
+            "select old.status_reason, o.src_id from observation o join observation old on old.id = o.supersedes \
+             where old.id = $1",
+        )
+        .bind(old.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert_eq!(replaced.as_deref(), Some(reason), "{kind}");
+        let notes: Vec<(String, Option<String>)> =
+            sqlx::query_as("select kind, attach_to from note where status = 'current' order by kind")
+                .fetch_all(&a.rt.pool)
+                .await?;
+        let on_new = |note: &str| (note.to_owned(), Some(new_src.clone()));
+        assert_eq!(notes, [on_new("journal"), on_new("note")], "{kind}");
+    }
     Ok(())
 }

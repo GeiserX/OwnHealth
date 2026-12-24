@@ -6444,3 +6444,382 @@ async fn sensitive_visit(a: &App) -> anyhow::Result<Uuid> {
     .fetch_one(&mut *c)
     .await?)
 }
+
+// ------------------------------------------------ a note follows its corrected value (#526) ----
+
+/// Save a value by hand as Alex. `extra` adds a note, or names the value it corrects.
+async fn typed_value(a: &App, value: &str, extra: Value) -> anyhow::Result<Value> {
+    let mut body = json!({"name": "Synthetic followed marker", "value": value, "unit": "mg/dL",
+                          "effective_at": "2026-03-02T08:30:00+01:00"});
+    body.as_object_mut()
+        .context("body")?
+        .extend(extra.as_object().context("extra")?.clone());
+    let (s, saved) = req_as(
+        a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/manual-observations",
+        Some(body),
+    )
+    .await?;
+    anyhow::ensure!(s == StatusCode::CREATED, "{s}: {saved}");
+    Ok(saved)
+}
+
+/// Correct `value` to `to` as Alex.
+async fn corrected_value(a: &App, value: &Value, to: &str) -> anyhow::Result<Value> {
+    typed_value(a, to, json!({"corrects": value["id"], "reason": "typo"})).await
+}
+
+/// The text at `key` of an answer.
+fn text_of(v: &Value, key: &str) -> Option<String> {
+    v[key].as_str().map(str::to_owned)
+}
+
+/// What Alex's note list shows for `query`, as (note, the source it is attached to).
+async fn listed_notes(a: &App, query: &str) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    let uri = format!("/profiles/alex/notes?{query}");
+    let (s, list) = req_as(a, "alex", Method::GET, &uri, None).await?;
+    anyhow::ensure!(s == StatusCode::OK, "{s}: {list}");
+    Ok(list["items"]
+        .as_array()
+        .context("items")?
+        .iter()
+        .map(|note| (id_of(note), text_of(note, "attach_to")))
+        .collect())
+}
+
+/// The current notes stored on Alex's profile, as (text, the source they are attached to).
+async fn current_notes(a: &App) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "select body, attach_to from note where profile_id = $1 and status = 'current' order by body, attach_to",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_all(&a.rt.pool)
+    .await?)
+}
+
+/// `verb` (correct or retract) on a note, as `user`.
+async fn change_note(a: &App, user: &str, note: &str, verb: &str, body: Value) -> anyhow::Result<(StatusCode, Value)> {
+    let uri = format!("/profiles/alex/notes/{note}/{verb}");
+    req_as(a, user, Method::POST, &uri, Some(body)).await
+}
+
+/// After a correction the note has one place to edit and one to retract, and its history goes back to the
+/// note as first written. The id it had on the old value changes nothing any more.
+#[tokio::test]
+async fn a_moved_note_is_edited_and_retracted_in_one_place() -> R {
+    let a = app().await?;
+    let first = typed_value(&a, "42", json!({"note": "Synthetic first text"})).await?;
+    let before = listed_notes(&a, "kind=journal").await?;
+    assert_eq!(before.len(), 1, "{before:?}");
+    let old_note = &before[0].0;
+    let fixed = corrected_value(&a, &first, "43").await?;
+    let on_fixed = text_of(&fixed, "src");
+    let text = |body: &str| (body.to_owned(), on_fixed.clone());
+    assert_eq!(current_notes(&a).await?, [text("Synthetic first text")]);
+
+    let edit = |body: &str| json!({"kind": "journal", "body": body, "reason": "Synthetic edit"});
+    for (verb, body) in [
+        ("correct", edit("Synthetic lost text")),
+        ("retract", json!({"reason": "Synthetic"})),
+    ] {
+        let (s, refused) = change_note(&a, "alex", old_note, verb, body).await?;
+        assert_eq!(s, StatusCode::CONFLICT, "{verb}: {refused}");
+        assert_eq!(refused["detail"]["code"], "conflict", "{verb}: {refused}");
+    }
+    assert_eq!(current_notes(&a).await?, [text("Synthetic first text")]);
+
+    let moved = listed_notes(&a, "kind=journal").await?;
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    let (s, edited) = change_note(&a, "alex", &moved[0].0, "correct", edit("Synthetic second text")).await?;
+    assert_eq!(s, StatusCode::CREATED, "{edited}");
+    assert_eq!(current_notes(&a).await?, [text("Synthetic second text")]);
+    let uri = format!("/profiles/alex/notes/{}/history", id_of(&edited));
+    let (s, history) = req_as(&a, "alex", Method::GET, &uri, None).await?;
+    assert_eq!(s, StatusCode::OK, "{history}");
+    let versions: Vec<(String, Option<String>)> = history["items"]
+        .as_array()
+        .context("items")?
+        .iter()
+        .map(|version| (id_of(version), text_of(version, "body")))
+        .collect();
+    assert_eq!(
+        versions,
+        [
+            (id_of(&edited), Some("Synthetic second text".to_owned())),
+            (moved[0].0.clone(), Some("Synthetic first text".to_owned())),
+            (old_note.clone(), Some("Synthetic first text".to_owned())),
+        ]
+    );
+
+    let gone = json!({"reason": "Synthetic"});
+    let (s, retracted) = change_note(&a, "alex", &id_of(&edited), "retract", gone).await?;
+    assert_eq!(s, StatusCode::OK, "{retracted}");
+    let left = current_notes(&a).await?;
+    assert!(left.is_empty(), "{left:?}");
+    Ok(())
+}
+
+/// A visit and an appointment show a linked note once, on the value as it is now, however many times the
+/// value is corrected.
+#[tokio::test]
+async fn a_linked_note_shows_once_on_its_visit_and_its_appointment() -> R {
+    let a = app().await?;
+    let visit = sensitive_visit(&a).await?;
+    let (s, appointment) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/appointments",
+        Some(json!({"title": "Synthetic review", "starts_at": "2030-02-12T10:30:00+01:00"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{appointment}");
+    let mut value = typed_value(&a, "42", json!({"note": "Synthetic visit remark"})).await?;
+    let remark = listed_notes(&a, "kind=journal").await?;
+    assert_eq!(remark.len(), 1, "{remark:?}");
+    let link = json!({"kind": "journal", "body": "Synthetic visit remark", "visit_id": visit, "reason": "Link it"});
+    let (s, linked) = change_note(&a, "alex", &remark[0].0, "correct", link).await?;
+    assert_eq!(s, StatusCode::CREATED, "{linked}");
+    let (s, prep) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(
+            json!({"kind": "visit_prep", "body": "Synthetic question", "appointment_id": appointment["id"],
+                    "attach_to": value["src"]}),
+        ),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{prep}");
+
+    for next in ["43", "44"] {
+        value = corrected_value(&a, &value, next).await?;
+        for query in [
+            format!("visit_id={visit}"),
+            format!("appointment_id={}", id_of(&appointment)),
+        ] {
+            let on: Vec<_> = listed_notes(&a, &query).await?.into_iter().map(|(_, on)| on).collect();
+            assert_eq!(on, [text_of(&value, "src")], "corrected to {next}, {query}");
+        }
+    }
+    Ok(())
+}
+
+/// A page opened before the correction still names the old value's source: its note goes to the value as it
+/// is now, over every correction made meanwhile.
+#[tokio::test]
+async fn a_note_sent_to_a_corrected_value_lands_on_the_newest_one() -> R {
+    let a = app().await?;
+    let first = typed_value(&a, "42", json!({})).await?;
+    let mut value = first.clone();
+    for next in ["43", "44"] {
+        value = corrected_value(&a, &value, next).await?;
+        let (s, note) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            "/profiles/alex/notes",
+            Some(json!({"kind": "note", "body": "Synthetic late note", "attach_to": first["src"]})),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{note}");
+        assert_eq!(note["attach_to"], value["src"], "corrected to {next}");
+    }
+    let on_newest = ("Synthetic late note".to_owned(), text_of(&value, "src"));
+    assert_eq!(current_notes(&a).await?, [on_newest.clone(), on_newest]);
+    Ok(())
+}
+
+/// A result of Alex's for the tests that correct one through the core.
+fn followed_result(
+    a: &App,
+    value: &str,
+    sensitivity: &[&str],
+) -> anyhow::Result<ownhealth_core::observations::ObservationIn> {
+    Ok(ownhealth_core::observations::ObservationIn::from_json(json!({
+        "profile_id": a.family.profile("alex"), "category": "laboratory", "source_kind": "self_reported",
+        "printed_name": "Synthetic followed marker", "printed_value": value,
+        "alias_group": "synthetic_followed_marker", "derivation_version": "test",
+        "effective_at": "2026-03-02T08:00:00Z", "sensitivity": sensitivity
+    }))?)
+}
+
+/// Sam reads Alex's lab results but no sensitive one. Sam's note follows a correction Sam can read, and stays
+/// where Sam put it when the correction is sensitive: no answer and no refusal names the version Sam cannot see.
+#[tokio::test]
+async fn a_note_follows_only_to_a_version_its_writer_can_read() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation, supersede_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    for labels in [Vec::new(), vec!["mental_health"]] {
+        let a = app().await?;
+        grant_caregiver_without_sensitive(&a).await?;
+        sqlx::query(
+            "update profile_grant set categories = array_append(categories, 'read:labs') \
+             where user_id = $1 and profile_id = $2",
+        )
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+        let src = SrcRef::New(SrcIn::manual(Some(a.family.user("alex"))));
+        let mut c = a.rt.pool.acquire().await?;
+        let old = commit_observation(
+            &mut c,
+            &followed_result(&a, "42", &[])?,
+            &src,
+            CommitOptions::new("person"),
+        )
+        .await?;
+        let new = supersede_observation(
+            &mut c,
+            old.id,
+            &followed_result(&a, "43", &labels)?,
+            &src,
+            "person",
+            "typo",
+            None,
+        )
+        .await?;
+        drop(c);
+        let hidden = !labels.is_empty();
+        let on = if hidden { &old.src_id } else { &new.src_id };
+
+        let (s, note) = req_as(
+            &a,
+            "sam",
+            Method::POST,
+            "/profiles/alex/notes",
+            Some(json!({"kind": "note", "body": "Synthetic remark", "attach_to": old.src_id})),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{note}");
+        assert_eq!(note["attach_to"], json!(on), "{labels:?}");
+        let edit = json!({"kind": "note", "body": "Synthetic remark, edited", "reason": "Synthetic"});
+        let edited = change_note(&a, "sam", &id_of(&note), "correct", edit.clone()).await?;
+        assert_eq!(edited.0, StatusCode::CREATED, "{}", edited.1);
+        assert_eq!(edited.1["attach_to"], json!(on), "{labels:?}");
+        let refused = change_note(&a, "sam", &id_of(&note), "correct", edit).await?;
+        assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
+        let uri = format!("/profiles/alex/notes/{}", id_of(&edited.1));
+        let read = req_as(&a, "sam", Method::GET, &uri, None).await?;
+        let history = req_as(&a, "sam", Method::GET, &format!("{uri}/history"), None).await?;
+        if hidden {
+            let secrets = [new.src_id.clone(), new.id.to_string(), "mental_health".to_owned()];
+            for (label, answer) in [
+                ("the new note", &note),
+                ("the edit", &edited.1),
+                ("the refused edit", &refused.1),
+                ("the note", &read.1),
+                ("its history", &history.1),
+            ] {
+                assert_clean(label, answer, &secrets);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An edit that arrives while a correction of its value is open waits for it. The note has moved by then, so
+/// the edit is refused instead of being stored on the old value, and the next try reaches the moved note.
+#[tokio::test]
+async fn an_edit_that_waits_for_a_correction_is_refused_and_loses_no_text() -> R {
+    use ownhealth_core::observations::supersede_observation;
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let first = typed_value(&a, "42", json!({"note": "Synthetic first text"})).await?;
+    let note = listed_notes(&a, "kind=journal").await?.remove(0).0;
+    let mut correction = a.rt.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *correction)
+        .await?;
+    let fixed = supersede_observation(
+        &mut correction,
+        Uuid::parse_str(&id_of(&first))?,
+        &followed_result(&a, "43", &[])?,
+        &SrcRef::New(SrcIn::manual(Some(a.family.user("alex")))),
+        "person",
+        "typo",
+        None,
+    )
+    .await?;
+    let edit = json!({"kind": "journal", "body": "Synthetic edited text", "reason": "Synthetic"});
+    let editing = change_note(&a, "alex", &note, "correct", edit.clone());
+    let release = async {
+        let waited = wait_for_blocked_query(&a.rt.pool, holder, "").await;
+        correction.commit().await?;
+        waited
+    };
+    let limit = std::time::Duration::from_secs(60);
+    let (edited, released) = tokio::time::timeout(limit, async { tokio::join!(editing, release) }).await?;
+    let (s, refused) = edited?;
+    assert_eq!(s, StatusCode::CONFLICT, "{refused}");
+    released?;
+    let on_fixed = |text: &str| (text.to_owned(), Some(fixed.src_id.clone()));
+    assert_eq!(current_notes(&a).await?, [on_fixed("Synthetic first text")]);
+
+    let moved = listed_notes(&a, "kind=journal").await?.remove(0).0;
+    let (s, edited) = change_note(&a, "alex", &moved, "correct", edit).await?;
+    assert_eq!(s, StatusCode::CREATED, "{edited}");
+    assert_eq!(current_notes(&a).await?, [on_fixed("Synthetic edited text")]);
+    Ok(())
+}
+
+/// The other order: a correction that arrives while an edit of the note is open waits for it, and moves the
+/// text as edited.
+#[tokio::test]
+async fn a_correction_that_waits_for_an_edit_moves_the_edited_text() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteCorrection, NoteIn, correct_note};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let first = typed_value(&a, "42", json!({"note": "Synthetic first text"})).await?;
+    let note = Uuid::parse_str(&listed_notes(&a, "kind=journal").await?.remove(0).0)?;
+    let mut edit = a.rt.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *edit)
+        .await?;
+    let owner = Principal::session(a.family.user("alex"), a.family.household_id);
+    let perm = effective_permission(&mut edit, &owner, profile).await?;
+    let input: NoteIn = serde_json::from_value(json!({
+        "profile_id": profile, "kind": "journal", "body": "Synthetic edited text"
+    }))?;
+    correct_note(
+        &mut edit,
+        &a.rt.blobs,
+        &perm,
+        &ownhealth_core::testing::OpensEverySource,
+        note,
+        NoteCorrection {
+            input: &input,
+            sensitivity_override: None,
+            reason: "Synthetic edit",
+            keep_quotes: true,
+            sources: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(a.family.user("alex")))),
+        true,
+    )
+    .await?;
+    let correcting = corrected_value(&a, &first, "43");
+    let release = async {
+        let waited = wait_for_blocked_query(&a.rt.pool, holder, "").await;
+        edit.commit().await?;
+        waited
+    };
+    let limit = std::time::Duration::from_secs(60);
+    let (fixed, released) = tokio::time::timeout(limit, async { tokio::join!(correcting, release) }).await?;
+    let fixed = fixed?;
+    released?;
+    assert_eq!(
+        current_notes(&a).await?,
+        [("Synthetic edited text".to_owned(), text_of(&fixed, "src"))]
+    );
+    Ok(())
+}

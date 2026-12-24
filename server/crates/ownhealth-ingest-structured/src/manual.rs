@@ -607,14 +607,16 @@ pub async fn add_manual_observation_with_warnings(
         label: Some("manual".into()), // a code: the UI says "entered by hand" in its language
         ..SrcIn::manual(Some(m.user_id))
     });
+    // one transaction: no correction can replace the value between its commit and its note
+    let mut tx = sqlx::Connection::begin(conn).await?;
     let committed = match &previous {
         Some(old) => {
             let reason = m.reason.filter(|r| !r.is_empty()).unwrap_or("corrected");
-            correct_observation(&mut *conn, old, obs, &src, reason, m.user_id, &timing).await?
+            correct_observation(&mut tx, old, obs, &src, reason, m.user_id, &timing).await?
         }
         None => {
             commit_observation(
-                &mut *conn,
+                &mut tx,
                 &obs,
                 &src,
                 CommitOptions {
@@ -629,7 +631,7 @@ pub async fn add_manual_observation_with_warnings(
     if let Some(note) = m.note.map(str::trim).filter(|n| !n.is_empty()) {
         let lang: Option<String> = sqlx::query_scalar("select locale from app_user where id = $1")
             .bind(m.user_id)
-            .fetch_optional(&mut *conn)
+            .fetch_optional(&mut *tx)
             .await?
             .flatten();
         let lang = lang.filter(|l| !l.is_empty()).unwrap_or_else(|| "es".into());
@@ -645,9 +647,10 @@ pub async fn add_manual_observation_with_warnings(
         .bind(body)
         .bind(m.effective_at)
         .bind(&committed.src_id)
-        .execute(conn)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(ManualCommit { committed, warnings })
 }
 

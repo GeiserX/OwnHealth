@@ -632,7 +632,8 @@ async fn add_links(
         .collect();
     let mut notes = sqlx::query_as::<_, LinkedNote>(
         "select id, kind, attach_to, body, author_kind, src_id from note \
-         where profile_id = $1 and attach_to = any($2) and src_id is not null and status = 'current' \
+         where profile_id = $1 and attach_to = any($2) and src_id is not null \
+         and (status = 'current' or superseded_at > $3) \
          and recorded_at <= $3 and ($4 or sensitivity = '{}') order by recorded_at desc, id",
     )
     .bind(perm.profile.id)

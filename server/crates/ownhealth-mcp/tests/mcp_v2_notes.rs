@@ -1255,3 +1255,83 @@ async fn note_and_directive_reads_audit_the_records_they_return() -> R {
     );
     Ok(())
 }
+
+/// An agent's edit of `note`, queued for review.
+async fn queue_edit(mcp: &Client, note: Uuid, body: &str) -> anyhow::Result<Value> {
+    let read = mcp
+        .call("get_note", json!({"profile": "alex", "id": note.to_string()}))
+        .await?
+        .ok();
+    let seen = &read["data"]["note"];
+    let queued = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "correct",
+                   "target": {"id": seen["id"], "version": seen["version"]}, "reason": "Synthetic edit",
+                   "fields": {"body": body}}),
+        )
+        .await?
+        .ok();
+    anyhow::ensure!(queued["data"]["status"] == "queued_for_review", "{queued}");
+    Ok(queued)
+}
+
+/// An agent's edit of a note whose value was corrected while the edit waited is refused, and the moved note
+/// keeps its text. An edit of a note left on a replaced value goes to the value as it is now (#526).
+#[tokio::test]
+async fn an_agent_edit_never_puts_a_note_back_on_a_corrected_value() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation, supersede_observation};
+
+    let w = world().await?;
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let alex = w.pid("alex");
+    let src = SrcRef::New(manual(alex));
+    let value = |value: &str| {
+        obs(
+            "Synthetic marker",
+            value,
+            Some("mg/dL"),
+            "synthetic_edited",
+            None,
+            "2024-03-02",
+        )
+        .model(alex)
+    };
+    let mut conn = w.conn().await?;
+    let old = commit_observation(&mut conn, &value("7")?, &src, CommitOptions::new("person")).await?;
+    let note = person_note(
+        &w,
+        json!({"kind": "note", "body": "Synthetic remark", "attach_to": old.src_id}),
+    )
+    .await?;
+    let waiting = queue_edit(&mcp, note, "Synthetic remark, edited").await?;
+    let new = supersede_observation(&mut conn, old.id, &value("8")?, &src, "person", "typo", None).await?;
+    let outcome = accept(&w, &waiting).await.map_err(|err| err.to_string());
+    assert!(
+        outcome.as_ref().is_err_and(|err| err.contains("stale_version")),
+        "{outcome:?}"
+    );
+    let current = "select body, attach_to from note where body like 'Synthetic remark%' and status = 'current'";
+    let notes: Vec<(String, Option<String>)> = sqlx::query_as(current).fetch_all(&mut *conn).await?;
+    assert_eq!(notes, [("Synthetic remark".to_owned(), Some(new.src_id.clone()))]);
+
+    // a note a correction made before this rule left on the old value
+    let own_src = create_src(&mut conn, &manual(alex)).await?;
+    let left: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, attach_to, body, src_id) \
+         values ($1, 'note', 'person', $2, 'Synthetic leftover', $3) returning id",
+    )
+    .bind(alex)
+    .bind(&old.src_id)
+    .bind(&own_src)
+    .fetch_one(&mut *conn)
+    .await?;
+    let queued = queue_edit(&mcp, left, "Synthetic leftover, edited").await?;
+    let edited = accept(&w, &queued).await?;
+    let on: Option<String> = sqlx::query_scalar("select attach_to from note where id = any($1)")
+        .bind(&edited)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(on, Some(new.src_id));
+    Ok(())
+}

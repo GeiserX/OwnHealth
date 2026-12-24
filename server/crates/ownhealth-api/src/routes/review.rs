@@ -7,7 +7,8 @@
 //! POST /api/review/{id}/accept         {"edits": {...} | null}
 //!      A lab result's edits can carry "shown_range": {"ref_low", "ref_high", "printed_ref_range"}, the
 //!      range the card showed. An edit of the range needs it when that is no longer the one first queued.
-//!      409 without it then, and when the range has changed since the card
+//!      409 without it then, and when the range has changed since the card. An edit on a card that hides
+//!      the range replaces it whole, with or without "shown_range"
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
@@ -1230,17 +1231,36 @@ async fn accept(
     }
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_locked_document)
     let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
+    // the range the caller's card shows in place of one it hides, which their edits of the range are made on. The
+    // item and its profile are locked above, so a corrected sex or birth date waits for this accept
+    let mut card_range = None;
+    if let Some(profile_id) = item.profile_id
+        && edits.as_ref().is_some_and(|edits| {
+            ["shown_range", "printed_ref_range", "ref_low", "ref_high"]
+                .iter()
+                .any(|key| edits.get(key).is_some())
+        })
+    {
+        let perm = review_permission(&mut tx, principal, profile_id).await?;
+        card_range = ownhealth_normalize::hidden_card_range(&mut tx, &perm, &item.payload).await?;
+    }
+    let user_id = principal.user_id.unwrap_or_default();
     let mut apply = (*tx).begin().await?;
-    let accepted = review::accept_with(
-        &mut apply,
-        &rt.blobs,
-        item_id,
-        principal.user_id.unwrap_or_default(),
-        edits.as_ref(),
-        locked_move.as_ref(),
-        can_touch_cycle,
-    )
-    .await;
+    let accepted = match card_range {
+        Some(range) => review::accept_on_card(&mut apply, item_id, user_id, edits.as_ref(), range).await,
+        None => {
+            review::accept_with(
+                &mut apply,
+                &rt.blobs,
+                item_id,
+                user_id,
+                edits.as_ref(),
+                locked_move.as_ref(),
+                can_touch_cycle,
+            )
+            .await
+        }
+    };
     let created = match accepted {
         Ok(ids) => {
             apply.commit().await?;
