@@ -70,7 +70,7 @@ fn unknown_change_target() -> ToolError {
 
 /// The record gate as the notes source gate: the sources this token can open. A change is checked
 /// against the token's own grant.
-struct RecordSources<'a>(&'a Permission);
+pub(super) struct RecordSources<'a>(pub(super) &'a Permission);
 
 impl SourceGate for RecordSources<'_> {
     fn openable<'a>(
@@ -450,7 +450,7 @@ pub async fn list_notes(call: &mut Call<'_>) -> ToolResult<Answer> {
         ..NoteListFilter::default()
     };
     let cutoff = call.as_of.at_utc();
-    let rows: Vec<NoteRow> = notes::list_notes(&mut *call.conn, &perm, &filter)
+    let rows: Vec<NoteRow> = notes::list_notes(&mut *call.conn, &perm, &RecordSources(&perm), &filter)
         .await?
         .into_iter()
         .filter(|row| cutoff.is_none_or(|cutoff| row.recorded_at <= cutoff))
@@ -622,7 +622,7 @@ pub async fn get_note(call: &mut Call<'_>) -> ToolResult<Answer> {
     // `note_history`, the list stops at the first version the agent cannot open: one without a
     // source, or one whose source the record gate hides. A version behind it would show that it
     // exists.
-    let history = notes::note_history(&mut *call.conn, &perm, id).await?;
+    let history = notes::note_history(&mut *call.conn, &perm, &RecordSources(&perm), id).await?;
     let mut versions = Vec::new();
     for version in history.iter().filter(|version| version.id != id) {
         let Some(src) = &version.src_id else { break };
@@ -1131,7 +1131,7 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
     if old.is_none() && draft.op == ChangeOp::Add && SINGLETON_KINDS.contains(&input.kind.as_str()) {
         // A singleton kind has one current version: revise the one this token sees. Where it sees
         // none, the answer is the same whether or not a version hidden from it exists.
-        if notes::visible_singleton(&mut *conn, ctx.permission, &input.kind)
+        if notes::visible_singleton(&mut *conn, ctx.permission, &RecordSources(ctx.permission), &input.kind)
             .await?
             .is_some()
         {
@@ -1296,7 +1296,7 @@ async fn apply_note(conn: &mut PgConnection, ctx: &ReviewContext<'_>, change: &M
             (note.note.id, note.note.src_id)
         }
         (Some(id), None) => {
-            notes::retract_note(&mut *conn, perm, id, reason)
+            notes::retract_note(&mut *conn, perm, &RecordSources(perm), id, reason)
                 .await
                 .map_err(core_fail)?;
             let SrcRef::New(source) = source else {

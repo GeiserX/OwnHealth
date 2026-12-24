@@ -1980,3 +1980,46 @@ async fn an_item_about_an_ordinary_shared_relative_stays_in_an_export() -> R {
     assert!(!items.contains(&ancestor.to_string()), "{items}");
     Ok(())
 }
+
+/// A note without a label of its own stays out with the sensitive value it was typed with, which it shares
+/// its source with, and so does one added later (#624).
+#[tokio::test]
+async fn a_note_on_a_sensitive_value_stays_out_of_an_export_without_read_sensitive() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    for (name, labels) in [("ordinary", &[][..]), ("secret", &["reproductive"][..])] {
+        let value = result(&e, &mut c, &format!("Synthetic {name} result"), "1", labels).await?;
+        let src: String = sqlx::query_scalar("select src_id from observation where id = $1")
+            .bind(value)
+            .fetch_one(&mut *c)
+            .await?;
+        for (when, own) in [("typed", Some(&src)), ("later", None)] {
+            let mut note = json!({"id": Uuid::new_v4(), "kind": "note", "author_kind": "person", "attach_to": src,
+                "body": format!("Synthetic {when} note on the {name} result"), "sensitivity": [], "status": "current",
+                "recorded_at": "2026-05-02T10:00:00Z"});
+            if let Some(own) = own {
+                note["src_id"] = json!(own);
+            }
+            e.row(&mut c, "note", note).await?;
+        }
+    }
+    drop(c);
+    let reach = e.guardian(&PLAIN).await?;
+    let some = text(&e.archive(reach).await?);
+    let full = text(&e.archive(ExportReach::FULL).await?);
+    for when in ["typed", "later"] {
+        assert!(
+            some.contains(&format!("Synthetic {when} note on the ordinary result")),
+            "{when}"
+        );
+        assert!(
+            !some.contains(&format!("Synthetic {when} note on the secret result")),
+            "{when}"
+        );
+        assert!(
+            full.contains(&format!("Synthetic {when} note on the secret result")),
+            "{when}"
+        );
+    }
+    Ok(())
+}

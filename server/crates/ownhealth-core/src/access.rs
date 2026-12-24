@@ -266,6 +266,24 @@ impl Permission {
         self.role == "owner" || (self.role == "guardian" && self.profile.user_id.is_none())
     }
 
+    /// Whether a person who manages the profile reads all its health data here. A note on a record that is
+    /// gone still shows to them, and to nobody else. An agent never counts, whatever its token holds.
+    pub fn reads_whole_profile(&self) -> bool {
+        self.principal_kind != PrincipalKind::Token
+            && self.can_manage()
+            && [
+                "read:summary",
+                "read:labs",
+                "read:vitals",
+                "read:wearables",
+                "read:records",
+                "read:genome",
+                "read:sensitive",
+            ]
+            .iter()
+            .all(|scope| self.has(scope))
+    }
+
     /// The person this permission is for.
     pub fn user_id(&self) -> Uuid {
         self.user_id

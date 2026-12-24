@@ -226,6 +226,8 @@ impl Withheld {
         .bind(reach.sensitive_records)
         .fetch_all(&mut *conn)
         .await?;
+        // a note written on a value typed with another note shares its source, which stays with that note
+        let own: Vec<String> = sources.iter().cloned().collect();
         sources.extend(more);
         out.hide_sources(&mut *conn, sources).await?;
         // a note about a hidden record goes with it, its earlier versions and its quotes too
@@ -240,10 +242,10 @@ impl Withheld {
                  select q.note_id, q.src_id from note_quote q join about a on a.id = q.note_id",
         )
         .bind(profile)
-        .bind(out.rows.iter().cloned().collect::<Vec<_>>())
+        .bind(out.rows.iter().chain(&own).cloned().collect::<Vec<_>>())
         .fetch_all(&mut *conn)
         .await?;
-        let mut sources = HashSet::new();
+        let mut sources: HashSet<String> = own.into_iter().collect();
         for (id, src) in notes {
             out.rows.insert(id.to_string());
             sources.extend(src);

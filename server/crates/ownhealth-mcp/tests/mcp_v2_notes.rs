@@ -1313,6 +1313,22 @@ async fn an_agent_reads_a_note_on_a_value_only_with_access_to_the_value() -> R {
     on_values.push(("edited", edited));
     let free = person_note(&w, json!({"kind": "note", "body": "Synthetic free note"})).await?;
 
+    // a priority written on the value shows in the health status, and each note under its own source
+    let mut conn = w.conn().await?;
+    let own = ownhealth_core::provenance::ensure_src(&mut conn, &src(), Some(alex)).await?;
+    let priority: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, author_id, attach_to, body, effective_at, src_id) \
+         values ($1, 'priorities', 'person', $2, $3, 'Synthetic priority words', now(), $4) returning id",
+    )
+    .bind(alex)
+    .bind(w.user("alex"))
+    .bind(&second.src_id)
+    .bind(&own)
+    .fetch_one(&mut *conn)
+    .await?;
+    drop(conn);
+    on_values.push(("priority", priority));
+
     let mut wrong = Vec::new();
     for (may_read, granted) in [
         (false, scopes(&["read:records", "read:summary"])),
@@ -1338,6 +1354,14 @@ async fn an_agent_reads_a_note_on_a_value_only_with_access_to_the_value() -> R {
             if listed.contains(&id.to_string()) != expected {
                 wrong.push(format!("{step}: list_notes, read:labs {may_read}"));
             }
+        }
+        let source = mcp.call("get_source", json!({"src_id": own})).await?;
+        if source.is_error == may_read {
+            wrong.push(format!("get_source, read:labs {may_read}"));
+        }
+        let status = mcp.call("get_health_status", json!({"profile": "alex"})).await?.ok();
+        if status.to_string().contains("Synthetic priority words") != may_read {
+            wrong.push(format!("get_health_status, read:labs {may_read}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

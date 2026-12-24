@@ -2,11 +2,12 @@
 
 mod changes;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{NaiveDate, SecondsFormat};
 use ownhealth_core::access::{Permission, Principal};
 use ownhealth_core::lifecycle::VersionView;
+use ownhealth_core::notes::{SourceUse, open_attachments};
 use ownhealth_core::observations::{Observation, category_scope, list_observation_versions};
 use ownhealth_core::records::{editable_fields, list_record_versions, visible_labels_at};
 use ownhealth_core::text::untrusted;
@@ -644,7 +645,16 @@ async fn add_links(
     let note_sources: Vec<_> = notes.iter().map(|note| note.src_id.clone()).collect();
     let policy = call.gate()?;
     let visible = visible_note_source_ids(call.conn, perm, policy, &note_sources).await?;
-    notes.retain(|note| visible.contains(&note.src_id));
+    // an older version of a record shows its notes only while the newest one opens too
+    let attached: Vec<&str> = notes
+        .iter()
+        .map(|note| note.attach_to.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let gate = super::notes::RecordSources(perm);
+    let open = open_attachments(call.conn, perm, &gate, &attached, SourceUse::Read).await?;
+    notes.retain(|note| visible.contains(&note.src_id) && open.contains(&note.attach_to));
     for row in records {
         let Some(src) = row["src"].as_str() else { continue };
         let linked: Vec<_> = notes.iter().filter(|note| note.attach_to == src).collect();

@@ -76,6 +76,44 @@ pub const SUPERSEDABLE_FACT_TABLES: [&str; 18] = [
     "pregnancy_episode",
 ];
 
+/// For each source, the sources of the newest versions of the facts that cite it: access to a corrected
+/// value is decided by the value as it is now. A source no fact cites, or whose fact has one version, is
+/// its own newest. A note typed with a value shares its source and is no version of it. The number of queries depends on the kinds of facts, never on the number of sources.
+pub async fn newest_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Result<HashMap<String, Vec<String>>> {
+    let mut newest: HashMap<String, Vec<String>> = HashMap::new();
+    if !src_ids.is_empty() {
+        let cited: Vec<String> = SUPERSEDABLE_FACT_TABLES
+            .iter()
+            .filter(|table| **table != "note")
+            .map(|table| format!("select '{table}' where exists (select 1 from {table} where src_id = any($1))"))
+            .collect();
+        let tables: Vec<String> = sqlx::query_scalar(AssertSqlSafe(cited.join(" union all ")))
+            .bind(src_ids)
+            .fetch_all(&mut *conn)
+            .await?;
+        for table in tables {
+            let sql = format!(
+                "with recursive version as ( \
+                   select src_id as root, id, src_id from {table} where src_id = any($1) \
+                   union select v.root, n.id, n.src_id from {table} n join version v on n.supersedes = v.id) \
+                 select distinct v.root, coalesce(v.src_id, v.root) from version v \
+                 where not exists (select 1 from {table} n where n.supersedes = v.id)"
+            );
+            let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(sql))
+                .bind(src_ids)
+                .fetch_all(&mut *conn)
+                .await?;
+            for (root, src) in rows {
+                newest.entry(root).or_default().push(src);
+            }
+        }
+    }
+    for id in src_ids {
+        newest.entry((*id).to_owned()).or_insert_with(|| vec![(*id).to_owned()]);
+    }
+    Ok(newest)
+}
+
 fn system() -> String {
     "system".into()
 }

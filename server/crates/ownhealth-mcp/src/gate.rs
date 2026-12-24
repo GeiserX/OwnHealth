@@ -10,11 +10,13 @@
 //! is off, when the minor rule withholds it, or when it belongs to another profile. Hidden facts are
 //! counted in `withheld`, never described.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
+use ownhealth_core::notes::{SourceGate, SourceUse, open_attachments};
+use ownhealth_core::provenance::resolve_sources;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
@@ -272,6 +274,98 @@ pub async fn hidden_reasons(
 /// `at` is the instant the read answers for (None: now). A genome finding is withdrawn or not as of
 /// that instant, so a historical read sees the findings that were then on file.
 pub(crate) async fn hidden_reasons_for(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: GenomeGate,
+    src_ids: &[String],
+    v2: bool,
+    at: Option<DateTime<Utc>>,
+) -> Result<HashMap<String, Why>> {
+    let mut out = own_reasons(&mut *conn, perm, gate, src_ids, v2, at).await?;
+    // A note is hidden with the record it is written on, and counts as unknown. A source that also holds a
+    // value follows the value, and the note reads answer for the note.
+    let notes: Vec<(String, String)> = sqlx::query_as(
+        "select n.src_id, n.attach_to from note n where n.src_id = any($1) and n.profile_id = $2 \
+         and n.attach_to <> 'status' and not exists (select 1 from observation o where o.src_id = n.src_id)",
+    )
+    .bind(src_ids)
+    .bind(perm.profile.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !notes.is_empty() {
+        let attached: BTreeSet<&str> = notes.iter().map(|(_, on)| on.as_str()).collect();
+        let attached: Vec<&str> = attached.into_iter().collect();
+        let own = OwnReasons { perm, gate, v2, at };
+        let open = open_attachments(&mut *conn, perm, &own, &attached, SourceUse::Read).await?;
+        for (sid, on) in notes {
+            if !open.contains(&on) {
+                out.insert(sid, Why::Foreign);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What a source says for itself, and through the versions it inherits from: the source check for the record
+/// a note is written on. It does not look at the attachment of a note, so it never asks itself again.
+struct OwnReasons<'a> {
+    perm: &'a Permission,
+    gate: GenomeGate,
+    v2: bool,
+    at: Option<DateTime<Utc>>,
+}
+
+impl SourceGate for OwnReasons<'_> {
+    fn openable<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        ids: &'a [String],
+        _: SourceUse,
+    ) -> futures::future::BoxFuture<'a, Result<HashSet<String>>> {
+        Box::pin(async move {
+            let inherited = inherited_sources(&mut *conn, ids).await?;
+            let sources: BTreeSet<&String> = ids.iter().chain(inherited.iter().map(|(_, from)| from)).collect();
+            let sources: Vec<String> = sources.into_iter().cloned().collect();
+            let hidden = own_reasons(&mut *conn, self.perm, self.gate, &sources, self.v2, self.at).await?;
+            let mut open: HashSet<String> = sqlx::query_scalar("select id from src where id = any($1)")
+                .bind(ids)
+                .fetch_all(&mut *conn)
+                .await?
+                .into_iter()
+                .filter(|id: &String| !hidden.contains_key(id))
+                .collect();
+            for (id, from) in inherited {
+                let profile = crate::tools::source::is_profile_source(&from) && self.perm.has("read:summary");
+                if hidden.contains_key(&from) && !profile {
+                    open.remove(&id);
+                }
+            }
+            // a file is open or closed by its own rule, which the reasons above leave to their callers
+            if self.v2 {
+                let files = crate::tools::records::visible_record_source_ids(&mut *conn, self.perm, ids).await?;
+                open.retain(|id| files.contains(id));
+                return Ok(open);
+            }
+            let ids: Vec<&str> = open.iter().map(String::as_str).collect();
+            let files: Vec<(String, Uuid)> = resolve_sources(&mut *conn, &ids)
+                .await?
+                .into_iter()
+                .filter(|(_, source)| source.facts.is_empty())
+                .filter_map(|(id, source)| Some((id, source.src.get("document_id")?.as_str()?.parse().ok()?)))
+                .collect();
+            let docs: Vec<Uuid> = files.iter().map(|(_, doc)| *doc).collect();
+            let opened = ownhealth_core::documents::files_open(&mut *conn, self.perm, &docs).await?;
+            for (id, doc) in files {
+                if !opened.contains(&doc) {
+                    open.remove(&id);
+                }
+            }
+            Ok(open)
+        })
+    }
+}
+
+async fn own_reasons(
     conn: &mut PgConnection,
     perm: &Permission,
     gate: GenomeGate,

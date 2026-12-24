@@ -7,7 +7,7 @@
 //! quotes (`note_quote`) gated at read time, and version-scoped citations (`note_source`).
 //!
 //! What a caller may see of a note is decided in one section of this module ("What a caller may
-//! see"): the note itself, its earlier versions, the records it links and its citations. Every read
+//! see"): the note itself, the record it is written on, its earlier versions, the records it links and its citations. Every read
 //! path (REST, MCP, history, comparison, proposals) gets notes through it, and every write path asks
 //! it what its writer cannot see, so a new version keeps that. Citations pass the source gate of the
 //! surface the caller reads through ([`SourceGate`]).
@@ -26,7 +26,7 @@ use crate::documents::page_words::{lines, read_words};
 use crate::error::{Error, Result, is_unique_violation};
 use crate::lifecycle;
 use crate::observations::{Observation, SENSITIVITY};
-use crate::provenance::{SrcIn, SrcRef, create_src, ensure_src, get_src};
+use crate::provenance::{SrcIn, SrcRef, create_src, ensure_src, get_src, newest_sources, resolve_sources};
 
 /// Note kinds introduced by MCP v2.
 pub const NOTE_KINDS: [&str; 7] = [
@@ -434,6 +434,134 @@ fn require_note_read(perm: &Permission) -> Result<()> {
 fn readable_note(perm: &Permission, row: &NoteRow) -> bool {
     let scope = read_scope(&row.kind);
     perm.has(scope) && (!row.is_sensitive() || perm.may_read_sensitive(scope))
+}
+
+/// The record a note is written on, as a source. A note on `status` is on nothing.
+fn attachment(attach_to: Option<&str>) -> Option<&str> {
+    attach_to.filter(|src| *src != "status")
+}
+
+/// Those of the records `attached` (sources, as notes name them in `attach_to`) the caller may open now.
+/// A note shows only with the record it is written on, on every surface: the list, one note, its history,
+/// a change to it, and the notes shown with a record. The surface's own source check decides, on the
+/// newest version of a corrected record.
+///
+/// A record that is gone opens only to who reads the whole profile, as does one the genome switch or the
+/// rule for minors withholds: they keep their notes. Asks the gate once, however many notes there are.
+pub async fn open_attachments(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: &dyn SourceGate,
+    attached: &[&str],
+    purpose: SourceUse,
+) -> Result<HashSet<String>> {
+    if attached.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let newest = newest_sources(&mut *conn, attached).await?;
+    let asked: HashSet<&String> = newest.values().flatten().collect();
+    let asked: Vec<String> = asked.into_iter().cloned().collect();
+    let mut open = gate.openable(&mut *conn, &asked, purpose).await?;
+    let whole = match purpose {
+        SourceUse::Read => perm.reads_whole_profile(),
+        SourceUse::Write => perm.own_only().reads_whole_profile(),
+    };
+    let closed: Vec<&str> = asked
+        .iter()
+        .filter(|src| !open.contains(*src))
+        .map(String::as_str)
+        .collect();
+    if whole && !closed.is_empty() {
+        let found = resolve_sources(&mut *conn, &closed).await?;
+        open.extend(
+            closed
+                .into_iter()
+                .filter(|src| {
+                    let profile = found.get(*src).and_then(|source| source.profile_id);
+                    profile.is_none_or(|profile| profile == perm.profile.id)
+                })
+                .map(str::to_owned),
+        );
+    }
+    Ok(newest
+        .into_iter()
+        .filter(|(_, sources)| sources.iter().all(|src| open.contains(src)))
+        .map(|(src, _)| src)
+        .collect())
+}
+
+/// Whether the caller may open the record a note is written on ([`open_attachments`]).
+async fn attachment_opens(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: &dyn SourceGate,
+    attach_to: Option<&str>,
+    purpose: SourceUse,
+) -> Result<bool> {
+    let Some(src) = attachment(attach_to) else {
+        return Ok(true);
+    };
+    Ok(open_attachments(conn, perm, gate, &[src], purpose).await?.contains(src))
+}
+
+/// For each of `rows`, whether the caller may open the record it is written on.
+async fn attachments_open(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: &dyn SourceGate,
+    rows: &[NoteRow],
+) -> Result<Vec<bool>> {
+    let attached: HashSet<&str> = rows
+        .iter()
+        .filter_map(|row| attachment(row.attach_to.as_deref()))
+        .collect();
+    let attached: Vec<&str> = attached.into_iter().collect();
+    let open = open_attachments(conn, perm, gate, &attached, SourceUse::Read).await?;
+    Ok(rows
+        .iter()
+        .map(|row| attachment(row.attach_to.as_deref()).is_none_or(|src| open.contains(src)))
+        .collect())
+}
+
+/// Drop what a shown version says of another version that is hidden with its record: the link to an earlier
+/// one, and the reason a later one replaced it.
+async fn redact_closed_versions(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: &dyn SourceGate,
+    rows: &mut [NoteRow],
+) -> Result<()> {
+    let earlier: Vec<Uuid> = rows.iter().filter_map(|row| row.supersedes).collect();
+    let replaced: Vec<Uuid> = rows
+        .iter()
+        .filter(|row| row.status == "superseded" && row.status_reason.is_some())
+        .map(|row| row.id)
+        .collect();
+    if earlier.is_empty() && replaced.is_empty() {
+        return Ok(());
+    }
+    let others: Vec<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
+        "select id, supersedes, attach_to from note where profile_id = $1 and attach_to <> 'status' \
+         and (id = any($2) or supersedes = any($3))",
+    )
+    .bind(perm.profile.id)
+    .bind(&earlier)
+    .bind(&replaced)
+    .fetch_all(&mut *conn)
+    .await?;
+    let attached: HashSet<&str> = others.iter().map(|(.., src)| src.as_str()).collect();
+    let attached: Vec<&str> = attached.into_iter().collect();
+    let open = open_attachments(conn, perm, gate, &attached, SourceUse::Read).await?;
+    let closed: Vec<_> = others.iter().filter(|(.., src)| !open.contains(src)).collect();
+    for row in rows {
+        if closed.iter().any(|(id, ..)| Some(*id) == row.supersedes) {
+            row.supersedes = None;
+        }
+        if closed.iter().any(|(_, before, _)| *before == Some(row.id)) {
+            row.status_reason = None;
+        }
+    }
+    Ok(())
 }
 
 fn require_sensitive_write(perm: &Permission, kind: &str) -> Result<()> {
@@ -928,16 +1056,23 @@ pub fn may_start_singleton(perm: &Permission) -> bool {
 }
 
 /// The current version of a singleton kind that this writer sees, and so may replace.
-pub async fn visible_singleton(conn: &mut PgConnection, perm: &Permission, kind: &str) -> Result<Option<Uuid>> {
+pub async fn visible_singleton(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: &dyn SourceGate,
+    kind: &str,
+) -> Result<Option<Uuid>> {
     let sql = format!("select {NOTE_COLS} from note where profile_id = $1 and kind = $2 and status = 'current'");
     let head: Option<NoteRow> = sqlx::query_as(AssertSqlSafe(sql))
         .bind(perm.profile.id)
         .bind(kind)
         .fetch_optional(&mut *conn)
         .await?;
-    Ok(head
-        .filter(|row| readable_note(&perm.own_only(), row))
-        .map(|row| row.id))
+    let Some(row) = head.filter(|row| readable_note(&perm.own_only(), row)) else {
+        return Ok(None);
+    };
+    let opens = attachment_opens(conn, perm, gate, row.attach_to.as_deref(), SourceUse::Write).await?;
+    Ok(opens.then_some(row.id))
 }
 
 fn singleton_needs_sensitive(kind: &str) -> Error {
@@ -1545,7 +1680,12 @@ pub(crate) fn list_notes_sql(lifecycle: LifecycleFilter) -> String {
 }
 
 /// List notes visible to `perm`, applying sensitivity gating before filtering.
-pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &NoteListFilter) -> Result<Vec<NoteRow>> {
+pub async fn list_notes(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: &dyn SourceGate,
+    filter: &NoteListFilter,
+) -> Result<Vec<NoteRow>> {
     require_note_read(perm)?;
     if let Some(kind) = filter.kind.as_deref() {
         check_no_nul("kind", kind)?;
@@ -1595,6 +1735,9 @@ pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &Not
         .fetch_all(&mut *conn)
         .await?;
 
+    let mut open = attachments_open(&mut *conn, perm, gate, &rows).await?.into_iter();
+    rows.retain(|_| open.next().unwrap_or(false));
+    redact_closed_versions(&mut *conn, perm, gate, &mut rows).await?;
     redact_linked_handles(&mut *conn, perm, &mut rows).await?;
     for row in &rows {
         record_note_read(perm, row);
@@ -1656,9 +1799,12 @@ pub async fn get_note(
     else {
         return Ok(None);
     };
-    if !readable_note(perm, &row) {
+    if !readable_note(perm, &row)
+        || !attachment_opens(&mut *conn, perm, gate, row.attach_to.as_deref(), SourceUse::Read).await?
+    {
         return Ok(None);
     }
+    redact_closed_versions(&mut *conn, perm, gate, std::slice::from_mut(&mut row)).await?;
     redact_linked_handles(&mut *conn, perm, std::slice::from_mut(&mut row)).await?;
     record_note_read(perm, &row);
     redact_supersedes(&mut *conn, perm, "note", std::iter::once(&mut row.supersedes)).await?;
@@ -1700,7 +1846,12 @@ pub async fn get_note(
 /// Walk the version chain (`supersedes`) of a note, newest first. The walk stops at the first
 /// version the caller cannot read: what lies behind it is not theirs to see, and a version that
 /// jumped over a hidden one would show that one existed.
-pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: Uuid) -> Result<Vec<NoteRow>> {
+pub async fn note_history(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: &dyn SourceGate,
+    note_id: Uuid,
+) -> Result<Vec<NoteRow>> {
     require_note_read(perm)?;
     let mut chain = Vec::new();
     let mut current_id = Some(note_id);
@@ -1724,6 +1875,9 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
         current_id = row.supersedes;
         chain.push(row);
     }
+    let open = attachments_open(&mut *conn, perm, gate, &chain).await?;
+    chain.truncate(open.iter().take_while(|open| **open).count());
+    redact_closed_versions(&mut *conn, perm, gate, &mut chain).await?;
     redact_linked_handles(&mut *conn, perm, &mut chain).await?;
     for row in &chain {
         record_note_read(perm, row);
@@ -1803,6 +1957,10 @@ pub async fn add_note(
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
     }
+    // a record the writer cannot open answers like one that does not exist
+    if !attachment_opens(&mut *conn, perm, gate, input.attach_to.as_deref(), SourceUse::Write).await? {
+        return Err(Error::NotFound(SOURCES_UNAVAILABLE.into()));
+    }
     lock_quote_profile(&mut *conn, perm.profile.id, &input.quotes).await?;
     let resolved_quotes = resolve_quote_documents(&mut *conn, blobs, perm, &input.quotes, allow_genome_quotes).await?;
 
@@ -1816,7 +1974,12 @@ pub async fn add_note(
             .bind(&input.kind)
             .fetch_optional(&mut *conn)
             .await?;
-        let seen = head.filter(|row| readable_note(&perm.own_only(), row));
+        let mut seen = head.filter(|row| readable_note(&perm.own_only(), row));
+        if let Some(row) = &seen
+            && !attachment_opens(&mut *conn, perm, gate, row.attach_to.as_deref(), SourceUse::Write).await?
+        {
+            seen = None;
+        }
         match (seen, expected_supersedes) {
             (Some(row), expected) if expected.is_none_or(|id| id == row.id) => {
                 check_predecessor_quotes(&mut *conn, perm, row.id, allow_genome_quotes).await?;
@@ -1951,7 +2114,10 @@ pub async fn correct_note(
     else {
         return Err(Error::NotFound(NO_SUCH_NOTE.into()));
     };
-    if old.profile_id != perm.profile.id || !readable_note(&perm.own_only(), &old) {
+    if old.profile_id != perm.profile.id
+        || !readable_note(&perm.own_only(), &old)
+        || !attachment_opens(&mut *conn, perm, gate, old.attach_to.as_deref(), SourceUse::Write).await?
+    {
         return Err(Error::NotFound(NO_SUCH_NOTE.into()));
     }
     if old.status != "current" {
@@ -1962,6 +2128,11 @@ pub async fn correct_note(
     }
     if old.kind != input.kind {
         return Err(Error::Invalid("note kind cannot change on correction.".into()));
+    }
+    if input.attach_to.is_some()
+        && !attachment_opens(&mut *conn, perm, gate, input.attach_to.as_deref(), SourceUse::Write).await?
+    {
+        return Err(Error::NotFound(SOURCES_UNAVAILABLE.into()));
     }
     check_predecessor_quotes(&mut *conn, perm, note_id, allow_genome_quotes).await?;
 
@@ -2039,7 +2210,13 @@ pub async fn correct_note(
 }
 
 /// Retract a current note with a required reason; preserves full history.
-pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid, reason: &str) -> Result<()> {
+pub async fn retract_note(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: &dyn SourceGate,
+    note_id: Uuid,
+    reason: &str,
+) -> Result<()> {
     let reason = validate_reason(reason)?;
     let sql = format!("select {NOTE_COLS} from note where id = $1 for update");
     let Some(old) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql.as_str()))
@@ -2049,7 +2226,10 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
     else {
         return Err(Error::NotFound(NO_SUCH_NOTE.into()));
     };
-    if old.profile_id != perm.profile.id || !readable_note(&perm.own_only(), &old) {
+    if old.profile_id != perm.profile.id
+        || !readable_note(&perm.own_only(), &old)
+        || !attachment_opens(&mut *conn, perm, gate, old.attach_to.as_deref(), SourceUse::Write).await?
+    {
         return Err(Error::NotFound(NO_SUCH_NOTE.into()));
     }
     if old.status != "current" {

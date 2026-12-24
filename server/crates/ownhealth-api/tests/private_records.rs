@@ -2484,6 +2484,7 @@ async fn quote_source_with_nul_is_bad_input() -> R {
 async fn hidden_note_history_head_does_not_reveal_a_visible_predecessor() -> R {
     use ownhealth_core::access::{Principal, effective_permission};
     use ownhealth_core::notes::note_history;
+    use ownhealth_core::testing::OpensEverySource;
 
     let a = app().await?;
     grant_caregiver_without_sensitive(&a).await?;
@@ -2505,9 +2506,23 @@ async fn hidden_note_history_head_does_not_reveal_a_visible_predecessor() -> R {
     let owner = Principal::session(a.family.user("alex"), a.family.household_id);
     let reader = effective_permission(&mut conn, &reader, a.family.profile("alex")).await?;
     let owner = effective_permission(&mut conn, &owner, a.family.profile("alex")).await?;
-    assert_eq!(note_history(&mut conn, &reader, visible).await?.len(), 1);
-    assert!(note_history(&mut conn, &reader, hidden_id).await?.is_empty());
-    assert_eq!(note_history(&mut conn, &owner, hidden_id).await?.len(), 2);
+    assert_eq!(
+        note_history(&mut conn, &reader, &OpensEverySource, visible)
+            .await?
+            .len(),
+        1
+    );
+    assert!(
+        note_history(&mut conn, &reader, &OpensEverySource, hidden_id)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        note_history(&mut conn, &owner, &OpensEverySource, hidden_id)
+            .await?
+            .len(),
+        2
+    );
     Ok(())
 }
 
@@ -6544,5 +6559,307 @@ async fn a_note_on_a_value_shows_only_to_who_may_read_the_value() -> R {
     let list = req_as(&a, "sam", Method::GET, &format!("{notes}?lifecycle=all"), None).await?;
     let seen = list.1["items"].as_array().context("items")?.len();
     assert_eq!(i64::try_from(seen)?, stored, "{}", list.1);
+    Ok(())
+}
+
+/// One record of each kind a note can be written on: its name, its source and the scope that opens it.
+async fn noted_records(a: &App) -> anyhow::Result<Vec<(&'static str, String, &'static str)>> {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let alex = a.family.profile("alex");
+    let value = json!({"name": "Synthetic noted marker", "value": "42", "unit": "mg/dL",
+                       "category": "laboratory", "effective_at": "2026-03-02T08:30:00+01:00"});
+    let (s, value) = req_as(
+        a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/manual-observations",
+        Some(value),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{value}");
+    let visit = json!({"title": "Synthetic visit", "starts_at": "2026-03-12T10:30:00+01:00"});
+    let (s, visit) = req_as(a, "alex", Method::POST, "/profiles/alex/appointments", Some(visit)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{visit}");
+    let visit_id: Uuid = visit["id"].as_str().context("appointment id")?.parse()?;
+
+    let mut c = a.rt.pool.acquire().await?;
+    let src_of = "select src_id from observation where id = $1 union all select src_id from appointment where id = $1";
+    let mut records = Vec::new();
+    let value_id: Uuid = value["id"].as_str().context("value id")?.parse()?;
+    for (name, id, scope) in [
+        ("value", value_id, "read:labs"),
+        ("appointment", visit_id, "read:records"),
+    ] {
+        let src: String = sqlx::query_scalar(src_of).bind(id).fetch_one(&mut *c).await?;
+        records.push((name, src, scope));
+    }
+    let src = |kind: &str| SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::new(kind)
+    };
+    let medication = create_src(&mut c, &src("manual")).await?;
+    sqlx::query(
+        "insert into medication_statement (profile_id, kind, name, med_status, src_id, fhir) \
+         values ($1, 'medication', 'Synthetic medicine', 'active', $2, '{}'::jsonb)",
+    )
+    .bind(alex)
+    .bind(&medication)
+    .execute(&mut *c)
+    .await?;
+    records.push(("medication", medication, "read:records"));
+
+    let facts = create_src(&mut c, &src("genome_facts")).await?;
+    let finding = create_src(&mut c, &src("genome_facts")).await?;
+    let dataset: Uuid = sqlx::query_scalar(
+        "insert into genome_dataset (profile_id, sample_id, assay, facts_schema, facts_sha256, facts_blob, build, \
+         owngenome_version, db_versions, src_id) values ($1, 'SYNTH-SAMPLE-1', 'wgs', '1.0', decode('0001', 'hex'), \
+         decode('0001', 'hex'), 'GRCh38', '0.1.0', '{}'::jsonb, $2) returning id",
+    )
+    .bind(alex)
+    .bind(&facts)
+    .fetch_one(&mut *c)
+    .await?;
+    sqlx::query(
+        "insert into genome_finding (profile_id, dataset_id, fact_id, category, gene, evidence, confidence, \
+         sensitive, adult_onset, src_id, fact) \
+         values ($1, $2, 'f_0123456789abcdef', 'pgx', 'CYP2C19', 'E1', 'high', false, false, $3, '{}'::jsonb)",
+    )
+    .bind(alex)
+    .bind(dataset)
+    .bind(&finding)
+    .execute(&mut *c)
+    .await?;
+    records.push(("finding", finding, "read:genome"));
+
+    let doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, status) \
+         values ($1, $2, decode(repeat('ab', 32), 'hex'), 'synthetic.pdf', 'application/pdf', 1, 'other', 'active') \
+         returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    let document = SrcIn {
+        document_id: Some(doc),
+        ..src("document_region")
+    };
+    records.push(("document", create_src(&mut c, &document).await?, "read:records"));
+    Ok(records)
+}
+
+/// Sam's grant on Alex's profile, with exactly these scopes.
+async fn sam_reads(a: &App, scopes: &[&str]) -> R {
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(scopes)
+        .execute(&a.rt.pool)
+        .await?;
+    Ok(())
+}
+
+/// A note of Sam's on this source.
+async fn note_by_sam(a: &App, name: &str, attach_to: Option<&str>) -> anyhow::Result<Uuid> {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let alex = a.family.profile("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    let own = SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(a.family.user("sam")))
+    };
+    let src = create_src(&mut c, &own).await?;
+    Ok(sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, author_id, attach_to, body, src_id) \
+         values ($1, 'journal', 'person', $2, $3, $4, $5) returning id",
+    )
+    .bind(alex)
+    .bind(a.family.user("sam"))
+    .bind(attach_to)
+    .bind(format!("Synthetic note on {name}"))
+    .bind(src)
+    .fetch_one(&mut *c)
+    .await?)
+}
+
+/// The names of the notes `user` reads, each checked by id, history and source against the list.
+async fn notes_read(a: &App, user: &str, noted: &[(&'static str, Uuid)]) -> anyhow::Result<Vec<&'static str>> {
+    let uri = "/profiles/alex/notes";
+    let missing = req_as(a, user, Method::GET, &format!("{uri}/{}", Uuid::new_v4()), None).await?;
+    let (s, list) = req_as(a, user, Method::GET, uri, None).await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let listed = list["items"].as_array().context("items")?;
+    let mut read = Vec::new();
+    for (name, id) in noted {
+        let shown = listed.iter().any(|item| item["id"] == json!(id));
+        for uri in [format!("{uri}/{id}"), format!("{uri}/{id}/history")] {
+            let answer = req_as(a, user, Method::GET, &uri, None).await?;
+            if shown {
+                assert_eq!(answer.0, StatusCode::OK, "{user} {name}: {}", answer.1);
+            } else {
+                assert_eq!(answer, missing, "{user} {name}: {uri}");
+            }
+        }
+        let src: String = sqlx::query_scalar("select src_id from note where id = $1")
+            .bind(id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        let (s, source) = req_as(a, user, Method::GET, &format!("/sources/{src}"), None).await?;
+        assert_eq!(s == StatusCode::OK, shown, "{user} {name}: source {source}");
+        if shown {
+            read.push(*name);
+        }
+    }
+    Ok(read)
+}
+
+/// A note shows with the record it is written on, whatever the kind of record, also to who wrote it (#624).
+/// The owner reads every note, a note on a record that is gone too.
+#[tokio::test]
+async fn a_note_shows_with_the_record_it_is_written_on() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let records = noted_records(&a).await?;
+    let mut noted = Vec::new();
+    for (name, src, _) in &records {
+        noted.push((*name, note_by_sam(&a, name, Some(src)).await?));
+    }
+    noted.push(("gone", note_by_sam(&a, "gone", Some("src_gone0123")).await?));
+    noted.push(("status", note_by_sam(&a, "status", Some("status")).await?));
+    noted.push(("nothing", note_by_sam(&a, "nothing", None).await?));
+    let all: Vec<&str> = noted.iter().map(|(name, _)| *name).collect();
+
+    for scopes in [
+        &["read:summary"][..],
+        &["read:summary", "read:labs"],
+        &["read:summary", "read:records"],
+        &["read:summary", "read:genome"],
+        &[
+            "read:summary",
+            "read:labs",
+            "read:records",
+            "read:genome",
+            "read:sensitive",
+        ],
+    ] {
+        sam_reads(&a, scopes).await?;
+        let mut expected: Vec<&str> = records
+            .iter()
+            .filter(|(.., scope)| scopes.contains(scope))
+            .map(|(name, ..)| *name)
+            .collect();
+        expected.extend(["status", "nothing"]);
+        assert_eq!(notes_read(&a, "sam", &noted).await?, expected, "{scopes:?}");
+        assert_eq!(notes_read(&a, "alex", &noted).await?, all, "the owner, {scopes:?}");
+    }
+
+    // a value that becomes sensitive takes its note along, and gives it back
+    sam_reads(&a, &["read:summary", "read:labs"]).await?;
+    for (labels, expected) in [
+        (vec!["reproductive"], vec!["status", "nothing"]),
+        (vec![], vec!["value", "status", "nothing"]),
+    ] {
+        sqlx::query("update observation set sensitivity = $2 where src_id = $1")
+            .bind(&records[0].1)
+            .bind(&labels)
+            .execute(&a.rt.pool)
+            .await?;
+        assert_eq!(notes_read(&a, "sam", &noted).await?, expected, "{labels:?}");
+        assert_eq!(notes_read(&a, "alex", &noted).await?, all, "the owner, {labels:?}");
+    }
+    Ok(())
+}
+
+/// A change to a note on a record the writer cannot open answers like a change to no note, and changes
+/// nothing. So does a new note on that record, against one on a record that does not exist (#624).
+#[tokio::test]
+async fn a_note_on_a_closed_record_takes_no_change() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let records = noted_records(&a).await?;
+    let (_, value, _) = &records[0];
+    let note = note_by_sam(&a, "value", Some(value)).await?;
+    let uri = "/profiles/alex/notes";
+    let edit = json!({"kind": "journal", "body": "Synthetic edit", "reason": "Synthetic"});
+    let changes = [("correct", edit), ("retract", json!({"reason": "Synthetic"}))];
+    for (action, body) in &changes {
+        let none = format!("{uri}/{}/{action}", Uuid::new_v4());
+        let missing = req_as(&a, "sam", Method::POST, &none, Some(body.clone())).await?;
+        let refused = req_as(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("{uri}/{note}/{action}"),
+            Some(body.clone()),
+        )
+        .await?;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND, "{action}: {}", missing.1);
+        assert_eq!(refused, missing, "{action}");
+    }
+    let on = |src: &str| json!({"kind": "note", "body": "Synthetic new note", "attach_to": src});
+    let missing = req_as(&a, "sam", Method::POST, uri, Some(on("src_gone0123"))).await?;
+    let refused = req_as(&a, "sam", Method::POST, uri, Some(on(value))).await?;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND, "{}", missing.1);
+    assert_eq!(refused, missing);
+    let stored: Vec<(Uuid, String)> = sqlx::query_as("select id, status from note where attach_to = $1")
+        .bind(value)
+        .fetch_all(&a.rt.pool)
+        .await?;
+    assert_eq!(stored, [(note, "current".to_owned())]);
+
+    // with access to the value the same changes go through
+    sam_reads(&a, &["read:summary", "read:records", "read:labs"]).await?;
+    let (s, added) = req_as(&a, "sam", Method::POST, uri, Some(on(value))).await?;
+    assert_eq!(s, StatusCode::CREATED, "{added}");
+    let [(_, edit), (_, retract)] = changes;
+    let (s, edited) = req_as(&a, "sam", Method::POST, &format!("{uri}/{note}/correct"), Some(edit)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{edited}");
+    let last = format!("{uri}/{}/retract", edited["id"].as_str().context("note id")?);
+    let (s, gone) = req_as(&a, "sam", Method::POST, &last, Some(retract)).await?;
+    assert!(s.is_success(), "{s}: {gone}");
+    Ok(())
+}
+
+/// The list asks the source check once, for all its notes together.
+#[tokio::test]
+async fn a_list_of_many_notes_asks_the_source_check_once() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteListFilter, SourceGate, SourceUse, list_notes};
+    use ownhealth_core::provenance::{SrcIn, create_src};
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    struct Counted(Mutex<Vec<usize>>);
+    impl SourceGate for Counted {
+        fn openable<'a>(
+            &'a self,
+            _: &'a mut sqlx::PgConnection,
+            ids: &'a [String],
+            _: SourceUse,
+        ) -> futures::future::BoxFuture<'a, ownhealth_core::Result<HashSet<String>>> {
+            self.0.lock().expect("lock").push(ids.len());
+            Box::pin(async move { Ok(ids.iter().cloned().collect()) })
+        }
+    }
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    for _ in 0..40 {
+        let own = SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(None)
+        };
+        let src = create_src(&mut c, &own).await?;
+        note_by_sam(&a, "one of many", Some(&src)).await?;
+    }
+    let owner = Principal::session(a.family.user("alex"), a.family.household_id);
+    let owner = effective_permission(&mut c, &owner, alex).await?;
+    let gate = Counted(Mutex::new(Vec::new()));
+    let rows = list_notes(&mut c, &owner, &gate, &NoteListFilter::default()).await?;
+    assert_eq!(rows.len(), 40);
+    assert_eq!(*gate.0.lock().expect("lock"), [40]);
     Ok(())
 }

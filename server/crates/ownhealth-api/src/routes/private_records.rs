@@ -268,7 +268,7 @@ async fn list_notes(
     };
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, None).await?;
-    let rows = notes::list_notes(&mut tx, &perm, &filter).await?;
+    let rows = notes::list_notes(&mut tx, &perm, &BrowserSources(&caller.0), &filter).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let allow_genome_quotes = perm.has("read:genome")
         && !ids.is_empty()
@@ -331,7 +331,7 @@ async fn note_history(
     let note_id = parse_uuid(&note_id, "note_id")?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, None).await?;
-    let rows = notes::note_history(&mut tx, &perm, note_id).await?;
+    let rows = notes::note_history(&mut tx, &perm, &BrowserSources(&caller.0), note_id).await?;
     if rows.is_empty() {
         return Err(unknown("No such note."));
     }
@@ -468,7 +468,7 @@ async fn retract_note(
     let note_id = parse_uuid(&note_id, "note_id")?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
-    notes::retract_note(&mut tx, &perm, note_id, &body.reason).await?;
+    notes::retract_note(&mut tx, &perm, &BrowserSources(&caller.0), note_id, &body.reason).await?;
     audit(&mut tx, &caller.0, &perm, "retract", "note", &[note_id.to_string()]).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(json!({ "id": note_id, "status": "retracted" }))))
