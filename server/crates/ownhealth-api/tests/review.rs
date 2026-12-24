@@ -9318,6 +9318,37 @@ async fn i621_a_finished_import_counts_no_amendment_of_a_file_that_left() -> R {
     Ok(())
 }
 
+/// Issue 621: one amendment that names no result that can be read hides the matches of its own import, and no more:
+/// the list and every other job still answer.
+#[tokio::test]
+async fn i621_an_amendment_with_an_unreadable_id_hides_only_its_own_matches() -> R {
+    let (names, day) = (["Glucosa", "Creatinina"], "05/05/2026");
+    let a = app().await?;
+    let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&names, 0)).await?;
+    sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+        .bind(earlier)
+        .execute(&a.rt.pool)
+        .await?;
+    let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&names, 1)).await?;
+    let (_, other) = imported_by_a_job(&a, "LN-621-3", "20/06/2026", day_rows(&names, 1)).await?;
+    let untouched = job_result(&a, &SENSITIVE_READER, other).await?;
+    for id in [json!("synthetic"), json!(""), json!(7), Value::Null] {
+        sqlx::query(
+            "update review_item set payload = payload || jsonb_build_object('old_observation_id', $2::jsonb) \
+             where id = (select id from review_item where document_id = $1 and kind = 'amended_report' \
+                         order by id limit 1)",
+        )
+        .bind(doc)
+        .bind(&id)
+        .execute(&a.rt.pool)
+        .await?;
+        let shown = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(shown["reasons"].get("amended_value"), None, "{id}: {shown}");
+        assert_eq!(job_result(&a, &SENSITIVE_READER, other).await?, untouched, "{id}");
+    }
+    Ok(())
+}
+
 /// Issue 621: rows held because another sample's report holds the same results are counted for who may open that
 /// report. Each check names its result, and the count is settled by those names: a check that names none, as the
 /// imports before issue 551 wrote them, hides the count.
