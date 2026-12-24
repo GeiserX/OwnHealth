@@ -85,15 +85,6 @@ const COLS: &str = "d.id, d.profile_id, d.filename, d.doc_type, d.provider_name,
 /// whose review counts take in the items the review list hides. They need read:sensitive.
 const SENSITIVE_FLAGS: [&str; 5] = ["ccda", "import", "sensitive", "unprojected", "clinical_archive"];
 
-/// The files whose import summary is that of a structured job, and shows no match either
-/// ([`super::imports::leave_out_structured_matches`]).
-const STRUCTURED_MIMES: [&str; 4] = [
-    "application/fhir+json",
-    "application/fhir+ndjson",
-    "application/zip",
-    ownhealth_ingest_structured::ccda::MIME,
-];
-
 /// A SMART Health Card's rows: type, date and `name: value` of every resource on the card, so the
 /// file's own content. They show on the terms of the file ([`visible_document`] with `content`): a
 /// reader without read:sensitive does not get them from a sensitive document.
@@ -159,10 +150,6 @@ fn summary(
     let cgm = row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
     let scope = scope_for(row.get("doc_type").and_then(Value::as_str), cgm);
     let sensitive = perm.may_read_sensitive(scope);
-    let structured = row
-        .get("mime")
-        .and_then(Value::as_str)
-        .is_some_and(|mime| STRUCTURED_MIMES.contains(&mime));
     let mut flags: Map<String, Value> = row
         .get("flags")
         .and_then(Value::as_object)
@@ -178,9 +165,6 @@ fn summary(
                         && let Some(apple) = v.as_object_mut()
                     {
                         apple.shift_remove("not_imported");
-                    }
-                    if structured && k == "import" {
-                        super::imports::leave_out_structured_matches(&mut v);
                     }
                     (k.clone(), v)
                 })

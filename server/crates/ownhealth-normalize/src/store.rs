@@ -599,7 +599,8 @@ pub async fn unnamed_match_readable<R: ResultReader>(
 }
 
 /// Whether `reader` may read all of these results of the profile, each in its later versions too: one marked
-/// sensitive since is sensitive.
+/// sensitive since is sensitive. A result whose file is on another profile now was withdrawn here when the file
+/// moved, and nobody reads it here (issue 621).
 pub async fn observations_readable<R: ResultReader>(conn: &mut PgConnection, reader: &R, ids: &[Uuid]) -> Result<bool> {
     Ok(unreadable_observations(conn, reader, ids).await?.is_empty())
 }
@@ -613,12 +614,15 @@ pub async fn unreadable_observations<R: ResultReader>(
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let versions: Vec<(Uuid, Uuid, String, Vec<String>)> = sqlx::query_as(
+    let versions: Vec<(Uuid, Uuid, String, Vec<String>, bool)> = sqlx::query_as(
         "with recursive version as ( \
-           select id as named, id, profile_id, category, sensitivity from observation where id = any($1) \
-           union select v.named, o.id, o.profile_id, o.category, o.sensitivity \
+           select o.id as named, o.id, o.profile_id, o.category, o.sensitivity, \
+             d.id is not null and d.profile_id is distinct from o.profile_id as moved \
+           from observation o left join src s on s.id = o.src_id \
+             left join document d on d.id = coalesce(o.document_id, s.document_id) where o.id = any($1) \
+           union select v.named, o.id, o.profile_id, o.category, o.sensitivity, v.moved \
            from observation o join version v on o.supersedes = v.id) \
-         select named, profile_id, category, sensitivity from version",
+         select named, profile_id, category, sensitivity, moved from version",
     )
     .bind(ids)
     .fetch_all(conn)
@@ -628,8 +632,8 @@ pub async fn unreadable_observations<R: ResultReader>(
     unreadable.extend(
         versions
             .into_iter()
-            .filter(|(_, profile, category, sensitivity)| {
-                *profile != reader.profile_id() || !may_compare(reader, category, sensitivity)
+            .filter(|(_, profile, category, sensitivity, moved)| {
+                *moved || *profile != reader.profile_id() || !may_compare(reader, category, sensitivity)
             })
             .map(|(named, ..)| named),
     );
