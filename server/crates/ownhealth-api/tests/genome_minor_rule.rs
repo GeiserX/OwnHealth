@@ -2491,8 +2491,15 @@ impl Env {
 /// withdrawal as it does without the second file, before and after the finding is restored.
 #[tokio::test]
 async fn a_withdrawal_is_in_the_archive_whatever_copy_another_file_keeps_back() -> R {
-    // the copy that is kept back: none (one file), the older one, the newer one
-    for hidden in [None, Some(0), Some(1)] {
+    // the copy that is kept back (none: one file; 0 is the older) and by which flag: a restore lowers `carrier` when
+    // the rule for it does not hold, and never lowers `adult_onset`
+    for (hidden, flag) in [
+        (None, "adult_onset"),
+        (Some(0), "adult_onset"),
+        (Some(1), "adult_onset"),
+        (Some(0), "carrier"),
+        (Some(1), "carrier"),
+    ] {
         let e = env().await?;
         e.child(false).await?;
         if hidden.is_some() {
@@ -2505,17 +2512,17 @@ async fn a_withdrawal_is_in_the_archive_whatever_copy_another_file_keeps_back() 
         let (fact, copies) = e.copies("lucia", "TPMT").await?;
         assert_eq!(copies.len(), if hidden.is_some() { 2 } else { 1 });
         if let Some(i) = hidden {
-            e.flag("adult_onset", &fact, copies[i]).await?;
+            e.flag(flag, &fact, copies[i]).await?;
         }
         let lucia = e.fam.profile("lucia");
         let mut c = e.db.pool.acquire().await?;
         withdrawal::withdraw(&mut c, lucia, &fact, "a made-up reason", None).await?;
         let (archive, listed) = e.withdrawals("lucia").await?;
-        assert_eq!(listed, [json!(fact)], "the app, copy kept back: {hidden:?}");
+        assert_eq!(listed, [json!(fact)], "the app, copy kept back: {hidden:?} by {flag}");
         assert_eq!(
             archive,
             [json!([fact, "a made-up reason", false])],
-            "the archive, copy kept back: {hidden:?}"
+            "the archive, copy kept back: {hidden:?} by {flag}"
         );
 
         let open: Uuid = sqlx::query_scalar("select id from genome_finding_withdrawal where fact_id = $1")
@@ -2523,19 +2530,28 @@ async fn a_withdrawal_is_in_the_archive_whatever_copy_another_file_keeps_back() 
             .fetch_one(&mut *c)
             .await?;
         withdrawal::restore(&mut c, lucia, &fact, open, None).await?;
+        let kept_back: i64 = sqlx::query_scalar(
+            "select count(*) from genome_finding where fact_id = $1 and (sensitive or adult_onset or carrier)",
+        )
+        .bind(&fact)
+        .fetch_one(&mut *c)
+        .await?;
+        assert_eq!(
+            kept_back == 1,
+            hidden.is_some() && flag == "adult_onset",
+            "after the restore, copy kept back: {hidden:?} by {flag}"
+        );
         let (archive, listed) = e.withdrawals("lucia").await?;
         assert!(listed.is_empty(), "restored: {listed:?}");
         assert_eq!(
             archive,
             [json!([fact, "a made-up reason", true])],
-            "restored, copy kept back: {hidden:?}"
+            "restored, copy kept back: {hidden:?} by {flag}"
         );
 
         // kept back in every file: the withdrawal stays out
-        for (i, dataset) in copies.iter().enumerate() {
-            if hidden != Some(i) {
-                e.flag("adult_onset", &fact, *dataset).await?;
-            }
+        for dataset in &copies {
+            e.flag("adult_onset", &fact, *dataset).await?;
         }
         withdrawal::withdraw(&mut c, lucia, &fact, "a made-up reason", None).await?;
         let (archive, listed) = e.withdrawals("lucia").await?;
