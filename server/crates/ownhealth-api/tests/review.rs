@@ -9216,6 +9216,16 @@ async fn move_to_lucia(a: &App, document: Uuid) -> R {
     Ok(())
 }
 
+/// Alex reaches Carmen's profile and no longer Lucia's.
+async fn alex_leaves_lucia(a: &App) -> R {
+    sqlx::query("delete from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(a.family.profile("lucia"))
+        .execute(&a.rt.pool)
+        .await?;
+    Ok(())
+}
+
 /// Issue 621: a finished import counted its matches with an earlier file, and kept telling of them once that file
 /// had moved to another profile. It then reads as the import of the same file with no earlier one.
 #[tokio::test]
@@ -9256,6 +9266,14 @@ async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
         assert!(before["reasons"][reason].is_i64(), "{reason}: {before}");
         assert_eq!(job_result(&a, &LAB_READER, job).await?, Value::Null, "{reason}");
         move_to_lucia(&a, earlier).await?;
+        let both = job_result(&a, &SENSITIVE_READER, job).await?;
+        if reason == "near_duplicate" {
+            // its item shows only while both files are on the profile
+            assert_eq!(both, expected, "{reason}: opens both");
+        } else {
+            assert_eq!(both, before, "{reason}: opens both");
+        }
+        alex_leaves_lucia(&a).await?;
         assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, expected, "{reason}");
         assert_eq!(job_result(&a, &LAB_READER, job).await?, Value::Null, "{reason}");
     }
@@ -9288,6 +9306,10 @@ async fn i621_a_finished_import_counts_no_amendment_of_a_file_that_left() -> R {
     assert_eq!(before["reasons"]["amended_value"], json!(2), "{before}");
     assert_eq!((&before["queued"], cards().await?), (&json!(2), 2), "{before}");
     move_to_lucia(&a, earlier).await?;
+    // who opens the file on its new profile keeps the cards and the counts
+    let both = job_result(&a, &SENSITIVE_READER, job).await?;
+    assert_eq!((&both, cards().await?), (&before, 2), "opens both");
+    alex_leaves_lucia(&a).await?;
     let after = job_result(&a, &SENSITIVE_READER, job).await?;
     assert_eq!((&after["queued"], cards().await?), (&json!(0), 0), "{after}");
     assert_eq!(after, expected);
@@ -9327,6 +9349,13 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
             .await?;
         } else {
             move_to_lucia(&a, earlier).await?;
+            let both = job_result(&a, &SENSITIVE_READER, job).await?;
+            assert_eq!(
+                both["reasons"]["duplicate"],
+                json!(SIX_TESTS.len()),
+                "opens both: {both}"
+            );
+            alex_leaves_lucia(&a).await?;
         }
         let after = job_result(&a, &SENSITIVE_READER, job).await?;
         assert_eq!(after["reasons"].get("duplicate"), None, "unnamed {unnamed}: {after}");
@@ -9387,6 +9416,8 @@ async fn i621_a_finished_import_of_a_copy_counts_its_matches_while_the_original_
         assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, stored);
 
         move_to_lucia(&a, original).await?;
+        assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, stored, "opens both");
+        alex_leaves_lucia(&a).await?;
         let after = job_result(&a, &SENSITIVE_READER, job).await?;
         for reason in ["copy_row_unmatched", "duplicate", "identical_in_earlier_edition"] {
             assert_eq!(after["reasons"].get(reason), None, "{withdrawn}: {after}");
@@ -9433,6 +9464,29 @@ async fn i621_an_amendment_names_the_earlier_file_only_to_who_may_open_it() -> R
             let quoted = card["payload"]["old_printed_value"].clone();
             assert!(quoted.is_string(), "{case}: {card}");
             move_to_lucia(&a, earlier).await?;
+            // who opens the file on its new profile keeps the card, and is told why it cannot be accepted
+            for scopes in [&LAB_READER[..], &SENSITIVE_READER[..]] {
+                for (place, shown) in amendment_places(&a, scopes, doc, item).await? {
+                    if ["list", "list of a document", "item"].contains(&place.as_str()) {
+                        for told in [item, earlier] {
+                            assert!(
+                                shown.contains(&told.to_string()),
+                                "{case}: opens both: {place}: {shown}"
+                            );
+                        }
+                    } else if place == "export" {
+                        // an export is of one profile
+                        assert!(!shown.contains(&item.to_string()), "{case}: opens both: {shown}");
+                    }
+                }
+            }
+            let (_, counted) = a.get("alex", "/review?profile=carmen").await?;
+            assert_eq!(counted["open_by_kind"]["amended_report"], json!(1), "{case}: {counted}");
+            let uri = format!("/review/{item}/accept");
+            let (status, body) = a.post("alex", &uri, Some(json!({}))).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+            assert!(body.to_string().contains("was withdrawn"), "{case}: {body}");
+            alex_leaves_lucia(&a).await?;
             for (reader, scopes) in [("ordinary", &LAB_READER[..]), ("sensitive", &SENSITIVE_READER[..])] {
                 for (place, shown) in amendment_places(&a, scopes, doc, item).await? {
                     for told in [item, earlier] {
