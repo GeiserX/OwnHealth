@@ -110,7 +110,8 @@ mod tests {
     use serde_json::json;
 
     fn identity(med: Value) -> Result<Option<DrugIdentity>> {
-        Ok(drug_identity(&load_pack()?, med.as_object().unwrap_or(&Map::new())))
+        let pack = load_pack()?;
+        Ok(drug_identity(&pack, med.as_object().unwrap_or(&Map::new())))
     }
 
     fn plain(drug: &str) -> Option<DrugIdentity> {
