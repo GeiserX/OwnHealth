@@ -2597,6 +2597,38 @@ async fn the_archive_of_an_adult_holds_the_withdrawals_that_the_app_lists() -> R
     Ok(())
 }
 
+impl Env {
+    /// The log entry that an upload of these files for alex writes.
+    async fn upload(&self, digests: &[String]) -> R {
+        let mut entry = AuditEvent::new("user", "ui", "import");
+        entry.actor_id = Some(self.fam.user("alex"));
+        entry.profile_id = Some(self.fam.profile("alex"));
+        entry.resource_type = Some("upload".into());
+        entry.resource_ids = Some(digests.to_vec());
+        let mut c = self.db.pool.acquire().await?;
+        write_audit(&mut c, &entry).await?;
+        Ok(())
+    }
+}
+
+/// A device archive becomes no document. Without genome data the switch for sensitive results keeps back nothing,
+/// so whoever opens every other file still sees its digest.
+#[tokio::test]
+async fn the_log_of_a_person_without_a_genome_keeps_the_digest_of_every_upload() -> R {
+    let e = env().await?;
+    sqlx::query("update profile set genome_sensitive_ui = false where id = $1")
+        .bind(e.fam.profile("alex"))
+        .execute(&e.db.pool)
+        .await?;
+    let uploaded = ["5e".repeat(32)];
+    e.upload(&uploaded).await?;
+    let (_, log) = e.app("alex", None, "/api/audit?profile=alex").await?;
+    let entries = log["items"].as_array().cloned().unwrap_or_default();
+    let upload = entries.iter().find(|r| r["resource_type"] == "upload");
+    assert_eq!(upload.map(|r| &r["resource_ids"]), Some(&json!(uploaded)), "{log}");
+    Ok(())
+}
+
 /// Issue 599: a reader who may not open a genome file gets neither its size nor a digest of it, in any place that
 /// tells of the file. One who may open it gets them all. The switch for sensitive results decides here.
 #[tokio::test]
@@ -2618,14 +2650,19 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
             .bind(alex)
             .fetch_one(&mut *c)
             .await?;
-    // the entry that an upload writes
-    let mut entry = AuditEvent::new("user", "ui", "import");
-    entry.actor_id = Some(e.fam.user("alex"));
-    entry.profile_id = Some(alex);
-    entry.resource_type = Some("upload".into());
-    entry.resource_ids = Some(vec![digest.clone()]);
-    write_audit(&mut c, &entry).await?;
+    // a source that names its import by the digest, as an import without an id of its own does
+    let key = format!("doc-{}", &digest[..12]);
+    let cited = format!("{key}/Observation/1");
+    sqlx::query("update src set import_ref = $2, fhir_bundle_key = $3 where id = $1")
+        .bind(&src)
+        .bind(&cited)
+        .bind(&key)
+        .execute(&mut *c)
+        .await?;
     drop(c);
+    // the second file became no document
+    let uploaded = [digest.clone(), "5e".repeat(32)];
+    e.upload(&uploaded).await?;
 
     for opens in [true, false] {
         sqlx::query("update profile set genome_sensitive_ui = $2, genome_sensitive_agents = $2 where id = $1")
@@ -2639,6 +2676,8 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
         let (_, files) = e.app("alex", None, "/api/profiles/alex/genome/files").await?;
         let (_, log) = e.app("alex", None, "/api/audit?profile=alex").await?;
         let source = e.tool("get_source", json!({"src_id": src})).await?;
+        let (status, route) = e.app("alex", None, &format!("/api/sources/{src}")).await?;
+        assert_eq!(status, StatusCode::OK, "{route}");
         let archive = e.archive("alex").await?;
         let rows = |name: &str| {
             let name = format!("ownhealth/{name}.ndjson");
@@ -2650,7 +2689,7 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
             upload.map(|r| r["resource_ids"].clone()).collect::<Vec<_>>()
         };
         let shown = |v: Value| if opens { v } else { Value::Null };
-        let logged = if opens { json!([digest]) } else { json!([]) };
+        let logged = if opens { json!(uploaded) } else { json!(["", ""]) };
 
         assert_eq!(details["id"], json!(file));
         assert_eq!(details["size_bytes"], shown(json!(size)), "details, opens {opens}");
@@ -2659,6 +2698,21 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
             shown(json!(digest)),
             "source: {source}"
         );
+        assert_eq!(route["document"]["id"], json!(file));
+        assert_eq!(route["document"]["sha256"], shown(json!(digest)), "route: {route}");
+        assert_eq!(route["import_ref"], shown(json!(cited)), "route: {route}");
+        let stored = rows("src");
+        let stored = stored.iter().find(|r| r["id"] == json!(src));
+        let refs = ["import_ref", "fhir_bundle_key"].map(|k| stored.map(|r| r[k].clone()));
+        assert_eq!(
+            refs,
+            [&cited, &key].map(|v| Some(shown(json!(v)))),
+            "src of the archive, opens {opens}"
+        );
+        let provenance = archive.iter().filter(|(n, _)| n == "fhir/Provenance.ndjson");
+        let provenance = format!("{:?}", provenance.collect::<Vec<_>>());
+        assert!(provenance.contains(&src), "{provenance}");
+        assert_eq!(provenance.contains(&cited), opens, "provenance, opens {opens}");
         let input = &files["datasets"][0]["inputs"][0];
         assert_eq!(input["path"], "/made/up/sample.cram", "{files}");
         assert_eq!(input["bytes"], shown(json!(INPUT_BYTES)), "files, opens {opens}");
@@ -2684,9 +2738,10 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
                 ("files", files.to_string()),
                 ("log", log.to_string()),
                 ("source", source.to_string()),
+                ("route", route.to_string()),
                 ("archive", format!("{archive:?}")),
             ] {
-                assert!(!answer.contains(&digest), "a digest in: {name}");
+                assert!(!answer.contains(&digest[..12]), "a digest in: {name}");
                 assert!(!answer.contains(&INPUT_BYTES.to_string()), "a size in: {name}");
             }
         }
@@ -2697,7 +2752,7 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
         sqlx::query_scalar("select resource_ids from audit_event where resource_type = 'upload'")
             .fetch_all(&mut *c)
             .await?;
-    assert_eq!(stored, [[digest]]);
+    assert_eq!(stored, [uploaded]);
     let chain = ownhealth_core::audit::verify_chain(&mut c).await?;
     assert!(chain.ok() && chain.verified > 0, "{chain:?}");
     Ok(())

@@ -1518,7 +1518,9 @@ pub async fn export_profile_for<W: Write + Seek>(
                     json!({"url": "urn:ownhealth:location", "valueString": location(doc, page_no, bbox.as_deref())}),
                 );
             }
-            if let Some(r) = import_ref.filter(|r| !r.is_empty() && !withheld.names_document(r)) {
+            if let Some(r) =
+                import_ref.filter(|r| !r.is_empty() && !withheld.names_document(r) && !withheld.names_digest(r))
+            {
                 ext.push(json!({"url": "urn:ownhealth:import-ref", "valueString": r}));
             }
             // Python's key order: "extension" is in the literal, "entity" is added after it

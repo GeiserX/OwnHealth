@@ -1848,13 +1848,48 @@ pub async fn files_open(
         .collect())
 }
 
-/// Among these digests, the ones of the profile's files that the caller may open ([`files_open`]). The log names an
-/// upload by the digests of its files, and a digest says as much of a file as its size (#599).
+/// Whether the caller may open every file of the profile, whatever it holds. Without genome data on the profile,
+/// the switch for sensitive genome results decides nothing.
+async fn opens_every_file(conn: &mut PgConnection, perm: &crate::access::Permission) -> Result<bool> {
+    let mut scopes = DOCUMENT_TYPE_SCOPES.iter().map(|(scope, _)| *scope);
+    if !perm.may_read_sensitive("read:records")
+        || !scopes.all(|scope| scope == "read:genome" || (perm.has(scope) && perm.may_read_sensitive(scope)))
+    {
+        return Ok(false);
+    }
+    if may_read_genome_document(&mut *conn, perm).await? {
+        return Ok(true);
+    }
+    let sql = format!(
+        "select not exists (select 1 from genome_dataset where profile_id = $1) \
+         and not exists (select 1 from document d where d.profile_id = $1 and {} = 'read:genome')",
+        scope_sql()
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(perm.profile.id)
+        .fetch_one(conn)
+        .await?)
+}
+
+/// The first 12 digits of each digest that a source's `import_ref` holds. An import without an id of its own is
+/// keyed by them (`doc-<12 digits>`), and an archive by its whole digest.
+pub fn digest_starts(reference: &str) -> impl Iterator<Item = &str> {
+    reference
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter_map(|part| part.get(..12))
+}
+
+/// Among these digests, the ones the caller may see. The log names an upload by the digests of its files, and a
+/// digest says as much of a file as its size (#599). A digest of a file that is no document (a raw genome file, a
+/// device archive) tells nothing of what it holds, so only a caller who may open every file sees it.
 pub async fn open_digests(
     conn: &mut PgConnection,
     perm: &crate::access::Permission,
     digests: &[String],
 ) -> Result<BTreeSet<String>> {
+    if opens_every_file(&mut *conn, perm).await? {
+        return Ok(digests.iter().cloned().collect());
+    }
     let files: Vec<(Uuid, String)> = sqlx::query_as(
         "select id, encode(blob_sha256, 'hex') from document \
          where profile_id = $1 and encode(blob_sha256, 'hex') = any($2)",

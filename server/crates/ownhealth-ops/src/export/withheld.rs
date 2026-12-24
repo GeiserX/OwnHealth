@@ -63,6 +63,8 @@ pub(super) struct Withheld {
     documents: HashSet<Uuid>,
     /// The digests of the person's other files: the log names an upload by them.
     digests: HashSet<String>,
+    /// How the digests of the closed files start: a source may name its import by them.
+    closed_digests: HashSet<String>,
     /// `<type>/<id>` of the hidden rows' resources as received: a reference may name either id.
     references: HashSet<String>,
     /// The genome fact ids (`f_…`) of the hidden findings.
@@ -317,11 +319,14 @@ impl Withheld {
                 .bind(profile)
                 .fetch_all(&mut *conn)
                 .await?;
-        out.digests = files
-            .into_iter()
-            .filter(|(id, _)| !out.documents.contains(id) && !hidden.contains(&id.to_string()))
-            .map(|(_, digest)| digest)
-            .collect();
+        for (id, digest) in files {
+            if out.documents.contains(&id) || hidden.contains(&id.to_string()) {
+                out.closed_digests
+                    .extend(documents::digest_starts(&digest).map(str::to_string));
+            } else {
+                out.digests.insert(digest);
+            }
+        }
         // the review items that hold a sensitive fact, are about a closed file, or say which hidden row they
         // were about, once the caller's form of them leaves out the checks that only quote one
         let mut items: Vec<String> = Vec::new();
@@ -483,6 +488,11 @@ impl Withheld {
 
     pub(super) fn document(&self, id: Uuid) -> bool {
         self.documents.contains(&id)
+    }
+
+    /// Whether a source's reference holds the digest of a closed file, or its start.
+    pub(super) fn names_digest(&self, reference: &str) -> bool {
+        documents::digest_starts(reference).any(|start| self.closed_digests.contains(start))
     }
 
     fn closed(&self, id: &Value) -> bool {
@@ -652,7 +662,11 @@ impl Withheld {
             && row["resource_type"] == "upload"
             && let Some(digests) = row.get_mut("resource_ids").and_then(Value::as_array_mut)
         {
-            digests.retain(|d| d.as_str().is_some_and(|d| self.digests.contains(d)));
+            for digest in digests {
+                if !digest.as_str().is_some_and(|d| self.digests.contains(d)) {
+                    *digest = json!("");
+                }
+            }
         }
         match table {
             "audit_event" if self.audit_traces(&row, reach) => return None,
@@ -681,6 +695,11 @@ impl Withheld {
             }
             "review_item" => return self.review_row(row),
             "src" => {
+                for key in ["import_ref", "fhir_bundle_key"] {
+                    if row[key].as_str().is_some_and(|r| self.names_digest(r)) {
+                        row[key] = Value::Null;
+                    }
+                }
                 // the writer empties the place in a file it left out together with the link to it
                 let document = row["document_id"].take();
                 self.forget_documents(&mut row, false, true);

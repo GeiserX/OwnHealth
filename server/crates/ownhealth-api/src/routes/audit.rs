@@ -141,7 +141,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
     }
     // an event that only a guardian read has no reader any more: the entry stays, without its id
     let gone = events_not_read_of_age(&mut tx, &of_age).await?;
-    // an upload is logged by the digests of its files: those of a file the reader may not open stay out (#599)
+    // an upload is logged by the digests of its files: one of a file the reader may not open shows empty (#599)
     let mut uploads: HashMap<Uuid, Vec<String>> = HashMap::new();
     for r in rows.iter().filter(|r| r.resource_type.as_deref() == Some(UPLOAD)) {
         if let (Some(profile), Some(digests)) = (r.profile_id, &r.resource_ids) {
@@ -167,7 +167,11 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
             let mut resource_ids = r.resource_ids.unwrap_or_default();
             if r.resource_type.as_deref() == Some(UPLOAD) {
                 let open = r.profile_id.and_then(|id| open.get(&id));
-                resource_ids.retain(|digest| open.is_some_and(|open| open.contains(digest)));
+                for digest in &mut resource_ids {
+                    if !open.is_some_and(|open| open.contains(digest.as_str())) {
+                        digest.clear();
+                    }
+                }
             }
             let mut entry = json!({
                 "id": r.id,

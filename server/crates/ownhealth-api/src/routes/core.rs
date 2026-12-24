@@ -19,7 +19,7 @@ use ownhealth_core::access::{
 };
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
 use ownhealth_core::documents::{
-    document_is_sensitive, document_profile_scope, file_opens, files_open, http_genome_document_refusal,
+    digest_starts, document_is_sensitive, document_profile_scope, file_opens, files_open, http_genome_document_refusal,
 };
 use ownhealth_core::provenance::{ResolvedSrc, SUPERSEDABLE_FACT_TABLES, resolve_sources};
 use ownhealth_core::{Error, Runtime};
@@ -447,6 +447,11 @@ async fn source(
             }
         }
     }
+    // the digest shows only with the file, also as the key of an import (#599)
+    let closed = match document_id {
+        Some(doc) => !file_opens(&mut tx, &perm, doc).await?,
+        None => false,
+    };
     let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "read");
     audit.actor_id = principal.user_id;
     audit.token_id = principal.token_id;
@@ -488,12 +493,16 @@ async fn source(
     };
     let mut document = resolved.document.map_or(Value::Null, Value::Object);
     pydantic_datetimes(&mut document, &["collected_at", "reported_at"]);
+    let digest = document.get_mut("sha256").filter(|_| closed).map(Value::take);
+    let names_closed = |reference: &str| {
+        let digest = digest.as_ref().and_then(Value::as_str);
+        digest.is_some_and(|digest| digest_starts(reference).any(|start| digest.starts_with(start)))
+    };
     let mut import_ref = field("import_ref");
-    if import_ref
-        .as_str()
-        .is_some_and(|reference| reference.starts_with("archive:"))
-        && !perm.own_only().may_read_sensitive("read:records")
-    {
+    if import_ref.as_str().is_some_and(|reference| {
+        names_closed(reference)
+            || (reference.starts_with("archive:") && !perm.own_only().may_read_sensitive("read:records"))
+    }) {
         import_ref = Value::Null;
     }
     let mut out = json!({
