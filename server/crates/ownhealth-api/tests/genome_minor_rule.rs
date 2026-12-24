@@ -3008,15 +3008,15 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
             proposals.extend([list, one]);
         }
         let uri = "/api/review?profile=alex&status=open&kind=fhir_unmapped";
-        let (_, list) = e.app("alex", None, uri).await?;
-        let (_, one) = e.app("alex", None, &format!("/api/review/{held}")).await?;
-        for (place, item) in [("list", &list["items"][0]), ("item", &one)] {
+        let (_, held_list) = e.app("alex", None, uri).await?;
+        let (_, held_one) = e.app("alex", None, &format!("/api/review/{held}")).await?;
+        for (place, item) in [("list", &held_list["items"][0]), ("item", &held_one)] {
             assert_eq!(item["id"], json!(held), "{place}, opens {opens}: {item}");
             assert_eq!(item["document_id"], json!(file), "{place}: {item}");
             let reference = &item["payload"]["src"]["import_ref"];
             assert_eq!(*reference, shown(json!(cited)), "{place}, opens {opens}: {item}");
         }
-        proposals.extend([list, one]);
+        proposals.extend([held_list, held_one]);
         // the digits of a digest leave a stored error for everyone
         for error in e.import_errors("alex").await? {
             assert_eq!(error, "ValueError: a.vcf.gz: its sha256 (…) matches no file");
