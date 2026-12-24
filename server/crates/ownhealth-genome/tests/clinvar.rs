@@ -5145,3 +5145,26 @@ async fn a_record_that_waited_without_its_place_does_not_come_back_as_new() -> R
     }
     Ok(())
 }
+
+/// A look: the same change at the variant of the finding that was hidden.
+#[tokio::test]
+async fn look_at_the_same_change_at_the_variant_of_the_other_finding() -> R {
+    let same = Release(PAIR_ONE, BLB);
+    let up = Release(PAIR_ONE, PLP);
+    let moved = Release(PAIR_TWO, PLP);
+    let mut all: Vec<(&str, Vec<Step>)> = vec![("never hidden", vec![same, DismissShown, same])];
+    for old in [LastRelease, OldApp { places: true }, OldApp { places: false }] {
+        all.push(("never hidden", vec![same, DismissShown, old, same]));
+    }
+    for way in until_it_shows(same) {
+        all.push(("hidden", [&[same, DismissShown, Away("D")], way.as_slice()].concat()));
+    }
+    for (what, first) in all {
+        let steps = [first.as_slice(), &[up, up, moved, moved]].concat();
+        let with = live_in(PAIR, &["A", "B", "C", "D"], &steps).await?;
+        let alone = live_in(PAIR, &["A", "C", "D"], &steps).await?;
+        let (a, b) = (with.last().map(states), alone.last().map(states));
+        println!("LOOK {what} | {:?} | {a:?} | same {}", &first[2..], a == b);
+    }
+    Ok(())
+}
