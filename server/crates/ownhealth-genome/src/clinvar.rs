@@ -1004,7 +1004,7 @@ impl<'a> Apart<'a> {
             return Some((b.clone(), false));
         }
         let unknown = |s: &&FactSite| self.waiting.contains_key(&(s.fact_id.clone(), ANY_RECORD));
-        (!group.is_empty() && group.iter().all(unknown)).then(|| (BaselineRow::facts(), true))
+        (!group.is_empty() && group.iter().all(unknown)).then(|| (BaselineRow::absent(self.prev_date), true))
     }
 
     fn wait(&mut self, group: &[&FactSite], vid: i64, row: &BaselineRow) {
