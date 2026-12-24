@@ -608,11 +608,24 @@ pub async fn hidden_record_sources(
 /// Why the fact cites a source the caller may not see: its own `src`, or one it rests on (`based_on`).
 fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>) -> Option<&'h Why> {
     let node = node.as_object()?;
-    let cited = |field| {
-        node.get(field)
-            .and_then(|refs| src_values(refs).into_iter().find_map(|id| hidden.get(&id)))
-    };
-    cited("src").or_else(|| cited("based_on"))
+    let cited = ["src", "based_on"].into_iter().filter_map(|field| node.get(field));
+    why_hidden(cited.flat_map(src_values), hidden)
+}
+
+/// Why a fact that rests on all of `srcs` is hidden, if one of them is. A foreign source wins over every
+/// other reason: the fact is then not counted, because a count would say that it exists.
+pub(crate) fn why_hidden<S: AsRef<str>>(
+    srcs: impl IntoIterator<Item = S>,
+    hidden: &HashMap<String, Why>,
+) -> Option<&Why> {
+    let mut first = None;
+    for why in srcs.into_iter().filter_map(|src| hidden.get(src.as_ref())) {
+        if *why == Why::Foreign {
+            return Some(why);
+        }
+        first = first.or(Some(why));
+    }
+    first
 }
 
 fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
