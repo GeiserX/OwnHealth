@@ -180,3 +180,79 @@ async fn the_short_answer_names_the_marker_of_every_hla_row() -> R {
     assert!(cyp.get("value").is_none(), "{cyp}");
     Ok(())
 }
+
+/// A marker such as DQ2.5 names the disease. An agent reads it only when it may read the finding: not with the
+/// sensitive switch off, and never for a minor.
+#[tokio::test]
+async fn an_agent_reads_no_marker_and_no_structural_variant_of_a_hidden_finding() -> R {
+    let w = world().await?;
+    let cn = "ga4gh:CN.synthetic-brca2-del";
+    let mut facts = synthetic::alex_facts();
+    if let Some(f) = facts["facts"].as_array_mut() {
+        f.push(json!({
+            "id": fact_id("hla", "HLA-DQB1", "HLA-DQ2.5"), "category": "hla", "gene": "HLA-DQB1",
+            "value": {"alleles": ["HLA-DQA1*05:01", "HLA-DQB1*02:01"], "marker": "HLA-DQ2.5", "present": true,
+                      "call_state": "alt"},
+            "summary": "Made up.",
+            "evidence": {"level": "E2", "native": "synthetic"},
+            "confidence": {"level": "medium", "basis": "synthetic"},
+            "sensitivity": {"level": "adult_onset"},
+        }));
+    }
+    facts["structural_facts"] = json!([{
+        "id": fact_id("monogenic_pathogenic", "BRCA2", cn), "category": "monogenic_pathogenic", "gene": "BRCA2",
+        "variants": [{"chrom": "chr13", "pos": 32_340_300, "end": 32_340_900, "ref": "N", "alt": "<DEL>",
+                      "sv_type": "DEL", "copy_number": 1, "vrs_id": cn,
+                      "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+        "summary": "Made up.",
+        "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": "high", "basis": "synthetic"},
+        "sensitivity": {"level": "adult_onset"},
+    }]);
+    {
+        let mut c = w.conn().await?;
+        for slug in ["alex", "lucia"] {
+            synthetic::seed_genome(
+                &mut c,
+                &w.rt.blobs,
+                w.family.household_id,
+                w.pid(slug),
+                &facts,
+                &[],
+                "genome-facts.json",
+                None,
+            )
+            .await?;
+        }
+    }
+    let tok = w
+        .token(Tok {
+            profiles: vec!["alex", "lucia"],
+            ..Tok::default()
+        })
+        .await?;
+    // Lucia is a minor
+    for (slug, switch, open) in [("alex", false, false), ("alex", true, true), ("lucia", true, false)] {
+        w.set_switch(slug, switch).await?;
+        let c = w.connect_real(&tok).await?;
+        for (category, detail, text) in [
+            ("hla", "summary", "DQ2.5"),
+            ("hla", "full", "DQ2.5"),
+            ("monogenic_pathogenic", "full", "32340300"),
+        ] {
+            let env = c
+                .call_tool(
+                    "get_genome_findings",
+                    json!({"profile": slug, "category": category, "detail": detail}),
+                )
+                .await?
+                .ok();
+            assert_eq!(
+                dumps(&env).contains(text),
+                open,
+                "{slug}, switch {switch}, {category} {detail}: {env}"
+            );
+        }
+    }
+    Ok(())
+}

@@ -807,23 +807,30 @@ async fn scope_non_hla_own_guidance_is_preserved() -> R {
     Ok(())
 }
 
+/// Two files with one phenotype and another score can mean another dose: the newer text stays with its own file. With
+/// the same score it is one result, and the newer text wins.
 #[tokio::test]
-async fn scope_same_phenotype_keeps_newer_guidance_across_scores() -> R {
-    let e = env().await?;
-    let mut c = e.conn().await?;
-    let mut old = synthetic::sam_facts();
-    fact_mut(&mut old, "CYP2D6")["confidence"]["level"] = json!("high");
-    let mut new = synthetic::sam_facts();
-    new["subject"]["sample_id"] = json!("RECENT");
-    new["provenance"]["db_versions"]["cpic"] = json!("2026-12");
-    fact_mut(&mut new, "CYP2D6")["value"]["activity_score"] = json!(1.5);
-    fact_mut(&mut new, "CYP2D6")["drug_guidance"][0]["recommendation"] = json!("Newer text");
-    for doc in [&old, &new] {
-        e.seed(&mut c, "sam", doc, &[]).await?;
+async fn scope_same_phenotype_takes_newer_guidance_only_with_the_same_score() -> R {
+    for (slug, score, newer) in [("sam", 1.5, false), ("alex", 2.0, true)] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let mut old = synthetic::sam_facts();
+        fact_mut(&mut old, "CYP2D6")["confidence"]["level"] = json!("high");
+        let mut new = synthetic::sam_facts();
+        new["subject"]["sample_id"] = json!("RECENT");
+        new["provenance"]["db_versions"]["cpic"] = json!("2026-12");
+        fact_mut(&mut new, "CYP2D6")["value"]["activity_score"] = json!(score);
+        fact_mut(&mut new, "CYP2D6")["drug_guidance"][0]["recommendation"] = json!("Newer text");
+        for doc in [&old, &new] {
+            e.seed(&mut c, slug, doc, &[]).await?;
+        }
+        let found = find(&mut c, e.profile(slug), &closed(), gene("CYP2D6")).await?;
+        let f = &found.findings[0];
+        assert_eq!(f["activity_score"], 2.0);
+        assert_eq!(f["drug_guidance"].as_array().map(Vec::len), Some(1), "{f}");
+        assert_eq!(f["drug_guidance"].to_string().contains("Newer text"), newer, "{f}");
+        assert_eq!(f["guidance_cpic_version"] == "2026-12", newer, "{f}");
     }
-    let found = find(&mut c, e.profile("sam"), &closed(), gene("CYP2D6")).await?;
-    assert_eq!(found.findings[0]["activity_score"], 2.0);
-    assert!(found.findings[0]["drug_guidance"].to_string().contains("Newer text"));
     Ok(())
 }
 

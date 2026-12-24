@@ -234,7 +234,7 @@ async fn the_doctor_summary_shows_a_positive_marker() -> R {
         let rows = v.summary.as_array().cloned().unwrap_or_default();
         let shown = rows.len() == 1
             && rows[0]["title"] == "HLA-B*58:01 positive"
-            && rows[0]["src"] == v.src()
+            && rows[0]["src"] == json!([v.src()])
             && rows[0]["note"].to_string().contains("disagree on HLA-B*58:01") == case.conflict;
         if !shown {
             wrong.push(format!("{}: {}", case.name, v.summary));

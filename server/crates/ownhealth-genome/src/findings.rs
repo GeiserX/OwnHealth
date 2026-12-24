@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::carrier::{FileFacts, has_unknown_phase};
 use crate::clinvar::PLP_CATEGORIES;
 use crate::is_unread;
-use crate::pgx_result::{PgxResult, any_differ};
+use crate::pgx_result::{self, PgxResult, any_differ};
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
@@ -801,6 +801,7 @@ pub fn finding_out(row: &FindingRow) -> Value {
         "drugs": drugs,
         "drug_guidance": guidance,
         "guidance_cpic_version": row.guidance_cpic_version,
+        "guidance_src": row.guidance_src,
         "related_loinc": get(fact, "related_loinc").cloned().unwrap_or_else(|| json!([])),
         "source": {"assay": row.assay, "tool": row.owngenome_version, "sample_id": row.sample_id},
         "prs": prs,
@@ -874,7 +875,22 @@ fn guidance_matches_call(source: &FindingRow, winner: &FindingRow, own: bool) ->
     {
         return false;
     }
-    known_result(source) && known_result(winner) && same_phenotype(source, winner)
+    // the same phenotype with another score can mean another dose, and a file without a score does not say which
+    let (from, to) = (pgx_result_of(source), pgx_result_of(winner));
+    known_result(source)
+        && known_result(winner)
+        && same_phenotype(source, winner)
+        && from.same_score(&to)
+        && !from.differs(&to)
+}
+
+fn pgx_result_of(r: &FindingRow) -> PgxResult {
+    PgxResult::new(
+        r.gene.as_deref().unwrap_or_default(),
+        r.phenotype.as_deref(),
+        r.activity_score,
+        r.diplotype.as_deref(),
+    )
 }
 
 fn same_phenotype(a: &FindingRow, b: &FindingRow) -> bool {
@@ -894,11 +910,28 @@ fn guidance_rank(r: &FindingRow, rank: impl Fn(&Value) -> u8) -> u8 {
     entries.into_iter().flatten().map(rank).max().unwrap_or(0)
 }
 
+/// Whether a guidance entry is written for the result of `winner`. An entry without a label is. The drug check reads
+/// phenytoin by the CYP2C9 score, so a phenotype that the file gives beside another score does not count there.
+fn label_fits(winner: &FindingRow, g: &Value) -> bool {
+    let Some(label) = g.get("phenotype").and_then(Value::as_str) else {
+        return true;
+    };
+    if is_hla(winner) {
+        return marker_result(winner).is_none_or(|(m, positive)| crate::hla_label_fits(&m, positive, Some(label)));
+    }
+    let gene = winner.gene.as_deref().unwrap_or_default();
+    let by_score = winner
+        .activity_score
+        .filter(|_| gene == "CYP2C9" && guidance_matches(g, "RxNorm:8183", Some("phenytoin")))
+        .and_then(|score| pgx_result::scored_as(gene, score));
+    pgx_result::label_fits(gene, by_score.or(winner.phenotype.as_deref()), label)
+}
+
 /// One row per fact id across sources: a call wins over a site that was not read, then the higher
 /// confidence wins, then the newer import. The count of sources is
 /// kept. Drug guidance is quoted from the source with the newest CPIC version that carries guidance
-/// for the winning phenotype (genomics.md 4), so an older call never brings older guidance with it. A source
-/// whose guidance has no text to quote never hides one that has.
+/// for the winning result (genomics.md 4), so an older call never brings older guidance with it. A source
+/// whose guidance has no text to quote, or only texts written for another result, never hides one that has.
 pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
     dedupe_with(rows, |_| true, quotable)
 }
@@ -944,10 +977,11 @@ fn dedupe_with(
         let winner = &group[bi];
         let mut r = winner.clone();
         r.n_sources = group.len();
-        // a text that can be quoted first, then the newest CPIC version
+        // a text that can be quoted for this result first, then the newest CPIC version
         // on a tie the winning call's own guidance (Python's max keeps the
         // first maximal element)
         let mut source: Option<(usize, (u8, String, bool))> = None;
+        let fitting = |e: &Value| if label_fits(winner, e) { rank_entry(e) } else { 0 };
         for (i, g) in group.iter().enumerate() {
             if !visible(g)
                 || !g.fact.0.get("drug_guidance").is_some_and(truthy)
@@ -955,7 +989,7 @@ fn dedupe_with(
             {
                 continue;
             }
-            let k = (guidance_rank(g, &rank_entry), g.cpic_version(), i == bi);
+            let k = (guidance_rank(g, fitting), g.cpic_version(), i == bi);
             if source.as_ref().is_none_or(|(_, cur)| k > *cur) {
                 source = Some((i, k));
             }
@@ -1120,6 +1154,10 @@ pub struct Findings {
     /// marker that shares the id. `hla_call` decides over these. The filters on gene and category leave them alone.
     #[serde(skip)]
     pub hla_rows: Vec<Value>,
+    /// Category and gene of each finding counted in `withheld_sensitive`, for the locked rows of the
+    /// Genome page. Never in an answer to an agent.
+    #[serde(skip)]
+    pub locked: Vec<(String, Option<String>)>,
 }
 
 /// Gated findings, strongest evidence first. `min_evidence` is the weakest level included (E2 shows
@@ -1227,6 +1265,7 @@ pub async fn collect_findings(
         }
         if why.is_some() {
             result.withheld_sensitive += 1;
+            result.locked.push((r.category, r.gene));
             continue;
         }
         if below(&r) {
@@ -1433,14 +1472,6 @@ fn every_result(
     visible: impl Fn(&FindingRow) -> bool + Copy,
     rank: impl Fn(&Value) -> u8 + Copy,
 ) -> Vec<FindingRow> {
-    let result = |r: &FindingRow| {
-        PgxResult::new(
-            r.gene.as_deref().unwrap_or_default(),
-            r.phenotype.as_deref(),
-            r.activity_score,
-            r.diplotype.as_deref(),
-        )
-    };
     let called =
         |r: &FindingRow| !is_unread(r.call_state.as_deref()) && !is_unread(r.fact.0["value"]["call_state"].as_str());
     let mut out = Vec::new();
@@ -1450,10 +1481,10 @@ fn every_result(
             .iter()
             .filter(|r| r.fact_id == winner.fact_id && visible(r) && called(r))
         {
-            by_result.entry(result(r)).or_default().push(r.clone());
+            by_result.entry(pgx_result_of(r)).or_default().push(r.clone());
         }
         let different = any_differ(&by_result.keys().cloned().collect::<Vec<_>>());
-        by_result.remove(&result(&winner));
+        by_result.remove(&pgx_result_of(&winner));
         out.push(winner);
         if different {
             out.extend(by_result.into_values().flat_map(|g| dedupe_with(g, visible, rank)));
@@ -1491,12 +1522,7 @@ fn guidance_row<'a>(r: &'a FindingRow, rows: &[&'a FindingRow], rank: impl Fn(&V
     let Some((marker, positive)) = is_hla(r).then(|| marker_result(r)).flatten() else {
         return r;
     };
-    let quotes = |o: &FindingRow| {
-        guidance_rank(o, |g| {
-            let fits = crate::hla_label_fits(&marker, positive, g.get("phenotype").and_then(Value::as_str));
-            if fits { rank(g) } else { 0 }
-        })
-    };
+    let quotes = |o: &FindingRow| guidance_rank(o, |g| if label_fits(r, g) { rank(g) } else { 0 });
     rows.iter()
         .copied()
         .filter(|o| marker_result(o).is_some_and(|(m, p)| m == marker && p == positive) && quotes(o) > 0)

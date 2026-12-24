@@ -407,7 +407,8 @@ fn genome_order(f: &Value) -> (&str, usize, String) {
 
 /// Genome rows: actionable PGx, one row for each positive HLA marker, and sensitive findings when the gate let them
 /// through; none whose site was not read. The title
-/// names the phenotype in the reader's language (`phenotype::words`); the finding keeps the term.
+/// names the phenotype in the reader's language (`phenotype::words`); the finding keeps the term. A row
+/// that prints drug names cites the source of its guidance too, which can be another file than the finding's.
 ///
 /// The HLA markers are decided over every visible file, as in the drug check. When the files disagree on one, its
 /// row says so.
@@ -459,6 +460,7 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Result<V
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
             let sensitive = f.get("sensitive").is_some_and(truthy);
+            let guidance_src = f.get("guidance_src").filter(|_| !drugs.is_empty());
             let row = json!({
                 "title": title,
                 "category": f.get("category"),
@@ -466,7 +468,7 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Result<V
                 "evidence": f.get("evidence"),
                 "sensitive": sensitive,
                 "note": if sensitive { json!(label(l, "sensitive")) } else { Value::Null },
-                "src": f.get("src"),
+                "src": src_list(&json!([f.get("src"), guidance_src])),
             });
             (at, row)
         })
@@ -481,15 +483,13 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Result<V
         };
         // the medicines of every file that reads this marker as positive
         let mut drugs: Vec<&str> = Vec::new();
-        for d in hla
-            .iter()
-            .filter(|r| says(r, marker))
-            .filter_map(|r| r["drugs"].as_array())
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if !drugs.contains(&d) {
-                drugs.push(d);
+        let mut src = vec![&f["src"]];
+        for r in hla.iter().filter(|r| says(r, marker)) {
+            for d in r["drugs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if !drugs.contains(&d) {
+                    drugs.push(d);
+                    src.push(&r["guidance_src"]);
+                }
             }
         }
         let sensitive = truthy(&f["sensitive"]);
@@ -507,7 +507,7 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Result<V
             "evidence": f["evidence"],
             "sensitive": sensitive,
             "note": if notes.is_empty() { Value::Null } else { json!(notes.join(" · ")) },
-            "src": f["src"],
+            "src": src_list(&json!(src)),
         });
         let at = out.iter().position(|(o, _)| genome_order(o) > genome_order(f));
         out.insert(at.unwrap_or(out.len()), (f, row));
@@ -1102,6 +1102,48 @@ mod tests {
             genome_rows(&findings, &l, "en").expect("rows")[0]["title"],
             "CYP2C19 *1/*17 Rapid Metabolizer"
         );
+    }
+
+    #[test]
+    fn a_genome_row_cites_the_source_of_the_drugs_it_prints() {
+        let row = |category: &str, drugs: Value, guidance_src: Value| {
+            let findings = json!({"findings": [{
+                "category": category, "phenotype": "Poor Metabolizer", "title": "Poor Metabolizer",
+                "drugs": drugs, "src": "src_a", "guidance_src": guidance_src,
+            }]});
+            genome_rows(&findings, &Map::new(), "en").expect("rows")[0]["src"].clone()
+        };
+        for category in ["pgx", "hla"] {
+            assert_eq!(
+                row(category, json!(["codeine"]), json!("src_b")),
+                json!(["src_a", "src_b"])
+            );
+            assert_eq!(row(category, json!(["codeine"]), json!("src_a")), json!(["src_a"]));
+            assert_eq!(row(category, json!([]), json!("src_b")), json!(["src_a"]));
+            assert_eq!(row(category, json!([null]), json!("src_b")), json!(["src_a"]));
+            assert_eq!(row(category, json!([]), Value::Null), json!(["src_a"]));
+        }
+    }
+
+    #[test]
+    fn a_positive_marker_cites_every_file_whose_drugs_it_prints() {
+        let file = |src: &str, drugs: Value| {
+            json!({
+                "id": "f_0000000000000001", "category": "hla", "gene": "HLA-B", "call_state": "alt",
+                "value": {"marker": "HLA-B*57:01", "present": true},
+                "evidence": "E1", "confidence": "high", "drugs": drugs, "src": src, "guidance_src": src,
+            })
+        };
+        let findings = json!({
+            "findings": [],
+            "hla_rows": [file("src_a", json!(["abacavir"])), file("src_b", json!(["abacavir", "pazopanib"]))],
+        });
+        let rows = genome_rows(&findings, &Map::new(), "en").expect("rows");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["drugs"], json!(["abacavir", "pazopanib"]));
+        let mut src = src_list(&rows[0]["src"]);
+        src.sort();
+        assert_eq!(src, ["src_a", "src_b"]);
     }
 
     #[test]

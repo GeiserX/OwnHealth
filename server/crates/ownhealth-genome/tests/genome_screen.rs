@@ -446,3 +446,56 @@ async fn the_grid_names_a_withheld_gene_only_for_a_hidden_pgx_call() -> R {
     assert_eq!((&tpmt["status"], &tpmt["coverage"]), (&json!("withheld"), &Value::Null));
     Ok(())
 }
+
+/// A marker such as DQ2.5 names the disease, and a structural variant says where the gene is broken. A finding that
+/// the sensitive switch or the minor rule hides tells neither, in the list or in the grid.
+#[tokio::test]
+async fn a_hidden_result_tells_neither_its_marker_nor_its_variant() -> R {
+    for level in ["sensitive", "adult_onset"] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let mut facts = synthetic::alex_facts();
+        if let Some(f) = facts["facts"].as_array_mut() {
+            f.push(json!({
+                "id": fact_id("hla", "HLA-DQB1", "HLA-DQ2.5"), "category": "hla", "gene": "HLA-DQB1",
+                "value": {"alleles": ["HLA-DQA1*05:01", "HLA-DQB1*02:01"], "marker": "HLA-DQ2.5", "present": true,
+                          "call_state": "alt"},
+                "summary": "Made up.",
+                "evidence": {"level": "E2", "native": "synthetic"},
+                "confidence": {"level": "medium", "basis": "synthetic"},
+                "sensitivity": {"level": level},
+            }));
+        }
+        let cn = "ga4gh:CN.synthetic-brca2-del";
+        facts["structural_facts"] = json!([{
+            "id": fact_id("monogenic_pathogenic", "BRCA2", cn), "category": "monogenic_pathogenic", "gene": "BRCA2",
+            "variants": [{"chrom": "chr13", "pos": 32_340_300, "end": 32_340_900, "ref": "N", "alt": "<DEL>",
+                          "sv_type": "DEL", "copy_number": 1, "vrs_id": cn,
+                          "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+            "summary": "Made up.",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": level},
+        }]);
+        e.seed(&mut c, "alex", &facts, &[]).await?;
+        // (the sensitive switch, a minor, whether the reader sees the two results)
+        for (switch, minor, open) in [(true, false, true), (false, false, false), (true, true, false)] {
+            let gate = Gate::new(switch, minor);
+            let found = list_findings_typed(&mut c, e.profile("alex"), &gate, &e4()).await?;
+            let read = format!(
+                "{} {} {:?}",
+                serde_json::to_string(&found)?,
+                json!(pgx_grid(&found, None)),
+                found.hla_rows
+            );
+            for text in ["DQ2.5", "32340300"] {
+                assert_eq!(
+                    read.contains(text),
+                    open,
+                    "{level}, switch {switch}, minor {minor}: {text}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

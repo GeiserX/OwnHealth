@@ -70,6 +70,7 @@
       "evidence_native": "string",
       "gene": "string",
       "guidance_cpic_version": "string",
+      "guidance_src": "src_id",
       "hgvs": "null",
       "hidden_by_default": "bool",
       "id": "string",

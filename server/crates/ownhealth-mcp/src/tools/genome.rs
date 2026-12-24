@@ -16,7 +16,7 @@ use crate::services::{FindingsArgs, LookupError, VariantArgs};
 
 const GENOME_LIMITATION: &str =
     "Research-grade analysis, not a clinical laboratory report. Confirm actionable findings with a clinical test.";
-const SUMMARY_FIELDS: [&str; 22] = [
+const SUMMARY_FIELDS: [&str; 23] = [
     "id",
     "category",
     "gene",
@@ -39,6 +39,7 @@ const SUMMARY_FIELDS: [&str; 22] = [
     "chip_note",
     "phase_note",
     "src",
+    "guidance_src",
 ];
 /// Checked as vocabulary at import (genome/schema.py).
 const VALIDATED_VALUE_KEYS: [&str; 2] = ["phenotype", "diplotype"];
