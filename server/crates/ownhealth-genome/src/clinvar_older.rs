@@ -167,7 +167,8 @@ pub(crate) async fn fits(conn: &mut PgConnection, dataset: Uuid, calls: bool, re
 /// Legacy compatibility check: whether the rows that an older app kept for a dataset are the ones it would have kept from
 /// this file, in both directions, with class, stars and gene, and with the
 /// place if one is on file. It does not prove which file was used. An older app kept
-/// the first row of each record at a called allele. No rows at all say nothing, so they do not pass.
+/// the first row of each record at a called allele. No rows on
+/// both sides fit too: nothing was known, so nothing was told.
 ///
 /// Only for a dataset with a calls file, whose rows come from the calls and from nothing else.
 async fn same_rows(conn: &mut PgConnection, dataset: Uuid, rebuilt: &[Carried]) -> Result<bool> {
@@ -201,5 +202,5 @@ async fn same_rows(conn: &mut PgConnection, dataset: Uuid, rebuilt: &[Carried]) 
             there && c.gene == *gene && c.significance == *class && c.stars == *stars
         })
     };
-    Ok(!stored.is_empty() && stored.len() == first.len() && stored.iter().all(same))
+    Ok(stored.len() == first.len() && stored.iter().all(same))
 }

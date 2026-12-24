@@ -32,7 +32,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::{Profile, get_profile, majority, today};
 use ownhealth_core::blobs::{BlobOwner, BlobReader, BlobStore};
-use ownhealth_core::review::{ReviewItem, ReviewItemIn, create_item};
+use ownhealth_core::review::{ReviewItem, ReviewItemIn, create_item, get_item};
 use ownhealth_core::{Error, Result};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -47,6 +47,9 @@ use crate::vcf::{MAX_LINE, Record};
 const WORDING: &str = include_str!("../../../../data/genome/clinvar_alerts.json");
 /// The review item of a change that alerts.
 pub const ALERT_KIND: &str = "genome_reinterpretation";
+
+/// Why an alert is dismissed when its genome file is retracted.
+pub const RETRACTED: &str = "document retracted";
 /// An upgrade alerts from this many ClinVar review stars.
 pub const ALERT_MIN_STARS: i16 = 1;
 /// A dataset's frozen baseline row for a record no comparison has told yet, because only withdrawn
@@ -1241,11 +1244,12 @@ fn unmarked_sql(event: &str) -> String {
 ///
 /// A guardian also reads no event that only the raw calls bring ([`crate::withdrawal::supported_sql`]). The same line
 /// is missing when a finding that is kept back stands at the variant, and it must not be possible to tell the two apart.
+/// A finding still counts after its file was retracted: whether the changes of that file are listed is up to each reader.
 pub fn other_reader_sql(event: &str, minor: bool) -> String {
     let other =
         format!("exists (select 1 from genome_event_reader gr where gr.event_id = {event}.id and gr.minor <> {minor})");
     if minor {
-        let supported = crate::withdrawal::supported_sql(event);
+        let supported = crate::withdrawal::supported_until_retracted_sql(event);
         format!("({other} or {} or not {supported})", unmarked_sql(event))
     } else {
         other
@@ -2044,9 +2048,19 @@ async fn diff_dataset(
         // already decided: a dismissed alert is not raised again. An item whose genome file was
         // retracted no longer stands for the change. Datasets run non-chip first within one run; an
         // open chip item found by a later genome file becomes the confirmed item.
-        let earlier =
+        let mut earlier =
             ownhealth_core::review_locks::lock_prior_clinvar_items(&mut tx, ds.profile_id, c.variation_id, &release_to)
                 .await?;
+        if !withheld && minor {
+            // nor does one that ended for the guardians with the file it told them of
+            let mut standing = Vec::new();
+            for row in earlier {
+                if !ended_for_guardians(&mut tx, row.0, &profile).await? {
+                    standing.push(row);
+                }
+            }
+            earlier = standing;
+        }
         if !earlier.is_empty() {
             let chip_only = earlier.iter().all(|(_, _, chip)| *chip);
             if let Some((item, _, _)) = earlier.iter().find(|(_, open, _)| *open)
@@ -2408,16 +2422,36 @@ pub async fn shown_to_a_minor(conn: &mut PgConnection, findings: &[Uuid]) -> Res
     .await?)
 }
 
-/// A ClinVar alert as a reader may have it: what it says, the file it names and its day.
+/// A ClinVar alert as a reader may have it: what it says, the file it names, its day and its state.
 #[derive(Debug, Clone)]
 pub struct ShownAlert {
     pub payload: Value,
     pub document_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
+    pub status: String,
+    pub decided_by: Option<Uuid>,
+    pub decided_at: Option<DateTime<Utc>>,
+    pub decision_reason: Option<String>,
+}
+
+impl ShownAlert {
+    /// `item` as this reader has it.
+    pub fn item(self, item: &ReviewItem) -> ReviewItem {
+        ReviewItem {
+            payload: self.payload,
+            document_id: self.document_id,
+            created_at: self.created_at,
+            status: self.status,
+            decided_by: self.decided_by,
+            decided_at: self.decided_at,
+            decision_reason: self.decision_reason,
+            ..item.clone()
+        }
+    }
 }
 
 /// The change an alert tells of.
-#[derive(sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 struct AlertEvent {
     id: Uuid,
     sensitive: bool,
@@ -2428,58 +2462,187 @@ struct AlertEvent {
     created_at: DateTime<Utc>,
 }
 
+/// A change that an alert can tell a minor's guardians of, and what became of its file.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct GuardianEvent {
+    #[sqlx(flatten)]
+    event: AlertEvent,
+    /// a newer file of the same sample took its place
+    superseded_at: Option<DateTime<Utc>>,
+    /// the first retraction of its file after the change, and who did it
+    retracted_at: Option<DateTime<Utc>>,
+    retracted_by: Option<Uuid>,
+    /// the file is retracted now
+    retracted: bool,
+}
+
+impl GuardianEvent {
+    fn order(&self) -> (bool, DateTime<Utc>, Uuid) {
+        (self.event.unconfirmed, self.event.created_at, self.event.id)
+    }
+}
+
+/// The change of `events` that the alert raised at `raised` tells a guardian of: the last file it stood for. `decided` is
+/// the day a person closed it. The alert starts at the first change that shows, and moves on as an alert of these
+/// changes alone does ([`hand_over_alerts`]): to a genome file found after a chip while it is open, and to another
+/// current file when its own is retracted. If there is none, it ended with that file.
+///
+/// Only changes that show are in `events`, so nothing here tells whether another one is kept back.
+fn told_to_guardians(
+    events: &[GuardianEvent],
+    raised: DateTime<Utc>,
+    decided: Option<DateTime<Utc>>,
+) -> Option<&GuardianEvent> {
+    // an earlier change that shows had an alert of its own, which ended
+    let mut at = events
+        .iter()
+        .filter(|e| e.event.created_at >= raised)
+        .min_by_key(|e| (e.event.created_at, e.event.id))?;
+    let mut since = at.event.created_at;
+    loop {
+        let end = at.retracted_at;
+        let before_end = |t: DateTime<Utc>| end.is_none_or(|end| t < end);
+        if at.event.unconfirmed
+            && let Some(confirmed) = events
+                .iter()
+                .filter(|e| !e.event.unconfirmed && e.event.created_at > since)
+                .filter(|e| before_end(e.event.created_at) && decided.is_none_or(|d| e.event.created_at < d))
+                .min_by_key(|e| e.order())
+        {
+            (at, since) = (confirmed, confirmed.event.created_at);
+            continue;
+        }
+        let Some(end) = end else { return Some(at) };
+        let stands = |t: Option<DateTime<Utc>>| t.is_none_or(|t| t > end);
+        let next = events
+            .iter()
+            .filter(|e| e.event.created_at < end && stands(e.superseded_at) && stands(e.retracted_at))
+            .min_by_key(|e| e.order());
+        match next {
+            Some(next) => (at, since) = (next, end),
+            None => return Some(at),
+        }
+    }
+}
+
+/// The changes that `item` can tell a minor's guardians of: those of its variant and release in every file of the
+/// person, as far as they show. [`told_to_guardians`] says which one it is.
+async fn guardian_events(conn: &mut PgConnection, item: &ReviewItem, person: Uuid) -> Result<Vec<GuardianEvent>> {
+    // The one change first (`offset 0`), then who reads it: without that, tables without statistics have the planner
+    // ask it of every event of the person. The log says when a file was retracted, to the instant and by whom.
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select o.id, o.sensitive, o.unconfirmed, o.release_from, o.release_to, o.document_id, o.created_at, \
+         o.superseded_at, r.ts as retracted_at, r.actor_id as retracted_by, \
+         exists (select 1 from document doc where doc.id = o.document_id and doc.status = 'retracted') as retracted \
+         from (select o.*, d.assay in ('chip', 'chip_imputed') as unconfirmed, d.document_id, d.superseded_at \
+         from genome_event e join genome_event o on o.profile_id = e.profile_id and o.variation_id = e.variation_id \
+         and o.release_to = e.release_to join genome_dataset d on d.id = o.dataset_id \
+         where e.id = $1 and e.profile_id = $2 and (o.id = e.id or o.alerted) \
+         and not (o.sensitive or o.adult_onset or o.carrier) offset 0) o \
+         left join lateral (select a.ts, a.actor_id from audit_event a where a.profile_id = o.profile_id \
+         and a.tool = 'POST /api/documents/{{id}}/retract' and a.ts >= o.created_at \
+         and a.resource_ids = array[o.document_id::text] order by a.ts limit 1) r on true \
+         where not {}",
+        other_reader_sql("o", true)
+    )))
+    .bind(item.ref_id)
+    .bind(person)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// The change that `item` tells a guardian of: its own if that one shows, else the one an alert of the changes that show
+/// would tell of. None if there is none, so the alert does not show.
+async fn guardian_event(conn: &mut PgConnection, item: &ReviewItem, person: Uuid) -> Result<Option<GuardianEvent>> {
+    let mut events = guardian_events(&mut *conn, item, person).await?;
+    if let Some(own) = events.iter().position(|e| Some(e.event.id) == item.ref_id) {
+        return Ok(Some(events.swap_remove(own)));
+    }
+    // a file that is retracted, and no log says when: nothing says how its alert ended
+    events.retain(|e| !e.retracted || e.retracted_at.is_some());
+    let decided = item.decided_at.filter(|_| item.status != "open");
+    Ok(told_to_guardians(&events, item.created_at, decided).cloned())
+}
+
+/// Whether the alert `item` ended for the guardians of this minor, because the file it told them of was retracted. It can
+/// be on file as open, for a change that is kept back.
+async fn ended_for_guardians(conn: &mut PgConnection, item: Uuid, person: &Profile) -> Result<bool> {
+    let Some(item) = get_item(&mut *conn, item).await? else {
+        return Ok(true);
+    };
+    let told = guardian_event(&mut *conn, &item, person.id).await?;
+    Ok(told.is_some_and(|told| told.retracted))
+}
+
 /// A ClinVar alert as a reader of `profile` may have it, or None when the alert does not
 /// show. For a minor, an alert about a change the minor rule keeps back would say that a result is hidden
 /// (#561), so it does not show: not in a list, a count or a decision. This is decided on each read and
 /// nothing stored changes, so the alert shows once the person is of age. It also shows when another
 /// current file of the person has the same change and the rule lets that one show, as the list of changes
 /// does; no second alert is raised for it. It then tells of that change alone: its id, releases, words, file and
-/// day, whatever the stored alert says. A change that reads in two ways ([`other_reader_sql`]) has one alert: it tells
+/// day, whatever the stored alert says. When that file is retracted the alert ended with it for the guardians, also if it
+/// is on file as open for a change that is kept back ([`ShownAlert::status`]). A change that reads in two ways ([`other_reader_sql`]) has one alert: it tells
 /// of the event this reader has, and does not show if that one raises none. Any other alert of an adult shows.
 pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &Profile) -> Result<Option<ShownAlert>> {
     let as_raised = |payload: Value| ShownAlert {
         payload,
         document_id: item.document_id,
         created_at: item.created_at,
+        status: item.status.clone(),
+        decided_by: item.decided_by,
+        decided_at: item.decided_at,
+        decision_reason: item.decision_reason.clone(),
     };
     let aom = majority(&mut *conn, profile.household_id).await?;
     let minor = profile.is_minor(today(), aom);
-    let of_other_reader: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "select exists (select 1 from genome_event e where e.id = $1 and {})",
-        other_reader_sql("e", minor)
-    )))
-    .bind(item.ref_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if !minor && !of_other_reader && item.payload["withheld"] != true {
-        return Ok(Some(as_raised(item.payload.clone())));
-    }
-    // The one change first (`offset 0`), then who reads it: without that, tables without statistics have the planner ask it
-    // of every event of the person.
-    let event: Option<AlertEvent> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select o.id, o.sensitive, o.unconfirmed, o.release_from, o.release_to, o.document_id, o.created_at from ( \
-         select o.*, d.assay in ('chip', 'chip_imputed') as unconfirmed, d.document_id, o.id = e.id as own, \
-         o.dataset_id = e.dataset_id as same_file from genome_event e \
-         join genome_event o on o.profile_id = e.profile_id and o.variation_id = e.variation_id \
-         and o.release_to = e.release_to join genome_dataset d on d.id = o.dataset_id \
-         where e.id = $1 and e.profile_id = $2 and (o.id = e.id or (o.alerted and (o.dataset_id = e.dataset_id \
-         or (d.status = 'current' and not exists (select 1 from document doc where doc.id = d.document_id \
-         and doc.status = 'retracted'))))) \
-         and not ($3 and (o.sensitive or o.adult_onset or o.carrier)) offset 0) o where not {} \
-         order by o.own desc, o.same_file desc, o.unconfirmed, o.created_at, o.id limit 1",
-        other_reader_sql("o", minor)
-    )))
-    .bind(item.ref_id)
-    .bind(profile.id)
-    .bind(minor)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let mut ended = None;
+    let mut of_other_reader = false;
+    let event: Option<AlertEvent> = if minor {
+        let told = guardian_event(&mut *conn, item, profile.id).await?;
+        if let Some(told) = &told {
+            ended = told.retracted_at.map(|at| (at, told.retracted_by));
+            // no log says when the file was retracted: an alert closed since then stands as it is, an open one does not
+            if ended.is_none() && told.retracted && item.status == "open" {
+                return Ok(None);
+            }
+        }
+        told.map(|told| told.event)
+    } else {
+        of_other_reader = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select exists (select 1 from genome_event e where e.id = $1 and {})",
+            other_reader_sql("e", false)
+        )))
+        .bind(item.ref_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !of_other_reader && item.payload["withheld"] != true {
+            return Ok(Some(as_raised(item.payload.clone())));
+        }
+        // The one change first (`offset 0`), then who reads it, as in [`guardian_events`].
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select o.id, o.sensitive, o.unconfirmed, o.release_from, o.release_to, o.document_id, o.created_at from ( \
+             select o.*, d.assay in ('chip', 'chip_imputed') as unconfirmed, d.document_id, o.id = e.id as own, \
+             o.dataset_id = e.dataset_id as same_file from genome_event e \
+             join genome_event o on o.profile_id = e.profile_id and o.variation_id = e.variation_id \
+             and o.release_to = e.release_to join genome_dataset d on d.id = o.dataset_id \
+             where e.id = $1 and e.profile_id = $2 and (o.id = e.id or (o.alerted and (o.dataset_id = e.dataset_id \
+             or (d.status = 'current' and not exists (select 1 from document doc where doc.id = d.document_id \
+             and doc.status = 'retracted'))))) offset 0) o where not {} \
+             order by o.own desc, o.same_file desc, o.unconfirmed, o.created_at, o.id limit 1",
+            other_reader_sql("o", false)
+        )))
+        .bind(item.ref_id)
+        .bind(profile.id)
+        .fetch_optional(&mut *conn)
+        .await?
+    };
     let mut payload = item.payload.clone();
     let Some(event) = event else {
         return Ok((!minor && !of_other_reader).then(|| as_raised(payload)));
     };
-    // An alert that shows another event than its own tells nothing of its own: this reader does not have it.
-    if item.ref_id != Some(event.id) {
+    // An alert that shows another event than its own tells nothing of its own: this reader does not have it. A minor's
+    // alert is always put together here, so the words and the order of its fields do not say which one it is.
+    if minor || item.ref_id != Some(event.id) {
         let withheld = event.sensitive && !profile.genome_sensitive_ui;
         let mut payload = json!({
             "event_id": event.id,
@@ -2489,11 +2652,12 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
             "release_to": event.release_to,
         });
         with_summaries(&mut payload, withheld, event.unconfirmed);
-        return Ok(Some(ShownAlert {
-            payload,
+        let shown = ShownAlert {
             document_id: event.document_id,
             created_at: event.created_at,
-        }));
+            ..as_raised(payload)
+        };
+        return Ok(Some(with_end(shown, ended)));
     }
     // Worded as withheld because the rule kept it back: from now on only the switch withholds it. The age of
     // majority is a setting, so the day the alert was raised cannot say whether the rule applied then. An
@@ -2505,19 +2669,29 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
         payload["unconfirmed"] = json!(event.unconfirmed);
         with_summaries(&mut payload, false, event.unconfirmed);
     }
-    let mut shown = as_raised(payload);
-    if minor {
-        // the alert can have come from another change, also one that is kept back: its day would tell of that one
-        shown.created_at = event.created_at;
+    Ok(Some(as_raised(payload)))
+}
+
+/// The alert `shown` after the file it tells of was retracted at `ended`, by a person. What a guardian decided before
+/// that stands. Otherwise the retraction closed it, also when the stored alert goes on for a change that is kept back.
+fn with_end(mut shown: ShownAlert, ended: Option<(DateTime<Utc>, Option<Uuid>)>) -> ShownAlert {
+    let Some((at, by)) = ended else { return shown };
+    if shown.status != "open" && shown.decided_at.is_some_and(|decided| decided < at) {
+        return shown;
     }
-    Ok(Some(shown))
+    shown.status = "dismissed".into();
+    shown.decided_by = by;
+    shown.decided_at = Some(at);
+    shown.decision_reason = Some(RETRACTED.into());
+    shown
 }
 
 /// Before a genome file is retracted: each open ClinVar alert raised through that file moves to the
 /// alerted event of the same change (same profile, VariationID and release) in another current
 /// dataset of the person whose file stands, a genome file before a chip, then the oldest. For a minor, a change
 /// that shows comes before one that is kept back, so the alert moves to the change that [`alert_shown`] tells of.
-/// The alert keeps standing while a file still shows the change. Returns the items moved; the caller dismisses
+/// The alert keeps standing while a file still shows the change. If only a change that is kept back is left, the
+/// guardians read that the alert ended here, and it stands on for the day the person is of age. Returns the items moved; the caller dismisses
 /// the rest.
 pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<Uuid>> {
     let open = ownhealth_core::review_locks::lock_clinvar_handover_items(conn, document_id).await?;
@@ -2536,13 +2710,19 @@ pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Res
         None => false,
     };
     for (item, mut payload) in open {
+        let standing = match (&profile, get_item(&mut *conn, item).await?) {
+            (Some(profile), Some(item)) if minor => {
+                stands_for_guardians(&mut *conn, &item, profile.id, document_id).await?
+            }
+            _ => None,
+        };
         let other: Option<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select g2.id, d2.assay, d2.document_id, g2.release_from from review_item r join genome_event g on g.id = r.ref_id \
              join genome_event g2 on g2.profile_id = g.profile_id and g2.variation_id = g.variation_id \
              and g2.release_to = g.release_to and g2.alerted and g2.id <> g.id \
              join genome_dataset d2 on d2.id = g2.dataset_id \
-             where r.id = $1 and d2.status = 'current' and d2.document_id is distinct from $2 \
-             and not exists (select 1 from document doc where doc.id = d2.document_id and doc.status = 'retracted') \
+             where r.id = $1 and (g2.id = $4 or $4 is null and d2.status = 'current') \
+             and d2.document_id is distinct from $2 and not exists (select 1 from document doc where doc.id = d2.document_id and doc.status = 'retracted') \
              order by {}, $3 and (g2.sensitive or g2.adult_onset or g2.carrier), \
              d2.assay in ('chip', 'chip_imputed'), g2.created_at, g2.id limit 1",
             other_reader_sql("g2", minor)
@@ -2550,6 +2730,7 @@ pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Res
         .bind(item)
         .bind(document_id)
         .bind(minor)
+        .bind(standing)
         .fetch_optional(&mut *conn)
         .await?;
         let Some((event_id, assay, doc, release_from)) = other else {
@@ -2571,6 +2752,27 @@ pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Res
         moved.push(item);
     }
     Ok(moved)
+}
+
+/// The change in another file that `item` goes on telling the guardians of when `document` is retracted, or None.
+async fn stands_for_guardians(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    person: Uuid,
+    document: Uuid,
+) -> Result<Option<Uuid>> {
+    let now: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *conn).await?;
+    let mut events = guardian_events(&mut *conn, item, person).await?;
+    events.retain(|e| !e.retracted || e.retracted_at.is_some());
+    for e in &mut events {
+        if e.event.document_id == Some(document) {
+            e.retracted_at = e.retracted_at.or(Some(now));
+        }
+    }
+    let told = told_to_guardians(&events, item.created_at, None);
+    Ok(told
+        .filter(|told| told.retracted_at.is_none())
+        .map(|told| told.event.id))
 }
 
 /// A variant as two files can be compared: its place and its trimmed alleles.
@@ -2780,5 +2982,92 @@ mod tests {
             }
         }
         assert!(keys.len() >= 12, "{keys:?}");
+    }
+
+    /// What a stored alert does, one step after another: raised for the first change, moved to a genome file found after a
+    /// chip, handed over or closed when its file is retracted. `told_to_guardians` finds the same from the changes alone.
+    /// The alert can also be older than its first change that shows: it was raised for one that is kept back.
+    #[test]
+    fn the_guardians_alert_goes_where_an_alert_of_the_same_changes_goes() {
+        let day = |n: i64| DateTime::from_timestamp(n * 86_400, 0).unwrap_or_default();
+        let mut seed: u64 = 597;
+        let mut dice = |sides: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % sides
+        };
+        let (mut moved, mut ended, mut second) = (0, 0, 0);
+        for _ in 0..20_000 {
+            // each file has its change on one day, and can be replaced and retracted later; no two things on one day
+            let mut free: Vec<i64> = (1..=16).collect();
+            let mut some_day = |after: i64, dice: &mut dyn FnMut(u64) -> u64| {
+                let later: Vec<usize> = (0..free.len()).filter(|i| free[*i] > after).collect();
+                let at = later.get(usize::try_from(dice(later.len().max(1) as u64)).unwrap_or(0))?;
+                Some(free.remove(*at))
+            };
+            let mut events = Vec::new();
+            for n in 0..=dice(4) {
+                let Some(created) = some_day(0, &mut dice) else {
+                    continue;
+                };
+                let mut later = |of: u64| (dice(of) > 0).then(|| some_day(created, &mut dice)).flatten().map(day);
+                let (superseded_at, retracted_at) = (later(2), later(4));
+                events.push(GuardianEvent {
+                    event: AlertEvent {
+                        id: Uuid::from_u128(u128::from(n)),
+                        sensitive: false,
+                        unconfirmed: dice(3) == 0,
+                        release_from: None,
+                        release_to: String::new(),
+                        document_id: None,
+                        created_at: day(created),
+                    },
+                    superseded_at,
+                    retracted_at,
+                    retracted_by: None,
+                    retracted: retracted_at.is_some(),
+                });
+            }
+            // (the day before which it can have been raised, the day it was raised, its change, open)
+            let mut alerts: Vec<(DateTime<Utc>, DateTime<Utc>, usize, bool)> = Vec::new();
+            for today in (1..=16).map(day) {
+                for (n, e) in events.iter().enumerate() {
+                    let gone = |n: usize| events[n].retracted_at.is_some_and(|t| t <= today);
+                    if e.event.created_at == today {
+                        let prior: Vec<usize> = (0..alerts.len()).filter(|a| !gone(alerts[*a].2)).collect();
+                        if prior.is_empty() {
+                            let last = alerts.iter().filter_map(|a| events[a.2].retracted_at).max();
+                            alerts.push((last.unwrap_or(day(0)), today, n, true));
+                        } else if prior.iter().all(|a| events[alerts[*a].2].event.unconfirmed)
+                            && !e.event.unconfirmed
+                            && let Some(open) = prior.iter().find(|a| alerts[**a].3)
+                        {
+                            alerts[*open].2 = n;
+                            moved += 1;
+                        }
+                    }
+                    if e.retracted_at == Some(today) {
+                        for alert in alerts.iter_mut().filter(|a| a.2 == n && a.3) {
+                            let next = events.iter().enumerate().filter(|(n, o)| {
+                                o.event.created_at < today && !gone(*n) && o.superseded_at.is_none_or(|t| t > today)
+                            });
+                            match next.min_by_key(|(_, o)| o.order()) {
+                                Some((next, _)) => (alert.2, moved) = (next, moved + 1),
+                                None => (alert.3, ended) = (false, ended + 1),
+                            }
+                        }
+                    }
+                }
+            }
+            second += usize::from(alerts.len() > 1);
+            for (after, raised, change, _) in &alerts {
+                for raised in [*after, *raised] {
+                    let told = told_to_guardians(&events, raised, None).map(|e| e.event.id);
+                    assert_eq!(told, Some(events[*change].event.id), "raised {raised}: {events:#?}");
+                }
+            }
+        }
+        assert!(moved > 1000 && ended > 1000 && second > 100, "{moved} {ended} {second}");
     }
 }
