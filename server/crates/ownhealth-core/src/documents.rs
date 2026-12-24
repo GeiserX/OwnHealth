@@ -1791,6 +1791,31 @@ pub async fn file_opens(conn: &mut PgConnection, perm: &crate::access::Permissio
     Ok(files_open(conn, perm, &[document_id]).await?.contains(&document_id))
 }
 
+/// [`file_opens`], also for a file that is on another profile the caller reaches. There their own grant decides:
+/// emergency access to that profile opens nothing here.
+pub async fn file_opens_anywhere(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    document_id: Uuid,
+) -> Result<bool> {
+    let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    if owner == perm.profile.id {
+        return file_opens(conn, perm, document_id).await;
+    }
+    match crate::access::effective_permission(&mut *conn, &perm.principal, owner).await {
+        Ok(there) => file_opens(conn, &there.own_only(), document_id).await,
+        Err(Error::AccessDenied { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Among these documents, the ones the caller can open under the file route's permission rule.
 pub async fn files_open(
     conn: &mut PgConnection,
