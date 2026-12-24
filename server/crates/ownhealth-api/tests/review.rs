@@ -7884,25 +7884,33 @@ async fn glucose_amendment(hidden: Option<(&str, &str)>) -> anyhow::Result<(App,
 /// has none; who may read the sensitive one is told of it.
 #[tokio::test]
 async fn i560_an_amendment_reads_the_same_with_and_without_a_sensitive_result() -> R {
-    // what an export shows of the item; the link to its earlier report is empty when that file is closed
+    // what an export shows of the item
     let exported = |places: &[(String, Value)], item: Uuid| -> Value {
         let items = places.last().and_then(|(_, items)| items.as_array());
         let row = items.into_iter().flatten().find(|row| row["id"] == json!(item));
-        let mut row = row.cloned().unwrap_or(Value::Null);
-        if let Some(payload) = row["payload"].as_object_mut() {
-            payload.shift_remove("old_document_id");
-        }
-        row
+        row.cloned().unwrap_or(Value::Null)
     };
+    // the link to the earlier report is empty when that file is closed
+    fn without_earlier_file(shown: &mut Value) {
+        match shown {
+            Value::Object(fields) => {
+                fields.shift_remove("old_document_id");
+                fields.values_mut().for_each(without_earlier_file);
+            }
+            Value::Array(items) => items.iter_mut().for_each(without_earlier_file),
+            _ => {}
+        }
+    }
     let handle = regex::Regex::new(r"doc_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9a-f]{8}")?;
     let normalized = |places: &[(String, Value)], item: Uuid| -> anyhow::Result<Vec<(String, String)>> {
         let mut out = Vec::new();
         for (place, shown) in places {
-            let shown = if place == "export" {
+            let mut shown = if place == "export" {
                 exported(places, item)
             } else {
                 shown.clone()
             };
+            without_earlier_file(&mut shown);
             // agents get a handle made of the document's id
             let shown = ids_and_instants_normalized(&shown)?;
             out.push((place.clone(), handle.replace_all(&shown, "<document>").into_owned()));

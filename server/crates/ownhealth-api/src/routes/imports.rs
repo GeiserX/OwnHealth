@@ -28,7 +28,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Reque
 use axum::http::{StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ownhealth_core::access::accessible_profiles;
+use ownhealth_core::access::{Permission, accessible_profiles};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::documents::import_transfer::review_details;
 use ownhealth_core::documents::{
@@ -38,7 +38,8 @@ use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
 pub use ownhealth_devices::WEARABLE_JOBS;
 use ownhealth_mcp::review_shown::{JobReader, job_reader};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
@@ -434,6 +435,86 @@ fn withhold(j: &mut Value) {
     j["last_error"] = Value::Null;
 }
 
+/// The reasons an import counts for a row that matches, or may match, a result stored before it.
+const MATCH_REASONS: [&str; 8] = [
+    "amended_value",
+    "collection_time_unknown",
+    "comparator_differs",
+    "conflict",
+    "copy_row_unmatched",
+    "duplicate",
+    "identical_in_earlier_edition",
+    "range_or_interpretation_differs",
+];
+
+/// Takes the matches with an earlier file out of the counts of `document`'s finished import, unless `perm` opens
+/// that file. A file can move to another profile, or close, after the job ended, so the counts are settled each
+/// time they are read. They then read as if the earlier file had never been there: a row linked to one of its
+/// results counts as accepted, and the hidden "probably the same" item does not count as waiting.
+async fn settle_matches(conn: &mut PgConnection, perm: &Permission, document: Uuid, result: &mut Value) -> R<()> {
+    let counted = |reason: &str| result["reasons"][reason].as_i64().unwrap_or(0);
+    let near = counted("near_duplicate");
+    let matched = MATCH_REASONS.iter().any(|reason| counted(reason) > 0);
+    if near == 0 && !matched {
+        return Ok(());
+    }
+    let (near_file, edition): (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("select near_duplicate_of, supersedes_document from document where id = $1")
+            .bind(document)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or_default();
+    // The results the import met: those its rows cite, those its review items are about, and those a check names
+    // at its end. One that a person corrected, and that holds no file of its own, came from the one it replaced.
+    let met: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "with recursive met (id) as ( \
+             select c.observation_id from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
+                 where r.document_id = $1 and c.observation_id is not null \
+             union \
+             select observation_id from review_item where document_id = $1 and observation_id is not null \
+             union \
+             select m[1]::uuid from review_item i, \
+                 regexp_matches(i.payload::text, '\\(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\\)', 'g') m \
+                 where i.document_id = $1 \
+             union \
+             select o.supersedes from met join observation o on o.id = met.id left join src s on s.id = o.src_id \
+                 where o.supersedes is not null and coalesce(o.document_id, s.document_id) is null \
+         ) \
+         select distinct coalesce(o.document_id, s.document_id) from met join observation o on o.id = met.id \
+             left join src s on s.id = o.src_id \
+             where coalesce(o.document_id, s.document_id) is distinct from $1",
+    )
+    .bind(document)
+    .fetch_all(&mut *conn)
+    .await?;
+    let earlier: Vec<Uuid> = met.iter().copied().chain([edition]).flatten().collect();
+    let asked: Vec<Uuid> = earlier.iter().copied().chain(near_file).collect();
+    let open = ownhealth_core::documents::files_open(conn, perm, &asked).await?;
+    let near_opens = near_file.is_some_and(|file| open.contains(&file));
+    // a match nothing is left of may have been with any file
+    let matches_open = (edition.is_some() || !met.is_empty()) && earlier.iter().all(|file| open.contains(file));
+    let Some(fields) = result.as_object_mut() else {
+        return Ok(());
+    };
+    let count = |fields: &Map<String, Value>, key: &str| fields.get(key).and_then(Value::as_i64).unwrap_or(0);
+    if !near_opens {
+        let queued = count(fields, "queued") - near;
+        fields.insert("queued".into(), json!(queued.max(0)));
+    }
+    if matched && !matches_open {
+        let accepted = count(fields, "accepted") + count(fields, "skipped");
+        fields.insert("accepted".into(), json!(accepted));
+        fields.insert("skipped".into(), json!(0));
+    }
+    if let Some(reasons) = fields.get_mut("reasons").and_then(Value::as_object_mut) {
+        reasons.retain(|reason, _| match reason.as_str() {
+            "near_duplicate" => near_opens,
+            reason => matches_open || !MATCH_REASONS.contains(&reason),
+        });
+    }
+    Ok(())
+}
+
 /// Import jobs of the caller's profiles, newest first; `ids=1,2,3` to poll specific ones.
 ///
 /// A job's filename names its upload, its error can quote it, and its result can count health data, so
@@ -445,6 +526,7 @@ fn withhold(j: &mut Value) {
 ///   review list hides). A job whose document is gone, or is on a profile the caller cannot read with
 ///   that scope, shows none of them; so does a PDF job that names no document. A structured job whose
 ///   document does not exist yet shows its filename and error with read:records on its profile.
+/// - the matches a PDF job counts with an earlier file: only to who may open that one ([`settle_matches`]).
 /// - a [`WEARABLE_JOBS`] job: read:wearables on its profile; a DICOM import: read:records.
 ///
 /// A response that shows a job's filename, error or result writes one read audit row per profile it
@@ -548,6 +630,10 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                         perm.record_read(&[scope]);
                         if !perm.may_read_sensitive(scope) {
                             j["result"] = Value::Null;
+                        } else if kind == "import.pdf"
+                            && let Some(Some(d)) = doc
+                        {
+                            settle_matches(&mut tx, perm, d, &mut j["result"]).await?;
                         }
                     }
                     None => {
