@@ -2398,6 +2398,74 @@ pub async fn is_minor_now(conn: &mut PgConnection, profile: &Profile) -> Result<
     Ok(profile.is_minor(today(), majority(&mut *conn, profile.household_id).await?))
 }
 
+/// The persons among `profiles` the minor rule does not apply to today. A request asks once for all its alerts, with
+/// one read of the age of majority per household.
+pub async fn of_age(conn: &mut PgConnection, profiles: &[&Profile]) -> Result<HashSet<Uuid>> {
+    let day = today();
+    let mut ages: HashMap<Uuid, i32> = HashMap::new();
+    let mut out = HashSet::new();
+    for profile in profiles {
+        let aom = match ages.get(&profile.household_id) {
+            Some(aom) => *aom,
+            None => {
+                let aom = majority(&mut *conn, profile.household_id).await?;
+                ages.insert(profile.household_id, aom);
+                aom
+            }
+        };
+        if !profile.is_minor(day, aom) {
+            out.insert(profile.id);
+        }
+    }
+    Ok(out)
+}
+
+/// The ClinVar alerts among `items` that show with the day and the file they are stored with, so [`alert_shown`] need
+/// not be asked for each: those of a person in `of_age` ([`of_age`]), without the ones that tell of another change
+/// ([`other_reader_sql`]). One query for all of them.
+pub async fn as_raised(conn: &mut PgConnection, items: &[ReviewItem], of_age: &HashSet<Uuid>) -> Result<HashSet<Uuid>> {
+    let alerts: Vec<&ReviewItem> = items
+        .iter()
+        .filter(|i| i.kind == ALERT_KIND && i.profile_id.is_some_and(|p| of_age.contains(&p)))
+        .collect();
+    if alerts.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let events: Vec<Uuid> = alerts.iter().filter_map(|i| i.ref_id).collect();
+    let other: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select e.id from genome_event e where e.id = any($1) and {}",
+        other_reader_sql("e", false)
+    )))
+    .bind(&events)
+    .fetch_all(conn)
+    .await?;
+    let other: HashSet<Uuid> = other.into_iter().collect();
+    Ok(alerts
+        .into_iter()
+        .filter(|i| !i.ref_id.is_some_and(|event| other.contains(&event)))
+        .map(|i| i.id)
+        .collect())
+}
+
+/// The persons among `profiles` with alerts whose shown day can differ from the stored one: each minor, and a person
+/// in `of_age` only with an alert that tells of another change ([`other_reader_sql`]).
+pub async fn may_move(conn: &mut PgConnection, profiles: &[Uuid], of_age: &HashSet<Uuid>) -> Result<Vec<Uuid>> {
+    let (grown, mut out): (Vec<Uuid>, Vec<Uuid>) = profiles.iter().copied().partition(|p| of_age.contains(p));
+    if !grown.is_empty() {
+        let told_otherwise: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select distinct r.profile_id from review_item r join genome_event e on e.id = r.ref_id \
+             where r.kind = $1 and r.profile_id = any($2) and {}",
+            other_reader_sql("e", false)
+        )))
+        .bind(ALERT_KIND)
+        .bind(&grown)
+        .fetch_all(conn)
+        .await?;
+        out.extend(told_otherwise);
+    }
+    Ok(out)
+}
+
 /// The ids among `findings` that the minor rule does not keep back, in their order.
 pub async fn shown_to_a_minor(conn: &mut PgConnection, findings: &[Uuid]) -> Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(

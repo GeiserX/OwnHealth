@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::Result;
-use ownhealth_core::access::Permission;
+use ownhealth_core::access::{Permission, Profile};
 use ownhealth_core::cycle_reach::ReviewBatch;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
-use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown};
+use ownhealth_genome::clinvar::{self, ALERT_KIND, alert_shown};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -400,25 +400,32 @@ async fn shows_cycle_traces_in(
 }
 
 /// [`opens_document`] for an item of a scan batch whose cycle ids `batch` holds, so a list page
-/// decides its items without a query each.
+/// decides its items without a query each. `raised` holds the ClinVar alerts of the batch that show as they are
+/// stored ([`clinvar::as_raised`]).
 pub async fn opens_document_in(
     conn: &mut PgConnection,
     item: &ReviewItem,
     perm: &Permission,
     batch: &ReviewBatch,
+    raised: &HashSet<Uuid>,
 ) -> Result<bool> {
     if !shows_cycle_traces_in(&mut *conn, item, perm, batch).await? {
         return Ok(false);
+    }
+    if raised.contains(&item.id) {
+        return Ok(true);
     }
     opens_documents_of(conn, item, perm, true).await
 }
 
 /// What one count has decided so far: [`opens_document`] once per document and profile (many grouped
-/// items of one bundle cost one lookup), and the cycle ids of the scan batch it walks.
+/// items of one bundle cost one lookup), and the cycle ids of the scan batch it walks with its ClinVar alerts that
+/// show as they are stored ([`clinvar::as_raised`]).
 #[derive(Default)]
 struct Opens {
     documents: HashMap<(Uuid, Uuid), bool>,
     batch: ReviewBatch,
+    raised: HashSet<Uuid>,
 }
 
 async fn opens_document_once(
@@ -429,6 +436,9 @@ async fn opens_document_once(
 ) -> Result<bool> {
     if !shows_cycle_traces_in(&mut *conn, item, perm, &decided.batch).await? {
         return Ok(false);
+    }
+    if decided.raised.contains(&item.id) {
+        return Ok(true);
     }
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
         || item.kind == "fhir_unmapped"
@@ -532,6 +542,8 @@ pub async fn shown_per_document(
     .fetch_all(&mut *conn)
     .await?;
     decided.batch = ReviewBatch::read(&mut *conn, &items).await?;
+    let of_age = clinvar::of_age(&mut *conn, &[&perm.profile]).await?;
+    decided.raised = clinvar::as_raised(&mut *conn, &items, &of_age).await?;
     for i in &items {
         let show = match i.profile_id {
             // the list takes a held study or a sync alert only on a profile it names
@@ -542,10 +554,15 @@ pub async fn shown_per_document(
             }
             Some(_) => shown_on(&mut *conn, i, perm, &mut decided).await?,
         };
-        if show
-            && let Some(doc) = shown_document(&mut *conn, i, Some(perm)).await?
-            && documents.contains(&doc)
-        {
+        if !show {
+            continue;
+        }
+        let named = if decided.raised.contains(&i.id) {
+            i.document_id
+        } else {
+            shown_document(&mut *conn, i, Some(perm)).await?
+        };
+        if let Some(doc) = named.filter(|doc| documents.contains(doc)) {
             *shown.entry(doc).or_insert(0) += 1;
         }
     }
@@ -638,6 +655,8 @@ pub async fn count_shown_by_kind(
         },
         &kinds,
     );
+    let profiles: Vec<&Profile> = perms.iter().map(|p| &p.profile).collect();
+    let of_age = clinvar::of_age(&mut *conn, &profiles).await?;
     let mut decided = Opens::default();
     let mut shown = BTreeMap::new();
     loop {
@@ -646,6 +665,7 @@ pub async fn count_shown_by_kind(
             break;
         }
         decided.batch = ReviewBatch::read(&mut *conn, &batch).await?;
+        decided.raised = clinvar::as_raised(&mut *conn, &batch, &of_age).await?;
         for i in batch {
             let show = match i.profile_id.map(|pid| by_profile.get(&pid)) {
                 None => household_item_shows(&i, household_items),

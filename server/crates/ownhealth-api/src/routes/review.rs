@@ -29,14 +29,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission, get_profile};
+use ownhealth_core::access::{Permission, Principal, Profile, accessible_profiles, effective_permission, get_profile};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::cycle_reach::ReviewBatch;
 use ownhealth_core::family::intake;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
-use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown, is_minor_now};
+use ownhealth_genome::clinvar::{self, ALERT_KIND, alert_shown, is_minor_now};
 use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
 use ownhealth_mcp::review_shown::shown_document;
 use ownhealth_mcp::review_shown::{
@@ -608,14 +608,22 @@ async fn document_reader<'p>(
 }
 
 /// The alerts of `query` that tell of another change than the one they were raised for, each with the day of that
-/// change and in the order of those days. Only a minor has such alerts ([`alert_shown`]).
+/// change and in the order of those days ([`alert_shown`]). Only the profiles that can have one are read
+/// ([`clinvar::may_move`]).
 async fn moved_alerts(
     conn: &mut PgConnection,
     query: &ItemQuery,
     by_profile: &HashMap<Uuid, &Permission>,
+    of_age: &HashSet<Uuid>,
 ) -> R<Vec<ReviewItem>> {
+    let listed = query.profile_ids.as_deref().unwrap_or_default();
+    let profiles = clinvar::may_move(&mut *conn, listed, of_age).await?;
+    if profiles.is_empty() {
+        return Ok(Vec::new());
+    }
     let alerts = ItemQuery {
         kind: Some(ALERT_KIND.into()),
+        profile_ids: Some(profiles),
         ..query.clone()
     };
     let mut scan = Scan::new(alerts, &[]);
@@ -625,7 +633,11 @@ async fn moved_alerts(
         if batch.is_empty() {
             break;
         }
+        let raised = clinvar::as_raised(&mut *conn, &batch, of_age).await?;
         for mut item in batch {
+            if raised.contains(&item.id) {
+                continue;
+            }
             let Some(perm) = item.profile_id.and_then(|pid| by_profile.get(&pid)) else {
                 continue;
             };
@@ -641,17 +653,24 @@ async fn moved_alerts(
     Ok(moved)
 }
 
-/// The items of a batch that name this file as they show ([`shown_document`]).
+/// The items of a batch that name this file as they show ([`shown_document`]). `raised` holds the alerts that show as
+/// they are stored ([`clinvar::as_raised`]).
 async fn naming_document(
     conn: &mut PgConnection,
     batch: Vec<ReviewItem>,
     wanted: Uuid,
     by_profile: &HashMap<Uuid, &Permission>,
+    raised: &HashSet<Uuid>,
 ) -> R<Vec<ReviewItem>> {
     let mut kept = Vec::new();
     for item in batch {
         let perm = item.profile_id.and_then(|pid| by_profile.get(&pid).copied());
-        if shown_document(&mut *conn, &item, perm).await? == Some(wanted) {
+        let named = if raised.contains(&item.id) {
+            item.document_id
+        } else {
+            shown_document(&mut *conn, &item, perm).await?
+        };
+        if named == Some(wanted) {
             kept.push(item);
         }
     }
@@ -870,6 +889,8 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     let gap_profiles = gap_review_profiles(&perms);
     let by_profile: HashMap<Uuid, &Permission> = perms.iter().map(|p| (p.profile.id, p)).collect();
     let counted: Vec<&Permission> = pids.iter().filter_map(|pid| by_profile.get(pid).copied()).collect();
+    let profiles: Vec<&Profile> = counted.iter().map(|p| &p.profile).collect();
+    let of_age = clinvar::of_age(&mut tx, &profiles).await?;
     // a filter on a document the caller cannot read finds what one on a missing document finds:
     // nothing, so the answer does not tell whether an item names it
     let filter_readable = match document_id {
@@ -901,7 +922,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     // An alert that tells of another change than its own stands at the day of that change, before the pages are cut.
     let mut moved = match kind {
         Some(other) if !other.is_empty() && other != ALERT_KIND => Vec::new(),
-        _ => moved_alerts(&mut tx, &query, &by_profile).await?,
+        _ => moved_alerts(&mut tx, &query, &by_profile, &of_age).await?,
     };
     let moved_ids: HashSet<Uuid> = moved.iter().map(|i| i.id).collect();
     let mut scan = Scan::new(query, &kinds);
@@ -915,8 +936,9 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         batch.retain(|i| !moved_ids.contains(&i.id));
         batch.extend(moved.drain(..due));
         batch.sort_by_key(|i| (i.created_at, i.id));
+        let raised = clinvar::as_raised(&mut tx, &batch, &of_age).await?;
         let batch = match document_id {
-            Some(wanted) => naming_document(&mut tx, batch, wanted, &by_profile).await?,
+            Some(wanted) => naming_document(&mut tx, batch, wanted, &by_profile, &raised).await?,
             None => batch,
         };
         let cycle = ReviewBatch::read(&mut tx, &batch).await?;
@@ -929,7 +951,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
             let show = match i.profile_id {
                 None => household_item_shows(&i, shows_household_items(counted.iter().copied())),
                 Some(pid) => match by_profile.get(&pid) {
-                    Some(p) => visible(&i, p) && opens_document_in(&mut tx, &i, p, &cycle).await?,
+                    Some(p) => visible(&i, p) && opens_document_in(&mut tx, &i, p, &cycle, &raised).await?,
                     None => false,
                 },
             };
