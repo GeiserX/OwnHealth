@@ -180,6 +180,22 @@ pub struct Call<'c> {
     /// The household's shared family history this call reads at: captured for a current read,
     /// carried by a v2 cursor to its later pages. None for an explicit `as_of`.
     pub family_history: Option<ownhealth_core::family::shared::History>,
+    /// The whole state of the profile's day, when the answer was made from it: stored with the audit row.
+    pub state: Option<DayState>,
+}
+
+/// The state of a profile's day, and when the one that was there at the read had been stored.
+pub struct DayState {
+    pub profile: Uuid,
+    pub body: Value,
+    pub stored_at: Option<DateTime<Utc>>,
+}
+
+impl DayState {
+    /// Take it before the usage row, as every other lock.
+    pub(crate) async fn store(&self, conn: &mut PgConnection, svc: &dyn Services) -> Result<(), Error> {
+        svc.store_state(conn, self.profile, &self.body, self.stored_at).await
+    }
 }
 
 impl Call<'_> {
@@ -1201,35 +1217,23 @@ struct Answered {
     audit_resources: Option<(&'static str, Vec<String>)>,
     audit_profile_handles: Vec<(String, Uuid)>,
     audit_record_handles: Vec<(String, Uuid)>,
+    state: Option<DayState>,
 }
 
-/// How often a read is repeated in a new snapshot when another request stored the same state meanwhile.
-pub(crate) const SNAPSHOT_TRIES: u32 = 3;
-
-/// A transaction in which every read sees one state of the store. The table lock must be the first statement,
+/// A transaction in which every read sees one state of the store. It writes nothing and takes no row lock, so
+/// while it holds the table it waits for no other request. The table lock must be the first statement,
 /// and a plain `lock table`: any query, also a `select` that takes an advisory lock, fixes the snapshot. The
 /// switch to partitions swaps the table while a call waits for this lock. A snapshot older than the switch
 /// would find the new tables without the rows it moved, and a day that rests on a hidden import would look
 /// like one without any.
 pub(crate) async fn begin_snapshot(pool: &sqlx::PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Error> {
-    let mut tx = pool.begin_with("begin isolation level repeatable read").await?;
+    let mut tx = pool
+        .begin_with("begin isolation level repeatable read read only")
+        .await?;
     sqlx::raw_sql("lock table only wearable_sample in access share mode")
         .execute(&mut *tx)
         .await?;
     Ok(tx)
-}
-
-/// Another transaction wrote, after this snapshot began, a row that this one writes too.
-pub(crate) fn snapshot_is_stale(f: &Fail) -> bool {
-    matches!(f, Fail::Core(Error::Db(e)) if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("40001"))
-}
-
-pub(crate) fn kept_changing() -> ToolError {
-    ToolError::fix(
-        "conflict",
-        "The data kept changing while this answer was made.",
-        "Repeat the call.",
-    )
 }
 
 impl Work<'_> {
@@ -1245,9 +1249,9 @@ impl Work<'_> {
     }
 
     /// The call in three transactions, so that its data comes from one state of the store (issue 610). The audit
-    /// chain takes no row from a snapshot, and a snapshot cannot check a budget another call is using up, so the
-    /// first decides the moment of the read and waits for the writers it must see, the second reads, and the
-    /// third checks the budget, counts and writes the audit row. The data goes out only after the third.
+    /// chain takes no row from a snapshot, and a snapshot cannot check a budget another call is using up. So the
+    /// first decides the moment of the read and waits for the writers it must see, the second reads, and the third
+    /// stores the day's state, checks the budget, counts and writes the audit row. The data goes out only then.
     async fn in_one_state(&self) -> ToolResult<Sealed> {
         let pool = &self.rt.pool;
         let pin = {
@@ -1261,18 +1265,7 @@ impl Work<'_> {
             tx.commit().await?;
             ready.pin
         };
-        let mut tries = 1;
-        let answered = loop {
-            match self.answer_in_snapshot(&pin).await {
-                Err(f) if snapshot_is_stale(&f) => {
-                    if tries == SNAPSHOT_TRIES {
-                        return Err(kept_changing().into());
-                    }
-                    tries += 1;
-                }
-                other => break other?,
-            }
-        };
+        let answered = self.answer_in_snapshot(&pin).await?;
         let mut tx = pool.begin().await?;
         let sealed = self.settle(&mut tx, answered).await?;
         tx.commit().await?;
@@ -1530,6 +1523,7 @@ impl Work<'_> {
             tool: spec.name.to_string(),
             majority,
             family_history,
+            state: None,
         };
         let answer = if transfer && !spec.read_only {
             let lock = token_lock.as_ref().ok_or_else(v2_contract::scope_missing)?;
@@ -1553,6 +1547,7 @@ impl Work<'_> {
         } else {
             audit_profile
         };
+        let state = call.state.take();
         Ok(Answered {
             sealed,
             body_text,
@@ -1562,12 +1557,14 @@ impl Work<'_> {
             audit_resources,
             audit_profile_handles,
             audit_record_handles,
+            state,
         })
     }
 
     /// Check the day's budget, count the answer and write its audit row, or refuse it.
     async fn settle(&self, conn: &mut PgConnection, answered: Answered) -> ToolResult<Sealed> {
         let Work {
+            svc,
             spec,
             args,
             principal,
@@ -1586,9 +1583,13 @@ impl Work<'_> {
             audit_resources,
             audit_profile_handles,
             audit_record_handles,
+            state,
         } = answered;
         let env = sealed.value();
         // every other lock of this transaction comes before the usage row
+        if let Some(state) = &state {
+            state.store(&mut *conn, svc).await?;
+        }
         session_report_enabled(&mut *conn, principal.household_id).await?;
         let usage = limits::lock_usage(&mut *conn, token_id, day).await?;
         let facts = count_facts(env.get("data").unwrap_or(&Value::Null)) as i64;
@@ -2094,20 +2095,18 @@ mod tests {
         };
         let preflight = imports::verify_submit(&mut tx, &rt, &principal, args, limits, charged_day).await;
         assert!(matches!(preflight, Err(Fail::Tool(error)) if error.code == "propose_cap"));
-        let result = run(
-            &mut tx,
-            &rt,
-            &crate::services::Lanes,
-            &imports::SUBMIT,
+        let work = Work {
+            rt: &rt,
+            svc: &crate::services::Lanes,
+            spec: &imports::SUBMIT,
             args,
-            &principal,
-            &Meta::default(),
-            limits,
-            charged_day,
-            Ok(None),
-            &Egress::reference_only(&principal),
-        )
-        .await;
+            principal: &principal,
+            meta: &Meta::default(),
+            lim: limits,
+            day: charged_day,
+            egress: &Egress::reference_only(&principal),
+        };
+        let result = work.in_one_transaction(&mut tx, Ok(None)).await;
         assert!(matches!(result, Err(Fail::Tool(error)) if error.code == "propose_cap"));
         Ok(())
     }

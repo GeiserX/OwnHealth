@@ -1,7 +1,7 @@
 --- a/server/crates/ownhealth-mcp/src/tools/mod.rs
 +++ b/server/crates/ownhealth-mcp/src/tools/mod.rs
-@@ -1250,7 +1250,7 @@
-     /// third checks the budget, counts and writes the audit row. The data goes out only after the third.
+@@ -1254,7 +1254,7 @@
+     /// stores the day's state, checks the budget, counts and writes the audit row. The data goes out only then.
      async fn in_one_state(&self) -> ToolResult<Sealed> {
          let pool = &self.rt.pool;
 -        let pin = {
@@ -9,30 +9,26 @@
              let mut tx = pool.begin().await?;
              let ready = self.prepare(&mut tx, None).await?;
              if self.spec.name == wearables::SPEC.name
-@@ -1259,11 +1259,12 @@
+@@ -1263,9 +1263,9 @@
                  wearables::wait_for_writers(&mut tx, perm, self.args).await?;
              }
              tx.commit().await?;
 -            ready.pin
 +            ready
          };
-+        let mut ready = Some(ready);
-         let mut tries = 1;
-         let answered = loop {
--            match self.answer_in_snapshot(&pin).await {
-+            match self.answer_in_snapshot(ready.take()).await {
-                 Err(f) if snapshot_is_stale(&f) => {
-                     if tries == SNAPSHOT_TRIES {
-                         return Err(kept_changing().into());
-@@ -1280,9 +1281,9 @@
+-        let answered = self.answer_in_snapshot(&pin).await?;
++        let answered = self.answer_in_snapshot(ready).await?;
+         let mut tx = pool.begin().await?;
+         let sealed = self.settle(&mut tx, answered).await?;
+         tx.commit().await?;
+@@ -1273,9 +1273,8 @@
      }
  
      /// The access is read again here: a grant withdrawn or narrowed meanwhile counts for this answer.
 -    async fn answer_in_snapshot(&self, pin: &Pin) -> ToolResult<Answered> {
-+    async fn answer_in_snapshot(&self, ready: Option<Prepared>) -> ToolResult<Answered> {
++    async fn answer_in_snapshot(&self, ready: Prepared) -> ToolResult<Answered> {
          let mut tx = begin_snapshot(&self.rt.pool).await?;
 -        let ready = self.prepare(&mut tx, Some(pin)).await?;
-+        let ready = ready.ok_or_else(kept_changing)?;
          let answered = self.answer(&mut tx, ready, Ok(None)).await?;
          tx.commit().await?;
          Ok(answered)

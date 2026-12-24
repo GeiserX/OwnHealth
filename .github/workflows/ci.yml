@@ -23,19 +23,19 @@ jobs:
       matrix:
         include:
           - name: lint-610
-            car: c8387f79ba648855991559d8f30556c670795cc3
+            car: 448c7629a4fecae3cc92a214d2a3aa3ffadd3256
             run: "true"
           - name: green-610
-            car: c8387f79ba648855991559d8f30556c670795cc3
+            car: 448c7629a4fecae3cc92a214d2a3aa3ffadd3256
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp
           - name: old-610
-            car: babb227829948957317d249423e8b7ff8fc79a0f
+            car: 322e795431075e040d63e6259b0bbaef3aac4fef
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test one_state --test call_steps
           - name: reds-610
-            car: c8387f79ba648855991559d8f30556c670795cc3
+            car: 448c7629a4fecae3cc92a214d2a3aa3ffadd3256
             run: bash ../.proof/.github/red/reds.sh
           - name: time-610
-            car: c8387f79ba648855991559d8f30556c670795cc3
+            car: 448c7629a4fecae3cc92a214d2a3aa3ffadd3256
             run: bash ../.proof/.github/red/times.sh
     runs-on: ubuntu-latest
     timeout-minutes: 60

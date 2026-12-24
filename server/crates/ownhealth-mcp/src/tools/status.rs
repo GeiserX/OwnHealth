@@ -89,6 +89,15 @@ pub async fn status_data(call: &mut Call<'_>) -> ToolResult<(Map<String, Value>,
         .svc
         .build_state(&mut *call.conn, pid, call.as_of.day, &left_out)
         .await?;
+    // stored with the audit row: this read may be in a snapshot, which writes nothing
+    if left_out.is_empty() {
+        let stored_at = call.svc.state_stored_at(&mut *call.conn, pid, &body).await?;
+        call.state = Some(super::DayState {
+            profile: pid,
+            body: body.clone(),
+            stored_at,
+        });
+    }
     // a pending or corrected row's group shows its lab as the token may see it, as every read of it does
     let groups = ownhealth_rules::groups_of(&mut *call.conn, &perm, pid, &body, None).await?;
     let rendered = call.svc.render(&body, &call.lang, &call.units, &call.mode, &groups)?;

@@ -2,7 +2,7 @@
 //! so tests can put careless stand-ins in their place (the Python tests monkeypatched the same
 //! functions). `Lanes` is what ships: it calls lanes A, B, D and E.
 
-use chrono::{DateTime, FixedOffset, NaiveDate};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::access::{Permission, Scopes};
@@ -77,7 +77,7 @@ pub trait Services: Send + Sync {
     /// `{version, sha256, files}` of the rule pack in force (the rules resource).
     fn rule_pack(&self) -> Result<Value>;
     /// The state body as if the profile never had the wearable days in `left_out`
-    /// (`tools::wearables::days_left_out`).
+    /// (`tools::wearables::days_left_out`). It writes nothing.
     fn build_state<'a>(
         &'a self,
         conn: &'a mut PgConnection,
@@ -85,6 +85,21 @@ pub trait Services: Send + Sync {
         as_of: NaiveDate,
         left_out: &'a DaysLeftOut,
     ) -> BoxFuture<'a, Result<Value>>;
+    /// When the state stored for the day of `body` was stored (`ownhealth_rules::stored_at`).
+    fn state_stored_at<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        profile_id: Uuid,
+        body: &'a Value,
+    ) -> BoxFuture<'a, Result<Option<DateTime<Utc>>>>;
+    /// Store a state body built with nothing left out, unless another was stored after `stored_at`.
+    fn store_state<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        profile_id: Uuid,
+        body: &'a Value,
+        stored_at: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'a, Result<()>>;
     /// The state body rendered for an agent: every section stays (the tool trims by scope), and the
     /// groups the body names show as `groups` says ([`ownhealth_rules::groups_of`]).
     fn render(&self, body: &Value, lang: &str, units: &str, identity_mode: &str, groups: &GroupsShown)
@@ -183,7 +198,26 @@ impl Services for Lanes {
         as_of: NaiveDate,
         left_out: &'a DaysLeftOut,
     ) -> BoxFuture<'a, Result<Value>> {
-        Box::pin(ownhealth_rules::build_state_without(conn, profile_id, as_of, left_out))
+        Box::pin(ownhealth_rules::state_without(conn, profile_id, as_of, left_out))
+    }
+
+    fn state_stored_at<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        profile_id: Uuid,
+        body: &'a Value,
+    ) -> BoxFuture<'a, Result<Option<DateTime<Utc>>>> {
+        Box::pin(ownhealth_rules::stored_at(conn, profile_id, body))
+    }
+
+    fn store_state<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        profile_id: Uuid,
+        body: &'a Value,
+        stored_at: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(ownhealth_rules::store_state(conn, profile_id, body, stored_at))
     }
 
     fn render(

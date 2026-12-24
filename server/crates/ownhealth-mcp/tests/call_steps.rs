@@ -19,6 +19,12 @@ const BEFORE_THE_AUDIT_ROW: &str = "select 1 from mcp_usage for update";
 
 /// A transaction that holds what `sql` locks, and its backend.
 async fn hold(w: &World, sql: &'static str) -> anyhow::Result<(Transaction<'static, Postgres>, i32)> {
+    // the row of tomorrow too, for a call that comes after midnight
+    w.exec(
+        "insert into mcp_usage (token_id, day, calls, facts, bytes, lookups, proposals) \
+         select distinct token_id, day + 1, 0, 0, 0, 0, 0 from mcp_usage on conflict do nothing",
+    )
+    .await?;
     let mut tx = w.db.pool.begin().await?;
     sqlx::query(sql).execute(&mut *tx).await?;
     let pid = sqlx::query_scalar("select pg_backend_pid()")
@@ -37,10 +43,10 @@ async fn audited(w: &World, tok: &str) -> anyhow::Result<Vec<String>> {
     .await?)
 }
 
-/// `(calls, facts, bytes)` of the token's day.
-async fn counted(w: &World, tok: &str) -> anyhow::Result<(i32, i32, i64)> {
+/// `(calls, facts, bytes)` of the token, over its days: a test can pass midnight.
+async fn counted(w: &World, tok: &str) -> anyhow::Result<(i64, i64, i64)> {
     Ok(
-        sqlx::query_as("select calls, facts, bytes from mcp_usage where token_id = $1")
+        sqlx::query_as("select sum(calls), sum(facts), sum(bytes)::bigint from mcp_usage where token_id = $1")
             .bind(w.token_id(tok).await?)
             .fetch_one(&w.db.pool)
             .await?,
@@ -69,6 +75,26 @@ fn refused(answer: &Value) -> bool {
     answer.get("error").is_some() || answer["result"]["isError"] == json!(true)
 }
 
+/// Let go of `tx` when two requests wait.
+async fn release_when_two_wait(w: &World, tx: Transaction<'static, Postgres>) -> R {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where datname = current_database() \
+             and cardinality(pg_blocking_pids(pid)) > 0",
+        )
+        .fetch_one(&w.db.pool)
+        .await?;
+        if waiting == 2 {
+            break;
+        }
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "{waiting} requests wait");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tx.rollback().await?;
+    Ok(())
+}
+
 /// A day's budget with room for one more answer, and two requests that both have theirs ready.
 async fn assert_only_one_takes_the_rest(args: Option<Value>) -> R {
     let w = world().await?;
@@ -81,25 +107,11 @@ async fn assert_only_one_takes_the_rest(args: Option<Value>) -> R {
     w.set_limit(&tok, "egress_bytes_per_day", bytes * 5 / 2).await?;
 
     let (tx, _) = hold(&w, BEFORE_THE_AUDIT_ROW).await?;
-    let release = async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "select count(*) from pg_stat_activity where datname = current_database() \
-                 and cardinality(pg_blocking_pids(pid)) > 0",
-            )
-            .fetch_one(&w.db.pool)
-            .await?;
-            if waiting == 2 {
-                break;
-            }
-            anyhow::ensure!(tokio::time::Instant::now() < deadline, "{waiting} requests wait");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        tx.rollback().await?;
-        anyhow::Ok(())
-    };
-    let (one, two, released) = tokio::join!(ask(&c, args.as_ref()), ask(&c, args.as_ref()), release);
+    let (one, two, released) = tokio::join!(
+        ask(&c, args.as_ref()),
+        ask(&c, args.as_ref()),
+        release_when_two_wait(&w, tx)
+    );
     released?;
     let (one, two) = (one?, two?);
     let (answer, refusal) = if refused(&one) { (two, one) } else { (one, two) };
@@ -344,62 +356,184 @@ async fn a_correction_still_being_made_at_the_read_is_on_no_page() -> R {
     assert_no_page_shows_a_later_correction(Ends::AfterThePage).await
 }
 
-/// Let the first `times` tries to store a state fail the way Postgres refuses one that another request stored
-/// after the snapshot began. A sequence keeps its count when a transaction is rolled back.
-async fn collide(w: &World, times: i64) -> R {
-    w.exec(&format!(
-        "create sequence collisions; \
-         create function collide() returns trigger language plpgsql as $$ begin \
-           if nextval('collisions') <= {times} then \
-             raise exception 'could not serialize access due to concurrent update' using errcode = '40001'; \
-           end if; \
-           return new; \
-         end $$; \
-         create trigger collide before insert on state_snapshot for each row execute function collide()"
-    ))
-    .await
-}
-
-async fn tries(w: &World) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar("select last_value from collisions")
-        .fetch_one(&w.db.pool)
-        .await?)
+async fn stored_states(w: &World) -> anyhow::Result<i64> {
+    Ok(
+        sqlx::query_scalar("select count(*) from state_snapshot where profile_id = $1")
+            .bind(w.pid("alex"))
+            .fetch_one(&w.db.pool)
+            .await?,
+    )
 }
 
 #[tokio::test]
-async fn a_state_stored_by_another_request_meanwhile_repeats_the_read() -> R {
+async fn a_status_waits_for_the_same_state_stored_by_another_request_and_goes_on() -> R {
     let w = world().await?;
-    collide(&w, 2).await?;
     let tok = w.tok().await?;
     let c = w.connect_real(&tok).await?;
-    c.call("get_health_status", json!({"profile": "alex"})).await?.ok();
-    assert_eq!(tries(&w).await?, 3);
+    let mut other = w.db.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *other)
+        .await?;
+    let page = ownhealth_rules::build_state(&mut other, w.pid("alex"), today(), None).await?;
+    let mut call = std::pin::pin!(c.call("get_health_status", json!({"profile": "alex"})));
+    until_it_waits(&w, pid, call.as_mut(), "the status").await?;
+    other.commit().await?;
+    let status = call.await?.ok();
+    assert_eq!(status["data"]["state_hash"], page["state_hash"], "{status}");
+    assert_eq!(stored_states(&w).await?, 1);
     assert_eq!(audited(&w, &tok).await?, ["ok"]);
-    assert_eq!(counted(&w, &tok).await?.0, 1);
+    Ok(())
+}
+
+/// The call reads, then another request reads a new result and stores its state, then the call goes on.
+async fn assert_the_newer_state_stays(stored_before: bool) -> R {
+    let w = world().await?;
+    let tok = w.tok().await?;
+    let c = w.connect_real(&tok).await?;
+    let alex = w.pid("alex");
+    if stored_before {
+        // the state there at the read is an older one, so that the call has one to replace
+        c.call("get_health_status", json!({"profile": "alex"})).await?.ok();
+        let mut conn = w.conn().await?;
+        let o = obs(
+            "Colesterol LDL",
+            "171",
+            Some("mg/dL"),
+            "ldl_c",
+            Some("13457-7"),
+            "2026-10-02",
+        )
+        .high("130");
+        add_obs(&mut conn, alex, o, None).await?;
+    }
+    // reads go on, a write waits
+    let (mut page, pid) = hold(&w, "lock table state_snapshot in exclusive mode").await?;
+    let mut call = std::pin::pin!(c.call("get_health_status", json!({"profile": "alex"})));
+    until_it_waits(&w, pid, call.as_mut(), "the status").await?;
+    let o = obs(
+        "Colesterol LDL",
+        "181",
+        Some("mg/dL"),
+        "ldl_c",
+        Some("13457-7"),
+        "2026-11-02",
+    )
+    .high("130");
+    add_obs(&mut page, alex, o, None).await?;
+    let newer = ownhealth_rules::build_state(&mut page, alex, today(), None).await?;
+    page.commit().await?;
+    let older = call.await?.ok();
+    assert_ne!(
+        older["data"]["state_hash"], newer["state_hash"],
+        "the new result is not in the call"
+    );
+    let stored: Vec<Value> = sqlx::query_scalar("select body->'state_hash' from state_snapshot where profile_id = $1")
+        .bind(alex)
+        .fetch_all(&w.db.pool)
+        .await?;
+    assert_eq!(
+        stored,
+        [newer["state_hash"].clone()],
+        "the older state replaced the newer one"
+    );
+    // the next call reads the newer state, and one that finds an older state replaces it
+    let next = c.call("get_health_status", json!({"profile": "alex"})).await?.ok();
+    assert_eq!(next["data"]["state_hash"], newer["state_hash"]);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_read_that_keeps_colliding_ends_with_a_clear_error() -> R {
+async fn an_older_state_does_not_take_the_place_of_the_first_one_stored_meanwhile() -> R {
+    assert_the_newer_state_stays(false).await
+}
+
+#[tokio::test]
+async fn an_older_state_does_not_replace_a_newer_one_stored_meanwhile() -> R {
+    assert_the_newer_state_stays(true).await
+}
+
+#[tokio::test]
+async fn a_status_replaces_the_older_state_that_was_there_at_its_read() -> R {
     let w = world().await?;
-    collide(&w, 1000).await?;
+    let c = w.connect_real(&w.tok().await?).await?;
+    c.call("get_health_status", json!({"profile": "alex"})).await?.ok();
+    let mut conn = w.conn().await?;
+    let o = obs(
+        "Colesterol LDL",
+        "171",
+        Some("mg/dL"),
+        "ldl_c",
+        Some("13457-7"),
+        "2026-10-02",
+    )
+    .high("130");
+    add_obs(&mut conn, w.pid("alex"), o, None).await?;
+    let now = c.call("get_health_status", json!({"profile": "alex"})).await?.ok();
+    let stored: Vec<Value> = sqlx::query_scalar("select body->'state_hash' from state_snapshot where profile_id = $1")
+        .bind(w.pid("alex"))
+        .fetch_all(&mut *conn)
+        .await?;
+    assert_eq!(stored, [now["data"]["state_hash"].clone()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_statuses_at_once_on_a_day_without_a_state_both_answer() -> R {
+    let w = world().await?;
     let tok = w.tok().await?;
     let c = w.connect_real(&tok).await?;
+    let (tx, _) = hold(&w, "lock table state_snapshot in exclusive mode").await?;
+    let ask = || c.call("get_health_status", json!({"profile": "alex"}));
+    let (one, two, released) = tokio::join!(ask(), ask(), release_when_two_wait(&w, tx));
+    released?;
+    let (one, two) = (one?.ok(), two?.ok());
+    assert_eq!(one["data"], two["data"]);
+    assert_eq!(stored_states(&w).await?, 1);
+    assert_eq!(audited(&w, &tok).await?, ["ok", "ok"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_status_that_goes_out_stores_its_state() -> R {
+    let w = world().await?;
+    let tok = w.tok().await?;
+    let c = w.connect_real(&tok).await?;
+    w.set_limit(&tok, "egress_bytes_per_day", 1).await?;
     let e = c
         .call_tool("get_health_status", json!({"profile": "alex"}))
         .await?
         .err();
-    assert_eq!(e["code"], "conflict", "{e}");
-    assert!(e["fix"].as_str().is_some_and(|f| f.contains("Repeat")), "{e}");
-    assert_eq!(tries(&w).await?, 3);
-    let Err(read) = c.read_resource(STATUS).await else {
-        anyhow::bail!("the read went on without a state")
-    };
-    assert!(read.message.contains("Repeat the read"), "{read}");
-    assert_eq!(tries(&w).await?, 6);
-    assert_eq!(audited(&w, &tok).await?, ["error", "error"]);
-    let (calls, facts, bytes) = counted(&w, &tok).await?;
-    assert_eq!((calls, facts, bytes), (2, 0, 0));
+    assert_eq!(e["code"], "egress_budget_exhausted", "{e}");
+    assert!(c.read_resource(STATUS).await.is_err());
+    assert_eq!(stored_states(&w).await?, 0);
+    w.set_limit(&tok, "egress_bytes_per_day", 1_000_000).await?;
+    c.call("get_health_status", json!({"profile": "alex"})).await?.ok();
+    assert_eq!(stored_states(&w).await?, 1);
+    assert_eq!(audited(&w, &tok).await?, ["denied", "denied", "ok"]);
+    Ok(())
+}
+
+/// The read holds the samples, so it must not wait for a row: a deletion of the profile that holds the row can
+/// wait for the samples behind the switch to partitions.
+#[tokio::test]
+async fn a_status_waits_for_a_locked_profile_only_when_it_has_let_go_of_the_samples() -> R {
+    let w = world().await?;
+    let c = w.connect_real(&w.tok().await?).await?;
+    let mut deletion = w.db.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *deletion)
+        .await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(w.pid("alex"))
+        .execute(&mut *deletion)
+        .await?;
+    let mut call = std::pin::pin!(c.call("get_health_status", json!({"profile": "alex"})));
+    until_it_waits(&w, pid, call.as_mut(), "the status").await?;
+    sqlx::query("lock table wearable_sample in access exclusive mode nowait")
+        .execute(&mut *deletion)
+        .await?;
+    deletion.rollback().await?;
+    call.await?.ok();
     Ok(())
 }
 
@@ -508,7 +642,7 @@ async fn every_call_and_read_writes_one_audit_row() -> R {
         rows += 1;
         assert_eq!(audited(&w, &tok).await?, vec!["ok"; rows], "{uri}");
     }
-    assert_eq!(counted(&w, &tok).await?.0, i32::try_from(rows)?);
+    assert_eq!(counted(&w, &tok).await?.0, i64::try_from(rows)?);
     Ok(())
 }
 

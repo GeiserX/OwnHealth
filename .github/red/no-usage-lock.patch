@@ -1,8 +1,8 @@
 --- a/server/crates/ownhealth-mcp/src/tools/mod.rs
 +++ b/server/crates/ownhealth-mcp/src/tools/mod.rs
-@@ -1590,7 +1590,7 @@
-         let env = sealed.value();
-         // every other lock of this transaction comes before the usage row
+@@ -1591,7 +1591,7 @@
+             state.store(&mut *conn, svc).await?;
+         }
          session_report_enabled(&mut *conn, principal.household_id).await?;
 -        let usage = limits::lock_usage(&mut *conn, token_id, day).await?;
 +        let usage = limits::usage(&mut *conn, token_id, day).await?;
@@ -11,8 +11,8 @@
          if usage.facts + facts > lim.egress_facts_per_day || usage.bytes + nbytes > lim.egress_bytes_per_day {
 --- a/server/crates/ownhealth-mcp/src/resources.rs
 +++ b/server/crates/ownhealth-mcp/src/resources.rs
-@@ -648,7 +648,7 @@
-         } = ready;
+@@ -644,7 +644,7 @@
+         }
          let facts = count_facts(&content) as i64;
          let nbytes = body.len() as i64;
 -        let usage = limits::lock_usage(&mut *conn, token_id, day).await?;

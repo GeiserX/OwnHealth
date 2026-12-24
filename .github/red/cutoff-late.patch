@@ -1,6 +1,6 @@
 --- a/server/crates/ownhealth-mcp/src/tools/mod.rs
 +++ b/server/crates/ownhealth-mcp/src/tools/mod.rs
-@@ -1282,7 +1282,12 @@
+@@ -1275,7 +1275,12 @@
      /// The access is read again here: a grant withdrawn or narrowed meanwhile counts for this answer.
      async fn answer_in_snapshot(&self, pin: &Pin) -> ToolResult<Answered> {
          let mut tx = begin_snapshot(&self.rt.pool).await?;

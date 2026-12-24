@@ -1,0 +1,11 @@
+--- a/server/crates/ownhealth-rules/src/lib.rs
++++ b/server/crates/ownhealth-rules/src/lib.rs
+@@ -188,7 +188,7 @@
+     let hash = hex::decode(hash.split_once(':').map_or(hash, |(_, h)| h)).map_err(|e| Error::Invalid(e.to_string()))?;
+     let (any, stored_at) = match replace {
+         Replace::Any => (true, None),
+-        Replace::StoredAt(at) => (false, at),
++        Replace::StoredAt(at) => (true, at),
+     };
+     let row: Option<i32> = sqlx::query_scalar(
+         "insert into state_snapshot (profile_id, as_of, rules_version, rules_sha256, derivation_version, \

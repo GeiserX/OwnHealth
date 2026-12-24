@@ -37,8 +37,7 @@ use crate::redact;
 use crate::services::Services;
 use crate::tools::wearables::{days_left_out, newest_day};
 use crate::tools::{
-    AsOf, Call, Fail, Meta, SNAPSHOT_TRIES, begin_snapshot, current_cutoff, finish, kept_changing, majority_of,
-    parse_as_of, snapshot_is_stale, token_event,
+    AsOf, Call, DayState, Fail, Meta, begin_snapshot, current_cutoff, finish, majority_of, parse_as_of, token_event,
 };
 use crate::v2_contract;
 
@@ -46,7 +45,6 @@ pub const MINUTE: u64 = 60_000;
 pub const DAY: u64 = 86_400_000;
 pub const RESOURCE_NOT_FOUND: i32 = -32002;
 pub const INVALID_PARAMS: i32 = -32602;
-const INTERNAL_ERROR: i32 = -32603;
 
 #[allow(clippy::unwrap_used)]
 // These resource patterns are source literals.
@@ -233,6 +231,7 @@ async fn make_call<'c>(
         tool: tool.into(),
         majority,
         family_history: None,
+        state: None,
     })
 }
 
@@ -364,7 +363,7 @@ pub async fn read(
 ) -> Result<Sealed, ReadError> {
     let internal = |e: Error| -> ReadError {
         tracing::error!(error = %e, "resources/read failed");
-        (INTERNAL_ERROR, "Internal error".into())
+        (-32603, "Internal error".into())
     };
     let token_id = principal.token_id.unwrap_or_default();
     let Admission {
@@ -394,7 +393,8 @@ pub async fn read(
             day,
             egress: &egress,
         };
-        read.run().await
+        // whether a commit that failed wrote its row is unknown: no second row then
+        read.run().await.map_err(internal)?
     };
     let refusal = match outcome {
         Ok(v) => return Ok(egress.resource(uri, v)),
@@ -421,17 +421,12 @@ pub async fn read(
         e.resource_ids = Some(vec![uri.chars().take(200).collect()]);
     }
     // a read that failed inside leaves its row too, as a tool call does
-    let refused = refusal.as_ref().is_ok_and(|code| *code != kept_changing().code);
-    e.result_kind = Some(if refused { "denied" } else { "error" }.into());
+    e.result_kind = Some(if refusal.is_ok() { "denied" } else { "error" }.into());
     write_audit(&mut tx, &e).await.map_err(internal)?;
     tx.commit().await.map_err(|e| internal(Error::Db(e)))?;
     let code = refusal.map_err(internal)?;
     if counted && let Some(t) = throttled {
         return Err(t);
-    }
-    if !refused {
-        let e = kept_changing();
-        return Err((INTERNAL_ERROR, format!("{} Repeat the read.", e.message)));
     }
     // one answer for every refusal, so a uri never tells whether its target exists
     Err((
@@ -459,6 +454,7 @@ struct Content {
     mime: &'static str,
     ttl: u64,
     profile_id: Option<uuid::Uuid>,
+    state: Option<DayState>,
 }
 
 impl Read<'_> {
@@ -468,38 +464,30 @@ impl Read<'_> {
         self.uri == "ownhealth://profiles" || PROFILE_RE.captures(self.uri).is_some_and(|m| &m[2] != "access-log")
     }
 
-    async fn run(&self) -> Result<ResourceRead, Fail> {
-        let pool = &self.rt.pool;
-        if !self.reads_one_state() {
+    /// The read, or why it was refused or failed with nothing written. An error is the commit's.
+    async fn run(&self) -> Result<Result<ResourceRead, Fail>, Error> {
+        let settled = async {
+            let pool = &self.rt.pool;
+            if self.reads_one_state() {
+                let mut snapshot = begin_snapshot(pool).await?;
+                let content = self.content(&mut snapshot).await?;
+                snapshot.commit().await?;
+                let mut tx = pool.begin().await?;
+                let read = self.settle(&mut tx, content).await?;
+                return Ok((tx, read));
+            }
             let mut tx = pool.begin().await?;
             let content = self.content(&mut tx).await?;
             let read = self.settle(&mut tx, content).await?;
-            tx.commit().await?;
-            return Ok(read);
-        }
-        let mut tries = 1;
-        let content = loop {
-            match self.content_in_snapshot().await {
-                Err(f) if snapshot_is_stale(&f) => {
-                    if tries == SNAPSHOT_TRIES {
-                        return Err(kept_changing().into());
-                    }
-                    tries += 1;
-                }
-                other => break other?,
-            }
+            Ok::<_, Fail>((tx, read))
         };
-        let mut tx = pool.begin().await?;
-        let read = self.settle(&mut tx, content).await?;
-        tx.commit().await?;
-        Ok(read)
-    }
-
-    async fn content_in_snapshot(&self) -> Result<Content, Fail> {
-        let mut tx = begin_snapshot(&self.rt.pool).await?;
-        let content = self.content(&mut tx).await?;
-        tx.commit().await?;
-        Ok(content)
+        match settled.await {
+            Ok((tx, read)) => {
+                tx.commit().await?;
+                Ok(Ok(read))
+            }
+            Err(f) => Ok(Err(f)),
+        }
     }
 
     /// Check the access, read and render.
@@ -519,6 +507,7 @@ impl Read<'_> {
         let mut ttl = MINUTE;
         let mut markdown = None;
         let mut profile_id = None;
+        let mut state = None;
         let content: Sealed;
         let qhash = || {
             query_hash(&[
@@ -611,6 +600,7 @@ impl Read<'_> {
                     markdown = Some(text_block);
                     mime = "text/markdown";
                 }
+                state = call.state.take();
                 content = env;
             }
         } else {
@@ -625,12 +615,14 @@ impl Read<'_> {
             mime,
             ttl,
             profile_id,
+            state,
         })
     }
 
     /// Check the day's budget, count the read and write its audit row, or refuse it.
     async fn settle(&self, conn: &mut PgConnection, ready: Content) -> Result<ResourceRead, Fail> {
         let Read {
+            svc,
             uri,
             principal,
             meta,
@@ -645,7 +637,11 @@ impl Read<'_> {
             mime,
             ttl,
             profile_id,
+            state,
         } = ready;
+        if let Some(state) = &state {
+            state.store(&mut *conn, svc).await?;
+        }
         let facts = count_facts(&content) as i64;
         let nbytes = body.len() as i64;
         let usage = limits::lock_usage(&mut *conn, token_id, day).await?;

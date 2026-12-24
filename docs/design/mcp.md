@@ -734,7 +734,7 @@ Budgets are editable per token in the UI. A "fact" is one row with a `src` id. T
 
 ### 9.5 Audit log
 
-Append-only table `audit_event`, written in the same transaction as the read. A read that runs in a REPEATABLE READ snapshot (the doctor summary, the IPS and zip exports, the pedigree) writes its row instead in its own READ COMMITTED transaction, stamped with the start of the read, and that row commits before the response goes out:
+Append-only table `audit_event`, written in the same transaction as the read. A read that runs in a REPEATABLE READ snapshot (the doctor summary, the IPS and zip exports, the pedigree) writes its row instead in its own READ COMMITTED transaction, stamped with the start of the read, and that row commits before the response goes out. Five MCP tools (`get_wearables`, `search_observations`, `get_trend`, `list_profiles`, `get_health_status`) and the resources `ownhealth://profiles`, `status`, `status.md` and `calculators` read that way too, so that a day's value and the imports it came from are from one state of the store. Such a call has three transactions. The first checks the access and decides the moment of the read. The second checks the access again and reads in the snapshot. The snapshot writes nothing. The third stores the day's health status if the answer was made from it and no day was left out, locks the token's row of the day, checks the daily budget, counts the call and writes the row. If the third fails, the answer is not sent. A refused or failed call or read leaves a row too:
 
 | Field | Example |
 |---|---|

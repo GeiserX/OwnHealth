@@ -1,9 +1,9 @@
 --- a/server/crates/ownhealth-mcp/src/tools/mod.rs
 +++ b/server/crates/ownhealth-mcp/src/tools/mod.rs
-@@ -1213,6 +1213,7 @@
- /// like one without any.
- pub(crate) async fn begin_snapshot(pool: &sqlx::PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Error> {
-     let mut tx = pool.begin_with("begin isolation level repeatable read").await?;
+@@ -1230,6 +1230,7 @@
+     let mut tx = pool
+         .begin_with("begin isolation level repeatable read read only")
+         .await?;
 +    sqlx::query("select pg_advisory_xact_lock_shared(1)").execute(&mut *tx).await?;
      sqlx::raw_sql("lock table only wearable_sample in access share mode")
          .execute(&mut *tx)
