@@ -26,7 +26,7 @@ use crate::documents::page_words::{lines, read_words};
 use crate::error::{Error, Result, is_unique_violation};
 use crate::lifecycle;
 use crate::observations::{Observation, SENSITIVITY, category_scope};
-use crate::provenance::{SrcIn, SrcRef, create_src, ensure_src, get_src};
+use crate::provenance::{FACT_TABLES, SrcIn, SrcRef, create_src, ensure_src, get_src};
 
 /// Note kinds introduced by MCP v2.
 pub const NOTE_KINDS: [&str; 7] = [
@@ -2370,11 +2370,13 @@ pub(crate) async fn move_value_notes(
     .fetch_one(&mut *conn)
     .await?;
     for (id, note_src) in notes {
-        // The moved note gets a source of its own. The old one stays with the older version, and with any
-        // other fact that cites it, so it answers for a replaced note and the new one for a current note.
+        // The moved note gets a source of its own, so the old one answers for a replaced note and the new one
+        // for a current note. A source another fact cites stays: who may not see that fact may not see the
+        // note, and a copy would show it to them.
         let note_src = match note_src {
-            Some(id) => {
-                let stored = get_src(conn, &id)
+            Some(src) if src != old_src && cited_by_another_fact(&mut *conn, &src, id).await? => Some(src),
+            Some(src) => {
+                let stored = get_src(conn, &src)
                     .await?
                     .ok_or_else(|| Error::NotFound("No such source.".into()))?;
                 let mut source: SrcIn = serde_json::from_value(serde_json::Value::Object(stored))?;
@@ -2403,6 +2405,20 @@ pub(crate) async fn move_value_notes(
         keep_note_evidence(&mut *conn, id, moved).await?;
     }
     Ok(())
+}
+
+/// Whether a fact other than note `note` cites `src`.
+async fn cited_by_another_fact(conn: &mut PgConnection, src: &str, note: Uuid) -> Result<bool> {
+    let cited: Vec<String> = FACT_TABLES
+        .iter()
+        .map(|table| format!("exists (select 1 from {table} where src_id = $1 and id <> $2)"))
+        .collect();
+    let sql = format!("select {}", cited.join(" or "));
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(src)
+        .bind(note)
+        .fetch_one(conn)
+        .await?)
 }
 
 /// Give note `to`, the next version of note `from`, the quotes and citations of `from`, those its

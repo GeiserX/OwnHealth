@@ -31,6 +31,11 @@ jobs:
   # deploy checks (crates/ownhealth/tests/deploy.rs: the app role, the compose files).
   server:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lint, core, api, mcp]
     services:
       postgres:
         image: postgres:17.11
@@ -84,17 +89,22 @@ jobs:
           enable-cache: true
           cache-dependency-glob: server/crates/ownhealth-mcp/tests/py/mcp_client.py.lock
       - run: mkdir -p static # the UI build is embedded only in release builds; tests serve their own
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Wording lint
-        if: ${{ !cancelled() }}
-        run: cargo test -p ownhealth --test wording_all --locked
-      - name: Rules crate (525)
-        if: ${{ !cancelled() }}
-        run: cargo test -p ownhealth-rules --locked --no-fail-fast
-      - name: Core crate (526)
-        if: ${{ !cancelled() }}
+      - name: Format, clippy, wording and rules
+        if: matrix.part == 'lint'
+        run: |
+          set -e
+          cargo fmt --all --check
+          rc=0
+          cargo clippy --workspace --all-targets --locked -- -D warnings || rc=1
+          cargo test -p ownhealth --test wording_all --locked || rc=1
+          cargo test -p ownhealth-rules --locked --no-fail-fast || rc=1
+          exit $rc
+      - name: Core crate
+        if: matrix.part == 'core'
         run: cargo test -p ownhealth-core --locked --no-fail-fast
-      - name: API and MCP crates (525, 526)
-        if: ${{ !cancelled() }}
-        run: cargo test -p ownhealth-api -p ownhealth-mcp -p ownhealth-ingest-structured --locked --no-fail-fast
+      - name: API crate
+        if: matrix.part == 'api'
+        run: cargo test -p ownhealth-api --locked --no-fail-fast
+      - name: MCP and structured ingest crates
+        if: matrix.part == 'mcp'
+        run: cargo test -p ownhealth-mcp -p ownhealth-ingest-structured --locked --no-fail-fast

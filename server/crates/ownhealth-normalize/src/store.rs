@@ -4483,17 +4483,15 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
 /// worker moved the saved readings on and left the queued rows on the old tables, so no saved
 /// reading is outdated and only such a job brings the rows back to matching them (#424). A profile
 /// whose re-derivation for a corrected sex at birth or birth date ran out of retries is queued again
-/// too (issue 531), and so is one whose last attempt a stopped server left running (issue 584).
+/// too (issue 531), and so is one whose last attempt a stopped server left running (issue 584). One that
+/// loses its last worker while the service runs is queued again by the reaper ([`repair_reaped`]).
 /// Returns how many jobs it queued.
 pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     let version = derivation_version();
     // Two starts at once: the lock holds the check and the inserts in one transaction, so the second
     // start sees the first one's jobs, whatever state they reached.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query("select pg_advisory_xact_lock(hashtext('normalize.rederive:' || $1))")
-        .bind(&version)
-        .execute(&mut *tx)
-        .await?;
+    lock_repairs(&mut tx).await?;
     // A finished job counts only when a worker of this version ran it and says so: an older worker
     // that claimed it applied its own rules.
     let profiles: Vec<Uuid> = sqlx::query_scalar(
@@ -4544,8 +4542,9 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     // already running, and nothing else queues a re-derivation without one. The profile is compared as
     // text: a lost job that names none, or one deleted since, is left out and never fails the start.
     // A job still running on its last attempt counts as lost, under any key: the server that ran it most
-    // likely stopped, the reaper marks it dead when its lease ends, and nothing queues it then (issue
-    // 584). When a worker does still run it, the repair derives the same rows once more.
+    // likely stopped (issue 584). When a worker does still run it, the repair derives the same rows once
+    // more. The reaper, which marks it dead when its lease ends, then finds this repair
+    // ([`repair_reaped`]).
     let lost: Vec<(Uuid, i64)> = sqlx::query_as(
         "select p.id, max(d.id) from job d join profile p on p.id::text = d.payload->>'profile_id' \
          where d.kind = 'normalize.rederive' \
@@ -4561,9 +4560,7 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     .fetch_all(&mut *tx)
     .await?;
     for (pid, job) in lost {
-        // the lost job's id: a repair of an earlier one that is still running holds another key. The
-        // prefix stays, so a repair that is lost too is found by the next start
-        let key = format!("normalize.rederive:identity:{pid}:repair:{job}");
+        let key = repair_key(pid, job);
         let payload = json!({"profile_id": pid.to_string()});
         if jobs::enqueue(
             &mut tx,
@@ -4581,11 +4578,67 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     Ok(queued)
 }
 
+/// The lock under which a repair is looked for and queued, until the transaction ends: a start and the
+/// reaper that see one lost job at the same time queue one repair.
+async fn lock_repairs(conn: &mut PgConnection) -> sqlx::Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtext('normalize.rederive:' || $1))")
+        .bind(derivation_version())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The key of the re-derivation that replaces the lost job `job`. It has the lost job's id: a repair of
+/// an earlier one that is still running holds another key. The prefix stays, so a repair that is lost
+/// too is found by the next start.
+fn repair_key(profile: Uuid, job: i64) -> String {
+    format!("normalize.rederive:identity:{profile}{REPAIR}{job}")
+}
+
+const REPAIR: &str = ":repair:";
+
+/// The reaper marked `job` dead: its worker died on the last attempt while the service ran, so no start
+/// comes to queue the profile again (issue 584). One repair is queued in the same transaction, by the
+/// rule of the start ([`enqueue_outdated`]), with two differences. A job that is a repair itself gets
+/// none, so a re-derivation that kills every worker ends. A repair of this job that a start queued
+/// counts in whatever state it is, so the job never gets a second one.
+fn repair_reaped<'c>(conn: &'c mut PgConnection, job: &'c Job) -> BoxFuture<'c, sqlx::Result<()>> {
+    Box::pin(async move {
+        if job.dedupe_key.as_deref().is_some_and(|key| key.contains(REPAIR)) {
+            return Ok(());
+        }
+        let named = job.payload.get("profile_id").and_then(Value::as_str);
+        let Some(pid) = named.and_then(|id| Uuid::parse_str(id).ok()) else {
+            return Ok(());
+        };
+        lock_repairs(&mut *conn).await?;
+        let key = repair_key(pid, job.id);
+        let needed: bool = sqlx::query_scalar(
+            "select exists (select 1 from profile where id = $1) \
+             and not exists (select 1 from job j join job d on d.id = $2 where j.kind = 'normalize.rederive' \
+               and (j.dedupe_key = $3 \
+                 or ((j.state = 'queued' or (j.state in ('running', 'done') and j.created_at >= d.finished_at)) \
+                   and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = $1::text))))",
+        )
+        .bind(pid)
+        .bind(job.id)
+        .bind(&key)
+        .fetch_one(&mut *conn)
+        .await?;
+        if needed {
+            let payload = json!({"profile_id": pid.to_string()});
+            jobs::enqueue(conn, "normalize.rederive", &payload, jobs::EnqueueOptions::dedupe(&key)).await?;
+        }
+        Ok(())
+    })
+}
+
 /// Register lane A's job handler (`normalize.rederive`) and the judge core runs a row through before
 /// it commits it from the review queue. Lane A has no demo hook.
 pub fn register() {
     tracing::debug!(lane = LANE, "register");
     jobs::register_handler("normalize.rederive", rederive_job);
+    jobs::register_lost_hook("normalize.rederive", repair_reaped);
     register_judge(judge);
 }
 
