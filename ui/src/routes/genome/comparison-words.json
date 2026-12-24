@@ -10,7 +10,8 @@
 		"vcf": "Coverage from the calls VCF",
 		"facts_only": "Coverage limited to alternate calls in the imported facts",
 		"no_visible_changes": "No visible changes in this release.",
-		"empty_history": "No ClinVar changes to show."
+		"empty_history": "No ClinVar changes to show.",
+		"delayed": "New comparisons and alerts are delayed. The changes and alerts so far stay."
 	},
 	"es": {
 		"title": "Estado de comparación con ClinVar",
@@ -23,7 +24,8 @@
 		"vcf": "Cobertura del VCF de variantes",
 		"facts_only": "Cobertura limitada a las variantes alternativas del archivo importado",
 		"no_visible_changes": "No hay cambios visibles en esta versión.",
-		"empty_history": "No hay cambios de ClinVar que mostrar."
+		"empty_history": "No hay cambios de ClinVar que mostrar.",
+		"delayed": "Las comparaciones y las alertas nuevas llevan retraso. Los cambios y las alertas que ya hay se quedan."
 	},
 	"ca": {
 		"title": "Estat de comparació amb ClinVar",
@@ -36,7 +38,8 @@
 		"vcf": "Cobertura del VCF de variants",
 		"facts_only": "Cobertura limitada a les variants alternatives del fitxer importat",
 		"no_visible_changes": "No hi ha canvis visibles en aquesta versió.",
-		"empty_history": "No hi ha canvis de ClinVar per mostrar."
+		"empty_history": "No hi ha canvis de ClinVar per mostrar.",
+		"delayed": "Les comparacions i les alertes noves van amb retard. Els canvis i les alertes que ja hi ha es queden."
 	},
 	"de": {
 		"title": "ClinVar-Vergleichsstatus",
@@ -49,7 +52,8 @@
 		"vcf": "Abdeckung aus der VCF-Datei",
 		"facts_only": "Abdeckung auf alternative Allele in der importierten Datei begrenzt",
 		"no_visible_changes": "Keine sichtbaren Änderungen in dieser Version.",
-		"empty_history": "Keine anzeigbaren ClinVar-Änderungen."
+		"empty_history": "Keine anzeigbaren ClinVar-Änderungen.",
+		"delayed": "Neue Vergleiche und Hinweise verzögern sich. Bisherige Änderungen und Hinweise bleiben."
 	},
 	"fr": {
 		"title": "État de la comparaison avec ClinVar",
@@ -62,7 +66,8 @@
 		"vcf": "Couverture du fichier VCF de variants",
 		"facts_only": "Couverture limitée aux allèles alternatifs du fichier importé",
 		"no_visible_changes": "Aucun changement visible dans cette version.",
-		"empty_history": "Aucun changement ClinVar à afficher."
+		"empty_history": "Aucun changement ClinVar à afficher.",
+		"delayed": "Les nouvelles comparaisons et alertes sont retardées. Les changements et alertes existants restent."
 	},
 	"it": {
 		"title": "Stato del confronto con ClinVar",
@@ -75,7 +80,8 @@
 		"vcf": "Copertura del file VCF delle varianti",
 		"facts_only": "Copertura limitata agli alleli alternativi nel file importato",
 		"no_visible_changes": "Nessuna modifica visibile in questa versione.",
-		"empty_history": "Nessuna modifica di ClinVar da mostrare."
+		"empty_history": "Nessuna modifica di ClinVar da mostrare.",
+		"delayed": "I nuovi confronti e avvisi sono in ritardo. Le modifiche e gli avvisi già presenti restano."
 	},
 	"pt": {
 		"title": "Estado da comparação com o ClinVar",
@@ -88,6 +94,7 @@
 		"vcf": "Cobertura do ficheiro VCF de variantes",
 		"facts_only": "Cobertura limitada aos alelos alternativos no ficheiro importado",
 		"no_visible_changes": "Sem alterações visíveis nesta versão.",
-		"empty_history": "Sem alterações do ClinVar para mostrar."
+		"empty_history": "Sem alterações do ClinVar para mostrar.",
+		"delayed": "As novas comparações e alertas estão atrasadas. As alterações e os alertas já existentes ficam."
 	}
 }
