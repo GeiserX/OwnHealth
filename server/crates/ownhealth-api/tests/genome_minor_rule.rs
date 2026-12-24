@@ -1768,6 +1768,10 @@ async fn a_change_that_only_the_raw_calls_bring_reads_like_a_hidden_one() -> R {
                 )?;
                 let done = ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &file).await?;
                 anyhow::ensure!(done.datasets.iter().all(|d| d.error.is_none() && d.skipped.is_none()));
+                // this test is about the rule without the fixed lists
+                sqlx::query("update genome_event_reader set by_record = false")
+                    .execute(&e.db.pool)
+                    .await?;
             }
             let (seen, alone) = (with.told().await?, without.told().await?);
             for (a, b) in compared(&seen).iter().zip(&compared(&alone)) {
