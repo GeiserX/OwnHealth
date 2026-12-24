@@ -152,3 +152,62 @@ async fn a_medication_keeps_its_schedule_prescriber_and_codes() -> R {
     assert_eq!(left, 0);
     Ok(())
 }
+
+async fn get(a: &App, uri: &str) -> anyhow::Result<(StatusCode, Value)> {
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+    let req = Request::get(uri)
+        .header(header::COOKIE, format!("{COOKIE}={secret}"))
+        .body(Body::empty())?;
+    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+}
+
+/// Every answer with a medicine names the drug it is, as the drug check reads it (#525): when it is
+/// added, in the list and on its own. Other records do not have the field.
+#[tokio::test]
+async fn a_medication_names_the_drug_it_is() -> R {
+    let a = app().await?;
+    let uri = "/profiles/carmen/records/medication";
+    let rxnorm = "http://www.nlm.nih.gov/research/umls/rxnorm";
+    for (body, want) in [
+        (
+            json!({"name": "Zorvexil", "code_system": rxnorm, "code": "36567"}),
+            json!({"drug": "simvastatin", "conflict": null}),
+        ),
+        (
+            json!({"name": "Aldocumar", "code_system": rxnorm, "code": "36567"}),
+            json!({"drug": "simvastatin", "conflict": {"code_drug": "simvastatin", "text_drug": "warfarin"}}),
+        ),
+        (
+            json!({"name": "Zocor", "code_system": rxnorm, "code": "999999999"}),
+            json!({"drug": "simvastatin", "conflict": null}),
+        ),
+        (json!({"name": "Zorvexil"}), Value::Null),
+    ] {
+        let (s, made) = post(&a, uri, body).await?;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        assert_eq!(made.get("drug_identity"), Some(&want), "{made}");
+        let (s, one) = get(&a, &format!("{uri}/{}", made["id"].as_str().unwrap_or_default())).await?;
+        assert_eq!((s, one.get("drug_identity")), (StatusCode::OK, Some(&want)), "{one}");
+        let (s, list) = get(&a, uri).await?;
+        assert_eq!(s, StatusCode::OK, "{list}");
+        let listed = list["items"]
+            .as_array()
+            .and_then(|i| i.iter().find(|i| i["id"] == made["id"]))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(listed.get("drug_identity"), Some(&want), "{listed}");
+    }
+    let (s, allergy) = post(
+        &a,
+        "/profiles/carmen/records/allergy",
+        json!({"substance": "Simvastatin"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{allergy}");
+    assert!(allergy.get("drug_identity").is_none(), "{allergy}");
+    Ok(())
+}

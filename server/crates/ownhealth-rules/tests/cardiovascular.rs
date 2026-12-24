@@ -1499,3 +1499,73 @@ async fn cardiovascular_regression_counts_ckd_only_before_its_recorded_end() -> 
     }
     Ok(())
 }
+
+/// Alex's profile has a statin of its own, so these read Sam, who takes nothing: one medicine at a time.
+async fn prevent_with(meds: &[(&str, Option<&str>)]) -> anyhow::Result<(Value, Value)> {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+
+    let seed = seeded().await?;
+    let pid = seed.pid("sam");
+    let mut conn = seed.db.pool.acquire().await?;
+    for (name, code) in meds {
+        let record = RecordIn::from_json(
+            "medication",
+            json!({"profile_id": pid, "name": name, "started": "2026-01-10", "code": code,
+                   "code_system": code.map(|_| "http://www.nlm.nih.gov/research/umls/rxnorm")}),
+        )?;
+        add_record(
+            &mut conn,
+            &record,
+            &SrcRef::New(SrcIn::manual(None)),
+            RecordOptions::new("person"),
+        )
+        .await?;
+    }
+    let read = cardio::facts(&mut conn, cv(), pid, Some("US"), day(ON), &scope_set(all_scopes())).await?;
+    let given = facts();
+    let f = Facts {
+        smoking: given.smoking,
+        sbp: given.sbp,
+        conditions: given.conditions,
+        ..read
+    };
+    let draws = [lipids("200", "45", "mg/dL")];
+    let it = run("prevent_cvd", &draws, &born(1971, Sex::Female), &f, &[egfr("90")]).remove(0);
+    assert_eq!(it["status"], "ok", "{it}");
+    let statin = it["inputs"]
+        .as_array()
+        .and_then(|i| i.iter().find(|i| i["group"] == "statin"))
+        .map(|i| i["value"].clone())
+        .unwrap_or_default();
+    Ok((statin, it["limitations"].clone()))
+}
+
+#[tokio::test]
+async fn a_medicine_known_only_by_its_code_counts_in_its_class() -> R {
+    // the control: the brand alone says nothing
+    let none = prevent_with(&[("Zorvexil", None)]).await?;
+    assert_eq!(none, (json!("not_recorded"), json!([])));
+    let coded = prevent_with(&[("Zorvexil", Some("36567"))]).await?;
+    assert_eq!(coded, (json!("recorded"), json!([])));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_medicine_whose_code_and_name_differ_counts_by_its_code_and_says_so() -> R {
+    let conflict = json!(["medicine_code_conflict"]);
+    // named a statin, coded warfarin; and the other way round
+    let by_name = prevent_with(&[("Simvastatin", Some("11289"))]).await?;
+    assert_eq!(by_name, (json!("not_recorded"), conflict.clone()));
+    let by_code = prevent_with(&[("Warfarin", Some("36567"))]).await?;
+    assert_eq!(by_code, (json!("recorded"), conflict));
+    // two statins: the class is not in doubt
+    let same_class = prevent_with(&[("Atorvastatin", Some("36567"))]).await?;
+    assert_eq!(same_class, (json!("recorded"), json!([])));
+    // nor when another medicine puts the person in the class anyway
+    let settled = prevent_with(&[("Simvastatin", Some("11289")), ("Pravastatin", None)]).await?;
+    assert_eq!(settled, (json!("recorded"), json!([])));
+    let words = data().templates["limitation"]["medicine_code_conflict"].clone();
+    assert!(words["es"].as_str().is_some_and(|t| t.contains("código")), "{words}");
+    Ok(())
+}

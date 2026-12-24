@@ -166,7 +166,12 @@ async fn check_drug_matches_python_for_every_drug() -> R {
             "en" | "es" => (last, all_scopes()),
             scope => ("en", scope_set([scope])),
         };
-        let got = check_drug(&mut tx, s.pid(slug), drug, &scopes, lang, Some(as_of())).await?;
+        let mut got = check_drug(&mut tx, s.pid(slug), drug, &scopes, lang, Some(as_of())).await?;
+        // #525: a key the Python lineage does not have; no seeded medicine has a code, so every row says null
+        let rows = got["current_medications_relevant"].as_array_mut();
+        for row in rows.into_iter().flatten().filter_map(Value::as_object_mut) {
+            assert_eq!(row.shift_remove("identity_conflict"), Some(Value::Null), "{key}");
+        }
         // #566: an HLA gene without the drug's marker names the marker ("HLA-B*57:01"), not the gene ("HLA-B")
         let mut expected = expected.clone();
         let marker_map: &[(&str, &str)] = match drug {

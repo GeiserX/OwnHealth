@@ -21,7 +21,7 @@
 //! a reason, a missing input is `not_assessed` naming it; neither carries a value. An input line says
 //! what the record holds: "no diabetes recorded", never "no diabetes".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use chrono::{Duration, NaiveDate};
@@ -39,8 +39,10 @@ use super::prevent::{self, Outcome};
 use super::score2::{self, Scale};
 use super::{Calc, Data, Draw, Obs, Person, Refusal, Sex, input_json, item, refused, units};
 use crate::cited::CitedError;
-use crate::engine::{day_end, iso};
+use crate::engine::{day_end, iso, str_of};
+use crate::medicine::drug_identity;
 use crate::num::{from_f64, num, quantize};
+use crate::pack::{Pack, load_pack};
 use ownhealth_core::lifecycle::visible_sql;
 
 /// The calculators this module computes.
@@ -340,6 +342,46 @@ pub fn drug_class<'a>(cv: &'a CvData, texts: &[&str]) -> Vec<&'a str> {
         .collect()
 }
 
+/// The classes one medicine record counts in, and those its code and its words do not agree on.
+#[derive(Debug, Default, PartialEq)]
+pub struct MedicineClasses<'a> {
+    pub counted: Vec<&'a str>,
+    pub disputed: Vec<&'a str>,
+}
+
+/// The classes of one medicine record: those of its words and of the drug it is (`drug_identity`, so a
+/// medicine known only by its code counts). When the code names another drug than the words, only the
+/// drug of the code counts, and a class that one side has and the other lacks is `disputed`.
+pub fn medicine_classes<'a>(cv: &'a CvData, pack: &Pack, med: &Map<String, Value>) -> MedicineClasses<'a> {
+    let s = |k: &str| str_of(med, k).unwrap_or_default();
+    let by_text = drug_class(cv, &[s("name"), s("ingredient")]);
+    let Some(id) = drug_identity(pack, med) else {
+        return MedicineClasses {
+            counted: by_text,
+            disputed: Vec::new(),
+        };
+    };
+    let by_drug = drug_class(cv, &[id.drug.as_str()]);
+    let ids: Vec<&'a str> = cv.drugs.iter().map(|c| c.id.as_str()).collect();
+    if id.conflict.is_none() {
+        return MedicineClasses {
+            counted: ids
+                .into_iter()
+                .filter(|c| by_text.contains(c) || by_drug.contains(c))
+                .collect(),
+            disputed: Vec::new(),
+        };
+    }
+    let disputed = ids
+        .into_iter()
+        .filter(|c| by_text.contains(c) != by_drug.contains(c))
+        .collect();
+    MedicineClasses {
+        counted: by_drug,
+        disputed,
+    }
+}
+
 fn is_icd10(system: &str) -> bool {
     let s = system.to_ascii_lowercase();
     s.contains("icd-10")
@@ -451,6 +493,8 @@ pub struct Facts {
     pub conditions: BTreeMap<String, Fact>,
     /// medicine class -> the first matching active medicine
     pub drugs: BTreeMap<String, Fact>,
+    /// the medicine classes that rest only on a medicine whose code and words name different drugs
+    pub disputed_drugs: BTreeSet<String>,
     /// the scopes of `NEEDS` the caller lacks: then nothing above but the country was read
     pub withheld: Vec<String>,
 }
@@ -597,10 +641,18 @@ pub async fn facts(
             }
         }
     }
+    let pack = load_pack()?;
+    let mut agreed: BTreeSet<String> = BTreeSet::new();
     for m in active_medications(&mut *conn, profile_id, Some(as_of), None, Some("medication"), false).await? {
         let s = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or_default();
         let started = NaiveDate::parse_from_str(s("started"), "%Y-%m-%d").ok();
-        for class in drug_class(cv, &[s("name"), s("ingredient")]) {
+        let classes = medicine_classes(cv, &pack, &m);
+        out.disputed_drugs
+            .extend(classes.disputed.iter().map(|c| (*c).to_string()));
+        for class in classes.counted {
+            if !classes.disputed.contains(&class) {
+                agreed.insert(class.to_string());
+            }
             out.drugs.entry(class.to_string()).or_insert_with(|| Fact {
                 value: "recorded".into(),
                 date: started,
@@ -609,6 +661,8 @@ pub async fn facts(
             });
         }
     }
+    // another medicine puts the person in the class with no doubt
+    out.disputed_drugs.retain(|c| !agreed.contains(c));
     Ok(out)
 }
 
@@ -1180,6 +1234,9 @@ fn evaluate_one(
     }
     if !is_score2 && facts.country.as_deref().is_none_or(|c| !c.eq_ignore_ascii_case("US")) {
         limitations.push("prevent_us_cohorts".into());
+    }
+    if !is_score2 && !facts.disputed_drugs.is_empty() {
+        limitations.push("medicine_code_conflict".into());
     }
     let mut m = item(calc, "ok");
     m.insert("value".into(), json!(num(&quantize(raw, calc.precision))));

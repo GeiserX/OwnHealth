@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::engine::{Finding, casefold, drug_key, evaluate, iso, med_drug, str_of};
 use crate::genome;
+use crate::medicine::drug_identity;
 use crate::num::{self, dec, num};
 use crate::pack::{P, Pack, cpic_snapshot, load_pack, text};
 use crate::phenotype::words;
@@ -316,31 +317,26 @@ pub fn band(pack: &Pack, score: Decimal) -> Option<String> {
     None
 }
 
+/// How strongly a drug inhibits a gene's enzyme in the FDA table, if it does.
+fn inhibitor_strength(pack: &Pack, gene: &str, drug: &str) -> Option<&'static str> {
+    let table = pack.phenoconversion.get("inhibitors")?.get(gene)?;
+    ["strong", "moderate"].into_iter().find(|strength| {
+        table
+            .get(*strength)
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(drug)))
+    })
+}
+
 fn inhibitors<'a>(
     pack: &Pack,
     gene: &str,
     meds: &[&'a Map<String, Value>],
 ) -> Vec<(&'static str, &'a Map<String, Value>)> {
-    let table = pack
-        .phenoconversion
-        .get("inhibitors")
-        .and_then(|t| t.get(gene))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let mut out = Vec::new();
-    for &med in meds {
-        let Some(k) = med_drug(pack, med) else { continue };
-        for strength in ["strong", "moderate"] {
-            let listed = table
-                .get(strength)
-                .and_then(Value::as_array)
-                .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(k.as_str())));
-            if listed {
-                out.push((strength, med));
-                break;
-            }
-        }
-    }
+    let mut out: Vec<(&'static str, &'a Map<String, Value>)> = meds
+        .iter()
+        .filter_map(|&med| Some((inhibitor_strength(pack, gene, &med_drug(pack, med)?)?, med)))
+        .collect();
     out.sort_by_key(|(s, m)| (*s != "strong", str_of(m, "name").unwrap_or_default().to_lowercase()));
     out
 }
@@ -1200,9 +1196,10 @@ pub async fn check_drug(
     // current medications, each with how it relates to this drug
     let mut current = Vec::new();
     for &m in &meds {
-        let k = med_drug(&pack, m);
+        let id = drug_identity(&pack, m);
+        let conflict = id.as_ref().and_then(|i| i.conflict.as_ref());
         let (mut relation, mut relation_text) = ("not_assessed".to_string(), t("drug.relation.not_assessed", &[])?);
-        if k.as_deref() == Some(&key) {
+        if id.as_ref().is_some_and(|i| i.drug == key) {
             relation = "same_drug".into();
             relation_text = t("drug.relation.same", &[])?;
         } else {
@@ -1218,6 +1215,28 @@ pub async fn check_drug(
                 }
             }
         }
+        // The code decides, but the words name this drug or an inhibitor for it: say so, never "not assessed".
+        if relation == "not_assessed"
+            && conflict.is_some_and(|c| {
+                c.text_drug == key
+                    || genes
+                        .iter()
+                        .any(|gene| inhibitor_strength(&pack, gene, &c.text_drug).is_some())
+            })
+        {
+            relation = "identity_conflict".into();
+            relation_text = own_text("drug.relation.identity_conflict", lang)?;
+        }
+        let identity_conflict = match conflict {
+            Some(c) => json!({
+                "code_drug": c.code_drug,
+                "text_drug": c.text_drug,
+                "text": own_text("drug.identity_conflict", lang)?
+                    .replace("{code_drug}", &capitalize(&c.code_drug))
+                    .replace("{text_drug}", &capitalize(&c.text_drug)),
+            }),
+            None => Value::Null,
+        };
         current.push(json!({
             "name": med_label(m),
             "kind": m.get("kind"),
@@ -1225,6 +1244,7 @@ pub async fn check_drug(
             "relation": relation,
             "relation_text": relation_text,
             "src": m.get("src_id"),
+            "identity_conflict": identity_conflict,
         }));
     }
 
@@ -1394,6 +1414,8 @@ mod tests {
             "drug.na.cyp_score",
             "drug.na.hla_unknown",
             "drug.na.hla_low_confidence",
+            "drug.relation.identity_conflict",
+            "drug.identity_conflict",
         ] {
             for lang in ownhealth_core::langs::LANGS {
                 assert!(!own_text(key, lang)?.is_empty(), "{key} {lang}");

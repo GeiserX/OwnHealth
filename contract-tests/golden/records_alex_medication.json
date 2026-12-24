@@ -65,6 +65,15 @@
         },
         "strength": "string"
       },
+      "drug_identity": {
+        "|": [
+          "null",
+          {
+            "conflict": "null",
+            "drug": "string"
+          }
+        ]
+      },
       "id": "uuid",
       "kind": "=medication",
       "labels": {

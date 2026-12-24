@@ -585,7 +585,8 @@ async fn fetch(conn: &mut PgConnection, kind: &str, id: Uuid) -> Result<Map<Stri
 }
 
 /// Records as the routes answer them. A medicine or supplement also lists its label photos
-/// (`labels`: document ids, newest first).
+/// (`labels`: document ids, newest first) and the drug it is (`drug_identity`: `{drug, conflict}`, or null
+/// when the drug table does not know it), worked out from the row's own code, ingredient and name.
 async fn records_out(
     conn: &mut PgConnection,
     principal: &Principal,
@@ -665,6 +666,7 @@ async fn records_out(
     if kind == "medication" {
         let ids: Vec<Uuid> = rows.iter().filter_map(|r| Uuid::parse_str(&id_of(r)).ok()).collect();
         let labels = rec::visible_labels(conn, perm, &ids).await?;
+        let pack = ownhealth_rules::load_pack().map_err(ownhealth_core::Error::from)?;
         for (row, o) in rows.iter().zip(out.iter_mut()) {
             // the person's reason is free text: a reader (an agent over the API too) gets it marked
             if let Some(r) = row
@@ -680,6 +682,7 @@ async fn records_out(
                 .map(|(_, d)| d.iter().map(Uuid::to_string).collect::<Vec<_>>())
                 .unwrap_or_default();
             o["labels"] = json!(mine);
+            o["drug_identity"] = json!(ownhealth_rules::medicine::drug_identity(&pack, row));
         }
     }
     Ok(out)

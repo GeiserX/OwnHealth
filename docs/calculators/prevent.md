@@ -31,6 +31,8 @@ The coefficients are in `server/crates/ownhealth-rules/src/calc/prevent.rs`.
 - Diabetes: recorded or not (`data/calculators/conditions.yaml`).
 - Antihypertensive and statin use: an active medicine whose name or ingredient is in
   `data/calculators/drug_classes.yaml`. Spanish brand names count, so "Cardyl 20 mg" is a statin.
+  A medicine whose saved RxNorm code names a drug in the drug table counts by that drug too. When the
+  code and the words name different drugs, only the drug of the code counts.
 
 **Validity.** Each rule is a refusal with its reason. None of them carries a value.
 
@@ -44,7 +46,9 @@ The coefficients are in `server/crates/ownhealth-rules/src/calc/prevent.rs`.
   the facts (`scope_missing`), as for SCORE2.
 
 **Limitations.** PREVENT was built and validated in adults in the United States. A profile with
-another country, or none, carries the limitation `prevent_us_cohorts`.
+another country, or none, carries the limitation `prevent_us_cohorts`. A result whose statin or
+antihypertensive input depends on a medicine with a code and words for different drugs carries
+`medicine_code_conflict`.
 
 **Precision.** 1 decimal.
 

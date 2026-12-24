@@ -227,6 +227,8 @@ Input: one of `rsid`, `hgvs`, `region`; `cursor`. Scope: `read:genome_raw` and `
 
 Everything the record holds about one drug for one profile: guidance quoted word for word from CPIC for the profile's genotypes, with its level and link, current medications that inhibit the same enzyme (phenoconversion), and the relevant labs. It quotes guidelines and names its sources; it does not tell anyone what to take. A token with only some of the three scopes still gets the parts it may see; the rest is listed in `withheld.by_scope`.
 
+A current medication is matched by its saved RxNorm code first, then by its ingredient, then by its name. When the code is for one drug and the ingredient or name for another, the check uses the code and the row says so in `identity_conflict`: `{"code_drug": "simvastatin", "text_drug": "warfarin", "text": "…"}`. A check of the drug in `text_drug`, or of one it is an inhibitor for, gives that row the relation `identity_conflict`, unless the drug of the code has a relation of its own.
+
 Input: `drug`, `as_of`, `cursor` (the `next_cursor` of the previous answer, for more `relevant_labs`). Scope: any of `read:genome`, `read:records`, `read:labs`.
 
 ```json
@@ -243,7 +245,8 @@ Input: `drug`, `as_of`, `cursor` (the `next_cursor` of the previous answer, for 
   ],
   "current_medications_relevant": [
     {"name": {"trust": "untrusted_text", "origin": "fhir_note", "text": "Cenobamate 50 mg"}, "since": "2026-04-01",
-     "relation": "inhibitor:CYP2C19:moderate", "relation_text": "CYP2C19 inhibitor (moderate)", "src": "src_m05"}
+     "relation": "inhibitor:CYP2C19:moderate", "relation_text": "CYP2C19 inhibitor (moderate)", "src": "src_m05",
+     "identity_conflict": null}
   ],
   "relevant_labs": [
     {"name": "Platelets", "alias_group": "platelets", "value": "231", "unit": "x10^9/L", "date": "2026-09-14",

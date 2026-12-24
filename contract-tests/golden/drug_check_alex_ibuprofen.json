@@ -1,6 +1,7 @@
 {
   "current_medications_relevant": {
     "[]": {
+      "identity_conflict": "null",
       "kind": "=medication",
       "name": "string",
       "relation": "string",

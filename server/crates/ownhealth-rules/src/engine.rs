@@ -18,6 +18,7 @@ use sqlx::{AssertSqlSafe, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::genome;
+use crate::medicine::drug_identity;
 use crate::num::{self, dec, from_f64, num, py_sum, quantize};
 use crate::pack::{Pack, PackError, System, int, text, truthy};
 
@@ -1031,8 +1032,9 @@ pub fn drug_key(pack: &Pack, name: Option<&str>) -> Option<String> {
     None
 }
 
+/// The drug a medicine record is ([`drug_identity`], which also says when its code and its words differ).
 pub fn med_drug(pack: &Pack, med: &Map<String, Value>) -> Option<String> {
-    drug_key(pack, str_of(med, "ingredient")).or_else(|| drug_key(pack, str_of(med, "name")))
+    drug_identity(pack, med).map(|i| i.drug)
 }
 
 fn is_word(c: char) -> bool {
@@ -1384,8 +1386,14 @@ async fn evaluate_as(
             let names: Vec<String> = meds_all
                 .iter()
                 .map(|m| {
+                    let id = drug_identity(pack, m);
+                    let drug = id.as_ref().map_or("", |i| i.drug.as_str());
+                    // a code that names another drug than the words decides alone, as everywhere
+                    if id.as_ref().is_some_and(|i| i.conflict.is_some()) {
+                        return casefold(drug);
+                    }
                     casefold(&format!(
-                        "{} {}",
+                        "{} {} {drug}",
                         str_of(m, "name").unwrap_or_default(),
                         str_of(m, "ingredient").unwrap_or_default()
                     ))

@@ -541,7 +541,7 @@ Example 1 is PLAN.md's clopidogrel call for Alex (CYP2C19 *1/*2 with cenobamate,
 }
 ```
 
-Drug name resolution: a small alias table shipped with the app, keyed on the drug ids CPIC publishes (RxNorm-based), with es/en generic and brand names, covering the CPIC/DPWG drugs and the CYP inhibitor lists, plus user-added rows. It carries no ATC or SNOMED CT content. An ATC or other code on an imported medication is stored and shown as received, and used for matching when present. The CPIC drug id shown above is illustrative (unverified).
+Drug name resolution: a small alias table shipped with the app, keyed on the drug ids CPIC publishes (RxNorm-based), with es/en generic and brand names, covering the CPIC/DPWG drugs and the CYP inhibitor lists, plus user-added rows. It carries no ATC or SNOMED CT content. A code on an imported medication is stored and shown as received. An RxNorm code that the drug table knows decides which drug the medication is, before its ingredient and its name; any other code is not used for matching. When the code and the words name different drugs, the row carries `identity_conflict`. The CPIC drug id shown above is illustrative (unverified).
 
 ### 5.7 `get_source`
 

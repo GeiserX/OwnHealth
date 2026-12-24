@@ -24,6 +24,7 @@
     "stopped": "null",
     "strength": "string"
   },
+  "drug_identity": "null",
   "id": "uuid",
   "kind": "=medication",
   "labels": {
