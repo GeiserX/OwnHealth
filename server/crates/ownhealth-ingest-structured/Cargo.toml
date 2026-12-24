@@ -38,6 +38,8 @@ zip.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+# corrects a profile as the identity route does (tests/common)
+ownhealth-auth.workspace = true
 ownhealth-core = { workspace = true, features = ["testing"] }
 ownhealth-ingest-pdf.workspace = true
 # the calculators read what an import stored (collection time pairing)

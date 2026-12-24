@@ -15,7 +15,10 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use common::{Env, R, family};
+use common::{
+    Env, Judged, R, backend, commit_once_waited_for, correct_identity, family, glucose_bundle, judged, ranges_by_sex,
+    stored_result,
+};
 use ownhealth_core::access::{Profile, get_profile};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::jose;
@@ -744,6 +747,48 @@ async fn a_link_with_a_file_for_someone_else_reports_the_weakest_identity_of_its
     let again = [opened[1].clone(), opened[0].clone()];
     let got = shl::store(&mut tx, &env.blobs, &profile, &link, &again, Vec::new(), &[]).await?;
     assert_eq!(got.identity, "mismatch");
+    Ok(())
+}
+
+/// Import a link with one FHIR file, a glucose with a range per sex, for Alex on file as a man.
+/// `corrected` is the sex at birth committed while the import waits for the profile's lock.
+async fn import_glucose(corrected: Option<&str>) -> anyhow::Result<Judged> {
+    let born = "1979-05-14";
+    let env = Env::new().await?;
+    let mut setup = env.tx().await?;
+    let alex = family(&mut setup).await?.profile("alex");
+    correct_identity(&mut setup, alex, "male", born).await?;
+    setup.commit().await?;
+    let link = link(&format!("{SHL}/m"), None)?;
+    let file = glucose_bundle(born, &ranges_by_sex()).to_string().into_bytes();
+    let opened = [opened_fhir(file, 'a')];
+    let mut importing = env.tx().await?;
+    let waiter = backend(&mut importing).await?;
+    let profile = get_profile(&mut importing, alex).await?.expect("alex");
+    let store = shl::store(&mut importing, &env.blobs, &profile, &link, &opened, Vec::new(), &[]);
+    let got = match corrected {
+        None => store.await?,
+        Some(sex) => {
+            let mut correcting = env.tx().await?;
+            correct_identity(&mut correcting, alex, sex, born).await?;
+            let (got, waited) = tokio::join!(store, commit_once_waited_for(&env.db.pool, correcting, waiter));
+            waited?;
+            got?
+        }
+    };
+    importing.commit().await?;
+    let stored = stored_result(&env.db.pool, got.documents[0].document_id).await?;
+    Ok((got.identity, stored))
+}
+
+/// Issue 570: the sex at birth is corrected while a link's import waits for the profile's lock. The
+/// result in its FHIR file is judged on the corrected sex, though the import read the profile before.
+#[tokio::test]
+async fn a_links_fhir_file_is_judged_on_the_sex_corrected_while_it_waited() -> R {
+    let as_read = import_glucose(None).await?;
+    assert_eq!(as_read, judged("matched", "N", 80.0), "control: no correction");
+    let corrected = import_glucose(Some("female")).await?;
+    assert_eq!(corrected, judged("matched", "H", 40.0), "judged on the sex read before");
     Ok(())
 }
 
