@@ -75,9 +75,10 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
          join genome_dataset d on d.id = e.dataset_id and d.profile_id = e.profile_id \
          where e.profile_id = $1 and d.status in ('current', 'superseded') \
          and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
-         and not {} \
+         and not {} and not {} \
          order by e.created_at desc, e.release_to desc, e.variation_id, e.id",
-        ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", on_file)
+        ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", on_file),
+        ownhealth_genome::clinvar::other_reader_sql("e", gate.minor)
     )))
     .bind(perm.profile.id)
     .fetch_all(&mut *tx)
