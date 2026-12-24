@@ -1768,7 +1768,9 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
 /// to a UCUM unit that differs from reading `display` as display text (or when `display` is
 /// unreadable/absent). Returns `None` when `display` alone already resolves to the same unit.
 pub fn carried_ucum_for(source_ucum: Option<&str>, display: Option<&str>) -> Option<String> {
-    let code = source_ucum.map(str::trim).filter(|c| !c.is_empty())?;
+    let code = source_ucum
+        .map(str::trim)
+        .filter(|c| !crate::units::is_absent_unit(Some(c)))?;
     let Some(resolved) = crate::units::read_unit(Some(code), crate::units::UnitOrigin::UcumCode) else {
         // An unreadable received code (for example `103/uL` or `Mil/mcL`) beside a readable display
         // unit (`10³/uL` or `M/uL`) must still be carried across corrections so rederive and later
@@ -2046,7 +2048,8 @@ pub enum ReviewedUnit<'a> {
 /// The single source of truth for an observation's explicit UCUM code: returns ONLY a
 /// reviewer-entered code (`edited.ucum` when `edited.unit`), `basis.carried_ucum`, or the received
 /// FHIR `valueQuantity.code` on the row's own part of the resource (unless `basis.unit_cleared`
-/// marks an explicit unit removal). Never reads or infers from derived `unit_ucum`.
+/// marks an explicit unit removal). A placeholder a source sent as its code (`-`, `--`, `.`) is no
+/// code (issue 431). Never reads or infers from derived `unit_ucum`.
 pub fn explicit_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option<String> {
     if let ReviewedUnit::Edit(edited) = reviewed
         && edited.unit
@@ -2056,12 +2059,16 @@ pub fn explicit_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Opt
     if source.unit_cleared {
         return None;
     }
-    source.carried_ucum.map(str::to_string).or_else(|| {
-        source
-            .resource
-            .and_then(|res| sent_ucum(res, source.part, source.loinc))
-            .map(|code| crate::units::received_code(&code))
-    })
+    source
+        .carried_ucum
+        .map(str::to_string)
+        .or_else(|| {
+            source
+                .resource
+                .and_then(|res| sent_ucum(res, source.part, source.loinc))
+                .map(|code| crate::units::received_code(&code))
+        })
+        .filter(|code| !crate::units::is_absent_unit(Some(code)))
 }
 
 /// The UCUM code a row's value is read with, delegating to [`explicit_ucum`].
@@ -4549,6 +4556,17 @@ mod tests {
         let r = sent("not a unit");
         assert_eq!(stored(&r, Some("mmol/L")).as_deref(), Some("mmol/L"));
         assert_eq!(stored(&r, None).as_deref(), Some("not a unit"));
+    }
+
+    /// Issue 431: a placeholder sent as the code, or carried by a row stored before, is no code, and
+    /// a correction carries none.
+    #[test]
+    fn a_placeholder_sent_or_carried_is_no_code() {
+        for code in ["-", "--", "."] {
+            assert_eq!(stored(&sent(code), None), None, "{code} sent");
+            assert_eq!(stored(&sent(code), Some(code)), None, "{code} carried");
+            assert_eq!(carried_ucum_for(Some(code), Some("mmol/L")), None, "{code} corrected");
+        }
     }
 
     #[test]
