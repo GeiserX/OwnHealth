@@ -2505,7 +2505,7 @@ async fn a_withdrawal_is_in_the_archive_whatever_copy_another_file_keeps_back() 
         let (fact, copies) = e.copies("lucia", "TPMT").await?;
         assert_eq!(copies.len(), if hidden.is_some() { 2 } else { 1 });
         if let Some(i) = hidden {
-            e.flag("carrier", &fact, copies[i]).await?;
+            e.flag("adult_onset", &fact, copies[i]).await?;
         }
         let lucia = e.fam.profile("lucia");
         let mut c = e.db.pool.acquire().await?;
@@ -2534,7 +2534,7 @@ async fn a_withdrawal_is_in_the_archive_whatever_copy_another_file_keeps_back() 
         // kept back in every file: the withdrawal stays out
         for (i, dataset) in copies.iter().enumerate() {
             if hidden != Some(i) {
-                e.flag("carrier", &fact, *dataset).await?;
+                e.flag("adult_onset", &fact, *dataset).await?;
             }
         }
         withdrawal::withdraw(&mut c, lucia, &fact, "a made-up reason", None).await?;
@@ -2647,7 +2647,7 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
         assert_eq!(input["path"], "/made/up/sample.cram", "{files}");
         assert_eq!(input["bytes"], shown(json!(INPUT_BYTES)), "files, opens {opens}");
         let entries = log["items"].as_array().cloned().unwrap_or_default();
-        assert_eq!(uploads(&entries), [logged.clone()], "log, opens {opens}");
+        assert_eq!(uploads(&entries), std::slice::from_ref(&logged), "log, opens {opens}");
         assert_eq!(
             uploads(&rows("audit_event")),
             [logged],
@@ -2675,5 +2675,14 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
             }
         }
     }
+    // the answers leave digests out, the stored log does not: its chain still verifies
+    let mut c = e.db.pool.acquire().await?;
+    let stored: Vec<Vec<String>> =
+        sqlx::query_scalar("select resource_ids from audit_event where resource_type = 'upload'")
+            .fetch_all(&mut *c)
+            .await?;
+    assert_eq!(stored, [[digest]]);
+    let chain = ownhealth_core::audit::verify_chain(&mut c).await?;
+    assert!(chain.ok() && chain.verified > 0, "{chain:?}");
     Ok(())
 }
