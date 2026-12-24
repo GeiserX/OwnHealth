@@ -399,9 +399,14 @@ async fn i614_a_copy_follows_its_linked_result_through_corrections_and_retractio
     let unrelated = letter(&a, "unrelated").await?;
     let other = letter(&a, "other").await?;
     let mut c = a.conn().await?;
-    let ordinary = commit_observation(&mut c, &result(other, "101", &[]), &SrcRef::New(cites(&a, other)), opts)
-        .await?
-        .id;
+    let ordinary = commit_observation(
+        &mut c,
+        &result(other, "101", &[]),
+        &SrcRef::New(cites(&a, other)),
+        CommitOptions::new("person"),
+    )
+    .await?
+    .id;
     let src = create_src(&mut c, &cites(&a, unrelated)).await?;
     link_observation(&mut c, ordinary, &src, Some(unrelated)).await?;
     drop(c);
