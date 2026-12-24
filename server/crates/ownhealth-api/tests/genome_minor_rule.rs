@@ -1493,10 +1493,21 @@ impl Env {
                 self.tool("list_genome_comparisons", args).await?,
             ));
         }
+        // the hash of each call that asks for a next page: its cursor is sealed with a random number
+        let mut sealed: Vec<String> = Vec::new();
         // the rule comes before a page is cut: the same pages of one row
         let (mut pages, mut args) = (Vec::new(), json!({"profile": "lucia", "view": "events", "limit": 1}));
         for _ in 0..20 {
             let page = self.tool("list_genome_comparisons", args.clone()).await?;
+            if args.get("cursor").is_some() {
+                sealed.push(
+                    sqlx::query_scalar::<_, String>(
+                        "select args_summary from audit_event where tool = 'list_genome_comparisons' order by id desc limit 1",
+                    )
+                    .fetch_one(&self.db.pool)
+                    .await?,
+                );
+            }
             pages.push(json!([
                 page["items"],
                 page["data"]["items"],
@@ -1533,7 +1544,16 @@ impl Env {
             out.push((uri.to_string(), said));
         }
         for (file, rows) in self.archive("lucia").await? {
-            out.push((format!("archive {file}"), json!(rows)));
+            let mut rows = json!(rows);
+            for row in rows.as_array_mut().into_iter().flatten() {
+                if row["args_summary"]
+                    .as_str()
+                    .is_some_and(|a| sealed.iter().any(|s| s == a))
+                {
+                    row["args_summary"] = json!("a call with a cursor");
+                }
+            }
+            out.push((format!("archive {file}"), rows));
         }
         Ok(out)
     }
@@ -1703,6 +1723,112 @@ async fn a_change_that_reads_in_two_ways_never_tells_a_guardian_of_the_other_one
         assert_eq!(kinds, of_age, "{what}, of age: {}", seen[0].1);
         assert_eq!(with.alerts("lucia").await?.len(), alerts, "{what}, alerts of age");
     }
+    Ok(())
+}
+
+/// The rows of two answers that are not in both.
+fn only_in_one(a: &(String, Value), b: &(String, Value)) -> Vec<String> {
+    let rows = |v: &Value| -> Vec<String> {
+        match v.as_array() {
+            Some(rows) => rows.iter().map(Value::to_string).collect(),
+            None => vec![v.to_string()],
+        }
+    };
+    let (mut left, mut right) = (rows(&a.1), rows(&b.1));
+    left.retain(|row| match right.iter().position(|other| other == row) {
+        Some(at) => {
+            right.remove(at);
+            false
+        }
+        None => true,
+    });
+    let of = |side: &str, rows: Vec<String>| -> Vec<String> {
+        rows.iter().map(|r| format!("{} {side}: {r}", a.0)).collect()
+    };
+    [of("first", left), of("second", right)].concat()
+}
+
+/// A release of day `day` with these rows: the variant, the record and its class.
+fn weekly(dir: &std::path::Path, day: u32, rows: &[(&str, i64, &str)]) -> anyhow::Result<std::path::PathBuf> {
+    let mut text =
+        format!("##fileformat=VCFv4.1\n##fileDate=202610{day:02}\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+    for (at, vid, class) in rows {
+        let (pos, [r, a]) = if *at == "A" { A } else { B };
+        text.push_str(&format!(
+            "1\t{pos}\t{vid}\t{r}\t{a}\t.\t.\tCLNREVSTAT=criteria_provided,_single_submitter;CLNSIG={class};\
+             GENEINFO=DPYD:1806\n"
+        ));
+    }
+    let path = dir.join(format!("w{day}.vcf"));
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+/// A line on file has neither a place nor a result, and its record moved to the variant of another result. The line goes
+/// with its own result and comes back with it, everywhere a guardian reads it.
+#[tokio::test]
+async fn a_line_without_a_place_goes_with_its_own_result_everywhere() -> R {
+    let steps = [
+        ("the move", Then::Release("B", "Pathogenic")),
+        ("the withdrawal", Then::Away("A")),
+        ("the restore", Then::Back("A")),
+        ("the next release", Then::Release("A", "Pathogenic")),
+    ];
+    let mut read = Vec::new();
+    for hidden in [true, false] {
+        let e = env().await?;
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = json!([dpyd("pgx", A)]);
+        if hidden {
+            doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+        }
+        let (doc, attached) =
+            synthetic::with_files(&doc, &e.rt.blobs, ownhealth_core::blobs::BlobOwner::Reference, &[])?;
+        let mut c = e.db.pool.acquire().await?;
+        let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+        synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &attached, "g.json", None).await?;
+        e.then(0, Then::Release("A", "Pathogenic"), hidden).await?;
+        sqlx::query(
+            "update genome_event set chrom = null, pos = null, ref_allele = null, alt_allele = null, fact_id = null, \
+             created_at = (select applied_at from schema_migrations where version = 1897) - interval '1 day'",
+        )
+        .execute(&mut *c)
+        .await?;
+        drop(c);
+        let mut seen = Vec::new();
+        for (n, (_, step)) in steps.iter().enumerate() {
+            e.then(n + 1, *step, hidden).await?;
+            seen.push(compared(&e.told().await?));
+        }
+        read.push(seen);
+    }
+    let lines = |n: usize| {
+        let mut to = Vec::new();
+        values_of(&read[0][n][0].1, "release_to", &mut to);
+        to.iter().filter(|to| **to == "2026-10-01").count()
+    };
+    for (n, words) in [
+        "after the move",
+        "during the withdrawal",
+        "after the restore",
+        "after the next release",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(read[0][n].len(), read[1][n].len());
+        let differ: Vec<String> = read[0][n]
+            .iter()
+            .zip(&read[1][n])
+            .flat_map(|(a, b)| only_in_one(a, b))
+            .collect();
+        assert_eq!(differ, Vec::<String>::new(), "{words}");
+    }
+    assert_eq!(
+        (lines(0) > 0, lines(1), lines(2) > 0),
+        (true, 0, true),
+        "the line itself"
+    );
     Ok(())
 }
 

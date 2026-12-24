@@ -3802,6 +3802,37 @@ async fn paired_in(w: World, what: &str, names: &[&'static str], steps: &[Step])
     Ok(with)
 }
 
+/// A line of an older app has neither a place nor a finding on file. The record moves to a variant of another finding,
+/// and the line still goes with its own finding, and comes back with it.
+#[tokio::test]
+async fn an_older_line_goes_with_its_own_finding_after_the_record_moved() -> R {
+    for old in [LastRelease, OldApp { places: false }] {
+        for (name, between) in [
+            ("moved", &[Release(TWO, PLP)][..]),
+            ("moved and left", &[Release(TWO, PLP), Without]),
+            ("moved, away and left", &[Release(TWO, PLP), Away("B"), Without]),
+            ("not compared since", &[]),
+        ] {
+            let steps = [
+                &[Release(ONE, PLP), old],
+                between,
+                &[Away("A"), Back("A"), Release(ONE, PLP)],
+            ]
+            .concat();
+            let what = format!("{name}, {old:?}");
+            let read = paired_in(World::default(), &what, &["A", "B"], &steps).await?;
+            let away = 2 + between.len();
+            let of_old = |read: &Read| read.entries.iter().filter(|e| e["to"] == "2026-10-01").count();
+            assert_eq!(
+                [away - 1, away, away + 1].map(|n| of_old(&read[n])),
+                [1, 0, 1],
+                "{what}: before, during and after the withdrawal"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The same sequence with the person coming of age before each step in turn, and never.
 async fn at_every_age(what: &str, names: &[&'static str], steps: &[Step]) -> R {
     paired(what, names, steps).await?;
