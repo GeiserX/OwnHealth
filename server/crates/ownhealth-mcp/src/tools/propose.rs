@@ -1774,6 +1774,7 @@ async fn medications_readable(call: &mut Call<'_>, ids: &[Uuid]) -> ToolResult<b
     let sensitive = call.perm()?.may_read_sensitive("read:records");
     let profile = call.profile_id()?;
     let versions = versions_from(&mut *call.conn, "medication_statement", ids).await?;
+    // gate: labels, a medication's own labels
     Ok(ids.iter().all(|id| versions.iter().any(|v| v.named == *id))
         && versions
             .iter()
