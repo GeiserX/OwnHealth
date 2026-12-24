@@ -186,6 +186,30 @@ fn dpyd(category: &str, pos: i64, reference: &str, alt: &str) -> Value {
 const SHOWN: (i64, &str, &str) = (97_450_058, "C", "T");
 const HIDDEN: (i64, &str, &str) = (97_515_787, "A", "C");
 
+/// Import the file of a child, with a calls file that has these variants or with none.
+async fn import(
+    c: &mut sqlx::PgConnection,
+    blobs: &BlobStore,
+    (house, lucia): (Uuid, Uuid),
+    facts: &Value,
+    calls: &[(&str, i64, &str, &str)],
+) -> R {
+    let sample = facts["subject"]["sample_id"].as_str().unwrap_or_default().to_string();
+    let mut files = Vec::new();
+    if !calls.is_empty() {
+        let rows: Vec<_> = calls
+            .iter()
+            .map(|(chrom, pos, r, a)| synthetic::VcfRow::new(chrom, *pos, r, a, "0/1"))
+            .collect();
+        let name = format!("{sample}.vcf.gz");
+        files.push(("calls_vcf".to_string(), synthetic::write_vcf(&name, &rows, &sample)?));
+    }
+    let owner = ownhealth_core::blobs::BlobOwner::Reference;
+    let (facts, attached) = synthetic::with_files(facts, blobs, owner, &files)?;
+    synthetic::seed_genome(c, blobs, house, lucia, &facts, &attached, "g.json", None).await?;
+    Ok(())
+}
+
 /// Compare the release of a day in October, which has the made-up record at one variant.
 async fn release(
     db: &TestDb,
@@ -205,6 +229,7 @@ async fn release(
              _no_conflicts;CLNSIG={class};GENEINFO={gene}:1806\n"
         ),
     )?;
+    synthetic::publish(&file)?;
     let blobs = BlobStore::for_settings(settings)?;
     let done = ownhealth_genome::clinvar::diff_release(&db.pool, &blobs, &file).await?;
     assert!(
@@ -226,18 +251,19 @@ async fn restore_finding(db: &TestDb, lucia: Uuid) -> R {
 
 /// The ClinVar changes with the reader of each one, without row ids.
 async fn changes(db: &TestDb) -> anyhow::Result<Vec<Value>> {
-    Ok(sqlx::query_scalar(
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select jsonb_build_array(e.release_to, e.kind, e.old, e.new, e.alerted, e.fact_id, \
-         e.carrier or e.sensitive, r.minor) \
+         e.carrier or e.sensitive, r.minor, not {}) \
          from genome_event e left join genome_event_reader r on r.event_id = e.id order by e.release_to, r.minor",
-    )
+        ownhealth_genome::clinvar::other_reader_sql("e", true)
+    )))
     .fetch_all(&db.pool)
     .await?)
 }
 
 /// What a guardian reads of `changes`.
 fn for_a_guardian(changes: &[Value]) -> Vec<Value> {
-    let read = |c: &&Value| c[6] == false && c[7] != false;
+    let read = |c: &&Value| c[6] == false && c[8] == true;
     changes.iter().filter(read).cloned().collect()
 }
 
@@ -288,7 +314,10 @@ async fn after_a_restore(gene: &str) -> anyhow::Result<[Vec<Value>; 2]> {
             facts["facts"] = json!([shown, dpyd("carrier", HIDDEN.0, HIDDEN.1, HIDDEN.2)]);
         }
         let blobs = BlobStore::for_settings(&settings)?;
-        synthetic::seed_genome(&mut c, &blobs, fam.household_id, lucia, &facts, &[], "g.json", None).await?;
+        // after an older app the dataset goes on only with a calls file; without one the class of a finding waits
+        let calls = [SHOWN, HIDDEN].map(|(pos, r, a)| ("chr1", pos, r, a));
+        let calls = if old_app { &calls[..] } else { &[] };
+        import(&mut c, &blobs, (fam.household_id, lucia), &facts, calls).await?;
         release(&db, &settings, dir.path(), 1, SHOWN, ("Benign", gene)).await?;
         let id = shown["id"].as_str().unwrap_or_default();
         ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a made-up reason", None).await?;
@@ -340,8 +369,9 @@ fn hfe(pos: i64, reference: &str, alt: &str) -> Value {
     fact
 }
 
-/// Compare a release that has the record at the first of the two variants.
-async fn hfe_release(db: &TestDb, settings: &Settings, dir: &Path, day: u32, class: &str) -> R {
+/// Compare a release that has the record at the first of the two variants. `waits`: the dataset is not compared, because
+/// an older app compared last and there is no calls file.
+async fn hfe_release(db: &TestDb, settings: &Settings, dir: &Path, day: u32, class: &str, waits: bool) -> R {
     let file = dir.join(format!("hfe-{day}.vcf"));
     fs::write(
         &file,
@@ -351,10 +381,12 @@ async fn hfe_release(db: &TestDb, settings: &Settings, dir: &Path, day: u32, cla
              CLNSIG={class};GENEINFO=HFE:3077\n"
         ),
     )?;
+    synthetic::publish(&file)?;
     let blobs = BlobStore::for_settings(settings)?;
     let done = ownhealth_genome::clinvar::diff_release(&db.pool, &blobs, &file).await?;
+    let skipped = waits.then_some("waiting_for_older_release");
     assert!(
-        done.datasets.iter().all(|d| d.error.is_none() && d.skipped.is_none()),
+        done.datasets.iter().all(|d| d.error.is_none() && d.skipped == skipped),
         "{done:?}"
     );
     Ok(())
@@ -394,12 +426,20 @@ async fn read_with_alerts(db: &TestDb, person: Uuid) -> anyhow::Result<Vec<(Stri
 
 /// A finding is hidden, its record changes, and a backup is restored on a new server. When the finding shows again there,
 /// the old line has its date and its alert as it was, open or dismissed. The change that the guardian never saw has an
-/// open alert. The next release tells nothing again. So it is after a backup of an older app (#600).
+/// open alert. The next release tells nothing again. So it is after a backup of an older app (#600). If that one has no
+/// calls file, the dataset waits: every line and alert stays on file, and no later try changes or repeats one.
 #[tokio::test]
 async fn a_restore_keeps_the_state_of_each_alert_of_a_hidden_finding() -> R {
     ownhealth_ops::register();
-    for (dismissed, old_app) in [(false, false), (true, false), (false, true), (true, true)] {
-        let what = format!("dismissed {dismissed}, old app {old_app}");
+    for (dismissed, old_app, calls) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+        (true, true, true),
+        (false, true, false),
+        (true, true, false),
+    ] {
+        let what = format!("dismissed {dismissed}, old app {old_app}, calls {calls}");
         let dir = tempfile::tempdir()?;
         let db = TestDb::new().await?;
         let settings = db.settings(&dir.path().join("live"))?;
@@ -410,8 +450,10 @@ async fn a_restore_keeps_the_state_of_each_alert_of_a_hidden_finding() -> R {
         let mut facts = synthetic::lucia_facts();
         facts["facts"] = json!([hfe(26_092_913, "G", "A"), other]);
         let blobs = BlobStore::for_settings(&settings)?;
-        synthetic::seed_genome(&mut c, &blobs, fam.household_id, lucia, &facts, &[], "g.json", None).await?;
-        hfe_release(&db, &settings, dir.path(), 1, "Benign").await?;
+        let called = [("chr6", 26_091_128, "C", "G"), ("chr6", 26_092_913, "G", "A")];
+        let called = if calls { &called[..] } else { &[] };
+        import(&mut c, &blobs, (fam.household_id, lucia), &facts, called).await?;
+        hfe_release(&db, &settings, dir.path(), 1, "Benign", false).await?;
         let down = |state: &str| {
             (
                 "2026-10-01".to_string(),
@@ -427,18 +469,41 @@ async fn a_restore_keeps_the_state_of_each_alert_of_a_hidden_finding() -> R {
         }
         let id = other["id"].as_str().unwrap_or_default();
         ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a made-up reason", None).await?;
-        hfe_release(&db, &settings, dir.path(), 2, "Pathogenic").await?;
+        hfe_release(&db, &settings, dir.path(), 2, "Pathogenic", false).await?;
         assert!(read_with_alerts(&db, lucia).await?.is_empty(), "{what}: hidden");
+        let waits = old_app && !calls;
         if old_app {
             as_an_older_app(&mut c).await?;
         }
+        if waits {
+            // a line of the last release, which named neither its finding nor its place
+            sqlx::query(
+                "with e as (insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
+                 adult_onset, carrier, old, new, release_to, alerted) select profile_id, id, 900041, 'upgraded_to_plp', \
+                 'HFE', false, false, false, '{}', '{\"class\": \"plp\", \"stars\": 2}', '2026-10-01', true \
+                 from genome_dataset returning id, profile_id) \
+                 insert into review_item (household_id, profile_id, kind, ref_table, ref_id, reasons, payload, status) \
+                 select $1, profile_id, 'genome_reinterpretation', 'genome_event', id, '{clinvar_change}', \
+                 jsonb_build_object('event_id', id, 'withheld', false, 'release_to', '2026-10-01'), $2 from e",
+            )
+            .bind(fam.household_id)
+            .bind(if dismissed { "dismissed" } else { "open" })
+            .execute(&mut *c)
+            .await?;
+        }
         drop(c);
+        let was = lines_and_alerts(&db).await?;
         let archive = ownhealth_ops::backup(&settings, &dir.path().join("staging")).await?;
         let key = settings.secrets_key.clone();
         let (new_db, new_settings) = fresh(&dir.path().join("fresh"), key, &settings.keyring_path()).await?;
         let report = ownhealth_ops::restore(&new_settings, &archive).await?;
         assert_eq!(report["ok"], true, "{what}: {report:#}");
         ownhealth_core::migrate::migrate_embedded(&new_db.pool).await?;
+        assert_eq!(
+            lines_and_alerts(&new_db).await?,
+            was,
+            "{what}: on file after the restore"
+        );
         assert!(
             read_with_alerts(&new_db, lucia).await?.is_empty(),
             "{what}: still hidden"
@@ -451,12 +516,49 @@ async fn a_restore_keeps_the_state_of_each_alert_of_a_hidden_finding() -> R {
         );
         let told = [down(if dismissed { "dismissed" } else { "open" }), up];
         assert_eq!(read_with_alerts(&new_db, lucia).await?, told, "{what}: shows again");
-        for day in [3, 4] {
-            hfe_release(&new_db, &new_settings, dir.path(), day, "Pathogenic").await?;
+        let on_file = lines_and_alerts(&new_db).await?;
+        let days: &[u32] = if waits { &[3, 3, 4] } else { &[3, 4] };
+        for day in days {
+            hfe_release(&new_db, &new_settings, dir.path(), *day, "Pathogenic", waits).await?;
             assert_eq!(read_with_alerts(&new_db, lucia).await?, told, "{what}: release {day}");
+        }
+        if waits {
+            assert_eq!(
+                lines_and_alerts(&new_db).await?,
+                on_file,
+                "{what}: on file while it waits"
+            );
+            let (compared, state, of_age): (String, String, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "select clinvar_compared::text, clinvar_state, (select count(*) from genome_event e where not {}) \
+                 from genome_dataset",
+                ownhealth_genome::clinvar::other_reader_sql("e", false)
+            )))
+            .fetch_one(&new_db.pool)
+            .await?;
+            assert_eq!(
+                (compared.as_str(), state.as_str()),
+                ("2026-10-02", "awaiting_comparison"),
+                "{what}"
+            );
+            assert_eq!(
+                usize::try_from(of_age)?,
+                on_file.0.len(),
+                "{what}: the person of age reads each line"
+            );
         }
     }
     Ok(())
+}
+
+/// Each ClinVar change on file, and each alert with its state.
+async fn lines_and_alerts(db: &TestDb) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
+    let mut out = Vec::new();
+    for table in ["genome_event", "review_item"] {
+        let sql = format!("select to_jsonb(t) from {table} t order by t.id");
+        out.push(sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_all(&db.pool).await?);
+    }
+    let alerts = out.pop().unwrap_or_default();
+    Ok((out.pop().unwrap_or_default(), alerts))
 }
 
 /// Leave the database as an app from before migration 1906 has it.
