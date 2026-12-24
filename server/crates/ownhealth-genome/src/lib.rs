@@ -293,24 +293,23 @@ fn hla_marker_result(gene: &str, value: &Value, stored: Option<&str>) -> Option<
     Some((m.canonical, present))
 }
 
-/// Whether a row without a marker is a positive call for the one marker that its phenotype names, as in
-/// "*58:01 positive".
+/// The marker that the phenotype of a row without one names, as in "*58:01 positive", when the row is certainly a
+/// positive call for it.
 fn hla_positive_by_phenotype(
     gene: &str,
     value: &Value,
     stored: Option<&str>,
     phenotype: Option<&str>,
     diplotype: Option<&str>,
-) -> bool {
+) -> Option<String> {
+    if !value["marker"].is_null() {
+        return None;
+    }
     let label = phenotype.or_else(|| value["phenotype"].as_str()).unwrap_or_default();
     let label = label.trim().to_ascii_lowercase();
-    value["marker"].is_null()
-        && label
-            .strip_suffix(" positive")
-            .and_then(|name| normalize_hla_marker(gene, name))
-            .is_some_and(|m| {
-                hla_evidence(gene, &m.canonical, value, stored, phenotype, diplotype) == HlaEvidence::Positive
-            })
+    let m = normalize_hla_marker(gene, label.strip_suffix(" positive")?)?;
+    let evidence = hla_evidence(gene, &m.canonical, value, stored, phenotype, diplotype);
+    (evidence == HlaEvidence::Positive).then_some(m.canonical)
 }
 
 /// Whether the phenotype of a guidance entry fits the call for `marker`. An entry without one, or with a bare
@@ -340,8 +339,8 @@ pub struct HlaCall<'a> {
 }
 
 /// Decide one marker across all visible sources: the one rule of the drug check, the gene grid, the medication
-/// badge and the doctor summary. Rank only within a result, breaking equal-confidence ties by a stable source
-/// identifier.
+/// badge and the doctor summary. Rank only within a result, breaking equal-confidence ties by the sample id of the
+/// file, as the findings list does: a source id ends at random, so it only separates the rows of one file.
 pub fn hla_call<'a>(rows: impl IntoIterator<Item = &'a Value>, gene: &str, marker: &str) -> HlaCall<'a> {
     let mut call = HlaCall::default();
     let mut best = None;
@@ -377,7 +376,11 @@ pub fn hla_call<'a>(rows: impl IntoIterator<Item = &'a Value>, gene: &str, marke
         }
         let rank = CONFIDENCE.iter().position(|&c| c == confidence).unwrap_or(usize::MAX);
         let id = row["fact_id"].as_str().or_else(|| row["id"].as_str());
-        let key = (!positive, rank, row["src"].as_str(), id);
+        // the drug check names the sample at the top of its row, a finding under its source
+        let sample = row["sample_id"]
+            .as_str()
+            .or_else(|| row["source"]["sample_id"].as_str());
+        let key = (!positive, rank, sample, row["src"].as_str(), id);
         if best.is_none_or(|old| key < old) {
             best = Some(key);
             call.row = Some(row);
@@ -389,8 +392,14 @@ pub fn hla_call<'a>(rows: impl IntoIterator<Item = &'a Value>, gene: &str, marke
     call
 }
 
+/// The rows that say a marker is absent: when another one is positive, the files disagree.
+pub fn hla_negatives<'a>(rows: &'a [Value], gene: &str, marker: &str) -> impl Iterator<Item = &'a Value> {
+    rows.iter().filter(move |r| hla_call([*r], gene, marker).negative)
+}
+
 /// The positive markers of the HLA genes in `rows`, in order, each with its call. A marker counts when a row names
-/// it, in `value.marker` or in a phenotype such as "*58:01 positive".
+/// it, in `value.marker` or in a phenotype such as "*58:01 positive". A marker about a disease and no medicine
+/// (HLA-B*27:05) is none of them: it changes no drug guidance.
 pub fn hla_positives(rows: &[Value]) -> Vec<(String, HlaCall<'_>)> {
     let mut named: BTreeSet<(&str, String)> = BTreeSet::new();
     for r in rows {
@@ -410,7 +419,8 @@ pub fn hla_positives(rows: &[Value]) -> Vec<(String, HlaCall<'_>)> {
         .into_iter()
         .filter_map(|(gene, marker)| {
             let call = hla_call(rows, gene, &marker);
-            call.positive.then_some((marker, call))
+            let for_a_drug = |r: &Value| findings::for_a_drug(r) && hla_call([r], gene, &marker).positive;
+            (call.positive && rows.iter().any(for_a_drug)).then_some((marker, call))
         })
         .collect()
 }
@@ -730,5 +740,27 @@ mod marker_tests {
             hla_marker_result("HLA-B", &json!({"marker": "B*58", "present": false}), None),
             None
         );
+    }
+
+    #[test]
+    fn of_two_equal_rows_the_first_sample_id_answers() {
+        // the source ids sort the other way round, and the drug check names the sample at the top of the row
+        for flat in [true, false] {
+            let row = |sample: &str, src: &str| {
+                let mut r = json!({"id": "f_1", "category": "hla", "gene": "HLA-B", "confidence": "high", "src": src,
+                                   "value": {"marker": "HLA-B*58:01", "present": true}});
+                if flat {
+                    r["sample_id"] = json!(sample);
+                } else {
+                    r["source"] = json!({"sample_id": sample});
+                }
+                r
+            };
+            let (first, second) = (row("S-1", "src_b"), row("S-2", "src_a"));
+            for rows in [[&first, &second], [&second, &first]] {
+                let call = super::hla_call(rows, "HLA-B", "HLA-B*58:01");
+                assert_eq!(call.row.map(|r| &r["src"]), Some(&json!("src_b")), "flat {flat}");
+            }
+        }
     }
 }

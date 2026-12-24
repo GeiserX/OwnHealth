@@ -17,6 +17,8 @@ type R = anyhow::Result<()>;
 const OWN: &str = "HLA-B*58:01";
 const ABACAVIR: &str = "HLA-B*57:01";
 const CARBAMAZEPINE: &str = "HLA-B*15:02";
+/// A marker about a disease, that CPIC ties to no medicine.
+const DISEASE: &str = "HLA-B*27:05";
 
 fn hla(marker: &str, present: bool, confidence: &str) -> Value {
     json!({
@@ -44,7 +46,7 @@ fn pgx(marker: &str, present: bool, confidence: &str) -> Value {
     row
 }
 
-/// What a person reads about the genome of `slug`, who takes three medicines with an HLA marker.
+/// What a person reads about the genome of `slug`, who takes four medicines with an HLA marker.
 struct Views {
     /// The HLA-B box.
     grid: Value,
@@ -56,8 +58,10 @@ struct Views {
     summary: Value,
     /// The sources that the audit entry of the Genome page names.
     audited: Vec<String>,
-    /// The source of the stored row that says `present: true`.
+    /// The source of the stored row that says `present: true`, of the first sample id when there are more.
     positive: Option<String>,
+    /// The sources of the other rows that say `present: true`.
+    other_positives: Vec<String>,
     /// The sources of the stored rows that say `present: false` of [`OWN`].
     negatives: Vec<String>,
 }
@@ -84,6 +88,16 @@ impl Views {
 /// One file for each list of facts, imported in that order. `ticked`: the owner ticked the sensitive findings for
 /// the print. The switch for sensitive results stays off.
 async fn views(slug: &str, files: &[Vec<Value>], ticked: bool) -> anyhow::Result<Views> {
+    let named: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(n, f)| (format!("HV-{n}"), f.clone()))
+        .collect();
+    views_of(slug, &named, ticked).await
+}
+
+/// The same for files that name their own sample.
+async fn views_of(slug: &str, files: &[(String, Vec<Value>)], ticked: bool) -> anyhow::Result<Views> {
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
     let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
@@ -93,23 +107,27 @@ async fn views(slug: &str, files: &[Vec<Value>], ticked: bool) -> anyhow::Result
     let mut src = SrcIn::new("manual");
     src.profile_id = Some(who);
     src.actor_kind = "system".into();
-    for name in ["Allopurinol", "Abacavir", "Carbamazepine"] {
+    for name in ["Allopurinol", "Abacavir", "Carbamazepine", "Phenytoin"] {
         let med = RecordIn::from_json(
             "medication",
             json!({"profile_id": who, "name": name, "started": "2026-04-01"}),
         )?;
         add_record(&mut c, &med, &SrcRef::New(src.clone()), RecordOptions::new("person")).await?;
     }
-    for (n, facts) in files.iter().enumerate() {
+    for (sample, facts) in files {
         let mut doc = synthetic::sam_facts();
-        doc["subject"]["sample_id"] = json!(format!("HV-{n}"));
+        doc["subject"]["sample_id"] = json!(sample);
         doc["facts"] = json!(facts);
         let name = "genome-facts.json";
         synthetic::seed_genome(&mut c, &rt.blobs, fam.household_id, who, &doc, &[], name, None).await?;
     }
-    let positive = sqlx::query_scalar("select src_id from genome_finding where fact #>> '{value,present}' = 'true'")
-        .fetch_optional(&mut *c)
-        .await?;
+    let mut positives: Vec<String> = sqlx::query_scalar(
+        "select f.src_id from genome_finding f join genome_dataset d on d.id = f.dataset_id \
+         where f.fact #>> '{value,present}' = 'true' order by d.sample_id",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    let positive = (!positives.is_empty()).then(|| positives.remove(0));
     let negatives = sqlx::query_scalar(
         "select src_id from genome_finding where fact #>> '{value,present}' = 'false' and fact #>> '{value,marker}' = $1",
     )
@@ -148,6 +166,7 @@ async fn views(slug: &str, files: &[Vec<Value>], ticked: bool) -> anyhow::Result
         summary: sheet["genome"].clone(),
         audited: audited.unwrap_or_default(),
         positive,
+        other_positives: positives,
         negatives,
     })
 }
@@ -225,7 +244,17 @@ async fn the_medication_badge_shows_a_positive_marker() -> R {
         let says_conflict = badge["text"]
             .as_str()
             .is_some_and(|t| t.contains("disagree on HLA-B*58:01"));
-        if badge["label"] != "HLA-B*58:01 positive" || badge["src"] != v.src() || says_conflict != case.conflict {
+        // the file that disagrees is named too
+        let srcs = if case.conflict {
+            json!([v.positive, v.negatives[0]])
+        } else {
+            Value::Null
+        };
+        if badge["label"] != "HLA-B*58:01 positive"
+            || badge["src"] != v.src()
+            || badge["srcs"] != srcs
+            || says_conflict != case.conflict
+        {
             wrong.push(format!("{}: {badge}", case.name));
         }
         if !v.home["chips"].to_string().contains("HLA-B*58:01 positive") {
@@ -245,9 +274,13 @@ async fn the_doctor_summary_shows_a_positive_marker() -> R {
     for case in cases() {
         let v = views("alex", &case.files, false).await?;
         let rows = v.summary.as_array().cloned().unwrap_or_default();
+        let mut srcs = vec![v.src()];
+        if case.conflict {
+            srcs.extend(v.negatives.iter().map(|s| json!(s)));
+        }
         let shown = rows.len() == 1
             && rows[0]["title"] == "HLA-B*58:01 positive"
-            && rows[0]["src"] == json!([v.src()])
+            && rows[0]["src"] == json!(srcs)
             && rows[0]["note"].to_string().contains("disagree on HLA-B*58:01") == case.conflict;
         if !shown {
             wrong.push(format!("{}: {}", case.name, v.summary));
@@ -272,6 +305,88 @@ async fn another_positive_marker_does_not_light_allopurinol() -> R {
         assert_eq!(v.grid["markers"], json!([{"marker": CARBAMAZEPINE, "present": true}]));
         assert_eq!(v.summary[0]["title"], "HLA-B*15:02 positive", "{}", v.summary);
         assert!(!v.text().contains("58:01"), "{}", v.text());
+    }
+    Ok(())
+}
+
+/// A marker about a disease shows in the findings table only. The page does not name its file when the table leaves
+/// the finding out for its evidence level.
+#[tokio::test]
+async fn a_positive_marker_about_a_disease_is_no_drug_result() -> R {
+    for (level, in_table) in [("E1", true), ("E3", false)] {
+        let mut fact = hla(DISEASE, true, "high");
+        fact["evidence"]["level"] = json!(level);
+        // the genome card of the home page shows with any finding
+        let v = views("alex", &[vec![fact], vec![hla(OWN, false, "high")]], false).await?;
+        assert_eq!(v.home["chips"], json!([]), "{level}: {}", v.home);
+        assert_eq!(v.summary, json!([]), "{level}");
+        for medicine in ["Allopurinol", "Abacavir", "Carbamazepine", "Phenytoin"] {
+            assert_eq!(v.badge(medicine), &Value::Null, "{level}: {medicine}");
+        }
+        assert_eq!(v.grid["markers"], json!([{"marker": OWN, "present": false}]), "{level}");
+        assert_eq!(v.grid["actionable"], json!(false), "{level}: {}", v.grid);
+        let src = v.positive.clone().unwrap_or_default();
+        assert_eq!(v.audited.contains(&src), in_table, "{level}: {:?}", v.audited);
+    }
+    Ok(())
+}
+
+/// CPIC ties phenytoin to HLA-B*15:02 and CYP2C9, and carbamazepine to HLA-A*31:01 and HLA-B*15:02. The badge shows
+/// every result that changes the guidance, the marker first.
+#[tokio::test]
+async fn a_badge_shows_every_result_of_its_medicine() -> R {
+    let mut other_marker = hla("HLA-A*31:01", true, "medium");
+    other_marker["id"] = json!(fact_id("hla", "HLA-A", "HLA-A*31:01"));
+    other_marker["gene"] = json!("HLA-A");
+    let enzyme = json!({
+        "id": fact_id("pgx", "CYP2C9", "CYP2C9"), "category": "pgx", "gene": "CYP2C9",
+        "value": {"phenotype": "Poor Metabolizer", "activity_score": 0.5, "call_state": "alt"},
+        "summary": "Made up.",
+        "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": "medium", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    });
+    let v = views(
+        "alex",
+        &[vec![hla(CARBAMAZEPINE, true, "medium")], vec![other_marker, enzyme]],
+        false,
+    )
+    .await?;
+    let (carbamazepine, phenytoin) = (v.badge("Carbamazepine"), v.badge("Phenytoin"));
+    assert_eq!(carbamazepine["label"], "HLA-A*31:01 positive · HLA-B*15:02 positive");
+    let label = phenytoin["label"].as_str().unwrap_or_default();
+    assert!(label.starts_with("HLA-B*15:02 positive · CYP2C9 "), "{phenytoin}");
+    for (badge, names) in [
+        (carbamazepine, ["HLA-A*31:01", "HLA-B*15:02"]),
+        (phenytoin, ["HLA-B*15:02", "CYP2C9"]),
+    ] {
+        let lines: Vec<&str> = badge["text"].as_str().unwrap_or_default().lines().collect();
+        assert_eq!(lines.len(), 2, "{badge}");
+        for (line, name) in lines.iter().zip(names) {
+            assert!(line.starts_with(name), "{badge}");
+        }
+        assert_eq!(badge["srcs"].as_array().map(Vec::len), Some(2), "{badge}");
+        assert_eq!(badge["srcs"][0], badge["src"], "{badge}");
+    }
+    Ok(())
+}
+
+/// Two files give the same marker with the same confidence. Every view names the first sample id only, whichever file
+/// was imported first.
+#[tokio::test]
+async fn of_two_equal_files_every_view_names_the_first_sample_id() -> R {
+    let file = |sample: &str| (sample.to_string(), vec![hla(OWN, true, "medium")]);
+    for files in [[file("TIE-A"), file("TIE-B")], [file("TIE-B"), file("TIE-A")]] {
+        let v = views_of("alex", &files, false).await?;
+        let what = format!("{} imported first", files[0].0);
+        assert_eq!(v.other_positives.len(), 1, "{what}");
+        assert_eq!(v.grid["src"], v.src(), "{what}: {}", v.grid);
+        assert_eq!(v.badge("Allopurinol")["src"], v.src(), "{what}");
+        assert_eq!(v.summary[0]["src"], json!([v.src()]), "{what}: {}", v.summary);
+        let other = &v.other_positives[0];
+        assert!(!v.text().contains(other), "{what}: {}", v.text());
+        assert!(v.positive.as_ref().is_some_and(|s| v.audited.contains(s)), "{what}");
+        assert!(!v.audited.contains(other), "{what}: {:?}", v.audited);
     }
     Ok(())
 }

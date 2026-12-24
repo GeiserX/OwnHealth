@@ -12,7 +12,7 @@ use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
 use ownhealth_core::audit::AuditEvent;
 use ownhealth_core::records::active_medications;
-use ownhealth_genome::findings::{genes_for_drug_name, pgx_grid};
+use ownhealth_genome::findings::{for_a_drug, genes_for_drug_name, pgx_grid};
 use ownhealth_genome::{FindingsQuery, Gate, list_findings_typed};
 use ownhealth_rules::engine::{med_drug, str_of};
 use ownhealth_rules::load_pack;
@@ -87,18 +87,13 @@ pub async fn grid(conn: &mut PgConnection, perm: &Permission, gate: &Gate, min_e
         let Some(row) = call.row else { continue };
         let gene = row["gene"].as_str().unwrap_or_default();
         hla_srcs.push(&row["src"]);
-        hla_srcs.extend(
-            found
-                .hla_rows
-                .iter()
-                .filter(|r| ownhealth_genome::hla_call([*r], gene, &marker).negative)
-                .map(|r| &r["src"]),
-        );
+        hla_srcs.extend(ownhealth_genome::hla_negatives(&found.hla_rows, gene, &marker).map(|r| &r["src"]));
     }
     let call_srcs = found
         .findings
         .iter()
-        .filter(|f| f["category"] == "pgx" || f["category"] == "hla")
+        // the grid shows no HLA result about a disease
+        .filter(|f| (f["category"] == "pgx" || f["category"] == "hla") && for_a_drug(f))
         // a box can rest on drug guidance from another source than its call
         .flat_map(|f| [&f["src"], &f["guidance_src"]])
         .chain(hla_srcs)

@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::{SubsecRound, Utc};
 use ownhealth_core::access::Scopes;
 use ownhealth_core::{Result, langs};
-use ownhealth_genome::{hla_call, hla_positives};
+use ownhealth_genome::{hla_call, hla_negatives, hla_positives};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Map, Value, json};
@@ -129,6 +129,33 @@ fn f(v: Option<Decimal>) -> Value {
 pub fn actionable_phenotype(phenotype: Option<&str>) -> bool {
     let p = casefold(phenotype.unwrap_or_default().trim());
     !p.is_empty() && !NORMAL_PHENOTYPES.contains(&p.as_str()) && !p.ends_with("negative")
+}
+
+/// The one badge of a medicine: its results side by side, each with its own line of text. `gene`, `phenotype`, `level`
+/// and `src` are those of the first; `srcs` names every file behind the badge, when there is more than one.
+fn one_badge(results: Vec<Value>) -> Value {
+    let joined = |key: &str, by: &str| {
+        let texts: Vec<&str> = results.iter().filter_map(|r| r[key].as_str()).collect();
+        texts.join(by)
+    };
+    let (label, text) = (joined("label", " · "), joined("text", "\n"));
+    let mut srcs: Vec<Value> = Vec::new();
+    for src in results.iter().flat_map(|r| r["srcs"].as_array().into_iter().flatten()) {
+        if !srcs.contains(src) {
+            srcs.push(src.clone());
+        }
+    }
+    let Some(Value::Object(mut badge)) = results.into_iter().next() else {
+        return Value::Null;
+    };
+    badge.insert("label".into(), json!(label));
+    badge.insert("text".into(), json!(text));
+    if srcs.len() > 1 {
+        badge.insert("srcs".into(), json!(srcs));
+    } else {
+        badge.shift_remove("srcs");
+    }
+    Value::Object(badge)
 }
 
 fn value_of(m: &Marker, spec: &Map<String, Value>, lang: &str) -> (String, String) {
@@ -524,52 +551,57 @@ pub async fn build_dashboard(
     if scopes.contains("read:records") {
         for med in &ev.medications {
             let key = med_drug(pack, med);
-            let mut badge = Value::Null;
+            // every positive HLA marker of the medicine, then the first other gene with an actionable result
+            let mut markers: Vec<Value> = Vec::new();
+            let mut other: Option<Value> = None;
             for pair in pairs
                 .iter()
                 .filter(|p| key.is_some() && str_of(p, "drugname") == key.as_deref())
             {
                 let gene = str_of(pair, "genesymbol");
-                // an HLA gene has a result for each marker: the one CPIC ties to this medicine decides, as in the
+                let level = pair.get("cpiclevel").map(text).unwrap_or_default();
+                // an HLA gene has a result for each marker: the ones CPIC ties to this medicine decide, as in the
                 // drug check
                 if let Some(gene) = gene.filter(|g| g.starts_with("HLA-")) {
-                    let marker = str_of(pair, "drugid")
-                        .and_then(|id| hla_markers(snap, id).remove(gene))
-                        .and_then(|markers| markers.into_iter().next());
-                    let Some(marker) = marker else { continue };
-                    let call = hla_call(hla_rows, gene, &marker);
-                    let Some(row) = call.row.filter(|_| call.positive) else {
-                        continue;
-                    };
-                    let mut badge_text = pack.text(
-                        "pgx.badge",
-                        lang,
-                        &[
-                            ("gene", P::from(&marker)),
-                            ("phenotype", P::from(crate::phenotype::words("positive", lang))),
-                            ("level", P::from(pair.get("cpiclevel").map(text).unwrap_or_default())),
-                        ],
-                    )?;
-                    if call.negative {
-                        badge_text = format!("{badge_text}. {}", conflict_text(&marker, lang)?);
+                    let tied = str_of(pair, "drugid").and_then(|id| hla_markers(snap, id).remove(gene));
+                    for marker in tied.into_iter().flatten() {
+                        let call = hla_call(hla_rows, gene, &marker);
+                        let Some(row) = call.row.filter(|_| call.positive) else {
+                            continue;
+                        };
+                        let mut badge_text = pack.text(
+                            "pgx.badge",
+                            lang,
+                            &[
+                                ("gene", P::from(&marker)),
+                                ("phenotype", P::from(crate::phenotype::words("positive", lang))),
+                                ("level", P::from(level.clone())),
+                            ],
+                        )?;
+                        let mut srcs = vec![&row["src"]];
+                        if call.negative {
+                            badge_text = format!("{badge_text}. {}", conflict_text(&marker, lang)?);
+                            srcs.extend(hla_negatives(hla_rows, gene, &marker).map(|r| &r["src"]));
+                        }
+                        let phenotype = format!("{marker} positive");
+                        markers.push(json!({
+                            "gene": gene,
+                            "label": crate::phenotype::words(&phenotype, lang),
+                            "phenotype": phenotype,
+                            "level": pair.get("cpiclevel"),
+                            "text": badge_text,
+                            "src": row["src"],
+                            "srcs": srcs,
+                        }));
                     }
-                    let phenotype = format!("{marker} positive");
-                    badge = json!({
-                        "gene": gene,
-                        "label": crate::phenotype::words(&phenotype, lang),
-                        "phenotype": phenotype,
-                        "level": pair.get("cpiclevel"),
-                        "text": badge_text,
-                        "src": row.get("src"),
-                    });
-                    break;
+                    continue;
                 }
                 let hit = findings.iter().find(|f| f.gene.as_deref() == gene);
-                if let Some(f) = hit
+                if other.is_none()
+                    && let Some(f) = hit
                     && actionable_phenotype(f.phenotype.as_deref())
                 {
-                    let level = pair.get("cpiclevel").map(text).unwrap_or_default();
-                    badge = json!({
+                    other = Some(json!({
                         "gene": f.gene,
                         "label": format!("{} {}", f.gene.as_deref().unwrap_or("None"), crate::phenotype::short(f.phenotype.as_deref(), lang)),
                         "phenotype": f.phenotype,
@@ -580,10 +612,12 @@ pub async fn build_dashboard(
                             ("level", P::from(level)),
                         ])?,
                         "src": f.src,
-                    });
-                    break;
+                        "srcs": [f.src],
+                    }));
                 }
             }
+            markers.extend(other);
+            let badge = one_badge(markers);
             medications.push(json!({
                 "name": med.get("name"),
                 "strength": med.get("strength"),

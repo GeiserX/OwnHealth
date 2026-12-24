@@ -458,6 +458,28 @@ async fn only_the_marker_of_the_drug_answers_for_an_hla_gene() -> R {
     Ok(())
 }
 
+/// Two files give the same result with the same confidence. The first sample id answers: a source id ends at random,
+/// so it must not decide.
+#[tokio::test]
+async fn of_two_equal_hla_files_the_first_sample_id_answers() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let pid = s.pid("carmen");
+    for state in ["alt", "ref"] {
+        let mut second = hla("HLA-B*58:01", state, "src_g71");
+        second["sample_id"] = json!("TIE-B");
+        let mut first = hla("HLA-B*58:01", state, "src_g72");
+        first["sample_id"] = json!("TIE-A");
+        for rows in [vec![first.clone(), second.clone()], vec![second, first]] {
+            s.set_findings("carmen", rows);
+            let out = check_drug(&mut tx, pid, "allopurinol", &all_scopes(), "en", Some(as_of())).await?;
+            let srcs: Vec<&str> = hla_of(&out).into_iter().map(|(_, src)| src).collect();
+            assert_eq!(srcs, ["src_g72"], "{state}: {}", out["pgx"]);
+        }
+    }
+    Ok(())
+}
+
 /// Carbamazepine has a marker in each of two genes: every one is shown or named as not known.
 #[tokio::test]
 async fn every_marker_of_a_drug_is_shown_or_named_as_not_known() -> R {

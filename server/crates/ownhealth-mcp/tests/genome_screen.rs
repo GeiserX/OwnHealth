@@ -137,6 +137,17 @@ async fn the_short_answer_names_the_marker_of_every_hla_row() -> R {
                 f.push(fact);
             }
         }
+        // a file can call an HLA result `pgx`: every marker of the gene then has the same id
+        if let Some(f) = alex["facts"].as_array_mut() {
+            f.push(json!({
+                "id": fact_id("pgx", "HLA-A", "HLA-A"), "category": "pgx", "gene": "HLA-A",
+                "value": {"marker": "HLA-A*31:01", "present": true, "call_state": "alt"},
+                "summary": "Made up.",
+                "evidence": {"level": "E2", "native": "synthetic"},
+                "confidence": {"level": "medium", "basis": "synthetic"},
+                "sensitivity": {"level": "normal"},
+            }));
+        }
         synthetic::seed_genome(
             &mut c,
             &w.rt.blobs,
@@ -169,6 +180,15 @@ async fn the_short_answer_names_the_marker_of_every_hla_row() -> R {
             "the typing stays in the full answer: {row}"
         );
     }
+
+    let env = c
+        .call_tool("get_genome_findings", json!({"profile": "alex", "gene": "HLA-A"}))
+        .await?
+        .ok();
+    let row = &env["data"]["findings"][0];
+    assert_eq!(row["category"], "pgx", "{env}");
+    assert_eq!(row["value"]["marker"]["text"], "HLA-A*31:01", "{env}");
+    assert_eq!(row["value"]["present"], true, "{env}");
 
     // only an HLA row carries it
     let env = c

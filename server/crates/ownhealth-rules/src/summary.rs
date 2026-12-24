@@ -28,7 +28,7 @@ use ownhealth_core::access::{Principal, Scopes};
 use ownhealth_core::issuer::{DocIssuer, src_label_shown};
 use ownhealth_core::records::list_records;
 use ownhealth_core::{Error, Result};
-use ownhealth_genome::{CATEGORIES, hla_call, hla_positives};
+use ownhealth_genome::{CATEGORIES, hla_call, hla_negatives, hla_positives};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -481,10 +481,11 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Result<V
             Some(typing) => format!("{typing} · {term}"),
             None => term,
         };
-        // the medicines of every file that reads this marker as positive
+        // the medicines of every file that reads this marker as positive, the file that answers first
         let mut drugs: Vec<&str> = Vec::new();
         let mut src = vec![&f["src"]];
-        for r in hla.iter().filter(|r| says(r, marker)) {
+        let others = hla.iter().filter(|r| !std::ptr::eq(*r, f) && says(r, marker));
+        for r in std::iter::once(f).chain(others) {
             for d in r["drugs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 if !drugs.contains(&d) {
                     drugs.push(d);
@@ -496,6 +497,7 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Result<V
         let mut notes: Vec<String> = Vec::new();
         if call.negative {
             notes.push(crate::drugs::conflict_text(marker, lang)?);
+            src.extend(hla_negatives(hla, &gene_of(marker), marker).map(|r| &r["src"]));
         }
         if sensitive {
             notes.push(label(l, "sensitive"));
@@ -1127,23 +1129,29 @@ mod tests {
 
     #[test]
     fn a_positive_marker_cites_every_file_whose_drugs_it_prints() {
-        let file = |src: &str, drugs: Value| {
+        // the source ids sort the other way round than the sample ids
+        let file = |src: &str, sample: &str, drugs: Value| {
             json!({
                 "id": "f_0000000000000001", "category": "hla", "gene": "HLA-B", "call_state": "alt",
                 "value": {"marker": "HLA-B*57:01", "present": true},
                 "evidence": "E1", "confidence": "high", "drugs": drugs, "src": src, "guidance_src": src,
+                "source": {"sample_id": sample},
             })
         };
-        let findings = json!({
-            "findings": [],
-            "hla_rows": [file("src_a", json!(["abacavir"])), file("src_b", json!(["abacavir", "pazopanib"]))],
-        });
-        let rows = genome_rows(&findings, &Map::new(), "en").expect("rows");
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["drugs"], json!(["abacavir", "pazopanib"]));
-        let mut src = src_list(&rows[0]["src"]);
-        src.sort();
-        assert_eq!(src, ["src_a", "src_b"]);
+        let read = |one: Value, two: Value| {
+            let findings = json!({"findings": [], "hla_rows": [one, two]});
+            let rows = genome_rows(&findings, &Map::new(), "en").expect("rows");
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            (rows[0]["drugs"].clone(), rows[0]["src"].clone())
+        };
+        let first = file("src_b", "S-1", json!(["abacavir"]));
+        let more = file("src_a", "S-2", json!(["abacavir", "pazopanib"]));
+        let both = (json!(["abacavir", "pazopanib"]), json!(["src_b", "src_a"]));
+        assert_eq!(read(first.clone(), more.clone()), both);
+        assert_eq!(read(more, first.clone()), both);
+        // a file that adds nothing is not named
+        let same = file("src_a", "S-2", json!(["abacavir"]));
+        assert_eq!(read(same, first), (json!(["abacavir"]), json!(["src_b"])));
     }
 
     #[test]

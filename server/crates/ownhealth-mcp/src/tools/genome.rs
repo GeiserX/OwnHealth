@@ -92,9 +92,10 @@ fn full(f: &Map<String, Value>) -> Value {
 }
 
 /// What an HLA row tested and whether it is there. A gene has one row per tested allele or haplotype, and only
-/// the marker tells them apart.
+/// the marker tells them apart. A file can call such a row `pgx` too.
 fn hla_result(f: &Map<String, Value>) -> Option<Value> {
-    if f.get("category").and_then(Value::as_str) != Some("hla") {
+    let text = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or_default();
+    if text("category") != "hla" && !text("gene").starts_with("HLA-") {
         return None;
     }
     let value = f.get("value")?.as_object()?;

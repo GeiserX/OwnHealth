@@ -399,9 +399,10 @@ async fn an_hla_result_about_a_disease_is_no_pharmacogene_call() -> R {
     assert_eq!(row["actionable"], false, "B*27:05 changes no CPIC guidance: {row}");
 
     // the control: the drug marker itself, once present, frames the box
-    for f in &mut found.findings {
+    for f in found.findings.iter_mut().chain(&mut found.hla_rows) {
         if f["value"]["marker"] == "HLA-B*58:01" {
-            f["value"]["present"] = json!(true);
+            f["value"] = json!({"marker": "HLA-B*58:01", "present": true});
+            f["call_state"] = json!("alt");
         }
     }
     assert_eq!(hla_b(&pgx_grid(&found, None))["actionable"], true);
@@ -444,6 +445,39 @@ async fn the_grid_names_a_withheld_gene_only_for_a_hidden_pgx_call() -> R {
     let grid = pgx_grid(&found, None);
     let tpmt = grid.iter().find(|r| r["gene"] == "TPMT").cloned().unwrap_or_default();
     assert_eq!((&tpmt["status"], &tpmt["coverage"]), (&json!("withheld"), &Value::Null));
+    Ok(())
+}
+
+/// A file whose only HLA-B result is about a disease holds no call of the pharmacogene HLA-B. A hidden one does not
+/// read as a withheld drug result, and the answer for the gene is the same with the finding shown or hidden.
+#[tokio::test]
+async fn a_disease_marker_is_no_withheld_call_and_no_call() -> R {
+    for level in ["normal", "sensitive"] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let mut facts = synthetic::alex_facts();
+        let b = fact_mut(&mut facts, "HLA-B");
+        b["id"] = json!(fact_id("hla", "HLA-B", "HLA-B*27:05"));
+        b["value"] = json!({"marker": "HLA-B*27:05", "present": true, "call_state": "alt"});
+        b["drug_guidance"] = json!([]);
+        b["evidence"]["level"] = json!("E3");
+        b["sensitivity"] = json!({"level": level, "reason": "test"});
+        e.seed(&mut c, "alex", &facts, &[]).await?;
+        let gate = Gate::new(false, false);
+        let found = list_findings_typed(&mut c, e.profile("alex"), &gate, &e4()).await?;
+        let grid = pgx_grid(&found, None);
+        let row = grid.iter().find(|r| r["gene"] == "HLA-B").cloned().unwrap_or_default();
+        assert_eq!(row["status"], "not_assessed", "{level}: {row}");
+        // at E1 the evidence level hides it too: still no drug result
+        let strict = FindingsQuery {
+            min_evidence: Some("E1"),
+            gene: Some("HLA-B"),
+            ..FindingsQuery::default()
+        };
+        let found = list_findings_typed(&mut c, e.profile("alex"), &gate, &strict).await?;
+        assert!(found.withheld_genes.is_empty(), "{level}: {:?}", found.withheld_genes);
+        assert!(!found.not_assessed.is_empty(), "{level}: the gene has no drug call");
+    }
     Ok(())
 }
 
