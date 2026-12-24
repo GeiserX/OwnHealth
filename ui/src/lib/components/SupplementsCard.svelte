@@ -5,6 +5,7 @@
 	// the person's own choice, stored as a new version of the record; the app never suggests one.
 	import { addMedicationLabel, correctRecord, documentFileUrl } from '#lib/api';
 	import type { RecordOut } from '#lib/api/types';
+	import MedIdentity from '#lib/components/MedIdentity.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
@@ -135,6 +136,7 @@
 					{/if}
 					<SourceChip label="" name={r.title} src={r.src} onopen={openSource} />
 				</div>
+				<MedIdentity record={r} />
 				{#if decision && decisionReasonOf(r.detail)}<div class="dim line">{t('med_reason')}: {decisionReasonOf(r.detail)}</div>{/if}
 				{#if canWrite}
 					<div class="p2row acts">

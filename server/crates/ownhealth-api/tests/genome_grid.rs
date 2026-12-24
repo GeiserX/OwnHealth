@@ -68,6 +68,7 @@ async fn the_grid_names_each_gene_and_the_current_medicines_it_touches() -> R {
         (&json!("found"), &json!("*1/*2"), &json!(true))
     );
     assert_eq!(cyp["meds"][0]["name"], "Omeprazole 20 mg", "{cyp}");
+    assert!(cyp["meds"][0].get("identity_conflict").is_none(), "{cyp}");
     assert!(
         cyp["meds"][0]["src"].as_str().is_some_and(|s| s.starts_with("src_")),
         "{cyp}"
@@ -77,7 +78,10 @@ async fn the_grid_names_each_gene_and_the_current_medicines_it_touches() -> R {
     for gene in ["CYP2C19", "SLCO1B1"] {
         let meds = &row(&body, gene)["meds"];
         assert!(
-            meds.as_array().is_some_and(|m| m.iter().any(|m| m["name"] == "Plavix")),
+            meds.as_array().is_some_and(|m| m.iter().any(|m| {
+                m["name"] == "Plavix"
+                    && m["identity_conflict"] == json!({"code_drug": "simvastatin", "text_drug": "clopidogrel"})
+            })),
             "{gene}: {meds}"
         );
     }

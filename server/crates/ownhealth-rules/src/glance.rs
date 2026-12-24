@@ -15,7 +15,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::engine::{Evaluation, Marker, casefold, iso, parse_date, str_of};
-use crate::medicine::med_drugs;
+use crate::medicine::{drug_identity, med_drugs};
 use crate::num::{self, num, to_f64};
 use crate::pack::{P, Pack, cpic_snapshot, int, text, truthy};
 
@@ -548,13 +548,18 @@ pub async fn build_dashboard(
                     break;
                 }
             }
-            medications.push(json!({
+            let mut chip = json!({
                 "name": med.get("name"),
                 "strength": med.get("strength"),
                 "since": med.get("started"),
                 "src": med.get("src_id"),
                 "pgx": badge,
-            }));
+            });
+            // the badge may be for the drug of either: the strip says that the two differ
+            if let Some(conflict) = drug_identity(pack, med).and_then(|id| id.conflict) {
+                chip["identity_conflict"] = json!(conflict);
+            }
+            medications.push(chip);
         }
     }
 

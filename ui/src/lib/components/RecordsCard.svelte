@@ -11,6 +11,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { errText, Loader } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
+	import MedIdentity from './MedIdentity.svelte';
 	import ManualEntry, { type EntryKind } from './ManualEntry.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { courseDates, medicationState } from '#lib/logic/meds';
@@ -125,6 +126,7 @@
 								{#each details as x, i (i)}{i ? ' · ' : ''}{#if x.mark}<span class="chip">{x.w}</span>{:else}{x.w ?? ''}{x.w && x.d ? ' ' : ''}{#if x.d}<span class="num" style="white-space:nowrap">{x.d}</span>{/if}{/if}{/each}
 							</div>
 						{/if}
+						{#if r.kind === 'medication'}<MedIdentity record={r} />{/if}
 					</div>
 					{#if canWrite}
 						<button class="btn sm" onclick={() => ((correcting = r), (adding = false), (retracting = null))} aria-haspopup="dialog">{t('me_correct')}</button>

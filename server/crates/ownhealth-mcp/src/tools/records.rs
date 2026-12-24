@@ -468,6 +468,11 @@ async fn clinical_views(
         .filter_map(|(row, ..)| row["src_id"].as_str().map(str::to_owned))
         .collect();
     let sources = sources(call.conn, &src_ids).await?;
+    // which drug each medicine is, by the rule of the drug check (`ownhealth_rules::medicine`)
+    let pack = match kind {
+        "medication" => Some(ownhealth_rules::load_pack().map_err(ownhealth_core::Error::from)?),
+        _ => None,
+    };
     let mut views = Vec::with_capacity(candidates.len());
     let mut docs = HashMap::new();
     for (row, id, shown, recorded) in candidates {
@@ -495,6 +500,12 @@ async fn clinical_views(
         });
         if !row["effective_at"].is_null() {
             view["effective_at"] = row["effective_at"].clone();
+        }
+        if let Some(id) = pack
+            .as_ref()
+            .and_then(|pack| ownhealth_rules::medicine::drug_identity(pack, &row))
+        {
+            view["fields"]["drug_identity"] = json!(id);
         }
         if let Some(document) = src.document_id {
             view["fields"]["document_id"] = json!(handle(secret, call.principal, "document", document));

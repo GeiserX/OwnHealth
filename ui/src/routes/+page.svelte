@@ -183,6 +183,7 @@
 				{#if m.pgx}
 					<span class="pgx" style="color:var(--watch);border-color:rgba(224,168,74,.5)" title={m.pgx.text}>{m.pgx.label}</span>
 				{/if}
+				{#if m.identity_conflict}<a class="chip" href="/drug-check">{t('med_id_conflict')}</a>{/if}
 				{#if !medSrc}<SourceChip label="" name={m.name} src={m.src} onopen={openSource} />{/if}
 			</span>
 		{:else}

@@ -10,3 +10,5 @@
 ### Added
 
 - Medicine records in the API have `drug_identity`: the drug that the checks read, and the two drugs when the code and the words differ. It is null when the drug table does not know the medicine (#525).
+- `list_records` gives each medicine the same `drug_identity` in `fields`, so an agent sees a code and a name that differ (#525).
+- The Supplements and Records cards show which drug a medicine is checked as, and a code and a name that differ. The dashboard and the gene grid mark such a medicine too (#525).

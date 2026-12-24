@@ -361,7 +361,7 @@
 						</div>
 						<div class="gcall">{gridCall(r, t, g.is_minor)}{#if r.actionable}<span class="sr-only"> · {t('gen_grid_act')}</span>{/if}</div>
 						{#if svNote(r, t)}<div class="gsv dim">{svNote(r, t)}</div>{/if}
-						{#if r.meds?.length}<div class="gmeds">{tf('gen_grid_on', { meds: r.meds.map((m) => m.name).join(', ') })}</div>{/if}
+						{#if r.meds?.length}<div class="gmeds">{tf('gen_grid_on', { meds: r.meds.map((m) => (m.identity_conflict ? `${m.name} (${t('med_id_conflict')})` : m.name)).join(', ') })}</div>{/if}
 					</li>
 				{/each}
 			</ul>

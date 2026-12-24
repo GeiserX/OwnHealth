@@ -235,6 +235,61 @@ async fn clinical_record_with_source(
     Ok((saved.id, saved.src_id))
 }
 
+/// `list_records` says which drug a medicine is by the rule of the drug check (#525), on the records the
+/// token can read and on no other.
+#[tokio::test]
+async fn a_listed_medicine_names_its_drug_and_a_code_that_disagrees() -> R {
+    let w = world().await?;
+    let coded = |name: &str, code: &str| json!({"name": name, "code_system": "rxnorm", "code": code});
+    let conflict = json!({"drug": "simvastatin", "conflict": {"code_drug": "simvastatin", "text_drug": "warfarin"}});
+    let plain = json!({"drug": "simvastatin", "conflict": null});
+    let mcp = w.connect(&w.tok_scopes(scopes(&["read:records"])).await?).await?;
+    let mut supplement = coded("Aldocumar", "36567");
+    supplement["kind"] = json!("supplement");
+    for (fields, want) in [
+        (coded("Aldocumar", "36567"), Some(&conflict)),
+        (supplement, Some(&conflict)),
+        (coded("Zorvexil", "36567"), Some(&plain)),
+        (json!({"name": "Zocor"}), Some(&plain)),
+        (json!({"name": "Zorvexil"}), None),
+    ] {
+        let id = clinical_record(&w, "medication", fields.clone()).await?;
+        let page = mcp
+            .call(
+                "list_records",
+                json!({"profile": "alex", "kind": "medication", "id": id}),
+            )
+            .await?
+            .ok();
+        let row = &page["data"]["records"][0];
+        assert_eq!(row["fields"].get("drug_identity"), want, "{fields}: {row}");
+    }
+    // a sensitive record stays hidden from this token, and so do both of its drugs
+    let mut hidden = coded("Plavix", "11289");
+    hidden["sensitivity"] = json!(["mental_health"]);
+    let hidden = clinical_record(&w, "medication", hidden).await?;
+    let list = json!({"profile": "alex", "kind": "medication"});
+    let page = mcp.call("list_records", list.clone()).await?.ok();
+    assert!(!page.to_string().contains("clopidogrel"), "{page}");
+    let mut one = list.clone();
+    one["id"] = json!(hidden);
+    assert_eq!(mcp.call("list_records", one).await?.err()["code"], "unknown");
+    // nor does another kind of record get the field
+    let condition = clinical_record(&w, "condition", json!({"text": "Simvastatin"})).await?;
+    let page = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "condition", "id": condition}),
+        )
+        .await?
+        .ok();
+    assert!(
+        page["data"]["records"][0]["fields"].get("drug_identity").is_none(),
+        "{page}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn undated_procedure_is_visible_only_without_a_date_filter() -> R {
     let w = world().await?;
