@@ -5145,3 +5145,189 @@ async fn a_record_that_waited_without_its_place_does_not_come_back_as_new() -> R
     }
     Ok(())
 }
+
+/// Scratch only. A finding was hidden while a release was compared. Then ClinVar has the change at its own variant.
+/// The same text runs on two commits.
+#[tokio::test]
+async fn look_at_a_change_at_the_variant_of_a_restored_finding() -> R {
+    type At = (&'static str, i64, &'static str, &'static str);
+    const C: At = ("6", 26_092_913, "G", "A");
+    const D: At = ("6", 26_091_128, "C", "G");
+    const FAR: At = ("1", 97_515_787, "A", "C");
+    #[derive(Clone, Copy, PartialEq)]
+    enum Do {
+        Cmp(Option<(At, &'static str)>),
+        Up,
+        Away,
+        Back,
+    }
+    use Do::{Away, Back, Cmp, Up};
+    let fact = |category: &str, gene: &str, at: At| {
+        let chrom = format!("chr{}", at.0);
+        let vrs = synthetic::vrs_id(&chrom, at.1, at.2, at.3);
+        json!({
+            "id": ownhealth_genome::fact_id(category, gene, &vrs), "category": category, "gene": gene,
+            "variants": [{"chrom": chrom, "pos": at.1, "ref": at.2, "alt": at.3, "vrs_id": vrs,
+                          "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+            "condition": {"name": "A made-up condition", "inheritance": "AR"},
+            "summary": "A made-up finding.", "evidence": {"level": "E1", "native": "synthetic", "clinvar_stars": 2},
+            "confidence": {"level": "high", "basis": "synthetic"}, "sensitivity": {"level": "normal"}})
+    };
+    let (plp, vus, blb) = ("Pathogenic", "Uncertain_significance", "Benign");
+    let c = |class| Cmp(Some((C, class)));
+    let d = |class| Cmp(Some((D, class)));
+    let no = Cmp(None);
+    let far = |class| Cmp(Some((FAR, class)));
+    let cases: [(&str, Vec<Do>); 14] = [
+        (
+            "moved, not hidden",
+            vec![c(blb), Up, c(blb), c(plp), c(plp), d(plp), d(plp)],
+        ),
+        (
+            "moved, hidden",
+            vec![c(blb), Up, Away, c(blb), Back, c(plp), c(plp), d(plp), d(plp)],
+        ),
+        ("new record, not hidden", vec![no, Up, no, d(plp), d(plp)]),
+        ("new record, hidden", vec![no, Up, Away, no, Back, d(plp), d(plp)]),
+        (
+            "its own record before, hidden",
+            vec![d(plp), Up, Away, no, Back, d(plp), d(plp)],
+        ),
+        (
+            "another class comes, hidden",
+            vec![no, Up, Away, no, Back, d(vus), d(vus)],
+        ),
+        ("new record, first comparison", vec![no, Up, d(plp), d(plp)]),
+        ("own record stays, first comparison", vec![d(plp), Up, d(plp), d(plp)]),
+        ("another class comes, first comparison", vec![no, Up, d(vus), d(vus)]),
+        (
+            "new record comes while hidden",
+            vec![no, Up, Away, d(plp), Back, d(plp), d(plp)],
+        ),
+        (
+            "own record stays while hidden",
+            vec![d(plp), Up, Away, d(plp), Back, d(plp), d(plp)],
+        ),
+        (
+            "number moves from far, first comparison",
+            vec![far(plp), Up, d(plp), d(plp)],
+        ),
+        (
+            "number moves from far, hidden, one release without it",
+            vec![far(plp), Up, Away, no, Back, d(plp), d(plp)],
+        ),
+        (
+            "number moves from far, hidden, one release with it",
+            vec![far(plp), Up, Away, far(plp), Back, d(plp), d(plp)],
+        ),
+    ];
+    for (what, steps) in cases {
+        for up in ["none", "this branch's older app", "last release"] {
+            let mut all = Vec::new();
+            for other in [None, Some(FAR), Some(D)] {
+                let e = env().await?;
+                let mut k = e.conn().await?;
+                let lucia = e.profile("lucia");
+                let own = fact("monogenic_pathogenic", "HFE", D);
+                let id = own["id"].as_str().unwrap_or_default().to_string();
+                let mut facts = vec![fact("monogenic_pathogenic", "HFE", C), own];
+                facts.extend(other.map(|at| fact("carrier", if at == D { "HFE" } else { "DPYD" }, at)));
+                let mut doc = synthetic::lucia_facts();
+                doc["facts"] = json!(facts);
+                e.seed(&mut k, "lucia", &doc, &[]).await?;
+                let mut day = 0;
+                for step in &steps {
+                    match *step {
+                        Cmp(record) => {
+                            day += 1;
+                            let row = record.map_or_else(
+                                || cv(("4", 1_000_800, "C", "T"), 5, plp, MULTI, "SYNTH9"),
+                                |(at, class)| cv(at, 900040, class, MULTI, "HFE"),
+                            );
+                            let name = format!("202610{day:02}");
+                            let release = write_release(e.dir.path(), &format!("{name}.vcf"), &name, &[row], false)?;
+                            clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+                        }
+                        Up => older(&mut k, up).await?,
+                        Away => {
+                            ownhealth_genome::withdrawal::withdraw(&mut k, lucia, &id, "a lab artefact", None).await?;
+                        }
+                        Back => {
+                            let open: Uuid = sqlx::query_scalar(
+                                "select id from genome_finding_withdrawal where profile_id = $1 and fact_id = $2 \
+                                 and restored_at is null",
+                            )
+                            .bind(lucia)
+                            .bind(&id)
+                            .fetch_one(&mut *k)
+                            .await?;
+                            ownhealth_genome::withdrawal::restore(&mut k, lucia, &id, open, None).await?;
+                        }
+                    }
+                }
+                let marks: bool = sqlx::query_scalar("select to_regclass('genome_event_reader') is not null")
+                    .fetch_one(&mut *k)
+                    .await?;
+                let of_guardian = if marks {
+                    "not exists (select 1 from genome_event_reader r where r.event_id = e.id and not r.minor)"
+                } else {
+                    "true"
+                };
+                let read: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "select jsonb_build_array(e.release_to, e.kind, (select string_agg(i.status, '+') from review_item i \
+                     where i.kind = 'genome_reinterpretation' and i.ref_id = e.id)) from genome_event e \
+                     where e.profile_id = $1 and not (e.sensitive or e.adult_onset or e.carrier) and {of_guardian} \
+                     and not {} order by e.release_to, e.id",
+                    ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", true)
+                )))
+                .bind(lucia)
+                .fetch_all(&mut *k)
+                .await?;
+                all.push(json!(read).to_string());
+            }
+            println!(
+                "LOOK {what} | upgrade {up} | {} | far {} | same variant {}",
+                all[0],
+                if all[1] == all[0] { "same" } else { &all[1] },
+                if all[2] == all[0] { "same" } else { &all[2] }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What an older app leaves on file. Tables that this commit does not have are left alone.
+async fn older(k: &mut PgConnection, up: &str) -> R {
+    if up == "none" {
+        return Ok(());
+    }
+    let last = up == "last release";
+    let mut all = vec![
+        (
+            "genome_event_reader",
+            "delete from genome_event where id in (select event_id from genome_event_reader where minor \
+          and exists (select 1 from genome_event_reader o where not o.minor))",
+        ),
+        ("genome_event_reader", "delete from genome_event_reader"),
+        ("clinvar_finding_baseline", "delete from clinvar_finding_baseline"),
+        ("clinvar_finding_state", "delete from clinvar_finding_state"),
+    ];
+    if last {
+        all.extend([
+            ("clinvar_carried", "update clinvar_carried set chrom = null, pos = null, ref_allele = null, alt_allele = null"),
+            ("genome_event", "update genome_event set chrom = null, pos = null, ref_allele = null, alt_allele = null, \
+              fact_id = null, created_at = (select applied_at from schema_migrations where version = 1897) - interval '1 day'"),
+            ("clinvar_withdrawn_baseline", "delete from clinvar_withdrawn_baseline"),
+        ]);
+    }
+    for (table, sql) in all {
+        let there: bool = sqlx::query_scalar("select to_regclass($1) is not null")
+            .bind(table)
+            .fetch_one(&mut *k)
+            .await?;
+        if there {
+            sqlx::query(sql).execute(&mut *k).await?;
+        }
+    }
+    Ok(())
+}
