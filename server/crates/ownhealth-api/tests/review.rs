@@ -7732,6 +7732,41 @@ async fn i560_a_document_like_a_closed_one_is_told_only_to_who_may_open_that_one
     Ok(())
 }
 
+/// Issue 560, the other way round: the later document is closed and the earlier one opens. The item would tell
+/// that the closed one reads like the open one, so it shows only to who may open both.
+#[tokio::test]
+async fn i560_a_closed_document_like_an_open_one_is_told_only_to_who_may_open_both() -> R {
+    let a = app().await?;
+    let (first, second, item) = two_alike(&a, false, false).await?;
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update document set flags = flags || '{\"sensitive\": 1}' where id = $1")
+        .bind(second)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let places = review_places(&a, &LAB_READER, second, item).await?;
+    for (document, status) in [(first, StatusCode::OK), (second, StatusCode::FORBIDDEN)] {
+        let file = format!("/documents/{document}/file");
+        assert_eq!(a.get("alex", &file).await?.0, status);
+    }
+    for (place, shown) in &places {
+        assert!(
+            !shown.to_string().contains("near_duplicate"),
+            "{place} tells that a closed document is like an open one: {shown}"
+        );
+    }
+    let (status, body) = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    for (place, shown) in review_places(&a, &SENSITIVE_READER, second, item).await? {
+        if ["list", "list of a document", "item", "export"].contains(&place.as_str()) {
+            assert!(shown.to_string().contains("near_duplicate"), "{place}: {shown}");
+        }
+    }
+    let (status, body) = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
 /// Issue 560: when the earlier document leaves the profile, the item that names it shows to nobody and counts
 /// nowhere. When it is retracted its file still opens, so the item shows and can be closed.
 #[tokio::test]
