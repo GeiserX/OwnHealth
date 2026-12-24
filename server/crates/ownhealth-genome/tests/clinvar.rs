@@ -4703,6 +4703,46 @@ async fn what_an_older_app_told_waits_when_the_next_release_omits_the_record() -
     Ok(())
 }
 
+/// A line that an older app told of a finding goes when the finding is withdrawn and comes back with it. A hidden finding
+/// of the same gene does not keep it in the list: the line was never one of a finding that is kept back (#600).
+#[tokio::test]
+async fn a_line_of_an_older_app_goes_with_its_finding() -> R {
+    for old in [LastRelease, OldApp { places: false }, OldApp { places: true }] {
+        for vcf in [false, true] {
+            let w = World {
+                vcf,
+                ..World::default()
+            };
+            let steps = [
+                Release(ONE, PLP),
+                old,
+                Away("A"),
+                Without,
+                Without,
+                Back("A"),
+                Release(ONE, PLP),
+            ];
+            let read = paired_in(w, &format!("{old:?}, vcf {vcf}"), &["A", "B"], &steps).await?;
+            let up = short(&[("2026-10-01", "upgraded_to_plp", true)]);
+            assert_eq!(
+                (in_short(&read[1]), in_short(&read[6])),
+                (up.clone(), up),
+                "{old:?}, vcf {vcf}"
+            );
+            // with a calls file and no finding or place on file, the line can be one of another call, so it stays
+            let stays = vcf && matches!(old, LastRelease);
+            for n in 2..5 {
+                assert_eq!(
+                    read[n].entries.len(),
+                    usize::from(stays),
+                    "{old:?}, vcf {vcf}, step {n}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The ways from a finding that is hidden to one that shows again, with and without an upgrade. `same` is a release that
 /// changes nothing.
 fn until_it_shows(same: Step) -> Vec<Vec<Step>> {

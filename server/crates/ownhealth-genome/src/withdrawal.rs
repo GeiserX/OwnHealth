@@ -97,6 +97,9 @@ pub fn withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
 /// as the comparison holds back a record only withdrawn findings name. Such an event leaves every reader,
 /// REST and MCP, as the finding left every other read, and comes back with a restore.
 ///
+/// An event has the flags of its finding. So an event that the minor rule lets show is not one of a finding that the
+/// rule keeps back, and such a finding does not keep it in the list: a guardian could tell from it that there is one.
+///
 /// A finding without a VariationID cites the event by site and alleles. Without a stored site (an event from
 /// before migration 1902 that no comparison has filled) the gene decides, but only in a dataset without a
 /// calls VCF: there every compared record is a finding's own variant. With a calls VCF the record may be
@@ -166,6 +169,8 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
          and gw.profile_id = {event}.profile_id and {gw_cites} and {gw_out}) \
          and not exists (select 1 from genome_finding gn where gn.dataset_id = {event}.dataset_id \
          and gn.profile_id = {event}.profile_id and gn.status in ('current', 'superseded') and {gn_cites} \
+         and ({event}.sensitive or {event}.adult_onset or {event}.carrier \
+         or not (gn.sensitive or gn.adult_onset or gn.carrier)) \
          and not {gn_out}) end",
         gw_out = withdrawn_sql("gw", param, on_file),
         gn_out = withdrawn_sql("gn", param, on_file),
