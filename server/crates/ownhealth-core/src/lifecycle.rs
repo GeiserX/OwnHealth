@@ -5,6 +5,8 @@
 //! once. `superseded_at` is set for both superseded and retracted rows: it is when the row left the
 //! current view.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sqlx::AssertSqlSafe;
@@ -125,6 +127,53 @@ pub async fn confirm_provisional(conn: &mut PgConnection, table: &str, row_id: U
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// One version of a record, and the version the caller asked about: the same one or an earlier one.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Version {
+    pub named: Uuid,
+    pub profile_id: Uuid,
+    /// The category of a result; no other table has one.
+    pub category: Option<String>,
+    pub sensitivity: Vec<String>,
+}
+
+/// These versions and every later version of each, as stored now. The table needs a `sensitivity` column.
+pub async fn versions_from(conn: &mut PgConnection, table: &str, ids: &[Uuid]) -> Result<Vec<Version>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let t = checked(table)?;
+    let category = if t == "observation" { "category" } else { "null::text" };
+    // `offset 0` keeps each step a lookup in the index on `supersedes`; a join here reads the whole table
+    Ok(sqlx::query_as(AssertSqlSafe(format!(
+        "with recursive version as ( \
+           select id as named, id, profile_id, {category} as category, sensitivity from {t} where id = any($1) \
+           union select v.named, n.id, n.profile_id, n.category, n.sensitivity from version v cross join lateral ( \
+             select id, profile_id, {category} as category, sensitivity from {t} where supersedes = v.id offset 0) n) \
+         select named, profile_id, category, sensitivity from version"
+    )))
+    .bind(ids)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Those of these versions that carry a sensitive label the caller may not read, or that a later version puts
+/// one on. A label on an earlier version closes no later one: a person took it off. `reads_sensitive` says whether
+/// the caller reads sensitive records of a category.
+pub async fn closed_versions(
+    conn: &mut PgConnection,
+    table: &str,
+    ids: &[Uuid],
+    reads_sensitive: impl Fn(Option<&str>) -> bool,
+) -> Result<HashSet<Uuid>> {
+    Ok(versions_from(conn, table, ids)
+        .await?
+        .into_iter()
+        .filter(|v| !v.sensitivity.is_empty() && !reads_sensitive(v.category.as_deref()))
+        .map(|v| v.named)
+        .collect())
 }
 
 /// Every version of a fact, oldest first, following `supersedes` both ways.

@@ -1015,6 +1015,31 @@ pub async fn get_record(conn: &mut PgConnection, kind: &str, record_id: Uuid) ->
     row.as_ref().map(pyjson::row_to_json).transpose()
 }
 
+/// Without the rows a caller who reads no sensitive record may not read because of a later version
+/// ([`lifecycle::closed_versions`]). A current row has no later version.
+async fn without_closed(
+    conn: &mut PgConnection,
+    table: &str,
+    mut rows: Vec<sqlx::postgres::PgRow>,
+    include_sensitive: bool,
+) -> Result<Vec<sqlx::postgres::PgRow>> {
+    use sqlx::Row;
+    if include_sensitive {
+        return Ok(rows);
+    }
+    let mut replaced: Vec<Uuid> = Vec::new();
+    for row in &rows {
+        if row.try_get::<&str, _>("status")? != "current" {
+            replaced.push(row.try_get("id")?);
+        }
+    }
+    let closed = lifecycle::closed_versions(conn, table, &replaced, |_| false).await?;
+    if !closed.is_empty() {
+        rows.retain(|row| row.try_get("id").is_ok_and(|id: Uuid| !closed.contains(&id)));
+    }
+    Ok(rows)
+}
+
 /// Read one version on this profile. Unavailable and sensitive versions have the same result.
 pub async fn get_record_for_profile(
     conn: &mut PgConnection,
@@ -1030,9 +1055,10 @@ pub async fn get_record_for_profile(
     .bind(record_id)
     .bind(profile_id)
     .bind(include_sensitive)
-    .fetch_optional(conn)
+    .fetch_all(&mut *conn)
     .await?;
-    row.as_ref().map(pyjson::row_to_json).transpose()
+    let row = without_closed(conn, table, row, include_sensitive).await?;
+    row.first().map(pyjson::row_to_json).transpose()
 }
 
 pub async fn record_history(conn: &mut PgConnection, kind: &str, record_id: Uuid) -> Result<Vec<Map<String, Value>>> {
@@ -1047,17 +1073,18 @@ pub async fn list_records(
     as_of: Option<DateTime<Utc>>,
     include_sensitive: bool,
 ) -> Result<Vec<Map<String, Value>>> {
+    let table = table_of(kind)?;
     let sql = format!(
-        "select * from {} where profile_id = $1 and {} and ($3 or sensitivity = '{{}}') order by recorded_at desc, id",
-        table_of(kind)?,
+        "select * from {table} where profile_id = $1 and {} and ($3 or sensitivity = '{{}}') order by recorded_at desc, id",
         lifecycle::visible_sql("", "$2")
     );
     let rows = sqlx::query(AssertSqlSafe(sql.as_str()))
         .bind(profile_id)
         .bind(as_of)
         .bind(include_sensitive)
-        .fetch_all(conn)
+        .fetch_all(&mut *conn)
         .await?;
+    let rows = without_closed(conn, table, rows, include_sensitive).await?;
     rows.iter().map(pyjson::row_to_json).collect()
 }
 
@@ -1079,8 +1106,9 @@ pub async fn list_record_versions(
     .bind(profile_id)
     .bind(as_of)
     .bind(include_sensitive)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
+    let rows = without_closed(conn, table, rows, include_sensitive).await?;
     rows.iter()
         .map(|row| {
             use sqlx::Row;

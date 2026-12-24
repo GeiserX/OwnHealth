@@ -1,0 +1,3 @@
+### Security
+
+- **A record marked sensitive later is closed in its earlier versions too.** When a later version of a lab result, a medicine or another clinical record got a sensitive label, a reader without access to sensitive data could still read the earlier version. An agent found it with `list_records`, with `search_observations` and `get_trend` for an earlier day, and with `get_source`. A person found it in the history of a record in the app. Every version up to the labelled one is now closed to that reader. When a person took the label off again, the versions after that stay open (#637).

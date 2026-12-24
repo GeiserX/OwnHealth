@@ -13,7 +13,7 @@ use ownhealth_core::access::Permission;
 use ownhealth_core::issuer::{
     self, DocIssuer, GroupsShown, document_issuers, groups_named, groups_shown_at, is_group_name, shown_groups_at,
 };
-use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
+use ownhealth_core::observations::{Observation, ObservationQuery, closed_observations, list_observations};
 use ownhealth_core::pyjson::{py_date, py_num};
 use ownhealth_core::records::list_records;
 use ownhealth_core::text::untrusted;
@@ -570,6 +570,8 @@ struct CandidateSet {
 
 async fn visible_candidates(call: &mut Call<'_>, window: Days, categories: &[&str]) -> ToolResult<CandidateSet> {
     let known = known_rows(call, window).await?;
+    let perm = call.perm()?.clone();
+    let closed = closed_observations(&mut *call.conn, &known, |scope| perm.may_read_sensitive(scope)).await?;
     let mut visible = Vec::new();
     let mut withheld = Vec::new();
     for r in known {
@@ -582,7 +584,7 @@ async fn visible_candidates(call: &mut Call<'_>, window: Days, categories: &[&st
             withheld.push((r, WithheldReason::ByScope(crate::gate::scope_label(scope))));
             continue;
         }
-        if !r.sensitivity.is_empty() && !call.perm()?.may_read_sensitive(scope) {
+        if closed.contains(&r.id) {
             withheld.push((r, WithheldReason::Sensitive));
             continue;
         }

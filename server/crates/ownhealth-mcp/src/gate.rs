@@ -10,11 +10,13 @@
 //! is off, when the minor rule withholds it, or when it belongs to another profile. Hidden facts are
 //! counted in `withheld`, never described.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
+use ownhealth_core::lifecycle::closed_versions;
+use ownhealth_core::records::KINDS;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
@@ -371,23 +373,34 @@ pub(crate) async fn hidden_reasons_for(
         }
     }
 
-    let rows: Vec<(String, Uuid, String, Vec<String>)> =
-        sqlx::query_as("select src_id, profile_id, category, sensitivity from observation where src_id = any($1)")
-            .bind(&ids)
-            .fetch_all(&mut *conn)
-            .await?;
-    for (sid, profile_id, category, sensitivity) in rows {
+    // a current row has no later version
+    let replaced = "case when status <> 'current' then id end";
+    let rows: Vec<(String, Uuid, String, Vec<String>, Option<Uuid>)> = sqlx::query_as(AssertSqlSafe(format!(
+        "select src_id, profile_id, category, sensitivity, {replaced} from observation where src_id = any($1)"
+    )))
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let earlier: Vec<Uuid> = rows.iter().filter_map(|(.., id)| *id).collect();
+    let closed = closed_versions(&mut *conn, "observation", &earlier, |category| {
+        perm.may_read_sensitive(obs_category_scope(category))
+    })
+    .await?;
+    for (sid, profile_id, category, sensitivity, earlier) in rows {
         if profile_id != pid {
             hide(&mut out, &sid, Why::Foreign);
         }
         let scope = obs_category_scope(Some(&category));
         need(&mut out, &sid, scope);
-        // gate: labels of an observation, never a relative's
-        if !sensitivity.is_empty() && !perm.may_read_sensitive(scope) {
+        // gate: labels of an observation and its later versions, never a relative's
+        if (!sensitivity.is_empty() && !perm.may_read_sensitive(scope))
+            || earlier.is_some_and(|id| closed.contains(&id))
+        {
             hide(&mut out, &sid, Why::Sensitive);
         }
     }
 
+    let sensitive_records = perm.may_read_sensitive("read:records");
     for table in RECORD_TABLES.into_iter().chain(ownhealth_core::health_log::tables()) {
         let sens = if table == "imaging_study" {
             "'{}'::text[]".into()
@@ -396,18 +409,22 @@ pub(crate) async fn hidden_reasons_for(
         } else {
             "t.sensitivity".into()
         };
-        let sql = format!("select src_id, profile_id, {sens} from {table} t where src_id = any($1)");
-        let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+        let clinical = KINDS.iter().any(|(_, t)| *t == table);
+        let replaced = if clinical { replaced } else { "null::uuid" };
+        let sql = format!("select src_id, profile_id, {sens}, {replaced} from {table} t where src_id = any($1)");
+        let rows: Vec<(String, Uuid, Vec<String>, Option<Uuid>)> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
             .bind(&ids)
             .fetch_all(&mut *conn)
             .await?;
-        for (sid, profile_id, sensitivity) in rows {
+        let earlier: Vec<Uuid> = rows.iter().filter_map(|(.., id)| *id).collect();
+        let closed = closed_versions(&mut *conn, table, &earlier, |_| sensitive_records).await?;
+        for (sid, profile_id, sensitivity, earlier) in rows {
             if profile_id != pid {
                 hide(&mut out, &sid, Why::Foreign);
             }
             need(&mut out, &sid, "read:records");
-            // gate: labels of a clinical record, never a relative's
-            if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
+            // gate: labels of a clinical record and its later versions, never a relative's
+            if (!sensitivity.is_empty() && !sensitive_records) || earlier.is_some_and(|id| closed.contains(&id)) {
                 hide(&mut out, &sid, Why::Sensitive);
             }
         }
@@ -527,7 +544,7 @@ pub(crate) async fn hidden_v2_reasons(
 ) -> Result<HashMap<String, Why>> {
     let mut hidden = hidden_reasons_for(&mut *conn, perm, policy, src_ids, true, at).await?;
     if !src_ids.is_empty() {
-        let found: std::collections::HashSet<String> = sqlx::query_scalar("select id from src where id = any($1)")
+        let found: HashSet<String> = sqlx::query_scalar("select id from src where id = any($1)")
             .bind(src_ids)
             .fetch_all(conn)
             .await?

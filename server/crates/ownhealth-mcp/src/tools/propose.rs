@@ -13,6 +13,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::access::{self, ProfileRef, live_mcp_principal, lock_own_permission};
 use ownhealth_core::documents::document_is_sensitive;
+use ownhealth_core::lifecycle::versions_from;
 use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src, resolve_src};
 use ownhealth_core::records::{
@@ -1771,20 +1772,12 @@ async fn medications_readable(call: &mut Call<'_>, ids: &[Uuid]) -> ToolResult<b
         return Ok(true);
     }
     let sensitive = call.perm()?.may_read_sensitive("read:records");
-    Ok(sqlx::query_scalar(
-        "with recursive hidden as ( \
-           select id, supersedes from medication_statement \
-           where profile_id = $1 and sensitivity <> '{}' and not $3 \
-           union select m.id, m.supersedes from medication_statement m join hidden h on m.id = h.supersedes) \
-         select not exists (select 1 from unnest($2::uuid[]) as told (id) where not exists ( \
-           select 1 from medication_statement m where m.id = told.id and m.profile_id = $1 \
-           and m.id not in (select id from hidden)))",
-    )
-    .bind(call.profile_id()?)
-    .bind(ids)
-    .bind(sensitive)
-    .fetch_one(&mut *call.conn)
-    .await?)
+    let profile = call.profile_id()?;
+    let versions = versions_from(&mut *call.conn, "medication_statement", ids).await?;
+    Ok(ids.iter().all(|id| versions.iter().any(|v| v.named == *id))
+        && versions
+            .iter()
+            .all(|v| v.profile_id == profile && (sensitive || v.sensitivity.is_empty())))
 }
 
 /// Whether the caller may read this document and each of these pages of it.

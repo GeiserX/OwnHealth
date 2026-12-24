@@ -1,7 +1,7 @@
 //! The parts of `normalize/__init__.py` that read or write the database: `normalize_row` with its
 //! duplicate check, household aliases, `rederive` and its job.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
@@ -9,6 +9,7 @@ use ownhealth_core::acceptance::Check;
 use ownhealth_core::access::Permission;
 use ownhealth_core::fhir::{Received, ValuePart, sent_ucum};
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_core::lifecycle::versions_from;
 use ownhealth_core::lock_set::LockSet;
 pub use ownhealth_core::observations::{BoundsSource, RefBasis};
 use ownhealth_core::observations::{
@@ -614,39 +615,40 @@ pub async fn unreadable_observations<R: ResultReader>(
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    type Version = (Uuid, Uuid, String, Vec<String>, Option<Uuid>);
-    let versions: Vec<Version> = sqlx::query_as(
-        "with recursive version as ( \
-           select o.id as named, o.id, o.profile_id, o.category, o.sensitivity, \
-             case when d.profile_id is distinct from o.profile_id then d.id end as moved_file \
-           from observation o left join src s on s.id = o.src_id \
-             left join document d on d.id = coalesce(o.document_id, s.document_id) where o.id = any($1) \
-           union select v.named, o.id, o.profile_id, o.category, o.sensitivity, v.moved_file \
-           from observation o join version v on o.supersedes = v.id) \
-         select named, profile_id, category, sensitivity, moved_file from version",
+    let versions = versions_from(&mut *conn, "observation", ids).await?;
+    let known: HashSet<Uuid> = versions.iter().map(|v| v.named).collect();
+    let mut unreadable: HashSet<Uuid> = ids.iter().copied().filter(|id| !known.contains(id)).collect();
+    unreadable.extend(
+        versions
+            .iter()
+            .filter(|v| {
+                v.profile_id != reader.profile_id()
+                    || !may_compare(reader, v.category.as_deref().unwrap_or_default(), &v.sensitivity)
+            })
+            .map(|v| v.named),
+    );
+    let moved: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "select o.id, d.id from observation o left join src s on s.id = o.src_id \
+           join document d on d.id = coalesce(o.document_id, s.document_id) \
+         where o.id = any($1) and d.profile_id is distinct from o.profile_id",
     )
     .bind(ids)
     .fetch_all(&mut *conn)
     .await?;
-    let known: HashSet<Uuid> = versions.iter().map(|(named, ..)| *named).collect();
-    let mut unreadable: HashSet<Uuid> = ids.iter().copied().filter(|id| !known.contains(id)).collect();
-    let moved: HashSet<Uuid> = versions.iter().filter_map(|(.., file)| *file).collect();
-    let mut closed = HashSet::new();
-    for file in moved {
-        if !reader.opens_moved_file(&mut *conn, file).await? {
-            closed.insert(file);
+    let mut opened: HashMap<Uuid, bool> = HashMap::new();
+    for (result, file) in moved {
+        let opens = match opened.get(&file) {
+            Some(opens) => *opens,
+            None => {
+                let opens = reader.opens_moved_file(&mut *conn, file).await?;
+                opened.insert(file, opens);
+                opens
+            }
+        };
+        if !opens {
+            unreadable.insert(result);
         }
     }
-    unreadable.extend(
-        versions
-            .into_iter()
-            .filter(|(_, profile, category, sensitivity, moved_file)| {
-                moved_file.is_some_and(|file| closed.contains(&file))
-                    || *profile != reader.profile_id()
-                    || !may_compare(reader, category, sensitivity)
-            })
-            .map(|(named, ..)| named),
-    );
     Ok(unreadable)
 }
 
