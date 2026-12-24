@@ -26,7 +26,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -40,6 +40,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::blocking;
+use crate::clinvar_older::{self, Older};
 use crate::sensitive::{acmg_sf_genes, carrier_spans_overlapping, is_sensitive_gene, norm_chrom, sensitive_gene_at};
 use crate::vcf::{MAX_LINE, Record};
 
@@ -370,13 +371,13 @@ pub fn trim_alleles(reference: &str, alt: &str) -> (String, String) {
     )
 }
 
-fn bad_file(what: &str, message: impl std::fmt::Display) -> Error {
+pub(crate) fn bad_file(what: &str, message: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("{what}: {message}"))
 }
 
 /// A gzipped file or plain text. ClinVar ships `clinvar.vcf.gz` bgzipped, which is a run of gzip
 /// members; a copy compressed again with plain `gzip` is one member. The multi-member reader reads both.
-fn open_text(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
+pub(crate) fn open_text(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
     text_reader(File::open(path)?)
 }
 
@@ -883,8 +884,18 @@ impl ToldBefore {
     }
 }
 
-/// Stands for a record whose number is not known. ClinVar numbers begin at 1.
-const ANY_RECORD: i64 = 0;
+/// The row of a record that counts for all findings together: one at the variant of a finding comes first.
+fn row_of_all<'c>(rows: &[&'c Carried], naming: &[&FactSite]) -> Option<&'c Carried> {
+    pick(rows, |c| {
+        let place = c.place();
+        let named = naming.iter().any(|s| s.names(c, &place));
+        Some(match (naming.iter().any(|s| s.is_at(&place) && !s.withdrawn), named) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+        })
+    })
+}
 
 /// The comparison of the findings that show, without what is known of a finding that the minor rule keeps back
 /// (#600). It runs for a person of every age. A finding that is kept back is compared alone, so that nothing of
@@ -897,17 +908,17 @@ struct Apart<'a> {
     /// The genome has a calls VCF: its records are there whatever the findings are.
     vcf: bool,
     /// The records of the last release compared, with their places.
-    carried: &'a HashMap<i64, BaselineRow>,
+    carried: HashMap<i64, BaselineRow>,
     first_run: bool,
-    /// The last comparison was made by an app that kept no waiting class per finding. What it stored for all findings
-    /// together can come from any of them, so only what the finding itself shows counts ([`Apart::evidence`]).
+    /// An older app compared last. The release itself says what it had ([`Apart::take_older`]), and the changes on file
+    /// say what was told of it ([`Apart::evidence`]).
     rebuild: bool,
     prev_date: Option<NaiveDate>,
     waiting: HashMap<(String, i64), BaselineRow>,
     next: HashMap<(String, i64), BaselineRow>,
     told_before: Vec<ToldBefore>,
-    /// The findings that were ever withdrawn, and those of them that may have been at the last comparison.
-    ever_withdrawn: HashSet<String>,
+    /// The findings that an older app withdrew and that may have been withdrawn at its last comparison. No release says
+    /// which class such a finding had when it was withdrawn.
     unsettled: HashSet<String>,
 }
 
@@ -980,18 +991,6 @@ impl<'a> Apart<'a> {
     /// What was known before of the record for this group, and whether it waited. None: the last release had no such
     /// record, or this is the first comparison.
     fn baseline(&self, group: &[&FactSite], vid: i64) -> Option<(BaselineRow, bool)> {
-        if self.rebuild {
-            let any = |ids: &HashSet<String>| group.iter().any(|s| ids.contains(&s.fact_id));
-            if !any(&self.unsettled)
-                && let Some(b) = self.last_class(group, vid)
-            {
-                return Some((b.clone(), false));
-            }
-            if self.vcf && !any(&self.ever_withdrawn) {
-                return None;
-            }
-            return Some((self.evidence(group, vid), true));
-        }
         // A finding without a waiting class was compared last time, and then nothing waits for the group.
         let waiting: Option<Vec<&BaselineRow>> = group
             .iter()
@@ -1000,16 +999,51 @@ impl<'a> Apart<'a> {
         if let Some(newest) = waiting.and_then(|rows| rows.into_iter().max_by_key(|b| b.release_date)) {
             return Some((newest.clone(), true));
         }
-        if let Some(b) = self.last_class(group, vid) {
-            return Some((b.clone(), false));
+        self.last_class(group, vid).map(|b| (b.clone(), false))
+    }
+
+    /// Take the release that an older app compared last, as if this version had compared it: the row of each record that
+    /// counts for the findings that show, and the class of each finding kept back that has another row. `rows`: its
+    /// records at the alleles of the person.
+    fn take_older(&mut self, rows: &[Carried], date: NaiveDate) {
+        let mut rows_of: HashMap<i64, Vec<&Carried>> = HashMap::new();
+        for c in rows {
+            rows_of.entry(c.variation_id).or_default().push(c);
         }
-        let unknown = |s: &&FactSite| self.waiting.contains_key(&(s.fact_id.clone(), ANY_RECORD));
-        (!group.is_empty() && group.iter().all(unknown)).then(|| (BaselineRow::facts(), true))
+        self.carried.clear();
+        for (vid, rows) in &rows_of {
+            let naming = self.naming(rows);
+            let shown = self.row_shown(rows, &naming);
+            let Some(kept) = shown.or_else(|| row_of_all(rows, &naming)) else {
+                continue;
+            };
+            for s in naming.iter().filter(|s| s.kept_back()) {
+                if let Some(own) = self.row_alone(rows, &naming, s)
+                    && !std::ptr::eq(own, kept)
+                {
+                    self.waiting
+                        .insert((s.fact_id.clone(), *vid), BaselineRow::of(own, date));
+                }
+            }
+            self.carried.insert(*vid, BaselineRow::of(kept, date));
+        }
+        let sites: &'a [FactSite] = self.sites;
+        for s in sites.iter().filter(|s| self.unsettled.contains(&s.fact_id)) {
+            let own: Vec<&FactSite> = sites.iter().filter(|o| o.fact_id == s.fact_id).collect();
+            let mut vids: BTreeSet<i64> = self.told_before.iter().map(|e| e.variation_id).collect();
+            vids.retain(|vid| self.evidence(&own, *vid).significance != FACTS_BASELINE);
+            let named = |c: &&Carried| s.names(c, &c.place());
+            vids.extend(rows.iter().filter(named).map(|c| c.variation_id));
+            for vid in vids {
+                let told = self.evidence(&own, vid);
+                self.waiting.insert((s.fact_id.clone(), vid), told);
+            }
+        }
+        self.next = self.waiting.clone();
     }
 
     fn wait(&mut self, group: &[&FactSite], vid: i64, row: &BaselineRow) {
         for s in group {
-            self.next.remove(&(s.fact_id.clone(), ANY_RECORD));
             self.next.insert((s.fact_id.clone(), vid), row.clone());
         }
     }
@@ -1043,6 +1077,20 @@ impl<'a> Apart<'a> {
         })
     }
 
+    /// The row of a record that counts for one finding kept back.
+    fn row_alone<'c>(&self, rows: &[&'c Carried], naming: &[&FactSite], s: &FactSite) -> Option<&'c Carried> {
+        pick(rows, |c| {
+            let place = c.place();
+            let mut named = naming
+                .iter()
+                .filter(|o| o.fact_id == s.fact_id && o.names(c, &place))
+                .peekable();
+            let any = named.peek().is_some();
+            let cited = named.any(|o| o.is_at(&place));
+            (cited || (self.vcf && any)).then_some(u8::from(!cited))
+        })
+    }
+
     /// Compare the rows of one record in this release. Also gives the row that counts for the findings that show.
     fn compare<'c>(&mut self, run: &Run<'_>, rows: &[&'c Carried], today: NaiveDate) -> Option<(&'c Carried, Told)> {
         let naming = self.naming(rows);
@@ -1063,13 +1111,7 @@ impl<'a> Apart<'a> {
                 continue;
             }
             let own = |o: &FactSite| o.fact_id == s.fact_id;
-            let vcf = self.vcf;
-            let row = pick(rows, |c| {
-                let (place, group) = (c.place(), of(c, &own));
-                let cited = group.iter().any(|o| o.is_at(&place));
-                (cited || (vcf && !group.is_empty())).then_some(u8::from(!cited))
-            });
-            let Some(c) = row else {
+            let Some(c) = self.row_alone(rows, &naming, s) else {
                 continue;
             };
             let change = self.compare_group(run, c, &of(c, &own));
@@ -1106,7 +1148,6 @@ impl<'a> Apart<'a> {
         }
         for s in group {
             self.next.remove(&(s.fact_id.clone(), vid));
-            self.next.remove(&(s.fact_id.clone(), ANY_RECORD));
         }
         let active: Vec<&FactSite> = group.iter().copied().filter(|s| !s.withdrawn).collect();
         let (row, waited) = baseline.map_or((None, false), |(b, waited)| (Some(b), waited));
@@ -1139,33 +1180,26 @@ impl<'a> Apart<'a> {
     /// release has its records.
     fn keep_omitted(&mut self, places: &HashMap<i64, Vec<Site>>) {
         // the class of the last release waits for a withdrawn finding only
-        let (sites, last) = (self.sites, self.prev_date);
+        let (sites, last, unsettled) = (self.sites, self.prev_date, &self.unsettled);
         self.next.retain(|(id, vid), b| {
-            places.contains_key(vid) || !b.is_of(last) || sites.iter().any(|s| s.fact_id == *id && s.withdrawn)
+            // What an older app told of a finding restored since waits too: without it the same class is told again. If
+            // nothing was told, the finding is as any other, and its record left.
+            let waits = if unsettled.contains(id) {
+                b.significance != FACTS_BASELINE
+            } else {
+                !b.is_of(last)
+            };
+            places.contains_key(vid) || waits || sites.iter().any(|s| s.fact_id == *id && s.withdrawn)
         });
         let mut vids: BTreeSet<i64> = self.sites.iter().filter_map(|s| s.variation_id).collect();
         vids.extend(self.carried.keys());
-        if self.rebuild {
-            vids.extend(self.told_before.iter().map(|e| e.variation_id));
-        }
         for vid in vids {
             let last = self.carried.get(&vid).and_then(BaselineRow::place);
-            // a change that is kept back says nothing of a finding that shows, not even that the record was known
-            let told_of = |s: &FactSite| {
-                self.rebuild
-                    && self.told_before.iter().any(|e| {
-                        e.variation_id == vid
-                            && e.fact_id.as_deref() == Some(s.fact_id.as_str())
-                            && (s.kept_back() || !e.kept_back)
-                    })
-            };
             let sites: &'a [FactSite] = self.sites;
             let named: Vec<&'a FactSite> = sites
                 .iter()
                 .filter(|s| {
-                    s.variation_id == Some(vid)
-                        || last.as_ref().is_some_and(|p| s.key == p.0 && s.alleles == p.1)
-                        || told_of(s)
+                    s.variation_id == Some(vid) || last.as_ref().is_some_and(|p| s.key == p.0 && s.alleles == p.1)
                 })
                 .collect();
             for group in Self::groups(&named) {
@@ -1175,52 +1209,16 @@ impl<'a> Apart<'a> {
                     .flatten()
                     .any(|place| self.brings(&group, place));
                 let kept = group.iter().any(|s| self.next.contains_key(&(s.fact_id.clone(), vid)));
-                // After an older app nobody can say whether a finding restored since was compared while it was withdrawn.
-                // What was told of it counts then too: without it the same class is told again, or a downgrade has no
-                // alert.
-                let restored = self.rebuild && group.iter().any(|s| self.unsettled.contains(&s.fact_id));
-                if there || kept || !(restored || group.iter().all(|s| s.withdrawn)) {
+                if there || kept || !group.iter().all(|s| s.withdrawn) {
                     continue;
                 }
-                let row = if self.first_run || self.rebuild {
-                    let told = self.evidence(&group, vid);
-                    let nothing = told.significance == FACTS_BASELINE;
-                    // a restored finding of which nothing was told is as any other: its record left
-                    (!nothing || group.iter().all(|s| s.withdrawn)).then_some(told)
+                let row = if self.first_run {
+                    Some(BaselineRow::facts())
                 } else {
                     self.last_class(&group, vid).cloned()
                 };
                 if let Some(row) = row {
                     self.wait(&group, vid, &row);
-                }
-            }
-        }
-        if self.rebuild {
-            self.keep_unknown();
-        }
-    }
-
-    /// An older app compared last, this release omits the record of a withdrawn finding, and the finding does not say
-    /// which record that is. Whether ClinVar had one before is not known, so a later one is not new: it is compared with
-    /// the genome file. A record that was told, and that can be the one of the finding, waits with the class that was
-    /// told, so the same class is not told again and a later one is.
-    fn keep_unknown(&mut self) {
-        let sites: &'a [FactSite] = self.sites;
-        for s in sites.iter().filter(|s| s.alt_called) {
-            let here: Vec<&FactSite> = sites
-                .iter()
-                .filter(|o| o.key == s.key && o.alleles == s.alleles && o.kept_back() == s.kept_back())
-                .filter(|o| !s.kept_back() || o.fact_id == s.fact_id)
-                .collect();
-            let numbered = here.iter().any(|o| o.variation_id.is_some());
-            let known = self.next.keys().any(|(id, _)| *id == s.fact_id);
-            if !numbered && !known && here.iter().all(|o| o.withdrawn) {
-                self.next.insert((s.fact_id.clone(), ANY_RECORD), BaselineRow::facts());
-                let told = self.told_before.iter().filter(|e| {
-                    !s.kept_back() && !e.kept_back && e.fact_id.is_none() && e.place().is_none() && !e.of_no_finding
-                });
-                for (vid, row) in told.filter_map(|e| Some((e.variation_id, e.row()?))) {
-                    self.next.insert((s.fact_id.clone(), vid), row);
                 }
             }
         }
@@ -1417,25 +1415,29 @@ struct DatasetRow {
 /// transaction per dataset. The minor rule counts age with `access::majority` on `access::today`, as
 /// every other minor check does.
 pub async fn diff_release(pool: &PgPool, blobs: &BlobStore, release: &Path) -> Result<DiffReport> {
-    diff_release_in(pool, blobs, release, None).await
+    let older = clinvar_older::beside(pool, release, None).await?;
+    diff_release_in(pool, blobs, release, None, &older).await
+}
+
+/// Read a release to its end, and give its date.
+pub(crate) fn whole_release(path: &Path) -> Result<NaiveDate> {
+    let mut past_the_end = FactAlleles::new(vec![((u8::MAX, i64::MAX), String::new(), String::new())]);
+    carried_records(path, &mut past_the_end).map(|(date, _)| date)
 }
 
 /// [`diff_release`] for the genomes of one household only (its weekly ClinVar source), or of every
-/// household when `household` is None.
+/// household when `household` is None. `older`: the releases that an older app compared last ([`clinvar_older`]).
 pub async fn diff_release_in(
     pool: &PgPool,
     blobs: &BlobStore,
     release: &Path,
     household: Option<Uuid>,
+    older: &Older,
 ) -> Result<DiffReport> {
     // Read the whole release once first: a release that is truncated, corrupt or out of order stops
     // the run before any dataset is compared, so it is never reported as a broken genome.
     let path = release.to_path_buf();
-    let date = blocking(move || {
-        let mut past_the_end = FactAlleles::new(vec![((u8::MAX, i64::MAX), String::new(), String::new())]);
-        carried_records(&path, &mut past_the_end).map(|(date, _)| date)
-    })
-    .await?;
+    let date = blocking(move || whole_release(&path)).await?;
     let mut conn = pool.acquire().await?;
     let datasets: Vec<DatasetRow> = sqlx::query_as(
         "select d.id, d.profile_id, p.household_id, p.slug, d.document_id, d.assay, d.db_versions, encode(d.vcf_blob, 'hex') as vcf \
@@ -1451,12 +1453,28 @@ pub async fn diff_release_in(
     drop(conn);
     let mut reports = Vec::new();
     for ds in datasets {
-        reports.push(diff_dataset(pool, blobs, release, date, &ds).await?);
+        reports.push(diff_dataset(pool, blobs, release, date, &ds, older).await?);
     }
     Ok(DiffReport {
         release: date,
         datasets: reports,
     })
+}
+
+/// Leave a dataset as it is until the release that an older app compared last is at hand: its history, its alerts and the
+/// release it was compared with do not change. The word and the time are the same whatever the cause.
+async fn wait_for_older(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    ds: &DatasetRow,
+    mut report: DatasetReport,
+) -> Result<DatasetReport> {
+    sqlx::query("update genome_dataset set clinvar_state = 'awaiting_comparison', clinvar_error = null where id = $1")
+        .bind(ds.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    report.skipped = Some(clinvar_older::WAITS);
+    Ok(report)
 }
 
 /// What the comparison of the findings that show ([`Apart`]) needs from the store.
@@ -1465,29 +1483,22 @@ async fn load_apart<'a>(
     ds: &DatasetRow,
     prev_date: Option<NaiveDate>,
     sites: &'a [FactSite],
-    carried: &'a HashMap<i64, BaselineRow>,
+    carried: &HashMap<i64, BaselineRow>,
+    older: Option<&[Carried]>,
 ) -> Result<Apart<'a>> {
-    let written: bool = sqlx::query_scalar(
-        "select exists (select 1 from clinvar_finding_state where dataset_id = $1 and release_date = $2)",
-    )
-    .bind(ds.id)
-    .bind(prev_date)
-    .fetch_one(&mut *conn)
-    .await?;
     let mut apart = Apart {
         sites,
         vcf: ds.vcf.is_some(),
-        carried,
+        carried: carried.clone(),
         first_run: prev_date.is_none(),
-        rebuild: prev_date.is_some() && !written,
+        rebuild: older.is_some(),
         prev_date,
         waiting: HashMap::new(),
         next: HashMap::new(),
         told_before: Vec::new(),
-        ever_withdrawn: HashSet::new(),
         unsettled: HashSet::new(),
     };
-    if !apart.rebuild {
+    let (Some(older), Some(prev_date)) = (older, prev_date) else {
         type WaitingRow = (String, i64, String, i16, Option<NaiveDate>);
         let rows: Vec<WaitingRow> = sqlx::query_as(
             "select fact_id, variation_id, significance, stars, release_date from clinvar_finding_baseline \
@@ -1507,7 +1518,7 @@ async fn load_apart<'a>(
         }
         apart.next = apart.waiting.clone();
         return Ok(apart);
-    }
+    };
     apart.told_before = sqlx::query_as(
         "select coalesce(e.fact_id, e.old ->> 'fact_id') as fact_id, e.variation_id, \
          e.new ->> 'significance' as significance, (e.new ->> 'stars')::smallint as stars, e.release_to, \
@@ -1522,21 +1533,19 @@ async fn load_apart<'a>(
     .bind(ds.id)
     .fetch_all(&mut *conn)
     .await?;
-    // A comparison never runs before the day of its release, so a finding restored before that day was compared then.
-    let withdrawn: Vec<(String, bool)> = sqlx::query_as(
-        "select fact_id, bool_or(restored_at is null or (restored_at at time zone 'utc')::date >= $2) \
-         from genome_finding_withdrawal where profile_id = $1 group by fact_id",
+    // A finding withdrawn by this version was compared last before that. One that an older app withdrew may have been
+    // withdrawn then: a comparison never runs before the day of its release, so one restored before that day was not.
+    let unsettled: Vec<String> = sqlx::query_scalar(
+        "select distinct fact_id from genome_finding_withdrawal where profile_id = $1 \
+         and withdrawn_at < (select applied_at from schema_migrations where version = 1906) \
+         and (restored_at is null or (restored_at at time zone 'utc')::date >= $2)",
     )
     .bind(ds.profile_id)
     .bind(prev_date)
     .fetch_all(&mut *conn)
     .await?;
-    for (fact_id, unsettled) in withdrawn {
-        if unsettled {
-            apart.unsettled.insert(fact_id.clone());
-        }
-        apart.ever_withdrawn.insert(fact_id);
-    }
+    apart.unsettled.extend(unsettled);
+    apart.take_older(older, prev_date);
     Ok(apart)
 }
 
@@ -1596,6 +1605,7 @@ async fn diff_dataset(
     release: &Path,
     date: NaiveDate,
     ds: &DatasetRow,
+    older: &Older,
 ) -> Result<DatasetReport> {
     let mut report = DatasetReport {
         dataset_id: ds.id,
@@ -1658,6 +1668,17 @@ async fn diff_dataset(
         report.skipped = Some("older_than_genome_file");
         return Ok(report);
     }
+    // After an older app the release that it compared last is read again. Which app compared last decides that, never what
+    // the file holds, so that the wait says nothing of a finding.
+    let mut again: Option<(PathBuf, NaiveDate)> = None;
+    if let Some(prev) = prev_date
+        && clinvar_older::is_older(&mut tx, ds.id, prev).await?
+    {
+        let Some(path) = older.get(&prev) else {
+            return wait_for_older(tx, ds, report).await;
+        };
+        again = Some((path.clone(), prev));
+    }
     let basis = if ds.vcf.is_some() { "vcf" } else { "facts_only" };
     let profile = get_profile(&mut tx, ds.profile_id)
         .await?
@@ -1675,42 +1696,53 @@ async fn diff_dataset(
     let rel = release.to_path_buf();
     // The outer error is the release's and stops the run; the inner one is this dataset's calls VCF,
     // which must not stop the other datasets.
-    let read = blocking(move || -> Result<Result<Vec<Carried>>> {
+    type Read = (Vec<Carried>, Option<Vec<Carried>>);
+    let read = blocking(move || -> Result<Result<Read>> {
         // read in place, front to back: a sealed VCF is decrypted as it is read, never copied to disk.
         // Opened here, off the runtime: a plain VCF of an older install is hashed once when it opens.
-        let vcf_calls: Result<Option<BlobReader>> = vcf
-            .as_ref()
-            .map(|sha| store.open_seek(owner, sha).map_err(|e| bad_file(&label, e)))
-            .transpose();
-        let calls = match vcf_calls {
-            Ok(c) => c,
+        let of_person = |rel: &Path, date: NaiveDate| -> Result<Result<Vec<Carried>>> {
+            let vcf_calls: Result<Option<BlobReader>> = vcf
+                .as_ref()
+                .map(|sha| store.open_seek(owner, sha).map_err(|e| bad_file(&label, e)))
+                .transpose();
+            let calls = match vcf_calls {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
+            };
+            let person: Box<dyn Alleles> = match calls.map(|r| VcfAlleles::from_reader(r, &label)).transpose() {
+                Ok(Some(v)) => Box::new(v),
+                Ok(None) => Box::new(FactAlleles::new(fact_alleles.clone())),
+                Err(e) => return Ok(Err(e)),
+            };
+            let mut person = Watched {
+                inner: person,
+                failed: false,
+            };
+            match carried_records(rel, &mut person) {
+                Ok((seen, carried)) if seen == date => Ok(Ok(carried)),
+                // A local release replaced while the run read it: stop rather than file the new
+                // release's records under the old date.
+                Ok((seen, _)) => Err(bad_file(
+                    &rel.file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    format!("the release changed during the run ({seen} instead of {date})"),
+                )),
+                Err(e) if person.failed => Ok(Err(e)),
+                Err(e) => Err(e),
+            }
+        };
+        let carried = match of_person(&rel, date)? {
+            Ok(carried) => carried,
             Err(e) => return Ok(Err(e)),
         };
-        let person: Box<dyn Alleles> = match calls.map(|r| VcfAlleles::from_reader(r, &label)).transpose() {
-            Ok(Some(v)) => Box::new(v),
-            Ok(None) => Box::new(FactAlleles::new(fact_alleles)),
-            Err(e) => return Ok(Err(e)),
+        let Some((path, prev)) = again else {
+            return Ok(Ok((carried, None)));
         };
-        let mut person = Watched {
-            inner: person,
-            failed: false,
-        };
-        match carried_records(&rel, &mut person) {
-            Ok((seen, carried)) if seen == date => Ok(Ok(carried)),
-            // A local release replaced while the run read it: stop rather than file the new
-            // release's records under the old date.
-            Ok((seen, _)) => Err(bad_file(
-                &rel.file_name()
-                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                format!("the release changed during the run ({seen} instead of {date})"),
-            )),
-            Err(e) if person.failed => Ok(Err(e)),
-            Err(e) => Err(e),
-        }
+        Ok(of_person(&path, prev)?.map(|older| (carried, Some(older))))
     })
     .await?;
-    let carried = match read {
-        Ok(carried) => carried,
+    let (carried, again) = match read {
+        Ok(read) => read,
         // Retain any earlier successful clinvar_compared release and carried snapshot, but record
         // that this dataset failed against this release so the status is visible and backfill does
         // not loop on the same release.
@@ -1733,6 +1765,11 @@ async fn diff_dataset(
             return Ok(report);
         }
     };
+    if let Some(rebuilt) = &again
+        && !clinvar_older::fits(&mut tx, ds.id, ds.vcf.is_some(), rebuilt).await?
+    {
+        return wait_for_older(tx, ds, report).await;
+    }
     report.carried = carried.len();
 
     type CarriedRow = (
@@ -1819,7 +1856,7 @@ async fn diff_dataset(
         facts_release: facts_release.as_deref(),
         prev_date,
     };
-    let mut apart = load_apart(&mut tx, ds, prev_date, &sites, &prev_carried).await?;
+    let mut apart = load_apart(&mut tx, ds, prev_date, &sites, &prev_carried, again.as_deref()).await?;
     // Where the release has each record. It can have one more than once.
     let mut places: HashMap<i64, Vec<Site>> = HashMap::new();
     // Each carried record in this release: the dataset's current ClinVar classification.
@@ -1836,17 +1873,7 @@ async fn diff_dataset(
         };
         places.insert(first.variation_id, rows.iter().map(|c| c.place()).collect());
         let naming = apart.naming(&rows);
-        // The row that counts for all findings together: one at the variant of a finding comes first.
-        let all_row = pick(&rows, |c| {
-            let place = c.place();
-            let named = naming.iter().any(|s| s.names(c, &place));
-            Some(match (naming.iter().any(|s| s.is_at(&place) && !s.withdrawn), named) {
-                (true, _) => 0,
-                (false, true) => 1,
-                (false, false) => 2,
-            })
-        });
-        let c = all_row.unwrap_or(first);
+        let c = row_of_all(&rows, &naming).unwrap_or(first);
         let place: Site = c.place();
         // Always record this release's actual classification in `clinvar_carried`: of several rows, the one that
         // counts for the findings that show, so it says nothing of one that is kept back.
@@ -2187,6 +2214,63 @@ async fn diff_dataset(
     .await?;
     tx.commit().await?;
     Ok(report)
+}
+
+/// The lines that a finding of `raised` leaves to another finding, with what changes in `old`. An older app named one
+/// finding in a line, the first of those at the variant. When that one is withheld from now on, a line that was told
+/// stays for a finding of the same variant that shows, with its date and its alert (#600). The class of a first
+/// comparison is the one of the genome file, so such a line stays only for a finding that has that class there.
+pub(crate) async fn left_to_shown(conn: &mut PgConnection, raised: &[Uuid]) -> Result<Vec<(Uuid, Value)>> {
+    if raised.is_empty() {
+        return Ok(Vec::new());
+    }
+    type Line = (Uuid, Uuid, i64, String, sqlx::types::Json<Value>);
+    let lines: Vec<Line> = sqlx::query_as(
+        "select e.id, e.dataset_id, e.variation_id, f.fact_id, e.old from genome_event e join genome_finding f \
+         on f.dataset_id = e.dataset_id and f.fact_id = e.old ->> 'fact_id' where f.id = any($1) \
+         and e.fact_id is null and not (e.sensitive or e.adult_onset or e.carrier) order by e.id",
+    )
+    .bind(raised)
+    .fetch_all(&mut *conn)
+    .await?;
+    let withheld: HashSet<(Uuid, String)> =
+        sqlx::query_as("select dataset_id, fact_id from genome_finding where id = any($1)")
+            .bind(raised)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+    let mut files: HashMap<Uuid, Vec<FactSite>> = HashMap::new();
+    let mut out = Vec::new();
+    for (line, dataset, vid, named, old) in lines {
+        if let std::collections::hash_map::Entry::Vacant(file) = files.entry(dataset) {
+            file.insert(fact_sites(&mut *conn, dataset).await?);
+        }
+        let sites = files.get(&dataset).map(Vec::as_slice).unwrap_or_default();
+        let own: Vec<&FactSite> = sites.iter().filter(|s| s.fact_id == named).collect();
+        // With more than one variant and no number, nothing says which of them the line is about. Then it stays for a
+        // finding at any of them: nothing proves that it was of the withheld one alone.
+        let cited = own.iter().any(|s| s.variation_id == Some(vid));
+        let about = |s: &FactSite| {
+            let mut own = own.iter().filter(|o| !cited || o.variation_id == Some(vid));
+            own.any(|o| o.key == s.key && o.alleles == s.alleles)
+        };
+        let first = old.0.get("significance").is_none();
+        let heir = sites
+            .iter()
+            .filter(|s| !s.kept_back() && !withheld.contains(&(dataset, s.fact_id.clone())))
+            .filter(|s| s.variation_id == Some(vid) || about(s))
+            .filter(|s| s.plp || !first)
+            .min_by_key(|s| !s.plp);
+        if let Some(heir) = heir {
+            let mut now = json!({"fact_id": heir.fact_id});
+            if first {
+                now["stars"] = json!(heir.stars);
+            }
+            out.push((line, now));
+        }
+    }
+    Ok(out)
 }
 
 /// The open alerts of events that became sensitive after they were raised say what a new one would: a withheld
