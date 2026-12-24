@@ -1370,6 +1370,33 @@ pub async fn supersede(
     reason: &str,
     link: LinkChange,
 ) -> Result<Committed> {
+    replace(conn, old_id, new, src, accepted_by, reason, link, false).await
+}
+
+/// An update of a relative from its source. The new version keeps the link and the sensitive labels of the old one and
+/// adds its own labels (`lifecycle::labels_kept`). Only a correction by a person takes a label off.
+pub async fn supersede_from_source(
+    conn: &mut PgConnection,
+    old_id: Uuid,
+    new: &MemberIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    reason: &str,
+) -> Result<Committed> {
+    replace(conn, old_id, new, src, accepted_by, reason, LinkChange::Keep, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replace(
+    conn: &mut PgConnection,
+    old_id: Uuid,
+    new: &MemberIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    reason: &str,
+    link: LinkChange,
+    keep_labels: bool,
+) -> Result<Committed> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     crate::access::lock_profile_for_update(&mut tx, new.profile_id).await?;
     let old = lifecycle::lock_current(&mut tx, TABLE, old_id).await?;
@@ -1388,8 +1415,12 @@ pub async fn supersede(
         LinkChange::To(p) => Some(p),
         LinkChange::Remove => None,
     };
+    let mut new = new.clone();
+    if keep_labels {
+        new.sensitivity = lifecycle::labels_kept(&old, &new.sensitivity)?;
+    }
     lifecycle::mark_superseded(&mut tx, TABLE, old_id, Some(reason)).await?;
-    let committed = add(&mut tx, new, src, accepted_by, Some(old_id), linked).await?;
+    let committed = add(&mut tx, &new, src, accepted_by, Some(old_id), linked).await?;
     carry_relative(&mut tx, new.profile_id, old_id, committed.id, reason).await?;
     tx.commit().await?;
     Ok(committed)

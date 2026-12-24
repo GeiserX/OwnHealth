@@ -876,9 +876,8 @@ pub async fn supersede_record(
     supersede_record_with_decision(conn, old_id, new, src, accepted_by, reason, true).await
 }
 
-/// An update of a record from its source. It mostly comes without the sensitive labels a person or an earlier export
-/// gave the record, so the new version keeps those of the old one first and adds its own. Only a correction by a
-/// person takes a label off.
+/// An update of a record from its source. The new version keeps the sensitive labels of the old one and adds its own
+/// (`lifecycle::labels_kept`). Only a correction by a person takes a label off.
 pub async fn supersede_record_from_source(
     conn: &mut PgConnection,
     old_id: Uuid,
@@ -953,15 +952,7 @@ async fn replace_record(
     let labelled;
     let new = if keep_labels {
         let mut record = new.clone();
-        let labels = &mut record.common_mut().sensitivity;
-        let mut kept: Vec<String> =
-            serde_json::from_value(old["sensitivity"].clone()).map_err(|e| Error::Invalid(e.to_string()))?;
-        for label in labels.drain(..) {
-            if !kept.contains(&label) {
-                kept.push(label);
-            }
-        }
-        *labels = kept;
+        record.common_mut().sensitivity = lifecycle::labels_kept(&old, &new.common().sensitivity)?;
         labelled = record;
         &labelled
     } else {

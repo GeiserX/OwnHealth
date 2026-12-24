@@ -1514,6 +1514,47 @@ async fn an_update_from_the_source_keeps_the_label_of_a_record() -> R {
     Ok(())
 }
 
+/// The same for a relative: the labels of the earlier version stay, and the update adds its own (#639).
+#[tokio::test]
+async fn an_update_from_the_source_keeps_the_label_of_a_relative() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "https://records.example";
+    let relative = |born: &str| {
+        json!({
+            "resourceType": "FamilyMemberHistory", "id": "synthetic-mother", "status": "completed",
+            "patient": {"reference": "Patient/alex-rivera"},
+            "relationship": {"coding": [
+                {"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "MTH"}]},
+            "bornDate": born,
+        })
+    };
+    let mut stored = Vec::new();
+    for (export, resource) in [
+        ("label-first", labelled(relative("1962"), "PSY")),
+        ("label-second", relative("1963")),
+        ("label-third", labelled(relative("1964"), "STD")),
+    ] {
+        let item = hold_reviewed_resource(&mut tx, &env, &fam, export, issuer, &resource).await?;
+        let id = review::accept(&mut tx, item.id, fam.user("alex"), None).await?[0];
+        let row: (Option<Uuid>, Vec<String>) =
+            sqlx::query_as("select supersedes, sensitivity from family_member where id = $1 and status = 'current'")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        stored.push((id, row));
+    }
+    let [(first, (none, a)), (second, (b_old, b)), (_, (c_old, c))] = stored.as_slice() else {
+        panic!("three versions");
+    };
+    assert_eq!((*none, *b_old, *c_old), (None, Some(*first), Some(*second)));
+    assert_eq!(*a, ["mental_health"]);
+    assert_eq!(*b, ["mental_health"], "the update took the label off");
+    assert_eq!(*c, ["mental_health", "sexual_health"]);
+    Ok(())
+}
+
 /// The update brings a label of its own, and the reviewer's edits say there is none: both labels stay. Only a
 /// correction of the stored record takes one off.
 #[tokio::test]

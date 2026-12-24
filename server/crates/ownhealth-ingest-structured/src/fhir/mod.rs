@@ -2883,16 +2883,7 @@ async fn accept_family_item(
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
         Version::Changed(old) => {
-            family::supersede(
-                conn,
-                old,
-                &member,
-                &src,
-                "person",
-                "updated at the source",
-                family::LinkChange::Keep,
-            )
-            .await?
+            family::supersede_from_source(conn, old, &member, &src, "person", "updated at the source").await?
         }
         Version::New => family::add(conn, &member, &src, "person", None, None).await?,
     };

@@ -176,6 +176,19 @@ pub async fn closed_versions(
         .collect())
 }
 
+/// The sensitive labels of a new version that comes from a source: first those of `old`, the version it replaces, then
+/// its own. Such an update mostly comes without the labels a person or an earlier export gave the fact.
+pub(crate) fn labels_kept(old: &Map<String, Value>, new: &[String]) -> Result<Vec<String>> {
+    let mut labels: Vec<String> =
+        serde_json::from_value(old["sensitivity"].clone()).map_err(|e| Error::Invalid(e.to_string()))?;
+    for label in new {
+        if !labels.contains(label) {
+            labels.push(label.clone());
+        }
+    }
+    Ok(labels)
+}
+
 /// Every version of a fact, oldest first, following `supersedes` both ways.
 pub async fn history(conn: &mut PgConnection, table: &str, row_id: Uuid) -> Result<Vec<Map<String, Value>>> {
     let t = checked(table)?;
