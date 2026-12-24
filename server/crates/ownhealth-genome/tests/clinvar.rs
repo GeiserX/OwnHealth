@@ -2654,3 +2654,65 @@ async fn per_dataset_failure_retains_last_successful_release_and_unsupported_bui
     );
     Ok(())
 }
+
+/// Scratch only. The record moves from one called variant to the other. What does a guardian read, with and without a
+/// hidden finding at the first one?
+#[tokio::test]
+async fn look_at_a_record_that_moves() -> R {
+    const HERE: (&str, i64, &str, &str) = ("3", 1_000_700, "C", "T");
+    const THERE: (&str, i64, &str, &str) = ("3", 1_000_600, "C", "T");
+    let fact = |category: &str, gene: &str, at: (&str, i64, &str, &str)| {
+        let chrom = format!("chr{}", at.0);
+        let vrs = synthetic::vrs_id(&chrom, at.1, at.2, at.3);
+        let key = if category == "pgx" { gene } else { vrs.as_str() };
+        let mut fact = json!({
+            "id": ownhealth_genome::fact_id(category, gene, key), "category": category, "gene": gene,
+            "variants": [{"chrom": chrom, "pos": at.1, "ref": at.2, "alt": at.3, "vrs_id": vrs,
+                          "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+            "summary": "A made-up finding.", "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"}, "sensitivity": {"level": "normal"}});
+        if category == "pgx" {
+            fact["value"] = json!({"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"});
+        } else {
+            fact["evidence"]["clinvar_stars"] = json!(2);
+            fact["condition"] = json!({"name": "A made-up condition", "inheritance": "AD"});
+        }
+        fact
+    };
+    for hidden in [true, false] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let lucia = e.profile("lucia");
+        let shown = fact("pgx", "DPYD", HERE);
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = if hidden {
+            json!([shown, fact("monogenic_pathogenic", "DPYD", THERE)])
+        } else {
+            json!([shown])
+        };
+        let calls = [HERE, THERE].map(|(chrom, pos, r, a)| VcfRow::new(&format!("chr{chrom}"), pos, r, a, "0/1"));
+        let files = [("calls_vcf".to_string(), write_vcf("LR-01.vcf.gz", &calls, "LR-01")?)];
+        let owner = ownhealth_core::blobs::BlobOwner::Reference;
+        let (doc, attached) = synthetic::with_files(&doc, &e.blobs, owner, &files)?;
+        e.seed(&mut c, "lucia", &doc, &attached).await?;
+        for (day, at, class) in [
+            ("20261001", THERE, "Pathogenic"),
+            ("20261002", HERE, "Pathogenic"),
+            ("20261003", HERE, "Pathogenic"),
+            ("20261004", HERE, "Uncertain_significance"),
+        ] {
+            let row = cv(at, 900040, class, MULTI, "SYNTH3");
+            let release = write_release(e.dir.path(), &format!("{day}.vcf"), day, &[row], false)?;
+            clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+            let read: Vec<Value> = sqlx::query_scalar(
+                "select jsonb_build_array(e.release_to, e.kind, e.alerted) from genome_event e where e.profile_id = $1 \
+                 and not (e.sensitive or e.adult_onset or e.carrier) order by e.release_to",
+            )
+            .bind(lucia)
+            .fetch_all(&mut *c)
+            .await?;
+            println!("MAIN hidden {hidden} | after {day} | {}", json!(read));
+        }
+    }
+    Ok(())
+}
