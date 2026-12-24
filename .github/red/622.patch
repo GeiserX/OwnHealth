@@ -160,10 +160,10 @@ index f38bc10c..7dc1be23 100644
  }
  
 diff --git a/server/crates/ownhealth-mcp/src/tools/wearables.rs b/server/crates/ownhealth-mcp/src/tools/wearables.rs
-index afdb14bc..09ed9ab9 100644
+index ade89c92..09ed9ab9 100644
 --- a/server/crates/ownhealth-mcp/src/tools/wearables.rs
 +++ b/server/crates/ownhealth-mcp/src/tools/wearables.rs
-@@ -211,7 +211,7 @@ impl Cite {
+@@ -211,12 +211,11 @@ impl Cite {
              let mut dropped = HashSet::new();
              let mut counted = HashSet::new();
              for pt in &points {
@@ -172,3 +172,9 @@ index afdb14bc..09ed9ab9 100644
                      continue;
                  };
                  dropped.insert((pt.source_id, pt.t));
+-                // a foreign day takes no turn: the same date of another device is still counted
+-                if *why != Why::Foreign && counted.insert(pt.t) {
++                if counted.insert(pt.t) {
+                     withheld.record(why);
+                 }
+             }

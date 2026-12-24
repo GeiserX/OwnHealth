@@ -23,20 +23,20 @@ jobs:
       matrix:
         include:
           - name: green-616-mcp
-            car: 52f52013111d0b82afcd5f45786180490afe662f
+            car: 50bbc175bc9ac6f4290649c0e54c1308e4dfe0c0
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp
           - name: green-616-rules
-            car: 52f52013111d0b82afcd5f45786180490afe662f
+            car: 50bbc175bc9ac6f4290649c0e54c1308e4dfe0c0
             run: cargo test --locked --no-fail-fast -p ownhealth-rules
           - name: red-616
             car: 061715c096404f0a5ed972546a535e5b4098642d
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test hidden_days_rules
           - name: red-622
-            car: 06c4c2440b1d831d6a944639fd173c2e50d78ff4
+            car: e16c6d42c41476ba4d63051cb266575f334e62dd
             red: "622"
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite
           - name: red-612b
-            car: cb50753a985dc949a413e2a8000c44e8e9f914a3
+            car: 95c4a69eb26d9927f6cebd52ab5c7bc5ff0a8ce5
             red: "612b"
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite
           - name: time-before
@@ -44,7 +44,7 @@ jobs:
             measure: "time"
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test result_gate_time -- --nocapture
           - name: time-after
-            car: 06c4c2440b1d831d6a944639fd173c2e50d78ff4
+            car: e16c6d42c41476ba4d63051cb266575f334e62dd
             measure: "time"
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test result_gate_time -- --nocapture
     runs-on: ubuntu-latest
