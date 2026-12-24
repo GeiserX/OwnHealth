@@ -29,7 +29,9 @@ create table clinvar_finding_state (
 -- here. One without it is a fault, and no guardian reads it.
 create table genome_event_reader (
   event_id uuid primary key references genome_event on delete cascade,
-  minor boolean
+  minor boolean,
+  -- no finding names the record, and neither its genes nor its whole extent reach a fixed list
+  by_record boolean not null default false
 );
 
 -- The last release had this record at more than one row, with different classes. The snapshot keeps one of them, and
