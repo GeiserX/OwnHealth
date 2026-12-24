@@ -6562,6 +6562,15 @@ async fn a_note_on_a_value_shows_only_to_who_may_read_the_value() -> R {
     Ok(())
 }
 
+/// A transaction that may plant a stored row as an older version left it: clinical rows are immutable.
+async fn planting(a: &App) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = a.rt.pool.begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 /// One record of each kind a note can be written on: its name, its source and the scope that opens it.
 async fn noted_records(a: &App) -> anyhow::Result<Vec<(&'static str, String, &'static str)>> {
     use ownhealth_core::provenance::{SrcIn, create_src};
@@ -6596,6 +6605,7 @@ async fn noted_records(a: &App) -> anyhow::Result<Vec<(&'static str, String, &'s
     }
     let src = |kind: &str| SrcIn {
         profile_id: Some(alex),
+        import_ref: Some("synthetic-facts.json".into()),
         ..SrcIn::new(kind)
     };
     let medication = create_src(&mut c, &src("manual")).await?;
@@ -6643,6 +6653,8 @@ async fn noted_records(a: &App) -> anyhow::Result<Vec<(&'static str, String, &'s
     .await?;
     let document = SrcIn {
         document_id: Some(doc),
+        page_no: Some(1),
+        bbox: Some([0.1, 0.2, 0.8, 0.3]),
         ..src("document_region")
     };
     records.push(("document", create_src(&mut c, &document).await?, "read:records"));
@@ -6761,11 +6773,13 @@ async fn a_note_shows_with_the_record_it_is_written_on() -> R {
         (vec!["reproductive"], vec!["status", "nothing"]),
         (vec![], vec!["value", "status", "nothing"]),
     ] {
+        let mut tx = planting(&a).await?;
         sqlx::query("update observation set sensitivity = $2 where src_id = $1")
             .bind(&records[0].1)
             .bind(&labels)
-            .execute(&a.rt.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         assert_eq!(notes_read(&a, "sam", &noted).await?, expected, "{labels:?}");
         assert_eq!(notes_read(&a, "alex", &noted).await?, all, "the owner, {labels:?}");
     }
@@ -6871,6 +6885,7 @@ async fn noted_finding(a: &App, profile: Uuid, sensitive: bool, adult_onset: boo
     let mut c = a.rt.pool.acquire().await?;
     let facts = SrcIn {
         profile_id: Some(profile),
+        import_ref: Some("synthetic-facts-2.json".into()),
         ..SrcIn::new("genome_facts")
     };
     let file = create_src(&mut c, &facts).await?;
@@ -6887,7 +6902,7 @@ async fn noted_finding(a: &App, profile: Uuid, sensitive: bool, adult_onset: boo
     sqlx::query(
         "insert into genome_finding (profile_id, dataset_id, fact_id, category, gene, evidence, confidence, \
          sensitive, adult_onset, src_id, fact) \
-         values ($1, $2, 'f_00000000000000aa', 'risk', 'GENESYNTH', 'E1', 'high', $3, $4, $5, '{}'::jsonb)",
+         values ($1, $2, 'f_00000000000000aa', 'risk_marker', 'GENESYNTH', 'E1', 'high', $3, $4, $5, '{}'::jsonb)",
     )
     .bind(profile)
     .bind(dataset)
@@ -7012,12 +7027,14 @@ async fn a_note_shows_with_a_value_whose_typed_note_is_sensitive() -> R {
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{value}");
     let src = value["src"].as_str().context("src")?;
+    let mut tx = planting(&a).await?;
     let typed: Uuid = sqlx::query_scalar(
         "update note set sensitivity = '{mental_health}' where attach_to = $1 and src_id = $1 returning id",
     )
     .bind(src)
-    .fetch_one(&a.rt.pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     let other = note_by_sam(&a, "the same value", Some(src)).await?;
     for state in ["as typed", "file deleted"] {
         let (s, values) = req_as(&a, "sam", Method::GET, "/profiles/alex/observations", None).await?;
@@ -7071,11 +7088,13 @@ async fn a_current_state_note_is_written_on_no_record() -> R {
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {refused}");
 
         // one that has a record from before stays editable, whether or not the edit repeats it
+        let mut tx = planting(&a).await?;
         sqlx::query("update note set attach_to = $2 where id = $1::uuid")
             .bind(id)
             .bind(&value)
-            .execute(&a.rt.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         let mut id = id.to_owned();
         for repeated in [true, false] {
             if !repeated {

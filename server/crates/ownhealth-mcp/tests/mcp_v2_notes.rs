@@ -1388,11 +1388,17 @@ async fn an_agent_edits_an_older_current_state_note_on_a_record() -> R {
     let src = SrcRef::New(manual(alex));
     let value = commit_observation(&mut conn, &value.model(alex)?, &src, CommitOptions::new("person")).await?;
     let state = person_note(&w, json!({"kind": "current_state", "body": "Synthetic state"})).await?;
+    // as an older version stored it: clinical rows are immutable
+    let mut tx = w.db.pool.begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("update note set attach_to = $2 where id = $1")
         .bind(state)
         .bind(&value.src_id)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     let mcp = w.connect(&w.token(Tok::default()).await?).await?;
     let read = mcp
         .call("get_note", json!({"profile": "alex", "id": state}))
