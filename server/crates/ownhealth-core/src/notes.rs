@@ -1370,6 +1370,65 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
         }
         r.relative_ids.retain(|id| !hidden.relatives.contains(id));
     }
+    redact_hidden_values(conn, perm, rows).await
+}
+
+/// Drop the source of a value the caller may not see. A note follows its value ([`move_value_notes`]), also
+/// to a version with labels its reader has no access to: neither the source of that version nor the reason
+/// the older note gives for the move may say that it exists.
+async fn redact_hidden_values(conn: &mut PgConnection, perm: &Permission, rows: &mut [NoteRow]) -> Result<()> {
+    let moved: Vec<Uuid> = rows
+        .iter()
+        .filter(|r| r.status_reason.as_deref() == Some(MOVED_WITH_VALUE))
+        .map(|r| r.id)
+        .collect();
+    // the older note -> the value its next version is on
+    let mut next: HashMap<Uuid, String> = HashMap::new();
+    if !moved.is_empty() {
+        let found: Vec<(Uuid, String)> = sqlx::query_as(
+            "select supersedes, attach_to from note \
+             where profile_id = $1 and supersedes = any($2) and attach_to is not null",
+        )
+        .bind(perm.profile.id)
+        .bind(&moved)
+        .fetch_all(&mut *conn)
+        .await?;
+        next.extend(found);
+    }
+    let srcs: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r.attach_to.as_deref())
+        .chain(next.values().map(String::as_str))
+        .collect();
+    if srcs.is_empty() {
+        return Ok(());
+    }
+    let values: Vec<(String, String, bool)> = sqlx::query_as(
+        "select distinct src_id, category, cardinality(sensitivity) > 0 from observation \
+         where profile_id = $1 and src_id = any($2)",
+    )
+    .bind(perm.profile.id)
+    .bind(&srcs)
+    .fetch_all(&mut *conn)
+    .await?;
+    let (closed, open): (Vec<_>, Vec<_>) = values
+        .into_iter()
+        // gate: labels, a result's own labels
+        .partition(|(_, category, labelled)| *labelled && !perm.may_read_sensitive(category_scope(category)));
+    let open: HashSet<String> = open.into_iter().map(|(src, ..)| src).collect();
+    let hidden: HashSet<String> = closed
+        .into_iter()
+        .map(|(src, ..)| src)
+        .filter(|src| !open.contains(src))
+        .collect();
+    for r in rows {
+        if r.attach_to.as_ref().is_some_and(|src| hidden.contains(src)) {
+            r.attach_to = None;
+        }
+        if next.get(&r.id).is_some_and(|src| hidden.contains(src)) {
+            r.status_reason = None;
+        }
+    }
     Ok(())
 }
 

@@ -6723,6 +6723,95 @@ async fn a_note_follows_only_to_a_version_its_writer_can_read() -> R {
     Ok(())
 }
 
+/// Sam's note was on a value Sam can read when a sensitive correction replaced it. The note moves, and Sam
+/// still reads and edits the text, but no answer names the version Sam cannot see or says that there is one.
+#[tokio::test]
+async fn a_note_moved_to_a_hidden_version_does_not_give_it_away() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation, supersede_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    sqlx::query(
+        "update profile_grant set categories = array_append(categories, 'read:labs') \
+         where user_id = $1 and profile_id = $2",
+    )
+    .bind(a.family.user("sam"))
+    .bind(a.family.profile("alex"))
+    .execute(&a.rt.pool)
+    .await?;
+    let src = SrcRef::New(SrcIn::manual(Some(a.family.user("alex"))));
+    let mut c = a.rt.pool.acquire().await?;
+    let old = commit_observation(
+        &mut c,
+        &followed_result(&a, "42", &[])?,
+        &src,
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let (s, note) = req_as(
+        &a,
+        "sam",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "note", "body": "Synthetic remark", "attach_to": old.src_id})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{note}");
+    let new = supersede_observation(
+        &mut c,
+        old.id,
+        &followed_result(&a, "43", &["mental_health"])?,
+        &src,
+        "person",
+        "typo",
+        None,
+    )
+    .await?;
+    drop(c);
+    assert_eq!(
+        current_notes(&a).await?,
+        [("Synthetic remark".to_owned(), Some(new.src_id.clone()))],
+        "the note moved"
+    );
+    let as_sam = |uri: String| {
+        let a = &a;
+        async move { req_as(a, "sam", Method::GET, &uri, None).await }
+    };
+    let list = as_sam("/profiles/alex/notes?kind=note".into()).await?;
+    let moved = id_of(&list.1["items"][0]);
+    assert_eq!(list.1["items"][0]["body"], note["body"], "{}", list.1);
+    let read = as_sam(format!("/profiles/alex/notes/{moved}")).await?;
+    let first = as_sam(format!("/profiles/alex/notes/{}", id_of(&note))).await?;
+    let history = as_sam(format!("/profiles/alex/notes/{moved}/history")).await?;
+    let edit = json!({"kind": "note", "body": "Synthetic remark, edited", "reason": "Synthetic"});
+    let edited = change_note(&a, "sam", &moved, "correct", edit).await?;
+    assert_eq!(edited.0, StatusCode::CREATED, "{}", edited.1);
+    let secrets = [
+        new.src_id.clone(),
+        new.id.to_string(),
+        "mental_health".to_owned(),
+        "moved to the value".to_owned(),
+    ];
+    for (label, answer) in [
+        ("the list", &list.1),
+        ("the moved note", &read.1),
+        ("the note as first written", &first.1),
+        ("its history", &history.1),
+        ("the edit", &edited.1),
+    ] {
+        assert_clean(label, answer, &secrets);
+    }
+    // Alex can read the new version, so Alex sees where the note is; and the edit stayed on it
+    let on_new = Some(new.src_id);
+    assert_eq!(
+        current_notes(&a).await?,
+        [("Synthetic remark, edited".to_owned(), on_new.clone())]
+    );
+    assert_eq!(listed_notes(&a, "kind=note").await?, [(id_of(&edited.1), on_new)]);
+    Ok(())
+}
+
 /// An edit that arrives while a correction of its value is open waits for it. The note has moved by then, so
 /// the edit is refused instead of being stored on the old value, and the next try reaches the moved note.
 #[tokio::test]
