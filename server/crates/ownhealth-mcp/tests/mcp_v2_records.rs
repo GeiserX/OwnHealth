@@ -353,7 +353,7 @@ async fn a_proposed_rename_shows_the_identity_it_removes() -> R {
             "{refused:?}"
         );
         let same = mcp.call("list_records", list(id)).await?.ok()["data"]["records"][0].clone();
-        assert_eq!(same["fields"]["name"], "Zocor", "{same}");
+        assert_eq!(same["fields"]["name"]["text"], "Zocor", "{same}");
         store_payload(&w, proposal, &payload).await?;
         let saved = accept_correction(&w, queued).await?;
         let now = mcp.call("list_records", list(saved)).await?.ok()["data"]["records"][0].clone();
