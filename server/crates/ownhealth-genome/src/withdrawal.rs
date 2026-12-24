@@ -84,8 +84,95 @@ pub fn withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
     }
     format!(
         "exists (select 1 from genome_finding_withdrawal w where w.profile_id = {alias}.profile_id \
-         and w.fact_id = {alias}.fact_id and w.withdrawn_at <= coalesce(cast({param} as timestamptz), now()) \
-         and (w.restored_at is null or w.restored_at > coalesce(cast({param} as timestamptz), now())))"
+         and w.fact_id = {alias}.fact_id and {})",
+        in_force_sql(param)
+    )
+}
+
+/// The withdrawal `w` holds at the instant `param` (null: now).
+fn in_force_sql(param: &str) -> String {
+    format!(
+        "w.withdrawn_at <= coalesce(cast({param} as timestamptz), now()) \
+         and (w.restored_at is null or w.restored_at > coalesce(cast({param} as timestamptz), now()))"
+    )
+}
+
+/// The variant of the ClinVar event `event`: its own place, or, without one, those the stored rows of its record have.
+fn known_sites_sql(event: &str) -> String {
+    format!(
+        "select * from ( \
+         select true as own, {event}.chrom, {event}.pos, {event}.ref_allele, {event}.alt_allele \
+         where {event}.pos is not null \
+         union all \
+         select false, chrom, pos, ref_allele, alt_allele from clinvar_carried \
+         where {event}.pos is null and dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
+         union all \
+         select false, chrom, pos, ref_allele, alt_allele from clinvar_withdrawn_baseline \
+         where {event}.pos is null and dataset_id = {event}.dataset_id and variation_id = {event}.variation_id) k \
+         where chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null"
+    )
+}
+
+/// Joins and condition that are true when the variant `v` of a finding is the variant `ks` of [`known_sites_sql`],
+/// as the comparison's trim_alleles has it.
+fn same_variant_sql() -> (String, String) {
+    (
+        "cross join lateral (select \
+           upper(btrim(coalesce(v ->> 'ref', ''))) as vr, \
+           upper(btrim(coalesce(v ->> 'alt', ''))) as va, \
+           upper(btrim(ks.ref_allele)) as kr, \
+           upper(btrim(ks.alt_allele)) as ka) raw_a \
+         cross join lateral (select \
+           (select max(n) from generate_series(0, greatest(0, least(length(raw_a.vr), length(raw_a.va)) - 1)) as n \
+            where right(raw_a.vr, n) = right(raw_a.va, n)) as vk, \
+           (select max(n) from generate_series(0, greatest(0, least(length(raw_a.kr), length(raw_a.ka)) - 1)) as n \
+            where right(raw_a.kr, n) = right(raw_a.ka, n)) as kk) trim_k"
+            .into(),
+        format!(
+            "{v_chrom} = {ks_chrom} \
+             and coalesce(v ->> 'pos', '') ~ '^[0-9]+$' and (v ->> 'pos')::bigint = ks.pos \
+             and left(raw_a.vr, length(raw_a.vr) - trim_k.vk) = left(raw_a.kr, length(raw_a.kr) - trim_k.kk) \
+             and left(raw_a.va, length(raw_a.va) - trim_k.vk) = left(raw_a.ka, length(raw_a.ka) - trim_k.kk)",
+            v_chrom = norm_chrom_sql("coalesce(v ->> 'chrom', '')"),
+            ks_chrom = norm_chrom_sql("ks.chrom"),
+        ),
+    )
+}
+
+/// SQL that is true when a finding that the minor rule lets show supports the ClinVar event `event`: the event is
+/// told of that finding, or the finding cites its record or its variant. The gene alone does not say which variant it
+/// is, so it does not count. Nothing here depends on a finding that is kept back.
+///
+/// A minor can have thousands of events of the raw calls alone, so the findings are looked up by what they cite
+/// (`genome_finding_variants`). `offset 0` keeps that index in use on tables without statistics, and the
+/// counts keep it in use on tables with them: after `exists` the planner reads every finding, as if a match came
+/// early.
+pub fn supported_sql(event: &str) -> String {
+    let shows = format!(
+        "gs.dataset_id = {event}.dataset_id and gs.profile_id = {event}.profile_id \
+         and gs.status in ('current', 'superseded') and not (gs.sensitive or gs.adult_onset or gs.carrier)"
+    );
+    let citing = |key: &str, value: &str| {
+        format!(
+            "(select g.dataset_id, g.profile_id, g.status, g.sensitive, g.adult_onset, g.carrier, g.fact \
+             from genome_finding g \
+             where g.fact -> 'variants' @> jsonb_build_array(jsonb_build_object('{key}', {value})) offset 0) gs"
+        )
+    };
+    let (alleles, same) = same_variant_sql();
+    format!(
+        "(exists (select 1 from genome_finding gs \
+         where gs.fact_id = coalesce({event}.fact_id, {event}.old ->> 'fact_id') \
+         and {shows}) \
+         or 0 < (select count(*) from {by_record} where {shows}) \
+         or 0 < (select count(*) from ({known_sites}) ks cross join lateral {by_place} \
+         cross join lateral (select v from jsonb_array_elements(case when jsonb_typeof(gs.fact -> 'variants') = 'array' \
+         then gs.fact -> 'variants' else '[]'::jsonb end) v where v ->> 'pos' = ks.pos::text \
+         and v ->> 'clinvar_variation_id' is null and v -> 'genotype' ->> 'call_state' = 'alt' offset 0) v {alleles} \
+         where {shows} and {same}))",
+        by_record = citing("clinvar_variation_id", &format!("{event}.variation_id")),
+        by_place = citing("pos", "ks.pos"),
+        known_sites = known_sites_sql(event),
     )
 }
 
@@ -110,38 +197,29 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
         return "false".into();
     }
     let fact = format!("coalesce({event}.fact_id, {event}.old ->> 'fact_id')");
-    let known_sites = format!(
-        "(select {event}.chrom, {event}.pos, {event}.ref_allele, {event}.alt_allele \
-         where {event}.chrom is not null and {event}.pos is not null \
-         and {event}.ref_allele is not null and {event}.alt_allele is not null \
-         union all \
-         select chrom, pos, ref_allele, alt_allele from clinvar_carried \
-         where {event}.pos is null and dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
-         and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null \
-         union all \
-         select chrom, pos, ref_allele, alt_allele from clinvar_withdrawn_baseline \
-         where {event}.pos is null and dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
-         and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null)"
-    );
-    let site_match = format!(
-        "exists (select 1 from {known_sites} ks \
-         cross join lateral (select \
-           upper(btrim(coalesce(v ->> 'ref', ''))) as vr, \
-           upper(btrim(coalesce(v ->> 'alt', ''))) as va, \
-           upper(btrim(ks.ref_allele)) as kr, \
-           upper(btrim(ks.alt_allele)) as ka) raw_a \
-         cross join lateral (select \
-           (select max(n) from generate_series(0, greatest(0, least(length(raw_a.vr), length(raw_a.va)) - 1)) as n \
-            where right(raw_a.vr, n) = right(raw_a.va, n)) as vk, \
-           (select max(n) from generate_series(0, greatest(0, least(length(raw_a.kr), length(raw_a.ka)) - 1)) as n \
-            where right(raw_a.kr, n) = right(raw_a.ka, n)) as kk) trim_k \
-         where {v_chrom} = {ks_chrom} \
-         and coalesce(v ->> 'pos', '') ~ '^[0-9]+$' and (v ->> 'pos')::bigint = ks.pos \
-         and left(raw_a.vr, length(raw_a.vr) - trim_k.vk) = left(raw_a.kr, length(raw_a.kr) - trim_k.kk) \
-         and left(raw_a.va, length(raw_a.va) - trim_k.vk) = left(raw_a.ka, length(raw_a.ka) - trim_k.kk))",
-        v_chrom = norm_chrom_sql("coalesce(v ->> 'chrom', '')"),
+    // Without a calls VCF a stored row is there because of the findings at its site: an event that shows takes
+    // its site only from a row of a finding that shows. The alleles of a stored row are trimmed already, so those of
+    // a finding are the same with one common end.
+    // Asked last and only of a row that decides something, because it reads every finding of the dataset.
+    let own_row = format!(
+        "(ks.own or {event}.sensitive or {event}.adult_onset or {event}.carrier \
+         or exists (select 1 from genome_dataset gd where gd.id = {event}.dataset_id and gd.vcf_blob is not null) \
+         or coalesce((select bool_or(not (gb.sensitive or gb.adult_onset or gb.carrier)) from genome_finding gb \
+         cross join lateral jsonb_array_elements(case when jsonb_typeof(gb.fact -> 'variants') = 'array' \
+         then gb.fact -> 'variants' else '[]'::jsonb end) bv \
+         cross join lateral (select upper(btrim(coalesce(bv ->> 'ref', ''))) as r, \
+         upper(btrim(coalesce(bv ->> 'alt', ''))) as a) b \
+         where gb.dataset_id = {event}.dataset_id and gb.status in ('current', 'superseded') \
+         and bv ->> 'pos' = ks.pos::text and bv -> 'genotype' ->> 'call_state' = 'alt' \
+         and starts_with(b.r, ks.ref_allele) and starts_with(b.a, ks.alt_allele) \
+         and substr(b.r, length(ks.ref_allele) + 1) = substr(b.a, length(ks.alt_allele) + 1) \
+         and {chrom} = {ks_chrom}), true))",
+        chrom = norm_chrom_sql("coalesce(bv ->> 'chrom', '')"),
         ks_chrom = norm_chrom_sql("ks.chrom"),
     );
+    let (alleles, same) = same_variant_sql();
+    let site_match =
+        format!("exists (select 1 from known ks {alleles} where case when {same} then {own_row} else false end)");
     let cites = |f: &str| {
         // When a site for the event is known (its own, or, without one, its variation_id's in this dataset's
         // clinvar_carried or clinvar_withdrawn_baseline), require a verified site-and-allele match
@@ -154,25 +232,32 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
              or (v ->> 'clinvar_variation_id' is null \
              and coalesce(v -> 'genotype' ->> 'call_state', '') = 'alt' \
              and ({site_match} \
-             or (not exists (select 1 from {known_sites} ks) \
-             and not exists (select 1 from genome_dataset gd where gd.id = {event}.dataset_id \
+             or case when {event}.gene is not null and upper(coalesce({f}.gene, '')) = upper({event}.gene) \
+             then not exists (select 1 from genome_dataset gd where gd.id = {event}.dataset_id \
              and gd.vcf_blob is not null) \
-             and {event}.gene is not null \
-             and upper(coalesce({f}.gene, '')) = upper({event}.gene)))))"
+             and not exists (select 1 from known ks where {own_row}) else false end)))"
         )
     };
+    // The variants are read once for each event, whatever the number of findings. `offset 0` keeps the order: the few
+    // withdrawals first, then their findings by index, also on tables without statistics.
     format!(
         "case when {fact} is not null then exists (select 1 from genome_finding gw \
          where gw.dataset_id = {event}.dataset_id and gw.profile_id = {event}.profile_id and gw.fact_id = {fact} \
          and {gw_out}) \
-         else exists (select 1 from genome_finding gw where gw.dataset_id = {event}.dataset_id \
-         and gw.profile_id = {event}.profile_id and {gw_cites} and {gw_out}) \
+         else (with known as materialized ({known_sites}) \
+         select exists (select 1 from (select w.fact_id from genome_finding_withdrawal w \
+         where w.profile_id = {event}.profile_id and {in_force} offset 0) w \
+         cross join lateral (select g.gene, g.fact from genome_finding g where g.profile_id = {event}.profile_id \
+         and g.fact_id = w.fact_id and g.dataset_id = {event}.dataset_id offset 0) gw \
+         where {gw_cites}) \
          and not exists (select 1 from genome_finding gn where gn.dataset_id = {event}.dataset_id \
          and gn.profile_id = {event}.profile_id and gn.status in ('current', 'superseded') and {gn_cites} \
          and ({event}.sensitive or {event}.adult_onset or {event}.carrier \
          or not (gn.sensitive or gn.adult_onset or gn.carrier)) \
-         and not {gn_out}) end",
+         and not {gn_out})) end",
         gw_out = withdrawn_sql("gw", param, on_file),
+        in_force = in_force_sql(param),
+        known_sites = known_sites_sql(event),
         gn_out = withdrawn_sql("gn", param, on_file),
         gw_cites = cites("gw"),
         gn_cites = cites("gn"),

@@ -20,6 +20,8 @@ create table clinvar_finding_baseline (
 create table clinvar_finding_state (
   dataset_id uuid not null references genome_dataset on delete cascade,
   release_date date not null,
+  -- the digest of the file that was read, so a later version can prove which one it was
+  release_sha256 text not null check (release_sha256 ~ '^[0-9a-f]{64}$'),
   primary key (dataset_id, release_date)
 );
 
@@ -35,3 +37,11 @@ create table genome_event_reader (
 -- The last release had this record at more than one row, with different classes. The snapshot keeps one of them, and
 -- it says something only of a finding at the variant of that row. An older app writes no value and means false.
 alter table clinvar_carried add column if not exists conflicting boolean not null default false;
+
+-- The findings that cite a place or a record, looked up for each event a minor's guardian reads
+-- (withdrawal::supported_sql). A minor can have thousands of events of the raw calls alone.
+-- Without fastupdate, because each lookup would read the list of the rows not yet sorted in.
+-- Dropped first, so an index of the same name with another definition cannot stay.
+drop index if exists genome_finding_variants;
+create index genome_finding_variants on genome_finding using gin ((fact -> 'variants') jsonb_path_ops)
+  with (fastupdate = off);
