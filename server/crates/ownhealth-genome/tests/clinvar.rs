@@ -3367,13 +3367,20 @@ struct World {
     backwards: bool,
     /// The gene that ClinVar names. None: the gene of the findings.
     gene: Option<&'static str>,
+    /// A and B are at two variants outside every list of genes.
+    unlisted: bool,
 }
 
 impl World {
     fn at(self, at: At) -> At {
-        match at {
+        let at = match at {
             ONE if self.swapped => TWO,
             TWO if self.swapped => ONE,
+            other => other,
+        };
+        match at {
+            ONE if self.unlisted => SYNTH,
+            TWO if self.unlisted => SYNTH_OTHER,
             other => other,
         }
     }
@@ -3402,6 +3409,8 @@ fn cast(names: &[&'static str], w: World) -> Vec<(&'static str, Value)> {
         .map(|name| {
             let fact = match *name {
                 "A" => made_up("pgx", w.at(DPYD_REF), None),
+                // off the list of places only the name of a carrier gene hides a finding
+                "B" if w.unlisted => synth("DPYD", w.at(DPYD_OTHER), None),
                 "B" => made_up("carrier", w.at(DPYD_OTHER), None),
                 "C" => pair(PAIR_ONE),
                 _ => pair(PAIR_TWO),
@@ -3436,10 +3445,18 @@ async fn live_in(w: World, names: &[&'static str], steps: &[Step]) -> anyhow::Re
         own.and_then(|(_, f)| f["id"].as_str()).map(str::to_string)
     };
     let mut doc = synthetic::lucia_facts();
-    doc["facts"] = facts.iter().map(|(_, f)| f.clone()).collect();
+    let own: Vec<Value> = facts.iter().map(|(_, f)| f.clone()).collect();
+    if own.is_empty() {
+        // a file has a finding: this one is about something else
+        doc["facts"] = json!([made_up("pgx", ("4", 1_000_800, "C", "T"), None)]);
+    } else {
+        doc["facts"] = json!(own);
+    }
     let mut files = Vec::new();
     if w.vcf {
-        let calls = [ONE, TWO].map(|(_, pos, r, a)| VcfRow::new("chr1", pos, r, a, "0/1"));
+        let calls = [ONE, TWO]
+            .map(|at| w.at(at))
+            .map(|(chrom, pos, r, a)| VcfRow::new(&format!("chr{chrom}"), pos, r, a, "0/1"));
         files.push(("calls_vcf".to_string(), write_vcf("LR-01.vcf.gz", &calls, "LR-01")?));
     }
     let owner = ownhealth_core::blobs::BlobOwner::Reference;
@@ -4289,6 +4306,7 @@ async fn a_record_with_two_rows(vcf: bool) -> R {
                 swapped,
                 backwards,
                 gene: None,
+                unlisted: false,
             };
             let what = format!("{what}, {w:?}");
             let minor = paired_in(w, &what, &both, steps).await?;
@@ -4346,6 +4364,87 @@ async fn without_a_calls_file_only_a_variant_that_shows_brings_a_change() -> R {
                 if told_of { vec![up] } else { Vec::new() },
                 "{number:?}, {at:?}"
             );
+        }
+    }
+    Ok(())
+}
+
+/// A guardian reads a ClinVar change only when a finding that shows supports it for that variant. The raw calls alone do
+/// not count, with or without a hidden finding there, so a missing line says nothing. A change with such a finding is
+/// never held back because of a hidden one. The person of age reads every change.
+#[tokio::test]
+async fn a_guardian_reads_only_a_change_that_a_finding_that_shows_supports() -> R {
+    let (up, down) = ("upgraded_to_plp", "downgraded_from_plp");
+    let all = short(&[("2026-10-02", up, true), ("2026-10-04", down, true)]);
+    let one_row = |at| [Release(at, BLB), Release(at, PLP), Release(at, PLP), Release(at, VUS)];
+    const OWN: &[Row] = &[(ONE, PLP), (TWO, BLB)];
+    const OTHER: &[Row] = &[(ONE, BLB), (TWO, PLP)];
+    let two_rows = |rows| {
+        [
+            Rows(&[(ONE, BLB), (TWO, BLB)]),
+            Rows(rows),
+            Rows(rows),
+            Rows(&[(ONE, VUS), (TWO, VUS)]),
+        ]
+    };
+    // what changes, and whether it changes at the variant of A
+    let cases = [
+        ("at the variant of A", one_row(ONE), true),
+        ("at the other variant", one_row(TWO), false),
+        ("two rows, A", two_rows(OWN), true),
+        ("two rows, the other", two_rows(OTHER), false),
+    ];
+    for (what, steps, at_a) in cases {
+        for vcf in [true, false] {
+            for backwards in [false, true] {
+                let w = World {
+                    vcf,
+                    backwards,
+                    gene: Some("SYNTH3"),
+                    unlisted: true,
+                    ..World::default()
+                };
+                for (with, without) in [(&["A", "B"][..], &["A"][..]), (&["B"], &[])] {
+                    let what = format!("{what}, {w:?}, {with:?}");
+                    let supported = at_a && with.contains(&"A");
+                    let expected = if supported { all.clone() } else { Vec::new() };
+                    // a guardian all the time; of age for the comparisons and a minor again; a minor who comes of age
+                    let mut again = vec![Grown];
+                    again.extend(steps);
+                    again.push(Child);
+                    for steps in [steps.to_vec(), again] {
+                        let (seen, alone) = (live_in(w, with, &steps).await?, live_in(w, without, &steps).await?);
+                        for (n, (a, b)) in seen.iter().zip(&alone).enumerate() {
+                            assert!(!a.minor || a == b, "{what}, step {n}: {a:#?}\n{b:#?}");
+                        }
+                        assert_eq!(seen.last().map(in_short), Some(expected.clone()), "{what}: {seen:#?}");
+                    }
+                    // of age, the person has what the calls bring too
+                    let mut grown = steps.to_vec();
+                    grown.push(Grown);
+                    let brought = vcf || with.contains(&if at_a { "A" } else { "B" });
+                    let of_age = live_in(w, with, &grown).await?.pop();
+                    let kinds: Vec<String> = of_age.iter().flat_map(in_short).map(|(_, kind, _)| kind).collect();
+                    if brought && !what.starts_with("two rows") {
+                        // the file has B as pathogenic, so its first release is a change too
+                        assert!(
+                            kinds.ends_with(&[up.to_string(), down.to_string()]),
+                            "{what}, of age: {kinds:?}"
+                        );
+                    }
+                    // and a person who is always of age reads the calls of a file without any finding there
+                    if vcf && without.is_empty() {
+                        let mut adult = vec![Grown];
+                        adult.extend(steps);
+                        let read = live_in(w, without, &adult).await?.pop();
+                        assert_eq!(
+                            read.as_ref().map(in_short),
+                            Some(all.clone()),
+                            "{what}, an adult: {read:#?}"
+                        );
+                    }
+                }
+            }
         }
     }
     Ok(())

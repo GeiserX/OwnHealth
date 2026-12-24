@@ -89,24 +89,9 @@ pub fn withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
     )
 }
 
-/// SQL that is true when the ClinVar event `event` (a `genome_event` alias) rests on a finding the person
-/// withdrew at the instant `param` (null: now). An event the comparison tied to a finding (its `fact_id`,
-/// or `old.fact_id` for an event from before migration 1897) rests on that finding alone: a withdrawn
-/// sibling that cites the same ClinVar record does not take it away. An event tied to no finding rests on
-/// the dataset's findings that cite its ClinVar variation, and only while every one of them is withdrawn,
-/// as the comparison holds back a record only withdrawn findings name. Such an event leaves every reader,
-/// REST and MCP, as the finding left every other read, and comes back with a restore.
-///
-/// A finding without a VariationID cites the event by site and alleles. Without a stored site (an event from
-/// before migration 1902 that no comparison has filled) the gene decides, but only in a dataset without a
-/// calls VCF: there every compared record is a finding's own variant. With a calls VCF the record may be
-/// any other call in the gene, so the event stays (#514). What a reader may see of it is the reader's gate,
-/// not this filter.
-pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
-    if !on_file {
-        return "false".into();
-    }
-    let fact = format!("coalesce({event}.fact_id, {event}.old ->> 'fact_id')");
+/// SQL that is true when the finding row `f` cites the ClinVar event `event`: by its number, or by the variant when the
+/// finding has no number. `by_gene`: the gene can stand for a variant that is not known.
+fn cites_sql(event: &str, f: &str, by_gene: bool) -> String {
     let known_sites = format!(
         "(select {event}.chrom, {event}.pos, {event}.ref_allele, {event}.alt_allele \
          where {event}.chrom is not null and {event}.pos is not null \
@@ -139,25 +124,56 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
         v_chrom = norm_chrom_sql("coalesce(v ->> 'chrom', '')"),
         ks_chrom = norm_chrom_sql("ks.chrom"),
     );
-    let cites = |f: &str| {
-        // When a site for the event is known (its own, or, without one, its variation_id's in this dataset's
-        // clinvar_carried or clinvar_withdrawn_baseline), require a verified site-and-allele match
-        // using the comparison's trim_alleles normalisation, never gene alone. The gene decides only
-        // when no site is known and no calls VCF could hold another variant of the gene.
-        format!(
-            "exists (select 1 from jsonb_array_elements(case when jsonb_typeof({f}.fact -> 'variants') = 'array' \
+    // When a site for the event is known (its own, or, without one, its variation_id's in this dataset's
+    // clinvar_carried or clinvar_withdrawn_baseline), require a verified site-and-allele match
+    // using the comparison's trim_alleles normalisation, never gene alone. The gene decides only
+    // when no site is known and no calls VCF could hold another variant of the gene.
+    format!(
+        "exists (select 1 from jsonb_array_elements(case when jsonb_typeof({f}.fact -> 'variants') = 'array' \
              then {f}.fact -> 'variants' else '[]'::jsonb end) v where \
              v ->> 'clinvar_variation_id' = {event}.variation_id::text \
              or (v ->> 'clinvar_variation_id' is null \
              and coalesce(v -> 'genotype' ->> 'call_state', '') = 'alt' \
              and ({site_match} \
-             or (not exists (select 1 from {known_sites} ks) \
+             or ({by_gene} and not exists (select 1 from {known_sites} ks) \
              and not exists (select 1 from genome_dataset gd where gd.id = {event}.dataset_id \
              and gd.vcf_blob is not null) \
              and {event}.gene is not null \
              and upper(coalesce({f}.gene, '')) = upper({event}.gene)))))"
-        )
-    };
+    )
+}
+
+/// SQL that is true when a finding that the minor rule lets show supports the ClinVar event `event`: the event is told of
+/// that finding, or the finding cites its record or variant. The gene alone does not say which variant it is, so it does
+/// not count. Nothing here depends on a finding that is kept back.
+pub fn supported_sql(event: &str) -> String {
+    format!(
+        "exists (select 1 from genome_finding gs where gs.dataset_id = {event}.dataset_id \
+         and gs.profile_id = {event}.profile_id and gs.status in ('current', 'superseded') \
+         and not (gs.sensitive or gs.adult_onset or gs.carrier) \
+         and (gs.fact_id = coalesce({event}.fact_id, {event}.old ->> 'fact_id') or {}))",
+        cites_sql(event, "gs", false)
+    )
+}
+
+/// SQL that is true when the ClinVar event `event` (a `genome_event` alias) rests on a finding the person
+/// withdrew at the instant `param` (null: now). An event the comparison tied to a finding (its `fact_id`,
+/// or `old.fact_id` for an event from before migration 1897) rests on that finding alone: a withdrawn
+/// sibling that cites the same ClinVar record does not take it away. An event tied to no finding rests on
+/// the dataset's findings that cite its ClinVar variation, and only while every one of them is withdrawn,
+/// as the comparison holds back a record only withdrawn findings name. Such an event leaves every reader,
+/// REST and MCP, as the finding left every other read, and comes back with a restore.
+///
+/// A finding without a VariationID cites the event by site and alleles. Without a stored site (an event from
+/// before migration 1902 that no comparison has filled) the gene decides, but only in a dataset without a
+/// calls VCF: there every compared record is a finding's own variant. With a calls VCF the record may be
+/// any other call in the gene, so the event stays (#514). What a reader may see of it is the reader's gate,
+/// not this filter.
+pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
+    if !on_file {
+        return "false".into();
+    }
+    let fact = format!("coalesce({event}.fact_id, {event}.old ->> 'fact_id')");
     format!(
         "case when {fact} is not null then exists (select 1 from genome_finding gw \
          where gw.dataset_id = {event}.dataset_id and gw.profile_id = {event}.profile_id and gw.fact_id = {fact} \
@@ -169,8 +185,8 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
          and not {gn_out}) end",
         gw_out = withdrawn_sql("gw", param, on_file),
         gn_out = withdrawn_sql("gn", param, on_file),
-        gw_cites = cites("gw"),
-        gn_cites = cites("gn"),
+        gw_cites = cites_sql(event, "gw", true),
+        gn_cites = cites_sql(event, "gn", true),
     )
 }
 
