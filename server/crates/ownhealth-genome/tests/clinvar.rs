@@ -4674,6 +4674,7 @@ async fn two_rules_on_the_same_changes() -> R {
     let mut wrong = Vec::new();
     for (what, hidden, how, at, genes, k_tells, named_tells) in shapes {
         let mut of: Vec<[Read; 5]> = Vec::new();
+        let mut leaks: Vec<Read> = Vec::new();
         for has in [true, false] {
             let e = env().await?;
             let mut c = e.conn().await?;
@@ -4742,6 +4743,14 @@ async fn two_rules_on_the_same_changes() -> R {
             let named = read(&mut c, lucia).await?;
             strict(&mut c).await?;
             let v = read(&mut c, lucia).await?;
+            // the second control: a rule that lets the guardian read whatever is stored, for this person only
+            if has {
+                sqlx::query("update genome_event set sensitive = false, adult_onset = false, carrier = false where profile_id = $1")
+                    .bind(lucia).execute(&mut *c).await?;
+                sqlx::query("update genome_event_reader set minor = null, by_record = true").execute(&mut *c).await?;
+                sqlx::query("delete from genome_finding_withdrawal").execute(&mut *c).await?;
+            }
+            leaks.push(read(&mut c, lucia).await?);
             of.push([v, k, named, control, adult]);
         }
         let [[v, k, named, control, _], [v0, k0, named0, control0, adult0]] =
@@ -4772,6 +4781,10 @@ async fn two_rules_on_the_same_changes() -> R {
             if n(a) != expected {
                 wrong.push(format!("{what}, {rule}: {a:?}"));
             }
+        }
+        println!("SHAPE {what} | LEAK {:?} {:?} differs {}", n(&leaks[0]), n(&leaks[1]), leaks[0] != leaks[1]);
+        if leaks[0] == leaks[1] {
+            wrong.push(format!("{what}: the leak does not show"));
         }
         // the comparison can fail: where K has a line, the control differs
         if (control != control0) != k_tells || n(&adult0).0 < 2 {
