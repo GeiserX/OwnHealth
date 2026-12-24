@@ -17,6 +17,7 @@ use ownhealth_core::access::{accessible_profiles, get_profile, majority, today};
 use ownhealth_core::audit::show_for_a_minor;
 use ownhealth_core::cycle_reach::{audit_rows_sql, readers};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
+use ownhealth_genome::clinvar::{events_not_read_of_age, without_events};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -115,6 +116,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
         .fetch_all(&mut *tx)
         .await?;
     let mut minors = HashSet::new();
+    let mut of_age = Vec::new();
     let mut ages = HashMap::new();
     for id in rows.iter().filter_map(|r| r.profile_id).collect::<HashSet<_>>() {
         let Some(person) = get_profile(&mut tx, id).await? else {
@@ -129,8 +131,12 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
         ages.insert(person.household_id, aom);
         if person.is_minor(today(), aom) {
             minors.insert(id);
+        } else {
+            of_age.push(id);
         }
     }
+    // an event that only a guardian read has no reader any more: the entry stays, without its id
+    let gone = events_not_read_of_age(&mut tx, &of_age).await?;
     tx.commit().await?;
     let items: Vec<Value> = rows
         .into_iter()
@@ -161,6 +167,8 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
             });
             if r.profile_id.is_some_and(|id| minors.contains(&id)) {
                 show_for_a_minor(&mut entry, r.resource_type.as_deref());
+            } else {
+                without_events(&mut entry, &gone);
             }
             entry
         })
