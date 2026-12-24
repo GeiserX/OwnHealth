@@ -301,7 +301,7 @@ const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("ownhealth-normalize/src/store.rs", "diff", "o"),
     ("ownhealth-normalize/src/store.rs", "diff", "d"),
     ("ownhealth-normalize/src/store.rs", "derived_layer", "derived"),
-    ("ownhealth-normalize/src/store.rs", "rederive", "derived"),
+    ("ownhealth-normalize/src/store.rs", "rederive_results", "derived"),
     // Struct conversion, edit payload, and SQL storage write in `ownhealth-core/src/observations.rs`.
     ("ownhealth-core/src/observations.rs", "correction_input", "self"),
     ("ownhealth-core/src/observations.rs", "apply_with_archive", "self"),

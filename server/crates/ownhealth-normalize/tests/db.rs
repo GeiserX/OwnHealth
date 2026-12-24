@@ -2016,6 +2016,9 @@ async fn rederive_preserves_the_interpretation_of_annotated_pdf_results() -> R {
             (interpretation.map(String::from), Some(code.into()), Some(value.into())),
             "{value}"
         );
+        // a re-derivation holds its documents until its transaction ends, so the next file gets its own
+        tx.commit().await?;
+        tx = db.pool.begin().await?;
     }
     Ok(())
 }
