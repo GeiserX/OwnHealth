@@ -573,8 +573,8 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
             unnamed.insert(document);
         }
     }
-    // The results the import met: those its rows cite, those its items amend and those its checks name. A
-    // corrected one that holds no file of its own came from the one it replaced.
+    // The results the import met: those its rows cite, those its items amend and those its checks name. One without
+    // a file of its own came from the one it replaced, and so did one of this very report that amends an earlier one.
     let met: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "with recursive met (document, id) as ( \
              select document_id, observation_id from observation_link where document_id = any($1) \
@@ -586,11 +586,11 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
              union \
              select met.document, o.supersedes from met join observation o on o.id = met.id \
                  left join src s on s.id = o.src_id \
-                 where o.supersedes is not null and coalesce(o.document_id, s.document_id) is null \
+                 where o.supersedes is not null \
+                   and coalesce(o.document_id, s.document_id, met.document) = met.document \
          ) \
          select distinct met.document, coalesce(o.document_id, s.document_id) \
-             from met join observation o on o.id = met.id left join src s on s.id = o.src_id \
-             where coalesce(o.document_id, s.document_id) is distinct from met.document",
+             from met join observation o on o.id = met.id left join src s on s.id = o.src_id",
     )
     .bind(documents)
     .bind(&of)
@@ -600,7 +600,8 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
     for (document, file) in met {
         let earlier = out.entry(document).or_default();
         earlier.traced = true;
-        earlier.files.extend(file);
+        // a row that repeats another one of this report tells of no earlier file
+        earlier.files.extend(file.filter(|file| *file != document));
     }
     // a copy's row without a result in the original names none: the original is found by its pages
     let asked: Vec<Uuid> = copies.iter().copied().collect();
