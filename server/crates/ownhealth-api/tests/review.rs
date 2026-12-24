@@ -9149,11 +9149,8 @@ async fn imported_by_a_job(
     day: &str,
     rows: Vec<ownhealth_core::demo_pdf::LabRow>,
 ) -> anyhow::Result<(Uuid, i64)> {
-    use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
-    use ownhealth_core::jobs::{EnqueueOptions, drain, enqueue};
     ownhealth_ingest_pdf::register();
-    let carmen = a.family.profile("carmen");
     let (pdf, _) = lab_report_pdf(&LabReport {
         lab: "LabNorte",
         title: "Informe",
@@ -9163,21 +9160,23 @@ async fn imported_by_a_job(
         report_id,
         pages: vec![rows],
     });
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), &pdf)?;
+    file_imported_by(a, "import.pdf", "application/pdf", &pdf).await
+}
+
+/// Stores a file of Carmen's and runs its import as a job of `kind`. Returns the document and the job.
+async fn file_imported_by(a: &App, kind: &str, mime: &str, bytes: &[u8]) -> anyhow::Result<(Uuid, i64)> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::jobs::{EnqueueOptions, drain, enqueue};
+    let carmen = a.family.profile("carmen");
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), bytes)?;
     let mut tx = a.rt.pool.begin().await?;
-    let new = NewDocument::upload(
-        a.family.household_id,
-        Some(carmen),
-        &sha,
-        "application/pdf",
-        pdf.len() as i64,
-    );
+    let new = NewDocument::upload(a.family.household_id, Some(carmen), &sha, mime, bytes.len() as i64);
     let doc = create_document(&mut tx, &new).await?.id;
-    let payload = json!({"document_id": doc, "profile_id": carmen, "filename": "report.pdf"});
-    let job = enqueue(&mut tx, "import.pdf", &payload, EnqueueOptions::default()).await?;
+    let payload = json!({"document_id": doc, "profile_id": carmen, "filename": "report"});
+    let job = enqueue(&mut tx, kind, &payload, EnqueueOptions::default()).await?;
     tx.commit().await?;
     let job = job.ok_or_else(|| anyhow::anyhow!("no job was queued"))?;
-    drain(&a.rt.job_context(), "core", 5, Some(&["import.pdf".to_string()])).await?;
+    drain(&a.rt.job_context(), "core", 5, Some(&[kind.to_string()])).await?;
     let state: String = sqlx::query_scalar("select state from job where id = $1")
         .bind(job)
         .fetch_one(&a.rt.pool)
@@ -9285,6 +9284,110 @@ async fn i621_a_finished_import_counts_the_cards_shown_and_no_amendment_of_a_fil
     let cards = list["items"].as_array().map_or(0, Vec::len);
     assert_eq!(after["queued"], json!(cards), "{after} beside {list}");
     assert_eq!(after["reasons"], json!({}), "{after}");
+    Ok(())
+}
+
+/// Issue 621: rows held because another sample's report holds the same results are counted for who may open that
+/// report. Each check names its result, and the count is settled by those names: a check that names none, as the
+/// imports before issue 551 wrote them, hides the count.
+#[tokio::test]
+async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_result() -> R {
+    for unnamed in [false, true] {
+        let a = app().await?;
+        let day = "05/05/2026";
+        let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&SIX_TESTS, 0)).await?;
+        let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&SIX_TESTS, 0)).await?;
+        let checks = "select c from review_item i, jsonb_path_query(i.payload, '$.*[*] ? (@.ok == false && @.reason == \"duplicate\")') c \
+                      where i.document_id = $1";
+        let checks: Vec<Value> = sqlx::query_scalar(checks).bind(doc).fetch_all(&a.rt.pool).await?;
+        assert!(checks.len() >= SIX_TESTS.len(), "{checks:?}");
+        for check in &checks {
+            assert!(
+                ownhealth_normalize::matched_observation(check).is_some(),
+                "names no result: {check}"
+            );
+        }
+        let before = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(before["reasons"]["duplicate"], json!(SIX_TESTS.len()), "{before}");
+        if unnamed {
+            sqlx::query(
+                "update review_item set payload = \
+                 regexp_replace(payload::text, ' \\([0-9a-f-]{36}\\)\"', '\"', 'g')::jsonb \
+                 where id = (select id from review_item where document_id = $1 and kind = 'candidate_row' limit 1)",
+            )
+            .bind(doc)
+            .execute(&a.rt.pool)
+            .await?;
+        } else {
+            move_to_lucia(&a, earlier).await?;
+        }
+        let after = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(after["reasons"].get("duplicate"), None, "unnamed {unnamed}: {after}");
+        let (_, list) = a
+            .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
+            .await?;
+        let cards = list["items"].as_array().map_or(0, Vec::len);
+        assert_eq!(
+            after["queued"],
+            json!(cards),
+            "unnamed {unnamed}: {after} beside {list}"
+        );
+    }
+    Ok(())
+}
+
+/// Issue 621: a FHIR import skips a resource an earlier file brought, and keeps nothing that says which one. Its
+/// result and the document's import summary read as those of the same file with no earlier one.
+#[tokio::test]
+async fn i621_a_fhir_import_tells_of_no_resource_an_earlier_file_brought() -> R {
+    ownhealth_ingest_structured::register();
+    let observation = |id: &str, value: u32| {
+        json!({"resource": {"resourceType": "Observation", "id": id, "status": "final",
+            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                                      "code": "laboratory"}]}],
+            "subject": {"reference": "Patient/person"},
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2276-4", "display": "Ferritin"}]},
+            "effectiveDateTime": format!("2026-05-{value:02}T09:00:00Z"),
+            "valueQuantity": {"value": 100 + value, "unit": "ng/mL", "code": "ng/mL",
+                              "system": "http://unitsofmeasure.org"}}})
+    };
+    let bundle = |entries: &[Value]| -> anyhow::Result<Vec<u8>> {
+        let patient = json!({"resource": {"resourceType": "Patient", "id": "person", "birthDate": "1955-01-30",
+                                          "name": [{"family": "Ortega", "given": ["Carmen"]}]}});
+        let entry = [&[patient][..], entries].concat();
+        Ok(serde_json::to_vec(
+            &json!({"resourceType": "Bundle", "type": "collection", "entry": entry}),
+        )?)
+    };
+    let (kind, mime) = ("import.fhir_bundle", "application/fhir+json");
+    let mut seen = Vec::new();
+    for twin in [true, false] {
+        let a = app().await?;
+        let mut earlier = None;
+        if !twin {
+            let file = bundle(&[observation("one", 5)])?;
+            earlier = Some(file_imported_by(&a, kind, mime, &file).await?.0);
+        }
+        let file = bundle(&[observation("one", 5), observation("two", 6)])?;
+        let (doc, job) = file_imported_by(&a, kind, mime, &file).await?;
+        if let Some(earlier) = earlier {
+            let stored: Value = sqlx::query_scalar("select result from job where id = $1")
+                .bind(job)
+                .fetch_one(&a.rt.pool)
+                .await?;
+            assert_eq!(stored["reasons"]["duplicate"], json!(1), "{stored}");
+            move_to_lucia(&a, earlier).await?;
+        }
+        let result = job_result(&a, &SENSITIVE_READER, job).await?;
+        let (_, shown) = a.get("alex", &format!("/documents/{doc}")).await?;
+        let mut flags = shown["flags"]["import"].clone();
+        assert!(flags["accepted"].is_i64(), "{shown}");
+        if let Some(flags) = flags.as_object_mut() {
+            flags.shift_remove("document_id");
+        }
+        seen.push((result, flags));
+    }
+    assert_eq!(seen[0], seen[1]);
     Ok(())
 }
 
