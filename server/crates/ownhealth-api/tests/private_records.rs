@@ -6444,3 +6444,105 @@ async fn sensitive_visit(a: &App) -> anyhow::Result<Uuid> {
     .fetch_one(&mut *c)
     .await?)
 }
+
+/// A note on a value shows only to who may read the value (#624), whichever step gave the note its source:
+/// typed with the value, moved by a correction, edited, or added later. A reader without access gets the
+/// answer of a missing note.
+#[tokio::test]
+async fn a_note_on_a_value_shows_only_to_who_may_read_the_value() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let value = |value: &str, extra: Value| {
+        let mut body = json!({"name": "Synthetic noted marker", "value": value, "unit": "mg/dL",
+                              "category": "laboratory", "effective_at": "2026-03-02T08:30:00+01:00"});
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            body.extend(extra.clone());
+        }
+        body
+    };
+    let manual = "/profiles/alex/manual-observations";
+    let notes = "/profiles/alex/notes";
+    let typed = value("42", json!({"note": "Synthetic note on a value"}));
+    let (s, first) = req_as(&a, "alex", Method::POST, manual, Some(typed)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    // a note on nothing stays readable all the way
+    let free = json!({"kind": "note", "body": "Synthetic free note"});
+    let (s, free) = req_as(&a, "alex", Method::POST, notes, Some(free)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{free}");
+    let free = free["id"].clone();
+    let missing = req_as(&a, "sam", Method::GET, &format!("{notes}/{}", Uuid::new_v4()), None).await?;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+    let mut shown = Vec::new();
+    let mut fixed = first.clone();
+    for step in ["typed", "corrected", "edited", "corrected again", "added later"] {
+        match step {
+            "corrected" | "corrected again" => {
+                let to = if step == "corrected" { "43" } else { "44" };
+                let body = value(to, json!({"corrects": fixed["id"], "reason": "typo"}));
+                let (s, saved) = req_as(&a, "alex", Method::POST, manual, Some(body)).await?;
+                assert_eq!(s, StatusCode::CREATED, "{step}: {saved}");
+                fixed = saved;
+            }
+            "edited" => {
+                let on_value: Uuid =
+                    sqlx::query_scalar("select id from note where status = 'current' and attach_to = $1")
+                        .bind(fixed["src"].as_str())
+                        .fetch_one(&a.rt.pool)
+                        .await?;
+                let edit = json!({"kind": "journal", "body": "Synthetic edited note", "reason": "Synthetic"});
+                let uri = format!("{notes}/{on_value}/correct");
+                let (s, edited) = req_as(&a, "alex", Method::POST, &uri, Some(edit)).await?;
+                assert_eq!(s, StatusCode::CREATED, "{step}: {edited}");
+            }
+            "added later" => {
+                let body = json!({"kind": "note", "body": "Synthetic later note", "attach_to": fixed["src"]});
+                let (s, added) = req_as(&a, "alex", Method::POST, notes, Some(body)).await?;
+                assert_eq!(s, StatusCode::CREATED, "{step}: {added}");
+            }
+            _ => {}
+        }
+        let on_values: Vec<Uuid> = sqlx::query_scalar("select id from note where attach_to is not null order by id")
+            .fetch_all(&a.rt.pool)
+            .await?;
+        assert!(!on_values.is_empty(), "{step}");
+        let list = req_as(&a, "sam", Method::GET, &format!("{notes}?lifecycle=all"), None).await?;
+        assert_eq!(list.0, StatusCode::OK, "{step}: {}", list.1);
+        let ids: Vec<&Value> = list.1["items"]
+            .as_array()
+            .context("items")?
+            .iter()
+            .map(|n| &n["id"])
+            .collect();
+        if ids != [&free] {
+            shown.push(format!("{step}: list {ids:?}"));
+        }
+        for id in on_values {
+            for uri in [format!("{notes}/{id}"), format!("{notes}/{id}/history")] {
+                let read = req_as(&a, "sam", Method::GET, &uri, None).await?;
+                if read != missing {
+                    shown.push(format!("{step}: {uri} {}", read.0));
+                }
+            }
+        }
+    }
+    assert!(shown.is_empty(), "{shown:#?}");
+
+    // with access to lab results Sam reads them all
+    sqlx::query(
+        "update profile_grant set categories = array_append(categories, 'read:labs') \
+         where user_id = $1 and profile_id = $2",
+    )
+    .bind(a.family.user("sam"))
+    .bind(a.family.profile("alex"))
+    .execute(&a.rt.pool)
+    .await?;
+    let stored: i64 = sqlx::query_scalar("select count(*) from note where profile_id = $1")
+        .bind(a.family.profile("alex"))
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let list = req_as(&a, "sam", Method::GET, &format!("{notes}?lifecycle=all"), None).await?;
+    let seen = list.1["items"].as_array().context("items")?.len();
+    assert_eq!(i64::try_from(seen)?, stored, "{}", list.1);
+    Ok(())
+}

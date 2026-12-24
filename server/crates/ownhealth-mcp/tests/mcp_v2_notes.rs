@@ -1255,3 +1255,91 @@ async fn note_and_directive_reads_audit_the_records_they_return() -> R {
     );
     Ok(())
 }
+
+/// A note on a lab result is unknown to an agent without `read:labs` (#624): typed with the result, on the
+/// corrected result, edited there, or added later. The same agent with `read:labs` reads each one.
+#[tokio::test]
+async fn an_agent_reads_a_note_on_a_value_only_with_access_to_the_value() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation, supersede_observation};
+
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let src = || SrcRef::New(manual(alex));
+    let value = |value: &str| {
+        obs(
+            "Synthetic marker",
+            value,
+            Some("mg/dL"),
+            "synthetic_noted",
+            None,
+            "2024-03-02",
+        )
+    };
+    let mut conn = w.conn().await?;
+    let first = commit_observation(
+        &mut conn,
+        &value("7").model(alex)?,
+        &src(),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let mut on_values = Vec::new();
+    let typed: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, author_id, attach_to, body, src_id) \
+         values ($1, 'note', 'person', $2, $3, 'Synthetic typed note', $3) returning id",
+    )
+    .bind(alex)
+    .bind(w.user("alex"))
+    .bind(&first.src_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    on_values.push(("typed", typed));
+    let second = supersede_observation(
+        &mut conn,
+        first.id,
+        &value("8").model(alex)?,
+        &src(),
+        "person",
+        "typo",
+        None,
+    )
+    .await?;
+    drop(conn);
+    for (step, attach_to) in [("on the old value", &first.src_id), ("added later", &second.src_id)] {
+        let note = json!({"kind": "note", "body": format!("Synthetic note {step}"), "attach_to": attach_to});
+        on_values.push((step, person_note(&w, note).await?));
+    }
+    let edited = correct_as_owner(&w, on_values[2].1, "Synthetic edited note", src()).await?;
+    on_values.push(("edited", edited));
+    let free = person_note(&w, json!({"kind": "note", "body": "Synthetic free note"})).await?;
+
+    let mut wrong = Vec::new();
+    for (may_read, granted) in [
+        (false, scopes(&["read:records", "read:summary"])),
+        (true, scopes(&["read:records", "read:summary", "read:labs"])),
+    ] {
+        let mcp = w
+            .connect(
+                &w.token(Tok {
+                    scopes: granted,
+                    ..Tok::default()
+                })
+                .await?,
+            )
+            .await?;
+        let args = json!({"profile": "alex", "lifecycle": "all", "limit": 50});
+        let listed = mcp.call("list_notes", args).await?.ok().to_string();
+        for (step, id) in on_values.iter().copied().chain([("free", free)]) {
+            let expected = may_read || step == "free";
+            let read = mcp.call("get_note", json!({"profile": "alex", "id": id})).await?;
+            if read.is_error == expected {
+                wrong.push(format!("{step}: get_note, read:labs {may_read}"));
+            }
+            if listed.contains(&id.to_string()) != expected {
+                wrong.push(format!("{step}: list_notes, read:labs {may_read}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
