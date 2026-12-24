@@ -391,6 +391,17 @@ impl RecordIn {
         }
     }
 
+    fn common_mut(&mut self) -> &mut Common {
+        match self {
+            RecordIn::Condition(r) => &mut r.common,
+            RecordIn::Medication(r) => &mut r.common,
+            RecordIn::Allergy(r) => &mut r.common,
+            RecordIn::Immunization(r) => &mut r.common,
+            RecordIn::Procedure(r) => &mut r.common,
+            RecordIn::Visit(r) => &mut r.common,
+        }
+    }
+
     /// `MODELS[kind].model_validate(data)`.
     pub fn from_json(kind: &str, v: Value) -> Result<RecordIn> {
         let r = RecordIn::parse_json(kind, v)?;
@@ -865,6 +876,20 @@ pub async fn supersede_record(
     supersede_record_with_decision(conn, old_id, new, src, accepted_by, reason, true).await
 }
 
+/// An update of a record from its source. It mostly comes without the sensitive labels a person or an earlier export
+/// gave the record, so the new version keeps those of the old one first and adds its own. Only a correction by a
+/// person takes a label off.
+pub async fn supersede_record_from_source(
+    conn: &mut PgConnection,
+    old_id: Uuid,
+    new: &RecordIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    reason: &str,
+) -> Result<Committed> {
+    replace_record(conn, old_id, new, src, accepted_by, reason, true, true).await
+}
+
 /// Version a record. An explicit decision patch is authoritative, including a null that clears it.
 /// Legacy full-record writers carry the previous decision when the replacement has no decision fields.
 pub async fn supersede_record_with_decision(
@@ -875,6 +900,20 @@ pub async fn supersede_record_with_decision(
     accepted_by: &str,
     reason: &str,
     retain_decision: bool,
+) -> Result<Committed> {
+    replace_record(conn, old_id, new, src, accepted_by, reason, retain_decision, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replace_record(
+    conn: &mut PgConnection,
+    old_id: Uuid,
+    new: &RecordIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    reason: &str,
+    retain_decision: bool,
+    keep_labels: bool,
 ) -> Result<Committed> {
     let table = new.table();
     // One transaction (a savepoint inside the caller's), as in `supersede_observation`.
@@ -910,6 +949,23 @@ pub async fn supersede_record_with_decision(
             &carried
         }
         other => other,
+    };
+    let labelled;
+    let new = if keep_labels {
+        let mut record = new.clone();
+        let labels = &mut record.common_mut().sensitivity;
+        let mut kept: Vec<String> =
+            serde_json::from_value(old["sensitivity"].clone()).map_err(|e| Error::Invalid(e.to_string()))?;
+        for label in labels.drain(..) {
+            if !kept.contains(&label) {
+                kept.push(label);
+            }
+        }
+        *labels = kept;
+        labelled = record;
+        &labelled
+    } else {
+        new
     };
     new.validate_correction(Some(&old))?;
     let committed = save_record(
