@@ -23,14 +23,14 @@ jobs:
       matrix:
         include:
           - name: green-609
-            car: 98fc2e277f58c5522d8a01981ceb2c449eb8408d
+            car: 718695fed30d7665d14d1a2a9e716991bfdf08b0
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite --test drug_check_hidden_result --test provider_policy --test mcp_v2_wearables_policy --test hrv_one_source --test derived_wearables --test time_windows --test tools
           - name: red-609
-            car: 98fc2e277f58c5522d8a01981ceb2c449eb8408d
+            car: 718695fed30d7665d14d1a2a9e716991bfdf08b0
             red: "609"
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite --test drug_check_hidden_result
           - name: red-568b
-            car: 98fc2e277f58c5522d8a01981ceb2c449eb8408d
+            car: 718695fed30d7665d14d1a2a9e716991bfdf08b0
             red: "568b"
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite --test drug_check_hidden_result
     runs-on: ubuntu-latest
