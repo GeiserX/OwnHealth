@@ -522,7 +522,7 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
     }
     // the amendments of a result whose file left the profile, and those that name no result that can be read
     let left: Vec<(Uuid, bool, Option<Uuid>, i64)> = sqlx::query_as(
-        "select i.document_id, old.id is null, d.id, count(*) from review_item i \
+        "select i.document_id, old.id is null, d.id, count(i.id) from review_item i \
              cross join lateral (select case when pg_input_is_valid(i.payload->>'old_observation_id', 'uuid') \
                                              then (i.payload->>'old_observation_id')::uuid end as id) old \
              left join observation o on o.id = old.id left join src s on s.id = o.src_id \
@@ -581,7 +581,7 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
              select document_id, observation_id from review_item \
                  where document_id = any($1) and observation_id is not null \
              union \
-             select * from unnest($2::uuid[], $3::uuid[]) \
+             select document, id from unnest($2::uuid[], $3::uuid[]) as named (document, id) \
              union \
              select met.document, o.supersedes from met join observation o on o.id = met.id \
                  left join src s on s.id = o.src_id \
