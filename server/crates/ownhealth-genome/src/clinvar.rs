@@ -36,6 +36,7 @@ use ownhealth_core::review::{ReviewItem, ReviewItemIn, create_item};
 use ownhealth_core::{Error, Result};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -1240,11 +1241,15 @@ fn unmarked_sql(event: &str) -> String {
 /// SQL that is true when the ClinVar event `event` (a `genome_event` alias) is not for this reader: it is the reading
 /// of the other age, or a guardian would read one whose mark is missing. An event from before migration 1906 has no
 /// mark and needs none. `minor` is the minor rule for this reader now.
+///
+/// A guardian also reads no event that only the raw calls bring ([`crate::withdrawal::supported_sql`]). The same line
+/// is missing when a finding that is kept back stands at the variant, and it must not be possible to tell the two apart.
 pub fn other_reader_sql(event: &str, minor: bool) -> String {
     let other =
         format!("exists (select 1 from genome_event_reader gr where gr.event_id = {event}.id and gr.minor <> {minor})");
     if minor {
-        format!("({other} or {})", unmarked_sql(event))
+        let supported = crate::withdrawal::supported_sql(event);
+        format!("({other} or {} or not {supported})", unmarked_sql(event))
     } else {
         other
     }
@@ -1420,6 +1425,18 @@ pub async fn diff_release(pool: &PgPool, blobs: &BlobStore, release: &Path) -> R
     diff_release_in(pool, blobs, release, None).await
 }
 
+/// The digest of a release file. It is stored with each comparison, so that a later version can prove which file it was.
+fn sha256_of(path: &Path) -> io::Result<String> {
+    let (mut file, mut sum, mut buf) = (File::open(path)?, Sha256::new(), vec![0u8; 1 << 16]);
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hex::encode(sum.finalize()));
+        }
+        sum.update(&buf[..n]);
+    }
+}
+
 /// [`diff_release`] for the genomes of one household only (its weekly ClinVar source), or of every
 /// household when `household` is None.
 pub async fn diff_release_in(
@@ -1431,9 +1448,10 @@ pub async fn diff_release_in(
     // Read the whole release once first: a release that is truncated, corrupt or out of order stops
     // the run before any dataset is compared, so it is never reported as a broken genome.
     let path = release.to_path_buf();
-    let date = blocking(move || {
+    let (date, sha256) = blocking(move || {
         let mut past_the_end = FactAlleles::new(vec![((u8::MAX, i64::MAX), String::new(), String::new())]);
-        carried_records(&path, &mut past_the_end).map(|(date, _)| date)
+        let (date, _) = carried_records(&path, &mut past_the_end)?;
+        Ok((date, sha256_of(&path).map_err(|e| bad_file("the ClinVar release", e))?))
     })
     .await?;
     let mut conn = pool.acquire().await?;
@@ -1451,7 +1469,7 @@ pub async fn diff_release_in(
     drop(conn);
     let mut reports = Vec::new();
     for ds in datasets {
-        reports.push(diff_dataset(pool, blobs, release, date, &ds).await?);
+        reports.push(diff_dataset(pool, blobs, release, (date, &sha256), &ds).await?);
     }
     Ok(DiffReport {
         release: date,
@@ -1594,7 +1612,7 @@ async fn diff_dataset(
     pool: &PgPool,
     blobs: &BlobStore,
     release: &Path,
-    date: NaiveDate,
+    (date, sha256): (NaiveDate, &str),
     ds: &DatasetRow,
 ) -> Result<DatasetReport> {
     let mut report = DatasetReport {
@@ -1824,6 +1842,8 @@ async fn diff_dataset(
     let mut places: HashMap<i64, Vec<Site>> = HashMap::new();
     // Each carried record in this release: the dataset's current ClinVar classification.
     let mut snapshot: Vec<SnapshotRow> = Vec::new();
+    // Where each record stands by a row of the findings that show.
+    let mut shown_at: Vec<Value> = Vec::new();
     // Frozen comparison baselines for records named only by withdrawn findings.
     let mut next_frozen: HashMap<i64, BaselineRow> = HashMap::new();
     let mut rows_of: HashMap<i64, Vec<&Carried>> = HashMap::new();
@@ -1850,7 +1870,12 @@ async fn diff_dataset(
         let place: Site = c.place();
         // Always record this release's actual classification in `clinvar_carried`: of several rows, the one that
         // counts for the findings that show, so it says nothing of one that is kept back.
-        let kept = apart.row_shown(&rows, &naming).unwrap_or(c);
+        let shown = apart.row_shown(&rows, &naming);
+        if let Some(row) = shown.or(ds.vcf.is_some().then_some(first)) {
+            let (chrom, pos, r, a) = site_of(row);
+            shown_at.push(json!({"id": row.variation_id, "chrom": chrom, "pos": pos, "ref": r, "alt": a}));
+        }
+        let kept = shown.unwrap_or(c);
         let site = site_of(kept);
         let conflicting = rows
             .iter()
@@ -2088,13 +2113,16 @@ async fn diff_dataset(
     .execute(&mut *tx)
     .await?;
     // An event from before migration 1902 gets its site while a release still has its record: the next
-    // release may drop the record, and the snapshot with it.
+    // release may drop the record, and the snapshot with it. A line takes its place only from a row of its own finding.
     sqlx::query(
-        "update genome_event e set chrom = c.chrom, pos = c.pos, ref_allele = c.ref_allele, \
-         alt_allele = c.alt_allele from clinvar_carried c \
-         where e.dataset_id = $1 and c.dataset_id = $1 and c.variation_id = e.variation_id and e.pos is null",
+        "update genome_event e set chrom = c.chrom, pos = c.pos, ref_allele = c.ref, alt_allele = c.alt from ( \
+         select false as kept, r.* from jsonb_to_recordset($2) as r(id bigint, chrom text, pos bigint, ref text, alt text) \
+         union all select true, variation_id, chrom, pos, ref_allele, alt_allele from clinvar_carried where dataset_id = $1) c \
+         where e.dataset_id = $1 and c.id = e.variation_id and e.pos is null \
+         and c.kept = (e.sensitive or e.adult_onset or e.carrier)",
     )
     .bind(ds.id)
+    .bind(sqlx::types::Json(&shown_at))
     .execute(&mut *tx)
     .await?;
 
@@ -2170,11 +2198,15 @@ async fn diff_dataset(
     .bind(Value::Array(waiting))
     .execute(&mut *tx)
     .await?;
-    sqlx::query("insert into clinvar_finding_state (dataset_id, release_date) values ($1, $2) on conflict do nothing")
-        .bind(ds.id)
-        .bind(date)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "insert into clinvar_finding_state (dataset_id, release_date, release_sha256) values ($1, $2, $3) \
+         on conflict do nothing",
+    )
+    .bind(ds.id)
+    .bind(date)
+    .bind(sha256)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "update genome_dataset set clinvar_compared = $2, clinvar_state = 'compared', clinvar_basis = $3, \
          clinvar_checked_release = greatest(coalesce(clinvar_checked_release, $2), $2), \
@@ -2187,6 +2219,72 @@ async fn diff_dataset(
     .await?;
     tx.commit().await?;
     Ok(report)
+}
+
+/// The lines that a finding of `raised` leaves to another finding, with what changes in `old`. An older app named one
+/// finding in a line, the first of those at the variant. When that one is withheld from now on, a line that was told
+/// stays for a finding of the same variant that shows, with its date and its alert (#600). The class of a first
+/// comparison is the one of the genome file, so such a line stays only for a finding that has that class there.
+///
+/// A line that names no finding stays as it is: it has no class to keep, and nothing says yet whose it is.
+pub(crate) async fn left_to_shown(conn: &mut PgConnection, raised: &[Uuid]) -> Result<Vec<(Uuid, Value)>> {
+    if raised.is_empty() {
+        return Ok(Vec::new());
+    }
+    type Line = (Uuid, Uuid, i64, String, sqlx::types::Json<Value>);
+    let lines: Vec<Line> = sqlx::query_as(
+        "select e.id, e.dataset_id, e.variation_id, f.fact_id, e.old from genome_event e join genome_finding f \
+         on f.dataset_id = e.dataset_id and case when e.old ->> 'fact_id' is null \
+         then jsonb_path_exists(f.fact, '$.variants[*] ? (@.clinvar_variation_id == $v)', \
+         jsonb_build_object('v', e.variation_id)) else f.fact_id = e.old ->> 'fact_id' end where f.id = any($1) \
+         and e.fact_id is null and not (e.sensitive or e.adult_onset or e.carrier) order by e.id",
+    )
+    .bind(raised)
+    .fetch_all(&mut *conn)
+    .await?;
+    let withheld: HashSet<(Uuid, String)> =
+        sqlx::query_as("select dataset_id, fact_id from genome_finding where id = any($1)")
+            .bind(raised)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+    let mut files: HashMap<Uuid, Vec<FactSite>> = HashMap::new();
+    let mut out = Vec::new();
+    for (line, dataset, vid, named, old) in lines {
+        if let std::collections::hash_map::Entry::Vacant(file) = files.entry(dataset) {
+            file.insert(fact_sites(&mut *conn, dataset).await?);
+        }
+        let sites = files.get(&dataset).map(Vec::as_slice).unwrap_or_default();
+        let own: Vec<&FactSite> = sites.iter().filter(|s| s.fact_id == named).collect();
+        // With more than one variant and no number, nothing says which of them the line is about. Then it stays for a
+        // finding at any of them: nothing proves that it was of the withheld one alone.
+        let cited = own.iter().any(|s| s.variation_id == Some(vid));
+        let about = |s: &FactSite| {
+            let mut own = own.iter().filter(|o| !cited || o.variation_id == Some(vid));
+            own.any(|o| o.key == s.key && o.alleles == s.alleles)
+        };
+        let names_one = old.0.get("fact_id").is_some();
+        let first = names_one && old.0.get("significance").is_none();
+        let heir = sites
+            .iter()
+            .filter(|s| !s.kept_back() && !withheld.contains(&(dataset, s.fact_id.clone())))
+            .filter(|s| s.variation_id == Some(vid) || about(s))
+            .filter(|s| s.plp || !first)
+            .min_by_key(|s| !s.plp);
+        if let Some(heir) = heir {
+            if !names_one {
+                out.push((line, json!({})));
+                continue;
+            }
+            let mut now = json!({"fact_id": heir.fact_id});
+            if first {
+                now["stars"] = json!(heir.stars);
+            }
+            out.push((line, now));
+        }
+    }
+    Ok(out)
 }
 
 /// The open alerts of events that became sensitive after they were raised say what a new one would: a withheld
@@ -2285,17 +2383,19 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
     if !minor && !of_other_reader && item.payload["withheld"] != true {
         return Ok(Some(as_raised(item.payload.clone())));
     }
+    // The one change first (`offset 0`), then who reads it: without that, tables without statistics have the planner ask it
+    // of every event of the person.
     let event: Option<AlertEvent> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select o.id, o.sensitive, d.assay in ('chip', 'chip_imputed') as unconfirmed, o.release_from, o.release_to, \
-         d.document_id, o.created_at from genome_event e \
+        "select o.id, o.sensitive, o.unconfirmed, o.release_from, o.release_to, o.document_id, o.created_at from ( \
+         select o.*, d.assay in ('chip', 'chip_imputed') as unconfirmed, d.document_id, o.id = e.id as own, \
+         o.dataset_id = e.dataset_id as same_file from genome_event e \
          join genome_event o on o.profile_id = e.profile_id and o.variation_id = e.variation_id \
          and o.release_to = e.release_to join genome_dataset d on d.id = o.dataset_id \
          where e.id = $1 and e.profile_id = $2 and (o.id = e.id or (o.alerted and (o.dataset_id = e.dataset_id \
          or (d.status = 'current' and not exists (select 1 from document doc where doc.id = d.document_id \
          and doc.status = 'retracted'))))) \
-         and not ($3 and (o.sensitive or o.adult_onset or o.carrier)) and not {} \
-         order by o.id = e.id desc, o.dataset_id = e.dataset_id desc, d.assay in ('chip', 'chip_imputed'), \
-         o.created_at, o.id limit 1",
+         and not ($3 and (o.sensitive or o.adult_onset or o.carrier)) offset 0) o where not {} \
+         order by o.own desc, o.same_file desc, o.unconfirmed, o.created_at, o.id limit 1",
         other_reader_sql("o", minor)
     )))
     .bind(item.ref_id)

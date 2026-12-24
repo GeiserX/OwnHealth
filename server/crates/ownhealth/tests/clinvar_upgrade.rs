@@ -353,16 +353,18 @@ async fn the_first_comparison_after_the_upgrade_takes_nothing_from_a_hidden_find
         let (with, _) = next_release_after(old_app, sites, true, "DPYD").await?;
         let (alone, _) = next_release_after(old_app, sites, false, "DPYD").await?;
         assert_eq!(with, alone, "{what}");
-        assert_eq!(with.len(), 2, "{what}: {with:?}");
+        // the last release did not say whose the first line is, so no guardian reads it
+        let older = usize::from(what != "the last release");
+        assert_eq!(with.len(), older + 1, "{what}: {with:?}");
         assert_eq!(
-            (&with[1][2], &with[1][5]),
+            (&with[older][2], &with[older][5]),
             (&json!("downgraded_from_plp"), &json!(true)),
             "{what}"
         );
         // a gene that alerts on any change is a sensitive one: no guardian reads it, and the person of age has the alert
         for hidden in [true, false] {
             let (told, of_age) = next_release_after(old_app, sites, hidden, "BRCA2").await?;
-            assert_eq!((told.len(), of_age), (1, 1), "{what}, hidden {hidden}: {told:?}");
+            assert_eq!((told.len(), of_age), (older, 1), "{what}, hidden {hidden}: {told:?}");
         }
     }
     Ok(())
