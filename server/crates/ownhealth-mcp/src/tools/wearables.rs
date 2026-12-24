@@ -314,15 +314,15 @@ pub(crate) async fn newest_day(
     let pid = perm.profile.id;
     // the day buckets: an hour's bucket is in UTC and can be on another date than the person's day. A day is
     // stored as its date at midnight UTC. East of Greenwich it began up to 14 hours before that: such a day
-    // counts when it had begun at `until` by the clock its samples were taken with
+    // counts when it had begun at `until` by the person's clock, which is the one of the sample nearest to `until`
     let newest: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         "select max(r.t) from wearable_rollup r join wearable_source s on s.id = r.source_id \
          where r.profile_id = $1 and r.bucket = 'day' and s.provider = any($2) \
          and ($3::timestamptz is null or r.t <= $3 or (r.t <= $3 + interval '14 hours' and r.t <= $3 \
            + make_interval(mins => coalesce((select w.tz_offset_min from wearable_sample w \
            where w.profile_id = r.profile_id and w.metric = r.metric and w.source_id = r.source_id \
-           and w.t > r.t - interval '2 days' and w.t < r.t + interval '36 hours' \
-           order by w.t desc limit 1), 0))))",
+           and w.t > $3 - interval '2 days' and w.t < r.t + interval '36 hours' \
+           order by abs(extract(epoch from w.t - $3)) limit 1), 0))))",
     )
     .bind(pid)
     .bind(ownhealth_core::providers::served_providers())
