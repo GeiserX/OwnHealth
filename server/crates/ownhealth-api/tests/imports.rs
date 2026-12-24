@@ -3584,6 +3584,47 @@ async fn reviewed_approval_does_not_reactivate_a_duplicate_hidden_from_the_propo
 /// Issue 599: the card of an accepted upload does not tell whether it repeated a file that the proposer may not see.
 /// Its twin, an upload of an ordinary new file, reads the same, for the person who accepted both and for a reader
 /// who did not.
+/// An upload in parts is logged with the size of each part. They add up to the size of the file, so neither the log
+/// page nor the archive shows them, and the other entries of the upload keep what they say (#599).
+#[tokio::test]
+async fn the_log_tells_no_size_of_an_upload_sent_by_an_assistant() -> R {
+    let a = app().await?;
+    let pdf = glucose_pdf("LN-LOGGED-SIZE");
+    let token = transfer_token(&a).await?;
+    stage_document(&a, token, "synthetic.pdf", &pdf).await?;
+    let stored: Vec<Option<String>> =
+        sqlx::query_scalar("select args_summary from audit_event where action = 'import_append'")
+            .fetch_all(&a.rt.pool)
+            .await?;
+    assert_eq!(stored, [Some(format!("bytes={}", pdf.len()))]);
+
+    let (code, log) = a.get("alex", "/audit?profile=alex&limit=500").await?;
+    assert_eq!(code, StatusCode::OK, "{log}");
+    let request = Request::post("/profiles/alex/export")
+        .header(header::COOKIE, a.cookie("alex").await?)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"fmt": "zip"}).to_string()))?;
+    let (code, _, zip) = a.send_raw(request).await?;
+    assert_eq!(code, StatusCode::OK);
+    let files = ownhealth_auth::testing::unzip(&zip)?;
+    let raw = files.get("ownhealth/audit_event.ndjson").cloned().unwrap_or_default();
+    let mut in_zip = Vec::new();
+    for line in String::from_utf8(raw)?.lines() {
+        in_zip.push(serde_json::from_str::<serde_json::Value>(line)?);
+    }
+    let on_page = log["items"].as_array().cloned().unwrap_or_default();
+    for (view, entries) in [("page", on_page), ("archive", in_zip)] {
+        let args = |action: &str| {
+            let of_action = entries.iter().filter(|e| e["action"] == action);
+            of_action.map(|e| e["args_summary"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(args("import_append"), [json!(null)], "{view} tells the size");
+        assert_eq!(args("import_begin"), [json!("document")], "{view}");
+        assert_eq!(args("import_submit"), [json!("document")], "{view}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_accepted_hidden_duplicate_reads_as_an_accepted_new_file() -> R {
     let a = app().await?;

@@ -32,7 +32,7 @@ use chrono::{DateTime, Utc};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission, get_profile};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::cycle_reach::ReviewBatch;
-use ownhealth_core::documents::{import_ref_shows, import_transfer};
+use ownhealth_core::documents::{import_transfer, names_file_digest};
 use ownhealth_core::family::intake;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::review_locks::{self, Decision};
@@ -267,18 +267,16 @@ async fn item_out(
             record_replaced_read(conn, item, perm).await?;
         }
     }
-    if let Some(src) = out
-        .get_mut("payload")
-        .and_then(|payload| payload.get_mut("src"))
-        .and_then(Value::as_object_mut)
-    {
-        src.shift_remove("fhir_bundle_key");
-        if let Some(reference) = src.get("import_ref").and_then(Value::as_str) {
-            let perm = item
-                .profile_id
-                .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
-            if !import_ref_shows(conn, perm, item.document_id, reference).await? {
-                src.insert("import_ref".into(), Value::Null);
+    // an import without an id of its own is keyed by the digest of its file, and a held fact repeats that key
+    if let Some(payload) = out.get_mut("payload") {
+        if let Some(src) = payload.get_mut("src").and_then(Value::as_object_mut) {
+            src.shift_remove("fhir_bundle_key");
+        }
+        for place in ["/src/import_ref", "/observation/report_key"] {
+            if let Some(name) = payload.pointer_mut(place)
+                && name.as_str().is_some_and(names_file_digest)
+            {
+                *name = Value::Null;
             }
         }
     }
