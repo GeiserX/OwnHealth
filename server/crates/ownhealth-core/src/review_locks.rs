@@ -1670,11 +1670,8 @@ pub async fn lock_mcp_change_documents(
 }
 
 /// The documents a correction of `observation` names in the version it stores: the one the result came
-/// from, those that cite it, and those the notes that move with it quote or came from. The insert checks
-/// them, and that check waits for a move or a retraction of the document, which in turn waits for the
-/// result to withdraw it. So a correction takes them before the result's row (step 3 before step 9); one
-/// that waited then reads the row as the move left it.
-pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<()> {
+/// from, those that cite it, and those the notes that move with it quote or came from.
+async fn correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<BTreeSet<Uuid>> {
     let documents: Vec<Uuid> = sqlx::query_scalar(
         "select document_id from observation where id = $1 and document_id is not null \
          union select document_id from observation_link where observation_id = $1 and document_id is not null \
@@ -1688,14 +1685,43 @@ pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uui
          where o.id = $1 and s.document_id is not null",
     )
     .bind(observation)
-    .fetch_all(&mut *conn)
+    .fetch_all(conn)
     .await?;
-    let mut set = LockSet::new();
-    for document in documents {
-        set.document(document, RowMode::KeyShare);
+    Ok(documents.into_iter().collect())
+}
+
+/// Lock the documents a correction of `observation` names, then the result itself. The insert of the next
+/// version checks each document, and that check waits for a move or a retraction of the document, which in
+/// turn waits for the result to withdraw it. So a correction takes them before the result's row (step 3
+/// before step 9); one that waited then reads the row as the move left it.
+///
+/// A note saved while the correction waits for the result can name one more document. Every note writer
+/// takes the result first (`notes::lock_note_value`), so once the result is held no other note can come:
+/// the documents are read again then, and a new one lets every lock go and starts over.
+pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<()> {
+    let mut documents = correction_documents(&mut *conn, observation).await?;
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        let mut attempt = conn.begin().await?;
+        let mut set = LockSet::new();
+        for &document in &documents {
+            set.document(document, RowMode::KeyShare);
+        }
+        set.acquire(&mut attempt).await?;
+        sqlx::query("select id from observation where id = $1 for update")
+            .bind(observation)
+            .execute(&mut *attempt)
+            .await?;
+        let now = correction_documents(&mut attempt, observation).await?;
+        if now.is_subset(&documents) {
+            attempt.commit().await?;
+            return Ok(());
+        }
+        attempt.rollback().await?;
+        documents = now;
     }
-    set.acquire(conn).await?;
-    Ok(())
+    Err(Error::Lifecycle(
+        "The notes of this value changed while it was corrected. Try again.".into(),
+    ))
 }
 
 /// The locks a note needs before the result it is written on: its profile, the documents of `observations`

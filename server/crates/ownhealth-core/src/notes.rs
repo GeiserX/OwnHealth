@@ -1361,7 +1361,7 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
         return Ok(());
     }
     let hidden = HiddenLinks::of(conn, perm, rows).await?;
-    for r in rows {
+    for r in rows.iter_mut() {
         if r.visit_id.is_some_and(|id| hidden.visits.contains(&id)) {
             r.visit_id = None;
         }

@@ -2181,6 +2181,108 @@ async fn a_correction_waits_for_a_note_being_saved_and_moves_it() -> R {
     Ok(())
 }
 
+/// A note saved while a correction waits for its value can quote a document the correction did not know of.
+/// The correction takes that document before the value too, so a retraction that holds the document gets the
+/// value. In the other order each waits for the other.
+#[tokio::test]
+async fn a_note_saved_while_a_correction_waits_brings_its_document_before_the_value() -> R {
+    let db = TestDb::new().await?;
+    let mut setup = db.pool.begin().await?;
+    let f = family(&mut setup).await?;
+    let p = f.profile("alex");
+    let manual: SrcRef = manual_src().into();
+    let first = commit_observation(&mut setup, &obs(p, "97"), &manual, CommitOptions::new("person")).await?;
+    let previous = get_observation(&mut setup, first.id).await?.expect("the value");
+    let quoted: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, flags) \
+         values ($1, $2, decode(repeat('ab', 32), 'hex'), 'synthetic.pdf', 'application/pdf', 3, '{}') returning id",
+    )
+    .bind(f.household_id)
+    .bind(p)
+    .fetch_one(&mut *setup)
+    .await?;
+    sqlx::query(
+        "insert into src (id, profile_id, kind, document_id, page_no, actor_kind) \
+         values ('src_synthetic_page', $1, 'document_region', $2, 1, 'system')",
+    )
+    .bind(p)
+    .bind(quoted)
+    .execute(&mut *setup)
+    .await?;
+    setup.commit().await?;
+
+    // the note writer holds the value, as every note writer does, and its note is not saved yet
+    let hold = "select id from observation where id = $1 for share";
+    let mut writer = db.pool.begin().await?;
+    let writer_pid = backend_pid(&mut writer).await?;
+    sqlx::query(hold).bind(first.id).execute(&mut *writer).await?;
+    let note: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, attach_to, body, src_id) \
+         values ($1, 'note', 'person', $2, 'Synthetic quoting note', $2) returning id",
+    )
+    .bind(p)
+    .bind(&first.src_id)
+    .fetch_one(&mut *writer)
+    .await?;
+    sqlx::query(
+        "insert into note_quote (note_id, position, src_id, document_id, page_no, quoted_text) \
+         values ($1, 0, 'src_synthetic_page', $2, 1, 'Synthetic')",
+    )
+    .bind(note)
+    .bind(quoted)
+    .execute(&mut *writer)
+    .await?;
+    // a second holder of the value keeps the correction waiting until the retraction has the document
+    let mut reader = db.pool.begin().await?;
+    let reader_pid = backend_pid(&mut reader).await?;
+    sqlx::query(hold).bind(first.id).execute(&mut *reader).await?;
+
+    let mut correction = db.pool.begin().await?;
+    let correcting = correct_observation(
+        &mut correction,
+        &previous,
+        obs(p, "79"),
+        &manual,
+        "typo",
+        f.user("alex"),
+        &previous.timing(),
+    );
+    let pool = &db.pool;
+    let retraction = async move {
+        until_blocked_by(pool, writer_pid).await?;
+        writer.commit().await?;
+        until_blocked_by(pool, reader_pid).await?;
+        let mut retraction = pool.begin().await?;
+        let holder = backend_pid(&mut retraction).await?;
+        sqlx::query("select id from document where id = $1 for update")
+            .bind(quoted)
+            .execute(&mut *retraction)
+            .await?;
+        reader.commit().await?;
+        until_blocked_by(pool, holder).await?;
+        // what a retraction takes after its document
+        sqlx::query("select id from observation where id = $1 for update")
+            .bind(first.id)
+            .execute(&mut *retraction)
+            .await?;
+        retraction.commit().await?;
+        anyhow::Ok(())
+    };
+    let (second, retracted) = tokio::join!(correcting, retraction);
+    let second = second.expect("the correction holds the quoted document before the value");
+    retracted?;
+    correction.commit().await?;
+    let mut c = db.pool.acquire().await?;
+    assert_eq!(notes_on(&mut c, "Synthetic quoting note").await?, [Some(second.src_id)]);
+    let quotes: Vec<Uuid> = sqlx::query_scalar(
+        "select q.document_id from note_quote q join note n on n.id = q.note_id where n.status = 'current'",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(quotes, [quoted], "the moved note keeps its quote");
+    Ok(())
+}
+
 /// 1909 retires the originals that corrections before it left current, and nothing it is not sure of.
 #[tokio::test]
 async fn migration_1909_keeps_one_note_of_each_copied_pair() -> R {
