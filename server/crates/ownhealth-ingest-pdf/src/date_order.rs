@@ -135,7 +135,9 @@ pub struct DateOrderChange {
 /// would now auto-accept, unless the same or a different value is already stored for its new date.
 /// Accepted and rejected rows stay as they are. A second call with the same order changes nothing.
 /// Only rows `may_see` admits are named in the answer: a row the caller cannot see is dated again,
-/// never accepted, and never listed.
+/// never accepted, and never listed. It keeps the stored results it matched on the old date, as those may be why
+/// it is hidden: the choice of a caller who may not read them must not open it or its file (issue 617). Who may
+/// read them settles the row, or chooses the order again.
 pub async fn set_date_order(
     conn: &mut PgConnection,
     document_id: Uuid,
@@ -214,7 +216,9 @@ pub async fn set_date_order(
         *slot = dates.clone();
         // a stored result the import found on the old date says nothing about the new one: the
         // duplicate and conflict checks are made again below, on the new date
-        checks.retain(|ch| !matches!(ch.name.as_str(), "duplicate" | "conflict"));
+        let (old_matches, mut checks): (Vec<Check>, Vec<Check>) = checks
+            .into_iter()
+            .partition(|ch| matches!(ch.name.as_str(), "duplicate" | "conflict"));
         let mut obs = ObservationIn::from_json(payload.get("observation").cloned().unwrap_or(Value::Null))?;
         if let Some(w) = when {
             obs.effective_at = w.and_utc().fixed_offset();
@@ -248,21 +252,35 @@ pub async fn set_date_order(
         let day = day_results(&mut *conn, &obs, document_id).await?;
         checks.extend(stored_for_date(&mut *conn, &obs, provider.as_deref(), time_known, &day).await?);
         // what an earlier edition holds does not change with the date
-        let editions: Vec<Check> = payload
+        let (editions, others): (Vec<Check>, Vec<Check>) = payload
             .shift_remove(STORED_MATCHES)
             .and_then(|matches| serde_json::from_value::<Vec<Check>>(matches).ok())
             .unwrap_or_default()
             .into_iter()
-            .filter(|check| check.name == "edition")
-            .collect();
+            .partition(|check| check.name == "edition");
         let facts = match_observations(&mut *conn, &obs, provider.as_deref(), time_known).await?;
         let same = same_fact_checks(&mut *conn, facts, None).await?;
-        let matches = stored_matches(same, &day, &obs, Vec::new(), editions, &checks);
+        let mut matches = stored_matches(same, &day, &obs, Vec::new(), editions, &checks);
+        let visible = may_see(&item);
+        if !visible {
+            for mut old in old_matches.into_iter().chain(others) {
+                if old.name != "duplicate" || old.ok {
+                    continue;
+                }
+                // a check from before issue 551 names no result and is about one near the old date, which the row
+                // loses here: it names one that is not on file, so it closes the row and is shown to nobody
+                if ownhealth_normalize::matched_result(&old.name, old.detail.as_deref()).is_none() {
+                    old.detail = Some(format!("{MAYBE_SAME} ({})", Uuid::nil()));
+                }
+                if !matches.contains(&old) {
+                    matches.push(old);
+                }
+            }
+        }
         if !matches.is_empty() {
             payload.insert(STORED_MATCHES.into(), serde_json::to_value(&matches)?);
         }
         let decision = auto_accept(row_conf, &checks, &allowance, &identity, threshold);
-        let visible = may_see(&item);
         let release = decision.auto && visible && !ownhealth_core::review::archive_pdf(&item);
         payload.insert("observation".into(), serde_json::to_value(&obs)?);
         payload.insert("checks".into(), serde_json::to_value(&checks)?);

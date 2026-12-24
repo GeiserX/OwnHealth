@@ -8,13 +8,23 @@
 --   * a result it would replace (an amended report, or a source update of a result);
 --   * the result a failed `duplicate` or `edition` check names, at the end of its detail. A `conflict` is another
 --     value of the day, so it tells nothing of this one.
---   * A check from before issue 551 names no result: any result of the same analyte within a day may be it.
+--   * A check from before issue 551 names no result: any result of the same analyte within two days may be it. When
+--     none is left there, the result it was about is gone or moved. The row of a copy that says the original report
+--     has no result for it is about none.
 -- A named result that is not on file any more counts as sensitive, as nothing says that it was not.
 -- Rows an agent proposes do not count: its agent would learn from a closed file that such a result is on file.
-create function oh_review_item_may_be_sensitive(item review_item) returns boolean language sql stable as $$
+
+-- The results near a row whose check names none, replaced and withdrawn ones too: 0001's index holds live ones only.
+create index observation_analyte_day on observation (profile_id, alias_group, effective_at);
+
+-- Whether a check of the row matches or replaces a sensitive result. Only oh_review_item_may_be_sensitive calls it, for
+-- the few rows that have such a check. A plan for the recursion looks expensive and is not, so it is never compiled.
+create function oh_held_match_is_sensitive(item review_item) returns boolean language sql stable set jit = off as $$
   with recursive told as (
     select substring(c.value->>'detail' from
-             '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)?$')::uuid as id
+             '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)?$')::uuid as id,
+      c.value->>'name' = 'edition'
+        and c.value->>'detail' is not distinct from 'the original report has no stored result for this row' as unmatched
     from (values (item.payload->'checks'), (item.payload->'stored_matches')) as list(checks)
       cross join lateral jsonb_array_elements(
         case when jsonb_typeof(list.checks) = 'array' then list.checks else '[]' end) as c(value)
@@ -26,14 +36,17 @@ create function oh_review_item_may_be_sensitive(item review_item) returns boolea
     from (select case when item.kind = 'amended_report' then item.payload->>'old_observation_id'
                       when item.payload->'observation' is not null then item.payload->>'supersedes' end) as replaced(id)
     where replaced.id is not null),
-  held(alias_group, at) as (
+  stated(alias_group, at) as (
     select item.payload->'observation'->>'alias_group',
       case when pg_input_is_valid(item.payload->'observation'->>'effective_at', 'timestamptz')
            then (item.payload->'observation'->>'effective_at')::timestamptz end),
+  -- no date arithmetic on an infinite or extreme date: it raises an error, and with it every list of documents
+  held(alias_group, at) as (
+    select alias_group, case when at between '0002-01-01 00:00Z' and '9999-01-01 00:00Z' then at end from stated),
   near(id) as (
     select o.id from held join observation o on o.profile_id = item.profile_id and o.alias_group = held.alias_group
-      and o.effective_at between held.at - interval '2 days' and held.at + interval '2 days'
-      and abs((o.effective_at at time zone 'UTC')::date - (held.at at time zone 'UTC')::date) <= 1
+      and o.effective_at >= (((held.at at time zone 'UTC')::date - 2)::timestamp at time zone 'UTC')
+      and o.effective_at < (((held.at at time zone 'UTC')::date + 3)::timestamp at time zone 'UTC')
     where exists (select 1 from told where told.id is null)),
   version(id) as (
     select id from (select id from named union select id from near) start
@@ -42,9 +55,21 @@ create function oh_review_item_may_be_sensitive(item review_item) returns boolea
       select o.id from observation o where o.supersedes = v.id
       union all
       select o.supersedes from observation o where o.id = v.id and o.supersedes is not null) next)
-  select item.kind in ('candidate_row', 'amended_report') and item.status <> 'accepted' and (
-    exists (select 1 from named n where n.id is not null and not exists (select 1 from observation o where o.id = n.id))
-    or exists (select 1 from version v join observation o on o.id = v.id where cardinality(o.sensitivity) > 0))
+  select exists (select 1 from named n
+                 where n.id is not null and not exists (select 1 from observation o where o.id = n.id))
+    or (exists (select 1 from told where id is null and not unmatched) and not exists (select 1 from near))
+    or exists (select 1 from version v join observation o on o.id = v.id where cardinality(o.sensitivity) > 0)
+$$;
+
+-- One plain expression, so that the planner puts it into the query of the caller: a row without such a check costs a
+-- look at its payload and no call.
+create function oh_review_item_may_be_sensitive(item review_item) returns boolean language sql stable as $$
+  select item.kind in ('candidate_row', 'amended_report') and item.status <> 'accepted'
+    and (item.payload ? 'old_observation_id' or item.payload ? 'supersedes'
+      or item.payload @> '{"checks": [{"name": "duplicate"}]}' or item.payload @> '{"checks": [{"name": "edition"}]}'
+      or item.payload @> '{"stored_matches": [{"name": "duplicate"}]}'
+      or item.payload @> '{"stored_matches": [{"name": "edition"}]}')
+    and oh_held_match_is_sensitive(item)
 $$;
 
 -- 1910's rule, with the rows above.

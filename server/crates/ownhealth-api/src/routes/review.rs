@@ -1457,7 +1457,8 @@ fn body_document_id(e: &mut Errors, body: &Map<String, Value>) -> Option<Uuid> {
 /// accepted them. Accepted and rejected rows stay as they are. The same order again changes nothing.
 /// Needs `review` on the document's profile and the document's category on the caller's own grant,
 /// like a bulk accept; a row the caller's own grant does not show is dated again, but never accepted
-/// and never named in `held` or `released`.
+/// and never named in `held` or `released`. That holds for a row that may be a sensitive result on file, on the
+/// old date or on the new one (issue 617).
 async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
     use ownhealth_ingest_pdf::classify::DateOrder;
     let principal = &caller.0;
@@ -1503,15 +1504,18 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
     }
     doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
-    let change = ownhealth_ingest_pdf::date_order::set_date_order(
+    let shown = shown_open_rows(&mut tx, document_id, &own).await?;
+    let mut change = ownhealth_ingest_pdf::date_order::set_date_order(
         &mut tx,
         document_id,
         order,
         principal.user_id.unwrap_or_default(),
         rt.settings.auto_accept_threshold,
-        &|item| visible(item, &own),
+        &|item| shown.contains(&item.id),
     )
     .await?;
+    let shown = shown_open_rows(&mut tx, document_id, &own).await?;
+    change.held.retain(|id| shown.contains(id));
     if change.changed {
         let mut a = AuditEvent::new(principal.actor_kind(), "ui", "review_date_order");
         a.actor_id = principal.user_id;
@@ -1534,6 +1538,23 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
         "released": change.released,
         "held": change.held,
     })))
+}
+
+/// The open rows of a document that `perm` shows. The caller holds the document's lock, so no import adds one.
+async fn shown_open_rows(conn: &mut PgConnection, document_id: Uuid, perm: &Permission) -> R<HashSet<Uuid>> {
+    let open: Vec<ReviewItem> = sqlx::query_as(
+        "select * from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open'",
+    )
+    .bind(document_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut shown = HashSet::new();
+    for item in open {
+        if shows(&mut *conn, &item, perm, true).await? {
+            shown.insert(item.id);
+        }
+    }
+    Ok(shown)
 }
 
 async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
@@ -1613,6 +1634,10 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     // is the day picked where the row was taken, whatever the offset (`00:30+02:00` stays that day)
     let mut moved_to: Option<String> = None;
     for item in items {
+        // a row that may be a sensitive result on file (issue 617) is not this caller's to settle
+        if !shows(&mut tx, &item, &own, false).await? {
+            continue;
+        }
         let moved = collected_on.map(|day| on_day(&item, day));
         let edits = moved.as_ref().map(|at| json!({"effective_at": at}));
         review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), edits.as_ref()).await?;

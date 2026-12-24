@@ -2545,6 +2545,54 @@ async fn review_counts_record_the_emergency_use_of_what_only_break_glass_shows()
     Ok(())
 }
 
+/// Issue 617: a report whose row may be a sensitive result on file. Emergency access to lab results next to an own
+/// read:sensitive for records is not one source with both rights, so it opens neither the card nor the file.
+#[tokio::test]
+async fn i617_emergency_access_opens_no_row_that_may_be_a_sensitive_result() -> R {
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    let profile = b.alex_id();
+    let mut items = Vec::new();
+    for (value, sensitive) in [("96", false), ("97", true)] {
+        let mut conn = b.env.pool().acquire().await?;
+        let src = SrcRef::New(SrcIn::manual(None));
+        let stored = commit_observation(
+            &mut conn,
+            &lab(profile, value, sensitive)?,
+            &src,
+            CommitOptions::new("person"),
+        )
+        .await?
+        .id;
+        let checks = json!([{"name": "duplicate", "ok": false, "reason": "duplicate",
+                             "detail": format!("synthetic ({stored})")}]);
+        let item = create_item(
+            &mut conn,
+            &ReviewItemIn {
+                household_id: Some(b.env.fam().household_id),
+                profile_id: Some(profile),
+                document_id: sensitive.then_some(doc),
+                kind: "candidate_row".into(),
+                payload: json!({"observation": lab(profile, value, false)?, "checks": checks}),
+                ..Default::default()
+            },
+        )
+        .await?;
+        items.push(item);
+    }
+    b.grant_sam("guardian", &["read:summary", "read:records", "read:sensitive"])
+        .await?;
+    let mut sam = b.sam().await?;
+    b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs", "read:documents_text"]))
+        .await?;
+    for (item, status) in [(items[0], 200), (items[1], 404)] {
+        let r = sam.get(&format!("/api/review/{item}")).await?;
+        assert_eq!(r.status, status, "{:?}", r.json);
+    }
+    assert_eq!(sam.get(&format!("/api/documents/{doc}/file")).await?.status, 403);
+    Ok(())
+}
+
 async fn record_uses(b: &Bg, id: Uuid) -> anyhow::Result<(i64, i64)> {
     Ok((
         b.uses(id).await?,

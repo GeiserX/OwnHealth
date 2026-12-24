@@ -50,7 +50,12 @@ async fn alex_on_carmen(a: &App, categories: &[&str]) -> R {
 
 /// A ferritin of Carmen's of 5 May at 08:30, with its exact time.
 async fn ferritin(a: &App, value: &str, labels: &[&str]) -> anyhow::Result<ObservationIn> {
-    let at = chrono::DateTime::parse_from_rfc3339("2026-05-05T08:30:00Z")?;
+    ferritin_on(a, "2026-05-05", value, labels).await
+}
+
+/// The same of another day.
+async fn ferritin_on(a: &App, day: &str, value: &str, labels: &[&str]) -> anyhow::Result<ObservationIn> {
+    let at = chrono::DateTime::parse_from_rfc3339(&format!("{day}T08:30:00Z"))?;
     let mut c = a.conn().await?;
     let row = ownhealth_normalize::RowIn {
         profile_id: a.family.profile("carmen"),
@@ -73,10 +78,13 @@ async fn ferritin(a: &App, value: &str, labels: &[&str]) -> anyhow::Result<Obser
 }
 
 async fn stored_ferritin(a: &App, labels: &[&str]) -> anyhow::Result<Uuid> {
-    let result = ferritin(a, "150", labels).await?;
+    store(a, &ferritin(a, "150", labels).await?).await
+}
+
+async fn store(a: &App, result: &ObservationIn) -> anyhow::Result<Uuid> {
     let src = SrcRef::New(SrcIn::manual(None));
     Ok(
-        commit_observation(&mut *a.conn().await?, &result, &src, CommitOptions::new("person"))
+        commit_observation(&mut *a.conn().await?, result, &src, CommitOptions::new("person"))
             .await?
             .id,
     )
@@ -154,6 +162,11 @@ async fn open_places(a: &App, doc: Uuid, item: Uuid, waits: bool) -> anyhow::Res
 
 /// Imports a report of Carmen's of 5 May with one row and the day only.
 async fn report(a: &App, row: LabRow) -> anyhow::Result<Uuid> {
+    report_of(a, "05/05/2026", row).await
+}
+
+/// The same with another printed day.
+async fn report_of(a: &App, collected: &str, row: LabRow) -> anyhow::Result<Uuid> {
     ownhealth_ingest_pdf::register();
     let carmen = a.family.profile("carmen");
     let (pdf, _) = lab_report_pdf(&LabReport {
@@ -161,7 +174,7 @@ async fn report(a: &App, row: LabRow) -> anyhow::Result<Uuid> {
         title: "Informe",
         patient: "ORTEGA, CARMEN",
         birth: "30/01/1955",
-        collected: "05/05/2026",
+        collected,
         report_id: "LN-617",
         pages: vec![vec![row]],
     });
@@ -244,6 +257,13 @@ async fn i617_a_report_is_closed_while_its_row_may_be_a_sensitive_result() -> R 
             "rejected, stored result sensitive {sensitive}"
         );
 
+        if sensitive {
+            for action in ["reopen", "recheck"] {
+                let (status, body) = a.post("alex", &format!("/review/{item}/{action}"), None).await?;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{action}: {body}");
+            }
+        }
+
         alex_on_carmen(&a, &SENSITIVE).await?;
         for decision in ["reopen", "accept"] {
             let (status, body) = a
@@ -260,6 +280,135 @@ async fn i617_a_report_is_closed_while_its_row_may_be_a_sensitive_result() -> R 
     Ok(())
 }
 
+/// The day a report was taken can read two ways (05/06/2026), and a reviewer may choose which. The choice of one
+/// without read:sensitive neither names a row that may be a sensitive result nor opens it or its report, whether that
+/// result is on the old day or on the new one, and also when an older import did not name the result.
+#[tokio::test]
+async fn i617_a_choice_of_the_date_order_opens_and_names_no_closed_row() -> R {
+    let none = Vec::<&str>::new();
+    let label = &["mental_health"][..];
+    let choose = async |a: &App, doc: Uuid, order: &str| -> anyhow::Result<Value> {
+        let body = json!({"document_id": doc, "order": order});
+        let (status, body) = a.post("alex", "/review/date-order", Some(body)).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(body)
+    };
+
+    // the import reads 5 June, where the sensitive result is; on 6 May there is only an ordinary one
+    for named in [true, false] {
+        let a = app().await?;
+        store(&a, &ferritin_on(&a, "2026-06-05", "150", label).await?).await?;
+        store(&a, &ferritin_on(&a, "2026-05-06", "150", &[]).await?).await?;
+        let doc = report_of(&a, "05/06/2026", same_ferritin()).await?;
+        let (item, _) = held_row(&a, doc).await?;
+        if !named {
+            // what an import wrote before issue 551
+            let old = json!([{"name": "dates", "ok": true, "reason": null, "detail": null},
+                             {"name": "duplicate", "ok": false, "reason": "collection_time_unknown",
+                              "detail": "maybe the same result as one already stored"}]);
+            sqlx::query(
+                "update review_item set payload = (payload - 'stored_matches') || jsonb_build_object('checks', $2::jsonb) \
+                 where id = $1",
+            )
+            .bind(item)
+            .bind(old)
+            .execute(&a.rt.pool)
+            .await?;
+        }
+        alex_on_carmen(&a, &PLAIN).await?;
+        assert_eq!(wrong(&open_places(&a, doc, item, true).await?, false), none, "before");
+        for order in ["month_first", "month_first", "day_first", "month_first"] {
+            let answer = choose(&a, doc, order).await?;
+            assert!(
+                !answer.to_string().contains(&item.to_string()),
+                "named {named}, {order}: the answer names a closed row: {answer}"
+            );
+            assert_eq!(
+                wrong(&open_places(&a, doc, item, true).await?, false),
+                none,
+                "named {named}, {order}"
+            );
+        }
+        // who may read the sensitive result chooses the same order: only the ordinary result counts now
+        alex_on_carmen(&a, &SENSITIVE).await?;
+        choose(&a, doc, "day_first").await?;
+        let answer = choose(&a, doc, "month_first").await?;
+        assert_eq!(answer["held"], json!([item]), "named {named}: {answer}");
+        alex_on_carmen(&a, &PLAIN).await?;
+        assert_eq!(
+            wrong(&open_places(&a, doc, item, true).await?, true),
+            none,
+            "named {named}, settled"
+        );
+    }
+
+    // the other way round: the choice moves an open row to the day of the sensitive result
+    let a = app().await?;
+    store(&a, &ferritin_on(&a, "2026-06-05", "150", &[]).await?).await?;
+    store(&a, &ferritin_on(&a, "2026-05-06", "150", label).await?).await?;
+    let doc = report_of(&a, "05/06/2026", same_ferritin()).await?;
+    let (item, _) = held_row(&a, doc).await?;
+    alex_on_carmen(&a, &PLAIN).await?;
+    assert_eq!(wrong(&open_places(&a, doc, item, true).await?, true), none, "before");
+    let answer = choose(&a, doc, "month_first").await?;
+    assert_eq!(
+        (&answer["held"], &answer["released"]),
+        (&json!([]), &json!([])),
+        "{answer}"
+    );
+    assert_eq!(wrong(&open_places(&a, doc, item, true).await?, false), none, "after");
+    Ok(())
+}
+
+/// A row with no failed check of its own, but with an earlier edition that holds a sensitive result, is left out of a
+/// bulk accept by a reviewer without read:sensitive. Who may read the result accepts it.
+#[tokio::test]
+async fn i617_a_bulk_accept_leaves_a_closed_row_to_who_may_read_the_result() -> R {
+    let a = app().await?;
+    let stored = stored_ferritin(&a, &["mental_health"]).await?;
+    let doc = report(&a, same_ferritin()).await?;
+    let (item, _) = held_row(&a, doc).await?;
+    let matches =
+        json!([{"name": "edition", "ok": false, "reason": "duplicate", "detail": format!("synthetic ({stored})")}]);
+    sqlx::query(
+        "update review_item set reasons = '{}', row_conf = 0.99, \
+         payload = payload || jsonb_build_object('checks', '[]'::jsonb, 'stored_matches', $2::jsonb) where id = $1",
+    )
+    .bind(item)
+    .bind(matches)
+    .execute(&a.rt.pool)
+    .await?;
+    for (categories, accepted) in [(&PLAIN[..], json!([])), (&SENSITIVE[..], json!([item]))] {
+        alex_on_carmen(&a, categories).await?;
+        let body = json!({"document_id": doc});
+        let (status, body) = a.post("alex", "/review/bulk-accept", Some(body)).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], accepted, "{categories:?}");
+    }
+    Ok(())
+}
+
+/// The result a row was said to repeat is not on file any more. Nothing says that it was not sensitive, so the report
+/// and the card stay closed.
+#[tokio::test]
+async fn i617_a_match_that_is_gone_keeps_the_report_closed() -> R {
+    let a = app().await?;
+    let stored = stored_ferritin(&a, &[]).await?;
+    let doc = report(&a, same_ferritin()).await?;
+    let (item, _) = held_row(&a, doc).await?;
+    alex_on_carmen(&a, &PLAIN).await?;
+    let none = Vec::<&str>::new();
+    assert_eq!(wrong(&open_places(&a, doc, item, true).await?, true), none, "on file");
+    sqlx::query("update review_item set payload = replace(payload::text, $2, $3)::jsonb where id = $1")
+        .bind(item)
+        .bind(stored.to_string())
+        .bind(Uuid::new_v4().to_string())
+        .execute(&a.rt.pool)
+        .await?;
+    assert_eq!(wrong(&open_places(&a, doc, item, true).await?, false), none, "gone");
+    Ok(())
+}
+
 /// Which items close their report: one rule for the file and the card, whatever import wrote the item.
 #[tokio::test]
 async fn i617_only_a_row_that_may_be_a_sensitive_result_closes_its_report() -> R {
@@ -269,6 +418,9 @@ async fn i617_only_a_row_that_may_be_a_sensitive_result_closes_its_report() -> R
     let ordinary = stored_ferritin(&a, &[]).await?;
     let [was_sensitive, now_ordinary] = corrected_ferritin(&a, label, &[]).await?;
     let [was_ordinary, now_sensitive] = corrected_ferritin(&a, &[], label).await?;
+    let mut plain = ferritin(&a, "150", &[]).await?;
+    plain.alias_group = "synthetic-ordinary".into();
+    store(&a, &plain).await?;
     let row = serde_json::to_value(ferritin(&a, "150", &[]).await?)?;
     let doc = report(&a, same_ferritin()).await?;
     let mut c = a.conn().await?;
@@ -290,6 +442,17 @@ async fn i617_only_a_row_that_may_be_a_sensitive_result_closes_its_report() -> R
     other["alias_group"] = json!("synthetic-other");
     let mut undated = row.clone();
     undated["effective_at"] = json!("synthetic");
+    let on = |at: &str| {
+        let mut row = row.clone();
+        row["effective_at"] = json!(at);
+        row
+    };
+    let copy_unmatched = |observation: &Value| {
+        json!({"observation": observation, "checks": [{"name": "edition", "ok": false, "reason": "duplicate",
+               "detail": "the original report has no stored result for this row"}]})
+    };
+    let mut ordinary_only = row.clone();
+    ordinary_only["alias_group"] = json!("synthetic-ordinary");
     let unnamed = |observation: &Value| json!({"observation": observation, "checks": check("duplicate", false, None)});
     let replaces = |field: &str, id: String| json!({"observation": row, field: id});
     let cases: Vec<(&str, &str, Value, bool)> = vec![
@@ -356,13 +519,55 @@ async fn i617_only_a_row_that_may_be_a_sensitive_result_closes_its_report() -> R
         ),
         ("an old check, same day", "candidate_row", unnamed(&row), true),
         (
-            "an old check, three days on",
+            "an old check, only an ordinary result near",
             "candidate_row",
-            unnamed(&elsewhere),
+            unnamed(&ordinary_only),
             false,
         ),
-        ("an old check, other analyte", "candidate_row", unnamed(&other), false),
-        ("an old check, no date", "candidate_row", unnamed(&undated), false),
+        (
+            "an old check, nothing left near",
+            "candidate_row",
+            unnamed(&elsewhere),
+            true,
+        ),
+        (
+            "an old check, two days on",
+            "candidate_row",
+            unnamed(&on("2026-05-07T23:30:00Z")),
+            true,
+        ),
+        (
+            "an old check, no last day",
+            "candidate_row",
+            unnamed(&on("infinity")),
+            true,
+        ),
+        (
+            "an old check, the last day there is",
+            "candidate_row",
+            unnamed(&on("294276-12-31T23:59:59Z")),
+            true,
+        ),
+        (
+            "a copy row without a result, nothing near",
+            "candidate_row",
+            copy_unmatched(&elsewhere),
+            false,
+        ),
+        (
+            "a copy row without a result, a sensitive one near",
+            "candidate_row",
+            copy_unmatched(&row),
+            true,
+        ),
+        (
+            "checks that are no list",
+            "candidate_row",
+            json!({"observation": row, "checks": "synthetic", "stored_matches": null}),
+            false,
+        ),
+        ("an old check, other analyte", "candidate_row", unnamed(&other), true),
+        ("an old check, no date", "candidate_row", unnamed(&undated), true),
         (
             "amends a sensitive result",
             "amended_report",
@@ -502,10 +707,13 @@ async fn i617_a_proposed_row_tells_nobody_without_the_right_of_a_match() -> R {
                "payload": {"doc_id": doc, "rows": [row]}})
     };
     let mut seen = Vec::new();
+    let mut last = None;
     for matched in [false, true] {
-        if matched {
-            stored_ferritin(&a, &["mental_health"]).await?;
-        }
+        let stored_id = if matched {
+            Some(stored_ferritin(&a, &["mental_health"]).await?)
+        } else {
+            None
+        };
         let request = Uuid::new_v4();
         let first = propose(&a, &token, &args(request)).await?;
         let (item, stored): (Uuid, Value) = sqlx::query_as(
@@ -546,7 +754,25 @@ async fn i617_a_proposed_row_tells_nobody_without_the_right_of_a_match() -> R {
         assert_eq!(status, StatusCode::OK, "matched {matched}, rejected: {body}");
         let answers = [first, waiting, decided].map(|answer| answer.to_string());
         seen.push((answers, [plain, rejected]));
+        if let Some(id) = stored_id {
+            let (_, archive) = export(&a).await?;
+            assert!(!archive.contains(&id.to_string()), "the export names the match");
+            last = Some((item, request, id));
+        }
     }
     assert_eq!(seen[0], seen[1], "the agent or the card tells of the match");
+
+    // accepting it as a result of its own tells nothing of the match either
+    let (item, request, id) = last.ok_or_else(|| anyhow::anyhow!("a matched proposal"))?;
+    for decision in ["reopen", "accept"] {
+        let (status, body) = a
+            .post("alex", &format!("/review/{item}/{decision}"), Some(json!({})))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{decision}: {body}");
+        assert!(!body.to_string().contains(&id.to_string()), "{decision}: {body}");
+    }
+    let accepted = propose(&a, &token, &args(request)).await?;
+    assert_eq!(accepted["review_status"], json!("accepted"), "{accepted}");
+    assert!(!accepted.to_string().contains(&id.to_string()), "{accepted}");
     Ok(())
 }
