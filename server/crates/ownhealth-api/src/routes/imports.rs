@@ -544,16 +544,17 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
         }
     }
     // The results the checks name, reduced in the database: an import can hold hundreds of rows. The id ends the
-    // detail, as `ownhealth_normalize::matched_result` reads it; the checks from before issue 551 name none.
+    // detail, as `ownhealth_normalize::matched_result` reads it; the checks from before issue 551 name none,
+    // and one without a detail counts as such.
     let checks: Vec<(Uuid, Vec<Uuid>, bool, bool)> = sqlx::query_as(
         "select document, coalesce(array_agg(id::uuid) filter (where named), '{}'), \
                 bool_or(not named and copy), bool_or(not named and not copy) \
          from (select document, id, copy, coalesce(pg_input_is_valid(id, 'uuid'), false) as named \
-               from (select distinct i.document_id as document, right(rtrim(detail, ')'), 36) as id, \
-                            detail is not distinct from $2 as copy \
-                     from review_item i, jsonb_array_elements_text(jsonb_path_query_array(i.payload, \
+               from (select distinct i.document_id as document, right(rtrim(told.detail, ')'), 36) as id, \
+                            told.detail is not distinct from $2 as copy \
+                     from review_item i, jsonb_to_recordset(jsonb_path_query_array(i.payload, \
                          '$.*[*] ? (@.ok == false && (@.name == \"duplicate\" || @.name == \"conflict\" \
-                             || @.name == \"edition\")).detail')) detail \
+                             || @.name == \"edition\"))')) told(detail text) \
                      where i.document_id = any($1) and i.kind in ('candidate_row', 'amended_report')) told) told \
          group by document",
     )
