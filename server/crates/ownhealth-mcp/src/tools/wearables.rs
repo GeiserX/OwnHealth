@@ -224,7 +224,9 @@ impl Cite {
             let hidden = self.hidden_points(&mut *call.conn, pid, metric, &points).await?;
             let mut counted = HashSet::new();
             for pt in &points {
+                // a foreign day takes no turn: the same date of another device is still counted
                 if let Some(why) = hidden.get(&(pt.source_id, pt.t))
+                    && *why != Why::Foreign
                     && counted.insert(pt.t)
                 {
                     withheld.record(why);
@@ -307,7 +309,6 @@ impl Cite {
 pub(crate) async fn newest_day(
     conn: &mut PgConnection,
     perm: &Permission,
-    policy: GenomeGate,
     until: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Option<chrono::NaiveDate>, Error> {
     let pid = perm.profile.id;
@@ -325,6 +326,9 @@ pub(crate) async fn newest_day(
     let Some(newest) = newest.map(|t| t.date_naive()) else {
         return Ok(None);
     };
+    // the majority of the profile's own household: a call that lists profiles has none of its own
+    let majority = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
+    let policy = gate::genome_gate(perm, ownhealth_core::access::today(), majority);
     let cite = Cite::of(&mut *conn, pid, perm, policy, until).await?;
     if cite.hidden.is_empty() {
         return Ok(Some(newest));

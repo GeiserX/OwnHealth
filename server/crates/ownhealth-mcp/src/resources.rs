@@ -259,9 +259,7 @@ async fn profiles(conn: &mut PgConnection, principal: &Principal, secret: &str) 
             }
         }
         if perm.has("read:wearables") {
-            let majority = majority_of(&mut *conn, Some(&perm)).await?;
-            let policy = gate::genome_gate(&perm, ownhealth_core::access::today(), majority);
-            let d = newest_day(&mut *conn, &perm, policy, None).await?;
+            let d = newest_day(&mut *conn, &perm, None).await?;
             fresh.insert("wearables".into(), json!(d.map(|d| py_date(&d))));
         }
         let mut scopes: Vec<&String> = perm.scopes.iter().collect();
