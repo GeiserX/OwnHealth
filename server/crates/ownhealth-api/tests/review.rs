@@ -3230,6 +3230,150 @@ async fn review_lock_order_agent_accept_and_document_move() -> R {
     Ok(())
 }
 
+/// Issue 571: a hand correction of a result and a move of its document both finish. The move is paused
+/// with its locks on both profiles and the document, before it withdraws the result.
+#[tokio::test]
+async fn review_lock_order_manual_correction_and_document_move() -> R {
+    let a = app().await?;
+    let (source, destination) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let actor = a.family.user("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
+    setup.commit().await?;
+    let stored = stored_from(&a, source, document).await?;
+    let body = json!({"name": "Colesterol LDL", "value": "79", "unit": "mg/dL", "date": "2026-09-14",
+                      "corrects": stored, "reason": "typo"});
+
+    let mut moving = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *moving)
+        .await?;
+    sqlx::query("select id from profile where id = any($1) order by id for share")
+        .bind(&[source, destination][..])
+        .execute(&mut *moving)
+        .await?;
+    let mover: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
+        .bind(document)
+        .fetch_one(&mut *moving)
+        .await?;
+    let correcting = a.post("alex", "/profiles/alex/manual-observations", Some(body));
+    let moving = async {
+        wait_for_review_lock(&a.rt.pool, mover, None).await?;
+        let moved = ownhealth_ingest_pdf::assign_document_as_system(
+            &mut moving,
+            &a.rt.blobs,
+            document,
+            destination,
+            actor,
+            None,
+        )
+        .await;
+        if moved.is_ok() {
+            moving.commit().await?;
+        } else {
+            moving.rollback().await?;
+        }
+        Ok::<_, anyhow::Error>(moved)
+    };
+    let (corrected, moved) = tokio::join!(correcting, moving);
+    let (moved, (status, body)) = (moved?, corrected?);
+    assert!(
+        moved.is_ok(),
+        "the move failed: {moved:?}; the correction answered {status}: {body}"
+    );
+    // the move withdrew the result, so there is nothing left to correct
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(live_results(&a, document).await?, 0);
+    assert_eq!(owner_of(&a, document).await?, destination);
+    Ok(())
+}
+
+/// A result of `profile` that came from `document`.
+async fn stored_from(a: &App, profile: Uuid, document: Uuid) -> anyhow::Result<Uuid> {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+    let mut c = a.conn().await?;
+    let row = lane_i::obs(profile, "97", json!({"document_id": document}));
+    let src = SrcRef::New(lane_i::manual_src());
+    Ok(commit_observation(&mut c, &row, &src, CommitOptions::new("person"))
+        .await?
+        .id)
+}
+
+async fn live_results(a: &App, document: Uuid) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "select count(*) from observation where document_id = $1 and status in ('current', 'provisional')",
+    )
+    .bind(document)
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+async fn owner_of(a: &App, document: Uuid) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(document)
+        .fetch_one(&a.rt.pool)
+        .await?)
+}
+
+/// Issue 571, the other order: the move waits for a correction that came first, then withdraws the
+/// corrected result as well.
+#[tokio::test]
+async fn review_lock_order_document_move_waits_for_a_correction() -> R {
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
+    let a = app().await?;
+    let (source, destination) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let actor = a.family.user("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
+    setup.commit().await?;
+    let stored = stored_from(&a, source, document).await?;
+
+    let mut correcting = a.rt.pool.begin().await?;
+    let corrector: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *correcting)
+        .await?;
+    let typed = ManualObservation {
+        profile_id: source,
+        user_id: actor,
+        name: "Colesterol LDL",
+        value: "79",
+        unit: Some("mg/dL"),
+        effective_at: chrono::DateTime::parse_from_rfc3339("2026-09-14T08:00:00+00:00")?,
+        note: None,
+        category: None,
+        loinc: None,
+        value_code: None,
+        corrects: Some(stored),
+        reason: Some("typo"),
+    };
+    let corrected = add_manual_observation(&mut correcting, &typed).await?;
+    let moving = async {
+        let mut c = a.conn().await?;
+        let moved =
+            ownhealth_ingest_pdf::assign_document_as_system(&mut c, &a.rt.blobs, document, destination, actor, None)
+                .await;
+        Ok::<_, anyhow::Error>(moved)
+    };
+    let committing = async {
+        let waited = wait_for_review_lock(&a.rt.pool, corrector, None).await;
+        correcting.commit().await?;
+        waited
+    };
+    let (moved, committed) = tokio::join!(moving, committing);
+    committed?;
+    let moved = moved?;
+    assert!(moved.is_ok(), "the move failed: {moved:?}");
+    let status: String = sqlx::query_scalar("select status from observation where id = $1")
+        .bind(corrected.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(status, "retracted");
+    assert_eq!(live_results(&a, document).await?, 0);
+    assert_eq!(owner_of(&a, document).await?, destination);
+    Ok(())
+}
+
 async fn delete_profile_during_review_change(action: &str, imaging: bool, direct: bool) -> R {
     let a = app().await?;
     let profile = a.family.profile("alex");

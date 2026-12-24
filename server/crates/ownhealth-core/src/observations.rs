@@ -1395,6 +1395,7 @@ pub async fn correct_observation(
     replacement.sensitivity = labels;
 
     let mut tx = sqlx::Connection::begin(conn).await?;
+    crate::review_locks::lock_correction_documents(&mut tx, previous.id).await?;
     let saved = supersede_observation_with_options(
         &mut tx,
         previous.id,
