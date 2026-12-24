@@ -39,6 +39,7 @@ async fn v2_output_gates_derivations_and_redacts_exact_times_before_release() ->
         tool: "list_profiles".into(),
         majority: 18,
         family_history: None,
+        state: None,
     };
     let marker = "2026-09-20T15:42:08+02:00";
     let rows = json!([

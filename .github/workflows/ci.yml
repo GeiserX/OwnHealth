@@ -23,20 +23,20 @@ jobs:
       matrix:
         include:
           - name: lint-610
-            car: 448c7629a4fecae3cc92a214d2a3aa3ffadd3256
+            car: 36343192ef7207bcdb6024fd2e8b82e8999c1815
             run: "true"
           - name: green-610
-            car: 448c7629a4fecae3cc92a214d2a3aa3ffadd3256
+            car: 36343192ef7207bcdb6024fd2e8b82e8999c1815
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp
-          - name: old-610
-            car: 322e795431075e040d63e6259b0bbaef3aac4fef
-            run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test one_state --test call_steps
-          - name: reds-610
-            car: 448c7629a4fecae3cc92a214d2a3aa3ffadd3256
-            run: bash ../.proof/.github/red/reds.sh
           - name: time-610
-            car: 448c7629a4fecae3cc92a214d2a3aa3ffadd3256
+            car: 36343192ef7207bcdb6024fd2e8b82e8999c1815
             run: bash ../.proof/.github/red/times.sh
+          - name: green-626
+            car: 91415831798027d31442e02023838caafc96cade
+            run: cargo fmt --all --check && cargo clippy --locked -p ownhealth-mcp --all-targets -- -D warnings && cargo test --locked --no-fail-fast -p ownhealth-mcp
+          - name: old-626
+            car: 11bf5d4be862c5e7cbd8786a6f2376e0401d1e36
+            run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_care_plans
     runs-on: ubuntu-latest
     timeout-minutes: 60
     services:
