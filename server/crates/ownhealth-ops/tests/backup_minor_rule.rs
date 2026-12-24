@@ -294,13 +294,7 @@ async fn after_a_restore(gene: &str) -> anyhow::Result<[Vec<Value>; 2]> {
         ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a made-up reason", None).await?;
         release(&db, &settings, dir.path(), 2, HIDDEN, ("Pathogenic", gene)).await?;
         if old_app {
-            sqlx::raw_sql(
-                "delete from genome_event e using genome_event_reader r where r.event_id = e.id and r.minor; \
-                 drop table genome_event_reader, clinvar_finding_state, clinvar_finding_baseline; \
-                 delete from schema_migrations where version = 1906",
-            )
-            .execute(&mut *c)
-            .await?;
+            as_an_older_app(&mut c).await?;
         }
         drop(c);
         let archive = ownhealth_ops::backup(&settings, &dir.path().join("staging")).await?;
@@ -332,4 +326,147 @@ async fn after_a_restore(gene: &str) -> anyhow::Result<[Vec<Value>; 2]> {
     }
     let [with, alone] = <[Vec<Value>; 2]>::try_from(from_old).map_err(|got| anyhow::anyhow!("{got:?}"))?;
     Ok([with, alone])
+}
+
+/// A made-up finding of a gene of the carrier panel. Two of them show each other, and one alone is kept back.
+fn hfe(pos: i64, reference: &str, alt: &str) -> Value {
+    let vrs = synthetic::vrs_id("chr6", pos, reference, alt);
+    let mut fact = dpyd("monogenic_pathogenic", pos, reference, alt);
+    fact["id"] = json!(ownhealth_genome::fact_id("monogenic_pathogenic", "HFE", &vrs));
+    fact["gene"] = json!("HFE");
+    fact["variants"][0]["chrom"] = json!("chr6");
+    fact["variants"][0]["vrs_id"] = json!(vrs);
+    fact["condition"]["inheritance"] = json!("AR");
+    fact
+}
+
+/// Compare a release that has the record at the first of the two variants.
+async fn hfe_release(db: &TestDb, settings: &Settings, dir: &Path, day: u32, class: &str) -> R {
+    let file = dir.join(format!("hfe-{day}.vcf"));
+    fs::write(
+        &file,
+        format!(
+            "##fileformat=VCFv4.1\n##fileDate=202610{day:02}\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             6\t26092913\t900040\tG\tA\t.\t.\tCLNREVSTAT=criteria_provided,_multiple_submitters,_no_conflicts;\
+             CLNSIG={class};GENEINFO=HFE:3077\n"
+        ),
+    )?;
+    let blobs = BlobStore::for_settings(settings)?;
+    let done = ownhealth_genome::clinvar::diff_release(&db.pool, &blobs, &file).await?;
+    assert!(
+        done.datasets.iter().all(|d| d.error.is_none() && d.skipped.is_none()),
+        "{done:?}"
+    );
+    Ok(())
+}
+
+/// What a guardian of a child reads: each change with the state of its alert.
+async fn read_with_alerts(db: &TestDb, person: Uuid) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
+    let mut c = db.pool.acquire().await?;
+    let profile = ownhealth_core::access::get_profile(&mut c, person).await?;
+    let profile = profile.ok_or_else(|| anyhow::anyhow!("no such person"))?;
+    let lines: Vec<(Uuid, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select e.id, e.release_to, e.kind from genome_event e where not (e.sensitive or e.adult_onset or e.carrier) \
+         and not {} and not {} order by e.release_to",
+        ownhealth_genome::clinvar::other_reader_sql("e", true),
+        ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", true)
+    )))
+    .fetch_all(&mut *c)
+    .await?;
+    let items: Vec<Uuid> = sqlx::query_scalar("select id from review_item where kind = 'genome_reinterpretation'")
+        .fetch_all(&mut *c)
+        .await?;
+    let mut alerts = Vec::new();
+    for id in items {
+        if let Some(item) = ownhealth_core::review::get_item(&mut c, id).await?
+            && let Some(shown) = ownhealth_genome::clinvar::alert_shown(&mut c, &item, &profile).await?
+        {
+            alerts.push((shown.payload["release_to"].clone(), item.status));
+        }
+    }
+    assert!(alerts.len() <= lines.len(), "{lines:?}, {alerts:?}");
+    let state = |to: &str| alerts.iter().find(|(day, _)| day == to).map(|(_, s)| s.clone());
+    Ok(lines
+        .into_iter()
+        .map(|(_, to, kind)| (to.clone(), kind, state(&to)))
+        .collect())
+}
+
+/// A finding is hidden, its record changes, and a backup is restored on a new server. When the finding shows again there,
+/// the old line has its date and its alert as it was, open or dismissed. The change that the guardian never saw has an
+/// open alert. The next release tells nothing again. So it is after a backup of an older app (#600).
+#[tokio::test]
+async fn a_restore_keeps_the_state_of_each_alert_of_a_hidden_finding() -> R {
+    ownhealth_ops::register();
+    for (dismissed, old_app) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("dismissed {dismissed}, old app {old_app}");
+        let dir = tempfile::tempdir()?;
+        let db = TestDb::new().await?;
+        let settings = db.settings(&dir.path().join("live"))?;
+        let mut c = db.pool.acquire().await?;
+        let fam = create_rivera_family(&mut c, "Rivera").await?;
+        let lucia = fam.profile("lucia");
+        let other = hfe(26_091_128, "C", "G");
+        let mut facts = synthetic::lucia_facts();
+        facts["facts"] = json!([hfe(26_092_913, "G", "A"), other]);
+        let blobs = BlobStore::for_settings(&settings)?;
+        synthetic::seed_genome(&mut c, &blobs, fam.household_id, lucia, &facts, &[], "g.json", None).await?;
+        hfe_release(&db, &settings, dir.path(), 1, "Benign").await?;
+        let down = |state: &str| {
+            (
+                "2026-10-01".to_string(),
+                "downgraded_from_plp".to_string(),
+                Some(state.to_string()),
+            )
+        };
+        assert_eq!(read_with_alerts(&db, lucia).await?, [down("open")], "{what}");
+        if dismissed {
+            sqlx::query("update review_item set status = 'dismissed' where kind = 'genome_reinterpretation'")
+                .execute(&mut *c)
+                .await?;
+        }
+        let id = other["id"].as_str().unwrap_or_default();
+        ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a made-up reason", None).await?;
+        hfe_release(&db, &settings, dir.path(), 2, "Pathogenic").await?;
+        assert!(read_with_alerts(&db, lucia).await?.is_empty(), "{what}: hidden");
+        if old_app {
+            as_an_older_app(&mut c).await?;
+        }
+        drop(c);
+        let archive = ownhealth_ops::backup(&settings, &dir.path().join("staging")).await?;
+        let key = settings.secrets_key.clone();
+        let (new_db, new_settings) = fresh(&dir.path().join("fresh"), key, &settings.keyring_path()).await?;
+        let report = ownhealth_ops::restore(&new_settings, &archive).await?;
+        assert_eq!(report["ok"], true, "{what}: {report:#}");
+        ownhealth_core::migrate::migrate_embedded(&new_db.pool).await?;
+        assert!(
+            read_with_alerts(&new_db, lucia).await?.is_empty(),
+            "{what}: still hidden"
+        );
+        restore_finding(&new_db, lucia).await?;
+        let up = (
+            "2026-10-02".to_string(),
+            "upgraded_to_plp".to_string(),
+            Some("open".to_string()),
+        );
+        let told = [down(if dismissed { "dismissed" } else { "open" }), up];
+        assert_eq!(read_with_alerts(&new_db, lucia).await?, told, "{what}: shows again");
+        for day in [3, 4] {
+            hfe_release(&new_db, &new_settings, dir.path(), day, "Pathogenic").await?;
+            assert_eq!(read_with_alerts(&new_db, lucia).await?, told, "{what}: release {day}");
+        }
+    }
+    Ok(())
+}
+
+/// Leave the database as an app from before migration 1906 has it.
+async fn as_an_older_app(c: &mut sqlx::PgConnection) -> R {
+    sqlx::raw_sql(
+        "delete from genome_event e using genome_event_reader r where r.event_id = e.id and r.minor; \
+         drop table genome_event_reader, clinvar_finding_state, clinvar_finding_baseline; \
+         delete from schema_migrations where version = 1906",
+    )
+    .execute(c)
+    .await?;
+    Ok(())
 }
