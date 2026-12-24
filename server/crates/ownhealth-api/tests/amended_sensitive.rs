@@ -8,6 +8,7 @@ use lane_i::{App, R, app};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
 use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::jobs::{EnqueueOptions, drain, enqueue};
 use ownhealth_core::observations::{CommitOptions, commit_observation, retract_observation};
 use ownhealth_core::provenance::SrcRef;
 use serde_json::json;
@@ -225,7 +226,7 @@ async fn i618_a_rederivation_keeps_the_label() -> R {
     assert_still_sensitive(&a, old, "97").await
 }
 
-/// Imports a FHIR file that holds one ferritin result of Carmen's, always under the same id.
+/// Imports a FHIR file that holds one ferritin result of Carmen's, always under the same id, as its job does.
 async fn fhir_file(a: &App, value: u32, meta: serde_json::Value) -> anyhow::Result<(i64, i64)> {
     ownhealth_ingest_structured::register();
     let carmen = a.family.profile("carmen");
@@ -252,9 +253,21 @@ async fn fhir_file(a: &App, value: u32, meta: serde_json::Value) -> anyhow::Resu
         bytes.len() as i64,
     );
     let doc = create_document(&mut tx, &new).await?.id;
-    let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &a.rt.blobs, doc).await?;
+    let payload = json!({"document_id": doc, "profile_id": carmen, "filename": "synthetic"});
+    let job = enqueue(&mut tx, "import.fhir_bundle", &payload, EnqueueOptions::default()).await?;
     tx.commit().await?;
-    Ok((summary.accepted, summary.queued))
+    drain(&a.rt.job_context(), "core", 5, Some(&["import.fhir_bundle".into()])).await?;
+    let (state, result): (String, Option<serde_json::Value>) =
+        sqlx::query_as("select state, result from job where id = $1")
+            .bind(job)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    let result = result.unwrap_or_default();
+    let counts = (result["accepted"].as_i64(), result["queued"].as_i64());
+    let (Some(accepted), Some(queued)) = counts else {
+        anyhow::bail!("the import is {state}: {result}");
+    };
+    Ok((accepted, queued))
 }
 
 /// A changed resource from the same issuer that comes without its security label keeps it once accepted.
