@@ -13,10 +13,17 @@
 //! OwnHealth only compares and shows. A call that ClinVar reclassified is made again by OwnGenome.
 //!
 //! Source `config`: `{url?: http(s) URL, allow_private?: bool, path?: absolute path to a .vcf or
-//! .vcf.gz}`; `path` and `url` are exclusive.
+//! .vcf.gz, older_path?: absolute path to clinvar_YYYYMMDD.vcf.gz}`; `path` and `url` are exclusive.
+//!
+//! After an upgrade from an app before migration 1906, the release that it compared last is read once more
+//! ([`crate::clinvar_older`]). With NCBI's own address the dated file and its .md5 file come from the same folder there.
+//! A household with its own mirror or a local file has nothing asked of NCBI by itself: its datasets wait. A person who
+//! may change the source can name the dated file in `older_path`, and then only its .md5 file, some bytes, is asked of
+//! NCBI. Without internet that is not possible, and the datasets wait on.
 
 use std::path::{Path, PathBuf};
 
+use chrono::NaiveDate;
 use ownhealth_core::jobs::{JobContext, JobError};
 use ownhealth_core::net::{self, Egress};
 use ownhealth_core::sources::{RunOutcome, RunProblem, Source};
@@ -25,7 +32,9 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::blocking;
 use crate::clinvar;
+use crate::clinvar_older::{self, Older};
 
 pub const KIND: &str = "clinvar";
 /// NCBI's newest weekly release (https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh38/weekly/).
@@ -43,11 +52,23 @@ pub struct Config {
     pub allow_private: bool,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub older_path: Option<String>,
 }
+
+/// Where the published releases are. A test names a server of its own.
+#[derive(Debug, Clone)]
+pub struct Published {
+    pub url: String,
+    pub allow_private: bool,
+}
+
+/// The error of a run that left a dataset waiting. It is the same whatever the cause.
+pub const WAITS_ERROR: &str = "An older ClinVar release is needed first. New comparisons and alerts are delayed.";
 
 fn parse(config: &Value) -> Result<Config, String> {
     serde_json::from_value(config.clone())
-        .map_err(|_| "the ClinVar source takes only url, allow_private and path".into())
+        .map_err(|_| "the ClinVar source takes only url, allow_private, path and older_path".into())
 }
 
 /// Checks a `clinvar` source config before it is saved: an absolute `.vcf` or `.vcf.gz` path, or an
@@ -64,6 +85,11 @@ pub fn check_config(config: &Value) -> Result<(), String> {
         if !Path::new(p).is_absolute() || !(name.ends_with(".vcf") || name.ends_with(".vcf.gz")) {
             return Err("config.path must be an absolute path to a .vcf or .vcf.gz file".into());
         }
+    }
+    if let Some(p) = cfg.older_path.as_deref().map(str::trim).filter(|p| !p.is_empty())
+        && (!Path::new(p).is_absolute() || !p.ends_with(".vcf.gz"))
+    {
+        return Err("config.older_path must be an absolute path to a .vcf.gz file".into());
     }
     if let Some(u) = url {
         // The fetch parses it fully (`net::download`); here only the scheme and a host.
@@ -97,11 +123,122 @@ async fn genomes(ctx: &JobContext, household: Uuid) -> Result<i64, JobError> {
     .await?)
 }
 
+/// What a run has to do.
+#[derive(sqlx::FromRow)]
+struct Left {
+    /// Datasets that wait and that no file helps.
+    cannot: i32,
+    /// Datasets that wait for the file of their last release.
+    waiting: i32,
+    /// Whether a release can bring another dataset something new: it was not compared yet, or a week ago.
+    others: bool,
+}
+
+impl Left {
+    fn none(&self) -> bool {
+        self.cannot > 0 && self.waiting == 0 && !self.others
+    }
+}
+
+async fn to_compare(ctx: &JobContext, household: Uuid) -> Result<Left, JobError> {
+    let mut conn = ctx.pool.acquire().await?;
+    let cannot = clinvar_older::CANNOT;
+    let waits = "(d.clinvar_state = 'awaiting_comparison' and d.clinvar_compared is not null)";
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select count(*) filter (where {cannot})::int4 as cannot, \
+         count(*) filter (where {waits} and not {cannot})::int4 as waiting, \
+         coalesce(bool_or(not {waits} and (d.clinvar_compared is null or d.clinvar_compared <= current_date - 7)), \
+         false) as others from genome_dataset d join profile p on p.id = d.profile_id \
+         where p.household_id = $1 and d.status in ('current', 'superseded') and not exists \
+         (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted')"
+    )))
+    .bind(household)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// The releases that an older app compared last, checked. One that cannot be had is left out, and its datasets wait.
+async fn older_releases(
+    ctx: &JobContext,
+    source: &Source,
+    cfg: &Config,
+    before: NaiveDate,
+    published: &Published,
+) -> Result<(Older, Vec<Downloaded>), JobError> {
+    let (mut older, mut files) = (Older::new(), Vec::new());
+    let set = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let own = set(&cfg.url).is_none() && set(&cfg.path).is_none();
+    let folder = published.url.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let egress = Egress::reference_file(published.allow_private);
+    for date in clinvar_older::wanted(&ctx.pool, Some(source.household_id), before).await? {
+        let name = clinvar_older::file_name(date);
+        let named = set(&cfg.older_path).filter(|p| p.file_name().is_some_and(|n| *n == *name));
+        let file = match named {
+            Some(p) => p,
+            None if own => {
+                let dest = ctx
+                    .blobs
+                    .staging_path(&format!("clinvar-{}-{name}", source.id))
+                    .map_err(|e| JobError::permanent(e.to_string()))?;
+                files.push(Downloaded(dest.clone()));
+                match net::download(&format!("{folder}/{name}"), &egress, &dest).await {
+                    Ok((200, _)) => dest,
+                    Ok((status, _)) => {
+                        tracing::warn!(name, status, "an older ClinVar release was not served");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(name, error = %e, "an older ClinVar release was not fetched");
+                        continue;
+                    }
+                }
+            }
+            None => continue,
+        };
+        let small = Egress {
+            max_bytes: 4096,
+            ..egress.clone()
+        };
+        let sum = match net::get(&format!("{folder}/{name}.md5"), &small, &[]).await {
+            Ok(got) if got.status == 200 => String::from_utf8_lossy(&got.body).into_owned(),
+            Ok(got) => {
+                tracing::warn!(
+                    name,
+                    status = got.status,
+                    "the checksum of an older ClinVar release was not served"
+                );
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(name, error = %e, "the checksum of an older ClinVar release was not fetched");
+                continue;
+            }
+        };
+        let at = file.clone();
+        match blocking(move || clinvar_older::check(&at, date, &sum)).await {
+            Ok(()) => {
+                older.insert(date, file);
+            }
+            Err(e) => tracing::warn!(error = %e, "an older ClinVar release is not usable"),
+        }
+    }
+    Ok((older, files))
+}
+
 /// The `clinvar` poller: one release compared with the household's genomes. A run counts datasets:
 /// `new` compared, `duplicate` already compared with this release, a dataset whose calls could not be
 /// read is a problem, and the other skips are counted by reason. The cursor keeps the release date
 /// and how many events and alerts it wrote.
 pub async fn poll_clinvar(ctx: JobContext, source: Source) -> Result<RunOutcome, JobError> {
+    let published = Published {
+        url: DEFAULT_URL.into(),
+        allow_private: false,
+    };
+    poll_from(ctx, source, &published).await
+}
+
+/// [`poll_clinvar`] with the place of the published releases.
+pub async fn poll_from(ctx: JobContext, source: Source, published: &Published) -> Result<RunOutcome, JobError> {
     let cfg = parse(&source.config).map_err(JobError::permanent)?;
     if genomes(&ctx, source.household_id).await? == 0 {
         return Ok(RunOutcome {
@@ -109,23 +246,44 @@ pub async fn poll_clinvar(ctx: JobContext, source: Source) -> Result<RunOutcome,
             ..RunOutcome::default()
         });
     }
+    let household = Some(source.household_id);
+    // Nothing to compare: every dataset waits, and no file helps.
+    let left = to_compare(&ctx, source.household_id).await?;
+    if left.none() {
+        return Ok(RunOutcome {
+            seen: left.cannot,
+            skipped: [(clinvar_older::WAITS.to_string(), i64::from(left.cannot))].into(),
+            ..RunOutcome::default()
+        });
+    }
+    // A new try starts with the older file. Without it the newest release, a large file, helps only the other datasets.
+    let mut ready = None;
+    if source.consecutive_failures > 0 && source.last_error.as_deref() == Some(WAITS_ERROR) {
+        let got = older_releases(&ctx, &source, &cfg, NaiveDate::MAX, published).await?;
+        if got.0.is_empty() && !left.others {
+            return Ok(RunOutcome {
+                seen: left.waiting + left.cannot,
+                skipped: [(clinvar_older::WAITS.to_string(), i64::from(left.waiting + left.cannot))].into(),
+                error: Some(WAITS_ERROR.into()),
+                ..RunOutcome::default()
+            });
+        }
+        ready = Some(got);
+    }
     let local = cfg.path.as_deref().map(str::trim).filter(|p| !p.is_empty());
     let (release, _downloaded) = match local {
         Some(p) => (PathBuf::from(p), None),
         None => {
-            let url = cfg
-                .url
-                .as_deref()
-                .map(str::trim)
-                .filter(|u| !u.is_empty())
-                .unwrap_or(DEFAULT_URL);
+            let url = cfg.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+            let private = url.map_or(published.allow_private, |_| cfg.allow_private);
+            let url = url.unwrap_or(&published.url);
             // One name per source, so a run cut off by a restart leaves no second copy behind.
             let dest = ctx
                 .blobs
                 .staging_path(&format!("clinvar-{}.vcf.gz", source.id))
                 .map_err(|e| JobError::permanent(e.to_string()))?;
             let guard = Downloaded(dest.clone());
-            match net::download(url, &Egress::reference_file(cfg.allow_private), &dest).await {
+            match net::download(url, &Egress::reference_file(private), &dest).await {
                 Ok((200, _)) => {}
                 Ok((status, _)) => return Err(JobError::retry(format!("clinvar: the server answered {status}"))),
                 Err(e) => return Err(JobError::retry(format!("clinvar: {e}"))),
@@ -133,7 +291,18 @@ pub async fn poll_clinvar(ctx: JobContext, source: Source) -> Result<RunOutcome,
             (dest, Some(guard))
         }
     };
-    let report = clinvar::diff_release_in(&ctx.pool, &ctx.blobs, &release, Some(source.household_id)).await?;
+    let (older, _files) = match ready {
+        Some(got) => got,
+        None => {
+            let path = release.clone();
+            match blocking(move || clinvar::release_date(&path)).await {
+                Ok(date) => older_releases(&ctx, &source, &cfg, date, published).await?,
+                // the comparison reads the file next, and says what is wrong with it
+                Err(_) => Default::default(),
+            }
+        }
+    };
+    let report = clinvar::diff_release_in(&ctx.pool, &ctx.blobs, &release, household, &older).await?;
     let mut out = RunOutcome::default();
     let (mut events, mut alerts) = (0, 0);
     for d in &report.datasets {
@@ -147,6 +316,14 @@ pub async fn poll_clinvar(ctx: JobContext, source: Source) -> Result<RunOutcome,
                 code: "unreadable_calls".into(),
                 message: d.error.clone().unwrap_or_default(),
             }),
+            Some(clinvar_older::WAITS) => {
+                // If another try can help, the run is an error: the schedule then tries again after 1 hour, doubling up to
+                // 64 hours, and the backfill of a new genome leaves the source alone.
+                if d.again {
+                    out.error = Some(WAITS_ERROR.into());
+                }
+                *out.skipped.entry(clinvar_older::WAITS.to_string()).or_default() += 1;
+            }
             Some(other) => *out.skipped.entry(other.to_string()).or_default() += 1,
         }
     }
