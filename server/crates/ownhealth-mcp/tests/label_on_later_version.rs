@@ -205,3 +205,22 @@ async fn the_status_of_an_earlier_day_hides_a_record_labelled_later() -> R {
     );
     Ok(())
 }
+
+/// What an agent is told of a record whose only visible version has the label: the search counts it, the list does not.
+#[tokio::test]
+async fn a_labelled_lab_value_is_counted_by_the_search_and_not_by_the_list() -> R {
+    let (w, _) = person(true).await?;
+    let narrow = agent(&w, false).await?;
+    let search = json!({"profile": "alex", "query": LAB, "detail": "full"});
+    let search = narrow.call_tool("search_observations", search).await?;
+    let list = json!({"profile": "alex", "kind": "observation"});
+    let list = narrow.call_tool("list_records", list).await?;
+    assert_eq!(
+        (&search.sc["withheld"]["sensitive"], &list.sc["withheld"]["sensitive"]),
+        (&json!(1), &json!(0)),
+        "{}\n{}",
+        search.sc,
+        list.sc
+    );
+    Ok(())
+}
