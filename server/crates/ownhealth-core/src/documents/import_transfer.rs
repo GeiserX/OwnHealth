@@ -46,6 +46,8 @@ pub const REF_TABLE: &str = "import_transfer";
 
 /// The log action of an upload that a person accepted.
 const APPLIED: &str = "mcp_change_apply";
+/// The log action of a part of an upload. Its arguments hold the size of the part.
+const APPENDED: &str = "import_append";
 const CLEANUP_JOB: &str = "blobs.settle_reviewed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,15 +596,7 @@ pub async fn append(
         .bind(next_offset)
         .execute(&mut *conn)
         .await?;
-    audit(
-        conn,
-        access,
-        id,
-        "import_append",
-        &format!("bytes={}", bytes.len()),
-        None,
-    )
-    .await?;
+    audit(conn, access, id, APPENDED, &format!("bytes={}", bytes.len()), None).await?;
     Ok(Progress {
         upload_id: id,
         next_offset,
@@ -1703,6 +1697,12 @@ async fn audit(
     event.args_summary = Some(summary.into());
     write_audit(conn, &event).await?;
     Ok(())
+}
+
+/// Whether a log entry says how many bytes a part of an upload had. The parts add up to the size of a file that the
+/// reader may not be able to open, so no view of the log shows it (#599). The stored entry keeps it.
+pub fn logs_a_size(action: Option<&str>, resource_type: Option<&str>) -> bool {
+    action == Some(APPENDED) && resource_type == Some(REF_TABLE)
 }
 
 /// Whether a review item is an upload that a person accepted. Its draft holds the size of the file, which no reader

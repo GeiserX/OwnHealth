@@ -169,6 +169,14 @@ pub(super) fn shown_for_a_minor(table: &str, mut row: Value) -> Value {
     row
 }
 
+/// A log entry without the document and the job of an accepted upload ([`documents::import_transfer`], #635).
+fn without_landed(entry: &mut Value) {
+    let [action, about] = ["action", "resource_type"].map(|key| entry[key].as_str().map(str::to_string));
+    if let Some(ids) = entry.get_mut("resource_ids").and_then(Value::as_array_mut) {
+        documents::import_transfer::without_landed_ids(action.as_deref(), about.as_deref(), ids);
+    }
+}
+
 /// A dataset row for a caller who may not open the genome files: without their digests and sizes (#599).
 fn without_digests(row: &mut Value) {
     if let Some(columns) = row.as_object_mut() {
@@ -486,6 +494,8 @@ impl Withheld {
                 ids.retain(|id| !id.as_str().is_some_and(|id| self.genome.contains(id)));
             }
         }
+        // the document and the job of an accepted upload never show: leaving out its entry would tell of them
+        without_landed(&mut entry);
         // the arguments as the archive shows them: an id that reads as `…` there names nothing
         let mut shown = entry.clone();
         let about = entry["resource_type"].as_str().map(str::to_string);
@@ -665,6 +675,11 @@ impl Withheld {
     /// A stored row as the caller may have it, or None when it traces a hidden record.
     pub(super) fn raw_row(&self, table: &str, mut row: Value) -> Option<Value> {
         if table == "audit_event"
+            && documents::import_transfer::logs_a_size(row["action"].as_str(), row["resource_type"].as_str())
+        {
+            row["args_summary"] = Value::Null;
+        }
+        if table == "audit_event"
             && row["resource_type"] == "upload"
             && let Some(digests) = row.get_mut("resource_ids").and_then(Value::as_array_mut)
         {
@@ -675,10 +690,7 @@ impl Withheld {
             }
         }
         if table == "audit_event" {
-            let [action, about] = ["action", "resource_type"].map(|key| row[key].as_str().map(str::to_string));
-            if let Some(ids) = row.get_mut("resource_ids").and_then(Value::as_array_mut) {
-                documents::import_transfer::without_landed_ids(action.as_deref(), about.as_deref(), ids);
-            }
+            without_landed(&mut row);
         }
         let Some(reach) = self.reach else {
             return Some(row);
@@ -906,6 +918,22 @@ mod tests {
         );
         withheld.forget_documents(&mut resource, true, true);
         assert_eq!(resource, json!({"text": text, "flags": flags}));
+    }
+
+    /// #635: the entry of an accepted upload stays in a minor's archive also when its document is hidden. Its absence
+    /// would tell that there is one.
+    #[test]
+    fn a_hidden_document_keeps_the_entry_of_its_accepted_upload() {
+        let mut hidden = ProfileIds::default();
+        hidden.hide("closed".into());
+        let names = |action: &str, ids: Value| {
+            let entry = json!({"action": action, "resource_type": "import_transfer", "resource_ids": ids});
+            Withheld::default().entry_names_other(&entry, &hidden)
+        };
+        assert!(!names("mcp_change_apply", json!(["upload", "proposal", "closed", "9"])));
+        assert!(!names("mcp_change_apply", json!(["upload", "proposal"])));
+        assert!(names("mcp_change_apply", json!(["upload", "closed"])));
+        assert!(names("import_status", json!(["upload", "proposal", "closed"])));
     }
 
     #[test]

@@ -3092,7 +3092,7 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
             assert_eq!(item["id"], json!(held), "{place}, opens {opens}: {item}");
             assert_eq!(item["document_id"], json!(file), "{place}: {item}");
             let reference = &item["payload"]["src"]["import_ref"];
-            assert_eq!(*reference, shown(json!(cited)), "{place}, opens {opens}: {item}");
+            assert_eq!(*reference, Value::Null, "{place}, opens {opens}: {item}");
         }
         proposals.extend([held_list, held_one]);
         // the digits of a digest leave a stored error for everyone
