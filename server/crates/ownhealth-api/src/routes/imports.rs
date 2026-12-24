@@ -496,7 +496,10 @@ struct Earlier {
     near: Option<Uuid>,
     /// The files of the results its rows met.
     files: BTreeSet<Uuid>,
-    /// Whether it met something, and every match names its result.
+    /// The files with the same pages, when a row met no result in the one it copies. The counts tell nothing beyond
+    /// what any of them shows, so one that opens is enough.
+    same_pages: BTreeSet<Uuid>,
+    /// Whether it met something, and every match names its result or has a file with the same pages.
     traced: bool,
     /// Its amendments of a result whose file left the profile: the file, and how many. They show only to who opens
     /// it there.
@@ -590,7 +593,7 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
         copies.remove(&document);
         let earlier = out.entry(document).or_default();
         earlier.traced = true;
-        earlier.files.insert(original);
+        earlier.same_pages.insert(original);
     }
     for document in unnamed.into_iter().chain(copies) {
         out.entry(document).or_default().traced = false;
@@ -673,7 +676,7 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     };
     let asked: Vec<Uuid> = earlier
         .values()
-        .flat_map(|met| met.files.iter().copied().chain(met.near))
+        .flat_map(|met| met.files.iter().chain(&met.same_pages).copied().chain(met.near))
         .collect();
     // a file that moved to another profile the caller reaches still opens to their own grant there
     let mut open_anywhere = BTreeSet::new();
@@ -760,7 +763,9 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                             // the "probably the same" item shows only while both files are on the profile
                             let near = met.near.is_none_or(|file| !open.contains(&file));
                             let opens = |file: &Uuid| open.contains(file) || open_anywhere.contains(file);
-                            let rows = !met.traced || !met.files.iter().all(opens);
+                            let rows = !met.traced
+                                || !met.files.iter().all(opens)
+                                || !(met.same_pages.is_empty() || met.same_pages.iter().any(opens));
                             let hidden = met.left.iter().filter(|(file, _)| !opens(file)).map(|(_, items)| items);
                             leave_out_matches(&mut j["result"], near, rows, hidden.sum());
                         }
