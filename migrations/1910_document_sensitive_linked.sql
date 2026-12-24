@@ -29,15 +29,3 @@ create or replace function oh_document_is_sensitive(doc uuid) returns boolean la
     or exists (select 1 from dose_event f join src s on s.id = f.src_id where s.document_id = doc and oh_dose_event_is_sensitive(f))
     or exists (select 1 from pregnancy_episode f join src s on s.id = f.src_id where s.document_id = doc and cardinality(f.sensitivity) > 0)
 $$;
-
--- Up to 1.0.6 a corrected result did not take over the links of the version it replaced, so a copy linked before a
--- correction cites only the old version and would miss a label the correction added. Give every later version the
--- links of the earlier ones, as a correction does now (carry_observation_links).
-with recursive carried(observation_id, src_id, document_id, linked_at) as (
-  select observation_id, src_id, document_id, linked_at from observation_link
-  union
-  select o.id, c.src_id, c.document_id, c.linked_at
-  from carried c join observation o on o.supersedes = c.observation_id)
-insert into observation_link (observation_id, src_id, document_id, linked_at)
-select observation_id, src_id, document_id, linked_at from carried
-on conflict do nothing;
