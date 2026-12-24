@@ -200,7 +200,7 @@ state_hash = sha256(JCS(body))
 response   = render(body, lang, identity_mode, units) + state_hash  # text, units and redaction applied after hashing
 ```
 
-The hash covers only the language-neutral body built by the rule pack (architecture.md section 11). Language, unit preference, identity mode and the caller are not inputs to it. Two tokens with different settings get different text and the same `state_hash`.
+The hash covers only the language-neutral body built by the rule pack (architecture.md section 11). Language, unit preference, identity mode and the caller are not inputs to it. Two tokens with different settings get different text and the same `state_hash`. One thing about the caller does count: wearable days from an import that is hidden from the agent are left out before the evaluation. The agent then gets the body and the hash of a profile that never had those days, and the hash can differ from the one on the person's pages.
 
 - **Rule pack:** versioned YAML in the repo (`rules/`), overridable per install. It defines per analyte class a recency window (HbA1c 6 months, lipids 12 months, and so on), the flags and their order, the "should have been measured" lists by age and sex, and the reason-code templates in es and en.
 - **Flags, fixed order:** outside the lab's own printed range; significant change versus the previous value (reference change value); trend over 3 or more points; stale (older than the window); never measured; gene x drug (a current medication with an actionable CPIC/DPWG phenotype); gene x lab (for example an LPA risk variant with Lp(a)); overdue follow-up.

@@ -10,6 +10,7 @@ use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::issuer::GroupsShown;
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
+use ownhealth_rules::DaysLeftOut;
 use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -75,11 +76,14 @@ pub trait Services: Send + Sync {
     fn rules_version(&self) -> Result<String>;
     /// `{version, sha256, files}` of the rule pack in force (the rules resource).
     fn rule_pack(&self) -> Result<Value>;
+    /// The state body as if the profile never had the wearable days in `left_out`
+    /// (`tools::wearables::days_left_out`).
     fn build_state<'a>(
         &'a self,
         conn: &'a mut PgConnection,
         profile_id: Uuid,
         as_of: NaiveDate,
+        left_out: &'a DaysLeftOut,
     ) -> BoxFuture<'a, Result<Value>>;
     /// The state body rendered for an agent: every section stays (the tool trims by scope), and the
     /// groups the body names show as `groups` says ([`ownhealth_rules::groups_of`]).
@@ -177,8 +181,9 @@ impl Services for Lanes {
         conn: &'a mut PgConnection,
         profile_id: Uuid,
         as_of: NaiveDate,
+        left_out: &'a DaysLeftOut,
     ) -> BoxFuture<'a, Result<Value>> {
-        Box::pin(ownhealth_rules::build_state(conn, profile_id, as_of, None))
+        Box::pin(ownhealth_rules::build_state_without(conn, profile_id, as_of, left_out))
     }
 
     fn render(

@@ -35,7 +35,7 @@ use crate::gate;
 use crate::limits::{self, Limits, Usage};
 use crate::redact;
 use crate::services::Services;
-use crate::tools::wearables::newest_day;
+use crate::tools::wearables::{days_left_out, newest_day};
 use crate::tools::{AsOf, Call, Fail, Meta, current_cutoff, finish, majority_of, parse_as_of, token_event};
 use crate::v2_contract;
 
@@ -507,7 +507,11 @@ async fn read_in(
             // relative before the words are filled in, as every tool answer does
             let as_of = ownhealth_core::access::today();
             // the risk results read conditions, medicines and vitals only under their own scopes
-            let doc = ownhealth_rules::calc::document_for(&mut *conn, perm.profile.id, as_of, &perm.scopes).await?;
+            let majority = majority_of(&mut *conn, Some(&perm)).await?;
+            let policy = gate::genome_gate(&perm, as_of, majority);
+            let left_out = days_left_out(&mut *conn, &perm, policy, as_of, None).await?;
+            let (pid, scopes) = (perm.profile.id, &perm.scopes);
+            let doc = ownhealth_rules::calc::document_without(&mut *conn, pid, as_of, scopes, &left_out).await?;
             let mode = redact::stricter(&principal.identity_mode, None);
             let lang = if principal.lang == "en" { "en" } else { "es" };
             content = egress.personal(ownhealth_rules::calc::render(

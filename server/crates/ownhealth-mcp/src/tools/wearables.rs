@@ -14,6 +14,7 @@ use ownhealth_core::pyjson::py_date;
 use ownhealth_core::text::untrusted;
 use ownhealth_ingest_structured::py::round as py_round;
 use ownhealth_ingest_structured::wearables as w;
+use ownhealth_rules::DaysLeftOut;
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -220,19 +221,16 @@ impl Cite {
         .await?;
         if !self.hidden.is_empty() {
             let points = found.points();
-            let days = self.days(call, pid, metric, &points).await?;
-            let mut dropped = HashSet::new();
+            let hidden = self.hidden_points(&mut *call.conn, pid, metric, &points).await?;
             let mut counted = HashSet::new();
             for pt in &points {
-                let Some(why) = gate::why_hidden(self.sources(&days, pt), &self.hidden) else {
-                    continue;
-                };
-                dropped.insert((pt.source_id, pt.t));
-                if counted.insert(pt.t) {
+                if let Some(why) = hidden.get(&(pt.source_id, pt.t))
+                    && counted.insert(pt.t)
+                {
                     withheld.record(why);
                 }
             }
-            found.retain(|source, t| !dropped.contains(&(source, t)));
+            found.retain(|source, t| !hidden.contains_key(&(source, t)));
         }
         let series = found.choose(&mut *call.conn).await?;
         withheld.vendor_terms += i64::try_from(series.withheld).unwrap_or(i64::MAX);
@@ -254,6 +252,28 @@ impl Cite {
         let mut withheld = Withheld::default();
         let series = self.series(call, pid, metric, window, &mut withheld).await?;
         Ok(series.points.is_empty() && withheld == Withheld::default())
+    }
+
+    /// The points of `points` that rest on a hidden import, and why. Every answer an agent gets leaves its
+    /// hidden wearable days out by this rule.
+    async fn hidden_points(
+        &self,
+        conn: &mut PgConnection,
+        pid: Uuid,
+        metric: &str,
+        points: &[w::Point],
+    ) -> Result<HashMap<(i16, chrono::DateTime<chrono::Utc>), Why>, Error> {
+        if self.hidden.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let days = w::day_sources(conn, pid, metric, points, &self.apple).await?;
+        Ok(points
+            .iter()
+            .filter_map(|pt| {
+                let why = gate::why_hidden(self.sources(&days, pt), &self.hidden)?;
+                Some(((pt.source_id, pt.t), why.clone()))
+            })
+            .collect())
     }
 
     /// The imports each Apple Health point of `points` came from (`w::day_sources`).
@@ -318,15 +338,41 @@ pub(crate) async fn newest_day(
             .points();
         // only a later day than the one found so far needs its sources read
         points.retain(|pt| seen.is_none_or(|t| pt.t > t));
-        let days = w::day_sources(&mut *conn, pid, &metric, &points, &cite.apple).await?;
+        let hidden = cite.hidden_points(&mut *conn, pid, &metric, &points).await?;
         let visible = points
             .iter()
-            .filter(|pt| gate::why_hidden(cite.sources(&days, pt), &cite.hidden).is_none())
+            .filter(|pt| !hidden.contains_key(&(pt.source_id, pt.t)))
             .map(|pt| pt.t)
             .max();
         seen = seen.max(visible);
     }
     Ok(seen.map(|t| t.date_naive()))
+}
+
+/// The wearable days the rules and the calculators must leave out for this caller on `as_of`: those that rest
+/// on a hidden import (issue 616). Empty when no import is hidden.
+pub(crate) async fn days_left_out(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    policy: GenomeGate,
+    as_of: chrono::NaiveDate,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<DaysLeftOut, Error> {
+    let pid = perm.profile.id;
+    let cite = Cite::of(&mut *conn, pid, perm, policy, at).await?;
+    let mut out = DaysLeftOut::new();
+    if cite.hidden.is_empty() {
+        return Ok(out);
+    }
+    let (metrics, (since, until)) = ownhealth_rules::wearable_reads(as_of)?;
+    for metric in metrics {
+        let points = w::candidates(&mut *conn, pid, &metric, since, until, "day", w::Reader::Shared)
+            .await?
+            .points();
+        let hidden = cite.hidden_points(&mut *conn, pid, &metric, &points).await?;
+        out.extend(hidden.into_keys().map(|(source, t)| (metric.clone(), source, t)));
+    }
+    Ok(out)
 }
 
 /// What one metric's window read found, with the provider policy and the source gate applied.

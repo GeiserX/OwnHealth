@@ -1,7 +1,8 @@
 //! get_health_status (`mcp/tools/status.py`, mcp.md 4, 5.1): the rule pack's deterministic snapshot
 //! of one profile. The body comes from lane E, hashed before anything else happens; language, units
-//! and identity mode are applied after, so every token gets the same `state_hash`. Sections for
-//! domains the token cannot read are dropped and named in `withheld.by_scope`.
+//! and identity mode are applied after, so they never change the `state_hash`. Wearable
+//! days hidden from the token are left out before the evaluation, so the hash is the one of a profile that
+//! never had them. Sections for domains the token cannot read are dropped and named in `withheld.by_scope`.
 
 use std::collections::BTreeSet;
 
@@ -81,9 +82,14 @@ pub static SPEC: ToolSpec = ToolSpec {
 /// (data, envelope fields) of the rendered state for the call's profile, scope-trimmed.
 pub async fn status_data(call: &mut Call<'_>) -> ToolResult<(Map<String, Value>, Map<String, Value>)> {
     let pid = call.profile_id()?;
-    let body = call.svc.build_state(&mut *call.conn, pid, call.as_of.day).await?;
-    // a pending or corrected row's group shows its lab as the token may see it, as every read of it does
     let perm = call.perm()?.clone();
+    let (policy, at) = (call.gate()?, call.as_of.at_utc());
+    let left_out = super::wearables::days_left_out(&mut *call.conn, &perm, policy, call.as_of.day, at).await?;
+    let body = call
+        .svc
+        .build_state(&mut *call.conn, pid, call.as_of.day, &left_out)
+        .await?;
+    // a pending or corrected row's group shows its lab as the token may see it, as every read of it does
     let groups = ownhealth_rules::groups_of(&mut *call.conn, &perm, pid, &body, None).await?;
     let rendered = call.svc.render(&body, &call.lang, &call.units, &call.mode, &groups)?;
     let mut rendered = match rendered {

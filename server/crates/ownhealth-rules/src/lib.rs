@@ -38,7 +38,9 @@ use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
-pub use engine::{comparable_unit, effective_group, has_prior_comparable_exact, is_point_unassessed, normalized_flag};
+pub use engine::{
+    DaysLeftOut, comparable_unit, effective_group, has_prior_comparable_exact, is_point_unassessed, normalized_flag,
+};
 pub use ownhealth_core::canonical::{canonical_json, state_hash};
 pub use pack::{Pack, PackError, cpic_snapshot, cpic_snapshot_sha256, load_pack};
 pub use rendering::groups_of;
@@ -223,12 +225,16 @@ pub async fn evaluate_state(
 ) -> Result<(Value, engine::Evaluation)> {
     let pack = load_pack()?;
     let ev = engine::evaluate(&mut *conn, profile_id, as_of, &pack, known_at, None).await?;
-    let mut body = body_from(&ev, &pack);
+    Ok((hashed_body(&ev, &pack)?, ev))
+}
+
+fn hashed_body(ev: &engine::Evaluation, pack: &Pack) -> Result<Value> {
+    let mut body = body_from(ev, pack);
     let hash = state_hash(&body)?;
     if let Some(m) = body.as_object_mut() {
         m.insert("state_hash".into(), json!(hash));
     }
-    Ok((body, ev))
+    Ok(body)
 }
 
 /// The language-neutral body with `state_hash`, stored in state_snapshot when the hash is new.
@@ -241,6 +247,39 @@ pub async fn build_state(
     known_at: Option<DateTime<Utc>>,
 ) -> Result<Value> {
     Ok(build_with_evaluation(conn, profile_id, as_of, known_at).await?.0)
+}
+
+/// The current state for a reader who may not see the wearable days in `left_out`: the body and the hash of a
+/// profile that never had them. It is not stored then, because the snapshot keeps the whole state. With nothing
+/// left out this is [`build_state`].
+pub async fn build_state_without(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    left_out: &DaysLeftOut,
+) -> Result<Value> {
+    if left_out.is_empty() {
+        return build_state(conn, profile_id, as_of, None).await;
+    }
+    let pack = load_pack()?;
+    let ev = engine::evaluate_without(conn, profile_id, as_of, &pack, left_out).await?;
+    hashed_body(&ev, &pack)
+}
+
+/// The wearable metrics the rules and the calculators read for `as_of`, and the days they read them from.
+pub fn wearable_reads(as_of: NaiveDate) -> Result<(Vec<String>, (DateTime<Utc>, DateTime<Utc>))> {
+    let mut metrics: Vec<String> = load_pack()?
+        .systems
+        .iter()
+        .filter(|s| s.source == "wearables")
+        .flat_map(|s| s.markers.iter().map(pack::System::marker_key))
+        .collect();
+    metrics.push(calc::cardio::SBP.into());
+    metrics.sort();
+    metrics.dedup();
+    let until = engine::day_end(as_of);
+    let days = engine::STATE_WEARABLE_DAYS.max(calc::cardio::WEARABLE_DAYS);
+    Ok((metrics, (until - chrono::Duration::days(days), until)))
 }
 
 /// The hash of a profile's state for a backup's manifest. It is taken from the state as every release before
