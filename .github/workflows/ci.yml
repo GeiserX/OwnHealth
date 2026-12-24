@@ -34,7 +34,7 @@ jobs:
       matrix:
         include:
           - part: new
-            run: cargo test -p ownhealth-api --test review --locked --no-fail-fast -- i621_ i560_ sensitive
+            run: cargo test -p ownhealth-api --test review --locked --no-fail-fast -- --nocapture i621_ i560_ sensitive
     services:
       postgres:
         image: postgres:17.11
