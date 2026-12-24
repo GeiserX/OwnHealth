@@ -7732,38 +7732,60 @@ async fn i560_a_document_like_a_closed_one_is_told_only_to_who_may_open_that_one
     Ok(())
 }
 
-/// Issue 560, the other way round: the later document is closed and the earlier one opens. The item would tell
-/// that the closed one reads like the open one, so it shows only to who may open both.
+/// Issue 560: the item tells what each of its two documents holds. With the earlier one closed, the later one
+/// or both, it shows only to who may open both.
 #[tokio::test]
-async fn i560_a_closed_document_like_an_open_one_is_told_only_to_who_may_open_both() -> R {
-    let a = app().await?;
-    let (first, second, item) = two_alike(&a, false, false).await?;
-    let mut tx = editing_stored(&a).await?;
-    sqlx::query("update document set flags = flags || '{\"sensitive\": 1}' where id = $1")
-        .bind(second)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    let places = review_places(&a, &LAB_READER, second, item).await?;
-    for (document, status) in [(first, StatusCode::OK), (second, StatusCode::FORBIDDEN)] {
-        let file = format!("/documents/{document}/file");
-        assert_eq!(a.get("alex", &file).await?.0, status);
-    }
-    for (place, shown) in &places {
-        assert!(
-            !shown.to_string().contains("near_duplicate"),
-            "{place} tells that a closed document is like an open one: {shown}"
-        );
-    }
-    let (status, body) = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    for (place, shown) in review_places(&a, &SENSITIVE_READER, second, item).await? {
-        if ["list", "list of a document", "item", "export"].contains(&place.as_str()) {
-            assert!(shown.to_string().contains("near_duplicate"), "{place}: {shown}");
+async fn i560_a_near_duplicate_is_told_only_to_who_may_open_both_documents() -> R {
+    for (first_closed, second_closed) in [(true, false), (false, true), (true, true)] {
+        let case = format!("earlier closed {first_closed}, later closed {second_closed}");
+        let a = app().await?;
+        let (first, second, item) = two_alike(&a, false, false).await?;
+        for (document, closed) in [(first, first_closed), (second, second_closed)] {
+            if closed {
+                sqlx::query("update document set flags = flags || '{\"sensitive\": 1}' where id = $1")
+                    .bind(document)
+                    .execute(&a.rt.pool)
+                    .await?;
+            }
+        }
+        let with = review_places(&a, &LAB_READER, second, item).await?;
+        for (document, closed) in [(first, first_closed), (second, second_closed)] {
+            let expected = if closed { StatusCode::FORBIDDEN } else { StatusCode::OK };
+            let file = format!("/documents/{document}/file");
+            assert_eq!(a.get("alex", &file).await?.0, expected, "{case}");
+        }
+        for (place, shown) in &with {
+            assert!(
+                !shown.to_string().contains("near_duplicate"),
+                "{case}: {place} tells that the two documents are alike: {shown}"
+            );
+        }
+        for decision in ["accept", "reject", "dismiss"] {
+            let uri = format!("/review/{item}/{decision}");
+            let (status, body) = a.post("alex", &uri, Some(json!({"reason": "Not the same"}))).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{case}: {decision}: {body}");
+        }
+        for (place, shown) in review_places(&a, &SENSITIVE_READER, second, item).await? {
+            if ["list", "list of a document", "item", "export"].contains(&place.as_str()) {
+                assert!(shown.to_string().contains("near_duplicate"), "{case}: {place}: {shown}");
+            }
+        }
+        let (status, body) = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+
+        // the reader who is not told is shown the very same without the item
+        sqlx::query("delete from review_item where id = $1")
+            .bind(item)
+            .execute(&a.rt.pool)
+            .await?;
+        for ((place, with), (_, without)) in with.iter().zip(&review_places(&a, &LAB_READER, second, item).await?) {
+            assert_eq!(
+                ids_and_instants_normalized(with)?,
+                ids_and_instants_normalized(without)?,
+                "{case}: {place} tells of a hidden item"
+            );
         }
     }
-    let (status, body) = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
-    assert_eq!(status, StatusCode::OK, "{body}");
     Ok(())
 }
 
