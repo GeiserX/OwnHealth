@@ -1278,9 +1278,9 @@ async fn the_newest_wearable_day_follows_the_persons_clock_west_and_east() -> R 
     Ok(())
 }
 
-/// East of Greenwich a new day begins while the date in UTC is still the one before. A measurement of that day
-/// counts as soon as it is there, and a day that has not begun by the person's clock does not. The cutoff of the
-/// call is fixed at 20:00 UTC, as it is for a later page.
+/// East of Greenwich a new day begins while the date in UTC is still the one before. It counts from its first hour,
+/// and a day that has not begun by the person's clock does not count. The cutoff of the call is fixed at 20:00 UTC,
+/// as it is for a later page: what is on a day that had begun by then may arrive after it.
 #[tokio::test]
 async fn the_newest_wearable_day_is_one_that_has_begun_at_the_cutoff() -> R {
     // minutes from UTC, the samples as (metric, start, end) with (days ago, hour) in UTC, and the newest day
@@ -1296,6 +1296,16 @@ async fn the_newest_wearable_day_is_one_that_has_begun_at_the_cutoff() -> R {
             "east, woken on the next day",
             600,
             vec![(sleep, (-1, 10), Some((-1, 19)))],
+            day(-2),
+        ),
+        (
+            "east, asleep since before midnight",
+            300,
+            vec![
+                (steps, (-1, 12), None),
+                (sleep, (-1, 18), Some((-1, 19))),
+                (sleep, (-1, 19), Some((-1, 22))),
+            ],
             day(-2),
         ),
         (
