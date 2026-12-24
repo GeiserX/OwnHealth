@@ -1097,12 +1097,16 @@ async fn a_file_kept_back_from_a_guardian_takes_no_part_in_a_tie() -> R {
         let mut c = e.conn().await?;
         let lucia = e.profile("lucia");
         let mut srcs = Vec::new();
-        // the hidden file is the newer import too, so it would win by either order
-        for (sample, present, text) in [("TIE-1", true, "Open text"), ("TIE-0", hidden_says, "Kept back text")] {
+        // the hidden file is the newer import and has the newer guideline data, so it would win by any order
+        for (sample, version, present, text) in [
+            ("TIE-1", "2026-09", true, "Open text"),
+            ("TIE-0", "2026-12", hidden_says, "Kept back text"),
+        ] {
             let state = if present { "alt" } else { "ref" };
             let value = json!({"marker":"HLA-B*58:01","present":present,"call_state":state});
             let mut doc = synthetic::lucia_facts();
             doc["subject"]["sample_id"] = json!(sample);
+            doc["provenance"]["db_versions"]["cpic"] = json!(version);
             doc["facts"] = json!([hla_b(&value, "high", Some(text))]);
             e.seed(&mut c, "lucia", &doc, &[]).await?;
             let src = "select f.src_id from genome_finding f join genome_dataset d on d.id = f.dataset_id \
@@ -1130,7 +1134,8 @@ async fn a_file_kept_back_from_a_guardian_takes_no_part_in_a_tie() -> R {
         let calls = ownhealth_genome::hla_positives(&found.hla_rows);
         assert_eq!(calls.len(), 1, "hidden says {hidden_says}");
         assert!(!calls[0].1.negative, "the kept back file disagrees with nothing");
-        let drug = pgx_for_drug(&mut c, lucia, "allopurinol", Some(as_of())).await?;
+        let drug = pgx_for_drug(&mut c, lucia, "allopurinol", None).await?;
+        assert_eq!(entry(&drug, "HLA-B")["src"], json!(open), "{drug:?}");
         let read = format!(
             "{} {:?} {}",
             serde_json::to_string(&found)?,
