@@ -224,7 +224,7 @@ impl Cite {
             let mut dropped = HashSet::new();
             let mut counted = HashSet::new();
             for pt in &points {
-                let Some(why) = self.sources(&days, pt).iter().find_map(|s| self.hidden.get(s)) else {
+                let Some(why) = gate::why_hidden(self.sources(&days, pt), &self.hidden) else {
                     continue;
                 };
                 dropped.insert((pt.source_id, pt.t));

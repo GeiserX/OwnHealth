@@ -27,7 +27,7 @@ use uuid::Uuid;
 use super::wearables::{Cite, add_day_sources};
 use super::{Answer, Call, ToolResult, ToolSpec, end_of_day, parse_iso_date, start_of_day};
 use crate::envelope::{ToolError, z_time};
-use crate::gate::Withheld;
+use crate::gate::{self, Why, Withheld};
 
 const FLAGGED: [&str; 5] = ["L", "H", "LL", "HH", "A"];
 pub const MAX_POINTS: usize = 120;
@@ -557,39 +557,52 @@ impl<'a> ObservationChoice<'a> {
     }
 }
 
-enum WithheldReason {
-    ByScope(String),
-    Sensitive,
-}
-
 /// The profile's in-window rows in the requested categories, split by what this reader may see
-/// BEFORE any query matching, fallback priority, choice building, or counting.
+/// BEFORE any query matching, fallback priority, choice building, or counting. A row whose source
+/// the reader may not see is not visible either: the finished answer leaves its point out, so nothing
+/// may be computed from it.
 struct CandidateSet {
     visible: Vec<Observation>,
-    withheld: Vec<(Observation, WithheldReason)>,
+    withheld: Vec<(Observation, Why)>,
 }
 
 async fn visible_candidates(call: &mut Call<'_>, window: Days, categories: &[&str]) -> ToolResult<CandidateSet> {
-    let known = known_rows(call, window).await?;
+    let mut known = known_rows(call, window).await?;
+    known.retain(|r| categories.contains(&obs_category(&r.category)));
+    let hidden = hidden_sources(call, &known).await?;
     let mut visible = Vec::new();
     let mut withheld = Vec::new();
     for r in known {
-        let cat = obs_category(&r.category);
-        if !categories.contains(&cat) {
+        let source = hidden.get(&r.src_id);
+        // not even counted: a count would say that the result exists
+        if source == Some(&Why::Foreign) {
             continue;
         }
-        let scope = category_scope(cat);
+        let scope = category_scope(obs_category(&r.category));
         if !call.has(scope) {
-            withheld.push((r, WithheldReason::ByScope(crate::gate::scope_label(scope))));
+            withheld.push((r, Why::Scope(gate::scope_label(scope))));
             continue;
         }
         if !r.sensitivity.is_empty() && !call.perm()?.may_read_sensitive(scope) {
-            withheld.push((r, WithheldReason::Sensitive));
+            withheld.push((r, Why::Sensitive));
+            continue;
+        }
+        if let Some(why) = source {
+            withheld.push((r, why.clone()));
             continue;
         }
         visible.push(r);
     }
     Ok(CandidateSet { visible, withheld })
+}
+
+/// Why the reader may not see the source of each row, by the gate that the finished answer applies.
+async fn hidden_sources(call: &mut Call<'_>, rows: &[Observation]) -> ToolResult<HashMap<String, Why>> {
+    let ids: BTreeSet<&String> = rows.iter().map(|r| &r.src_id).collect();
+    let ids: Vec<String> = ids.into_iter().cloned().collect();
+    let (perm, policy, at) = (call.perm()?.clone(), call.gate()?, call.as_of.at_utc());
+    let v2 = super::v2_call(super::spec(&call.tool), &call.args);
+    Ok(gate::hidden_reasons_for(&mut *call.conn, &perm, policy, &ids, v2, at).await?)
 }
 
 /// One visibility-first observation query: builds the reader's visible candidate set for `window`
@@ -731,9 +744,8 @@ async fn query_observations(
         .filter(|r| visible_groups.contains(&r.alias_group))
         .collect();
 
-    let mut sensitive = 0i64;
-    let mut by_scope: BTreeSet<String> = BTreeSet::new();
-    for (r, reason) in candidates.withheld {
+    let mut withheld = Withheld::default();
+    for (r, why) in candidates.withheld {
         let matches = match &withheld_match {
             WithheldMatch::None => false,
             WithheldMatch::Loinc(code) => {
@@ -754,14 +766,7 @@ async fn query_observations(
             }
         };
         if matches {
-            match reason {
-                WithheldReason::ByScope(label) => {
-                    by_scope.insert(label);
-                }
-                WithheldReason::Sensitive => {
-                    sensitive += 1;
-                }
-            }
+            withheld.record(&why);
         }
     }
 
@@ -769,7 +774,7 @@ async fn query_observations(
         Resolution { method, vocabulary },
         Visible {
             rows,
-            withheld: json!({"sensitive": sensitive, "by_scope": by_scope, "minor_rule": 0}),
+            withheld: Value::Object(withheld.as_map()),
         },
     ))
 }
@@ -778,7 +783,7 @@ async fn query_observations(
 struct Visible {
     rows: Vec<Observation>,
     /// `{sensitive, by_scope, minor_rule}`: rows of the query in the window the caller's scopes or
-    /// sensitivity keep back. Counted, never shown, and never read as absence.
+    /// sensitivity keep back, on the row or on its source. Counted, never shown, and never read as absence.
     withheld: Value,
 }
 
