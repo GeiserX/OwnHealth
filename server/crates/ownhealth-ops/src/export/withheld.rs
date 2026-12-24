@@ -61,6 +61,8 @@ type HiddenRow = (Uuid, Option<String>, Option<String>, Option<String>);
 pub(super) struct Withheld {
     rows: HashSet<String>,
     documents: HashSet<Uuid>,
+    /// The digests of the person's other files: the log names an upload by them.
+    digests: HashSet<String>,
     /// `<type>/<id>` of the hidden rows' resources as received: a reference may name either id.
     references: HashSet<String>,
     /// The genome fact ids (`f_…`) of the hidden findings.
@@ -163,6 +165,20 @@ pub(super) fn shown_for_a_minor(table: &str, mut row: Value) -> Value {
         _ => {}
     }
     row
+}
+
+/// A dataset row for a caller who may not open the genome files: without their digests and sizes (#599).
+fn without_digests(row: &mut Value) {
+    if let Some(columns) = row.as_object_mut() {
+        columns.retain(|name, _| !name.ends_with("_sha256") && !name.ends_with("_blob"));
+    }
+    for list in ["files", "inputs"] {
+        for file in row.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(file) = file.as_object_mut() {
+                file.shift_remove("bytes");
+            }
+        }
+    }
 }
 
 /// Whether a health log kind whose records are always sensitive has this name.
@@ -296,6 +312,16 @@ impl Withheld {
             hidden.hide(id.clone());
         }
         out.documents = Self::closed_documents(&mut *conn, profile, reach).await?;
+        let files: Vec<(Uuid, String)> =
+            sqlx::query_as("select id, encode(blob_sha256, 'hex') from document where profile_id = $1")
+                .bind(profile)
+                .fetch_all(&mut *conn)
+                .await?;
+        out.digests = files
+            .into_iter()
+            .filter(|(id, _)| !out.documents.contains(id) && !hidden.contains(&id.to_string()))
+            .map(|(_, digest)| digest)
+            .collect();
         // the review items that hold a sensitive fact, are about a closed file, or say which hidden row they
         // were about, once the caller's form of them leaves out the checks that only quote one
         let mut items: Vec<String> = Vec::new();
@@ -619,6 +645,15 @@ impl Withheld {
         let Some(reach) = self.reach else {
             return Some(row);
         };
+        if table == "genome_dataset" && !reach.genome_files {
+            without_digests(&mut row);
+        }
+        if table == "audit_event"
+            && row["resource_type"] == "upload"
+            && let Some(digests) = row.get_mut("resource_ids").and_then(Value::as_array_mut)
+        {
+            digests.retain(|d| d.as_str().is_some_and(|d| self.digests.contains(d)));
+        }
         match table {
             "audit_event" if self.audit_traces(&row, reach) => return None,
             "genome_finding_withdrawal" if row["fact_id"].as_str().is_some_and(|id| self.withdrawals.contains(id)) => {

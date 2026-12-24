@@ -595,7 +595,8 @@ export interface DateOrderChange {
 
 export interface DocumentDetail extends DocumentSummary {
 	mime: string;
-	size_bytes: number;
+	/** Only with a file that the reader may open. */
+	size_bytes?: number;
 	pages_info: { page_no: number; width_pt: number; height_pt: number; text_layer_ok: boolean; flags: Record<string, unknown> }[];
 }
 

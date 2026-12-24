@@ -1848,6 +1848,29 @@ pub async fn files_open(
         .collect())
 }
 
+/// Among these digests, the ones of the profile's files that the caller may open ([`files_open`]). The log names an
+/// upload by the digests of its files, and a digest says as much of a file as its size (#599).
+pub async fn open_digests(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    digests: &[String],
+) -> Result<BTreeSet<String>> {
+    let files: Vec<(Uuid, String)> = sqlx::query_as(
+        "select id, encode(blob_sha256, 'hex') from document \
+         where profile_id = $1 and encode(blob_sha256, 'hex') = any($2)",
+    )
+    .bind(perm.profile.id)
+    .bind(digests)
+    .fetch_all(&mut *conn)
+    .await?;
+    let ids: Vec<Uuid> = files.iter().map(|(id, _)| *id).collect();
+    let open = files_open(conn, perm, &ids).await?;
+    Ok(files
+        .into_iter()
+        .filter_map(|(id, digest)| open.contains(&id).then_some(digest))
+        .collect())
+}
+
 /// The correctable metadata and the row revision used for optimistic locking.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct DocumentMetadata {

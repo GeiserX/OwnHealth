@@ -572,13 +572,17 @@ pub async fn files(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
         .require(&mut tx, p, Some("read:genome"), None)
         .await?;
     let datasets = ownhealth_genome::findings::current_datasets(&mut tx, perm.profile.id, None).await?;
+    let opens = ownhealth_core::documents::may_read_genome_document(&mut tx, &perm).await?;
     let mut e = event(principal, &perm, "read", "GET /api/profiles/{p}/genome/files");
     e.resource_type = Some("genome_dataset".into());
     e.src_ids = Some(datasets.iter().map(|d| d.src_id.clone()).collect());
     e.rows_out = i32::try_from(datasets.len()).ok();
     write_audit(&mut tx, &e).await?;
     tx.commit().await?;
-    let out: Vec<Value> = datasets.iter().map(ownhealth_genome::findings::files_out).collect();
+    let out: Vec<Value> = datasets
+        .iter()
+        .map(|d| ownhealth_genome::findings::files_out(d, opens))
+        .collect();
     Ok(json!({"datasets": out}))
 }
 

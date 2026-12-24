@@ -985,8 +985,15 @@ pub fn assay_out(ds: &DatasetRow) -> Value {
 }
 
 /// Where a dataset's files live: each file the facts file lists, with whether OwnHealth holds its bytes
-/// (`attached`), and the reads or VCF the run started from when the facts file names them.
-pub fn files_out(ds: &DatasetRow) -> Value {
+/// (`attached`), and the reads or VCF the run started from when the facts file names them. The sizes show only to a
+/// caller who may open the files (`opens`, #599).
+pub fn files_out(ds: &DatasetRow, opens: bool) -> Value {
+    let sized = |mut file: Value| {
+        if !opens && let Some(bytes) = file.get_mut("bytes") {
+            *bytes = Value::Null;
+        }
+        file
+    };
     let held = |role: &str| match role {
         "calls_vcf" => ds.vcf.is_some(),
         "gvcf" => ds.gvcf.is_some(),
@@ -1000,7 +1007,7 @@ pub fn files_out(ds: &DatasetRow) -> Value {
         .into_iter()
         .flatten()
         .map(|f| {
-            let mut f = f.clone();
+            let mut f = sized(f.clone());
             let attached = f
                 .get("attached")
                 .and_then(Value::as_bool)
@@ -1017,7 +1024,7 @@ pub fn files_out(ds: &DatasetRow) -> Value {
         "assay": ds.assay,
         "imported_at": py_isoformat_utc(&ds.imported_at),
         "files": files,
-        "inputs": ds.inputs.0.as_array().cloned().unwrap_or_default(),
+        "inputs": ds.inputs.0.as_array().into_iter().flatten().cloned().map(sized).collect::<Vec<_>>(),
     })
 }
 

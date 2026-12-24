@@ -721,7 +721,7 @@ async fn the_file_list_and_the_run_inputs_are_kept_as_paths() -> R {
 
     let datasets = ownhealth_genome::findings::current_datasets(&mut c, e.profile("alex"), None).await?;
     assert_eq!(datasets.len(), 1);
-    let out = ownhealth_genome::findings::files_out(&datasets[0]);
+    let out = ownhealth_genome::findings::files_out(&datasets[0], true);
     let files = out["files"].as_array().cloned().unwrap_or_default();
     let role = |r: &str| files.iter().find(|f| f["role"] == r).cloned().unwrap_or_default();
     assert_eq!(role("calls_vcf")["attached"], true);
@@ -776,7 +776,7 @@ async fn a_reimport_of_the_same_file_fills_in_where_its_files_live() -> R {
     let again = import_genome_facts(&mut c, &e.blobs, doc, &[], None).await?;
     assert_eq!(again.accepted, 0);
     let datasets = ownhealth_genome::findings::current_datasets(&mut c, alex, None).await?;
-    let out = ownhealth_genome::findings::files_out(&datasets[0]);
+    let out = ownhealth_genome::findings::files_out(&datasets[0], true);
     let roles: Vec<&str> = out["files"]
         .as_array()
         .into_iter()

@@ -553,6 +553,7 @@ async fn get_document(
     let doc = visible_document(&mut tx, &principal, document_id, None, false).await?;
     let open = super::review::shown_per_document(&mut tx, &doc.perm, &[document_id]).await?;
     let hide_card_rows = card_rows_hidden(&mut tx, &doc.row, &doc.perm).await?;
+    let opens = ownhealth_core::documents::file_opens(&mut tx, &doc.perm, document_id).await?;
     let pages: Vec<PgRow> = sqlx::query(
         "select page_no, width_pt, height_pt, text_layer_ok, flags from document_page where document_id = $1 \
          order by page_no",
@@ -583,10 +584,13 @@ async fn get_document(
         hide_card_rows,
     );
     out.insert("mime".into(), doc.row.get("mime").cloned().unwrap_or(Value::Null));
-    out.insert(
-        "size_bytes".into(),
-        doc.row.get("size_bytes").cloned().unwrap_or(Value::Null),
-    );
+    // the size tells of a file that the caller may not open (#599)
+    if opens {
+        out.insert(
+            "size_bytes".into(),
+            doc.row.get("size_bytes").cloned().unwrap_or(Value::Null),
+        );
+    }
     let pages_info = pages
         .iter()
         .map(|p| row_to_json(p).map(Value::Object))

@@ -2580,3 +2580,100 @@ async fn the_archive_of_an_adult_holds_the_withdrawals_that_the_app_lists() -> R
     }
     Ok(())
 }
+
+/// Issue 599: a reader who may not open a genome file gets neither its size nor a digest of it, in any place that
+/// tells of the file. One who may open it gets them all. The switch for sensitive results decides here.
+#[tokio::test]
+async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
+    const INPUT_BYTES: i64 = 7_654_321;
+    let e = env().await?;
+    let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+    let mut doc = synthetic::alex_facts();
+    doc["inputs"] = json!([{"kind": "cram", "path": "/made/up/sample.cram", "bytes": INPUT_BYTES}]);
+    let mut c = e.db.pool.acquire().await?;
+    let (file, _) = synthetic::seed_genome(&mut c, &e.rt.blobs, house, alex, &doc, &[], "facts.json", None).await?;
+    let (digest, size): (String, i64) =
+        sqlx::query_as("select encode(blob_sha256, 'hex'), size_bytes from document where id = $1")
+            .bind(file)
+            .fetch_one(&mut *c)
+            .await?;
+    let src: String =
+        sqlx::query_scalar("select src_id from genome_finding where profile_id = $1 and gene = 'CYP2C19'")
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+    // the entry that an upload writes
+    let mut entry = AuditEvent::new("user", "ui", "import");
+    entry.actor_id = Some(e.fam.user("alex"));
+    entry.profile_id = Some(alex);
+    entry.resource_type = Some("upload".into());
+    entry.resource_ids = Some(vec![digest.clone()]);
+    write_audit(&mut c, &entry).await?;
+    drop(c);
+
+    for opens in [true, false] {
+        sqlx::query("update profile set genome_sensitive_ui = $2, genome_sensitive_agents = $2 where id = $1")
+            .bind(alex)
+            .bind(opens)
+            .execute(&e.db.pool)
+            .await?;
+        let (status, details) = e.app("alex", None, &format!("/api/documents/{file}")).await?;
+        assert_eq!(status, StatusCode::OK, "{details}");
+        let (_, list) = e.app("alex", None, "/api/profiles/alex/documents").await?;
+        let (_, files) = e.app("alex", None, "/api/profiles/alex/genome/files").await?;
+        let (_, log) = e.app("alex", None, "/api/audit?profile=alex").await?;
+        let source = e.tool("get_source", json!({"src_id": src})).await?;
+        let archive = e.archive("alex").await?;
+        let rows = |name: &str| {
+            let name = format!("ownhealth/{name}.ndjson");
+            let of_table = archive.iter().filter(|(n, _)| *n == name);
+            of_table.flat_map(|(_, rows)| rows.clone()).collect::<Vec<_>>()
+        };
+        let uploads = |entries: &[Value]| {
+            let upload = entries.iter().filter(|r| r["resource_type"] == "upload");
+            upload.map(|r| r["resource_ids"].clone()).collect::<Vec<_>>()
+        };
+        let shown = |v: Value| if opens { v } else { Value::Null };
+        let logged = if opens { json!([digest]) } else { json!([]) };
+
+        assert_eq!(details["id"], json!(file));
+        assert_eq!(details["size_bytes"], shown(json!(size)), "details, opens {opens}");
+        assert_eq!(
+            source["data"]["document"]["sha256"],
+            shown(json!(digest)),
+            "source: {source}"
+        );
+        let input = &files["datasets"][0]["inputs"][0];
+        assert_eq!(input["path"], "/made/up/sample.cram", "{files}");
+        assert_eq!(input["bytes"], shown(json!(INPUT_BYTES)), "files, opens {opens}");
+        let entries = log["items"].as_array().cloned().unwrap_or_default();
+        assert_eq!(uploads(&entries), [logged.clone()], "log, opens {opens}");
+        assert_eq!(
+            uploads(&rows("audit_event")),
+            [logged],
+            "log of the archive, opens {opens}"
+        );
+        let datasets = rows("genome_dataset");
+        assert_eq!(datasets.len(), 1);
+        let digests = ["facts_sha256", "facts_blob", "vcf_blob"].map(|k| datasets[0].get(k).is_some());
+        assert_eq!(digests, [opens; 3], "dataset, opens {opens}: {}", datasets[0]);
+        assert_eq!(datasets[0]["inputs"][0]["path"], "/made/up/sample.cram");
+        assert_eq!(datasets[0]["inputs"][0]["bytes"], shown(json!(INPUT_BYTES)));
+
+        // and nowhere else in these answers
+        if !opens {
+            for (name, answer) in [
+                ("details", details.to_string()),
+                ("list", list.to_string()),
+                ("files", files.to_string()),
+                ("log", log.to_string()),
+                ("source", source.to_string()),
+                ("archive", format!("{archive:?}")),
+            ] {
+                assert!(!answer.contains(&digest), "a digest in: {name}");
+                assert!(!answer.contains(&INPUT_BYTES.to_string()), "a size in: {name}");
+            }
+        }
+    }
+    Ok(())
+}
