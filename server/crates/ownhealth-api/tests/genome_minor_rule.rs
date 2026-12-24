@@ -2674,6 +2674,14 @@ impl Files {
                 out.push((what.to_string(), self.named(&json!([status.as_u16(), said]))?));
             }
         }
+        if open.is_empty() {
+            let uri = format!("/api/review/{}/reject", self.alert());
+            for reason in ["", "  "] {
+                let (status, said) = self.e.app("alex", Some(json!({"reason": reason})), &uri).await?;
+                assert!(!status.is_success(), "{said}");
+                out.push(("no reason".into(), self.named(&json!([status.as_u16(), said]))?));
+            }
+        }
         Ok(out)
     }
 }
@@ -2681,7 +2689,7 @@ impl Files {
 /// The files, what happens to them, and the alert that the guardians read then.
 type Story = (&'static str, usize, &'static [Do], &'static [&'static str]);
 
-const STORIES: [Story; 13] = [
+const STORIES: [Story; 15] = [
     (
         "the file is retracted",
         1,
@@ -2716,6 +2724,18 @@ const STORIES: [Story; 13] = [
     (
         "rejected by hand before",
         1,
+        &[Do::Decide("reject"), Do::Retract(0)],
+        &["rejected file 0: by hand"],
+    ),
+    (
+        "dismissed by hand before, and another file shows it too",
+        2,
+        &[Do::Decide("dismiss"), Do::Retract(0)],
+        &["dismissed file 0: by hand"],
+    ),
+    (
+        "rejected by hand before, and another file shows it too",
+        2,
         &[Do::Decide("reject"), Do::Retract(0)],
         &["rejected file 0: by hand"],
     ),
@@ -2805,16 +2825,19 @@ async fn an_alert_ends_with_its_file_whatever_is_kept_back() -> R {
 }
 
 /// A guardian rejected the alert, its file was retracted, and the guardian takes the decision back. The answer is what
-/// the inbox shows from then on: dismissed with the file. With the file still there it is open again (#597).
+/// the inbox shows from then on: dismissed with the file, also when another file has the change, since a closed alert does
+/// not go on to that one. With the file still there it is open again (#597).
 #[tokio::test]
 async fn an_alert_that_opens_again_after_its_file_is_gone_says_that_it_is_dismissed() -> R {
     for kept_back in [None, Some(false), Some(true)] {
-        for (gone, says, inbox) in [
-            (true, "dismissed", "dismissed file 0: document retracted"),
-            (false, "open", "open file 0: -"),
+        for (shows, gone, says, inbox) in [
+            (1, true, "dismissed", "dismissed file 0: document retracted"),
+            (1, false, "open", "open file 0: -"),
+            (2, true, "dismissed", "dismissed file 0: document retracted"),
+            (2, false, "open", "open file 0: -"),
         ] {
-            let what = format!("{kept_back:?}, retracted {gone}");
-            let mut f = Files::new(1, kept_back).await?;
+            let what = format!("{kept_back:?}, {shows} files, retracted {gone}");
+            let mut f = Files::new(shows, kept_back).await?;
             f.step(Do::Decide("reject")).await?;
             if gone {
                 f.step(Do::Retract(0)).await?;
@@ -2850,9 +2873,17 @@ async fn an_alert_that_ended_for_the_guardians_is_open_when_the_person_is_of_age
 
 /// The file of an alert is retracted, and a new file of the person has the same change of the same release. The guardians
 /// get an alert for it, as if nothing was kept back: the one that ended does not stand for it, although it is on file as
-/// open (#597).
+/// open. That does not change when the first file is uploaded again, or when the file with the change that is kept back
+/// is retracted later (#597).
 #[tokio::test]
 async fn a_new_file_after_a_retraction_has_its_own_alert() -> R {
+    for again in [false, true] {
+        new_file_after_a_retraction(again).await?;
+    }
+    Ok(())
+}
+
+async fn new_file_after_a_retraction(again: bool) -> R {
     let mut read = Vec::new();
     for hidden in [false, true] {
         let e = env().await?;
@@ -2868,7 +2899,7 @@ async fn a_new_file_after_a_retraction_has_its_own_alert() -> R {
         };
         let first = file("FIRST", json!([dpyd("pgx", A)])).await?;
         let kept_back = if hidden { json!([dpyd("carrier", A)]) } else { json!([]) };
-        file("SECOND", kept_back).await?;
+        let second = file("SECOND", kept_back).await?;
         for (day, class) in [(1, "Benign"), (8, "Pathogenic")] {
             let release = weekly(e._dir.path(), day, &[("A", 900_040, class)])?;
             ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &release).await?;
@@ -2878,12 +2909,26 @@ async fn a_new_file_after_a_retraction_has_its_own_alert() -> R {
         let (status, said) = e.app("alex", Some(json!({"reason": "made up"})), &uri).await?;
         assert_eq!(status, StatusCode::OK, "{said}");
         assert_eq!(e.alerts("lucia").await?, Vec::<String>::new(), "hidden {hidden}");
+        if again {
+            assert_eq!(file("FIRST", json!([dpyd("pgx", A)])).await?, first);
+        }
         let third = file("THIRD", json!([dpyd("pgx", A)])).await?;
         let release = weekly(e._dir.path(), 8, &[("A", 900_040, "Pathogenic")])?;
         ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &release).await?;
         assert_eq!(e.alerts("lucia").await?, [CHANGED], "hidden {hidden}");
+        let told = compared(&e.told().await?);
         let mut lists = Vec::new();
-        for (status, document) in [("open", third), ("dismissed", first)] {
+        for (status, document, retract) in [
+            ("open", third, false),
+            ("dismissed", first, false),
+            ("open", third, true),
+            ("dismissed", first, false),
+        ] {
+            if retract {
+                let uri = format!("/api/documents/{second}/retract");
+                let (status, said) = e.app("alex", Some(json!({"reason": "made up"})), &uri).await?;
+                assert_eq!(status, StatusCode::OK, "{said}");
+            }
             let uri = format!("/api/review?status={status}&profile=lucia&kind=genome_reinterpretation");
             let (_, list) = e.app("alex", None, &uri).await?;
             assert_eq!(
@@ -2898,7 +2943,7 @@ async fn a_new_file_after_a_retraction_has_its_own_alert() -> R {
             );
             lists.push(stored_words(list));
         }
-        read.push((lists, compared(&e.told().await?)));
+        read.push((lists, told));
     }
     assert_eq!(read[0].0, read[1].0);
     let differ: Vec<String> = read[0]
@@ -2932,6 +2977,71 @@ async fn no_open_alert_rests_on_a_file_that_is_retracted() -> R {
             .execute(&f.e.db.pool)
             .await?;
         assert_eq!(f.inbox("").await?, ["open file 1: -"], "{kept_back:?}, two files");
+        // it ended with the file, and the log of that is not there
+        let mut f = Files::new(1, kept_back).await?;
+        f.step(Do::Retract(0)).await?;
+        assert_eq!(
+            f.inbox("").await?,
+            ["dismissed file 0: document retracted"],
+            "{kept_back:?}"
+        );
+        let mut tx = f.e.db.pool.begin().await?;
+        for sql in [
+            "set local session_replication_role = replica",
+            "delete from audit_event where tool = 'POST /api/documents/{id}/retract'",
+        ] {
+            sqlx::query(sql).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        assert_eq!(f.inbox("").await?, Vec::<String>::new(), "{kept_back:?}, no log");
     }
+    Ok(())
+}
+
+/// A guardian accepts the alert while its file is being retracted, so the decision waits. The answer is the one for an
+/// alert that is dismissed, whatever is kept back (#597).
+#[tokio::test]
+async fn a_decision_that_waits_for_a_retraction_answers_that_the_alert_is_dismissed() -> R {
+    let mut answers = Vec::new();
+    for kept_back in [None, Some(false), Some(true)] {
+        let f = Files::new(1, kept_back).await?;
+        let alex = Principal::session(f.e.fam.user("alex"), f.e.fam.household_id);
+        let mut writer = f.e.db.pool.begin().await?;
+        ownhealth_api::routes::documents::retract_document(&mut writer, &alex, f.files[0], "made up")
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *writer)
+            .await?;
+        let uri = format!("/api/review/{}/accept", f.alert());
+        let retracting = async {
+            for _ in 0..200 {
+                let waits: bool = sqlx::query_scalar(
+                    "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                     and $1 = any(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(&f.e.db.pool)
+                .await?;
+                if waits {
+                    writer.commit().await?;
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            anyhow::bail!("the decision never waited")
+        };
+        let (said, retracted) = tokio::join!(f.e.app("alex", Some(json!({})), &uri), retracting);
+        retracted?;
+        let (status, said) = said?;
+        assert!(!status.is_success(), "{kept_back:?}: {said}");
+        assert!(
+            said.to_string().contains("is dismissed, not open"),
+            "{kept_back:?}: {said}"
+        );
+        answers.push((status, f.named(&said)?));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0], answers[2]);
     Ok(())
 }

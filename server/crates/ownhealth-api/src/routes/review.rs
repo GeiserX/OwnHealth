@@ -1293,6 +1293,8 @@ async fn accept(
         found
     };
     let item = check(&mut tx, principal, found, ReviewAccess::Accept).await?;
+    // the file of an alert can have been retracted while this waited for the locks
+    still_stands(&mut tx, principal, &item, "open").await?;
     if item.kind == review::MCP_CHANGE_KIND {
         let mut apply = (*tx).begin().await?;
         let result =
@@ -1442,7 +1444,11 @@ async fn reject(
     e.done()?;
     let reason = reason.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
-    let item = lock_changeable_item(&mut tx, principal, item_id, Some("open")).await?;
+    let item = lock_changeable_item(&mut tx, principal, item_id, None).await?;
+    // a missing reason is the first thing `reject` refuses, whatever the state of the item
+    if !reason.trim().is_empty() {
+        still_stands(&mut tx, principal, &item, "open").await?;
+    }
     review::reject(&mut tx, item_id, principal.user_id.unwrap_or_default(), &reason).await?;
     audit(&mut tx, principal, &item, "review_reject").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;

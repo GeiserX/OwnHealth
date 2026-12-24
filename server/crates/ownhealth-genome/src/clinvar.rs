@@ -2482,17 +2482,17 @@ impl GuardianEvent {
     }
 }
 
-/// The change of `events` that the alert raised at `raised` tells a guardian of: the last file it stood for. `decided` is
-/// the day a person closed it. The alert starts at the first change that shows, and moves on as an alert of these
+/// A time in which an alert was closed by a person, from the decision until it was opened again.
+type Closed = (DateTime<Utc>, Option<DateTime<Utc>>);
+
+/// The change of `events` that the alert raised at `raised` tells a guardian of: the last file it stood for. While it is
+/// `closed`, it stays with its file. The alert starts at the first change that shows, and moves on as an alert of these
 /// changes alone does ([`hand_over_alerts`]): to a genome file found after a chip while it is open, and to another
 /// current file when its own is retracted. If there is none, it ended with that file.
 ///
 /// Only changes that show are in `events`, so nothing here tells whether another one is kept back.
-fn told_to_guardians(
-    events: &[GuardianEvent],
-    raised: DateTime<Utc>,
-    decided: Option<DateTime<Utc>>,
-) -> Option<&GuardianEvent> {
+fn told_to_guardians(events: &[GuardianEvent], raised: DateTime<Utc>, closed: &[Closed]) -> Option<&GuardianEvent> {
+    let open = |t: DateTime<Utc>| !closed.iter().any(|(from, to)| *from <= t && to.is_none_or(|to| t < to));
     // an earlier change that shows had an alert of its own, which ended
     let mut at = events
         .iter()
@@ -2506,13 +2506,15 @@ fn told_to_guardians(
             && let Some(confirmed) = events
                 .iter()
                 .filter(|e| !e.event.unconfirmed && e.event.created_at > since)
-                .filter(|e| before_end(e.event.created_at) && decided.is_none_or(|d| e.event.created_at < d))
+                .filter(|e| before_end(e.event.created_at) && open(e.event.created_at))
                 .min_by_key(|e| e.order())
         {
             (at, since) = (confirmed, confirmed.event.created_at);
             continue;
         }
-        let Some(end) = end else { return Some(at) };
+        let Some(end) = end.filter(|end| open(*end)) else {
+            return Some(at);
+        };
         let stands = |t: Option<DateTime<Utc>>| t.is_none_or(|t| t > end);
         let next = events
             .iter()
@@ -2551,30 +2553,66 @@ async fn guardian_events(conn: &mut PgConnection, item: &ReviewItem, person: Uui
     .await?)
 }
 
+/// When a person had closed `item`. The log has each time that it was rejected and opened again. The item itself has the
+/// decision that stands.
+async fn closed_times(conn: &mut PgConnection, item: &ReviewItem, person: Uuid) -> Result<Vec<Closed>> {
+    let logged: Vec<(DateTime<Utc>, bool)> = sqlx::query_as(
+        "select ts, action = 'review_reject' from audit_event where profile_id = $1 and ts >= $2 and tool = 'review' \
+         and action in ('review_reject', 'review_reopen') and resource_ids = array[$3::text] order by ts, id",
+    )
+    .bind(person)
+    .bind(item.created_at)
+    .bind(item.id.to_string())
+    .fetch_all(conn)
+    .await?;
+    let mut closed: Vec<Closed> = Vec::new();
+    for (at, rejected) in logged {
+        match closed.last_mut() {
+            Some((_, to @ None)) if !rejected => *to = Some(at),
+            _ if rejected => closed.push((at, None)),
+            _ => {}
+        }
+    }
+    if item.status != "open" {
+        closed.extend(item.decided_at.map(|at| (at, None)));
+    }
+    Ok(closed)
+}
+
 /// The change that `item` tells a guardian of: its own if that one shows, else the one an alert of the changes that show
 /// would tell of. None if there is none, so the alert does not show.
 async fn guardian_event(conn: &mut PgConnection, item: &ReviewItem, person: Uuid) -> Result<Option<GuardianEvent>> {
     let mut events = guardian_events(&mut *conn, item, person).await?;
-    // A file is retracted, and no log says when: nothing says how its alert ended, so an open one does not tell of it.
-    // One that was decided since then stands as it is.
+    // A file is retracted, and no log says when: nothing says how its alert ended, so one that is open or that ended
+    // with the file does not tell of it. One that a person decided stands as it is.
+    let unlogged = |e: &GuardianEvent| e.retracted && e.retracted_at.is_none();
     if item.status == "open" {
-        events.retain(|e| !e.retracted || e.retracted_at.is_some());
+        events.retain(|e| !unlogged(e));
+    } else if item.decision_reason.as_deref() == Some(RETRACTED)
+        && events.iter().any(|e| Some(e.event.id) == item.ref_id && unlogged(e))
+    {
+        return Ok(None);
     }
     if let Some(own) = events.iter().position(|e| Some(e.event.id) == item.ref_id) {
         return Ok(Some(events.swap_remove(own)));
     }
-    let decided = item.decided_at.filter(|_| item.status != "open");
-    Ok(told_to_guardians(&events, item.created_at, decided).cloned())
+    // with one change there is no other file to go on to
+    let closed = if events.len() > 1 {
+        closed_times(&mut *conn, item, person).await?
+    } else {
+        Vec::new()
+    };
+    Ok(told_to_guardians(&events, item.created_at, &closed).cloned())
 }
 
 /// Whether the alert `item` ended for the guardians of this minor, because the file it told them of was retracted. It can
-/// be on file as open, for a change that is kept back.
+/// be on file as open, for a change that is kept back. It stays ended when the same file is uploaded again.
 async fn ended_for_guardians(conn: &mut PgConnection, item: Uuid, person: &Profile) -> Result<bool> {
     let Some(item) = get_item(&mut *conn, item).await? else {
         return Ok(true);
     };
     let told = guardian_event(&mut *conn, &item, person.id).await?;
-    Ok(told.is_some_and(|told| told.retracted))
+    Ok(told.is_some_and(|told| told.retracted || told.retracted_at.is_some()))
 }
 
 /// A ClinVar alert as a reader of `profile` may have it, or None when the alert does not
@@ -2689,6 +2727,7 @@ fn with_end(mut shown: ShownAlert, ended: Option<(DateTime<Utc>, Option<Uuid>)>)
 /// alerted event of the same change (same profile, VariationID and release) in another current
 /// dataset of the person whose file stands, a genome file before a chip, then the oldest. For a minor, a change
 /// that shows comes before one that is kept back, so the alert moves to the change that [`alert_shown`] tells of.
+/// An alert that ended for the guardians never moves to a change that shows: that one has an alert of its own.
 /// The alert keeps standing while a file still shows the change. If only a change that is kept back is left, the
 /// guardians read that the alert ended here, and it stands on for the day the person is of age. Returns the items moved; the caller dismisses
 /// the rest.
@@ -2720,7 +2759,8 @@ pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Res
              join genome_event g2 on g2.profile_id = g.profile_id and g2.variation_id = g.variation_id \
              and g2.release_to = g.release_to and g2.alerted and g2.id <> g.id \
              join genome_dataset d2 on d2.id = g2.dataset_id \
-             where r.id = $1 and (g2.id = $4 or $4 is null and d2.status = 'current') \
+             where r.id = $1 and (g2.id = $4 or $4 is null and d2.status = 'current' \
+             and (not $3 or g2.sensitive or g2.adult_onset or g2.carrier)) \
              and d2.document_id is distinct from $2 and not exists (select 1 from document doc where doc.id = d2.document_id and doc.status = 'retracted') \
              order by {}, $3 and (g2.sensitive or g2.adult_onset or g2.carrier), \
              d2.assay in ('chip', 'chip_imputed'), g2.created_at, g2.id limit 1",
@@ -2768,7 +2808,8 @@ async fn stands_for_guardians(
             e.retracted_at = e.retracted_at.or(Some(now));
         }
     }
-    let told = told_to_guardians(&events, item.created_at, None);
+    let closed = closed_times(&mut *conn, item, person).await?;
+    let told = told_to_guardians(&events, item.created_at, &closed);
     Ok(told
         .filter(|told| told.retracted_at.is_none())
         .map(|told| told.event.id))
@@ -2996,7 +3037,7 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) % sides
         };
-        let (mut moved, mut ended, mut second) = (0, 0, 0);
+        let (mut moved, mut ended, mut second, mut stayed) = (0, 0, 0, 0);
         for _ in 0..20_000 {
             // each file has its change on one day, and can be replaced and retracted later; no two things on one day
             let mut free: Vec<i64> = (1..=16).collect();
@@ -3028,9 +3069,23 @@ mod tests {
                     retracted: retracted_at.is_some(),
                 });
             }
+            // the first alert can be rejected in the evening of one day and opened again in the evening of a later one
+            let evening = |n: i64| day(n) + chrono::TimeDelta::hours(12);
+            let from = i64::try_from(1 + dice(30)).unwrap_or(0);
+            let to = from + i64::try_from(1 + dice(6)).unwrap_or(0);
+            let mut closed: Vec<Closed> = Vec::new();
             // (the day before which it can have been raised, the day it was raised, its change, open)
             let mut alerts: Vec<(DateTime<Utc>, DateTime<Utc>, usize, bool)> = Vec::new();
-            for today in (1..=16).map(day) {
+            for number in 1..=16 {
+                let today = day(number);
+                if !closed.is_empty() && number == to + 1 {
+                    alerts[0].3 = true;
+                    closed[0].1 = Some(evening(to));
+                }
+                if number == from + 1 && alerts.first().is_some_and(|a| a.3) {
+                    alerts[0].3 = false;
+                    closed.push((evening(from), None));
+                }
                 for (n, e) in events.iter().enumerate() {
                     let gone = |n: usize| events[n].retracted_at.is_some_and(|t| t <= today);
                     if e.event.created_at == today {
@@ -3047,6 +3102,7 @@ mod tests {
                         }
                     }
                     if e.retracted_at == Some(today) {
+                        stayed += usize::from(alerts.first().is_some_and(|a| a.2 == n && !a.3) && !closed.is_empty());
                         for alert in alerts.iter_mut().filter(|a| a.2 == n && a.3) {
                             let next = events.iter().enumerate().filter(|(n, o)| {
                                 o.event.created_at < today && !gone(*n) && o.superseded_at.is_none_or(|t| t > today)
@@ -3060,13 +3116,21 @@ mod tests {
                 }
             }
             second += usize::from(alerts.len() > 1);
-            for (after, raised, change, _) in &alerts {
+            for (n, (after, raised, change, _)) in alerts.iter().enumerate() {
+                let closed = if n == 0 { closed.as_slice() } else { &[] };
                 for raised in [*after, *raised] {
-                    let told = told_to_guardians(&events, raised, None).map(|e| e.event.id);
-                    assert_eq!(told, Some(events[*change].event.id), "raised {raised}: {events:#?}");
+                    let told = told_to_guardians(&events, raised, closed).map(|e| e.event.id);
+                    assert_eq!(
+                        told,
+                        Some(events[*change].event.id),
+                        "raised {raised}, closed {closed:?}: {events:#?}"
+                    );
                 }
             }
         }
-        assert!(moved > 1000 && ended > 1000 && second > 100, "{moved} {ended} {second}");
+        assert!(
+            moved > 1000 && ended > 1000 && second > 100 && stayed > 100,
+            "{moved} {ended} {second} {stayed}"
+        );
     }
 }
