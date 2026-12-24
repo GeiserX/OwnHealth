@@ -2573,6 +2573,8 @@ export const it: Table = {
 	gen_prs_low_variant_match: "il punteggio ha trovato meno del 75 % delle sue varianti",
 	gen_prs_ancestry_outside_evaluation: "origine al di fuori dei gruppi in cui il punteggio è stato validato",
 	gen_chip_note: "Risultato da chip non confermato. I risultati da chip delle varianti comuni di solito reggono, ma delle varianti patogenetiche molto rare solo circa il {pct} % era reale (UK Biobank, PMID 33589468).",
+	gen_hla_says: "Che cosa dice il file del genoma",
+	gen_hla_none: "Il file non spiega che cosa significa questo risultato.",
 	gen_phase_note: "Il file riporta un'altra variante patogenetica o probabilmente patogenetica in questo gene. Non si sa se si trovino entrambe sulla stessa copia del gene o su copie diverse.",
 	gen_lim_chip: "Chip: i risultati patogenetici rari non sono confermati (solo circa il 16 % dei risultati da chip molto rari era reale nella UK Biobank, PMID 33589468) e un risultato negativo non è rassicurante.",
 	gen_stale_steps: "OwnGenome ricalcola questi risultati con bin/og recheck --sample <name> --rerun, che riesegue questi passaggi:",

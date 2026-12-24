@@ -2573,6 +2573,8 @@ export const pt: Table = {
 	gen_prs_low_variant_match: "a pontuação encontrou menos de 75 % das suas variantes",
 	gen_prs_ancestry_outside_evaluation: "ascendência fora dos grupos em que a pontuação foi validada",
 	gen_chip_note: "Resultado de chip sem confirmação. Nos chips, as variantes comuns costumam confirmar-se, mas das variantes patogénicas muito raras só cerca de {pct} % eram reais (UK Biobank, PMID 33589468).",
+	gen_hla_says: "O que diz o ficheiro do genoma",
+	gen_hla_none: "O ficheiro não explica o que este resultado significa.",
 	gen_phase_note: "O ficheiro indica outra variante patogénica ou provavelmente patogénica neste gene. Não se sabe se ambas estão na mesma cópia do gene ou em cópias diferentes.",
 	gen_lim_chip: "Chip: as variantes patogénicas raras não estão confirmadas (só cerca de 16 % das variantes muito raras dos chips eram reais no UK Biobank, PMID 33589468) e um resultado negativo não tranquiliza.",
 	gen_stale_steps: "O OwnGenome obtém de novo estes resultados com bin/og recheck --sample <name> --rerun, que volta a correr estes passos:",
