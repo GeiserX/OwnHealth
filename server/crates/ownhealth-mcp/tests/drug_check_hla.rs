@@ -274,3 +274,73 @@ async fn page_and_agent_agree(drug: &str, files: [&Value; 2], note: &str) -> R {
     }
     Ok(())
 }
+
+/// The drug check reads the genome at the instant the agent asks for, as the source rule does. Between a withdrawal
+/// and a restore on one day, the withdrawn result is in no part of the answer: the list of parts that were not
+/// assessed cites no source, so nothing could take its phenotype out afterwards (#623).
+#[tokio::test]
+async fn an_agent_reads_no_word_of_a_result_withdrawn_at_that_instant() -> R {
+    let w = world().await?;
+    let mut c = w.conn().await?;
+    let pid = w.pid("alex");
+    // no CPIC row for phenytoin has this score, so the check names the gene and its phenotype in a sentence
+    let odd = pgx("CYP2C9", "*1/*3", "Intermediate Metabolizer", Some(0.7), "high");
+    let imported = "2026-06-01T08:00:00Z".parse()?;
+    for (n, fact) in [&hla("HLA-B*15:02", true), &odd].into_iter().enumerate() {
+        let mut doc = synthetic::sam_facts();
+        doc["subject"]["sample_id"] = json!(format!("HM-DAY-{n}"));
+        doc["facts"] = json!([fact]);
+        let (blobs, home) = (&w.rt.blobs, w.family.household_id);
+        synthetic::seed_genome(&mut c, blobs, home, pid, &doc, &[], "genome-facts.json", Some(imported)).await?;
+    }
+    let src: String = sqlx::query_scalar(
+        "select src_id from genome_finding where profile_id = $1 and fact_id = $2 and gene = 'CYP2C9'",
+    )
+    .bind(pid)
+    .bind(odd["id"].as_str())
+    .fetch_one(&mut *c)
+    .await?;
+    sqlx::query(
+        "insert into genome_finding_withdrawal (profile_id, fact_id, reason, withdrawn_at, restored_at) \
+         values ($1, $2, 'Synthetic', '2026-06-10T10:00:00Z', '2026-06-10T14:00:00Z')",
+    )
+    .bind(pid)
+    .bind(odd["id"].as_str())
+    .execute(&mut *c)
+    .await?;
+    drop(c);
+    let agent = w.connect_real(&w.tok().await?).await?;
+    for (at, on_file) in [
+        ("2026-06-09T12:00:00Z", true),
+        ("2026-06-10T09:00:00Z", true),
+        ("2026-06-10T12:00:00Z", false),
+        ("2026-06-10T15:00:00Z", true),
+    ] {
+        let env = agent
+            .call_tool(
+                "check_drug",
+                json!({"profile": "alex", "drug": "phenytoin", "as_of": at}),
+            )
+            .await?
+            .ok();
+        assert!(
+            env["data"]["guidance"].as_array().is_some_and(|g| !g.is_empty()),
+            "{at}: the HLA-B warning stays: {env}"
+        );
+        assert_eq!(
+            env["data"].to_string().contains(&src),
+            on_file,
+            "{at}, the source: {env}"
+        );
+        let says = env["not_assessed"].to_string();
+        let named =
+            says.contains("CYP2C9: no CPIC recommendation text in the snapshot matches Intermediate Metabolizer");
+        assert_eq!(named, on_file, "{at}, the sentence: {says}");
+        assert_eq!(
+            env.to_string().contains("Intermediate Metabolizer"),
+            on_file,
+            "{at}: {env}"
+        );
+    }
+    Ok(())
+}
