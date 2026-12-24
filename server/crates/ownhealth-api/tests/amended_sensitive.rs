@@ -161,3 +161,183 @@ async fn i618_an_accepted_update_from_the_source_keeps_the_label() -> R {
     }
     Ok(())
 }
+
+/// Stores a sensitive LDL result of 97 for Carmen, as a person entered it, with what `extra` says of it.
+async fn labelled(a: &App, extra: serde_json::Value) -> anyhow::Result<Uuid> {
+    let mut row = json!({"sensitivity": ["mental_health"]});
+    if let (Some(row), serde_json::Value::Object(extra)) = (row.as_object_mut(), extra) {
+        row.extend(extra);
+    }
+    let mut c = a.conn().await?;
+    let row = lane_i::obs(a.family.profile("carmen"), "97", row);
+    let src = SrcRef::New(lane_i::manual_src());
+    Ok(commit_observation(&mut c, &row, &src, CommitOptions::new("person"))
+        .await?
+        .id)
+}
+
+/// The one current result is a new version of `old`, holds `value` and keeps the label, and a reader of ordinary
+/// results is not shown it.
+async fn assert_still_sensitive(a: &App, old: Uuid, value: &str) -> R {
+    assert_eq!(
+        current(a).await?,
+        [(value.to_string(), vec!["mental_health".to_string()])]
+    );
+    let replaced: String = sqlx::query_scalar("select status from observation where id = $1")
+        .bind(old)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(replaced, "superseded");
+    for (reader, shown) in [(&LAB_READER[..], false), (&SENSITIVE_READER[..], true)] {
+        alex_on_carmen(a, reader).await?;
+        let (_, results) = a.get("alex", "/profiles/carmen/observations").await?;
+        let listed = results["items"].as_array().map_or(0, Vec::len);
+        assert_eq!(listed, usize::from(shown), "{reader:?}: {results}");
+    }
+    Ok(())
+}
+
+/// A correction by hand keeps the label.
+#[tokio::test]
+async fn i618_a_manual_correction_keeps_the_label() -> R {
+    let a = app().await?;
+    let old = labelled(&a, json!({})).await?;
+    alex_on_carmen(&a, &SENSITIVE_READER).await?;
+    let body = json!({"name": "Colesterol LDL", "value": "98", "unit": "mg/dL", "date": "2026-09-14",
+                      "corrects": old, "reason": "typo"});
+    let (status, body) = a
+        .post("alex", "/profiles/carmen/manual-observations", Some(body))
+        .await?;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_still_sensitive(&a, old, "98").await
+}
+
+/// A re-derivation keeps the label.
+#[tokio::test]
+async fn i618_a_rederivation_keeps_the_label() -> R {
+    let a = app().await?;
+    // an older version filed the result in another group
+    let old = labelled(&a, json!({"alias_group": "ldl_legacy"})).await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let changed = ownhealth_normalize::rederive(&mut tx, Some(a.family.profile("carmen")), None).await?;
+    tx.commit().await?;
+    assert_eq!(changed, 1);
+    assert_still_sensitive(&a, old, "97").await
+}
+
+/// Imports a FHIR file that holds one ferritin result of Carmen's, always under the same id.
+async fn fhir_file(a: &App, value: u32, meta: serde_json::Value) -> anyhow::Result<(i64, i64)> {
+    ownhealth_ingest_structured::register();
+    let carmen = a.family.profile("carmen");
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"resource": {"resourceType": "Patient", "id": "person", "birthDate": "1955-01-30",
+                      "name": [{"family": "Ortega", "given": ["Carmen"]}]}},
+        {"resource": {"resourceType": "Observation", "id": "ferritin", "status": "final", "meta": meta,
+            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                                      "code": "laboratory"}]}],
+            "subject": {"reference": "Patient/person"},
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2276-4", "display": "Ferritin"}]},
+            "effectiveDateTime": "2026-05-05T09:00:00Z",
+            "valueQuantity": {"value": value, "unit": "ng/mL", "code": "ng/mL",
+                              "system": "http://unitsofmeasure.org"}}},
+    ]});
+    let bytes = serde_json::to_vec(&bundle)?;
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), &bytes)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let new = NewDocument::upload(
+        a.family.household_id,
+        Some(carmen),
+        &sha,
+        "application/fhir+json",
+        bytes.len() as i64,
+    );
+    let doc = create_document(&mut tx, &new).await?.id;
+    let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &a.rt.blobs, doc).await?;
+    tx.commit().await?;
+    Ok((summary.accepted, summary.queued))
+}
+
+/// A changed resource from the same issuer that comes without its security label keeps it once accepted.
+#[tokio::test]
+async fn i618_a_replaced_fhir_resource_keeps_the_label() -> R {
+    let a = app().await?;
+    let label = json!({"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "PSY"}]});
+    assert_eq!(fhir_file(&a, 150, label).await?, (1, 0));
+    let old: Uuid = sqlx::query_scalar("select id from observation where status = 'current'")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(fhir_file(&a, 160, json!({})).await?, (0, 1));
+    let item: Uuid = sqlx::query_scalar("select id from review_item where payload->>'supersedes' = $1")
+        .bind(old.to_string())
+        .fetch_one(&a.rt.pool)
+        .await?;
+    alex_on_carmen(&a, &SENSITIVE_READER).await?;
+    let (status, body) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_still_sensitive(&a, old, "160").await
+}
+
+/// The data an agent of Alex's gets from the tool `name`.
+async fn agent(a: &App, token: &str, name: &str, arguments: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    use tower::ServiceExt as _;
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments,
+                   "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                             "io.modelcontextprotocol/clientCapabilities": {}}}});
+    let req = http::Request::post("/mcp")
+        .header("host", "127.0.0.1:8080")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("authorization", format!("Bearer {token}"))
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", name)
+        .body(axum::body::Body::from(body.to_string()))?;
+    let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+    let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 24).await?)?;
+    anyhow::ensure!(body["result"]["isError"] == json!(false), "{name}: {body}");
+    Ok(body["result"]["structuredContent"]["data"].clone())
+}
+
+/// A correction an agent proposes keeps the label once a person approves it.
+#[tokio::test]
+async fn i618_an_approved_proposal_of_an_agent_keeps_the_label() -> R {
+    let a = app().await?;
+    let old = labelled(&a, json!({})).await?;
+    let scopes = [&SENSITIVE_READER[..], &["write:propose"]].concat();
+    alex_on_carmen(&a, &scopes).await?;
+    let mut c = a.conn().await?;
+    let token = ownhealth_auth::tokens::create_token(
+        &mut c,
+        &ownhealth_auth::tokens::TokenIn {
+            user_id: a.family.user("alex"),
+            label: "synthetic-proposer",
+            profile_ids: vec![a.family.profile("carmen")],
+            scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
+            default_profile: None,
+            days: 30,
+            identity_mode: "full",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?
+    .plaintext;
+    drop(c);
+    let wanted = json!({"profile": "carmen", "kind": "observation", "id": old});
+    let listed = agent(&a, &token, "list_records", wanted).await?;
+    let proposal = json!({
+        "profile": "carmen", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
+        "target": {"id": old, "version": listed["records"][0]["version"]},
+        "reason": "Synthetic correction", "fields": {"value": "98"},
+    });
+    let queued = agent(&a, &token, "propose_change", proposal).await?;
+    let item: Uuid = serde_json::from_value(queued["proposal_id"].clone())?;
+    let (status, body) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_still_sensitive(&a, old, "98").await
+}
