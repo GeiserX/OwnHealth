@@ -318,7 +318,7 @@ impl Env {
             profile_id: Some(self.fam.profile(slug)),
             rows_out: Some(4),
             withheld: Some(withheld),
-            ..AuditEvent::new("user", via, "read")
+            ..AuditEvent::new(if via == "mcp" { "token" } else { "user" }, via, "read")
         };
         let page = AuditEvent {
             resource_type: Some("genome_finding".into()),
@@ -1070,6 +1070,21 @@ async fn an_agent_reads_row_counts_only_for_its_own_calls() -> R {
     };
     let mut c = e.db.pool.acquire().await?;
     write_audit(&mut c, &other).await?;
+    // a person's decision on what this agent proposed
+    let token: Uuid = sqlx::query_scalar("select id from api_token limit 1")
+        .fetch_one(&mut *c)
+        .await?;
+    let decision = AuditEvent {
+        token_id: Some(token),
+        tool: Some("made-up decision".into()),
+        rows_out: Some(9),
+        ..AuditEvent {
+            actor_kind: "user".into(),
+            via: "ui".into(),
+            ..other.clone()
+        }
+    };
+    write_audit(&mut c, &decision).await?;
     drop(c);
     let log = e.log("alex").await?;
     let told = |at: usize, tool: &str| -> Vec<(Value, Value)> {
@@ -1088,6 +1103,8 @@ async fn an_agent_reads_row_counts_only_for_its_own_calls() -> R {
     assert_eq!(told(2, EXPORT), [nothing(), nothing()]);
     assert_eq!(told(0, genome)[0].0, 3);
     assert_eq!(told(2, genome), [nothing()]);
+    assert_eq!(told(0, "made-up decision")[0].0, 9);
+    assert_eq!(told(2, "made-up decision"), [nothing()]);
     // the newest first
     let own = (
         json!(4),

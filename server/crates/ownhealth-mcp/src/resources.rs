@@ -310,9 +310,10 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission, token: Option<Uu
     let aom = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
     let minor = perm.profile.is_minor(ownhealth_core::access::today(), aom);
     // a trace of the cycle history shows only to a token that reads it on this profile
+    // a person's decision on a proposal has the token of the agent that sent it, and is no call of that agent
     let sql = format!(
-        "select coalesce(token_id = $3, false), ts, actor_kind, client, via, action, tool, result_kind, rows_out, \
-         withheld, resource_type from {} \
+        "select coalesce(actor_kind = 'token' and token_id = $3, false), ts, actor_kind, client, via, action, tool, \
+         result_kind, rows_out, withheld, resource_type from {} \
          where profile_id = $1 and ts > now() - interval '30 days' order by id desc limit 200",
         ownhealth_core::cycle_reach::audit_rows_sql("e", "$2")
     );
