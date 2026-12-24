@@ -1,6 +1,6 @@
 name: CI
 
-# Scratch only: what the unchanged code does for #612.
+# Scratch only: the green proof of #612, on its car commit.
 on:
   workflow_dispatch:
 
@@ -22,8 +22,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: measure-612-unchanged
-            car: 301f7770df5ee8fbe47e71aeec674f115c42a196
+          - name: green-612
+            car: 18d74ffaec45fc0fc532a82eee02fed2391e8c18
+            run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite --test provider_policy --test minimal_leaks --test egress_accounting --test protocol --test access
+          - name: red-612
+            car: 98e2292627c907a526a14f2a0bdf402c968ff399
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite
     runs-on: ubuntu-latest
     timeout-minutes: 60
