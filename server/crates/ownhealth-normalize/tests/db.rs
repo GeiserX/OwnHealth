@@ -3969,6 +3969,67 @@ async fn a_malformed_lost_rederivation_does_not_stop_the_others() -> R {
     Ok(())
 }
 
+/// Issue 584: the server stopped while a re-derivation ran for the last time. The start finds the job
+/// still running and queues the profile again; the reaper marks it dead only later. No later start
+/// queues it once more, and a job with attempts left needs no other.
+#[tokio::test]
+async fn a_rederivation_left_running_on_its_last_attempt_is_queued_again_at_start() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let sam = family(&mut c).await?.profile("sam");
+    let identity = format!("normalize.rederive:identity:{sam}");
+    let version = format!("normalize.rederive:{}:{sam}", derivation_version());
+    let mut queued = Vec::new();
+    for (case, key, attempts, lease) in [
+        ("lease over", Some(&identity), 5, -60),
+        ("lease not over", Some(&identity), 5, 240),
+        ("no key", None, 5, 240),
+        ("of a version", Some(&version), 5, 240),
+        ("attempts left", Some(&identity), 4, 240),
+    ] {
+        sqlx::query("delete from job").execute(&mut *c).await?;
+        let job = past_job(&mut c, sam, key.map(String::as_str), "running", 30, None).await?;
+        let lock = "update job set attempts = $2, max_attempts = 5, locked_by = 'stopped', \
+                    locked_until = now() + make_interval(secs => $3) where id = $1";
+        sqlx::query(lock)
+            .bind(job)
+            .bind(attempts)
+            .bind(f64::from(lease))
+            .execute(&mut *c)
+            .await?;
+        let start = enqueue_outdated(&mut c).await?;
+        sqlx::query(lock)
+            .bind(job)
+            .bind(attempts)
+            .bind(-1.0)
+            .execute(&mut *c)
+            .await?;
+        assert_eq!(ownhealth_core::jobs::reap_expired(&db.pool).await?, 1, "{case}");
+        let state: String = sqlx::query_scalar("select state from job where id = $1")
+            .bind(job)
+            .fetch_one(&mut *c)
+            .await?;
+        let waiting = enqueue_outdated(&mut c).await?;
+        sqlx::query("update job set state = 'done', finished_at = now() where state = 'queued'")
+            .execute(&mut *c)
+            .await?;
+        let ran = enqueue_outdated(&mut c).await?;
+        queued.push((case, start, state, waiting, ran));
+    }
+    let dead = || "dead".to_string();
+    assert_eq!(
+        queued,
+        [
+            ("lease over", 1, dead(), 0, 0),
+            ("lease not over", 1, dead(), 0, 0),
+            ("no key", 1, dead(), 0, 0),
+            ("of a version", 1, dead(), 0, 0),
+            ("attempts left", 0, "queued".to_string(), 0, 0),
+        ]
+    );
+    Ok(())
+}
+
 /// Issue 391: a start after an upgrade queues one re-derivation per profile whose rows an earlier
 /// version derived, and only once per version: a row the job leaves unchanged keeps its old
 /// version, and its job keeps later starts from queueing the profile again.
