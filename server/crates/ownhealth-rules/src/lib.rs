@@ -267,7 +267,7 @@ pub async fn build_state_without(
 }
 
 /// The wearable metrics the rules and the calculators read for `as_of`, and the days they read them from.
-pub fn wearable_reads(as_of: NaiveDate) -> Result<(Vec<String>, (DateTime<Utc>, DateTime<Utc>))> {
+pub fn wearable_reads(as_of: NaiveDate) -> Result<(Vec<String>, DateTime<Utc>, DateTime<Utc>)> {
     let mut metrics: Vec<String> = load_pack()?
         .systems
         .iter()
@@ -279,7 +279,7 @@ pub fn wearable_reads(as_of: NaiveDate) -> Result<(Vec<String>, (DateTime<Utc>, 
     metrics.dedup();
     let until = engine::day_end(as_of);
     let days = engine::STATE_WEARABLE_DAYS.max(calc::cardio::WEARABLE_DAYS);
-    Ok((metrics, (until - chrono::Duration::days(days), until)))
+    Ok((metrics, until - chrono::Duration::days(days), until))
 }
 
 /// The hash of a profile's state for a backup's manifest. It is taken from the state as every release before

@@ -370,7 +370,7 @@ pub(crate) async fn days_left_out(
     if cite.hidden.is_empty() {
         return Ok(out);
     }
-    let (metrics, (since, until)) = ownhealth_rules::wearable_reads(as_of)?;
+    let (metrics, since, until) = ownhealth_rules::wearable_reads(as_of)?;
     for metric in metrics {
         let points = w::candidates(&mut *conn, pid, &metric, since, until, "day", w::Reader::Shared)
             .await?
