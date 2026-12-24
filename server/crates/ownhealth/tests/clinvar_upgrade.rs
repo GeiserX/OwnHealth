@@ -197,7 +197,16 @@ async fn next_release_after(
     let other = dpyd("carrier", 97_515_787, "A", "C");
     let mut doc = synthetic::lucia_facts();
     doc["facts"] = if hidden { json!([shown, other]) } else { json!([shown]) };
-    synthetic::seed_genome(&mut c, &blobs, fam.household_id, lucia, &doc, &[], "g.json", None).await?;
+    let sample = doc["subject"]["sample_id"].as_str().unwrap_or_default().to_string();
+    let calls = [(97_450_058, "C", "T"), (97_515_787, "A", "C")]
+        .map(|(pos, r, a)| synthetic::VcfRow::new("chr1", pos, r, a, "0/1"));
+    let files = [(
+        "calls_vcf".to_string(),
+        synthetic::write_vcf(&format!("{sample}.vcf.gz"), &calls, &sample)?,
+    )];
+    let owner = ownhealth_core::blobs::BlobOwner::Reference;
+    let (doc, attached) = synthetic::with_files(&doc, &blobs, owner, &files)?;
+    synthetic::seed_genome(&mut c, &blobs, fam.household_id, lucia, &doc, &attached, "g.json", None).await?;
     let dataset: Uuid = sqlx::query_scalar("update genome_dataset set clinvar_compared = '2026-10-02' returning id")
         .fetch_one(&mut *c)
         .await?;
@@ -215,18 +224,19 @@ async fn next_release_after(
     let plp = json!({"class": "plp", "significance": "Pathogenic", "stars": 2});
     let blb = json!({"class": "blb", "significance": "Benign", "stars": 2});
     let mut told = vec![("upgraded_to_plp", false, json!({}), &plp, "2026-10-01")];
+    // without the hidden finding the raw calls alone brought the record, and no finding is named
+    let mut was = plp.clone();
     if hidden {
-        let mut was = plp.clone();
         was["fact_id"] = other["id"].clone();
-        told.push(("downgraded_from_plp", true, was, &blb, "2026-10-02"));
-        sqlx::query(
-            "insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars) \
-             values ($1, '2026-10-02', 900040, 'DPYD', 'Benign', 2)",
-        )
-        .bind(dataset)
-        .execute(&mut *c)
-        .await?;
     }
+    told.push(("downgraded_from_plp", hidden, was, &blb, "2026-10-02"));
+    sqlx::query(
+        "insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars) \
+         values ($1, '2026-10-02', 900040, 'DPYD', 'Benign', 2)",
+    )
+    .bind(dataset)
+    .execute(&mut *c)
+    .await?;
     for (kind, carrier, was, new, day) in told {
         sqlx::query(event)
             .bind(lucia)
@@ -241,11 +251,13 @@ async fn next_release_after(
     }
     if old.iter().any(|m| m.version == NAMES_FINDING) {
         for (fact, carrier) in [(&shown, false), (&other, true)] {
-            sqlx::query("update genome_event set fact_id = $1 where carrier = $2")
-                .bind(fact["id"].as_str())
-                .bind(carrier)
-                .execute(&mut *c)
-                .await?;
+            sqlx::query(
+                "update genome_event set fact_id = $1 where carrier = $2 and (carrier or release_to = '2026-10-01')",
+            )
+            .bind(fact["id"].as_str())
+            .bind(carrier)
+            .execute(&mut *c)
+            .await?;
         }
     }
     if sites {
@@ -257,7 +269,7 @@ async fn next_release_after(
             .execute(&mut *c)
             .await?;
         }
-        sqlx::query("update genome_event set pos = 97450058, ref_allele = 'C', alt_allele = 'T' where not carrier")
+        sqlx::query("update genome_event set pos = 97450058, ref_allele = 'C', alt_allele = 'T' where release_to = '2026-10-01'")
             .execute(&mut *c)
             .await?;
     }
@@ -297,6 +309,16 @@ async fn next_release_after(
         );
     }
 
+    let last = dir.path().join("last.vcf");
+    std::fs::write(
+        &last,
+        format!(
+            "{}1\t97515787\t900040\tA\tC\t.\t.\tCLNREVSTAT=criteria_provided,_multiple_submitters,_no_conflicts;\
+             CLNSIG=Benign;GENEINFO=DPYD:1806\n",
+            HEAD.replace("20261005", "20261002")
+        ),
+    )?;
+    synthetic::publish(&last)?;
     let release = dir.path().join("next.vcf");
     std::fs::write(
         &release,
@@ -353,16 +375,18 @@ async fn the_first_comparison_after_the_upgrade_takes_nothing_from_a_hidden_find
         let (with, _) = next_release_after(old_app, sites, true, "DPYD").await?;
         let (alone, _) = next_release_after(old_app, sites, false, "DPYD").await?;
         assert_eq!(with, alone, "{what}");
-        assert_eq!(with.len(), 2, "{what}: {with:?}");
+        // the last release did not say whose the first line is, so no guardian reads it
+        let older = usize::from(what != "the last release");
+        assert_eq!(with.len(), older + 1, "{what}: {with:?}");
         assert_eq!(
-            (&with[1][2], &with[1][5]),
+            (&with[older][2], &with[older][5]),
             (&json!("downgraded_from_plp"), &json!(true)),
             "{what}"
         );
         // a gene that alerts on any change is a sensitive one: no guardian reads it, and the person of age has the alert
         for hidden in [true, false] {
             let (told, of_age) = next_release_after(old_app, sites, hidden, "BRCA2").await?;
-            assert_eq!((told.len(), of_age), (1, 1), "{what}, hidden {hidden}: {told:?}");
+            assert_eq!((told.len(), of_age), (older, 1), "{what}, hidden {hidden}: {told:?}");
         }
     }
     Ok(())

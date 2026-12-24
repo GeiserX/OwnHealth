@@ -3,14 +3,14 @@
 	// Settings: the household's weekly ClinVar check (source kind `clinvar`). On by itself once a genome
 	// is imported; the switch turns it on or off, and a local file serves a server without internet.
 	// It is one inbox source, so its health also shows on the Inbox screen.
-	import { createInbox, listInboxes, updateInbox, type InboxSource } from '#lib/api/inbox';
+	import { createInbox, listInboxes, syncInbox, updateInbox, type InboxSource } from '#lib/api/inbox';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import Switch from '#lib/components/pages2/Switch.svelte';
 	import { ago } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { t } from '#lib/i18n/index.svelte';
-	import { clinvarConfig, clinvarNote, clinvarOn, sourceStatus } from '#lib/logic/inbox';
+	import { clinvarConfig, clinvarNote, clinvarOn, clinvarWaits, sourceStatus } from '#lib/logic/inbox';
 	import { app } from '#lib/state/app.svelte';
 
 	// `canManage`: the reader owns or guards a profile; only then does the household's check show.
@@ -81,6 +81,25 @@
 			typed = false;
 		}
 	}
+	// The release compared last is needed again. With NCBI as the source the server gets it by itself; a household with
+	// its own file or mirror names that file here, and nothing contacts NCBI before the person saves.
+	const waits = $derived(!!src && clinvarWaits(src));
+	const own = $derived(!!mirror || !!src?.config.path);
+	let older = $state('');
+	async function saveOlder(e: SubmitEvent) {
+		e.preventDefault();
+		const p = older.trim();
+		if (!src || !p) return;
+		if (!(p.startsWith('/') && /\.vcf\.gz$/i.test(p))) {
+			error = { text: t('gen_cv_set_bad'), raw: p };
+			return;
+		}
+		const { id, config } = src;
+		await act(async () => {
+			await updateInbox(id, { config: { ...config, older_path: p } });
+			await syncInbox(id);
+		});
+	}
 	const PILL = { ok: 'p-ok', out: 'p-out', partial: 'p-watch', stale: 'p-stale', nodata: 'p-stale', off: 'p-stale' } as const;
 	const status = $derived(src ? sourceStatus(src) : null);
 </script>
@@ -101,7 +120,8 @@
 				{#if status && status !== 'off'}<span class="pill {PILL[status]}"><i aria-hidden="true"></i>{t('fu_st_' + status)}</span>{/if}
 				<a href="/inbox">{t('fu_inbox')}</a>
 			</div>
-			{#if status === 'out' && src.last_error}<div class="err" role="status">{errText(new Error(src.last_error))}</div>{/if}
+			{#if waits}<div class="dim" role="status" style="font-size:12px">{t('gen_cv_set_waits')}</div>
+			{:else if status === 'out' && src.last_error}<div class="err" role="status">{errText(new Error(src.last_error))}</div>{/if}
 		{/if}
 		<form use:appForm class="path" onsubmit={save}>
 			<label for="cvs-path" style="font-size:12px">{t('gen_cv_set_path')}</label>
@@ -111,6 +131,16 @@
 			</div>
 			<div class="dim" id="cvs-path-d" style="font-size:11px;overflow-wrap:anywhere">{t('gen_cv_set_path_d')} {mirror ? tf('gen_cv_set_mirror', { url: mirror }) : t('gen_cv_set_ncbi')}</div>
 		</form>
+		{#if waits && own}
+			<form use:appForm class="path" onsubmit={saveOlder}>
+				<label for="cvs-older" style="font-size:12px">{t('gen_cv_set_older')}</label>
+				<div class="dim" id="cvs-older-d" style="font-size:11px;overflow-wrap:anywhere">{t('gen_cv_set_older_d')}</div>
+				<div class="p2row">
+					<input id="cvs-older" class="p2in mono" bind:value={older} disabled={busy} placeholder="/srv/clinvar/clinvar_20261005.vcf.gz" autocomplete="off" spellcheck="false" aria-describedby="cvs-older-d" />
+					<button class="btn sm" type="submit" disabled={busy || !older.trim()}>{t('gen_cv_set_older_go')}</button>
+				</div>
+			</form>
+		{/if}
 		{#if error}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
 		{#if saved}<div class="p2ok" role="status" style="font-size:12px">{t('gen_cv_set_saved')}</div>{/if}
 	</section>
