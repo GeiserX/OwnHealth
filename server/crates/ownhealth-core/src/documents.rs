@@ -1848,29 +1848,6 @@ pub async fn files_open(
         .collect())
 }
 
-/// Whether the caller may open every file of the profile, whatever it holds. Without genome data on the profile,
-/// the switch for sensitive genome results decides nothing.
-async fn opens_every_file(conn: &mut PgConnection, perm: &crate::access::Permission) -> Result<bool> {
-    let mut scopes = DOCUMENT_TYPE_SCOPES.iter().map(|(scope, _)| *scope);
-    if !perm.may_read_sensitive("read:records")
-        || !scopes.all(|scope| scope == "read:genome" || (perm.has(scope) && perm.may_read_sensitive(scope)))
-    {
-        return Ok(false);
-    }
-    if may_read_genome_document(&mut *conn, perm).await? {
-        return Ok(true);
-    }
-    let sql = format!(
-        "select not exists (select 1 from genome_dataset where profile_id = $1) \
-         and not exists (select 1 from document d where d.profile_id = $1 and {} = 'read:genome')",
-        scope_sql()
-    );
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(perm.profile.id)
-        .fetch_one(conn)
-        .await?)
-}
-
 /// The first 12 digits of each digest that a source's `import_ref` holds. An import without an id of its own is
 /// keyed by them (`doc-<12 digits>`), and an archive by its whole digest.
 pub fn digest_starts(reference: &str) -> impl Iterator<Item = &str> {
@@ -1879,17 +1856,73 @@ pub fn digest_starts(reference: &str) -> impl Iterator<Item = &str> {
         .filter_map(|part| part.get(..12))
 }
 
-/// Among these digests, the ones the caller may see. The log names an upload by the digests of its files, and a
-/// digest says as much of a file as its size (#599). A digest of a file that is no document (a raw genome file, a
-/// device archive) tells nothing of what it holds, so only a caller who may open every file sees it.
-pub async fn open_digests(
+/// The digests that the log may show of one person's uploads. An entry names an upload by the digests of its files,
+/// and a digest says as much of a file as its size (#599). The app and the ZIP decide by this one rule.
+#[derive(Debug, Default)]
+pub struct UploadDigests {
+    opens_others: bool,
+    open: BTreeSet<String>,
+    closed: BTreeSet<String>,
+}
+
+impl UploadDigests {
+    /// `files`: the digests of the person's documents, each with whether the reader may open it. `opens_genome`:
+    /// whether they may open a genome file, by the rule of the file route. `opens_others`: whether they may open
+    /// every other kind of file, whatever it holds. Only they see a digest that nothing here knows, such as that of
+    /// a device archive. A genome file sent without its facts file is one of those too.
+    pub async fn load(
+        conn: &mut PgConnection,
+        profile: Uuid,
+        files: impl IntoIterator<Item = (String, bool)>,
+        opens_genome: bool,
+        opens_others: bool,
+    ) -> Result<UploadDigests> {
+        let (open, closed): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, opens)| *opens);
+        let mut out = UploadDigests {
+            opens_others,
+            open: open.into_iter().map(|(digest, _)| digest).collect(),
+            closed: closed.into_iter().map(|(digest, _)| digest).collect(),
+        };
+        // the same bytes can be two documents: whoever opens one of them knows the digest
+        out.closed.retain(|digest| !out.open.contains(digest));
+        // An import job names its files from the moment they are sent, and stays when the import fails. Bytes that
+        // are an open document and a file of such a job too: the job wins, and the digest stays closed.
+        let genome: Vec<String> = sqlx::query_scalar(
+            "with jobs as (select payload from job where kind = 'import.genome_facts' and payload->>'profile_id' = ($1::uuid)::text)
+             select payload->>'blob_sha256' from jobs where payload->>'blob_sha256' is not null
+             union select f.value from jobs, jsonb_each_text(
+                 case when jsonb_typeof(payload->'files') = 'object' then payload->'files' end) f
+                 where f.value is not null
+             union select encode(b, 'hex') from genome_dataset, unnest(array[facts_sha256, facts_blob, vcf_blob, tbi_blob,
+                 coverage_blob, gvcf_blob, gvcf_tbi_blob, sites_blob, sites_tbi_blob]) b
+                 where profile_id = $1 and b is not null",
+        )
+        .bind(profile)
+        .fetch_all(conn)
+        .await?;
+        for digest in genome {
+            if opens_genome {
+                out.closed.remove(&digest);
+                out.open.insert(digest);
+            } else {
+                out.open.remove(&digest);
+                out.closed.insert(digest);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn shows(&self, digest: &str) -> bool {
+        !self.closed.contains(digest) && (self.opens_others || self.open.contains(digest))
+    }
+}
+
+/// What the log may show `perm` of these digests: [`UploadDigests`] for a reader in the app.
+pub async fn upload_digests(
     conn: &mut PgConnection,
     perm: &crate::access::Permission,
     digests: &[String],
-) -> Result<BTreeSet<String>> {
-    if opens_every_file(&mut *conn, perm).await? {
-        return Ok(digests.iter().cloned().collect());
-    }
+) -> Result<UploadDigests> {
     let files: Vec<(Uuid, String)> = sqlx::query_as(
         "select id, encode(blob_sha256, 'hex') from document \
          where profile_id = $1 and encode(blob_sha256, 'hex') = any($2)",
@@ -1899,11 +1932,16 @@ pub async fn open_digests(
     .fetch_all(&mut *conn)
     .await?;
     let ids: Vec<Uuid> = files.iter().map(|(id, _)| *id).collect();
-    let open = files_open(conn, perm, &ids).await?;
-    Ok(files
-        .into_iter()
-        .filter_map(|(id, digest)| open.contains(&id).then_some(digest))
-        .collect())
+    let open = files_open(&mut *conn, perm, &ids).await?;
+    let opens_genome = may_read_genome_document(&mut *conn, perm).await?;
+    let opens_others = perm.may_read_sensitive("read:records")
+        && DOCUMENT_TYPE_SCOPES
+            .iter()
+            .map(|(scope, _)| *scope)
+            .filter(|scope| *scope != "read:genome")
+            .all(|scope| perm.has(scope) && perm.may_read_sensitive(scope));
+    let files = files.into_iter().map(|(id, digest)| (digest, open.contains(&id)));
+    UploadDigests::load(conn, perm.profile.id, files, opens_genome, opens_others).await
 }
 
 /// The correctable metadata and the row revision used for optimistic locking.

@@ -16,7 +16,7 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::{accessible_profiles, get_profile, majority, today};
 use ownhealth_core::audit::show_for_a_minor;
 use ownhealth_core::cycle_reach::{audit_rows_sql, readers};
-use ownhealth_core::documents::open_digests;
+use ownhealth_core::documents::upload_digests;
 use ownhealth_core::pyjson::pydantic_datetime_utc;
 use ownhealth_genome::clinvar::{events_not_read_of_age, without_events};
 use serde_json::{Value, json};
@@ -151,7 +151,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
     let mut open = HashMap::new();
     for perm in &perms {
         if let Some(digests) = uploads.get(&perm.profile.id) {
-            open.insert(perm.profile.id, open_digests(&mut tx, perm, digests).await?);
+            open.insert(perm.profile.id, upload_digests(&mut tx, perm, digests).await?);
         }
     }
     tx.commit().await?;
@@ -168,7 +168,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
             if r.resource_type.as_deref() == Some(UPLOAD) {
                 let open = r.profile_id.and_then(|id| open.get(&id));
                 for digest in &mut resource_ids {
-                    if !open.is_some_and(|open| open.contains(digest.as_str())) {
+                    if !open.is_some_and(|open| open.shows(digest)) {
                         digest.clear();
                     }
                 }

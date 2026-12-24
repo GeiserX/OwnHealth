@@ -10,8 +10,9 @@ use ownhealth_auth::tokens::{TokenIn, create_token};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Principal, all_scopes, set_grant};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::demo::{Family, create_rivera_family};
-use ownhealth_core::documents::import_transfer;
+use ownhealth_core::documents::{NewDocument, create_document, import_transfer};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::{fact_id, synthetic, withdrawal};
@@ -2600,11 +2601,30 @@ async fn the_archive_of_an_adult_holds_the_withdrawals_that_the_app_lists() -> R
 }
 
 impl Env {
-    /// The log entry that an upload of these files for alex writes.
-    async fn upload(&self, digests: &[String]) -> R {
+    /// The digests in the person's log of uploads. The app and the archive say the same.
+    async fn uploads(&self, slug: &str) -> anyhow::Result<Vec<Value>> {
+        let of = |rows: &[Value]| -> Vec<Value> {
+            let rows = rows.iter().filter(|r| r["resource_type"] == "upload");
+            rows.map(|r| r["resource_ids"].clone()).collect()
+        };
+        let (status, log) = self.app("alex", None, &format!("/api/audit?profile={slug}")).await?;
+        assert_eq!(status, StatusCode::OK, "{log}");
+        let app = of(log["items"].as_array().map_or(&[][..], Vec::as_slice));
+        let archive = self.archive(slug).await?;
+        let stored = archive.iter().find(|(file, _)| file == "ownhealth/audit_event.ndjson");
+        assert_eq!(
+            of(stored.map_or(&[][..], |(_, rows)| rows)),
+            app,
+            "the archive of {slug}"
+        );
+        Ok(app)
+    }
+
+    /// The log entry that an upload of these files for the person writes.
+    async fn upload(&self, slug: &str, digests: &[String]) -> R {
         let mut entry = AuditEvent::new("user", "ui", "import");
         entry.actor_id = Some(self.fam.user("alex"));
-        entry.profile_id = Some(self.fam.profile("alex"));
+        entry.profile_id = Some(self.fam.profile(slug));
         entry.resource_type = Some("upload".into());
         entry.resource_ids = Some(digests.to_vec());
         let mut c = self.db.pool.acquire().await?;
@@ -2713,21 +2733,85 @@ impl Env {
     }
 }
 
-/// A device archive becomes no document. Without genome data the switch for sensitive results keeps back nothing,
-/// so whoever opens every other file still sees its digest.
+/// The log hides the files of a genome import from the moment they are sent, also when the import fails, by the rule
+/// of the file route. The device archive sent with them becomes no document and keeps its digest for a reader who may
+/// open every other file.
 #[tokio::test]
-async fn the_log_of_a_person_without_a_genome_keeps_the_digest_of_every_upload() -> R {
+async fn the_log_hides_the_files_of_a_genome_import_at_every_stage() -> R {
     let e = env().await?;
-    sqlx::query("update profile set genome_sensitive_ui = false where id = $1")
-        .bind(e.fam.profile("alex"))
-        .execute(&e.db.pool)
+    let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+    let doc = synthetic::alex_facts();
+    // the bytes of the facts file, before any import
+    let mut tx = e.db.pool.begin().await?;
+    let (file, _) = synthetic::seed_genome(&mut tx, &e.rt.blobs, house, alex, &doc, &[], "facts.json", None).await?;
+    let facts: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(file)
+        .fetch_one(&mut *tx)
         .await?;
-    let uploaded = ["5e".repeat(32)];
-    e.upload(&uploaded).await?;
-    let (_, log) = e.app("alex", None, "/api/audit?profile=alex").await?;
-    let entries = log["items"].as_array().cloned().unwrap_or_default();
-    let upload = entries.iter().find(|r| r["resource_type"] == "upload");
-    assert_eq!(upload.map(|r| &r["resource_ids"]), Some(&json!(uploaded)), "{log}");
+    tx.rollback().await?;
+    // the calls file is an open document of alex too: the import wins
+    let calls = e.rt.blobs.put_bytes(BlobOwner::Profile(alex), b"made-up calls")?;
+    let mut c = e.db.pool.acquire().await?;
+    let report = NewDocument {
+        filename: Some("report.txt"),
+        doc_type: Some("lab_report"),
+        ..NewDocument::upload(house, Some(alex), &calls, "text/plain", 13)
+    };
+    create_document(&mut c, &report).await?;
+    let uploaded = [facts, calls, "5e".repeat(32)];
+    let [facts, calls, archive] = uploaded.each_ref().map(String::as_str);
+    e.upload("alex", &uploaded).await?;
+    e.upload("lucia", &uploaded).await?;
+    assert_eq!(
+        e.uploads("alex").await?,
+        [json!([facts, calls, archive])],
+        "no import yet"
+    );
+
+    let job: i64 = sqlx::query_scalar(
+        "insert into job (kind, payload) values ('import.genome_facts', jsonb_build_object('profile_id', $1::text, \
+         'blob_sha256', $2::text, 'files', jsonb_build_object('a.vcf.gz', $3::text))) returning id",
+    )
+    .bind(alex.to_string())
+    .bind(facts)
+    .bind(calls)
+    .fetch_one(&mut *c)
+    .await?;
+    let all = all_scopes();
+    let without = |scope: &str| {
+        let mut scopes = all.clone();
+        scopes.remove(scope);
+        scopes
+    };
+    for state in ["queued", "dead", "done"] {
+        sqlx::query("update job set state = $2 where id = $1")
+            .bind(job)
+            .bind(state)
+            .execute(&mut *c)
+            .await?;
+        if state == "done" {
+            synthetic::seed_genome(&mut c, &e.rt.blobs, house, alex, &doc, &[], "facts.json", None).await?;
+        }
+        for (scopes, on, expected) in [
+            (all.clone(), true, [facts, calls, archive]),
+            (all.clone(), false, ["", "", archive]),
+            // may open a genome file, but not every other file
+            (without("read:wearables"), true, [facts, calls, ""]),
+            // may open neither
+            (without("read:sensitive"), true, ["", "", ""]),
+        ] {
+            set_grant(&mut c, e.fam.user("alex"), alex, "owner", Some(&scopes), None, None).await?;
+            sqlx::query("update profile set genome_sensitive_ui = $2 where id = $1")
+                .bind(alex)
+                .bind(on)
+                .execute(&mut *c)
+                .await?;
+            let what = format!("import {state}, switch {on}, {} scopes", scopes.len());
+            assert_eq!(e.uploads("alex").await?, [json!(expected)], "{what}");
+        }
+        // the import of one person says nothing of the same bytes sent for another
+        assert_eq!(e.uploads("lucia").await?, [json!(uploaded)], "import {state}");
+    }
     Ok(())
 }
 
@@ -2766,7 +2850,7 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
     drop(c);
     // the second file became no document
     let uploaded = [digest.clone(), "5e".repeat(32)];
-    e.upload(&uploaded).await?;
+    e.upload("alex", &uploaded).await?;
     // two uploads of an assistant that became this file, one of them through a job, and one that waits
     let sent = [
         (e.sent(SENT_BYTES, Some(file), None).await?, SENT_BYTES),
@@ -2805,7 +2889,11 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
             upload.map(|r| r["resource_ids"].clone()).collect::<Vec<_>>()
         };
         let shown = |v: Value| if opens { v } else { Value::Null };
-        let logged = if opens { json!(uploaded) } else { json!(["", ""]) };
+        let logged = if opens {
+            json!(uploaded)
+        } else {
+            json!(["", uploaded[1]])
+        };
 
         assert_eq!(details["id"], json!(file));
         assert_eq!(details["size_bytes"], shown(json!(size)), "details, opens {opens}");

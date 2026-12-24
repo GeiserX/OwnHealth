@@ -62,8 +62,8 @@ type HiddenRow = (Uuid, Option<String>, Option<String>, Option<String>);
 pub(super) struct Withheld {
     rows: HashSet<String>,
     documents: HashSet<Uuid>,
-    /// The digests of the person's other files: the log names an upload by them.
-    digests: HashSet<String>,
+    /// The digests of uploads that the log may show.
+    digests: documents::UploadDigests,
     /// How the digests of the closed files start: a source may name its import by them.
     closed_digests: HashSet<String>,
     /// The review items of the accepted uploads that became one of the person's other files.
@@ -202,7 +202,13 @@ impl Withheld {
         hidden: &mut ProfileIds,
     ) -> Result<Withheld> {
         let mut out = Withheld::default();
+        // The rule of the file route. `reach.genome_files` also says yes when the person has no genome data yet,
+        // and an import can still wait or have failed.
+        let opens_genome = reach.genome_switch && reach.genome_files_granted && !reach.minor;
+        let opens_others = reach.cycle && reach.sensitive_labs && reach.sensitive_records && reach.wearables.1;
         if reach.reads_all_sensitive() && reach.genome_files {
+            // nothing is closed but a genome import that brought no data
+            out.digests = documents::UploadDigests::load(&mut *conn, profile, [], opens_genome, opens_others).await?;
             return Ok(out);
         }
         out.reach = Some(reach);
@@ -323,15 +329,18 @@ impl Withheld {
                 .fetch_all(&mut *conn)
                 .await?;
         let mut open = HashSet::new();
+        let mut digests = Vec::new();
         for (id, digest) in files {
-            if out.documents.contains(&id) || hidden.contains(&id.to_string()) {
+            let opens = !out.documents.contains(&id) && !hidden.contains(&id.to_string());
+            if opens {
+                open.insert(id);
+            } else {
                 out.closed_digests
                     .extend(documents::digest_starts(&digest).map(str::to_string));
-            } else {
-                open.insert(id);
-                out.digests.insert(digest);
             }
+            digests.push((digest, opens));
         }
+        out.digests = documents::UploadDigests::load(&mut *conn, profile, digests, opens_genome, opens_others).await?;
         let uploads = import_transfer::accepted_documents(&mut *conn, profile, None).await?;
         out.open_uploads = uploads
             .into_iter()
@@ -663,21 +672,21 @@ impl Withheld {
 
     /// A stored row as the caller may have it, or None when it traces a hidden record.
     pub(super) fn raw_row(&self, table: &str, mut row: Value) -> Option<Value> {
-        let Some(reach) = self.reach else {
-            return Some(row);
-        };
-        if table == "genome_dataset" && !reach.genome_files {
-            without_digests(&mut row);
-        }
         if table == "audit_event"
             && row["resource_type"] == "upload"
             && let Some(digests) = row.get_mut("resource_ids").and_then(Value::as_array_mut)
         {
             for digest in digests {
-                if !digest.as_str().is_some_and(|d| self.digests.contains(d)) {
+                if !digest.as_str().is_some_and(|d| self.digests.shows(d)) {
                     *digest = json!("");
                 }
             }
+        }
+        let Some(reach) = self.reach else {
+            return Some(row);
+        };
+        if table == "genome_dataset" && !reach.genome_files {
+            without_digests(&mut row);
         }
         match table {
             "audit_event" if self.audit_traces(&row, reach) => return None,
