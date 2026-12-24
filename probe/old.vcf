@@ -1,0 +1,7 @@
+##fileformat=VCFv4.1
+##fileDate=20200106
+##source=ClinVar (synthetic test release)
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
+1	11796321	900030	G	A	.	.	ALLELEID=900030;CLNREVSTAT=criteria_provided,_multiple_submitters,_no_conflicts;CLNSIG=Benign;GENEINFO=MTHFR:1
+2	135851076	900020	G	A	.	.	ALLELEID=900020;CLNREVSTAT=criteria_provided,_multiple_submitters,_no_conflicts;CLNSIG=Benign;GENEINFO=LCT:1
+7	117559590	7105	ATCT	A	.	.	ALLELEID=7105;CLNREVSTAT=reviewed_by_expert_panel;CLNSIG=Pathogenic;GENEINFO=CFTR:1
