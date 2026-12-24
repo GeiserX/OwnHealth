@@ -348,3 +348,13 @@ export function genomeQuery(q: string | null | undefined): { rsid: string } | { 
 export function lookupKey(slug: string, rsid: string): string {
 	return `${slug}:${rsid.trim().toLowerCase()}`;
 }
+
+/**
+ * What the page says of a genome file that waits for its next ClinVar comparison: the same for every cause, because the
+ * server gives none. A file that was never compared does not wait. A file that a newer one replaced waits on, and
+ * needs no new file.
+ */
+export function waitWords(d: { state: string; last_compared_release: string | null; lifecycle: string }): ('delayed' | 'delayed_new_file')[] {
+	if (d.state !== 'awaiting_comparison' || !d.last_compared_release) return [];
+	return d.lifecycle === 'current' ? ['delayed', 'delayed_new_file'] : ['delayed'];
+}
