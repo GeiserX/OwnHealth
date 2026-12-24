@@ -498,8 +498,9 @@ struct Earlier {
     files: BTreeSet<Uuid>,
     /// Whether it met something, and every match names its result.
     traced: bool,
-    /// How many of its amendments show to nobody, because the file of the result they amend left the profile.
-    hidden: i64,
+    /// Its amendments of a result whose file left the profile: the file, and how many. They show only to who opens
+    /// it there.
+    left: Vec<(Uuid, i64)>,
 }
 
 /// The [`Earlier`] files of the imports of `documents`.
@@ -516,18 +517,18 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
         earlier.traced = edition.is_some();
         earlier.files.extend(edition);
     }
-    let hidden: Vec<(Uuid, i64)> = sqlx::query_as(
-        "select i.document_id, count(*) from review_item i \
+    let left: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
+        "select i.document_id, d.id, count(*) from review_item i \
              join observation o on o.id = (i.payload->>'old_observation_id')::uuid left join src s on s.id = o.src_id \
              join document d on d.id = coalesce(o.document_id, s.document_id) \
          where i.document_id = any($1) and i.kind = 'amended_report' and d.profile_id is distinct from i.profile_id \
-         group by i.document_id",
+         group by i.document_id, d.id",
     )
     .bind(documents)
     .fetch_all(&mut *conn)
     .await?;
-    for (document, items) in hidden {
-        out.entry(document).or_default().hidden = items;
+    for (document, file, items) in left {
+        out.entry(document).or_default().left.push((file, items));
     }
     // the checks that tell of a stored result, each naming it; those from before issue 551 do not
     let checks: Vec<(Uuid, Value)> = sqlx::query_as(
@@ -674,7 +675,14 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         .values()
         .flat_map(|met| met.files.iter().copied().chain(met.near))
         .collect();
-    let mut open_files: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
+    // a file that moved to another profile the caller reaches still opens to their own grant there
+    let mut open_anywhere = BTreeSet::new();
+    if !asked.is_empty() {
+        for perm in &perms {
+            open_anywhere.extend(ownhealth_core::documents::files_open(&mut tx, &perm.own_only(), &asked).await?);
+        }
+    }
+    let mut open_here: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
     // Audit, by profile, every job whose filename, error or result goes out.
     let mut read_jobs = BTreeMap::<_, Vec<_>>::new();
     for j in &mut jobs {
@@ -742,16 +750,19 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                         {
                             let nothing = Earlier::default();
                             let met = earlier.get(&d).unwrap_or(&nothing);
-                            let open = match open_files.entry(perm.profile.id) {
+                            let open = match open_here.entry(perm.profile.id) {
                                 Entry::Occupied(known) => known.into_mut(),
                                 Entry::Vacant(new) => {
                                     let files = ownhealth_core::documents::files_open(&mut tx, perm, &asked).await?;
                                     new.insert(files)
                                 }
                             };
+                            // the "probably the same" item shows only while both files are on the profile
                             let near = met.near.is_none_or(|file| !open.contains(&file));
-                            let rows = !met.traced || !met.files.is_subset(open);
-                            leave_out_matches(&mut j["result"], near, rows, met.hidden);
+                            let opens = |file: &Uuid| open.contains(file) || open_anywhere.contains(file);
+                            let rows = !met.traced || !met.files.iter().all(opens);
+                            let hidden = met.left.iter().filter(|(file, _)| !opens(file)).map(|(_, items)| items);
+                            leave_out_matches(&mut j["result"], near, rows, hidden.sum());
                         }
                     }
                     None => {
