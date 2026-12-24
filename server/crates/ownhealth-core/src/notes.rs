@@ -25,7 +25,7 @@ use crate::blobs::{BlobOwner, BlobStore};
 use crate::documents::page_words::{lines, read_words};
 use crate::error::{Error, Result, is_unique_violation};
 use crate::lifecycle;
-use crate::observations::{Observation, SENSITIVITY};
+use crate::observations::{Observation, SENSITIVITY, category_scope};
 use crate::provenance::{SrcIn, SrcRef, create_src, ensure_src, get_src};
 
 /// Note kinds introduced by MCP v2.
@@ -1803,7 +1803,18 @@ pub async fn add_note(
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
     }
+    // the lock on the value must hold until the note is stored, whatever the caller runs in
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    let conn: &mut PgConnection = &mut tx;
     lock_quote_profile(&mut *conn, perm.profile.id, &input.quotes).await?;
+    let attach_to = lock_note_value(
+        &mut *conn,
+        perm.profile.id,
+        Some(perm),
+        input.attach_to.as_deref(),
+        &input.quotes,
+    )
+    .await?;
     let resolved_quotes = resolve_quote_documents(&mut *conn, blobs, perm, &input.quotes, allow_genome_quotes).await?;
 
     let mut previous: Option<NoteRow> = None;
@@ -1864,7 +1875,7 @@ pub async fn add_note(
     .bind(&input.author_kind)
     .bind(input.author_id)
     .bind(&input.lang)
-    .bind(&input.attach_to)
+    .bind(&attach_to)
     .bind(&input.body)
     .bind(links.visit_id)
     .bind(&links.relative_ids)
@@ -1888,9 +1899,11 @@ pub async fn add_note(
     insert_quotes(&mut *conn, id, &input.quotes, &resolved_quotes).await?;
     insert_sources(&mut *conn, id, &sources).await?;
 
-    get_note(&mut *conn, perm, gate, id, allow_genome_quotes)
+    let saved = get_note(&mut *conn, perm, gate, id, allow_genome_quotes)
         .await?
-        .ok_or_else(|| Error::NotFound("Inserted note could not be read back.".into()))
+        .ok_or_else(|| Error::NotFound("Inserted note could not be read back.".into()))?;
+    tx.commit().await?;
+    Ok(saved)
 }
 
 fn changed_singleton(kind: &str) -> Error {
@@ -1942,7 +1955,10 @@ pub async fn correct_note(
         ));
     }
     let reason = validate_reason(reason)?;
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    let conn: &mut PgConnection = &mut tx;
     lock_quote_profile(&mut *conn, perm.profile.id, &input.quotes).await?;
+    let attach_to = lock_value_of_note(&mut *conn, perm, note_id, input.attach_to.as_deref(), &input.quotes).await?;
     let sql = format!("select {NOTE_COLS} from note where id = $1 for update");
     let Some(old) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql.as_str()))
         .bind(note_id)
@@ -2014,7 +2030,7 @@ pub async fn correct_note(
     .bind(&effective_input.author_kind)
     .bind(effective_input.author_id)
     .bind(effective_input.lang.as_deref().or(old.lang.as_deref()))
-    .bind(effective_input.attach_to.as_deref().or(old.attach_to.as_deref()))
+    .bind(&attach_to)
     .bind(&effective_input.body)
     .bind(links.visit_id)
     .bind(&links.relative_ids)
@@ -2033,9 +2049,11 @@ pub async fn correct_note(
     }
     insert_sources(&mut *conn, new_id, &sources).await?;
 
-    get_note(&mut *conn, perm, gate, new_id, allow_genome_quotes)
+    let saved = get_note(&mut *conn, perm, gate, new_id, allow_genome_quotes)
         .await?
-        .ok_or_else(|| Error::NotFound("Corrected note could not be read back.".into()))
+        .ok_or_else(|| Error::NotFound("Corrected note could not be read back.".into()))?;
+    tx.commit().await?;
+    Ok(saved)
 }
 
 /// Retract a current note with a required reason; preserves full history.
@@ -2061,37 +2079,224 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
     lifecycle::retract(&mut *conn, "note", note_id, &reason).await
 }
 
-/// Carry the current journal notes of a corrected observation to its replacement, so the corrected
-/// value keeps them, whichever path made the correction. `replaced` names a note the correction
-/// rewrites itself: it is left behind. Returns false when that note is no longer current (edited or
-/// removed while the correction waited), and then copies nothing.
-pub async fn copy_journal_notes(
-    conn: &mut PgConnection,
-    old: &Observation,
-    replacement_src: &str,
-    replaced: Option<Uuid>,
-) -> Result<bool> {
-    let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-        "select id, src_id from note where profile_id = $1 and attach_to = $2 \
-         and status = 'current' and kind = 'journal' for share",
+/// Why a note stopped being current when its value was replaced: the next version of the note is on the
+/// new value. Migration 1909 writes the same reason.
+const MOVED_WITH_VALUE: &str = "moved to the value that replaced this one";
+
+/// One version of a result a note can be written on.
+#[derive(sqlx::FromRow)]
+struct ValueVersion {
+    id: Uuid,
+    src_id: String,
+    supersedes: Option<Uuid>,
+    status: String,
+    category: String,
+    sensitivity: Vec<String>,
+    recorded_at: DateTime<Utc>,
+}
+
+impl ValueVersion {
+    fn is_live(&self) -> bool {
+        matches!(self.status.as_str(), "current" | "provisional")
+    }
+
+    /// Whether a note written on `named` may follow to this later version. A writer follows only to a
+    /// version they can see. With no writer to ask, the version must need no access `named` does not.
+    fn open_to(&self, writer: Option<&Permission>, named: &ValueVersion) -> bool {
+        let scope = category_scope(&self.category);
+        match writer {
+            // gate: labels, a result's own labels
+            Some(own) => own.has(scope) && (self.sensitivity.is_empty() || own.may_read_sensitive(scope)),
+            None => {
+                scope == category_scope(&named.category)
+                    && self.sensitivity.iter().all(|label| named.sensitivity.contains(label))
+            }
+        }
+    }
+}
+
+/// The results of `profile` that cite `src` and every later version of them, by id.
+async fn value_versions(conn: &mut PgConnection, profile: Uuid, src: &str) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "with recursive version as ( \
+           select id from observation where profile_id = $1 and src_id = $2 \
+           union select o.id from observation o join version v on o.supersedes = v.id where o.profile_id = $1) \
+         select id from version order by id",
     )
-    .bind(old.profile_id)
-    .bind(&old.src_id)
+    .bind(profile)
+    .bind(src)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Where a note written on source `attach_to` goes: `attach_to` itself while a live result cites it or
+/// no live version follows, else the newest live version the writer can reach. A version hidden from
+/// the writer ends the walk, and the note then stays where the writer put it.
+fn note_value(writer: Option<&Permission>, versions: &[ValueVersion], attach_to: &str) -> String {
+    let named: Vec<&ValueVersion> = versions.iter().filter(|version| version.src_id == attach_to).collect();
+    if named.iter().any(|version| version.is_live()) {
+        return attach_to.to_owned();
+    }
+    let mut newest: Option<&ValueVersion> = None;
+    for start in named {
+        let mut at = start;
+        while let Some(next) = versions
+            .iter()
+            .find(|version| version.supersedes == Some(at.id) && version.open_to(writer, start))
+        {
+            at = next;
+        }
+        if at.is_live() && newest.is_none_or(|best| (at.recorded_at, at.id) > (best.recorded_at, best.id)) {
+            newest = Some(at);
+        }
+    }
+    newest.map_or_else(|| attach_to.to_owned(), |version| version.src_id.clone())
+}
+
+/// Hold the value a note is written on until the caller's transaction ends, and answer the source to
+/// attach the note to. Every path that attaches a note to a source it was given calls this before it
+/// locks or inserts a note.
+///
+/// A correction holds the old result `FOR UPDATE` and then moves its notes ([`move_value_notes`]). A
+/// writer that comes first makes it wait, and its note is moved. A writer that comes second waits here,
+/// then attaches to the version the correction stored. `attach_to` can name something that is no result
+/// (`status`, a document): it comes back as it is. `quotes` are those of the new note: their documents
+/// are locked in the same set. `writer` is None where the caller has no permission to ask.
+pub async fn lock_note_value(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    writer: Option<&Permission>,
+    attach_to: Option<&str>,
+    quotes: &[NoteQuoteIn],
+) -> Result<Option<String>> {
+    let Some(attach_to) = attach_to else { return Ok(None) };
+    let own = writer.map(Permission::own_only);
+    let quoted: Vec<&str> = quotes.iter().map(|quote| quote.src_id.as_str()).collect();
+    for _ in 0..crate::lock_set::MAX_LOCK_ATTEMPTS {
+        // a savepoint: an attempt that finds a new version lets its locks go, so the next one takes
+        // the documents of that version before any result
+        let mut attempt = sqlx::Connection::begin(&mut *conn).await?;
+        let ids = value_versions(&mut attempt, profile, attach_to).await?;
+        if ids.is_empty() {
+            attempt.commit().await?;
+            return Ok(Some(attach_to.to_owned()));
+        }
+        crate::review_locks::lock_note_documents(&mut attempt, profile, &ids, &quoted).await?;
+        let versions: Vec<ValueVersion> = sqlx::query_as(
+            "select id, src_id, supersedes, status, category, sensitivity, recorded_at from observation \
+             where id = any($1) order by id for share",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *attempt)
+        .await?;
+        if value_versions(&mut attempt, profile, attach_to).await? == ids {
+            attempt.commit().await?;
+            return Ok(Some(note_value(own.as_ref(), &versions, attach_to)));
+        }
+        attempt.rollback().await?;
+    }
+    Err(Error::Lifecycle(
+        "The value this note is written on changed while the note was saved. Try again.".into(),
+    ))
+}
+
+/// [`lock_note_value`] for a new version of note `note_id`, before that note is locked: on `attach_to`,
+/// or on the value the note is on now.
+pub async fn lock_value_of_note(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    note_id: Uuid,
+    attach_to: Option<&str>,
+    quotes: &[NoteQuoteIn],
+) -> Result<Option<String>> {
+    let current: Option<Option<String>> =
+        sqlx::query_scalar("select attach_to from note where id = $1 and profile_id = $2")
+            .bind(note_id)
+            .bind(perm.profile.id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let current = current.flatten();
+    lock_note_value(
+        conn,
+        perm.profile.id,
+        Some(perm),
+        attach_to.or(current.as_deref()),
+        quotes,
+    )
+    .await
+}
+
+/// Take the journal note a correction rewrites or clears off the value it corrects, before the value is
+/// replaced: superseded when `rewritten` (the caller stores the next version), else retracted. The caller
+/// holds the value's row. Returns the note's labels for its next version, or None, with nothing changed,
+/// when the note is no longer current on this value (edited or removed while the correction waited).
+pub async fn replace_value_note(
+    conn: &mut PgConnection,
+    value: &Observation,
+    note_id: Uuid,
+    rewritten: bool,
+    reason: &str,
+) -> Result<Option<Vec<String>>> {
+    let labels: Option<Vec<String>> = sqlx::query_scalar(
+        "select sensitivity from note where id = $1 and profile_id = $2 and attach_to = $3 \
+         and status = 'current' and kind = 'journal' for update",
+    )
+    .bind(note_id)
+    .bind(value.profile_id)
+    .bind(&value.src_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if labels.is_some() {
+        if rewritten {
+            lifecycle::mark_superseded(&mut *conn, "note", note_id, Some(reason)).await?;
+        } else {
+            lifecycle::retract(&mut *conn, "note", note_id, reason).await?;
+        }
+    }
+    Ok(labels)
+}
+
+/// Move every current note of a replaced result to its successor. A note row never changes, so the
+/// move stores the next version of the note on `new_src`, with the same text, author, labels, links,
+/// quotes, citations and times, and supersedes the one on `old_src`. The caller holds the replaced row
+/// `FOR UPDATE`, and every note writer takes that row first ([`lock_note_value`]), so no note is missed.
+///
+/// A source another live result still cites keeps its notes: they are that result's too, so the
+/// successor gets a copy of its own instead.
+pub(crate) async fn move_value_notes(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    old_src: &str,
+    new_src: &str,
+) -> Result<()> {
+    // a re-derived value keeps its source, and with it its notes
+    if old_src == new_src {
+        return Ok(());
+    }
+    let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "select id, src_id from note where profile_id = $1 and attach_to = $2 and status = 'current' \
+         order by id for update",
+    )
+    .bind(profile)
+    .bind(old_src)
     .fetch_all(&mut *conn)
     .await?;
-    if let Some(replaced) = replaced
-        && !notes.iter().any(|(id, _)| *id == replaced)
-    {
-        return Ok(false);
+    if notes.is_empty() {
+        return Ok(());
     }
-    for (id, original_src) in notes {
-        if Some(id) == replaced {
-            continue;
-        }
+    let shared: bool = sqlx::query_scalar(
+        "select exists (select 1 from observation where profile_id = $1 and src_id = $2 \
+         and status in ('current', 'provisional'))",
+    )
+    .bind(profile)
+    .bind(old_src)
+    .fetch_one(&mut *conn)
+    .await?;
+    for (id, note_src) in notes {
         // Keep other facts' restrictions on their sources. A note that shared the old
         // observation's source needs a distinct citation once its attachment changes.
-        let note_src = match original_src {
-            Some(id) if id == old.src_id => {
+        let note_src = match note_src {
+            Some(id) if id == old_src => {
                 let stored = get_src(conn, &id)
                     .await?
                     .ok_or_else(|| Error::NotFound("No such source.".into()))?;
@@ -2101,29 +2306,34 @@ pub async fn copy_journal_notes(
             }
             source => source,
         };
-        let copy: Uuid = sqlx::query_scalar(
+        // before the insert: a kind with one current version per profile allows no second one
+        if !shared {
+            lifecycle::mark_superseded(&mut *conn, "note", id, Some(MOVED_WITH_VALUE)).await?;
+        }
+        let moved: Uuid = sqlx::query_scalar(
             "insert into note (profile_id, kind, title, author_kind, author_id, lang, attach_to, body, visit_id, \
-             relative_ids, appointment_id, effective_at, recorded_at, src_id, sensitivity) \
+             relative_ids, appointment_id, effective_at, recorded_at, src_id, sensitivity, supersedes) \
              select profile_id, kind, title, author_kind, author_id, lang, $1, body, visit_id, \
-             relative_ids, appointment_id, effective_at, recorded_at, $2, sensitivity \
+             relative_ids, appointment_id, effective_at, recorded_at, $2, sensitivity, $4 \
              from note where id = $3 returning id",
         )
-        .bind(replacement_src)
+        .bind(new_src)
         .bind(note_src)
         .bind(id)
+        .bind((!shared).then_some(id))
         .fetch_one(&mut *conn)
         .await?;
-        copy_quotes(&mut *conn, id, copy).await?;
+        copy_quotes(&mut *conn, id, moved).await?;
         sqlx::query(
             "insert into note_source (note_id, position, src_id) \
              select $1, position, src_id from note_source where note_id = $2",
         )
-        .bind(copy)
+        .bind(moved)
         .bind(id)
         .execute(&mut *conn)
         .await?;
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2138,6 +2348,52 @@ mod tests {
     }
 
     use super::*;
+
+    /// One result per entry, each citing `src_<n>` and replacing the one before it.
+    fn chain(versions: &[(&str, &[&str])]) -> Vec<ValueVersion> {
+        let ids: Vec<Uuid> = versions.iter().map(|_| Uuid::new_v4()).collect();
+        versions
+            .iter()
+            .enumerate()
+            .map(|(n, (status, labels))| ValueVersion {
+                id: ids[n],
+                src_id: format!("src_{n}"),
+                supersedes: n.checked_sub(1).map(|before| ids[before]),
+                status: (*status).to_owned(),
+                category: "laboratory".into(),
+                sensitivity: labels.iter().map(|label| (*label).to_owned()).collect(),
+                recorded_at: DateTime::UNIX_EPOCH,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_note_goes_to_the_newest_live_version_of_its_value() {
+        let goes = |versions: &[(&str, &[&str])]| note_value(None, &chain(versions), "src_0");
+        assert_eq!(goes(&[("current", &[])]), "src_0");
+        assert_eq!(goes(&[("superseded", &[]), ("provisional", &[])]), "src_1");
+        assert_eq!(
+            goes(&[("superseded", &[]), ("superseded", &[]), ("current", &[])]),
+            "src_2"
+        );
+        // no live version: the note stays where its writer put it
+        assert_eq!(goes(&[("retracted", &[])]), "src_0");
+        assert_eq!(goes(&[("superseded", &[]), ("retracted", &[])]), "src_0");
+        // a later version that needs more access is not named
+        assert_eq!(goes(&[("superseded", &[]), ("current", &["reproductive"])]), "src_0");
+        assert_eq!(
+            goes(&[("superseded", &["reproductive"]), ("current", &["reproductive"])]),
+            "src_1"
+        );
+        // something that is no result, and a source a live result still cites
+        assert_eq!(note_value(None, &[], "status"), "status");
+        let mut shared = chain(&[("superseded", &[]), ("current", &[])]);
+        shared.push(ValueVersion {
+            src_id: "src_0".into(),
+            ..chain(&[("current", &[])]).remove(0)
+        });
+        assert_eq!(note_value(None, &shared, "src_0"), "src_0");
+    }
 
     #[test]
     fn list_notes_sql_filters_lifecycle_and_utc_date_in_sql() {

@@ -1842,9 +1842,12 @@ pub async fn accept_proposal(
         .ok_or_else(|| Error::Review("this proposal has no profile".into()))?;
     match kind {
         "note" => {
+            // the value may have been corrected while the proposal waited: the note goes to the current one
+            let attach =
+                ownhealth_core::notes::lock_note_value(&mut *conn, profile_id, None, str_of(&body, "attach_to"), &[])
+                    .await?;
             let sid = ensure_src(&mut *conn, &SrcRef::New(proposal_src(item, user_id)), Some(profile_id)).await?;
-            let attach = str_of(&body, "attach_to");
-            let note_kind = if attach.is_none_or(|a| a == "status") {
+            let note_kind = if attach.as_deref().is_none_or(|a| a == "status") {
                 "priorities"
             } else {
                 "journal"
@@ -1857,7 +1860,7 @@ pub async fn accept_proposal(
             .bind(profile_id)
             .bind(note_kind)
             .bind(str_of(&body, "lang"))
-            .bind(attach)
+            .bind(&attach)
             .bind(text)
             .bind(&sid)
             .fetch_one(&mut *conn)

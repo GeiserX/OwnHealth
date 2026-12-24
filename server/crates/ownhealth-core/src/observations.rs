@@ -1416,6 +1416,11 @@ pub async fn supersede_observation_with_options(
     // The pages cited for the old version cite its successor too (#424): a reviewer's approved
     // citation stays shown, and a PDF import still sees the other sample a cited page carries.
     crate::dedup::carry_observation_links(&mut tx, old_id, committed.id).await?;
+    // The notes written on the old version move to its successor (#526), read under the lock on the old
+    // row, so a note saved while this waited moves too.
+    if let Some(old_src) = old.get("src_id").and_then(Value::as_str) {
+        crate::notes::move_value_notes(&mut tx, new.profile_id, old_src, &committed.src_id).await?;
+    }
     tx.commit().await?;
     Ok(committed)
 }

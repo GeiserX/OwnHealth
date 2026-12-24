@@ -1970,3 +1970,303 @@ async fn a_report_filed_after_its_study_row_never_waits_for_its_file() -> R {
     filing.rollback().await?;
     Ok(())
 }
+
+// ------------------------------------------------ notes follow their value (#526) ----
+
+/// Wait until some backend waits for a lock that backend `holder` holds.
+async fn until_blocked_by(pool: &sqlx::PgPool, holder: i32) -> R {
+    for _ in 0..600 {
+        let waiting: bool =
+            sqlx::query_scalar("select exists (select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid)))")
+                .bind(holder)
+                .fetch_one(pool)
+                .await?;
+        if waiting {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    anyhow::bail!("no backend waited for backend {holder}")
+}
+
+async fn backend_pid(conn: &mut PgConnection) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar("select pg_backend_pid()").fetch_one(conn).await?)
+}
+
+/// The current notes with `body`, by the source they are attached to.
+async fn notes_on(conn: &mut PgConnection, body: &str) -> anyhow::Result<Vec<Option<String>>> {
+    Ok(
+        sqlx::query_scalar("select attach_to from note where body = $1 and status = 'current' order by attach_to")
+            .bind(body)
+            .fetch_all(conn)
+            .await?,
+    )
+}
+
+/// Every path that replaces a value goes through one writer, so its notes move whichever path it was.
+#[tokio::test]
+async fn a_replaced_value_takes_every_current_note_with_it() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let p = f.profile("alex");
+    let first = commit_observation(
+        &mut c,
+        &obs(p, "97"),
+        &manual_src().into(),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    for (kind, status) in [("journal", "current"), ("note", "current"), ("journal", "retracted")] {
+        sqlx::query(
+            "insert into note (profile_id, kind, author_kind, attach_to, body, src_id, status) \
+             values ($1, $2, 'person', $3, 'Synthetic moving note', $3, $4)",
+        )
+        .bind(p)
+        .bind(kind)
+        .bind(&first.src_id)
+        .bind(status)
+        .execute(&mut *c)
+        .await?;
+    }
+    let second = supersede_observation(
+        &mut c,
+        first.id,
+        &obs(p, "79"),
+        &manual_src().into(),
+        "person",
+        "amended report",
+        None,
+    )
+    .await?;
+    let on_second = Some(second.src_id.clone());
+    assert_eq!(
+        notes_on(&mut c, "Synthetic moving note").await?,
+        [on_second.clone(), on_second]
+    );
+    let linked: i64 = sqlx::query_scalar(
+        "select count(*) from note n join note old on old.id = n.supersedes \
+         where n.status = 'current' and old.status = 'superseded' and old.superseded_at is not null \
+         and old.attach_to = $1 and n.recorded_at = old.recorded_at",
+    )
+    .bind(&first.src_id)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(linked, 2, "each moved note replaces the one on the old value");
+    Ok(())
+}
+
+/// A note saved while a correction of its value is open waits for it and goes to the corrected value.
+#[tokio::test]
+async fn a_note_added_during_a_correction_reaches_the_corrected_value() -> R {
+    use ownhealth_core::notes::{NoteIn, add_note};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut setup = db.pool.begin().await?;
+    let f = family(&mut setup).await?;
+    let p = f.profile("alex");
+    let first = commit_observation(
+        &mut setup,
+        &obs(p, "97"),
+        &manual_src().into(),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    setup.commit().await?;
+
+    let mut correction = db.pool.begin().await?;
+    let holder = backend_pid(&mut correction).await?;
+    let second = supersede_observation(
+        &mut correction,
+        first.id,
+        &obs(p, "79"),
+        &manual_src().into(),
+        "person",
+        "typo",
+        None,
+    )
+    .await?;
+
+    let mut writer = db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '30s'")
+        .execute(&mut *writer)
+        .await?;
+    let perm = effective_permission(&mut writer, &session(&f, "alex"), p).await?;
+    let input: NoteIn = serde_json::from_value(json!({
+        "profile_id": p, "kind": "note", "body": "Synthetic late note", "attach_to": first.src_id
+    }))?;
+    let src: SrcRef = manual_src().into();
+    let adding = add_note(
+        &mut writer,
+        &blobs,
+        &perm,
+        &ownhealth_core::testing::OpensEverySource,
+        &input,
+        &src,
+        None,
+        false,
+    );
+    let release = async {
+        let waited = until_blocked_by(&db.pool, holder).await;
+        correction.commit().await?;
+        waited
+    };
+    let (added, waited) = tokio::join!(adding, release);
+    let added = added?;
+    waited?;
+    writer.commit().await?;
+    assert_eq!(added.note.attach_to.as_deref(), Some(second.src_id.as_str()));
+    let mut c = db.pool.acquire().await?;
+    assert_eq!(notes_on(&mut c, "Synthetic late note").await?, [Some(second.src_id)]);
+    Ok(())
+}
+
+/// The other order: a correction that starts while a note is being saved waits for it and moves it.
+#[tokio::test]
+async fn a_correction_waits_for_a_note_being_saved_and_moves_it() -> R {
+    use ownhealth_core::notes::{NoteIn, add_note};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut setup = db.pool.begin().await?;
+    let f = family(&mut setup).await?;
+    let p = f.profile("alex");
+    let first = commit_observation(
+        &mut setup,
+        &obs(p, "97"),
+        &manual_src().into(),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    setup.commit().await?;
+
+    let mut writer = db.pool.begin().await?;
+    let holder = backend_pid(&mut writer).await?;
+    let perm = effective_permission(&mut writer, &session(&f, "alex"), p).await?;
+    let input: NoteIn = serde_json::from_value(json!({
+        "profile_id": p, "kind": "note", "body": "Synthetic early note", "attach_to": first.src_id
+    }))?;
+    add_note(
+        &mut writer,
+        &blobs,
+        &perm,
+        &ownhealth_core::testing::OpensEverySource,
+        &input,
+        &manual_src().into(),
+        None,
+        false,
+    )
+    .await?;
+
+    let mut correction = db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '30s'")
+        .execute(&mut *correction)
+        .await?;
+    let (value, src): (ObservationIn, SrcRef) = (obs(p, "79"), manual_src().into());
+    let correcting = supersede_observation(&mut correction, first.id, &value, &src, "person", "typo", None);
+    let release = async {
+        let waited = until_blocked_by(&db.pool, holder).await;
+        writer.commit().await?;
+        waited
+    };
+    let (second, waited) = tokio::join!(correcting, release);
+    let second = second?;
+    waited?;
+    correction.commit().await?;
+    let mut c = db.pool.acquire().await?;
+    assert_eq!(notes_on(&mut c, "Synthetic early note").await?, [Some(second.src_id)]);
+    Ok(())
+}
+
+/// 1909 retires the originals that corrections before it left current, and nothing it is not sure of.
+#[tokio::test]
+async fn migration_1909_keeps_one_note_of_each_copied_pair() -> R {
+    let db = TestDb::empty().await?;
+    let all = migrate::embedded()?;
+    let before: Vec<_> = all.iter().filter(|m| m.version < 1909).cloned().collect();
+    migrate::migrate(&db.pool, &before).await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let p = f.profile("alex");
+    let mut values = vec![
+        commit_observation(
+            &mut c,
+            &obs(p, "97"),
+            &manual_src().into(),
+            CommitOptions::new("person"),
+        )
+        .await?,
+    ];
+    for value in ["98", "99"] {
+        let old = values[values.len() - 1].id;
+        let next = supersede_observation(
+            &mut c,
+            old,
+            &obs(p, value),
+            &manual_src().into(),
+            "person",
+            "typo",
+            None,
+        )
+        .await?;
+        values.push(next);
+    }
+    let unrelated = commit_observation(
+        &mut c,
+        &obs_with(p, "5", "glucose", "2345-7", "2026-09-14"),
+        &manual_src().into(),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    // (attached to, body, recorded, retired by 1909)
+    let on = |n: usize| values[n].src_id.as_str();
+    let rows = [
+        (on(0), "Synthetic copied twice", "2026-10-01T08:00:00Z", true),
+        (on(1), "Synthetic copied twice", "2026-10-01T08:00:00Z", true),
+        (on(2), "Synthetic copied twice", "2026-10-01T08:00:00Z", false),
+        (on(1), "Synthetic pair", "2026-10-02T08:00:00Z", false),
+        (on(2), "Synthetic pair, edited", "2026-10-02T08:00:00Z", false),
+        (on(1), "Synthetic written again", "2026-10-03T08:00:00Z", false),
+        (on(2), "Synthetic written again", "2026-10-04T08:00:00Z", false),
+        (on(0), "Synthetic elsewhere", "2026-10-05T08:00:00Z", false),
+        (
+            unrelated.src_id.as_str(),
+            "Synthetic elsewhere",
+            "2026-10-05T08:00:00Z",
+            false,
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (src, body, recorded, retired) in rows {
+        let id: Uuid = sqlx::query_scalar(
+            "insert into note (profile_id, kind, author_kind, attach_to, body, recorded_at, src_id) \
+             values ($1, 'journal', 'person', $2, $3, $4::text::timestamptz, $2) returning id",
+        )
+        .bind(p)
+        .bind(src)
+        .bind(body)
+        .bind(recorded)
+        .fetch_one(&mut *c)
+        .await?;
+        expected.push((id, retired));
+    }
+    drop(c);
+
+    assert!(migrate::migrate(&db.pool, &all).await?.contains(&1909));
+    for (n, (id, retired)) in expected.into_iter().enumerate() {
+        let (status, reason, stamped, linked): (String, Option<String>, bool, bool) = sqlx::query_as(
+            "select status, status_reason, superseded_at is not null, supersedes is not null from note where id = $1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+        let want = if retired { "superseded" } else { "current" };
+        assert_eq!((status.as_str(), stamped, linked), (want, retired, false), "note {n}");
+        let moved = retired.then_some("moved to the value that replaced this one");
+        assert_eq!(reason.as_deref(), moved, "note {n}");
+    }
+    Ok(())
+}

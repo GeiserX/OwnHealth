@@ -15,6 +15,7 @@
 //! | 7 | A held mail's `quarantine_item` row, for its release (`quarantine::lock_held`) |
 //! | 8 | Record-writer advisory locks, by profile and record table ([`lock_record_writers`]) |
 //! | 9 | Saved record versions (`observation`, `condition`, `appointment` and the other record tables): an archive batch's citation links (`archive::link_many`), a correction's old version (`lifecycle::lock_current`) |
+//! | 10 | `note` rows, after the result they are written on (`notes::lock_note_value`, `notes::move_value_notes`) |
 //!
 //! A path never waits for a lock of a lower step while it holds one of a higher step, and within a
 //! step it takes rows in key order. The order a path writes in, or answers in, is its own: a bulk

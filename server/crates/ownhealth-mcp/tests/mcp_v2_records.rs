@@ -1033,6 +1033,97 @@ async fn copied_journal_notes_keep_their_recorded_time() -> R {
     Ok(())
 }
 
+/// The note an agent's correction rewrites is the version before the new one, and the note it clears is
+/// retracted for the proposal's reason (#526): neither stays current on the replaced value.
+#[tokio::test]
+async fn a_note_an_agent_replaces_does_not_stay_current_on_the_old_value() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    for (mode, replacement) in [("rewrite", json!("Synthetic rewritten note")), ("clear", Value::Null)] {
+        let row = observation(
+            &w,
+            json!({"alias_group": format!("synthetic_note_{mode}")}),
+            source.clone(),
+        )
+        .await?;
+        attach_journal(
+            &w,
+            &row.src_id,
+            "Synthetic read note",
+            Some(source.clone().into()),
+            false,
+        )
+        .await?;
+        let queued = propose_correction(&mcp, row.id, json!({"note": replacement}))
+            .await?
+            .ok();
+        let saved = accept_correction(&w, queued).await?;
+        let (old, status, reason): (Uuid, String, Option<String>) =
+            sqlx::query_as("select id, status, status_reason from note where attach_to = $1")
+                .bind(&row.src_id)
+                .fetch_one(&w.db.pool)
+                .await?;
+        let now: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+            "select n.body, n.supersedes from note n join observation o on o.src_id = n.attach_to \
+             where o.id = $1 and n.status = 'current'",
+        )
+        .bind(saved)
+        .fetch_all(&w.db.pool)
+        .await?;
+        assert_eq!(reason.as_deref(), Some("Synthetic correction"), "{mode}");
+        if mode == "rewrite" {
+            assert_eq!(status, "superseded");
+            assert_eq!(now, [("Synthetic rewritten note".to_owned(), Some(old))]);
+        } else {
+            assert_eq!(status, "retracted");
+            assert!(now.is_empty(), "{now:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A moved note keeps its recorded time, so both versions were recorded before the correction. A list
+/// for a day before it shows one of them, as it did on that day (#526).
+#[tokio::test]
+async fn a_list_for_a_day_before_the_correction_shows_a_moved_note_once() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    let row = observation(&w, json!({"value_num": 7}), source).await?;
+    sqlx::query(
+        "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, recorded_at, src_id) \
+         values ($1, 'journal', 'person', $2, 'en', $3, 'Synthetic older note', now() - interval '4 days', $3)",
+    )
+    .bind(w.pid("alex"))
+    .bind(w.user("alex"))
+    .bind(&row.src_id)
+    .execute(&w.db.pool)
+    .await?;
+    let queued = propose_correction(&mcp, row.id, json!({"value": "8"})).await?.ok();
+    accept_correction(&w, queued).await?;
+    let day = (chrono::Utc::now() - chrono::Duration::days(2))
+        .date_naive()
+        .to_string();
+    for as_of in [None, Some(day)] {
+        let mut args = json!({"profile": "alex", "kind": "journal", "limit": 50});
+        if let Some(day) = &as_of {
+            args["as_of"] = json!(day);
+        }
+        let listed = mcp.call("list_notes", args).await?.ok();
+        let moved: Vec<Uuid> = sqlx::query_scalar("select id from note where body = 'Synthetic older note'")
+            .fetch_all(&w.db.pool)
+            .await?;
+        assert_eq!(moved.len(), 2);
+        let seen = moved
+            .iter()
+            .filter(|id| listed.to_string().contains(&id.to_string()))
+            .count();
+        assert_eq!(seen, 1, "{as_of:?}: {listed}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_note_correction_replaces_only_the_note_the_agent_saw() -> R {
     let w = world().await?;

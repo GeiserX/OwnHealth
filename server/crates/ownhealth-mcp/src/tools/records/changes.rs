@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use ownhealth_core::access::Permission;
+use ownhealth_core::notes::replace_value_note;
 use ownhealth_core::observations::{
     CommitOptions, EffectivePrecision, EffectiveTiming, Observation, ObservationIn, SENSITIVITY, category_scope,
     commit_observation, correct_observation, get_observation_for_profile, retract_observation,
@@ -1049,7 +1050,11 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
     };
     if let Some(old) = target(conn, proposer, draft).await? {
         let table = match old {
-            Target::Observation(_) => "observation",
+            Target::Observation(_) => {
+                // the documents before the row, as the correction itself takes them
+                ownhealth_core::review_locks::lock_correction_documents(conn, old.id()).await?;
+                "observation"
+            }
             Target::Clinical { .. } => records::table_of(&draft.record_kind)?,
         };
         let sql = format!("select id from {table} where id = $1 for update");
@@ -1102,6 +1107,23 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
             } = observation_input(conn, proposer, draft, fields, old).await?;
             let reviewer_id = ctx.reviewer.user_id.ok_or_else(v2::scope_missing)?;
             let src = SrcRef::New(source.clone());
+            let note = fields.get("note").and_then(Value::as_str);
+            // Only the note the proposer saw is replaced, before the correction moves the others: any
+            // other note, including one added while the proposal waited, follows the corrected reading.
+            let replaced = match (old, proposal.replaces_note) {
+                (Some(old), Some(ReplacedNote { note: Some(id) })) => {
+                    // None: the note was edited or removed while the proposal waited, and the reviewer
+                    // would overwrite a text nobody has seen
+                    let labels = replace_value_note(conn, old, id, note.is_some(), reason)
+                        .await?
+                        .ok_or_else(v2::stale_version)?;
+                    Some((id, labels))
+                }
+                // made before OwnHealth recorded which note a change replaces: the note the
+                // proposer saw cannot be told from one added since, so nothing is overwritten
+                (Some(_), None) if fields.contains_key("note") => return Err(note_unresolved().into()),
+                _ => None,
+            };
             let saved = if let Some(old) = old {
                 correct_observation(conn, old, obs.clone(), &src, reason, reviewer_id, &timing).await?
             } else {
@@ -1117,22 +1139,19 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                 )
                 .await?
             };
-            if let Some(old) = old {
-                // only the note the proposer saw is replaced; any other note, including one added
-                // while the proposal waited, follows the corrected reading
-                let replaced = match proposal.replaces_note {
-                    Some(replaced) => replaced.note,
-                    // made before OwnHealth recorded which note a change replaces: the note the
-                    // proposer saw cannot be told from one added since, so nothing is overwritten
-                    None if fields.contains_key("note") => return Err(note_unresolved().into()),
-                    None => None,
-                };
-                copy_journal_notes(conn, old, &saved.src_id, replaced).await?;
-            }
-            if let Some(note) = fields.get("note").and_then(Value::as_str) {
+            if let Some(note) = note {
+                let mut labels = old.map_or_else(|| obs.sensitivity.clone(), |old| old.sensitivity.clone());
+                let (supersedes, kept) = replaced.unzip();
+                // the next version of a note keeps the labels of the one it replaces
+                for label in kept.unwrap_or_default() {
+                    if !labels.contains(&label) {
+                        labels.push(label);
+                    }
+                }
                 let note_src = create_src(conn, &source).await?;
                 sqlx::query(
-                    "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity)                      values ($1, 'journal', 'agent', $2, $3, $4, $5, $6, $7, $8)",
+                    "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, \
+                     sensitivity, supersedes) values ($1, 'journal', 'agent', $2, $3, $4, $5, $6, $7, $8, $9)",
                 )
                 .bind(obs.profile_id)
                 .bind(proposer.principal.user_id)
@@ -1141,7 +1160,8 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                 .bind(note.trim())
                 .bind(obs.effective_at)
                 .bind(&note_src)
-                .bind(old.map_or(obs.sensitivity.as_slice(), |old| old.sensitivity.as_slice()))
+                .bind(&labels)
+                .bind(supersedes)
                 .execute(&mut *conn)
                 .await?;
             }
@@ -1202,21 +1222,6 @@ fn note_unresolved() -> crate::envelope::ToolError {
         "This proposal does not say which note it replaces.",
         "Reject it and ask the agent to propose the note change again.",
     )
-}
-
-async fn copy_journal_notes(
-    conn: &mut PgConnection,
-    old: &Observation,
-    replacement_src: &str,
-    replaced: Option<Uuid>,
-) -> ToolResult<()> {
-    // The note the proposal replaces was edited or removed while it waited: the reviewer would
-    // overwrite a text nobody has seen.
-    if ownhealth_core::notes::copy_journal_notes(conn, old, replacement_src, replaced).await? {
-        Ok(())
-    } else {
-        Err(v2::stale_version().into())
-    }
 }
 
 async fn clinical_source(

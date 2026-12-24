@@ -2669,9 +2669,38 @@ async fn a_correction_on_the_biomarkers_page_keeps_the_values_notes() -> R {
     .await?;
     let new_src = fixed["src"].as_str().unwrap_or_default().to_string();
     assert!(!new_src.is_empty(), "{fixed}");
-    assert!(
-        attached.contains(&new_src),
-        "the corrected value keeps its note: {attached:?} vs {new_src}"
+    assert_eq!(attached, [new_src], "one current note, on the corrected value");
+
+    // a second correction moves it again, and its history still reaches the note as first written
+    let (s, again) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic noted marker", "value": "4,4", "unit": "mg/dL",
+            "effective_at": "2026-03-02", "corrects": fixed["id"], "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{again}");
+    let history: Vec<(Option<String>, String)> = sqlx::query_as(
+        "with recursive version as ( \
+           select id, supersedes, attach_to, status, 0 as depth from note \
+           where body = 'synthetic note kept through a correction' and status = 'current' \
+           union all select n.id, n.supersedes, n.attach_to, n.status, v.depth + 1 \
+           from note n join version v on n.id = v.supersedes) \
+         select attach_to, status from version order by depth",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    let on = |value: &Value| value["src"].as_str().map(str::to_owned);
+    assert_eq!(
+        history,
+        [
+            (on(&again), "current".to_owned()),
+            (on(&fixed), "superseded".to_owned()),
+            (on(&first), "superseded".to_owned()),
+        ]
     );
     Ok(())
 }
@@ -2770,7 +2799,7 @@ async fn a_correction_keeps_the_title_links_citations_and_quotes_of_a_note() -> 
                    from note_source c where c.note_id = n.id), \
          'quotes', (select jsonb_agg(to_jsonb(q) - 'id' - 'note_id' - 'created_at' order by q.position) \
                     from note_quote q where q.note_id = n.id)) \
-         from note n where n.body = 'synthetic full note' and n.attach_to = $1 and n.status = 'current'";
+         from note n where n.body = 'synthetic full note' and n.attach_to = $1";
     let original: Value = sqlx::query_scalar(whole).bind(&first_src).fetch_one(pool).await?;
     let kept: Value = sqlx::query_scalar(whole)
         .bind(fixed["src"].as_str())
@@ -2780,6 +2809,11 @@ async fn a_correction_keeps_the_title_links_citations_and_quotes_of_a_note() -> 
     assert_eq!(original["cites"].as_array().map(Vec::len), Some(2), "{original}");
     assert_eq!(original["quotes"][0]["quoted_text"], "synthetic excerpt", "{original}");
     assert_eq!(kept, original, "the corrected value keeps the whole note");
+    let current: Vec<Option<String>> =
+        sqlx::query_scalar("select attach_to from note where body = 'synthetic full note' and status = 'current'")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(current, [fixed["src"].as_str().map(str::to_owned)]);
     Ok(())
 }
 

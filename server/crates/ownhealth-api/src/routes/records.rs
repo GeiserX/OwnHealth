@@ -1590,10 +1590,8 @@ async fn manual_observation(
                 );
             }
             let reason = body.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("corrected");
-            let committed = correct_observation(&mut tx, &previous, obs, &src, reason, user_id, &timing).await?;
-            // the value's journal notes follow it to the corrected row, as they do for an MCP correction
-            ownhealth_core::notes::copy_journal_notes(&mut tx, &previous, &committed.src_id, None).await?;
-            committed
+            // the value's notes move to the corrected row with it
+            correct_observation(&mut tx, &previous, obs, &src, reason, user_id, &timing).await?
         }
         None => {
             // the same entry already stored exactly as typed (a result saved twice): cite this entry as

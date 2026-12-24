@@ -1670,13 +1670,17 @@ pub async fn lock_mcp_change_documents(
 }
 
 /// The documents a correction of `observation` names in the version it stores: the one the result came
-/// from and those that cite it. The insert checks them, and that check waits for a move or a retraction
+/// from, those that cite it, and those quoted by the notes that move with it. The insert checks them, and that check waits for a move or a retraction
 /// of the document, which in turn waits for the result to withdraw it. So a correction takes them before
 /// the result's row (step 3 before step 9); one that waited then reads the row as the move left it.
 pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<()> {
     let documents: Vec<Uuid> = sqlx::query_scalar(
         "select document_id from observation where id = $1 and document_id is not null \
-         union select document_id from observation_link where observation_id = $1 and document_id is not null",
+         union select document_id from observation_link where observation_id = $1 and document_id is not null \
+         union select q.document_id from observation o \
+         join note n on n.profile_id = o.profile_id and n.attach_to = o.src_id and n.status = 'current' \
+         join note_quote q on q.note_id = n.id \
+         where o.id = $1 and q.document_id is not null",
     )
     .bind(observation)
     .fetch_all(&mut *conn)
@@ -1684,6 +1688,42 @@ pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uui
     let mut set = LockSet::new();
     for document in documents {
         set.document(document, RowMode::KeyShare);
+    }
+    set.acquire(conn).await?;
+    Ok(())
+}
+
+/// The locks a note needs before the result it is written on: its profile, the documents of `observations`
+/// (the result and its later versions) and the documents of the sources it quotes, in one set. A
+/// retraction of a document holds it, then takes its visits and its notes, then its results. A note
+/// writer that held a result first would wait for a visit such a retraction holds.
+pub(crate) async fn lock_note_documents(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    observations: &[Uuid],
+    quoted: &[&str],
+) -> Result<()> {
+    let named: Vec<Uuid> = sqlx::query_scalar(
+        "select document_id from observation where id = any($1) and document_id is not null \
+         union select document_id from observation_link where observation_id = any($1) and document_id is not null",
+    )
+    .bind(observations)
+    .fetch_all(&mut *conn)
+    .await?;
+    let quoted: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct document_id from src where id = any($1) and profile_id = $2 and document_id is not null",
+    )
+    .bind(quoted)
+    .bind(profile)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut set = LockSet::new();
+    set.profile(profile, RowMode::KeyShare);
+    for document in named {
+        set.document(document, RowMode::KeyShare);
+    }
+    for document in quoted {
+        set.document(document, RowMode::Share);
     }
     set.acquire(conn).await?;
     Ok(())

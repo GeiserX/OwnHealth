@@ -13,7 +13,7 @@
 //! the links and citations the proposer cannot see. The server reads those hidden parts only to
 //! decide who may review the change; the proposer's answer never carries them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use futures::future::BoxFuture;
 
@@ -454,6 +454,19 @@ pub async fn list_notes(call: &mut Call<'_>) -> ToolResult<Answer> {
         .await?
         .into_iter()
         .filter(|row| cutoff.is_none_or(|cutoff| row.recorded_at <= cutoff))
+        .collect();
+    // A note that moved with a corrected value keeps its recorded time, so both versions were recorded
+    // before the correction. A version is listed from the moment the one before it was superseded.
+    let replaced_at: HashMap<Uuid, DateTime<Utc>> = rows
+        .iter()
+        .filter_map(|row| row.superseded_at.map(|at| (row.id, at)))
+        .collect();
+    let rows: Vec<NoteRow> = rows
+        .into_iter()
+        .filter(|row| {
+            let since = row.supersedes.and_then(|id| replaced_at.get(&id));
+            since.zip(cutoff.as_ref()).is_none_or(|(since, cutoff)| since <= cutoff)
+        })
         .collect();
     let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let mut cited = notes::visible_sources(&mut *call.conn, &RecordSources(&perm), &ids).await?;
@@ -1256,6 +1269,10 @@ async fn apply_note(conn: &mut PgConnection, ctx: &ReviewContext<'_>, change: &M
         )
         .await?
     {
+        // the value the note is written on is locked before the note, as a correction of it does
+        notes::lock_value_of_note(&mut *conn, ctx.proposer.permission, id, None, &[])
+            .await
+            .map_err(core_fail)?;
         sqlx::query("select id from note where id = $1 for update")
             .bind(id)
             .execute(&mut *conn)
