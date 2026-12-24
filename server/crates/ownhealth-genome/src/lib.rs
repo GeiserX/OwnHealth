@@ -7,6 +7,7 @@
 pub mod carrier;
 pub mod clinvar;
 pub mod clinvar_fetch;
+pub mod clinvar_older;
 pub mod couple;
 mod extents;
 pub mod findings;
