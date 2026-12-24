@@ -1283,20 +1283,49 @@ async fn the_newest_wearable_day_follows_the_persons_clock_west_and_east() -> R 
 /// call is fixed at 20:00 UTC, as it is for a later page.
 #[tokio::test]
 async fn the_newest_wearable_day_is_one_that_has_begun_at_the_cutoff() -> R {
-    // minutes from UTC, the samples as (days ago, hour) in UTC, and the newest day at the cutoff
+    // minutes from UTC, the samples as (metric, start, end) with (days ago, hour) in UTC, and the newest day
+    let (steps, sleep) = ("steps", "sleep_asleep");
     for (case, offset, samples, newest) in [
-        ("east, already the next day", 600, vec![(-1, 19)], day(-2)),
-        ("east, the next day comes later", 60, vec![(-1, 12), (-2, 8)], day(-1)),
+        (
+            "east, already the next day",
+            600,
+            vec![(steps, (-1, 19), None)],
+            day(-2),
+        ),
+        (
+            "east, woken on the next day",
+            600,
+            vec![(sleep, (-1, 10), Some((-1, 19)))],
+            day(-2),
+        ),
+        (
+            "east, the next day comes later",
+            60,
+            vec![(steps, (-1, 12), None), (steps, (-2, 8), None)],
+            day(-1),
+        ),
         (
             "Greenwich, the next day comes later",
             0,
-            vec![(-1, 12), (-2, 8)],
+            vec![(steps, (-1, 12), None), (steps, (-2, 8), None)],
             day(-1),
         ),
         (
             "west, the next day comes later",
             -300,
-            vec![(-1, 12), (-2, 13)],
+            vec![(steps, (-1, 12), None), (steps, (-2, 13), None)],
+            day(-1),
+        ),
+        (
+            "a total that ends at midnight",
+            0,
+            vec![(steps, (-1, 0), Some((-2, 0))), (steps, (-2, 8), None)],
+            day(-1),
+        ),
+        (
+            "a night that ends later",
+            0,
+            vec![(steps, (-1, 12), None), (sleep, (-1, 19), Some((-2, 3)))],
             day(-1),
         ),
     ] {
@@ -1310,8 +1339,9 @@ async fn the_newest_wearable_day_is_one_that_has_begun_at_the_cutoff() -> R {
         .fetch_one(&w.db.pool)
         .await?;
         let doc = export(&w, "src_cite_export_a", 1).await?;
-        for (ago, hour) in samples {
-            sample(&w, sid, "steps", at(day(ago), hour)?, None, 900.0, Some(doc)).await?;
+        for (metric, start, end) in samples {
+            let end = end.map(|(ago, hour)| at(day(ago), hour)).transpose()?;
+            sample(&w, sid, metric, at(day(start.0), start.1)?, end, 400.0, Some(doc)).await?;
         }
         w.exec(&format!("update wearable_sample set tz_offset_min = {offset}"))
             .await?;
