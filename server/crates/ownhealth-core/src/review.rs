@@ -853,7 +853,7 @@ async fn accept_candidate(
     // the edited value and code parts of the resource are built from the edited columns; the
     // commit builds the flag, range, unit and date from the judged row, so the export never carries
     // one the row does not store; the parts nobody edited stay as received
-    let obs = reconcile_fhir(obs, &edited);
+    let mut obs = reconcile_fhir(obs, &edited);
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
     let options = CommitOptions {
@@ -871,12 +871,17 @@ async fn accept_candidate(
         match supersede_observation_with_options(&mut *conn, old, &obs, &src, "updated at the source", &options).await {
             Ok(c) => committed = Some(c),
             Err(e @ Error::Lifecycle(_)) => {
-                let status: Option<String> = sqlx::query_scalar("select status from observation where id = $1")
-                    .bind(old)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-                if status.as_deref() != Some("retracted") {
-                    return Err(e);
+                let left: Option<(String, Vec<String>)> =
+                    sqlx::query_as("select status, sensitivity from observation where id = $1")
+                        .bind(old)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                match left {
+                    // the new fact is still a version of the withdrawn one, so it keeps its labels
+                    Some((status, labels)) if status == "retracted" => {
+                        crate::observations::keep_labels(&mut obs, labels);
+                    }
+                    _ => return Err(e),
                 }
             }
             Err(e) => return Err(e),

@@ -1384,7 +1384,19 @@ pub async fn supersede_observation_with_precision(
     .await
 }
 
-/// Replace an observation while preserving the new reading's review status and provenance.
+/// The labels of a result and those of the version it replaces, the old ones first. Nothing that replaces a
+/// result takes a label away: an amended report or an update from its source mostly comes without one.
+pub(crate) fn keep_labels(new: &mut ObservationIn, old: Vec<String>) {
+    let added = std::mem::replace(&mut new.sensitivity, old);
+    for label in added {
+        if !new.sensitivity.contains(&label) {
+            new.sensitivity.push(label);
+        }
+    }
+}
+
+/// Replace an observation while preserving the new reading's review status and provenance. The new version keeps
+/// the sensitive labels of the old one ([`keep_labels`]).
 pub async fn supersede_observation_with_options(
     conn: &mut PgConnection,
     old_id: Uuid,
@@ -1402,10 +1414,14 @@ pub async fn supersede_observation_with_options(
             "a correction cannot move a fact to another profile".into(),
         ));
     }
+    let labels = old.get("sensitivity").cloned().unwrap_or_default();
+    let labels = serde_json::from_value::<Option<Vec<String>>>(labels).map_err(|e| Error::Invalid(e.to_string()))?;
+    let mut new = new.clone();
+    keep_labels(&mut new, labels.unwrap_or_default());
     lifecycle::mark_superseded(&mut tx, "observation", old_id, Some(reason)).await?;
     let committed = commit_observation(
         &mut tx,
-        new,
+        &new,
         src,
         CommitOptions {
             supersedes: Some(old_id),
@@ -1438,14 +1454,6 @@ pub async fn correct_observation(
     replacement.candidate_row_id = previous.candidate_row_id;
     replacement.report_key.clone_from(&previous.report_key);
     replacement.source_kind.clone_from(&previous.source_kind);
-    // the previous labels stay; a label the judgment added (a recorded pregnancy, issue 432) joins them
-    let mut labels = previous.sensitivity.clone();
-    for label in std::mem::take(&mut replacement.sensitivity) {
-        if !labels.contains(&label) {
-            labels.push(label);
-        }
-    }
-    replacement.sensitivity = labels;
 
     let mut tx = sqlx::Connection::begin(conn).await?;
     crate::review_locks::lock_correction_documents(&mut tx, previous.id).await?;

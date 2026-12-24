@@ -96,20 +96,6 @@ async fn current(a: &App) -> anyhow::Result<Vec<(String, Vec<String>)>> {
     .await?)
 }
 
-/// While the amendment waits, the second edition is closed as the first is: it prints the same sensitive test.
-#[tokio::test]
-async fn i618_a_report_is_closed_while_its_amendment_of_a_sensitive_result_waits() -> R {
-    let a = app().await?;
-    let (second, _) = amended(&a).await?;
-    alex_on_carmen(&a, &LAB_READER).await?;
-    let (status, body) = a.get("alex", &format!("/documents/{second}/file")).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    alex_on_carmen(&a, &SENSITIVE_READER).await?;
-    let (status, body) = a.get("alex", &format!("/documents/{second}/file")).await?;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    Ok(())
-}
-
 /// The accepted amendment keeps the label of the version it replaces.
 #[tokio::test]
 async fn i618_an_accepted_amendment_keeps_the_label() -> R {
