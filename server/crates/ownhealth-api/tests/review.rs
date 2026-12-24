@@ -9256,7 +9256,8 @@ async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
                 .await?;
             let mut tx = editing_stored(&a).await?;
             sqlx::query(
-                "update observation set effective_at = effective_at - interval '10 days' where document_id = $1",
+                "update observation set effective_at = effective_at - interval '10 days', \
+                 effective_date = effective_date - 10 where document_id = $1",
             )
             .bind(earlier)
             .execute(&mut *tx)
@@ -9351,10 +9352,16 @@ async fn i621_an_amendment_with_an_unreadable_id_hides_only_its_own_matches() ->
 
 /// Issue 621: rows held because another sample's report holds the same results are counted for who may open that
 /// report. Each check names its result, and the count is settled by those names: a check that names none, as the
-/// imports before issue 551 wrote them, hides the count.
+/// imports before issue 551 wrote them, or that has no detail at all, hides the count.
 #[tokio::test]
 async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_result() -> R {
-    for unnamed in [false, true] {
+    // what one check becomes, or nothing: the earlier file moves then
+    for edit in [
+        None,
+        Some((r#" \([0-9a-f-]{36}\)""#, "\"")),
+        Some((r#""detail": "[^"]*[0-9a-f-]{36}\)?""#, r#""detail": null"#)),
+        Some((r#""detail": "[^"]*[0-9a-f-]{36}\)?", "#, "")),
+    ] {
         let a = app().await?;
         let day = "05/05/2026";
         let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&SIX_TESTS, 0)).await?;
@@ -9371,15 +9378,19 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
         }
         let before = job_result(&a, &SENSITIVE_READER, job).await?;
         assert_eq!(before["reasons"]["duplicate"], json!(SIX_TESTS.len()), "{before}");
-        if unnamed {
-            sqlx::query(
+        if let Some((detail, instead)) = edit {
+            let edited = sqlx::query(
                 "update review_item set payload = \
-                 regexp_replace(payload::text, ' \\([0-9a-f-]{36}\\)\"', '\"', 'g')::jsonb \
-                 where id = (select id from review_item where document_id = $1 and kind = 'candidate_row' limit 1)",
+                 regexp_replace(payload::text, $2, $3, 'g')::jsonb \
+                 where id = (select id from review_item where document_id = $1 and kind = 'candidate_row' limit 1) \
+                   and payload::text ~ $2",
             )
             .bind(doc)
+            .bind(detail)
+            .bind(instead)
             .execute(&a.rt.pool)
             .await?;
+            assert_eq!(edited.rows_affected(), 1, "{detail}");
         } else {
             move_to_lucia(&a, earlier).await?;
             let both = job_result(&a, &SENSITIVE_READER, job).await?;
@@ -9391,16 +9402,26 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
             alex_leaves_lucia(&a).await?;
         }
         let after = job_result(&a, &SENSITIVE_READER, job).await?;
-        assert_eq!(after["reasons"].get("duplicate"), None, "unnamed {unnamed}: {after}");
+        assert_eq!(after["reasons"].get("duplicate"), None, "{edit:?}: {after}");
         let (_, list) = a
             .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
             .await?;
         let cards = list["items"].as_array().map_or(0, Vec::len);
+        // the rows still wait for a person, and tell of no match
         assert_eq!(
-            after["queued"],
-            json!(cards),
-            "unnamed {unnamed}: {after} beside {list}"
+            (&after["queued"], cards),
+            (&json!(SIX_TESTS.len()), SIX_TESTS.len()),
+            "{edit:?}: {after} beside {list}"
         );
+        if edit.is_none() {
+            for check in &checks {
+                let result = ownhealth_normalize::matched_observation(check).unwrap_or_default();
+                assert!(
+                    !list.to_string().contains(&result.to_string()),
+                    "names a result that left: {list}"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -10193,150 +10214,5 @@ async fn a_printed_range_whose_limits_the_card_hides_can_be_edited() -> R {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    Ok(())
-}
-
-/// Scratch only: the time of the job list, 200 finished jobs over 100 reports of 300 held rows each.
-#[tokio::test]
-async fn i621_cost_of_the_job_list() -> R {
-    let a = app().await?;
-    let day = "05/05/2026";
-    imported_by_a_job(&a, "LN-621-1", day, day_rows(&SIX_TESTS, 0)).await?;
-    let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&SIX_TESTS, 0)).await?;
-    let mut tx = editing_stored(&a).await?;
-    sqlx::query("create temp table copies as select n, gen_random_uuid() as id from generate_series(1, 100) n")
-        .execute(&mut *tx)
-        .await?;
-    let docs = sqlx::query(
-        "insert into document select (jsonb_populate_record(d, jsonb_build_object('id', c.id, 'blob_sha256', \
-           '\\x' || encode(sha256(c.id::text::bytea), 'hex')))).* from document d, copies c where d.id = $1",
-    )
-    .bind(doc)
-    .execute(&mut *tx)
-    .await?;
-    assert_eq!(docs.rows_affected(), 100);
-    let items = sqlx::query(
-        "insert into review_item select (jsonb_populate_record(i, jsonb_build_object('id', gen_random_uuid(), \
-           'document_id', c.id))).* from review_item i, copies c, generate_series(1, 50) \
-         where i.document_id = $1 and i.kind = 'candidate_row'",
-    )
-    .bind(doc)
-    .execute(&mut *tx)
-    .await?;
-    assert_eq!(items.rows_affected(), 30_000);
-    let jobs = sqlx::query(
-        "insert into job (kind, payload, state, result, finished_at) \
-         select j.kind, j.payload || jsonb_build_object('document_id', c.id), 'done', \
-           j.result || jsonb_build_object('document_id', c.id), now() \
-         from job j, copies c, generate_series(1, 2) where j.id = $1",
-    )
-    .bind(job)
-    .execute(&mut *tx)
-    .await?;
-    assert_eq!(jobs.rows_affected(), 200);
-    tx.commit().await?;
-    sqlx::query("analyze").execute(&a.rt.pool).await?;
-    alex_on_carmen(&a, &SENSITIVE_READER).await?;
-    let newest: Vec<i64> = sqlx::query_scalar("select id from job order by id desc limit 3")
-        .fetch_all(&a.rt.pool)
-        .await?;
-    let polled = format!("/jobs?ids={},{},{}", newest[0], newest[1], newest[2]);
-    for uri in ["/jobs?limit=200", "/jobs", polled.as_str()] {
-        let mut took = Vec::new();
-        for _ in 0..12 {
-            let start = std::time::Instant::now();
-            let (status, body) = a.get("alex", uri).await?;
-            took.push(start.elapsed().as_secs_f64() * 1000.0);
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(
-                body["jobs"][0]["result"]["reasons"]["duplicate"],
-                json!(SIX_TESTS.len())
-            );
-        }
-        took.sort_by(f64::total_cmp);
-        println!("COST {uri}: median {:.1} ms, slowest {:.1} ms", took[6], took[11]);
-    }
-    Ok(())
-}
-
-/// Scratch only: the time of the job list, 200 finished jobs over 100 copies of one report, each with a row that names
-/// no result, in a household with 2,000 other files.
-#[tokio::test]
-async fn i621_cost_of_a_job_list_of_copies() -> R {
-    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
-    ownhealth_ingest_pdf::register();
-    let a = app().await?;
-    let (pdf, _) = lab_report_pdf(&LabReport {
-        lab: "LabNorte",
-        title: "Informe",
-        patient: "ORTEGA, CARMEN",
-        birth: "30/01/1955",
-        collected: "05/05/2026",
-        report_id: "LN-621-9",
-        pages: vec![day_rows(&["Glucosa", "Creatinina", "Sodio"], 0)],
-    });
-    let (original, _) = file_imported_by(&a, "import.pdf", "application/pdf", &pdf).await?;
-    let result: Uuid = sqlx::query_scalar("select id from observation where document_id = $1 order by id limit 1")
-        .bind(original)
-        .fetch_one(&a.rt.pool)
-        .await?;
-    ownhealth_core::observations::retract_observation(&mut *a.conn().await?, result, "Synthetic withdrawal").await?;
-    let copy = [pdf.as_slice(), b"\n%copy"].concat();
-    let (doc, job) = file_imported_by(&a, "import.pdf", "application/pdf", &copy).await?;
-    let mut tx = editing_stored(&a).await?;
-    sqlx::query("create temp table copies as select n, gen_random_uuid() as id from generate_series(1, 2100) n")
-        .execute(&mut *tx)
-        .await?;
-    for (rows, sql) in [
-        (
-            2100,
-            "insert into document select (jsonb_populate_record(d, jsonb_build_object('id', c.id, 'blob_sha256', \
-               '\\x' || encode(sha256(c.id::text::bytea), 'hex')))).* from document d, copies c where d.id = $1",
-        ),
-        (
-            2100,
-            "insert into document_page select (jsonb_populate_record(p, jsonb_build_object('document_id', c.id) \
-               || case when c.n > 100 then jsonb_build_object('words_blob', \
-                    '\\x' || encode(sha256(c.id::text::bytea), 'hex')) else '{}' end)).* \
-             from document_page p, copies c where p.document_id = $1",
-        ),
-        (
-            100,
-            "insert into review_item select (jsonb_populate_record(i, jsonb_build_object('id', gen_random_uuid(), \
-               'document_id', c.id))).* from review_item i, copies c \
-             where i.document_id = $1 and i.kind = 'candidate_row' and c.n <= 100",
-        ),
-    ] {
-        let added = sqlx::query(sql).bind(doc).execute(&mut *tx).await?;
-        assert_eq!(added.rows_affected(), rows, "{sql}");
-    }
-    let jobs = sqlx::query(
-        "insert into job (kind, payload, state, result, finished_at) \
-         select j.kind, j.payload || jsonb_build_object('document_id', c.id), 'done', \
-           j.result || jsonb_build_object('document_id', c.id), now() \
-         from job j, copies c, generate_series(1, 2) where j.id = $1 and c.n <= 100",
-    )
-    .bind(job)
-    .execute(&mut *tx)
-    .await?;
-    assert_eq!(jobs.rows_affected(), 200);
-    tx.commit().await?;
-    sqlx::query("analyze").execute(&a.rt.pool).await?;
-    alex_on_carmen(&a, &SENSITIVE_READER).await?;
-    for uri in ["/jobs?limit=200", "/jobs"] {
-        let mut took = Vec::new();
-        for _ in 0..12 {
-            let start = std::time::Instant::now();
-            let (status, body) = a.get("alex", uri).await?;
-            took.push(start.elapsed().as_secs_f64() * 1000.0);
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(body["jobs"][0]["result"]["reasons"]["copy_row_unmatched"], json!(1));
-        }
-        took.sort_by(f64::total_cmp);
-        println!(
-            "COST copies {uri}: median {:.1} ms, slowest {:.1} ms",
-            took[6], took[11]
-        );
-    }
     Ok(())
 }
