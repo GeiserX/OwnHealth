@@ -5737,6 +5737,113 @@ async fn older_limits_for_another_sex_judge_nothing_until_the_profile_fits() -> 
     Ok(())
 }
 
+/// `resource` as release 0.1.0 left it when its import stored it at once: `accepted_by = 'auto'`, the first range it
+/// sent, whoever that is for, and the resource as it arrived. With `replaced`, a household alias then named the
+/// analyte and its re-derivation replaced the row: the new one is `auto` too, and its `fhir` is one that 0.1.0 built
+/// from the columns, with that one range and nobody it applies to. Gives the first row.
+async fn stored_by_0_1_0(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &ownhealth_core::demo::Family,
+    resource: &Value,
+    replaced: bool,
+) -> anyhow::Result<Uuid> {
+    let id = resource["id"].as_str().unwrap_or_default();
+    let mut bundle = lab_bundle(id, &[])?;
+    if let Some(entries) = bundle["entry"].as_array_mut() {
+        entries.push(json!({"resource": resource}));
+    }
+    let (doc, summary) = import_file(conn, env, fam, &bundle, id).await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let (row, accepted_by): (Uuid, String) =
+        sqlx::query_as("select id, accepted_by from observation where document_id = $1")
+            .bind(doc)
+            .fetch_one(&mut *conn)
+            .await?;
+    assert_eq!(accepted_by, "auto");
+    let name = resource["code"]["text"].as_str().unwrap_or_default();
+    let high = resource["referenceRange"][0]["high"]["value"].as_f64();
+    let value = resource["valueQuantity"]["value"].as_f64();
+    let text = high.map(|high| format!("< {high:.1}"));
+    let judged = if value > high { "H" } else { "N" };
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "update observation set source_fhir = null, ref_basis = null, ref_applies = null, ref_low = null, \
+         ref_high = $2::float8::numeric, printed_ref_range = $3, interpretation = $4, fhir = $5, \
+         derivation_version = 'norm-0.1.0+t00000000' where id = $1",
+    )
+    .bind(row)
+    .bind(high)
+    .bind(&text)
+    .bind(judged)
+    .bind(resource)
+    .execute(&mut *conn)
+    .await?;
+    if replaced {
+        let built = json!({
+            "resourceType": "Observation", "status": "final",
+            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7", "display": name}], "text": name},
+            "effectiveDateTime": "2026-05-12T07:00:00+00:00",
+            "valueQuantity": {"value": value, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+            "interpretation": flag_coding(judged),
+            "referenceRange": [{"high": {"value": high, "unit": "mg/dL"}, "text": text}],
+        });
+        let columns: String = sqlx::query_scalar(
+            "select string_agg(quote_ident(column_name), ', ') from information_schema.columns \
+             where table_schema = current_schema() and table_name = 'observation' and is_generated = 'NEVER'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into observation ({columns}) select {columns} from (select (jsonb_populate_record(o, $2)).* \
+             from observation o where o.id = $1) n"
+        )))
+        .bind(row)
+        .bind(json!({"id": Uuid::new_v4(), "supersedes": row, "fhir": built}))
+        .execute(&mut *conn)
+        .await?;
+        // the first row had the name for its group and no canonical value: no alias matched it
+        sqlx::query(
+            "update observation set status = 'superseded', superseded_at = clock_timestamp(), \
+             status_reason = 'rederive norm-0.1.0+t00000000', alias_group = 'azucar_sintetica', \
+             value_canonical = null, unit_canonical = null where id = $1",
+        )
+        .bind(row)
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query("set local session_replication_role = origin")
+        .execute(&mut *conn)
+        .await?;
+    Ok(row)
+}
+
+/// A woman's result from release 0.1.0, which took the range for men because it came first. This version picks the
+/// range for her from the resource as it arrived, also when 0.1.0 had re-derived the result before the upgrade.
+#[tokio::test]
+async fn a_result_that_0_1_0_rederived_gets_the_range_its_source_sent() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut now = Vec::new();
+    for (id, replaced) in [("synthetic-kept", false), ("synthetic-rederived", true)] {
+        let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+        let ranges = json!([sex_range(FOR_MEN, 80.0), sex_range(FOR_WOMEN, 50.0)]);
+        let mut sent = glucose(id, 60.0, ranges);
+        sent["code"]["text"] = json!("Azucar sintetica");
+        sent["subject"] = json!({"reference": "Patient/alex-rivera"});
+        let row = stored_by_0_1_0(&mut sp, &env, &fam, &sent, replaced).await?;
+        now.push((id, judged_as(&mut sp, fam.profile("alex"), row, Some("female")).await?));
+        sp.rollback().await?;
+    }
+    let hers = (Some("H".to_string()), None, Some(50.0), false);
+    assert_eq!(now, [("synthetic-kept", hers.clone()), ("synthetic-rederived", hers)]);
+    Ok(())
+}
+
 /// Issue 532: a result whose limits stop judging keeps the flag its lab sent, and its stored resource
 /// offers no limits another reader could judge it by.
 #[tokio::test]
