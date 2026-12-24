@@ -395,7 +395,8 @@ async fn all_or_nothing(w: &World, twin: &World, at: Option<&str>, on_file: bool
         (on_file, on_file, on_file),
         "{at:?}: sentence, row and source: {env}"
     );
-    let without = without_source_ids(phenytoin_as_of(twin, at).await?);
+    // the twin answers for the same day, also when midnight falls between the two calls
+    let without = without_source_ids(phenytoin_as_of(twin, at.or(env["as_of"].as_str())).await?);
     let says = without["not_assessed"].to_string();
     assert!(
         says.contains("CYP2C9: no genome finding on record"),
@@ -437,6 +438,8 @@ async fn a_result_withdrawn_for_good_leaves_the_answer_of_a_person_without_it() 
     let twin = phenytoin_world(SAME_DAY, false).await?;
     withdrawn(&w, "2026-06-10T10:00:00Z", None).await?;
     all_or_nothing(&w, &twin, Some("2026-06-09T12:00:00Z"), true).await?;
+    // 03:00 of 10 June in UTC: the day the agent wrote counts, and the result is on file at its end
+    all_or_nothing(&w, &twin, Some("2026-06-09T22:00:00-05:00"), true).await?;
     for at in [
         Some("2026-06-10"),
         Some("2026-06-10T09:00:00Z"),
@@ -461,8 +464,10 @@ async fn a_withdrawal_of_today_counts_at_once() -> R {
     all_or_nothing(&w, &twin, None, true).await?;
     let mut c = w.conn().await?;
     ownhealth_genome::withdrawal::withdraw(&mut c, alex, &id, "Synthetic", None).await?;
-    let today = ownhealth_core::access::today().to_string();
-    for at in [None, Some(today.as_str())] {
+    // the database's own day after each write, which is the clock that stamped it
+    let today = "select (clock_timestamp() at time zone 'utc')::date::text";
+    let day: String = sqlx::query_scalar(today).fetch_one(&mut *c).await?;
+    for at in [None, Some(day.as_str())] {
         all_or_nothing(&w, &twin, at, false).await?;
     }
     let open: uuid::Uuid =
@@ -471,7 +476,8 @@ async fn a_withdrawal_of_today_counts_at_once() -> R {
             .fetch_one(&mut *c)
             .await?;
     ownhealth_genome::withdrawal::restore(&mut c, alex, &id, open, None).await?;
-    for at in [None, Some(today.as_str())] {
+    let day: String = sqlx::query_scalar(today).fetch_one(&mut *c).await?;
+    for at in [None, Some(day.as_str())] {
         all_or_nothing(&w, &twin, at, true).await?;
     }
     Ok(())
