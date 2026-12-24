@@ -163,6 +163,32 @@ async fn i618_an_accepted_update_from_the_source_keeps_the_label() -> R {
     Ok(())
 }
 
+/// An update that names a withdrawn result of another profile is refused, and takes no label from it. No import
+/// writes such an item, and its card would show to nobody, so the item is accepted without the route.
+#[tokio::test]
+async fn i618_an_update_of_a_withdrawn_result_of_another_profile_is_refused() -> R {
+    let a = app().await?;
+    let (carmen, lucia) = (a.family.profile("carmen"), a.family.profile("lucia"));
+    let mut c = a.conn().await?;
+    let other = lane_i::obs(lucia, "97", json!({"sensitivity": ["mental_health"]}));
+    let src = SrcRef::New(lane_i::manual_src());
+    let other = commit_observation(&mut c, &other, &src, CommitOptions::new("person"))
+        .await?
+        .id;
+    retract_observation(&mut c, other, "synthetic retraction").await?;
+    let update = serde_json::to_value(lane_i::obs(carmen, "98", json!({})))?;
+    let payload = json!({"observation": update, "supersedes": other,
+                         "src": {"kind": "manual", "profile_id": carmen}});
+    let item = lane_i::item(&a, "carmen", "candidate_row", Some(payload), json!({})).await?;
+    let accepted = ownhealth_core::review::accept(&mut c, item, a.family.user("alex"), None).await;
+    assert!(
+        matches!(accepted, Err(ownhealth_core::Error::Lifecycle(_))),
+        "{accepted:?}"
+    );
+    assert!(current(&a).await?.is_empty());
+    Ok(())
+}
+
 /// Stores a sensitive LDL result of 97 for Carmen, as a person entered it, with what `extra` says of it.
 async fn labelled(a: &App, extra: serde_json::Value) -> anyhow::Result<Uuid> {
     let mut row = json!({"sensitivity": ["mental_health"]});

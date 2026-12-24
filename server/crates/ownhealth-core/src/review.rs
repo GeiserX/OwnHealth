@@ -872,8 +872,9 @@ async fn accept_candidate(
             Ok(c) => committed = Some(c),
             Err(e @ Error::Lifecycle(_)) => {
                 let left: Option<(String, Vec<String>)> =
-                    sqlx::query_as("select status, sensitivity from observation where id = $1")
+                    sqlx::query_as("select status, sensitivity from observation where id = $1 and profile_id = $2")
                         .bind(old)
+                        .bind(obs.profile_id)
                         .fetch_optional(&mut *conn)
                         .await?;
                 match left {
