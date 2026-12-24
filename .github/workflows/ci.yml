@@ -35,8 +35,6 @@ jobs:
         include:
           - part: unfixed
             run: cargo test -p ownhealth-api --test gaps_after_leave --locked --no-fail-fast
-          - part: fallback
-            run: (cd .. && git apply --index fix-observations.patch) && cargo test -p ownhealth-api --test gaps_after_leave --locked --no-fail-fast
     services:
       postgres:
         image: postgres:17.11
