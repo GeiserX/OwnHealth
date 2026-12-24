@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, askLater, changedMeanwhile, conditionEndMax, correctionLab, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay, visitDayMax } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
+import * as entry from '../src/lib/logic/manual_entry.ts';
 
 import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
 
@@ -602,4 +603,22 @@ test('a late answer for an earlier name neither replaces nor clears the match of
 	// the form asks through it, so its effect calls the question off when the name changes
 	const src = readFileSync(new URL('../src/lib/components/ManualEntry.svelte', import.meta.url), 'utf8');
 	assert.match(src, /return askLater\(\s*\(\) => lookupDrug\(name\)/);
+});
+
+test('a renamed medicine keeps its saved code only when the person says so', () => {
+	const code = (entry as Record<string, unknown>).medicineCode as typeof entry.medicineCode | undefined;
+	const sent = (...a: Parameters<typeof entry.medicineCode>) => (code ? code(...a) : {});
+	const stored = { name: 'Zocor', code_system: 'rxnorm', code: '36567' };
+	const match = { code_system: 'http://www.nlm.nih.gov/research/umls/rxnorm', code: '11289' };
+	// a name the drug table does not know: the old code would name the old drug, and the checks read it first
+	assert.deepEqual(sent(stored, 'Zorvexil', null, false), { code_system: null, code: null });
+	assert.deepEqual(sent(stored, 'Zorvexil', null, true), {}, 'kept: the stored code stays');
+	assert.deepEqual(sent(stored, 'Warfarin', match, false), match, 'the match replaces it');
+	// another field corrected, a medicine with no code, and a new medicine: nothing is sent
+	assert.deepEqual(sent(stored, ' Zocor ', null, false), {});
+	assert.deepEqual(sent({ name: 'Zocor' }, 'Zorvexil', null, false), {});
+	assert.deepEqual(sent(undefined, 'Zorvexil', null, false), {});
+	const src = readFileSync(new URL('../src/lib/components/ManualEntry.svelte', import.meta.url), 'utf8');
+	assert.match(src, /\{#if renamed && !\(match && useMedCode\)\}/, 'the form shows the choice');
+	assert.match(src, /med_code_keep/);
 });

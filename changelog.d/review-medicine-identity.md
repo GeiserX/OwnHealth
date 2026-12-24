@@ -5,6 +5,7 @@
 - **Medications page: each medicine is checked as the drug that the server names (#525).** The page chose the drug from the ingredient or the name, so a medicine with a known code and an unknown name read "not assessed". The gene check, its badges, the links to the drug check and the search suggestions now use one rule: the drug of the record, then the ingredient, then the name.
 - **Medications page: History has one group per drug (#525).** One drug under two names was two groups, and a corrected name left the old version in a group of its own. A version now shows its own name when it is not the title of the group, and a corrected version stays with its correction.
 - **Medications page: a medicine whose code and name differ says so on its row (#525).** The row names both drugs and the one that the checks use. In History such a medicine has a group of its own, and the drug check shows the difference on its row.
+- **Correcting a medicine's name no longer keeps the old code unseen (#525).** The form kept the saved code under the new name, so the checks would still read the old drug. The code now goes when the name changes, unless the new name has a match in the drug table or the person ticks the box that keeps the saved code.
 
 ### Added
 

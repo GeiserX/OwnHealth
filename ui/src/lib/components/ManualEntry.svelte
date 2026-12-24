@@ -15,7 +15,7 @@
 	import { cap, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { endMin, rangeError, rangeFields } from '#lib/logic/date_range';
 	import { t } from '#lib/i18n/index.svelte';
-	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, askLater, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleDay, toggleNoLonger, validateRefRange, WEEKDAYS, type Comparator, type EntryKind, type Fields, visitDayMax } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, askLater, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleDay, toggleNoLonger, validateRefRange, WEEKDAYS, type Comparator, type EntryKind, type Fields, visitDayMax, medicineCode, renamedCoded } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 	import { stopDecision, stopPrefill } from '#lib/logic/meds';
 
@@ -123,7 +123,11 @@
 	});
 	// the match, only while it still belongs to the name in the form
 	const match = $derived(medMatch && medMatch.for === (fieldText(f.name) ?? '').trim() ? medMatch : null);
-	const medCode = () => (kind === 'medication' && match && useMedCode ? { code_system: match.code_system, code: match.code } : {});
+	// A new name with no match taken: the saved code may be for another drug, so it goes unless kept here.
+	let keepSavedCode = $state(false);
+	const renamed = $derived(kind === 'medication' && !stopping && renamedCoded(correcting?.detail, fieldText(f.name) ?? ''));
+	const medCode = () =>
+		kind === 'medication' && !stopping ? medicineCode(correcting?.detail, fieldText(f.name) ?? '', useMedCode ? match : null, keepSavedCode) : {};
 
 	function pick(k: EntryKind) {
 		if (k === kind) return;
@@ -393,6 +397,11 @@
 		{#if match}
 			<label class="mecheck"
 				><input type="checkbox" bind:checked={useMedCode} disabled={busy} />{tf('med_code_match', { name: match.name, code: match.code })}</label
+			>
+		{/if}
+		{#if renamed && !(match && useMedCode)}
+			<label class="mecheck"
+				><input type="checkbox" bind:checked={keepSavedCode} disabled={busy} />{tf('med_code_keep', { code: String(correcting?.detail.code) })}</label
 			>
 		{/if}
 	{/if}

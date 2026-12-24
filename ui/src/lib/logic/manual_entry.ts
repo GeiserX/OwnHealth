@@ -248,6 +248,28 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 	return out;
 }
 
+/**
+ * Whether a correction gives a coded medicine another name. Its saved code may then be for another drug, and
+ * the checks read the code first, so the form asks before it keeps the code.
+ */
+export function renamedCoded(stored: Record<string, unknown> | undefined, name: string): boolean {
+	return !!stored?.code && name.trim() !== String(stored.name ?? '').trim();
+}
+
+/**
+ * The code a medicine form sends over the stored one: the drug table's match when the person takes it; none
+ * when the name changed and the person did not keep the saved code; else nothing, so the stored one stays.
+ */
+export function medicineCode(
+	stored: Record<string, unknown> | undefined,
+	name: string,
+	match: { code_system: string; code: string } | null,
+	keepSaved: boolean
+): { code_system?: string | null; code?: string | null } {
+	if (match) return { code_system: match.code_system, code: match.code };
+	return renamedCoded(stored, name) && !keepSaved ? { code_system: null, code: null } : {};
+}
+
 /** A form's fields from a stored record: its values as text, and for a medicine its type and whether it is stopped or on hold. */
 export function fieldsOf(kind: EntryKind, detail: Record<string, unknown>): Fields {
 	const out: Fields = Object.fromEntries(

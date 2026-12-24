@@ -2318,6 +2318,7 @@ export const ca: Table = {
 	med_gc_failed: "Comprovació genètica: no s'ha pogut fer",
 	med_gc_supplement: "Comprovació genètica: no avaluat, els suplements no són al CPIC",
 	med_code_match: "Desar el codi de la taula de fàrmacs: {name} · RxNorm {code}",
+	med_code_keep: "Conservar el codi guardat ({code}) amb el nom nou",
 	med_codes: "Codis tal com els va enviar l'origen",
 	med_id_conflict: "El codi i el nom no coincideixen",
 	med_id_conflict_d: "El codi guardat correspon a {code_drug}, però el principi actiu o el nom del registre correspon a {text_drug}. Les comprovacions fan servir el codi: {code_drug}.",
