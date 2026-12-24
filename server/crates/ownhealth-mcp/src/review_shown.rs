@@ -271,10 +271,8 @@ async fn opens_documents_of(
         // finding 2)
         ("fhir_unmapped", _) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
-<<<<<<< HEAD
         // an alert about a result the minor rule keeps back would say that there is one (#561)
         (ALERT_KIND, _) => Ok(alert_shown(conn, item, &perm.profile).await?.is_some()),
-=======
         // it says that the document reads like an earlier one, so each tells what the other holds: it shows
         // only to who may open both files, as the full export leaves it out too (issue 560)
         (NEAR_DUPLICATE, document) => match (document, item.ref_id) {
@@ -285,7 +283,6 @@ async fn opens_documents_of(
             }
             _ => Ok(false),
         },
->>>>>>> car/review-note-follows-value
         _ => match replaced_result(item) {
             Some(old) => ownhealth_normalize::observations_readable(conn, perm, &[old]).await,
             None => Ok(true),
@@ -449,11 +446,8 @@ async fn opens_document_once(
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
         || item.kind == "fhir_unmapped"
         || item.kind == REDERIVE_DIFF
-<<<<<<< HEAD
         || item.kind == ALERT_KIND
-=======
         || item.kind == NEAR_DUPLICATE
->>>>>>> car/review-note-follows-value
         || item.payload["projection"] == "health_log"
         || replaced_result(item).is_some()
         || ownhealth_core::family::intake::is_family_kind(&item.kind)
