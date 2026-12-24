@@ -702,9 +702,6 @@ async fn a_hidden_export_does_not_choose_the_hrv_device() -> R {
     ownhealth_ingest_structured::wearables::recompute_rollups(&mut conn, pid, None, None).await?;
     drop(conn);
 
-    let token = w.tok().await?;
-    let handle = w.handle(&token, "alex").await?;
-    let c = w.connect_real(&token).await?;
     let rounds: [HrvRound; 3] = [
         (None, vec![2, 3, 4, 5, 6], 40.0, vec!["Ring One", "Band Two"]),
         // the ring keeps one day, the band has three
@@ -721,6 +718,10 @@ async fn a_hidden_export_does_not_choose_the_hrv_device() -> R {
         if let Some(src) = hide {
             detach(&w, src).await?;
         }
+        // its own token: one token may not make the calls of all rounds in a row
+        let token = w.tok().await?;
+        let handle = w.handle(&token, "alex").await?;
+        let c = w.connect_real(&token).await?;
         let want: Vec<Value> = days.iter().map(|d| json!([day(*d).to_string(), value])).collect();
         let (from, to) = (day(9).to_string(), day(0).to_string());
         for profile in ["alex", handle.as_str()] {
