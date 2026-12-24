@@ -4467,6 +4467,7 @@ dependencies = [
  "futures",
  "hex",
  "image",
+ "ownhealth-auth",
  "ownhealth-core",
  "ownhealth-ingest-pdf",
  "ownhealth-normalize",
