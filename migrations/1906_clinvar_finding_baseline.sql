@@ -4,7 +4,6 @@
 -- clinvar_withdrawn_baseline holds one waiting class per ClinVar record, for all findings together. It stays as it
 -- is, for the reading of a person of age. A child's guardians read a comparison of the findings that show alone. For
 -- that, each finding has its own waiting class here, so no finding can replace or use up the class of another one.
--- variation_id 0: the finding names no record, and which one it had is not known.
 create table clinvar_finding_baseline (
   dataset_id uuid not null references genome_dataset on delete cascade,
   fact_id text not null,
